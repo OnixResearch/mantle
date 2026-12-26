@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::io::Read;
 use std::io::Write;
 #[cfg(target_os = "linux")]
@@ -71,7 +70,8 @@ pub(crate) fn import_capability_error(error: CapabilityError) -> RunError {
     RunError::Internal(format!("{}: {}", error.code, error.detail))
 }
 pub(crate) fn push_import_target(identity: &mut String, path: &str) {
-    let _ = write!(identity, "{}:", path.len());
+    identity.push_str(&path.len().to_string());
+    identity.push(':');
     identity.push_str(path);
     identity.push(';');
 }
@@ -145,14 +145,13 @@ struct NixtamalPatch {
 }
 
 pub(crate) fn import_effect_plan(
-    read_id: &'static str,
-    write_id: &'static str,
-    readback_id: &'static str,
+    effect_ids: (&'static str, &'static str, &'static str),
     verified_output: &str,
-    read_calls: u32,
-    output_limit: u32,
-    apply: bool,
+    limits: (u32, u32),
+    is_apply: bool,
 ) -> Result<EffectPlan, RunError> {
+    let (read_id, write_id, readback_id) = effect_ids;
+    let (read_calls, output_limit) = limits;
     let specs = [
         EffectSpec {
             effect_id: read_id,
@@ -173,7 +172,7 @@ pub(crate) fn import_effect_plan(
             expected_output: ExpectedOutput::Identity(verified_output),
         },
     ];
-    let selected = if apply { &specs[..] } else { &specs[..1] };
+    let selected = if is_apply { &specs[..] } else { &specs[..1] };
     plan_effects(CommandFamily::SourceProvenance, selected)
         .map_err(|err| RunError::Internal(format!("planning import effects: {}", err.code())))
 }
@@ -296,12 +295,9 @@ pub fn run_pin_import(options: PinImportShellOptions<'_>) -> Result<(), RunError
     let targets = [options.project_file, options.lock_file, options.inputs_file];
     let target_identity = import_targets_identity(&targets);
     let effects = import_effect_plan(
-        PIN_IMPORT_READ_EFFECT,
-        PIN_IMPORT_WRITE_EFFECT,
-        PIN_IMPORT_READBACK_EFFECT,
+        (PIN_IMPORT_READ_EFFECT, PIN_IMPORT_WRITE_EFFECT, PIN_IMPORT_READBACK_EFFECT),
         &target_identity,
-        1,
-        PIN_IMPORT_OUTPUT_LIMIT,
+        (1, PIN_IMPORT_OUTPUT_LIMIT),
         options.apply,
     )?;
     let output = ImportOutputPort::open(options.root)?;
@@ -325,51 +321,24 @@ pub fn run_pin_import(options: PinImportShellOptions<'_>) -> Result<(), RunError
     debug_assert_eq!(plan.importer, options.importer);
     debug_assert_eq!(plan.source_label, options.pins_file.display().to_string());
 
-    if !options.apply {
-        if plan.blockers.is_empty() {
-            classify_import_effects(&effects, std::slice::from_ref(&read))?;
-        } else {
-            classify_blocked_import_effects(&effects, &read)?;
-        }
-    }
     if options.apply {
-        if !plan.blockers.is_empty() {
-            classify_blocked_import_effects(&effects, &read)?;
-            emit_pin_import_plan(&plan, PinImportDisplay {
-                is_applied: false,
+        return finish_apply_pin_import_ctx(
+            ApplyPinImportContext {
+                effects: &effects,
+                output: &output,
+                plan: &plan,
+                targets: &targets,
                 is_json: options.json,
-            })?;
-            return Err(RunError::Reported(PIN_IMPORT_BLOCKED_EXIT_CODE));
-        }
-        let applied = match apply_pin_import_plan(&output, &plan, &targets) {
-            Ok(facts) => facts,
-            Err(failure) => return Err(classify_import_failure(&effects, read, failure)),
-        };
-        let observations = [
+            },
             read,
-            import_observation(
-                PIN_IMPORT_WRITE_EFFECT,
-                EffectKind::WriteFiles,
-                ObservationStatus::Succeeded,
-                EffectMeasure::Items(applied.facts.writes),
-                EffectOutput::None,
-            ),
-            import_observation(
-                PIN_IMPORT_READBACK_EFFECT,
-                EffectKind::ReadFiles,
-                ObservationStatus::Succeeded,
-                EffectMeasure::Items(applied.facts.verified),
-                EffectOutput::Identity(applied.target_identity),
-            ),
-        ];
-        classify_import_effects(&effects, &observations)?;
-        emit_pin_import_plan(&plan, PinImportDisplay {
-            is_applied: true,
-            is_json: options.json,
-        })?;
-        return Ok(());
+        );
     }
 
+    if plan.blockers.is_empty() {
+        classify_import_effects(&effects, std::slice::from_ref(&read))?;
+    } else {
+        classify_blocked_import_effects(&effects, &read)?;
+    }
     emit_pin_import_plan(&plan, PinImportDisplay {
         is_applied: false,
         is_json: options.json,
@@ -378,6 +347,51 @@ pub fn run_pin_import(options: PinImportShellOptions<'_>) -> Result<(), RunError
         return Ok(());
     }
     Err(RunError::Reported(PIN_IMPORT_BLOCKED_EXIT_CODE))
+}
+
+struct ApplyPinImportContext<'a> {
+    effects: &'a EffectPlan,
+    output: &'a ImportOutputPort,
+    plan: &'a crunch_project::PinImportPlan,
+    targets: &'a [&'a str],
+    is_json: bool,
+}
+
+fn finish_apply_pin_import_ctx(ctx: ApplyPinImportContext<'_>, read: Observation) -> Result<(), RunError> {
+    if !ctx.plan.blockers.is_empty() {
+        classify_blocked_import_effects(ctx.effects, &read)?;
+        emit_pin_import_plan(ctx.plan, PinImportDisplay {
+            is_applied: false,
+            is_json: ctx.is_json,
+        })?;
+        return Err(RunError::Reported(PIN_IMPORT_BLOCKED_EXIT_CODE));
+    }
+    let applied = match apply_pin_import_plan(ctx.output, ctx.plan, ctx.targets) {
+        Ok(facts) => facts,
+        Err(failure) => return Err(classify_import_failure(ctx.effects, read, failure)),
+    };
+    let observations = [
+        read,
+        import_observation(
+            PIN_IMPORT_WRITE_EFFECT,
+            EffectKind::WriteFiles,
+            ObservationStatus::Succeeded,
+            EffectMeasure::Items(applied.facts.writes),
+            EffectOutput::None,
+        ),
+        import_observation(
+            PIN_IMPORT_READBACK_EFFECT,
+            EffectKind::ReadFiles,
+            ObservationStatus::Succeeded,
+            EffectMeasure::Items(applied.facts.verified),
+            EffectOutput::Identity(applied.target_identity),
+        ),
+    ];
+    classify_import_effects(ctx.effects, &observations)?;
+    emit_pin_import_plan(ctx.plan, PinImportDisplay {
+        is_applied: true,
+        is_json: ctx.is_json,
+    })
 }
 
 trait PinImportInputPort {
@@ -859,10 +873,10 @@ fn apply_pin_import_plan(
     }
     for operation in &plan.file_operations {
         if operation.action == "write" {
-            let did_write = output
+            let is_written = output
                 .ensure_contents(&operation.path, operation.content.as_bytes())
                 .map_err(|error| import_apply_error(ImportApplyPhase::Write, facts, import_capability_error(error)))?;
-            if did_write {
+            if is_written {
                 facts.writes = facts.writes.checked_add(1).ok_or_else(|| {
                     import_apply_error(
                         ImportApplyPhase::Write,

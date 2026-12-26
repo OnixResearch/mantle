@@ -209,6 +209,9 @@ fn predecessor(request: &AuthoringRequest<'_>, n: &str) -> Result<ArtifactRef, R
     produced(&r)?;
     Ok(r)
 }
+const MAX_CAPTURED_TMP_ENTRIES: usize = 4_096;
+const MAX_USED_INPUTS: usize = 4_096;
+
 pub(crate) fn captured_tmp(
     program: &mut SourceRecipe,
     id: &str,
@@ -226,6 +229,9 @@ pub(crate) fn captured_tmp(
             .strip_prefix("/tmp/")
             .ok_or_else(|| error("captured generated output is outside the original tmp workspace"))?;
         relative(path, false)?;
+        if inputs.len() >= MAX_CAPTURED_TMP_ENTRIES || entries.len() >= MAX_CAPTURED_TMP_ENTRIES {
+            return Err(error("captured tmp entry limit exceeded"));
+        }
         let alias = format!("root-{index}");
         inputs.insert(alias.clone(), reference.clone());
         entries.insert(path.to_string(), alias);
@@ -268,6 +274,75 @@ fn rebind_tmp_workspace(word: &mut RecipeWord) -> Result<(), RunError> {
     Ok(())
 }
 
+fn append_tmp_invocation_step(
+    program: &mut SourceRecipe,
+    step_id: &str,
+    invocation: &RecipeInvocation,
+) -> Result<ArtifactRef, RunError> {
+    let frame_id = format!("{step_id}.workspace-invocation");
+    let text = serde_json::to_string(invocation).map_err(|e| error(format!("captured tmp invocation: {e}")))?;
+    let bytes_max = u64::try_from(text.len()).map_err(|_| error("captured tmp invocation exceeds u64"))?;
+    program.steps.push(RecipeStep {
+        id: frame_id.clone(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::from([("invocation".into(), RecipeOutput {
+            kind: ArtifactKind::Text,
+            bytes_max,
+        })]),
+        operation: RecipeOperation::WriteText {
+            output: "invocation".into(),
+            text,
+        },
+    });
+    Ok(product(&program.stage_id, &frame_id, "invocation"))
+}
+
+fn retain_used_tmp_inputs(step: &mut RecipeStep, invocation: &RecipeInvocation) -> Result<(), RunError> {
+    let RecipeOperation::Exec {
+        executable_input,
+        runtime_mounts,
+        output_seeds,
+        command_state,
+        guard,
+        stdin_input,
+        ..
+    } = &step.operation
+    else {
+        return Err(error("captured tmp requires an executable leaf"));
+    };
+    let mut used = BTreeSet::from([executable_input.clone(), "workspace-invocation".into()]);
+    used.extend(runtime_mounts.values().cloned());
+    used.extend(output_seeds.values().cloned());
+    used.extend(stdin_input.iter().cloned());
+    if let Some(state) = command_state {
+        used.extend(state.prior_times_input.iter().cloned());
+    }
+    if let Some(guard) = guard {
+        used.extend(guard.conditions.iter().map(|condition| condition.status_input.clone()));
+    }
+    for word in invocation.arguments.iter().chain(invocation.environment.values()).chain(invocation.cwd.iter()) {
+        for part in &word.parts {
+            match part {
+                WordPart::Input { name, .. } | WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => {
+                    if used.len() >= MAX_USED_INPUTS {
+                        return Err(error("captured tmp input reference limit exceeded"));
+                    }
+                    used.insert(name.clone());
+                }
+                WordPart::Literal { .. }
+                | WordPart::LiteralData { .. }
+                | WordPart::Output { .. }
+                | WordPart::Runtime { .. }
+                | WordPart::Workspace { .. }
+                | WordPart::CwdRelative { .. }
+                | WordPart::DirectorySeparator {} => {}
+            }
+        }
+    }
+    step.inputs.retain(|name, _| used.contains(name));
+    Ok(())
+}
+
 pub(crate) fn bind_tmp_step(
     program: &mut SourceRecipe,
     mut step: RecipeStep,
@@ -276,17 +351,12 @@ pub(crate) fn bind_tmp_step(
 ) -> Result<RecipeStep, RunError> {
     produced(&tmp)?;
     let RecipeOperation::Exec {
-        executable_input,
         arguments,
         environment,
         invocation_input,
-        runtime_mounts,
         cwd_input,
         cwd_output,
         output_seeds,
-        command_state,
-        guard,
-        stdin_input,
         ..
     } = &mut step.operation
     else {
@@ -299,7 +369,7 @@ pub(crate) fn bind_tmp_step(
         (Some(name), None) => Some(input(&name, "")),
         (None, Some(name)) => Some(output(&name, "")),
         (None, None) => None,
-        _ => return Err(error("captured tmp command has conflicting cwd roots")),
+        (Some(_), Some(_)) => return Err(error("captured tmp command has conflicting cwd roots")),
     };
     // Captured descendants share the one writable /tmp Tree. Keep the original
     // virtual pathname while making each typed operand name that exact scope.
@@ -332,43 +402,10 @@ pub(crate) fn bind_tmp_step(
     {
         return Err(error("captured tmp output shadows an existing command output"));
     }
-    let frame_id = format!("{}.workspace-invocation", step.id);
-    let text = serde_json::to_string(&invocation).map_err(|e| error(format!("captured tmp invocation: {e}")))?;
-    program.steps.push(RecipeStep {
-        id: frame_id.clone(),
-        inputs: BTreeMap::new(),
-        outputs: BTreeMap::from([("invocation".into(), RecipeOutput {
-            kind: ArtifactKind::Text,
-            bytes_max: text.len() as u64,
-        })]),
-        operation: RecipeOperation::WriteText {
-            output: "invocation".into(),
-            text,
-        },
-    });
-    insert(&mut step.inputs, "workspace-invocation", product(&program.stage_id, &frame_id, "invocation"))?;
+    let frame = append_tmp_invocation_step(program, &step.id, &invocation)?;
+    insert(&mut step.inputs, "workspace-invocation", frame)?;
     *invocation_input = Some("workspace-invocation".into());
-    let mut used = std::collections::BTreeSet::from([executable_input.clone(), "workspace-invocation".into()]);
-    used.extend(runtime_mounts.values().cloned());
-    used.extend(output_seeds.values().cloned());
-    used.extend(stdin_input.iter().cloned());
-    if let Some(state) = command_state {
-        used.extend(state.prior_times_input.iter().cloned());
-    }
-    if let Some(guard) = guard {
-        used.extend(guard.conditions.iter().map(|condition| condition.status_input.clone()));
-    }
-    for word in invocation.arguments.iter().chain(invocation.environment.values()).chain(invocation.cwd.iter()) {
-        for part in &word.parts {
-            match part {
-                WordPart::Input { name, .. } | WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => {
-                    used.insert(name.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    step.inputs.retain(|name, _| used.contains(name));
+    retain_used_tmp_inputs(&mut step, &invocation)?;
     Ok(step)
 }
 
@@ -570,7 +607,7 @@ impl Native {
     }
 }
 
-pub(crate) fn author(request: &AuthoringRequest<'_>, invocation: TranslationInvocation) -> Result<Fragment, RunError> {
+fn validate_translation_invocation(invocation: &TranslationInvocation) -> Result<String, RunError> {
     produced(&invocation.mrustc)?;
     produced(&invocation.helper)?;
     produced(&invocation.native_controller)?;
@@ -605,6 +642,360 @@ pub(crate) fn author(request: &AuthoringRequest<'_>, invocation: TranslationInvo
     {
         return Err(error("caller shadows the original deferred compiler selection"));
     }
+    Ok(wrapper.to_string())
+}
+
+fn ensure_seeded_tmp(
+    program: &mut SourceRecipe,
+    id: &str,
+    helper: &ArtifactRef,
+    captured: Option<ArtifactRef>,
+) -> ArtifactRef {
+    if let Some(captured) = captured {
+        return captured;
+    }
+    let empty_id = format!("{id}.empty-tmp");
+    program.steps.push(RecipeStep {
+        id: empty_id.clone(),
+        inputs: BTreeMap::from([("helper".into(), helper.clone())]),
+        outputs: outputs("tree", ArtifactKind::Tree),
+        operation: RecipeOperation::Exec {
+            executable_input: "helper".into(),
+            invocation_input: None,
+            arguments: vec![lit("empty"), output("tree", "")],
+            environment: BTreeMap::new(),
+            runtime_mounts: BTreeMap::new(),
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            merge_stderr: false,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    product(&program.stage_id, &empty_id, "tree")
+}
+
+fn build_translate_compiler_step(
+    tid: &str,
+    invocation: &mut TranslationInvocation,
+    wrapper: &str,
+) -> Result<RecipeStep, RunError> {
+    let mut inputs = std::mem::take(&mut invocation.inputs);
+    insert(&mut inputs, "mrustc", invocation.mrustc.clone())?;
+    let mut arguments = std::mem::take(&mut invocation.arguments);
+    arguments.extend([
+        lit("-o"),
+        output("translation", &invocation.filename),
+        lit("-C"),
+        RecipeWord {
+            parts: vec![
+                WordPart::Literal {
+                    text: "emit-build-command=".into(),
+                },
+                WordPart::Output {
+                    name: "translation".into(),
+                    path: format!("{}-codegen.sh", invocation.filename),
+                },
+            ],
+        },
+    ]);
+    let mut environment = std::mem::take(&mut invocation.environment);
+    for (variable, frame) in [
+        ("MRUSTC_CAIRN_ARGUMENTS", invocation.metadata_arguments.take()),
+        ("MRUSTC_CAIRN_COMPILE_ENV", invocation.metadata_environment.take()),
+    ] {
+        if let Some(frame) = frame {
+            environment.insert(variable.into(), frame);
+        }
+    }
+    for name in ["CC", "CC_x86_64_linux_musl", "CC_x86_64_unknown_linux_musl"] {
+        environment.insert(name.into(), input("package", wrapper));
+    }
+    Ok(RecipeStep {
+        id: tid.into(),
+        inputs,
+        outputs: outputs("translation", ArtifactKind::Tree),
+        operation: RecipeOperation::Exec {
+            invocation_input: None,
+            merge_stderr: false,
+            executable_input: "mrustc".into(),
+            arguments,
+            environment,
+            runtime_mounts: invocation.runtime_mounts.clone(),
+            cwd_input: invocation.cwd_input.take(),
+            cwd_output: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            stdin_input: None,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    })
+}
+
+fn append_translate_step(
+    program: &mut SourceRecipe,
+    invocation: &mut TranslationInvocation,
+    wrapper: &str,
+    captured: ArtifactRef,
+    disk: u64,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let tid = format!("{}.translate", invocation.id);
+    let compiler = build_translate_compiler_step(&tid, invocation, wrapper)?;
+    if invocation.proc_macro_executables.is_empty() {
+        let compiler = bind_tmp_step(program, compiler, captured, disk)?;
+        program.steps.push(compiler);
+        Ok((product(&program.stage_id, &tid, "translation"), product(&program.stage_id, &tid, "generated-tmp")))
+    } else {
+        let macro_helper = invocation
+            .macro_helper
+            .take()
+            .ok_or_else(|| error("proc-macro dependencies require the source continuation helper"))?;
+        macros::append(program, macros::AppendRequest {
+            id: &invocation.id,
+            compiler,
+            helper: macro_helper,
+            plugins: &invocation.proc_macro_executables,
+            slots: invocation.proc_macro_slots,
+            captured_tmp: Some(captured),
+            disk,
+        })
+    }
+}
+
+struct NativePrepareContext<'a> {
+    invocation: &'a TranslationInvocation,
+    wrapper: &'a str,
+    package: ArtifactRef,
+    translation: ArtifactRef,
+    native_tmp: ArtifactRef,
+    disk: u64,
+}
+
+fn build_native_prepare_outputs_and_args(
+    ctx: &NativePrepareContext<'_>,
+) -> Result<(BTreeMap<String, RecipeOutput>, Vec<RecipeWord>), RunError> {
+    let mut declared = outputs("workspace", ArtifactKind::Tree);
+    declared.get_mut("workspace").ok_or_else(|| error("declared workspace output missing"))?.bytes_max = ctx.disk;
+    for name in ["environment", "generated-c", "command", "native-command"] {
+        declared.insert(name.into(), artifact(ArtifactKind::Text));
+    }
+    let mut args = vec![
+        lit("prepare"),
+        input("translation", ""),
+        lit(&ctx.invocation.filename),
+        lit(ctx.invocation.kind.name()),
+        input("package", ctx.wrapper),
+        text_input("logical-output"),
+        input("prior-tmp", ""),
+        output("workspace", ""),
+        output("environment", ""),
+        output("generated-c", ""),
+        output("command", ""),
+        output("native-command", ""),
+    ];
+    if ctx.invocation.kind.metadata() {
+        declared.insert("metadata".into(), artifact(ArtifactKind::Object));
+        args.push(output("metadata", ""));
+    }
+    if ctx.invocation.kind == TranslationKind::Rlib {
+        declared.insert("marker".into(), artifact(ArtifactKind::Text));
+        args.push(output("marker", ""));
+    }
+    // Comparison data, not a path opened by the decoder. Bind the compiler's
+    // actual namespace explicitly; never infer it from generated command text.
+    args.push(RecipeWord {
+        parts: vec![WordPart::LiteralData {
+            text: if ctx.invocation.proc_macro_executables.is_empty() {
+                "/outputs/translation"
+            } else {
+                "/outputs/workspace/translation"
+            }
+            .into(),
+        }],
+    });
+    Ok((declared, args))
+}
+
+fn append_native_prepare_step(
+    program: &mut SourceRecipe,
+    ctx: NativePrepareContext<'_>,
+) -> Result<(String, ArtifactRef), RunError> {
+    let prepare = format!("{}.native-entry", ctx.invocation.id);
+    let logical_data = source_data(
+        program,
+        &format!("{}.native-output-path", ctx.invocation.id),
+        ctx.invocation.logical_output.clone(),
+    );
+    let (declared, args) = build_native_prepare_outputs_and_args(&ctx)?;
+    program.steps.push(RecipeStep {
+        id: prepare.clone(),
+        inputs: BTreeMap::from([
+            ("helper".into(), ctx.invocation.helper.clone()),
+            ("package".into(), ctx.package),
+            ("logical-output".into(), logical_data.clone()),
+            ("translation".into(), ctx.translation),
+            ("prior-tmp".into(), ctx.native_tmp),
+        ]),
+        outputs: declared,
+        operation: RecipeOperation::Exec {
+            executable_input: "helper".into(),
+            invocation_input: None,
+            arguments: args,
+            environment: BTreeMap::new(),
+            runtime_mounts: BTreeMap::new(),
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            merge_stderr: false,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    Ok((prepare, logical_data))
+}
+
+struct NativeCollectContext<'a> {
+    invocation: &'a TranslationInvocation,
+    prepare_id: &'a str,
+    workspace: ArtifactRef,
+    logical_data: ArtifactRef,
+    translation: ArtifactRef,
+    disk: u64,
+}
+
+fn append_native_collect_step(program: &mut SourceRecipe, ctx: NativeCollectContext<'_>) {
+    let collect = format!("{}.native-products", ctx.invocation.id);
+    let artifact_kind = if ctx.invocation.kind == TranslationKind::Rlib {
+        ArtifactKind::Text
+    } else {
+        ArtifactKind::Executable
+    };
+    let mut declared = outputs("artifact", artifact_kind);
+    for name in ["bundle", "generated-tmp"] {
+        declared.insert(name.into(), RecipeOutput {
+            kind: ArtifactKind::Tree,
+            bytes_max: ctx.disk,
+        });
+    }
+    program.steps.push(RecipeStep {
+        id: collect.clone(),
+        inputs: BTreeMap::from([
+            ("helper".into(), ctx.invocation.helper.clone()),
+            ("workspace".into(), ctx.workspace),
+            ("logical-output".into(), ctx.logical_data),
+        ]),
+        outputs: declared,
+        operation: RecipeOperation::Exec {
+            executable_input: "helper".into(),
+            invocation_input: None,
+            arguments: vec![
+                lit("collect"),
+                input("workspace", ""),
+                text_input("logical-output"),
+                lit(&ctx.invocation.filename),
+                lit(ctx.invocation.kind.name()),
+                output("artifact", ""),
+                output("bundle", ""),
+                output("generated-tmp", ""),
+            ],
+            environment: BTreeMap::new(),
+            runtime_mounts: BTreeMap::new(),
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            merge_stderr: false,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    for (name, reference) in [
+        ("artifact", product(&program.stage_id, &collect, "artifact")),
+        ("bundle", product(&program.stage_id, &collect, "bundle")),
+        ("generated-tmp", product(&program.stage_id, &collect, "generated-tmp")),
+        ("translation", ctx.translation),
+        ("c", product(&program.stage_id, ctx.prepare_id, "generated-c")),
+        ("command", product(&program.stage_id, ctx.prepare_id, "command")),
+        ("native-command", product(&program.stage_id, ctx.prepare_id, "native-command")),
+    ] {
+        program.exports.insert(format!("{}.{name}", ctx.invocation.id), reference);
+    }
+    if ctx.invocation.kind.metadata() {
+        program
+            .exports
+            .insert(format!("{}.metadata", ctx.invocation.id), product(&program.stage_id, ctx.prepare_id, "metadata"));
+    }
+    program.exports.insert(
+        format!("{}.{}", ctx.invocation.id, ctx.invocation.kind.name()),
+        product(&program.stage_id, &collect, "artifact"),
+    );
+}
+
+struct NativeRunContext<'a> {
+    invocation: &'a TranslationInvocation,
+    prepare_id: &'a str,
+    package: ArtifactRef,
+    runtime: ArtifactRef,
+    cwd_name: &'a str,
+    cwd_tree: ArtifactRef,
+}
+
+fn append_translation_native_script(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    ctx: NativeRunContext<'_>,
+) -> Result<ArtifactRef, RunError> {
+    const MAX_RUNTIME_MOUNTS: usize = 256;
+    let world = super::llvm::native_command_world(request)?;
+    let mut command_inputs = world.inputs;
+    insert(&mut command_inputs, "package", ctx.package)?;
+    insert(&mut command_inputs, "rust-runtime", ctx.runtime)?;
+    insert(&mut command_inputs, ctx.cwd_name, ctx.cwd_tree)?;
+    let readonly_inputs = command_inputs.keys().cloned().collect();
+    let mut runtime_mounts = world.runtime_mounts;
+    for (root, name) in &ctx.invocation.runtime_mounts {
+        if runtime_mounts.len() >= MAX_RUNTIME_MOUNTS {
+            return Err(error("native runtime mount limit exceeded"));
+        }
+        if runtime_mounts.insert(root.clone(), name.clone()).is_some_and(|prior| prior != *name) {
+            return Err(error("native runtime alias collision"));
+        }
+    }
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let response = format!("/tmp/{}_cmd.txt", ctx.invocation.logical_output);
+    let script = super::llvm::NativeSourceScript {
+        id: format!("{}.native", ctx.invocation.id),
+        script: format!("exec {} @{}\n", quote(&ctx.invocation.native_wrapper_path), quote(&response)),
+        initial_workspace: product(&program.stage_id, ctx.prepare_id, "workspace"),
+        initial_cwd: format!("/inputs/{}", ctx.cwd_name),
+        initial_cwd_input: None,
+        original_zero: format!("/tmp/{}-codegen.sh", ctx.invocation.logical_output),
+        environment: BTreeMap::new(),
+        environment_input: Some((product(&program.stage_id, ctx.prepare_id, "environment"), String::new())),
+        inputs: command_inputs,
+        readonly_inputs,
+        runtime_mounts,
+        inventory: world.inventory,
+        commands_max: ctx.invocation.native_commands_max,
+    };
+    Ok(
+        super::llvm::append_native_source_script(request, program, ctx.invocation.native_controller.clone(), script)?
+            .workspace,
+    )
+}
+
+pub(crate) fn author(
+    request: &AuthoringRequest<'_>,
+    mut invocation: TranslationInvocation,
+) -> Result<Fragment, RunError> {
+    let wrapper = validate_translation_invocation(&invocation)?;
     let mut p = SourceRecipe {
         schema: crate::source_built_recipe::SCHEMA.into(),
         stage_id: STAGE.into(),
@@ -630,262 +1021,33 @@ pub(crate) fn author(request: &AuthoringRequest<'_>, invocation: TranslationInvo
         .ok_or_else(|| error("deferred compiler requires its actual source cwd"))?;
     let cwd_tree = invocation.inputs.get(&cwd_name).ok_or_else(|| error("deferred compiler cwd is not bound"))?.clone();
     let runtime = invocation.native_runtime.clone();
-    let mut captured = captured_tmp(&mut p, &invocation.id, &invocation.generated, disk)?;
-    if captured.is_none() {
-        let id = format!("{}.empty-tmp", invocation.id);
-        p.steps.push(RecipeStep {
-            id: id.clone(),
-            inputs: BTreeMap::from([("helper".into(), invocation.helper.clone())]),
-            outputs: outputs("tree", ArtifactKind::Tree),
-            operation: RecipeOperation::Exec {
-                executable_input: "helper".into(),
-                invocation_input: None,
-                arguments: vec![lit("empty"), output("tree", "")],
-                environment: BTreeMap::new(),
-                runtime_mounts: BTreeMap::new(),
-                cwd_input: None,
-                cwd_output: None,
-                stdin_input: None,
-                output_seeds: BTreeMap::new(),
-                command_state: None,
-                guard: None,
-                merge_stderr: false,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            },
-        });
-        captured = Some(product(&p.stage_id, &id, "tree"));
-    }
-    let tid = format!("{}.translate", invocation.id);
-    let mut inputs = invocation.inputs;
-    insert(&mut inputs, "mrustc", invocation.mrustc)?;
-    let mut arguments = invocation.arguments;
-    arguments.extend([
-        lit("-o"),
-        output("translation", &invocation.filename),
-        lit("-C"),
-        RecipeWord {
-            parts: vec![
-                WordPart::Literal {
-                    text: "emit-build-command=".into(),
-                },
-                WordPart::Output {
-                    name: "translation".into(),
-                    path: format!("{}-codegen.sh", invocation.filename),
-                },
-            ],
-        },
-    ]);
-    let mut environment = invocation.environment;
-    for (variable, frame) in [
-        ("MRUSTC_CAIRN_ARGUMENTS", invocation.metadata_arguments),
-        ("MRUSTC_CAIRN_COMPILE_ENV", invocation.metadata_environment),
-    ] {
-        if let Some(frame) = frame {
-            environment.insert(variable.into(), frame);
-        }
-    }
-    for name in ["CC", "CC_x86_64_linux_musl", "CC_x86_64_unknown_linux_musl"] {
-        environment.insert(name.into(), input("package", wrapper));
-    }
-    let compiler = RecipeStep {
-        id: tid.clone(),
-        inputs,
-        outputs: outputs("translation", ArtifactKind::Tree),
-        operation: RecipeOperation::Exec {
-            invocation_input: None,
-            merge_stderr: false,
-            executable_input: "mrustc".into(),
-            arguments,
-            environment,
-            runtime_mounts: invocation.runtime_mounts.clone(),
-            cwd_input: invocation.cwd_input,
-            cwd_output: None,
-            output_seeds: BTreeMap::new(),
-            command_state: None,
-            guard: None,
-            stdin_input: None,
-            exit_policy: RecipeExitPolicy::Exact { code: 0 },
-        },
-    };
-    let (translation, native_tmp) = if invocation.proc_macro_executables.is_empty() {
-        let compiler = bind_tmp_step(&mut p, compiler, captured.expect("seeded actual tmp"), disk)?;
-        p.steps.push(compiler);
-        (product(&p.stage_id, &tid, "translation"), product(&p.stage_id, &tid, "generated-tmp"))
-    } else {
-        macros::append(
-            &mut p,
-            &invocation.id,
-            compiler,
-            invocation
-                .macro_helper
-                .ok_or_else(|| error("proc-macro dependencies require the source continuation helper"))?,
-            &invocation.proc_macro_executables,
-            invocation.proc_macro_slots,
-            captured,
-            disk,
-        )?
-    };
-    let prepare = format!("{}.native-entry", invocation.id);
-    let mut declared = outputs("workspace", ArtifactKind::Tree);
-    declared.get_mut("workspace").expect("declared workspace").bytes_max = disk;
-    let logical_data =
-        source_data(&mut p, &format!("{}.native-output-path", invocation.id), invocation.logical_output.clone());
-    for name in ["environment", "generated-c", "command", "native-command"] {
-        declared.insert(name.into(), artifact(ArtifactKind::Text));
-    }
-    let mut args = vec![
-        lit("prepare"),
-        input("translation", ""),
-        lit(&invocation.filename),
-        lit(invocation.kind.name()),
-        input("package", wrapper),
-        text_input("logical-output"),
-        input("prior-tmp", ""),
-        output("workspace", ""),
-        output("environment", ""),
-        output("generated-c", ""),
-        output("command", ""),
-        output("native-command", ""),
-    ];
-    if invocation.kind.metadata() {
-        declared.insert("metadata".into(), artifact(ArtifactKind::Object));
-        args.push(output("metadata", ""));
-    }
-    if invocation.kind == TranslationKind::Rlib {
-        declared.insert("marker".into(), artifact(ArtifactKind::Text));
-        args.push(output("marker", ""));
-    }
-    // Comparison data, not a path opened by the decoder. Bind the compiler's
-    // actual namespace explicitly; never infer it from generated command text.
-    args.push(RecipeWord {
-        parts: vec![WordPart::LiteralData {
-            text: if invocation.proc_macro_executables.is_empty() {
-                "/outputs/translation"
-            } else {
-                "/outputs/workspace/translation"
-            }
-            .into(),
-        }],
+    let captured = captured_tmp(&mut p, &invocation.id, &invocation.generated, disk)?;
+    let captured = ensure_seeded_tmp(&mut p, &invocation.id, &invocation.helper, captured);
+    let (translation, native_tmp) = append_translate_step(&mut p, &mut invocation, &wrapper, captured, disk)?;
+    let (prepare_id, logical_data) = append_native_prepare_step(&mut p, NativePrepareContext {
+        invocation: &invocation,
+        wrapper: &wrapper,
+        package: package.clone(),
+        translation: translation.clone(),
+        native_tmp,
+        disk,
+    })?;
+    let workspace = append_translation_native_script(request, &mut p, NativeRunContext {
+        invocation: &invocation,
+        prepare_id: &prepare_id,
+        package,
+        runtime,
+        cwd_name: &cwd_name,
+        cwd_tree,
+    })?;
+    append_native_collect_step(&mut p, NativeCollectContext {
+        invocation: &invocation,
+        prepare_id: &prepare_id,
+        workspace,
+        logical_data,
+        translation,
+        disk,
     });
-    p.steps.push(RecipeStep {
-        id: prepare.clone(),
-        inputs: BTreeMap::from([
-            ("helper".into(), invocation.helper.clone()),
-            ("package".into(), package.clone()),
-            ("logical-output".into(), logical_data.clone()),
-            ("translation".into(), translation.clone()),
-            ("prior-tmp".into(), native_tmp),
-        ]),
-        outputs: declared,
-        operation: RecipeOperation::Exec {
-            executable_input: "helper".into(),
-            invocation_input: None,
-            arguments: args,
-            environment: BTreeMap::new(),
-            runtime_mounts: BTreeMap::new(),
-            cwd_input: None,
-            cwd_output: None,
-            stdin_input: None,
-            output_seeds: BTreeMap::new(),
-            command_state: None,
-            guard: None,
-            merge_stderr: false,
-            exit_policy: RecipeExitPolicy::Exact { code: 0 },
-        },
-    });
-    let world = super::llvm::native_command_world(request)?;
-    let mut command_inputs = world.inputs;
-    insert(&mut command_inputs, "package", package)?;
-    insert(&mut command_inputs, "rust-runtime", runtime)?;
-    insert(&mut command_inputs, &cwd_name, cwd_tree)?;
-    let readonly_inputs = command_inputs.keys().cloned().collect();
-    let mut runtime_mounts = world.runtime_mounts;
-    for (root, name) in invocation.runtime_mounts {
-        if runtime_mounts.insert(root, name.clone()).is_some_and(|prior| prior != name) {
-            return Err(error("native runtime alias collision"));
-        }
-    }
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let response = format!("/tmp/{}_cmd.txt", invocation.logical_output);
-    let script = super::llvm::NativeSourceScript {
-        id: format!("{}.native", invocation.id),
-        script: format!("exec {} @{}\n", quote(&invocation.native_wrapper_path), quote(&response)),
-        initial_workspace: product(&p.stage_id, &prepare, "workspace"),
-        initial_cwd: format!("/inputs/{cwd_name}"),
-        initial_cwd_input: None,
-        original_zero: format!("/tmp/{}-codegen.sh", invocation.logical_output),
-        environment: BTreeMap::new(),
-        environment_input: Some((product(&p.stage_id, &prepare, "environment"), String::new())),
-        inputs: command_inputs,
-        readonly_inputs,
-        runtime_mounts,
-        inventory: world.inventory,
-        commands_max: invocation.native_commands_max,
-    };
-    let workspace =
-        super::llvm::append_native_source_script(request, &mut p, invocation.native_controller, script)?.workspace;
-    let collect = format!("{}.native-products", invocation.id);
-    let artifact_kind = if invocation.kind == TranslationKind::Rlib {
-        ArtifactKind::Text
-    } else {
-        ArtifactKind::Executable
-    };
-    let mut declared = outputs("artifact", artifact_kind);
-    for name in ["bundle", "generated-tmp"] {
-        declared.insert(name.into(), RecipeOutput {
-            kind: ArtifactKind::Tree,
-            bytes_max: disk,
-        });
-    }
-    p.steps.push(RecipeStep {
-        id: collect.clone(),
-        inputs: BTreeMap::from([
-            ("helper".into(), invocation.helper),
-            ("workspace".into(), workspace),
-            ("logical-output".into(), logical_data),
-        ]),
-        outputs: declared,
-        operation: RecipeOperation::Exec {
-            executable_input: "helper".into(),
-            invocation_input: None,
-            arguments: vec![
-                lit("collect"),
-                input("workspace", ""),
-                text_input("logical-output"),
-                lit(&invocation.filename),
-                lit(invocation.kind.name()),
-                output("artifact", ""),
-                output("bundle", ""),
-                output("generated-tmp", ""),
-            ],
-            environment: BTreeMap::new(),
-            runtime_mounts: BTreeMap::new(),
-            cwd_input: None,
-            cwd_output: None,
-            stdin_input: None,
-            output_seeds: BTreeMap::new(),
-            command_state: None,
-            guard: None,
-            merge_stderr: false,
-            exit_policy: RecipeExitPolicy::Exact { code: 0 },
-        },
-    });
-    for (name, reference) in [
-        ("artifact", product(&p.stage_id, &collect, "artifact")),
-        ("bundle", product(&p.stage_id, &collect, "bundle")),
-        ("generated-tmp", product(&p.stage_id, &collect, "generated-tmp")),
-        ("translation", translation),
-        ("c", product(&p.stage_id, &prepare, "generated-c")),
-        ("command", product(&p.stage_id, &prepare, "command")),
-        ("native-command", product(&p.stage_id, &prepare, "native-command")),
-    ] {
-        p.exports.insert(format!("{}.{name}", invocation.id), reference);
-    }
-    if invocation.kind.metadata() {
-        p.exports.insert(format!("{}.metadata", invocation.id), product(&p.stage_id, &prepare, "metadata"));
-    }
-    p.exports
-        .insert(format!("{}.{}", invocation.id, invocation.kind.name()), product(&p.stage_id, &collect, "artifact"));
     Ok(Fragment {
         steps: p.steps,
         files: BTreeMap::new(),
@@ -893,18 +1055,18 @@ pub(crate) fn author(request: &AuthoringRequest<'_>, invocation: TranslationInvo
     })
 }
 
-fn compile_c(
-    program: &mut SourceRecipe,
-    n: &Native,
-    id: &str,
+struct CompileCRequest<'a> {
+    id: &'a str,
     source: ArtifactRef,
     include_trees: BTreeMap<String, ArtifactRef>,
     flags: Vec<RecipeWord>,
-) -> Result<ArtifactRef, RunError> {
+}
+
+fn compile_c(program: &mut SourceRecipe, n: &Native, request: CompileCRequest<'_>) -> Result<ArtifactRef, RunError> {
     let mut inputs = n.inputs.clone();
-    insert(&mut inputs, "helper-source", source)?;
+    insert(&mut inputs, "helper-source", request.source)?;
     let mut arguments = n.arguments();
-    arguments.extend(flags);
+    arguments.extend(request.flags);
     arguments.extend([
         lit("-x"),
         lit("c"),
@@ -913,7 +1075,7 @@ fn compile_c(
         lit("-o"),
         input("phase-tools", "helper-query-assembly"),
     ]);
-    for (name, tree) in include_trees {
+    for (name, tree) in request.include_trees {
         relative(&name, false)?;
         insert(&mut inputs, &name, tree)?;
         arguments.extend([lit("-I"), input(&name, "")]);
@@ -921,7 +1083,7 @@ fn compile_c(
     let mut mappings = n.mappings(&inputs);
     mappings.insert("/inputs/phase-tools/helper-query-assembly".into(), "/outputs/assembly".into());
     let expansion = append_gcc_invocation(program, GccInvocation {
-        id: format!("{id}.compile"),
+        id: format!("{}.compile", request.id),
         driver: n.gcc.clone(),
         splitter: n.splitter.clone(),
         inputs,
@@ -945,7 +1107,7 @@ fn compile_c(
     let mut mappings = n.mappings(&inputs);
     mappings.insert("/inputs/phase-tools/helper-query-object".into(), "/outputs/object".into());
     let expansion = append_gcc_invocation(program, GccInvocation {
-        id: format!("{id}.assemble"),
+        id: format!("{}.assemble", request.id),
         driver: n.gcc.clone(),
         splitter: n.splitter.clone(),
         inputs,
@@ -967,7 +1129,12 @@ pub(crate) fn append_c_object(
 ) -> Result<ArtifactRef, RunError> {
     relative(id, false)?;
     let n = Native::new(request, program, id, BTreeMap::new(), None)?;
-    compile_c(program, &n, id, source, BTreeMap::new(), flags)
+    compile_c(program, &n, CompileCRequest {
+        id,
+        source,
+        include_trees: BTreeMap::new(),
+        flags,
+    })
 }
 
 /// Compile an inert admitted helper source with the original native GCC specs.
@@ -981,7 +1148,12 @@ pub(crate) fn append_c_helper(
 ) -> Result<ArtifactRef, RunError> {
     relative(id, false)?;
     let n = Native::new(request, program, id, BTreeMap::new(), None)?;
-    let object = compile_c(program, &n, id, source, include_trees, vec![lit("-std=c99"), lit("-O2"), lit("-static")])?;
+    let object = compile_c(program, &n, CompileCRequest {
+        id,
+        source,
+        include_trees,
+        flags: vec![lit("-std=c99"), lit("-O2"), lit("-static")],
+    })?;
     let mut inputs = n.inputs.clone();
     insert(&mut inputs, "object", object)?;
     let mut arguments = n.arguments();
@@ -1046,93 +1218,62 @@ pub(crate) struct LinkResponseRequest<'a> {
     pub(crate) commands_max: usize,
 }
 
-/// Interpret the untouched compiler command through its original target wrapper.
-pub(crate) fn append_link_response(
-    program: &mut SourceRecipe,
-    params: LinkResponseRequest<'_>,
-) -> Result<ArtifactRef, RunError> {
-    let LinkResponseRequest {
-        request,
-        id,
-        mut inputs,
-        link_work,
-        native_runtime,
-        mut runtime_mounts,
-        output_name,
-        output_kind,
-        generated,
-        native_cwd,
-        readonly_input_roots,
-        native_controller,
-        native_helper,
-        logical_output,
-        commands_max,
-    } = params;
-    for reference in [&link_work, &native_runtime, &native_controller, &native_helper] {
-        produced(reference)?;
-    }
-    relative(id, false)?;
-    relative(output_name, false)?;
-    relative(logical_output, false)?;
-    let cwd = native_cwd.ok_or_else(|| error("original compiler native command lacks an authenticated source cwd"))?;
-    let package = inputs
-        .get("package")
-        .ok_or_else(|| error("native linker lacks its original target wrapper package"))?
-        .clone();
-    let disk = request.proof.resource_bounds.disk_bytes_max;
-    let prior = if let Some(prior) = captured_tmp(program, id, generated, disk)? {
-        prior
-    } else {
-        let empty = format!("{id}.empty-tmp");
-        program.steps.push(RecipeStep {
-            id: empty.clone(),
-            inputs: BTreeMap::from([("helper".into(), native_helper.clone())]),
-            outputs: outputs("tree", ArtifactKind::Tree),
-            operation: RecipeOperation::Exec {
-                executable_input: "helper".into(),
-                invocation_input: None,
-                arguments: vec![lit("empty"), output("tree", "")],
-                environment: BTreeMap::new(),
-                runtime_mounts: BTreeMap::new(),
-                cwd_input: None,
-                cwd_output: None,
-                stdin_input: None,
-                output_seeds: BTreeMap::new(),
-                command_state: None,
-                guard: None,
-                merge_stderr: false,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            },
-        });
-        product(&program.stage_id, &empty, "tree")
-    };
-    let logical_data = source_data(program, &format!("{id}.logical-output"), logical_output.into());
-    let prepare = format!("{id}.native-entry");
+struct LinkPrepareSpec<'a> {
+    id: &'a str,
+    inputs: &'a BTreeMap<String, ArtifactRef>,
+    native_helper: ArtifactRef,
+    package: ArtifactRef,
+    link_work: ArtifactRef,
+    prior: ArtifactRef,
+    logical_data: ArtifactRef,
+    cwd: RecipeWord,
+    disk: u64,
+}
+
+fn collect_link_prepare_inputs(spec: &LinkPrepareSpec<'_>) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    const MAX_PREPARE_INPUTS: usize = 4_096;
     // The prepare leaf receives the compiler's authenticated cwd as an operand;
     // every input that operand names must be bound on the leaf itself.
     let mut prepare_inputs = BTreeMap::from([
-        ("helper".into(), native_helper.clone()),
-        ("package".into(), package),
-        ("link-work".into(), link_work),
-        ("prior-tmp".into(), prior),
-        ("logical-output".into(), logical_data.clone()),
+        ("helper".into(), spec.native_helper.clone()),
+        ("package".into(), spec.package.clone()),
+        ("link-work".into(), spec.link_work.clone()),
+        ("prior-tmp".into(), spec.prior.clone()),
+        ("logical-output".into(), spec.logical_data.clone()),
     ]);
-    for part in &cwd.parts {
+    for part in &spec.cwd.parts {
         let name = match part {
             WordPart::Input { name, .. } | WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => name,
-            _ => continue,
+            WordPart::Literal { .. }
+            | WordPart::LiteralData { .. }
+            | WordPart::Output { .. }
+            | WordPart::Runtime { .. }
+            | WordPart::Workspace { .. }
+            | WordPart::CwdRelative { .. }
+            | WordPart::DirectorySeparator {} => continue,
         };
-        let reference =
-            inputs.get(name).ok_or_else(|| error(format!("native linker cwd names unbound input {name}")))?;
+        if prepare_inputs.len() >= MAX_PREPARE_INPUTS {
+            return Err(error("native linker prepare input limit exceeded"));
+        }
+        let reference = spec
+            .inputs
+            .get(name)
+            .ok_or_else(|| error(format!("native linker cwd names unbound input {name}")))?;
         prepare_inputs.entry(name.clone()).or_insert_with(|| reference.clone());
     }
+    Ok(prepare_inputs)
+}
+
+fn append_link_prepare_step(program: &mut SourceRecipe, spec: LinkPrepareSpec<'_>) -> Result<String, RunError> {
+    let prepare = format!("{}.native-entry", spec.id);
+    let prepare_inputs = collect_link_prepare_inputs(&spec)?;
     program.steps.push(RecipeStep {
         id: prepare.clone(),
         inputs: prepare_inputs,
         outputs: BTreeMap::from([
             ("workspace".into(), RecipeOutput {
                 kind: ArtifactKind::Tree,
-                bytes_max: disk,
+                bytes_max: spec.disk,
             }),
             ("entry".into(), artifact(ArtifactKind::Tree)),
             ("stdout".into(), artifact(ArtifactKind::Text)),
@@ -1150,7 +1291,7 @@ pub(crate) fn append_link_response(
                 input("package", "target-wrappers/cc"),
                 output("workspace", ""),
                 output("entry", ""),
-                cwd,
+                spec.cwd,
             ],
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
@@ -1164,54 +1305,93 @@ pub(crate) fn append_link_response(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    let mut readonly = readonly_input_roots;
-    for name in &readonly {
-        if !inputs.contains_key(name) {
+    Ok(prepare)
+}
+
+struct LinkNativeScriptSpec<'a> {
+    request: &'a AuthoringRequest<'a>,
+    id: &'a str,
+    prepare: &'a str,
+    logical_output: &'a str,
+    inputs: BTreeMap<String, ArtifactRef>,
+    readonly_input_roots: BTreeSet<String>,
+    native_runtime: ArtifactRef,
+    runtime_mounts: BTreeMap<String, String>,
+    native_controller: ArtifactRef,
+    commands_max: usize,
+}
+
+fn append_link_native_script(
+    program: &mut SourceRecipe,
+    mut spec: LinkNativeScriptSpec<'_>,
+) -> Result<ArtifactRef, RunError> {
+    const MAX_LINK_WORLD_ITEMS: usize = 4_096;
+    for name in &spec.readonly_input_roots {
+        if !spec.inputs.contains_key(name) {
             return Err(error(format!("native source root {name} lacks its actual input")));
         }
     }
-    let world = super::llvm::native_command_world(request)?;
+    let world = super::llvm::native_command_world(spec.request)?;
     for (name, reference) in world.inputs {
-        insert(&mut inputs, &name, reference)?;
-        readonly.insert(name);
+        if spec.readonly_input_roots.len() >= MAX_LINK_WORLD_ITEMS {
+            return Err(error("native link readonly root limit exceeded"));
+        }
+        insert(&mut spec.inputs, &name, reference)?;
+        spec.readonly_input_roots.insert(name);
     }
-    insert(&mut inputs, "rust-runtime", native_runtime)?;
-    readonly.insert("rust-runtime".into());
-    insert(&mut inputs, "native-entry", product(&program.stage_id, &prepare, "entry"))?;
-    readonly.insert("native-entry".into());
+    insert(&mut spec.inputs, "rust-runtime", spec.native_runtime)?;
+    spec.readonly_input_roots.insert("rust-runtime".into());
+    insert(&mut spec.inputs, "native-entry", product(&program.stage_id, spec.prepare, "entry"))?;
+    spec.readonly_input_roots.insert("native-entry".into());
     for (root, name) in world.runtime_mounts {
-        if runtime_mounts.insert(root, name.clone()).is_some_and(|previous| previous != name) {
+        if spec.runtime_mounts.len() >= MAX_LINK_WORLD_ITEMS {
+            return Err(error("native link runtime mount limit exceeded"));
+        }
+        if spec.runtime_mounts.insert(root, name.clone()).is_some_and(|previous| previous != name) {
             return Err(error("native original runtime root collision"));
         }
     }
     let script = super::llvm::NativeSourceScript {
-        id: format!("{id}.native"),
+        id: format!("{}.native", spec.id),
         script: ". /inputs/native-entry/command.sh\n".into(),
-        initial_workspace: product(&program.stage_id, &prepare, "workspace"),
+        initial_workspace: product(&program.stage_id, spec.prepare, "workspace"),
         initial_cwd: String::new(),
-        initial_cwd_input: Some((product(&program.stage_id, &prepare, "entry"), "cwd".into())),
-        original_zero: format!("/tmp/{logical_output}"),
+        initial_cwd_input: Some((product(&program.stage_id, spec.prepare, "entry"), "cwd".into())),
+        original_zero: format!("/tmp/{}", spec.logical_output),
         environment: BTreeMap::new(),
-        environment_input: Some((product(&program.stage_id, &prepare, "entry"), "environment".into())),
-        inputs,
-        readonly_inputs: readonly,
-        runtime_mounts,
+        environment_input: Some((product(&program.stage_id, spec.prepare, "entry"), "environment".into())),
+        inputs: spec.inputs,
+        readonly_inputs: spec.readonly_input_roots,
+        runtime_mounts: spec.runtime_mounts,
         inventory: world.inventory,
-        commands_max,
+        commands_max: spec.commands_max,
     };
-    let workspace = super::llvm::append_native_source_script(request, program, native_controller, script)?.workspace;
-    let finish = format!("{id}.native-products");
-    let mut declared = outputs(output_name, output_kind);
+    Ok(super::llvm::append_native_source_script(spec.request, program, spec.native_controller, script)?.workspace)
+}
+
+struct LinkCollectSpec<'a> {
+    id: &'a str,
+    output_name: &'a str,
+    output_kind: ArtifactKind,
+    native_helper: ArtifactRef,
+    workspace: ArtifactRef,
+    logical_data: ArtifactRef,
+    disk: u64,
+}
+
+fn append_link_collect_step(program: &mut SourceRecipe, spec: LinkCollectSpec<'_>) -> ArtifactRef {
+    let finish = format!("{}.native-products", spec.id);
+    let mut declared = outputs(spec.output_name, spec.output_kind);
     declared.insert("generated-tmp".into(), RecipeOutput {
         kind: ArtifactKind::Tree,
-        bytes_max: disk,
+        bytes_max: spec.disk,
     });
     program.steps.push(RecipeStep {
         id: finish.clone(),
         inputs: BTreeMap::from([
-            ("helper".into(), native_helper),
-            ("workspace".into(), workspace),
-            ("logical-output".into(), logical_data),
+            ("helper".into(), spec.native_helper),
+            ("workspace".into(), spec.workspace),
+            ("logical-output".into(), spec.logical_data),
         ]),
         outputs: declared,
         operation: RecipeOperation::Exec {
@@ -1221,7 +1401,7 @@ pub(crate) fn append_link_response(
                 lit("link-collect"),
                 input("workspace", ""),
                 text_input("logical-output"),
-                output(output_name, ""),
+                output(spec.output_name, ""),
                 output("generated-tmp", ""),
             ],
             environment: BTreeMap::new(),
@@ -1238,8 +1418,70 @@ pub(crate) fn append_link_response(
     });
     program
         .exports
-        .insert(format!("{id}.generated-tmp"), product(&program.stage_id, &finish, "generated-tmp"));
-    Ok(product(&program.stage_id, &finish, output_name))
+        .insert(format!("{}.generated-tmp", spec.id), product(&program.stage_id, &finish, "generated-tmp"));
+    product(&program.stage_id, &finish, spec.output_name)
+}
+
+/// Interpret the untouched compiler command through its original target wrapper.
+pub(crate) fn append_link_response(
+    program: &mut SourceRecipe,
+    params: LinkResponseRequest<'_>,
+) -> Result<ArtifactRef, RunError> {
+    for reference in [
+        &params.link_work,
+        &params.native_runtime,
+        &params.native_controller,
+        &params.native_helper,
+    ] {
+        produced(reference)?;
+    }
+    relative(params.id, false)?;
+    relative(params.output_name, false)?;
+    relative(params.logical_output, false)?;
+    let cwd = params
+        .native_cwd
+        .ok_or_else(|| error("original compiler native command lacks an authenticated source cwd"))?;
+    let package = params
+        .inputs
+        .get("package")
+        .ok_or_else(|| error("native linker lacks its original target wrapper package"))?
+        .clone();
+    let disk = params.request.proof.resource_bounds.disk_bytes_max;
+    let captured = captured_tmp(program, params.id, params.generated, disk)?;
+    let prior = ensure_seeded_tmp(program, params.id, &params.native_helper, captured);
+    let logical_data = source_data(program, &format!("{}.logical-output", params.id), params.logical_output.into());
+    let prepare = append_link_prepare_step(program, LinkPrepareSpec {
+        id: params.id,
+        inputs: &params.inputs,
+        native_helper: params.native_helper.clone(),
+        package,
+        link_work: params.link_work,
+        prior,
+        logical_data: logical_data.clone(),
+        cwd,
+        disk,
+    })?;
+    let workspace = append_link_native_script(program, LinkNativeScriptSpec {
+        request: params.request,
+        id: params.id,
+        prepare: &prepare,
+        logical_output: params.logical_output,
+        inputs: params.inputs,
+        readonly_input_roots: params.readonly_input_roots,
+        native_runtime: params.native_runtime,
+        runtime_mounts: params.runtime_mounts,
+        native_controller: params.native_controller,
+        commands_max: params.commands_max,
+    })?;
+    Ok(append_link_collect_step(program, LinkCollectSpec {
+        id: params.id,
+        output_name: params.output_name,
+        output_kind: params.output_kind,
+        native_helper: params.native_helper,
+        workspace,
+        logical_data,
+        disk,
+    }))
 }
 
 #[cfg(test)]

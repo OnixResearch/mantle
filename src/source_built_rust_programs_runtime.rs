@@ -19,6 +19,7 @@ const STAGE: &str = "full-source-rust-provider";
 const LFS_SOURCE: &str = "cairn/rust/musl-lfs-compat.c";
 const ATOMIC_SOURCE: &str = "cairn/rust/mantle-libatomic-shim.c";
 const GCC_LIB: &str = "lib/gcc/x86_64-unknown-linux-musl/10.5.0";
+const MAX_RUNTIME_MEMBERS: usize = 64;
 fn error(text: impl Into<String>) -> RunError {
     RunError::Build(format!("Rust runtime source authoring: {}", text.into()))
 }
@@ -74,24 +75,25 @@ fn command_outputs(name: &str, kind: ArtifactKind) -> BTreeMap<String, RecipeOut
         }),
     ])
 }
-fn exec(
-    program: &mut SourceRecipe,
-    id: &str,
+struct ExecRequest<'a> {
+    id: &'a str,
     executable: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
+    inputs: BTreeMap<String, ArtifactRef>,
     arguments: Vec<RecipeWord>,
     kind: ArtifactKind,
-) -> ArtifactRef {
-    inputs.insert("executable".into(), executable);
+}
+fn exec(program: &mut SourceRecipe, req: ExecRequest<'_>) -> ArtifactRef {
+    let mut inputs = req.inputs;
+    inputs.insert("executable".into(), req.executable);
     program.steps.push(RecipeStep {
-        id: id.into(),
+        id: req.id.into(),
         inputs,
-        outputs: command_outputs("artifact", kind),
+        outputs: command_outputs("artifact", req.kind),
         operation: RecipeOperation::Exec {
             invocation_input: None,
             merge_stderr: false,
             executable_input: "executable".into(),
-            arguments,
+            arguments: req.arguments,
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
             cwd_input: None,
@@ -103,7 +105,7 @@ fn exec(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    product(id, "artifact")
+    product(req.id, "artifact")
 }
 fn raw_constant<'a>(source: &'a str, name: &str) -> Result<&'a str, RunError> {
     let anchor = format!("const {name}: &str = r#\"");
@@ -140,14 +142,13 @@ pub(crate) fn source_files(request: &AuthoringRequest<'_>) -> Result<BTreeMap<St
     ]))
 }
 
-pub(crate) fn append(
+fn select_sysroot_members(
     request: &AuthoringRequest<'_>,
     program: &mut SourceRecipe,
-    selector: ArtifactRef,
-) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
-    let mut members = BTreeMap::new();
+    selector: &ArtifactRef,
+    members: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     let sysroot = native(request, "native.sysroot")?;
-    let provider = native(request, "native.provider")?;
     for basename in [
         "crt1.o",
         "Scrt1.o",
@@ -157,49 +158,65 @@ pub(crate) fn append(
         "libgcc.a",
         "libgcc_eh.a",
     ] {
-        let selected = exec(
-            program,
-            &format!("rust-runtime.select-{basename}"),
-            selector.clone(),
-            BTreeMap::from([("tree".into(), sysroot.clone())]),
-            vec![
+        let selected = exec(program, ExecRequest {
+            id: &format!("rust-runtime.select-{basename}"),
+            executable: selector.clone(),
+            inputs: BTreeMap::from([("tree".into(), sysroot.clone())]),
+            arguments: vec![
                 lit("--select"),
                 input("tree", &format!("x86_64-linux-musl/lib/{basename}")),
                 output("artifact"),
             ],
-            if basename.ends_with(".a") {
+            kind: if basename.ends_with(".a") {
                 ArtifactKind::Archive
             } else {
                 ArtifactKind::Object
             },
-        );
+        });
+        if members.len() >= MAX_RUNTIME_MEMBERS {
+            return Err(error("runtime member limit exceeded"));
+        }
         members.insert(basename.to_string(), selected);
     }
-    members.insert("libunwind.a".into(), members["libgcc_eh.a"].clone());
-    members.insert("libgcc_s.a".into(), members["libgcc.a"].clone());
+    let libgcc_eh = members.get("libgcc_eh.a").cloned().ok_or_else(|| error("missing selected libgcc_eh.a"))?;
+    let libgcc = members.get("libgcc.a").cloned().ok_or_else(|| error("missing selected libgcc.a"))?;
+    members.insert("libunwind.a".into(), libgcc_eh);
+    members.insert("libgcc_s.a".into(), libgcc);
     members.insert("libc.so".into(), native(request, "native.loader")?);
     members.insert("libgcc_s.so.1".into(), native(request, "native.libgcc-s")?);
+    Ok(())
+}
+
+fn select_and_normalize_crt(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    selector: &ArtifactRef,
+    members: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let provider = native(request, "native.provider")?;
     for basename in ["crtbeginS.o", "crtendS.o"] {
-        let selected = exec(
-            program,
-            &format!("rust-runtime.select-{basename}"),
-            selector.clone(),
-            BTreeMap::from([("tree".into(), provider.clone())]),
-            vec![
+        let selected = exec(program, ExecRequest {
+            id: &format!("rust-runtime.select-{basename}"),
+            executable: selector.clone(),
+            inputs: BTreeMap::from([("tree".into(), provider.clone())]),
+            arguments: vec![
                 lit("--select"),
                 input("tree", &format!("{GCC_LIB}/{basename}")),
                 output("artifact"),
             ],
-            ArtifactKind::Object,
-        );
+            kind: ArtifactKind::Object,
+        });
+        if members.len() >= MAX_RUNTIME_MEMBERS {
+            return Err(error("runtime member limit exceeded"));
+        }
         members.insert(basename.into(), selected);
     }
-    let normalized = exec(
-        program,
-        "rust-runtime.normalize-crtbeginS",
-        native(request, "native.objcopy")?,
-        BTreeMap::from([("original".into(), members["crtbeginS.o"].clone())]),
-        vec![
+    let crtbegin = members.get("crtbeginS.o").cloned().ok_or_else(|| error("missing selected crtbeginS.o"))?;
+    let normalized = exec(program, ExecRequest {
+        id: "rust-runtime.normalize-crtbeginS",
+        executable: native(request, "native.objcopy")?,
+        inputs: BTreeMap::from([("original".into(), crtbegin)]),
+        arguments: vec![
             lit("--remove-section"),
             lit(".init_array"),
             lit("--remove-section"),
@@ -211,15 +228,23 @@ pub(crate) fn append(
             input("original", ""),
             output("artifact"),
         ],
-        ArtifactKind::Object,
-    );
+        kind: ArtifactKind::Object,
+    });
     members.insert("crtbeginS.o".into(), normalized);
-    for (id, path, basename, largefile) in [
+    Ok(())
+}
+
+fn compile_shim_objects(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    members: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    for (id, path, basename, is_largefile) in [
         ("lfs", LFS_SOURCE, "musl-lfs-compat.o", true),
         ("atomic", ATOMIC_SOURCE, "mantle-libatomic-shim.o", false),
     ] {
         let mut flags = vec![lit("-fPIC"), lit("-fno-asynchronous-unwind-tables")];
-        if largefile {
+        if is_largefile {
             flags.push(lit("-D_LARGEFILE64_SOURCE"));
         }
         let object = super::translation::append_c_object(
@@ -229,31 +254,19 @@ pub(crate) fn append(
             super::helper_source_ref(path),
             flags,
         )?;
+        if members.len() >= MAX_RUNTIME_MEMBERS {
+            return Err(error("runtime member limit exceeded"));
+        }
         members.insert(basename.into(), object);
     }
-    let object_tree_id = "rust-runtime.atomic-object-name";
-    program.steps.push(RecipeStep {
-        id: object_tree_id.into(),
-        inputs: BTreeMap::from([("object".into(), members["mantle-libatomic-shim.o"].clone())]),
-        outputs: BTreeMap::from([("tree".into(), spec(ArtifactKind::Tree))]),
-        operation: RecipeOperation::AssembleTree {
-            output: "tree".into(),
-            entries: BTreeMap::from([("mantle-libatomic-shim.o".into(), "object".into())]),
-        },
-    });
-    let archive_id = "rust-runtime.atomic-archive";
-    let archive = exec(
-        program,
-        archive_id,
-        native(request, "native.ar")?,
-        BTreeMap::from([("objects".into(), product(object_tree_id, "tree"))]),
-        vec![
-            lit("rcs"),
-            output("artifact"),
-            input("objects", "mantle-libatomic-shim.o"),
-        ],
-        ArtifactKind::Archive,
-    );
+    Ok(())
+}
+
+fn append_atomic_ranlib_step(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    archive: ArtifactRef,
+) -> Result<String, RunError> {
     // Original ranlib updates its archive in a separately writable seeded tree.
     let tree_id = "rust-runtime.atomic-before-ranlib";
     program.steps.push(RecipeStep {
@@ -294,19 +307,58 @@ pub(crate) fn append(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    let atomic = exec(
-        program,
-        "rust-runtime.select-libatomic",
-        selector,
-        BTreeMap::from([("tree".into(), product(ranlib_id, "tree"))]),
-        vec![lit("--select"), input("tree", "libatomic.a"), output("artifact")],
-        ArtifactKind::Archive,
-    );
-    members.insert("libatomic.a".into(), atomic);
+    Ok(ranlib_id.into())
+}
+
+fn append_libatomic_archive(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    selector: ArtifactRef,
+    atomic_object: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let object_tree_id = "rust-runtime.atomic-object-name";
+    program.steps.push(RecipeStep {
+        id: object_tree_id.into(),
+        inputs: BTreeMap::from([("object".into(), atomic_object)]),
+        outputs: BTreeMap::from([("tree".into(), spec(ArtifactKind::Tree))]),
+        operation: RecipeOperation::AssembleTree {
+            output: "tree".into(),
+            entries: BTreeMap::from([("mantle-libatomic-shim.o".into(), "object".into())]),
+        },
+    });
+    let archive_id = "rust-runtime.atomic-archive";
+    let archive = exec(program, ExecRequest {
+        id: archive_id,
+        executable: native(request, "native.ar")?,
+        inputs: BTreeMap::from([("objects".into(), product(object_tree_id, "tree"))]),
+        arguments: vec![
+            lit("rcs"),
+            output("artifact"),
+            input("objects", "mantle-libatomic-shim.o"),
+        ],
+        kind: ArtifactKind::Archive,
+    });
+    let ranlib_id = append_atomic_ranlib_step(request, program, archive)?;
+    Ok(exec(program, ExecRequest {
+        id: "rust-runtime.select-libatomic",
+        executable: selector,
+        inputs: BTreeMap::from([("tree".into(), product(&ranlib_id, "tree"))]),
+        arguments: vec![lit("--select"), input("tree", "libatomic.a"), output("artifact")],
+        kind: ArtifactKind::Archive,
+    }))
+}
+
+fn assemble_runtime_tree(
+    program: &mut SourceRecipe,
+    members: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     let mut inputs = BTreeMap::new();
     let mut entries = BTreeMap::new();
     for (ordinal, (basename, member)) in members.iter().enumerate() {
         let name = format!("member-{ordinal}");
+        if inputs.len() >= MAX_RUNTIME_MEMBERS || entries.len() >= MAX_RUNTIME_MEMBERS {
+            return Err(error("runtime tree member limit exceeded"));
+        }
         inputs.insert(name.clone(), member.clone());
         entries.insert(basename.clone(), name);
         program.exports.insert(format!("rust-runtime.member:{basename}"), member.clone());
@@ -323,5 +375,24 @@ pub(crate) fn append(
     let tree = product("rust-runtime.tree", "tree");
     program.exports.insert("rust-runtime".into(), tree.clone());
     members.insert("tree".into(), tree);
+    Ok(())
+}
+
+pub(crate) fn append(
+    request: &AuthoringRequest<'_>,
+    program: &mut SourceRecipe,
+    selector: ArtifactRef,
+) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    let mut members = BTreeMap::new();
+    select_sysroot_members(request, program, &selector, &mut members)?;
+    select_and_normalize_crt(request, program, &selector, &mut members)?;
+    compile_shim_objects(request, program, &mut members)?;
+    let atomic_object = members
+        .get("mantle-libatomic-shim.o")
+        .cloned()
+        .ok_or_else(|| error("missing compiled mantle-libatomic-shim.o"))?;
+    let atomic = append_libatomic_archive(request, program, selector, atomic_object)?;
+    members.insert("libatomic.a".into(), atomic);
+    assemble_runtime_tree(program, &mut members)?;
     Ok(members)
 }

@@ -45,7 +45,23 @@ struct StoreCommandPlan {
     selection: Option<StorePlan>,
 }
 
-fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, RunError> {
+fn store_leaf_for_archive(action: &crate::StoreArchiveAction) -> StoreLeaf {
+    match action {
+        crate::StoreArchiveAction::Export { to, .. } => StoreLeaf::ArchiveExport {
+            stdio: is_stdio_path(to),
+        },
+        crate::StoreArchiveAction::Import { format, from, .. } => StoreLeaf::ArchiveImport {
+            nario: *format == crate::StoreArchiveFormat::NarioV2,
+            stdio: is_stdio_path(from),
+        },
+        crate::StoreArchiveAction::List { format, from } => StoreLeaf::ArchiveList {
+            nario: *format == crate::StoreArchiveFormat::NarioV2,
+            stdio: is_stdio_path(from),
+        },
+    }
+}
+
+fn store_leaf_for_action(action: &crate::StoreAction) -> Result<StoreLeaf, RunError> {
     use crate::StoreAction as Action;
     let leaf = match action {
         Action::List => StoreLeaf::List,
@@ -84,19 +100,7 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
             crate::StoreCompositionAction::Plan { .. } => StoreLeaf::CompositionPlan,
             crate::StoreCompositionAction::Realize { .. } => StoreLeaf::CompositionRealize,
         },
-        Action::Archive { action } => match action {
-            crate::StoreArchiveAction::Export { to, .. } => StoreLeaf::ArchiveExport {
-                stdio: is_stdio_path(to),
-            },
-            crate::StoreArchiveAction::Import { format, from, .. } => StoreLeaf::ArchiveImport {
-                nario: *format == crate::StoreArchiveFormat::NarioV2,
-                stdio: is_stdio_path(from),
-            },
-            crate::StoreArchiveAction::List { format, from } => StoreLeaf::ArchiveList {
-                nario: *format == crate::StoreArchiveFormat::NarioV2,
-                stdio: is_stdio_path(from),
-            },
-        },
+        Action::Archive { action } => store_leaf_for_archive(action),
         Action::Delta {
             action: crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. },
         } => StoreLeaf::Pull {
@@ -116,11 +120,36 @@ fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, R
             return Err(RunError::Internal("store delta does not require a store handle plan".to_string()));
         }
     };
-    let selection = match leaf {
+    Ok(leaf)
+}
+
+fn selection_plan_for_leaf(leaf: StoreLeaf) -> Option<StorePlan> {
+    match leaf {
         StoreLeaf::Push => Some(StorePlan::new(StoreLeaf::PushSelection)),
         StoreLeaf::ArchiveExport { .. } => Some(StorePlan::new(StoreLeaf::ArchiveSelection)),
-        _ => None,
-    };
+        StoreLeaf::List
+        | StoreLeaf::Info
+        | StoreLeaf::Roots { .. }
+        | StoreLeaf::Usage
+        | StoreLeaf::Pin
+        | StoreLeaf::Unpin
+        | StoreLeaf::Gc { .. }
+        | StoreLeaf::Verify
+        | StoreLeaf::Repair { .. }
+        | StoreLeaf::Sign
+        | StoreLeaf::PushSelection
+        | StoreLeaf::Pull { .. }
+        | StoreLeaf::CompositionPlan
+        | StoreLeaf::CompositionRealize
+        | StoreLeaf::ArchiveSelection
+        | StoreLeaf::ArchiveImport { .. }
+        | StoreLeaf::ArchiveList { .. } => None,
+    }
+}
+
+fn plan_store_command(action: &crate::StoreAction) -> Result<StoreCommandPlan, RunError> {
+    let leaf = store_leaf_for_action(action)?;
+    let selection = selection_plan_for_leaf(leaf);
     Ok(StoreCommandPlan {
         operation: StorePlan::new(leaf),
         selection,
@@ -159,41 +188,11 @@ fn classify_store_result(plan: StorePlan, facts: StoreFacts) -> Result<(), RunEr
         .map_err(|error| RunError::Internal(format!("store {:?} observations were inconsistent: {error:?}", plan.leaf)))
 }
 
-pub fn cmd_store(
+fn try_run_sync_verify_action(
     action: crate::StoreAction,
     output_dir: &Path,
-    state_dir: &Path,
-    backend: crunch_store::StoreBackend,
-    store_dir: &str,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
     is_json_output: bool,
-) -> Result<(), RunError> {
-    crate::command_input::admit_store_action_or_block(&action)?;
-    if let crate::StoreAction::Delta { action } = &action
-        && !matches!(
-            action,
-            crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
-                | crate::store_delta_cmd::StoreDeltaAction::Sync {
-                    basis_from_store: true,
-                    ..
-                }
-                | crate::store_delta_cmd::StoreDeltaAction::Serve {
-                    from_catalog: Some(_),
-                    ..
-                }
-        )
-    {
-        return crate::store_delta_cmd::run(action.clone(), is_json_output);
-    }
-    if let crate::StoreAction::PublishUserStore {
-        paths,
-        cache_dir,
-        signing_key,
-    } = action
-    {
-        return cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json_output);
-    }
+) -> Result<Option<crate::StoreAction>, RunError> {
     if let crate::StoreAction::VerifyTcb {
         ca_dir,
         expected_manifest_blake3,
@@ -203,7 +202,7 @@ pub fn cmd_store(
         repo_rev,
     } = action
     {
-        return cmd_store_verify_tcb_sync(
+        cmd_store_verify_tcb_sync(
             &ca_dir,
             expected_manifest_blake3.as_deref(),
             VerifyReceiptEmitRequest {
@@ -213,7 +212,8 @@ pub fn cmd_store(
                 repo_rev: repo_rev.as_deref(),
             },
             is_json_output,
-        );
+        )?;
+        return Ok(None);
     }
     if let crate::StoreAction::VerifyGuestImage {
         manifest,
@@ -225,7 +225,7 @@ pub fn cmd_store(
     } = action
     {
         let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), output_dir);
-        return cmd_store_verify_guest_image_sync(
+        cmd_store_verify_guest_image_sync(
             &manifest,
             effective_store_root,
             VerifyReceiptEmitRequest {
@@ -235,8 +235,61 @@ pub fn cmd_store(
                 repo_rev: repo_rev.as_deref(),
             },
             is_json_output,
-        );
+        )?;
+        return Ok(None);
     }
+    Ok(Some(action))
+}
+
+fn try_run_sync_store_action(
+    action: crate::StoreAction,
+    output_dir: &Path,
+    is_json_output: bool,
+) -> Result<Option<crate::StoreAction>, RunError> {
+    if let crate::StoreAction::Delta {
+        action: ref delta_action,
+    } = action
+        && !matches!(
+            delta_action,
+            crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+                | crate::store_delta_cmd::StoreDeltaAction::Sync {
+                    basis_from_store: true,
+                    ..
+                }
+                | crate::store_delta_cmd::StoreDeltaAction::Serve {
+                    from_catalog: Some(_),
+                    ..
+                }
+        )
+    {
+        crate::store_delta_cmd::run(delta_action.clone(), is_json_output)?;
+        return Ok(None);
+    }
+    if let crate::StoreAction::PublishUserStore {
+        paths,
+        cache_dir,
+        signing_key,
+    } = action
+    {
+        cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json_output)?;
+        return Ok(None);
+    }
+    try_run_sync_verify_action(action, output_dir, is_json_output)
+}
+
+pub fn cmd_store(
+    action: crate::StoreAction,
+    paths: (&Path, &Path, &[PathBuf]),
+    store_backend: (crunch_store::StoreBackend, &str),
+    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    let (output_dir, state_dir, base_state_dirs) = paths;
+    let (backend, store_dir) = store_backend;
+    crate::command_input::admit_store_action_or_block(&action)?;
+    let Some(action) = try_run_sync_store_action(action, output_dir, is_json_output)? else {
+        return Ok(());
+    };
     let plan = plan_store_command(&action)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
     rt.block_on(async {
@@ -358,16 +411,8 @@ async fn cmd_store_mutation_or_transfer(
     context: StoreCommandContext<'_>,
 ) -> Result<(), RunError> {
     match action {
-        crate::StoreAction::Pin { path, owner, reason } => {
-            let _guard = store_mutation_guard(context, "store-pin")?;
-            let store = open_store_under_guard(context, &_guard).await?;
-            cmd_store_pin(&store, context.plan.operation, &path, &owner, &reason).await
-        }
-        crate::StoreAction::Unpin { path, owner, reason } => {
-            let _guard = store_mutation_guard(context, "store-unpin")?;
-            let store = open_store_under_guard(context, &_guard).await?;
-            cmd_store_unpin(&store, context.plan.operation, &path, &owner, reason.as_deref()).await
-        }
+        crate::StoreAction::Pin { .. } => dispatch_store_pin_action(action, context).await,
+        crate::StoreAction::Unpin { .. } => dispatch_store_unpin_action(action, context).await,
         crate::StoreAction::Gc {
             execute,
             plan_id,
@@ -376,227 +421,17 @@ async fn cmd_store_mutation_or_transfer(
             debug_assert!(!legacy_dry_run || !execute);
             cmd_store_gc_action(context, execute, plan_id.as_deref()).await
         }
-        crate::StoreAction::Verify {
-            path,
-            signing_key,
-            trusted_public_keys,
-            trust_unsigned,
-        } => {
-            cmd_store_verify_action(context, StoreVerifyAction {
-                path_filter: path,
-                signing_key_path: signing_key,
-                trusted_public_keys,
-                is_trust_unsigned: trust_unsigned,
-            })
-            .await
-        }
-        crate::StoreAction::Sign { path, all, signing_key } => {
-            let _guard = store_mutation_guard(context, "store-sign")?;
-            let mut store = open_store_under_guard(context, &_guard).await?;
-            let admin = store.store_admin();
-            cmd_store_sign(
-                &admin,
-                context.plan.operation,
-                path.as_deref(),
-                all,
-                signing_key.as_deref(),
-                context.state_dir,
-            )
-            .await
-        }
-        crate::StoreAction::RepairFinalNar {
-            path,
-            execute,
-            signing_key,
-        } => {
-            if !context.backend.profile().core.contains(&"store-repair-final-nar") {
-                return Err(RunError::Build(format!("{}-repair-final-nar-unsupported", context.backend.as_str())));
-            }
-            let _guard = store_mutation_guard(context, "store-repair-final-nar")?;
-            let store = open_store_under_guard(context, &_guard).await?;
-            cmd_store_repair_final_nar(
-                &store,
-                context.plan.operation,
-                &path,
-                execute,
-                signing_key.as_deref(),
-                context.state_dir,
-                context.is_json_output,
-            )
-            .await
-        }
-        crate::StoreAction::Push {
-            to,
-            all,
-            trust_unsigned,
-            compression,
-            bearer_token,
-            signing_key,
-            emit_listings,
-            force,
-            paths,
-        } => {
-            cmd_store_push_action(context, StorePushAction {
-                destination: to,
-                is_all: all,
-                is_trust_unsigned: trust_unsigned,
-                compression,
-                bearer_token,
-                signing_key,
-                emit_listings,
-                force,
-                paths,
-            })
-            .await
-        }
-        crate::StoreAction::Pull {
-            from,
-            all,
-            closure,
-            trust_unsigned,
-            trusted_public_keys,
-            netrc,
-            bearer_token,
-            foreign_realization_receipt,
-            paths,
-        } => {
-            cmd_store_pull_action(context, StorePullAction {
-                source_urls: from,
-                is_all: all,
-                is_closure: closure,
-                is_trust_unsigned: trust_unsigned,
-                trusted_public_keys,
-                netrc,
-                bearer_tokens: bearer_token,
-                foreign_realization_receipt,
-                paths,
-            })
-            .await
-        }
-        crate::StoreAction::ServeNixCache {
-            bind,
-            priority,
-            compression,
-            signing_key,
-            allow_upload,
-            upload_bearer_token,
-            log_dir,
-            realisations_dir,
-        } => {
-            cmd_store_serve_nix_cache_action(context, StoreServeNixCacheAction {
-                bind,
-                priority,
-                compression,
-                signing_key,
-                allow_upload,
-                upload_bearer_token,
-                log_dir,
-                realisations_dir,
-            })
-            .await
-        }
-        crate::StoreAction::ServeGrpc {
-            bind,
-            host_store,
-            substituters,
-            trusted_public_keys,
-            trusted,
-            build_logs_dir,
-            emit_systemd_user,
-            quorum_threshold,
-            quorum_peers,
-            offload_mode,
-            peer_timeout_secs,
-        } => {
-            cmd_store_serve_grpc_action(context, StoreServeGrpcAction {
-                bind,
-                host_store,
-                substituters,
-                trusted_public_keys,
-                trusted,
-                build_logs_dir,
-                emit_systemd_user,
-                quorum_threshold,
-                quorum_peers,
-                offload_mode: offload_mode.into_mesh_offload_mode(),
-                peer_timeout_secs,
-            })
-            .await
-        }
-        crate::StoreAction::ServeNixDaemon {
-            socket,
-            host_store,
-            substituters,
-            trusted_public_keys,
-            trusted,
-            build_logs_dir,
-            quorum_threshold,
-            quorum_peers,
-            offload_mode,
-            peer_timeout_secs,
-        } => {
-            cmd_store_serve_nix_daemon_action(context, StoreServeNixDaemonAction {
-                socket,
-                host_store,
-                substituters,
-                trusted_public_keys,
-                trusted,
-                build_logs_dir,
-                quorum_threshold,
-                quorum_peers,
-                offload_mode: offload_mode.into_mesh_offload_mode(),
-                peer_timeout_secs,
-            })
-            .await
-        }
-        crate::StoreAction::LazyHydrate {
-            store_paths,
-            substituters,
-            trusted_public_keys,
-            mount_plan,
-        } => {
-            cmd_store_lazy_hydrate_action(context, StoreLazyHydrateAction {
-                store_paths,
-                substituters,
-                trusted_public_keys,
-                mount_plan,
-            })
-            .await
-        }
-        crate::StoreAction::LazyMount {
-            mountpoint,
-            store_paths,
-            substituters,
-            trusted_public_keys,
-            threads,
-            prefetch_background,
-        } => {
-            cmd_store_lazy_mount_action(context, StoreLazyMountAction {
-                mountpoint,
-                store_paths,
-                substituters,
-                trusted_public_keys,
-                threads,
-                prefetch_background,
-            })
-            .await
-        }
-        crate::StoreAction::OmnibinMount {
-            mountpoint,
-            index,
-            mantle_bin,
-            store_prefix,
-            threads,
-        } => {
-            cmd_store_omnibin_mount_action(context, StoreOmnibinMountAction {
-                mountpoint,
-                index,
-                mantle_bin,
-                store_prefix,
-                threads,
-            })
-            .await
-        }
+        crate::StoreAction::Verify { .. } => dispatch_store_verify_action(action, context).await,
+        crate::StoreAction::Sign { .. } => dispatch_store_sign_action(action, context).await,
+        crate::StoreAction::RepairFinalNar { .. } => dispatch_store_repair_final_nar_action(action, context).await,
+        crate::StoreAction::Push { .. } => dispatch_store_push_action(action, context).await,
+        crate::StoreAction::Pull { .. } => dispatch_store_pull_action(action, context).await,
+        crate::StoreAction::ServeNixCache { .. } => dispatch_store_serve_nix_cache_action(action, context).await,
+        crate::StoreAction::ServeGrpc { .. } => dispatch_store_serve_grpc_action(action, context).await,
+        crate::StoreAction::ServeNixDaemon { .. } => dispatch_store_serve_nix_daemon_action(action, context).await,
+        crate::StoreAction::LazyHydrate { .. } => dispatch_store_lazy_hydrate_action(action, context).await,
+        crate::StoreAction::LazyMount { .. } => dispatch_store_lazy_mount_action(action, context).await,
+        crate::StoreAction::OmnibinMount { .. } => dispatch_store_omnibin_mount_action(action, context).await,
         crate::StoreAction::SandboxHash {
             sandbox_mode,
             network_mode,
@@ -613,158 +448,16 @@ async fn cmd_store_mutation_or_transfer(
             payload_file,
         } => cmd_store_elf_stamp_provenance_action(context, &elf_path, payload.as_deref(), payload_file.as_deref()),
         crate::StoreAction::ElfReadProvenance { elf_path } => cmd_store_elf_read_provenance_action(context, &elf_path),
-        crate::StoreAction::AddPath {
-            name,
-            export,
-            assert_static_elf64,
-            verify_elf_arch,
-            stamp_provenance,
-            path,
-        } => {
-            cmd_store_add_path_action(context, StoreAddPathOptions {
-                explicit_name: name.as_deref(),
-                export,
-                assert_static_elf64,
-                verify_elf_arch,
-                stamp_provenance,
-                source_path: &path,
-            })
-            .await
-        }
+        crate::StoreAction::AddPath { .. } => dispatch_store_add_path_action(action, context).await,
         crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
-        crate::StoreAction::Relocate {
-            source_path,
-            dest_store,
-            stamp_hw_kind,
-            hw_digest,
-            signing_key_file,
-            preserve_basename,
-            adopt,
-        } => {
-            cmd_store_relocate_async(StoreRelocateCliRequest {
-                source_path: &source_path,
-                dest_store: &dest_store,
-                stamp_hw_kind: stamp_hw_kind.as_deref(),
-                hw_digest: hw_digest.as_deref(),
-                signing_key_file: signing_key_file.as_deref(),
-                preserve_basename,
-                adopt_state_dir: adopt.then_some(context.state_dir),
-                backend: context.backend,
-                base_state_dirs: context.base_state_dirs,
-                source_admission: context.source_admission,
-                is_json_output: context.is_json_output,
-            })
-            .await
-        }
-        crate::StoreAction::GraduateClosure {
-            root_paths,
-            dest_store,
-            source_stores,
-            stamp_hw_kind,
-            hw_digest,
-            signing_key_file,
-            allowlist_out,
-            jobs,
-            max_entries,
-            max_allowlist_digests,
-            adopt,
-        } => {
-            cmd_store_graduate_closure_async(StoreGraduateClosureCliRequest {
-                root_paths: &root_paths,
-                dest_store: &dest_store,
-                source_stores: &source_stores,
-                stamp_hw_kind: stamp_hw_kind.as_deref(),
-                hw_digest: hw_digest.as_deref(),
-                signing_key_file: signing_key_file.as_deref(),
-                allowlist_out: allowlist_out.as_deref(),
-                max_jobs: jobs.unwrap_or_else(crate::closure_graduate::default_worker_jobs),
-                max_entries,
-                max_allowlist_digests,
-                adopt_state_dir: adopt.then_some(context.state_dir),
-                backend: context.backend,
-                base_state_dirs: context.base_state_dirs,
-                source_admission: context.source_admission,
-                is_json_output: context.is_json_output,
-            })
-            .await
-        }
-        crate::StoreAction::VerifyTcb {
-            ca_dir,
-            expected_manifest_blake3,
-            emit_rising_tide_receipt,
-            provenance_class,
-            host,
-            repo_rev,
-        } => cmd_store_verify_tcb_sync(
-            &ca_dir,
-            expected_manifest_blake3.as_deref(),
-            VerifyReceiptEmitRequest {
-                path: emit_rising_tide_receipt.as_deref(),
-                provenance_class: provenance_class.as_deref(),
-                host: host.as_deref(),
-                repo_rev: repo_rev.as_deref(),
-            },
-            context.is_json_output,
-        ),
-        crate::StoreAction::VerifyGuestImage {
-            manifest,
-            store_root,
-            emit_rising_tide_receipt,
-            provenance_class,
-            host,
-            repo_rev,
-        } => {
-            let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), context.output_dir);
-            cmd_store_verify_guest_image_sync(
-                &manifest,
-                effective_store_root,
-                VerifyReceiptEmitRequest {
-                    path: emit_rising_tide_receipt.as_deref(),
-                    provenance_class: provenance_class.as_deref(),
-                    host: host.as_deref(),
-                    repo_rev: repo_rev.as_deref(),
-                },
-                context.is_json_output,
-            )
-        }
-        crate::StoreAction::PublishUserStore {
-            paths,
-            cache_dir,
-            signing_key,
-        } => {
-            let is_json = context.is_json_output;
-            tokio::task::spawn_blocking(move || {
-                cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json)
-            })
-            .await
-            .map_err(|err| RunError::Internal(format!("publish-user-store task failed: {err}")))?
-        }
+        crate::StoreAction::Relocate { .. } => dispatch_store_relocate_action(action, context).await,
+        crate::StoreAction::GraduateClosure { .. } => dispatch_store_graduate_closure_action(action, context).await,
+        crate::StoreAction::VerifyTcb { .. } => dispatch_store_verify_tcb_action(action, context),
+        crate::StoreAction::VerifyGuestImage { .. } => dispatch_store_verify_guest_image_action(action, context),
+        crate::StoreAction::PublishUserStore { .. } => dispatch_store_publish_user_store_action(action, context).await,
         crate::StoreAction::Archive { action } => cmd_store_archive(action, context).await,
         crate::StoreAction::Composition { action } => cmd_store_composition(action, context).await,
-        crate::StoreAction::Delta { action } => {
-            let store_target = matches!(
-                &action,
-                crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
-                    | crate::store_delta_cmd::StoreDeltaAction::Sync {
-                        basis_from_store: true,
-                        ..
-                    }
-                    | crate::store_delta_cmd::StoreDeltaAction::Serve {
-                        from_catalog: Some(_),
-                        ..
-                    }
-            )
-            .then(|| crate::store_delta_cmd::StoreImportTarget {
-                output_dir: context.output_dir.to_path_buf(),
-                state_dir: context.state_dir.to_path_buf(),
-                backend: context.backend,
-                store_dir: context.store_dir.to_string(),
-                base_state_dirs: context.base_state_dirs.to_vec(),
-                source_admission: context.source_admission.cloned(),
-            });
-            crate::store_delta_cmd::run_async_with_store_target(action, store_target.as_ref(), context.is_json_output)
-                .await
-        }
+        crate::StoreAction::Delta { action } => dispatch_store_delta_action(action, context).await,
         crate::StoreAction::List
         | crate::StoreAction::Info { .. }
         | crate::StoreAction::Roots { .. }
@@ -772,6 +465,538 @@ async fn cmd_store_mutation_or_transfer(
             Err(RunError::Internal("mutation dispatcher received a read-only store action".to_string()))
         }
     }
+}
+
+async fn dispatch_store_pin_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Pin { path, owner, reason } = action else {
+        return Err(RunError::Internal("expected store pin action".to_string()));
+    };
+    let _guard = store_mutation_guard(context, "store-pin")?;
+    let store = open_store_under_guard(context, &_guard).await?;
+    cmd_store_pin(&store, context.plan.operation, &path, &owner, &reason).await
+}
+
+async fn dispatch_store_unpin_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Unpin { path, owner, reason } = action else {
+        return Err(RunError::Internal("expected store unpin action".to_string()));
+    };
+    let _guard = store_mutation_guard(context, "store-unpin")?;
+    let store = open_store_under_guard(context, &_guard).await?;
+    cmd_store_unpin(&store, context.plan.operation, &path, &owner, reason.as_deref()).await
+}
+
+async fn dispatch_store_verify_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Verify {
+        path,
+        signing_key,
+        trusted_public_keys,
+        trust_unsigned,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store verify action".to_string()));
+    };
+    cmd_store_verify_action(context, StoreVerifyAction {
+        path_filter: path,
+        signing_key_path: signing_key,
+        trusted_public_keys,
+        is_trust_unsigned: trust_unsigned,
+    })
+    .await
+}
+
+async fn dispatch_store_sign_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Sign { path, all, signing_key } = action else {
+        return Err(RunError::Internal("expected store sign action".to_string()));
+    };
+    let _guard = store_mutation_guard(context, "store-sign")?;
+    let mut store = open_store_under_guard(context, &_guard).await?;
+    let admin = store.store_admin();
+    cmd_store_sign(&admin, StoreSignRequest {
+        plan: context.plan.operation,
+        path_filter: path.as_deref(),
+        is_sign_all: all,
+        signing_key_path: signing_key.as_deref(),
+        state_dir: context.state_dir,
+    })
+    .await
+}
+
+async fn dispatch_store_repair_final_nar_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::RepairFinalNar {
+        path,
+        execute,
+        signing_key,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store repair-final-nar action".to_string()));
+    };
+    if !context.backend.profile().core.contains(&"store-repair-final-nar") {
+        return Err(RunError::Build(format!("{}-repair-final-nar-unsupported", context.backend.as_str())));
+    }
+    let _guard = store_mutation_guard(context, "store-repair-final-nar")?;
+    let store = open_store_under_guard(context, &_guard).await?;
+    cmd_store_repair_final_nar(&store, StoreRepairFinalNarRequest {
+        plan: context.plan.operation,
+        logical_store_path: &path,
+        is_execute: execute,
+        signing_key_path: signing_key.as_deref(),
+        state_dir: context.state_dir,
+        is_json_output: context.is_json_output,
+    })
+    .await
+}
+
+async fn dispatch_store_push_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Push {
+        to,
+        all,
+        trust_unsigned,
+        compression,
+        bearer_token,
+        signing_key,
+        emit_listings,
+        force,
+        paths,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store push action".to_string()));
+    };
+    cmd_store_push_action(context, StorePushAction {
+        destination: to,
+        is_all: all,
+        is_trust_unsigned: trust_unsigned,
+        compression,
+        bearer_token,
+        signing_key,
+        emit_listings,
+        force,
+        paths,
+    })
+    .await
+}
+
+async fn dispatch_store_pull_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Pull {
+        from,
+        all,
+        closure,
+        trust_unsigned,
+        trusted_public_keys,
+        netrc,
+        bearer_token,
+        foreign_realization_receipt,
+        paths,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store pull action".to_string()));
+    };
+    cmd_store_pull_action(context, StorePullAction {
+        source_urls: from,
+        is_all: all,
+        is_closure: closure,
+        is_trust_unsigned: trust_unsigned,
+        trusted_public_keys,
+        netrc,
+        bearer_tokens: bearer_token,
+        foreign_realization_receipt,
+        paths,
+    })
+    .await
+}
+
+async fn dispatch_store_serve_nix_cache_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::ServeNixCache {
+        bind,
+        priority,
+        compression,
+        signing_key,
+        allow_upload,
+        upload_bearer_token,
+        log_dir,
+        realisations_dir,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store serve-nix-cache action".to_string()));
+    };
+    cmd_store_serve_nix_cache_action(context, StoreServeNixCacheAction {
+        bind,
+        priority,
+        compression,
+        signing_key,
+        allow_upload,
+        upload_bearer_token,
+        log_dir,
+        realisations_dir,
+    })
+    .await
+}
+
+async fn dispatch_store_serve_grpc_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::ServeGrpc {
+        bind,
+        host_store,
+        substituters,
+        trusted_public_keys,
+        trusted,
+        build_logs_dir,
+        emit_systemd_user,
+        quorum_threshold,
+        quorum_peers,
+        offload_mode,
+        peer_timeout_secs,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store serve-grpc action".to_string()));
+    };
+    cmd_store_serve_grpc_action(context, StoreServeGrpcAction {
+        bind,
+        host_store,
+        substituters,
+        trusted_public_keys,
+        trusted,
+        build_logs_dir,
+        emit_systemd_user,
+        quorum_threshold,
+        quorum_peers,
+        offload_mode: offload_mode.into_mesh_offload_mode(),
+        peer_timeout_secs,
+    })
+    .await
+}
+
+async fn dispatch_store_serve_nix_daemon_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::ServeNixDaemon {
+        socket,
+        host_store,
+        substituters,
+        trusted_public_keys,
+        trusted,
+        build_logs_dir,
+        quorum_threshold,
+        quorum_peers,
+        offload_mode,
+        peer_timeout_secs,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store serve-nix-daemon action".to_string()));
+    };
+    cmd_store_serve_nix_daemon_action(context, StoreServeNixDaemonAction {
+        socket,
+        host_store,
+        substituters,
+        trusted_public_keys,
+        trusted,
+        build_logs_dir,
+        quorum_threshold,
+        quorum_peers,
+        offload_mode: offload_mode.into_mesh_offload_mode(),
+        peer_timeout_secs,
+    })
+    .await
+}
+
+async fn dispatch_store_lazy_hydrate_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::LazyHydrate {
+        store_paths,
+        substituters,
+        trusted_public_keys,
+        mount_plan,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store lazy-hydrate action".to_string()));
+    };
+    cmd_store_lazy_hydrate_action(context, StoreLazyHydrateAction {
+        store_paths,
+        substituters,
+        trusted_public_keys,
+        mount_plan,
+    })
+    .await
+}
+
+async fn dispatch_store_lazy_mount_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::LazyMount {
+        mountpoint,
+        store_paths,
+        substituters,
+        trusted_public_keys,
+        threads,
+        prefetch_background,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store lazy-mount action".to_string()));
+    };
+    cmd_store_lazy_mount_action(context, StoreLazyMountAction {
+        mountpoint,
+        store_paths,
+        substituters,
+        trusted_public_keys,
+        threads,
+        prefetch_background,
+    })
+    .await
+}
+
+async fn dispatch_store_omnibin_mount_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::OmnibinMount {
+        mountpoint,
+        index,
+        mantle_bin,
+        store_prefix,
+        threads,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store omnibin-mount action".to_string()));
+    };
+    cmd_store_omnibin_mount_action(context, StoreOmnibinMountAction {
+        mountpoint,
+        index,
+        mantle_bin,
+        store_prefix,
+        threads,
+    })
+    .await
+}
+
+async fn dispatch_store_add_path_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::AddPath {
+        name,
+        export,
+        assert_static_elf64,
+        verify_elf_arch,
+        stamp_provenance,
+        path,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store add-path action".to_string()));
+    };
+    cmd_store_add_path_action(context, StoreAddPathOptions {
+        explicit_name: name.as_deref(),
+        export,
+        assert_static_elf64,
+        verify_elf_arch,
+        stamp_provenance,
+        source_path: &path,
+    })
+    .await
+}
+
+async fn dispatch_store_relocate_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::Relocate {
+        source_path,
+        dest_store,
+        stamp_hw_kind,
+        hw_digest,
+        signing_key_file,
+        preserve_basename,
+        adopt,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store relocate action".to_string()));
+    };
+    cmd_store_relocate_async(StoreRelocateCliRequest {
+        source_path: &source_path,
+        dest_store: &dest_store,
+        stamp_hw_kind: stamp_hw_kind.as_deref(),
+        hw_digest: hw_digest.as_deref(),
+        signing_key_file: signing_key_file.as_deref(),
+        preserve_basename,
+        adopt_state_dir: adopt.then_some(context.state_dir),
+        backend: context.backend,
+        base_state_dirs: context.base_state_dirs,
+        source_admission: context.source_admission,
+        is_json_output: context.is_json_output,
+    })
+    .await
+}
+
+async fn dispatch_store_graduate_closure_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::GraduateClosure {
+        root_paths,
+        dest_store,
+        source_stores,
+        stamp_hw_kind,
+        hw_digest,
+        signing_key_file,
+        allowlist_out,
+        jobs,
+        max_entries,
+        max_allowlist_digests,
+        adopt,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store graduate-closure action".to_string()));
+    };
+    cmd_store_graduate_closure_async(StoreGraduateClosureCliRequest {
+        root_paths: &root_paths,
+        dest_store: &dest_store,
+        source_stores: &source_stores,
+        stamp_hw_kind: stamp_hw_kind.as_deref(),
+        hw_digest: hw_digest.as_deref(),
+        signing_key_file: signing_key_file.as_deref(),
+        allowlist_out: allowlist_out.as_deref(),
+        max_jobs: jobs.unwrap_or_else(crate::closure_graduate::default_worker_jobs),
+        max_entries,
+        max_allowlist_digests,
+        adopt_state_dir: adopt.then_some(context.state_dir),
+        backend: context.backend,
+        base_state_dirs: context.base_state_dirs,
+        source_admission: context.source_admission,
+        is_json_output: context.is_json_output,
+    })
+    .await
+}
+
+fn dispatch_store_verify_tcb_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::VerifyTcb {
+        ca_dir,
+        expected_manifest_blake3,
+        emit_rising_tide_receipt,
+        provenance_class,
+        host,
+        repo_rev,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store verify-tcb action".to_string()));
+    };
+    cmd_store_verify_tcb_sync(
+        &ca_dir,
+        expected_manifest_blake3.as_deref(),
+        VerifyReceiptEmitRequest {
+            path: emit_rising_tide_receipt.as_deref(),
+            provenance_class: provenance_class.as_deref(),
+            host: host.as_deref(),
+            repo_rev: repo_rev.as_deref(),
+        },
+        context.is_json_output,
+    )
+}
+
+fn dispatch_store_verify_guest_image_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::VerifyGuestImage {
+        manifest,
+        store_root,
+        emit_rising_tide_receipt,
+        provenance_class,
+        host,
+        repo_rev,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store verify-guest-image action".to_string()));
+    };
+    let effective_store_root = resolve_guest_image_store_root(store_root.as_deref(), context.output_dir);
+    cmd_store_verify_guest_image_sync(
+        &manifest,
+        effective_store_root,
+        VerifyReceiptEmitRequest {
+            path: emit_rising_tide_receipt.as_deref(),
+            provenance_class: provenance_class.as_deref(),
+            host: host.as_deref(),
+            repo_rev: repo_rev.as_deref(),
+        },
+        context.is_json_output,
+    )
+}
+
+async fn dispatch_store_publish_user_store_action(
+    action: crate::StoreAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let crate::StoreAction::PublishUserStore {
+        paths,
+        cache_dir,
+        signing_key,
+    } = action
+    else {
+        return Err(RunError::Internal("expected store publish-user-store action".to_string()));
+    };
+    let is_json = context.is_json_output;
+    tokio::task::spawn_blocking(move || {
+        cmd_store_publish_user_store_sync(&paths, &cache_dir, signing_key.as_deref(), is_json)
+    })
+    .await
+    .map_err(|err| RunError::Internal(format!("publish-user-store task failed: {err}")))?
+}
+
+async fn dispatch_store_delta_action(
+    action: crate::store_delta_cmd::StoreDeltaAction,
+    context: StoreCommandContext<'_>,
+) -> Result<(), RunError> {
+    let store_target = matches!(
+        &action,
+        crate::store_delta_cmd::StoreDeltaAction::Sync { import_store: true, .. }
+            | crate::store_delta_cmd::StoreDeltaAction::Sync {
+                basis_from_store: true,
+                ..
+            }
+            | crate::store_delta_cmd::StoreDeltaAction::Serve {
+                from_catalog: Some(_),
+                ..
+            }
+    )
+    .then(|| crate::store_delta_cmd::StoreImportTarget {
+        output_dir: context.output_dir.to_path_buf(),
+        state_dir: context.state_dir.to_path_buf(),
+        backend: context.backend,
+        store_dir: context.store_dir.to_string(),
+        base_state_dirs: context.base_state_dirs.to_vec(),
+        source_admission: context.source_admission.cloned(),
+    });
+    crate::store_delta_cmd::run_async_with_store_target(action, store_target.as_ref(), context.is_json_output).await
 }
 
 async fn cmd_store_gc_action(
@@ -805,14 +1030,13 @@ async fn cmd_store_gc_action(
         Some(store) => store,
         None => open_store(context).await?,
     };
-    cmd_store_gc(
-        &mut store,
-        context.plan.operation,
-        _guard.as_ref(),
-        rust_retention.as_ref(),
+    cmd_store_gc(&mut store, StoreGcRequest {
+        plan: context.plan.operation,
+        guard: _guard.as_ref(),
+        rust_retention: rust_retention.as_ref(),
         accepted_plan_id,
-        context.is_json_output,
-    )
+        is_json_output: context.is_json_output,
+    })
     .await
 }
 
@@ -1067,6 +1291,115 @@ fn build_cache_auth_config(
     Ok(auth)
 }
 
+fn default_http_closure_limits() -> crunch_store::HttpClosureLimits {
+    crunch_store::HttpClosureLimits {
+        max_members: crunch_store::MAX_HTTP_CLOSURE_MEMBERS,
+        max_references: crunch_store::MAX_HTTP_CLOSURE_REFERENCES,
+        max_depth: crunch_store::MAX_HTTP_CLOSURE_DEPTH,
+        max_narinfo_bytes: crunch_store::MAX_HTTP_CLOSURE_NARINFO_BYTES,
+        max_total_nar_bytes: crunch_store::MAX_HTTP_CLOSURE_TOTAL_NAR_BYTES,
+    }
+}
+
+fn print_extended_push_summary(summary: &crunch_store::PushSummary, is_json_output: bool) -> Result<(), RunError> {
+    for pushed in &summary.paths {
+        println!("PUSH {}", pushed.store_path);
+    }
+    if is_json_output {
+        let payload = serde_json::json!({
+            "uploaded": summary.uploaded,
+            "skipped_present": summary.skipped_present,
+            "skipped_unsigned": summary.skipped_unsigned,
+            "compressed_bytes": summary.compressed_bytes,
+            "nar_bytes": summary.nar_bytes,
+            "listings_emitted": summary.listings_emitted,
+            "realisations_emitted": summary.realisations_emitted,
+            "paths": summary.paths.iter().map(|p| serde_json::json!({
+                "store_path": p.store_path,
+                "nar_hash_hex": p.nar_hash_hex,
+                "nar_size": p.nar_size,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| RunError::Internal(format!("serializing push summary: {e}")))?
+        );
+    } else {
+        eprintln!(
+            "uploaded={} skipped_present={} skipped_unsigned={} compressed_bytes={} nar_bytes={} listings={}",
+            summary.uploaded,
+            summary.skipped_present,
+            summary.skipped_unsigned,
+            summary.compressed_bytes,
+            summary.nar_bytes,
+            summary.listings_emitted,
+        );
+    }
+    Ok(())
+}
+
+async fn execute_extended_or_remote_push(
+    store: &crunch_store::StoreHandle,
+    context: StoreCommandContext<'_>,
+    action: StorePushAction,
+    compression: crunch_store::PushCompression,
+    is_remote: bool,
+) -> Result<(), RunError> {
+    if action.paths.is_empty() && !action.is_all {
+        return Err(RunError::Internal("provide store paths or use --all".to_string()));
+    }
+    let selected = if action.is_all {
+        collect_all_pathinfos(store).await?
+    } else {
+        collect_matching_pathinfos(store, &action.paths).await?
+    };
+    if selected.is_empty() {
+        eprintln!("no matching paths found");
+        return Ok(());
+    }
+    let signing_key = if let Some(ref key_path) = action.signing_key {
+        Some(load_or_generate_signing_keypair(Some(key_path), context.state_dir, false)?.signing_key)
+    } else {
+        None
+    };
+    let s3_credentials = if action.destination.starts_with("s3://") {
+        crunch_store::cache_auth::S3Credentials::from_env().map(|c| crunch_store::S3Credentials {
+            access_key_id: c.access_key_id,
+            secret_access_key: c.secret_access_key,
+            session_token: c.session_token,
+        })
+    } else {
+        None
+    };
+    let http_options = crunch_store::HttpPushOptions {
+        trust_unsigned: action.is_trust_unsigned,
+        compression,
+        force: action.force,
+        emit_listings: action.emit_listings,
+        bearer_token: action.bearer_token,
+        s3_credentials,
+        signing_key,
+        realisations: Vec::new(),
+        priority: 40,
+    };
+    let summary = if is_remote {
+        crunch_store::push_paths_to_http_cache(store, &selected, &action.destination, &http_options)
+            .await
+            .map_err(|e| RunError::Internal(format!("push: {e}")))?
+    } else {
+        crunch_store::export_paths_to_cache_dir_with_options(
+            store,
+            &selected,
+            Path::new(&action.destination),
+            &http_options,
+        )
+        .await
+        .map_err(|e| RunError::Internal(format!("push: {e}")))?
+    };
+    print_extended_push_summary(&summary, context.is_json_output)
+}
+
 async fn cmd_store_push_action(context: StoreCommandContext<'_>, action: StorePushAction) -> Result<(), RunError> {
     let _guard = store_mutation_guard(context, "mantle store push")?;
     let store = open_store_under_guard(context, &_guard).await?;
@@ -1074,99 +1407,14 @@ async fn cmd_store_push_action(context: StoreCommandContext<'_>, action: StorePu
     let is_remote = action.destination.starts_with("http://")
         || action.destination.starts_with("https://")
         || action.destination.starts_with("s3://");
-    let use_extended_dir = !is_remote
+    let should_use_extended_dir = !is_remote
         && (compression != crunch_store::PushCompression::None
             || action.emit_listings
             || action.signing_key.is_some()
             || action.force);
 
-    if is_remote || use_extended_dir {
-        if action.paths.is_empty() && !action.is_all {
-            return Err(RunError::Internal("provide store paths or use --all".to_string()));
-        }
-        let selected = if action.is_all {
-            collect_all_pathinfos(&store).await?
-        } else {
-            collect_matching_pathinfos(&store, &action.paths).await?
-        };
-        if selected.is_empty() {
-            eprintln!("no matching paths found");
-            return Ok(());
-        }
-        let signing_key = if let Some(ref key_path) = action.signing_key {
-            Some(load_or_generate_signing_keypair(Some(key_path), context.state_dir, false)?.signing_key)
-        } else {
-            None
-        };
-        let s3_credentials = if action.destination.starts_with("s3://") {
-            crunch_store::cache_auth::S3Credentials::from_env().map(|c| crunch_store::S3Credentials {
-                access_key_id: c.access_key_id,
-                secret_access_key: c.secret_access_key,
-                session_token: c.session_token,
-            })
-        } else {
-            None
-        };
-        let http_options = crunch_store::HttpPushOptions {
-            trust_unsigned: action.is_trust_unsigned,
-            compression,
-            force: action.force,
-            emit_listings: action.emit_listings,
-            bearer_token: action.bearer_token,
-            s3_credentials,
-            signing_key,
-            realisations: Vec::new(),
-            priority: 40,
-        };
-        let summary = if is_remote {
-            crunch_store::push_paths_to_http_cache(&store, &selected, &action.destination, &http_options)
-                .await
-                .map_err(|e| RunError::Internal(format!("push: {e}")))?
-        } else {
-            crunch_store::export_paths_to_cache_dir_with_options(
-                &store,
-                &selected,
-                Path::new(&action.destination),
-                &http_options,
-            )
-            .await
-            .map_err(|e| RunError::Internal(format!("push: {e}")))?
-        };
-        for pushed in &summary.paths {
-            println!("PUSH {}", pushed.store_path);
-        }
-        if context.is_json_output {
-            let payload = serde_json::json!({
-                "uploaded": summary.uploaded,
-                "skipped_present": summary.skipped_present,
-                "skipped_unsigned": summary.skipped_unsigned,
-                "compressed_bytes": summary.compressed_bytes,
-                "nar_bytes": summary.nar_bytes,
-                "listings_emitted": summary.listings_emitted,
-                "realisations_emitted": summary.realisations_emitted,
-                "paths": summary.paths.iter().map(|p| serde_json::json!({
-                    "store_path": p.store_path,
-                    "nar_hash_hex": p.nar_hash_hex,
-                    "nar_size": p.nar_size,
-                })).collect::<Vec<_>>(),
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|e| RunError::Internal(format!("serializing push summary: {e}")))?
-            );
-        } else {
-            eprintln!(
-                "uploaded={} skipped_present={} skipped_unsigned={} compressed_bytes={} nar_bytes={} listings={}",
-                summary.uploaded,
-                summary.skipped_present,
-                summary.skipped_unsigned,
-                summary.compressed_bytes,
-                summary.nar_bytes,
-                summary.listings_emitted,
-            );
-        }
-        return Ok(());
+    if is_remote || should_use_extended_dir {
+        return execute_extended_or_remote_push(&store, context, action, compression, is_remote).await;
     }
 
     cmd_store_push(&store, context.plan, StorePushRequest {
@@ -1176,6 +1424,136 @@ async fn cmd_store_push_action(context: StoreCommandContext<'_>, action: StorePu
         paths: &action.paths,
     })
     .await
+}
+
+fn print_multi_cache_closure_report(
+    report: &crunch_store::MultiCacheClosurePullReport,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    for item in &report.pull.paths {
+        println!("PULL {} (from {})", item.store_path, item.source_cache);
+    }
+    if is_json_output {
+        let payload = serde_json::json!({
+            "imported": report.pull.imported_count,
+            "skipped_present": report.pull.skipped_already_present_count,
+            "reused_complete": report.reused_complete_count,
+            "roots_admitted": report.roots_admitted,
+            "members": report.ingestion_order.len(),
+            "caches_queried": report.resolved_caches.len(),
+            "negative_404_hits": report.pull.negative_cache_hits,
+            "nar_bytes": report.pull.total_nar_bytes,
+            "paths": report.pull.paths.iter().map(|p| serde_json::json!({
+                "store_path": p.store_path,
+                "source_cache": p.source_cache,
+                "nar_size": p.nar_size,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| RunError::Internal(format!("serializing multi-cache closure report: {e}")))?
+        );
+    } else {
+        eprintln!(
+            "imported={} skipped_present={} members={} caches_queried={} negative_404_hits={} nar_bytes={}",
+            report.pull.imported_count,
+            report.pull.skipped_already_present_count,
+            report.ingestion_order.len(),
+            report.resolved_caches.len(),
+            report.pull.negative_cache_hits,
+            report.pull.total_nar_bytes,
+        );
+    }
+    Ok(())
+}
+
+fn print_multi_cache_pull_report(
+    report: &crunch_store::MultiCachePullReport,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    for item in &report.paths {
+        println!("PULL {} (from {})", item.store_path, item.source_cache);
+    }
+    if is_json_output {
+        let payload = serde_json::json!({
+            "imported": report.imported_count,
+            "skipped_present": report.skipped_already_present_count,
+            "missing": report.skipped_missing_count,
+            "caches_queried": report.resolved_caches.len(),
+            "negative_404_hits": report.negative_cache_hits,
+            "nar_bytes": report.total_nar_bytes,
+            "paths": report.paths.iter().map(|p| serde_json::json!({
+                "store_path": p.store_path,
+                "source_cache": p.source_cache,
+                "nar_size": p.nar_size,
+            })).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| RunError::Internal(format!("serializing multi-cache pull report: {e}")))?
+        );
+    } else {
+        eprintln!(
+            "imported={} skipped_present={} missing={} caches_queried={} negative_404_hits={} nar_bytes={}",
+            report.imported_count,
+            report.skipped_already_present_count,
+            report.skipped_missing_count,
+            report.resolved_caches.len(),
+            report.negative_cache_hits,
+            report.total_nar_bytes,
+        );
+    }
+    Ok(())
+}
+
+async fn execute_multi_cache_pull(
+    store: &crunch_store::StoreHandle,
+    context: StoreCommandContext<'_>,
+    action: &StorePullAction,
+    paths: &[String],
+) -> Result<(), RunError> {
+    if action.is_all {
+        return Err(RunError::Internal(
+            "--all is only supported for a single local directory cache; specify explicit store paths".to_string(),
+        ));
+    }
+    if paths.is_empty() {
+        return Err(RunError::Internal("provide one or more explicit store paths to pull".to_string()));
+    }
+    let parsed_paths = parse_http_pull_paths(paths, store.store_dir())?;
+    let auth = build_cache_auth_config(action.netrc.as_deref(), &action.bearer_tokens)?;
+    let pull_opts = resolve_pull_options(
+        &StorePullRequest {
+            source_url: &action.source_urls[0],
+            is_all: action.is_all,
+            is_closure: action.is_closure,
+            is_trust_unsigned: action.is_trust_unsigned,
+            explicit_trusted_public_keys: &action.trusted_public_keys,
+            paths,
+            state_dir: context.state_dir,
+        },
+        store.backend(),
+    )?;
+    let multi_opts = crunch_store::MultiCachePullOptions {
+        cache_urls: action.source_urls.clone(),
+        trusted_public_keys: pull_opts.trusted_public_keys,
+        auth,
+        trust_unsigned: action.is_trust_unsigned,
+        store_prefix: store.store_dir().to_string(),
+    };
+    if action.is_closure {
+        let report =
+            crunch_store::import_multi_cache_closures(store, &parsed_paths, multi_opts, default_http_closure_limits())
+                .await
+                .map_err(|e| RunError::Build(format!("multi-cache closure pull: {e}")))?;
+        return print_multi_cache_closure_report(&report, context.is_json_output);
+    }
+    let report = crunch_store::import_paths_from_multi_cache(store, &parsed_paths, multi_opts)
+        .await
+        .map_err(|e| RunError::Build(format!("multi-cache pull: {e}")))?;
+    print_multi_cache_pull_report(&report, context.is_json_output)
 }
 
 async fn cmd_store_pull_action(context: StoreCommandContext<'_>, action: StorePullAction) -> Result<(), RunError> {
@@ -1190,124 +1568,13 @@ async fn cmd_store_pull_action(context: StoreCommandContext<'_>, action: StorePu
     let _guard = store_mutation_guard(context, "mantle store pull")?;
     let store = open_store_under_guard(context, &_guard).await?;
 
-    let use_multi_cache = action.source_urls.len() > 1
+    let should_use_multi_cache = action.source_urls.len() > 1
         || action.source_urls.iter().any(|u| u.starts_with("s3://") || u.starts_with("file://"))
         || action.netrc.is_some()
         || !action.bearer_tokens.is_empty();
 
-    if use_multi_cache {
-        if action.is_all {
-            return Err(RunError::Internal(
-                "--all is only supported for a single local directory cache; specify explicit store paths".to_string(),
-            ));
-        }
-        if paths.is_empty() {
-            return Err(RunError::Internal("provide one or more explicit store paths to pull".to_string()));
-        }
-        let parsed_paths = parse_http_pull_paths(&paths, store.store_dir())?;
-        let auth = build_cache_auth_config(action.netrc.as_deref(), &action.bearer_tokens)?;
-        let pull_opts = resolve_pull_options(
-            &StorePullRequest {
-                source_url: &action.source_urls[0],
-                is_all: action.is_all,
-                is_closure: action.is_closure,
-                is_trust_unsigned: action.is_trust_unsigned,
-                explicit_trusted_public_keys: &action.trusted_public_keys,
-                paths: &paths,
-                state_dir: context.state_dir,
-            },
-            store.backend(),
-        )?;
-        let multi_opts = crunch_store::MultiCachePullOptions {
-            cache_urls: action.source_urls.clone(),
-            trusted_public_keys: pull_opts.trusted_public_keys,
-            auth,
-            trust_unsigned: action.is_trust_unsigned,
-            store_prefix: store.store_dir().to_string(),
-        };
-        if action.is_closure {
-            let report = crunch_store::import_multi_cache_closures(
-                &store,
-                &parsed_paths,
-                multi_opts,
-                crunch_store::HttpClosureLimits::default(),
-            )
-            .await
-            .map_err(|e| RunError::Build(format!("multi-cache closure pull: {e}")))?;
-            for item in &report.pull.paths {
-                println!("PULL {} (from {})", item.store_path, item.source_cache);
-            }
-            if context.is_json_output {
-                let payload = serde_json::json!({
-                    "imported": report.pull.imported_count,
-                    "skipped_present": report.pull.skipped_already_present_count,
-                    "reused_complete": report.reused_complete_count,
-                    "roots_admitted": report.roots_admitted,
-                    "members": report.ingestion_order.len(),
-                    "caches_queried": report.resolved_caches.len(),
-                    "negative_404_hits": report.pull.negative_cache_hits,
-                    "nar_bytes": report.pull.total_nar_bytes,
-                    "paths": report.pull.paths.iter().map(|p| serde_json::json!({
-                        "store_path": p.store_path,
-                        "source_cache": p.source_cache,
-                        "nar_size": p.nar_size,
-                    })).collect::<Vec<_>>(),
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload)
-                        .map_err(|e| RunError::Internal(format!("serializing multi-cache closure report: {e}")))?
-                );
-            } else {
-                eprintln!(
-                    "imported={} skipped_present={} members={} caches_queried={} negative_404_hits={} nar_bytes={}",
-                    report.pull.imported_count,
-                    report.pull.skipped_already_present_count,
-                    report.ingestion_order.len(),
-                    report.resolved_caches.len(),
-                    report.pull.negative_cache_hits,
-                    report.pull.total_nar_bytes,
-                );
-            }
-        } else {
-            let report = crunch_store::import_paths_from_multi_cache(&store, &parsed_paths, multi_opts)
-                .await
-                .map_err(|e| RunError::Build(format!("multi-cache pull: {e}")))?;
-            for item in &report.paths {
-                println!("PULL {} (from {})", item.store_path, item.source_cache);
-            }
-            if context.is_json_output {
-                let payload = serde_json::json!({
-                    "imported": report.imported_count,
-                    "skipped_present": report.skipped_already_present_count,
-                    "missing": report.skipped_missing_count,
-                    "caches_queried": report.resolved_caches.len(),
-                    "negative_404_hits": report.negative_cache_hits,
-                    "nar_bytes": report.total_nar_bytes,
-                    "paths": report.paths.iter().map(|p| serde_json::json!({
-                        "store_path": p.store_path,
-                        "source_cache": p.source_cache,
-                        "nar_size": p.nar_size,
-                    })).collect::<Vec<_>>(),
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload)
-                        .map_err(|e| RunError::Internal(format!("serializing multi-cache pull report: {e}")))?
-                );
-            } else {
-                eprintln!(
-                    "imported={} skipped_present={} missing={} caches_queried={} negative_404_hits={} nar_bytes={}",
-                    report.imported_count,
-                    report.skipped_already_present_count,
-                    report.skipped_missing_count,
-                    report.resolved_caches.len(),
-                    report.negative_cache_hits,
-                    report.total_nar_bytes,
-                );
-            }
-        }
-        return Ok(());
+    if should_use_multi_cache {
+        return execute_multi_cache_pull(&store, context, &action, &paths).await;
     }
 
     cmd_store_pull(&store, context.plan.operation, StorePullRequest {
@@ -1395,36 +1662,42 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn cmd_store_serve_grpc_action(
+fn emit_grpc_systemd_user_units(
     context: StoreCommandContext<'_>,
-    action: StoreServeGrpcAction,
+    action: &StoreServeGrpcAction,
 ) -> Result<(), RunError> {
-    if action.emit_systemd_user {
-        let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
-        let host_store = action.host_store.clone().unwrap_or_else(|| PathBuf::from(context.store_dir));
-        let (socket_unit, service_unit) =
-            crate::nix_grpc_builder::render_grpc_systemd_user_units(&mantle_bin, &action.bind.to_string(), &host_store);
-        if context.is_json_output {
-            let payload = serde_json::json!({
-                "socket_unit_name": crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
-                "socket_unit": socket_unit,
-                "service_unit_name": crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
-                "service_unit": service_unit,
-            });
-            let json = serde_json::to_string_pretty(&payload)
-                .map_err(|err| RunError::Internal(format!("serializing systemd user units: {err}")))?;
-            println!("{json}");
-        } else {
-            println!(
-                "# ~/.config/systemd/user/{}\n{socket_unit}\n# ~/.config/systemd/user/{}\n{service_unit}",
-                crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
-                crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
-            );
-        }
-        return Ok(());
+    let mantle_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mantle"));
+    let host_store = action.host_store.clone().unwrap_or_else(|| PathBuf::from(context.store_dir));
+    let (socket_unit, service_unit) =
+        crate::nix_grpc_builder::render_grpc_systemd_user_units(&mantle_bin, &action.bind.to_string(), &host_store);
+    if context.is_json_output {
+        let payload = serde_json::json!({
+            "socket_unit_name": crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
+            "socket_unit": socket_unit,
+            "service_unit_name": crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
+            "service_unit": service_unit,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing systemd user units: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "# ~/.config/systemd/user/{}\n{socket_unit}\n# ~/.config/systemd/user/{}\n{service_unit}",
+            crate::nix_grpc_builder::GRPC_STORE_SOCKET_UNIT,
+            crate::nix_grpc_builder::GRPC_STORE_SERVICE_UNIT,
+        );
     }
+    Ok(())
+}
 
-    let store = std::sync::Arc::new(open_store(context).await?);
+fn build_grpc_server_config_and_hook(
+    store: &std::sync::Arc<crunch_store::StoreHandle>,
+    action: StoreServeGrpcAction,
+) -> (
+    crunch_store::nix_grpc_server::NixGrpcServerConfig,
+    std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook>,
+    std::net::SocketAddr,
+) {
     let mut trusted_public_keys = action.trusted_public_keys;
     if trusted_public_keys.is_empty() && action.substituters.iter().any(|u| u.contains("cache.nixos.org")) {
         trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
@@ -1447,12 +1720,26 @@ async fn cmd_store_serve_grpc_action(
     };
     let hook: std::sync::Arc<dyn crunch_store::nix_grpc_server::BuildDerivationHook> = std::sync::Arc::new(
         crate::nix_grpc_builder::MantleBuildDerivationHook::from_grpc_config(
-            std::sync::Arc::clone(&store),
+            std::sync::Arc::clone(store),
             &config,
             user_store_dir,
         )
         .with_quorum_mesh(quorum_cfg),
     );
+    (config, hook, action.bind)
+}
+
+async fn cmd_store_serve_grpc_action(
+    context: StoreCommandContext<'_>,
+    action: StoreServeGrpcAction,
+) -> Result<(), RunError> {
+    if action.emit_systemd_user {
+        return emit_grpc_systemd_user_units(context, &action);
+    }
+
+    let store = std::sync::Arc::new(open_store(context).await?);
+    let is_trusted = action.trusted;
+    let (config, hook, bind) = build_grpc_server_config_and_hook(&store, action);
     let adopted_listener = crate::nix_grpc_builder::take_systemd_activation_listener()
         .map_err(|e| RunError::Build(format!("adopting systemd socket-activated listener: {e}")))?;
     if let Some(listener) = adopted_listener {
@@ -1463,7 +1750,7 @@ async fn cmd_store_serve_grpc_action(
             "serving Nix remote gRPC store on {} (systemd socket-activated, StoreDir={}, trusted={})",
             handle.grpc_url(),
             context.store_dir,
-            action.trusted,
+            is_trusted,
         );
         wait_for_shutdown_signal().await;
         handle
@@ -1473,14 +1760,14 @@ async fn cmd_store_serve_grpc_action(
         return Ok(());
     }
 
-    let handle = crunch_store::nix_grpc_server::start_nix_grpc_server_with_hook(store, config, action.bind, hook)
+    let handle = crunch_store::nix_grpc_server::start_nix_grpc_server_with_hook(store, config, bind, hook)
         .await
         .map_err(|e| RunError::Build(format!("starting Nix remote gRPC server: {e}")))?;
     eprintln!(
         "serving Nix remote gRPC store on {} (StoreDir={}, trusted={})",
         handle.grpc_url(),
         context.store_dir,
-        action.trusted,
+        is_trusted,
     );
     wait_for_shutdown_signal().await;
     handle
@@ -1589,9 +1876,9 @@ async fn cmd_store_lazy_hydrate_action(
     let report = crunch_store::lazy_store::hydrate_lazy_closure_metadata(&action.store_paths, &config)
         .await
         .map_err(|e| RunError::Build(format!("lazy closure metadata hydration failed: {e}")))?;
-    let fuse_available = crunch_store::lazy_store::check_fuse_available();
+    let is_fuse_available = crunch_store::lazy_store::check_fuse_available();
     let mount_plan_rendered = action.mount_plan.as_deref().map(|mountpoint| {
-        crunch_store::lazy_store::render_lazy_mount_plan(&config, &report, mountpoint, fuse_available)
+        crunch_store::lazy_store::render_lazy_mount_plan(&config, &report, mountpoint, is_fuse_available)
     });
     if context.is_json_output {
         let payload = serde_json::json!({
@@ -1613,7 +1900,7 @@ async fn cmd_store_lazy_hydrate_action(
                 "references": p.references,
                 "substituter": p.substituter,
             })).collect::<Vec<_>>(),
-            "fuse_available": fuse_available,
+            "fuse_available": is_fuse_available,
             "mount_plan": mount_plan_rendered,
         });
         let json = serde_json::to_string_pretty(&payload)
@@ -1638,6 +1925,46 @@ async fn cmd_store_lazy_hydrate_action(
 }
 
 #[cfg(target_os = "linux")]
+fn print_lazy_mount_status(
+    mountpoint: &Path,
+    report: &crunch_store::lazy_store::LazyHydrationReport,
+    action: &StoreLazyMountAction,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    if is_json_output {
+        let payload = serde_json::json!({
+            "mountpoint": mountpoint,
+            "total_paths": report.total_paths,
+            "already_local": report.already_local,
+            "lazy_hydrated": report.lazy_hydrated,
+            "metadata_cache_hits": report.metadata_cache_hits,
+            "metadata_bytes_fetched": report.metadata_bytes_fetched,
+            "deferred_nar_bytes": report.deferred_nar_bytes,
+            "elapsed_ms": report.elapsed_ms,
+            "threads": action.threads.max(1),
+            "prefetch_background": action.prefetch_background,
+        });
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| RunError::Internal(format!("serializing lazy mount status: {err}")))?;
+        println!("{json}");
+    } else {
+        println!(
+            "mounted lazy FUSE 3 store at {} ({} path(s): {} lazy, {} already local; {} metadata bytes fetched in {} ms, {} NAR bytes deferred, {} worker thread(s), prefetch_background={})",
+            mountpoint.display(),
+            report.total_paths,
+            report.lazy_hydrated,
+            report.already_local,
+            report.metadata_bytes_fetched,
+            report.elapsed_ms,
+            report.deferred_nar_bytes,
+            action.threads.max(1),
+            action.prefetch_background,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 async fn cmd_store_lazy_mount_action(
     context: StoreCommandContext<'_>,
     action: StoreLazyMountAction,
@@ -1646,9 +1973,9 @@ async fn cmd_store_lazy_mount_action(
     let substituters = if action.substituters.is_empty() {
         vec!["https://cache.nixos.org".to_string()]
     } else {
-        action.substituters
+        action.substituters.clone()
     };
-    let mut trusted_public_keys = action.trusted_public_keys;
+    let mut trusted_public_keys = action.trusted_public_keys.clone();
     if trusted_public_keys.is_empty() && substituters.iter().any(|u| u.contains("cache.nixos.org")) {
         trusted_public_keys.push(crate::devshell_realise::DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string());
     }
@@ -1683,36 +2010,7 @@ async fn cmd_store_lazy_mount_action(
     )
     .map_err(|e| RunError::Build(format!("mounting lazy FUSE 3 store: {e}")))?;
 
-    if context.is_json_output {
-        let payload = serde_json::json!({
-            "mountpoint": handle.mountpoint(),
-            "total_paths": report.total_paths,
-            "already_local": report.already_local,
-            "lazy_hydrated": report.lazy_hydrated,
-            "metadata_cache_hits": report.metadata_cache_hits,
-            "metadata_bytes_fetched": report.metadata_bytes_fetched,
-            "deferred_nar_bytes": report.deferred_nar_bytes,
-            "elapsed_ms": report.elapsed_ms,
-            "threads": action.threads.max(1),
-            "prefetch_background": action.prefetch_background,
-        });
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|err| RunError::Internal(format!("serializing lazy mount status: {err}")))?;
-        println!("{json}");
-    } else {
-        println!(
-            "mounted lazy FUSE 3 store at {} ({} path(s): {} lazy, {} already local; {} metadata bytes fetched in {} ms, {} NAR bytes deferred, {} worker thread(s), prefetch_background={})",
-            handle.mountpoint().display(),
-            report.total_paths,
-            report.lazy_hydrated,
-            report.already_local,
-            report.metadata_bytes_fetched,
-            report.elapsed_ms,
-            report.deferred_nar_bytes,
-            action.threads.max(1),
-            action.prefetch_background,
-        );
-    }
+    print_lazy_mount_status(handle.mountpoint(), &report, &action, context.is_json_output)?;
 
     wait_for_shutdown_signal().await;
     handle.unmount().map_err(|e| RunError::Build(format!("unmounting lazy FUSE 3 store: {e}")))?;
@@ -2009,7 +2307,9 @@ fn read_bounded_foreign_realization_receipt(receipt_path: &Path) -> Result<Vec<u
     file.take(FOREIGN_REALIZATION_RECEIPT_READ_LIMIT).read_to_end(&mut receipt_bytes).map_err(|error| {
         RunError::Internal(format!("reading foreign realization receipt {}: {error}", receipt_path.display()))
     })?;
-    if u64::try_from(receipt_bytes.len()).unwrap_or(u64::MAX) > MAX_FOREIGN_REALIZATION_RECEIPT_BYTES {
+    let receipt_len = u64::try_from(receipt_bytes.len())
+        .map_err(|_| RunError::Internal("foreign realization receipt byte length exceeds u64".to_string()))?;
+    if receipt_len > MAX_FOREIGN_REALIZATION_RECEIPT_BYTES {
         return Err(RunError::Internal(format!(
             "foreign realization receipt exceeds {MAX_FOREIGN_REALIZATION_RECEIPT_BYTES} bytes"
         )));
@@ -3584,30 +3884,37 @@ async fn run_store_gc_plan(
     report.map_err(|error| RunError::Build(format!("{error}")))
 }
 
-async fn cmd_store_gc(
-    store: &mut crunch_store::StoreHandle,
+struct StoreGcRequest<'a> {
     plan: StorePlan,
-    guard: Option<&crunch_store::StoreMutationGuard>,
-    rust_retention: Option<&crunch_rust_cache::RustCacheRetentionPlan>,
-    accepted_plan_id: Option<&str>,
+    guard: Option<&'a crunch_store::StoreMutationGuard>,
+    rust_retention: Option<&'a crunch_rust_cache::RustCacheRetentionPlan>,
+    accepted_plan_id: Option<&'a str>,
     is_json_output: bool,
-) -> Result<(), RunError> {
+}
+
+async fn cmd_store_gc(store: &mut crunch_store::StoreHandle, request: StoreGcRequest<'_>) -> Result<(), RunError> {
     debug_assert!(!store.store_dir().is_empty());
     debug_assert!(Path::new(store.store_dir()).is_absolute());
-    let is_plan_only = accepted_plan_id.is_none();
+    let is_plan_only = request.accepted_plan_id.is_none();
     let gc_evidence = execute_store_port(
-        plan,
+        request.plan,
         StoreLeaf::Gc { execute: !is_plan_only },
-        run_store_gc_plan(store, guard, accepted_plan_id, rust_retention.map_or(&[][..], |plan| plan.live_nodes())),
+        run_store_gc_plan(
+            store,
+            request.guard,
+            request.accepted_plan_id,
+            request.rust_retention.map_or(&[][..], |plan| plan.live_nodes()),
+        ),
     )
     .await?;
-    if let Some(plan) = rust_retention.filter(|_| is_plan_only || gc_evidence.execution_complete) {
+    if let Some(plan) = request.rust_retention.filter(|_| is_plan_only || gc_evidence.execution_complete) {
         plan.apply(is_plan_only)
             .map_err(|error| RunError::Build(format!("applying Rust cache retention: {error}")))?;
     }
-    let classification = classify_store_facts(plan, StoreFacts::Gc {
+    let classification = classify_store_facts(request.plan, StoreFacts::Gc {
         dry_run: gc_evidence.is_dry_run,
-        plan_matches: accepted_plan_id
+        plan_matches: request
+            .accepted_plan_id
             .map_or(!gc_evidence.plan_id.is_empty(), |accepted| accepted == gc_evidence.plan_id),
         candidates: gc_evidence.candidate_path_count,
         candidate_rows: gc_evidence.candidate_paths.len(),
@@ -3624,16 +3931,40 @@ async fn cmd_store_gc(
         ))),
         Err(error) => return Err(RunError::Internal(format!("store GC observations were inconsistent: {error:?}"))),
     };
-    if is_json_output {
+    if request.is_json_output {
         println!(
             "{}",
             serde_json::to_string_pretty(&gc_evidence)
                 .map_err(|error| RunError::Internal(format!("serializing GC report: {error}")))?
         );
     } else {
-        print_human_gc_report(&gc_evidence, rust_retention);
+        print_human_gc_report(&gc_evidence, request.rust_retention);
     }
     failure.map_or(Ok(()), Err)
+}
+
+fn print_human_gc_footer(
+    report: &crunch_store::GcReport,
+    rust_retention: Option<&crunch_rust_cache::RustCacheRetentionPlan>,
+) {
+    if report.is_dry_run {
+        eprintln!("plan only: no changes made; execute with --execute --plan-id {}", report.plan_id);
+    } else if report.execution_complete {
+        eprintln!(
+            "gc: removed {} candidate path(s) and {} stale Rust result record(s)",
+            report.candidate_path_count,
+            rust_retention.map_or(0, |plan| plan.stale_result_count()),
+        );
+    } else {
+        eprintln!(
+            "gc: incomplete after {} completed operation(s) and {} failure(s)",
+            report.operations.len(),
+            report.failed_operations.len(),
+        );
+        for failure in &report.failed_operations {
+            eprintln!("gc operation failed: {failure}");
+        }
+    }
 }
 
 fn print_human_gc_report(
@@ -3693,24 +4024,7 @@ fn print_human_gc_report(
             println!("UNKNOWN_BYTES {}  category={}  blocker={}", observation.path, observation.category, blocker,);
         }
     }
-    if report.is_dry_run {
-        eprintln!("plan only: no changes made; execute with --execute --plan-id {}", report.plan_id);
-    } else if report.execution_complete {
-        eprintln!(
-            "gc: removed {} candidate path(s) and {} stale Rust result record(s)",
-            report.candidate_path_count,
-            rust_retention.map_or(0, |plan| plan.stale_result_count()),
-        );
-    } else {
-        eprintln!(
-            "gc: incomplete after {} completed operation(s) and {} failure(s)",
-            report.operations.len(),
-            report.failed_operations.len(),
-        );
-        for failure in &report.failed_operations {
-            eprintln!("gc operation failed: {failure}");
-        }
-    }
+    print_human_gc_footer(report, rust_retention);
 }
 
 struct StoreVerifyRequest<'a> {
@@ -3783,7 +4097,7 @@ fn summarize_store_verify_results(
         .map_err(|_| RunError::Internal("store verification result count exceeds u32".to_string()))?;
     let mut mismatches = 0;
     for result in hash_results {
-        let mismatched = match result {
+        let is_mismatched = match result {
             crunch_store::VerifyResult::Ok(path) => {
                 let signature = signatures
                     .get(path)
@@ -3792,7 +4106,7 @@ fn summarize_store_verify_results(
             }
             crunch_store::VerifyResult::Missing(_) | crunch_store::VerifyResult::Mismatch { .. } => true,
         };
-        if mismatched {
+        if is_mismatched {
             mismatches += 1;
         }
     }
@@ -3958,46 +4272,56 @@ fn print_verified_ok(
     Ok(())
 }
 
+struct StoreRepairFinalNarRequest<'a> {
+    plan: StorePlan,
+    logical_store_path: &'a str,
+    is_execute: bool,
+    signing_key_path: Option<&'a Path>,
+    state_dir: &'a Path,
+    is_json_output: bool,
+}
+
 async fn cmd_store_repair_final_nar(
     store: &crunch_store::StoreHandle,
-    plan: StorePlan,
-    logical_store_path: &str,
-    is_execute: bool,
-    signing_key_path: Option<&Path>,
-    state_dir: &Path,
-    is_json_output: bool,
+    request: StoreRepairFinalNarRequest<'_>,
 ) -> Result<(), RunError> {
-    assert!(!logical_store_path.is_empty(), "repair path must not be empty");
+    assert!(!request.logical_store_path.is_empty(), "repair path must not be empty");
     assert!(!store.store_dir().is_empty(), "logical store prefix must not be empty");
-    let report_and_required = execute_store_port(plan, StoreLeaf::Repair { execute: is_execute }, async {
-        let inspection = crunch_store::inspect_final_nar_repair(store, logical_store_path)
-            .await
-            .map_err(|error| RunError::Internal(error.to_string()))?;
-        let required = inspection.is_repair_required();
-        let report = if is_execute && required {
-            let keypair = load_or_generate_signing_keypair(signing_key_path, state_dir, true)?;
-            crunch_store::execute_final_nar_repair(store, inspection, &keypair.signing_key)
+    let report_and_required = execute_store_port(
+        request.plan,
+        StoreLeaf::Repair {
+            execute: request.is_execute,
+        },
+        async {
+            let inspection = crunch_store::inspect_final_nar_repair(store, request.logical_store_path)
                 .await
-                .map_err(|error| RunError::Internal(error.to_string()))?
-        } else {
-            inspection.report(is_execute)
-        };
-        Ok((report, required))
-    })
+                .map_err(|error| RunError::Internal(error.to_string()))?;
+            let is_required = inspection.is_repair_required();
+            let report = if request.is_execute && is_required {
+                let keypair = load_or_generate_signing_keypair(request.signing_key_path, request.state_dir, true)?;
+                crunch_store::execute_final_nar_repair(store, inspection, &keypair.signing_key)
+                    .await
+                    .map_err(|error| RunError::Internal(error.to_string()))?
+            } else {
+                inspection.report(request.is_execute)
+            };
+            Ok((report, is_required))
+        },
+    )
     .await?;
-    let (report, required) = report_and_required;
-    let readback = crunch_store::inspect_final_nar_repair(store, logical_store_path)
+    let (report, is_required) = report_and_required;
+    let readback = crunch_store::inspect_final_nar_repair(store, request.logical_store_path)
         .await
         .map_err(|error| RunError::Internal(error.to_string()))?;
-    classify_store_result(plan, StoreFacts::Repair {
-        path_matches: report.store_path == logical_store_path,
+    classify_store_result(request.plan, StoreFacts::Repair {
+        path_matches: report.store_path == request.logical_store_path,
         execution_requested: report.execution_requested,
-        required,
+        required: is_required,
         mutated: report.mutated,
         readback_required: readback.is_repair_required(),
         signatures_match: readback.report(false).old_signature_count == report.new_signature_count,
     })?;
-    print_final_nar_repair_report(&report, is_json_output)
+    print_final_nar_repair_report(&report, request.is_json_output)
 }
 
 fn print_final_nar_repair_report(
@@ -4027,31 +4351,33 @@ fn print_final_nar_repair_report(
     Ok(())
 }
 
-async fn cmd_store_sign(
-    admin: &crunch_store::StoreAdmin<'_>,
+struct StoreSignRequest<'a> {
     plan: StorePlan,
-    path_filter: Option<&str>,
+    path_filter: Option<&'a str>,
     is_sign_all: bool,
-    signing_key_path: Option<&std::path::Path>,
-    state_dir: &Path,
-) -> Result<(), RunError> {
-    if path_filter.is_none() && !is_sign_all {
+    signing_key_path: Option<&'a std::path::Path>,
+    state_dir: &'a Path,
+}
+
+async fn cmd_store_sign(admin: &crunch_store::StoreAdmin<'_>, request: StoreSignRequest<'_>) -> Result<(), RunError> {
+    if request.path_filter.is_none() && !request.is_sign_all {
         return Err(RunError::Internal("provide a store path or use --all to sign all entries".to_string()));
     }
-    debug_assert!(path_filter.is_some() || is_sign_all);
-    debug_assert!(state_dir.components().next().is_some());
+    debug_assert!(request.path_filter.is_some() || request.is_sign_all);
+    debug_assert!(request.state_dir.components().next().is_some());
 
-    let keypair = crate::signing_key::load_or_generate_signing_keypair(signing_key_path, state_dir, true)?;
+    let keypair =
+        crate::signing_key::load_or_generate_signing_keypair(request.signing_key_path, request.state_dir, true)?;
 
-    let results = execute_store_port(plan, StoreLeaf::Sign, async {
+    let results = execute_store_port(request.plan, StoreLeaf::Sign, async {
         admin
-            .sign_pathinfos(&keypair.signing_key, path_filter, is_sign_all)
+            .sign_pathinfos(&keypair.signing_key, request.path_filter, request.is_sign_all)
             .await
             .map_err(|e| RunError::Internal(format!("{e}")))
     })
     .await?;
     let signatures = admin
-        .verify_pathinfo_signatures(path_filter, std::slice::from_ref(&keypair.verifying_key))
+        .verify_pathinfo_signatures(request.path_filter, std::slice::from_ref(&keypair.verifying_key))
         .await
         .map_err(|e| RunError::Internal(format!("{e}")))?;
     let trusted_paths: std::collections::HashSet<_> = signatures
@@ -4066,7 +4392,7 @@ async fn cmd_store_sign(
             usize::from(result.newly_signed) + usize::from(result.appended) + usize::from(result.replaced) == 1
         })
         .count();
-    classify_store_result(plan, StoreFacts::Sign {
+    classify_store_result(request.plan, StoreFacts::Sign {
         rows: results.len(),
         transitions,
         trusted_after,
@@ -4103,6 +4429,26 @@ struct StorePushRequest<'a> {
     is_all: bool,
     is_trust_unsigned: bool,
     paths: &'a [String],
+}
+
+fn print_push_evidence(push_evidence: &crunch_store::PushReport) {
+    for pushed in &push_evidence.paths {
+        println!("PUSH {}", pushed.store_path);
+    }
+    if push_evidence.skipped_unsigned_count > 0 {
+        eprintln!(
+            "warning: {} unsigned path(s) skipped (use --trust-unsigned to include)",
+            push_evidence.skipped_unsigned_count
+        );
+    }
+    eprintln!(
+        "pushed={} skipped_unsigned={} skipped_present={} nar_bytes={} narinfo_bytes={}",
+        push_evidence.pushed_count,
+        push_evidence.skipped_unsigned_count,
+        push_evidence.skipped_already_present_count,
+        push_evidence.total_nar_bytes,
+        push_evidence.total_narinfo_bytes,
+    );
 }
 
 async fn cmd_store_push(
@@ -4169,25 +4515,7 @@ async fn cmd_store_push(
             .count(),
     })?;
 
-    for pushed in &push_evidence.paths {
-        println!("PUSH {}", pushed.store_path);
-    }
-
-    if push_evidence.skipped_unsigned_count > 0 {
-        eprintln!(
-            "warning: {} unsigned path(s) skipped (use --trust-unsigned to include)",
-            push_evidence.skipped_unsigned_count
-        );
-    }
-
-    eprintln!(
-        "pushed={} skipped_unsigned={} skipped_present={} nar_bytes={} narinfo_bytes={}",
-        push_evidence.pushed_count,
-        push_evidence.skipped_unsigned_count,
-        push_evidence.skipped_already_present_count,
-        push_evidence.total_nar_bytes,
-        push_evidence.total_narinfo_bytes,
-    );
+    print_push_evidence(&push_evidence);
     Ok(())
 }
 
@@ -4258,7 +4586,7 @@ async fn cmd_store_pull(
             (&report.pull, Some(report.roots_admitted), Some(report.plan.members.len()))
         }
     };
-    let readback_matches = readback_path_metadata(
+    let is_readback_matching = readback_path_metadata(
         &store.output_lookup(),
         &store.build_service_store(),
         report
@@ -4280,7 +4608,7 @@ async fn cmd_store_pull(
         payload_bytes: report.total_nar_bytes,
         row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
         invalid_rows: report.paths.iter().filter(|path| path.store_path.is_empty()).count(),
-        readback_matches,
+        readback_matches: is_readback_matching,
         root_admitted,
     });
     let failure = match classification {
@@ -4290,7 +4618,9 @@ async fn cmd_store_pull(
                 "closure pull did not admit every seed root: {}",
                 report.plan.roots.join(",")
             ))),
-            StorePullEvidence::Explicit(_) => unreachable!("explicit pull cannot produce a closure classification"),
+            StorePullEvidence::Explicit(_) => {
+                return Err(RunError::Internal("explicit pull cannot produce a closure classification".to_string()));
+            }
         },
         Err(error) => return Err(RunError::Internal(format!("store pull observations were inconsistent: {error:?}"))),
     };
@@ -4387,7 +4717,7 @@ async fn execute_http_pull(
             cache_url,
             requested_paths,
             options,
-            crunch_store::HttpClosureLimits::default(),
+            default_http_closure_limits(),
         )
         .await
         .map(Box::new)
@@ -4499,7 +4829,7 @@ async fn cmd_store_composition(
                 digest,
                 size: receipt.resulting_root.size,
             };
-            let complete = store
+            let is_complete = store
                 .castore_has_complete_content(&root)
                 .await
                 .map_err(|error| RunError::Internal(format!("reading composition root: {error}")))?;
@@ -4510,7 +4840,7 @@ async fn cmd_store_composition(
                 decisions: prepared.collision_decisions.len(),
                 identity_matches: receipt.plan_ref == prepared.plan_ref
                     && receipt.realization_policy_ref == prepared.realization_policy_ref,
-                readback_matches: receipt == persisted && complete,
+                readback_matches: receipt == persisted && is_complete,
             })?;
             print_composition_receipt(&receipt, context.is_json_output)
         }
@@ -4524,7 +4854,9 @@ fn read_composition_request(path: &Path) -> Result<crunch_composition_core::Comp
     file.take(COMPOSITION_REQUEST_READ_LIMIT)
         .read_to_end(&mut bytes)
         .map_err(|error| RunError::Internal(format!("reading composition request {}: {error}", path.display())))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > COMPOSITION_REQUEST_BYTES_MAX {
+    let byte_len = u64::try_from(bytes.len())
+        .map_err(|_| RunError::Internal("composition request byte length exceeds u64".to_string()))?;
+    if byte_len > COMPOSITION_REQUEST_BYTES_MAX {
         return Err(RunError::Internal(format!("composition request exceeds {COMPOSITION_REQUEST_BYTES_MAX} bytes")));
     }
     serde_json::from_slice(&bytes)
@@ -4624,6 +4956,53 @@ struct StoreArchiveExportRequest<'a> {
     is_json_output: bool,
 }
 
+async fn write_store_archive_to_destination(
+    store: &crunch_store::StoreHandle,
+    selected: &[crunch_store::PathInfo],
+    destination: &Path,
+    is_archive_stdout: bool,
+    options: &crunch_store::ArchiveExportOptions,
+) -> Result<crunch_store::ArchiveExportReport, RunError> {
+    if is_archive_stdout {
+        let mut stdout = tokio::io::stdout();
+        return crunch_store::export_store_archive(store, selected, &mut stdout, options)
+            .await
+            .map_err(|e| RunError::Internal(format!("archive export: {e}")));
+    }
+    let file = tokio::fs::File::create(destination)
+        .await
+        .map_err(|e| RunError::Internal(format!("creating archive {}: {e}", destination.display())))?;
+    let mut writer = tokio::io::BufWriter::new(file);
+    crunch_store::export_store_archive(store, selected, &mut writer, options)
+        .await
+        .map_err(|e| RunError::Internal(format!("archive export: {e}")))
+}
+
+fn classify_archive_export_result(
+    plan: StorePlan,
+    selected: &[crunch_store::PathInfo],
+    archive_write_summary: &crunch_store::ArchiveExportReport,
+) -> Result<(), RunError> {
+    // The exporter flushes its writer before returning. Reconcile its actual
+    // record/payload accounting with the selected inputs; do not reopen output
+    // streams or impose a new read-permission requirement on write-only files.
+    let exported_paths: std::collections::HashMap<_, _> =
+        archive_write_summary.paths.iter().map(|path| (path.store_path.as_str(), path)).collect();
+    let is_selected_content_matching = selected.iter().all(|selected| {
+        exported_paths.get(selected.store_path.to_string().as_str()).is_some_and(|exported| {
+            exported.nar_size == selected.nar_size && nar_hash_matches(&selected.nar_sha256, &exported.nar_sha256_hex)
+        })
+    });
+    classify_store_result(plan, StoreFacts::Archive {
+        reported: archive_write_summary.exported_count,
+        rows: archive_write_summary.paths.len(),
+        invalid_rows: archive_write_summary.paths.iter().filter(|path| path.store_path.is_empty()).count(),
+        payload_bytes: archive_write_summary.total_payload_bytes,
+        row_bytes: archive_write_summary.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
+        content_matches: is_selected_content_matching,
+    })
+}
+
 async fn cmd_store_archive_export(
     store: &crunch_store::StoreHandle,
     plans: StoreCommandPlan,
@@ -4662,42 +5041,10 @@ async fn cmd_store_archive_export(
         StoreLeaf::ArchiveExport {
             stdio: is_archive_stdout,
         },
-        async {
-            if is_archive_stdout {
-                let mut stdout = tokio::io::stdout();
-                crunch_store::export_store_archive(store, &selected, &mut stdout, &options)
-                    .await
-                    .map_err(|e| RunError::Internal(format!("archive export: {e}")))
-            } else {
-                let file = tokio::fs::File::create(request.destination).await.map_err(|e| {
-                    RunError::Internal(format!("creating archive {}: {e}", request.destination.display()))
-                })?;
-                let mut writer = tokio::io::BufWriter::new(file);
-                crunch_store::export_store_archive(store, &selected, &mut writer, &options)
-                    .await
-                    .map_err(|e| RunError::Internal(format!("archive export: {e}")))
-            }
-        },
+        write_store_archive_to_destination(store, &selected, request.destination, is_archive_stdout, &options),
     )
     .await?;
-    // The exporter flushes its writer before returning. Reconcile its actual
-    // record/payload accounting with the selected inputs; do not reopen output
-    // streams or impose a new read-permission requirement on write-only files.
-    let exported_paths: std::collections::HashMap<_, _> =
-        archive_write_summary.paths.iter().map(|path| (path.store_path.as_str(), path)).collect();
-    let selected_content_matches = selected.iter().all(|selected| {
-        exported_paths.get(selected.store_path.to_string().as_str()).is_some_and(|exported| {
-            exported.nar_size == selected.nar_size && nar_hash_matches(&selected.nar_sha256, &exported.nar_sha256_hex)
-        })
-    });
-    classify_store_result(plans.operation, StoreFacts::Archive {
-        reported: archive_write_summary.exported_count,
-        rows: archive_write_summary.paths.len(),
-        invalid_rows: archive_write_summary.paths.iter().filter(|path| path.store_path.is_empty()).count(),
-        payload_bytes: archive_write_summary.total_payload_bytes,
-        row_bytes: archive_write_summary.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
-        content_matches: selected_content_matches,
-    })?;
+    classify_archive_export_result(plans.operation, &selected, &archive_write_summary)?;
     if is_archive_stdout {
         eprintln!(
             "exported={} payload_bytes={}",
@@ -4718,72 +5065,74 @@ struct StoreArchiveImportRequest<'a> {
     is_json_output: bool,
 }
 
-async fn cmd_store_archive_import(
+async fn cmd_store_archive_import_nario(
     store: &crunch_store::StoreHandle,
     plan: StorePlan,
-    request: StoreArchiveImportRequest<'_>,
+    request: &StoreArchiveImportRequest<'_>,
+    trusted_public_keys: Vec<nix_compat::narinfo::VerifyingKey>,
 ) -> Result<(), RunError> {
-    let trusted_public_keys =
-        resolve_store_verify_keys(None, request.explicit_trusted_public_keys, request.state_dir, store.backend())?;
-    debug_assert!(u32::try_from(trusted_public_keys.len()).is_ok());
-    if request.format == crate::StoreArchiveFormat::NarioV2
-        && trusted_public_keys.len() > crunch_store::NARIO_V2_TRUSTED_KEYS_MAX
-    {
+    if trusted_public_keys.len() > crunch_store::NARIO_V2_TRUSTED_KEYS_MAX {
         return Err(RunError::Internal(format!(
             "Nario trusted key count exceeds {}",
             crunch_store::NARIO_V2_TRUSTED_KEYS_MAX
         )));
     }
-    if request.format == crate::StoreArchiveFormat::NarioV2 {
-        let options = crunch_store::NarioV2ImportOptions {
-            trust_unsigned: request.is_trust_unsigned,
-            trusted_public_keys,
-            materialize: request.is_materialize,
-        };
-        let report = execute_store_port(
-            plan,
-            StoreLeaf::ArchiveImport {
-                nario: true,
-                stdio: is_stdio_path(request.source),
-            },
-            async {
-                let result = if is_stdio_path(request.source) {
-                    let mut stdin = tokio::io::stdin();
-                    crunch_store::import_nario_v2(store, &mut stdin, &options).await
-                } else {
-                    let file = tokio::fs::File::open(request.source).await.map_err(|e| {
-                        RunError::Internal(format!("opening archive {}: {e}", request.source.display()))
-                    })?;
-                    let mut reader = tokio::io::BufReader::new(file);
-                    crunch_store::import_nario_v2(store, &mut reader, &options).await
-                };
-                result.map_err(|e| RunError::Internal(format!("nario-v2 archive import: {e}")))
-            },
-        )
-        .await?;
-        let readback_matches = readback_path_metadata(
-            &store.output_lookup(),
-            &store.build_service_store(),
-            report
-                .paths
-                .iter()
-                .map(|path| (path.store_path.as_str(), path.nar_size, path.nar_sha256_hex.as_str())),
-        )
-        .await?;
-        let reported = report
-            .imported_count
-            .checked_add(report.skipped_already_present_count)
-            .ok_or_else(|| RunError::Internal("Nario import count overflow".to_string()))?;
-        classify_store_result(plan, StoreFacts::Archive {
-            reported,
-            rows: report.paths.len(),
-            invalid_rows: report.paths.iter().filter(|path| !path.store_path.starts_with(report.store_prefix)).count(),
-            payload_bytes: report.total_nar_bytes,
-            row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
-            content_matches: readback_matches,
-        })?;
-        return print_nario_import_report(&report, request.is_json_output);
-    }
+    let options = crunch_store::NarioV2ImportOptions {
+        trust_unsigned: request.is_trust_unsigned,
+        trusted_public_keys,
+        materialize: request.is_materialize,
+    };
+    let report = execute_store_port(
+        plan,
+        StoreLeaf::ArchiveImport {
+            nario: true,
+            stdio: is_stdio_path(request.source),
+        },
+        async {
+            let result = if is_stdio_path(request.source) {
+                let mut stdin = tokio::io::stdin();
+                crunch_store::import_nario_v2(store, &mut stdin, &options).await
+            } else {
+                let file = tokio::fs::File::open(request.source)
+                    .await
+                    .map_err(|e| RunError::Internal(format!("opening archive {}: {e}", request.source.display())))?;
+                let mut reader = tokio::io::BufReader::new(file);
+                crunch_store::import_nario_v2(store, &mut reader, &options).await
+            };
+            result.map_err(|e| RunError::Internal(format!("nario-v2 archive import: {e}")))
+        },
+    )
+    .await?;
+    let is_readback_matching = readback_path_metadata(
+        &store.output_lookup(),
+        &store.build_service_store(),
+        report
+            .paths
+            .iter()
+            .map(|path| (path.store_path.as_str(), path.nar_size, path.nar_sha256_hex.as_str())),
+    )
+    .await?;
+    let reported = report
+        .imported_count
+        .checked_add(report.skipped_already_present_count)
+        .ok_or_else(|| RunError::Internal("Nario import count overflow".to_string()))?;
+    classify_store_result(plan, StoreFacts::Archive {
+        reported,
+        rows: report.paths.len(),
+        invalid_rows: report.paths.iter().filter(|path| !path.store_path.starts_with(report.store_prefix)).count(),
+        payload_bytes: report.total_nar_bytes,
+        row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
+        content_matches: is_readback_matching,
+    })?;
+    print_nario_import_report(&report, request.is_json_output)
+}
+
+async fn cmd_store_archive_import_mantle(
+    store: &crunch_store::StoreHandle,
+    plan: StorePlan,
+    request: &StoreArchiveImportRequest<'_>,
+    trusted_public_keys: Vec<nix_compat::narinfo::VerifyingKey>,
+) -> Result<(), RunError> {
     let options = crunch_store::ArchiveImportOptions {
         trust_unsigned: request.is_trust_unsigned,
         trusted_public_keys,
@@ -4810,7 +5159,7 @@ async fn cmd_store_archive_import(
         },
     )
     .await?;
-    let readback_matches = readback_path_metadata(
+    let is_readback_matching = readback_path_metadata(
         &store.output_lookup(),
         &store.build_service_store(),
         report
@@ -4825,9 +5174,56 @@ async fn cmd_store_archive_import(
         invalid_rows: report.paths.iter().filter(|path| path.store_path.is_empty()).count(),
         payload_bytes: report.total_payload_bytes,
         row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
-        content_matches: readback_matches,
+        content_matches: is_readback_matching,
     })?;
     print_archive_import_report(&report, request.is_json_output)
+}
+
+async fn cmd_store_archive_import(
+    store: &crunch_store::StoreHandle,
+    plan: StorePlan,
+    request: StoreArchiveImportRequest<'_>,
+) -> Result<(), RunError> {
+    let trusted_public_keys =
+        resolve_store_verify_keys(None, request.explicit_trusted_public_keys, request.state_dir, store.backend())?;
+    debug_assert!(u32::try_from(trusted_public_keys.len()).is_ok());
+    if request.format == crate::StoreArchiveFormat::NarioV2 {
+        return cmd_store_archive_import_nario(store, plan, &request, trusted_public_keys).await;
+    }
+    cmd_store_archive_import_mantle(store, plan, &request, trusted_public_keys).await
+}
+
+async fn cmd_store_archive_list_nario(plan: StorePlan, source: &Path, is_json_output: bool) -> Result<(), RunError> {
+    let report = execute_store_port(
+        plan,
+        StoreLeaf::ArchiveList {
+            nario: true,
+            stdio: is_stdio_path(source),
+        },
+        async {
+            let result = if is_stdio_path(source) {
+                let mut stdin = tokio::io::stdin();
+                crunch_store::list_nario_v2(&mut stdin).await
+            } else {
+                let file = tokio::fs::File::open(source)
+                    .await
+                    .map_err(|e| RunError::Internal(format!("opening archive {}: {e}", source.display())))?;
+                let mut reader = tokio::io::BufReader::new(file);
+                crunch_store::list_nario_v2(&mut reader).await
+            };
+            result.map_err(|e| RunError::Internal(format!("nario-v2 archive list: {e}")))
+        },
+    )
+    .await?;
+    classify_store_result(plan, StoreFacts::Archive {
+        reported: report.record_count,
+        rows: report.paths.len(),
+        invalid_rows: report.paths.iter().filter(|path| !path.store_path.starts_with(report.store_prefix)).count(),
+        payload_bytes: report.total_nar_bytes,
+        row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
+        content_matches: report.archive_blake3.len() == BLAKE3_HEX_BYTES,
+    })?;
+    print_nario_list_report(&report, is_json_output)
 }
 
 async fn cmd_store_archive_list(
@@ -4837,36 +5233,7 @@ async fn cmd_store_archive_list(
     is_json_output: bool,
 ) -> Result<(), RunError> {
     if format == crate::StoreArchiveFormat::NarioV2 {
-        let report = execute_store_port(
-            plan,
-            StoreLeaf::ArchiveList {
-                nario: true,
-                stdio: is_stdio_path(source),
-            },
-            async {
-                let result = if is_stdio_path(source) {
-                    let mut stdin = tokio::io::stdin();
-                    crunch_store::list_nario_v2(&mut stdin).await
-                } else {
-                    let file = tokio::fs::File::open(source)
-                        .await
-                        .map_err(|e| RunError::Internal(format!("opening archive {}: {e}", source.display())))?;
-                    let mut reader = tokio::io::BufReader::new(file);
-                    crunch_store::list_nario_v2(&mut reader).await
-                };
-                result.map_err(|e| RunError::Internal(format!("nario-v2 archive list: {e}")))
-            },
-        )
-        .await?;
-        classify_store_result(plan, StoreFacts::Archive {
-            reported: report.record_count,
-            rows: report.paths.len(),
-            invalid_rows: report.paths.iter().filter(|path| !path.store_path.starts_with(report.store_prefix)).count(),
-            payload_bytes: report.total_nar_bytes,
-            row_bytes: report.paths.iter().try_fold(0_u64, |sum, path| sum.checked_add(path.nar_size)),
-            content_matches: report.archive_blake3.len() == BLAKE3_HEX_BYTES,
-        })?;
-        return print_nario_list_report(&report, is_json_output);
+        return cmd_store_archive_list_nario(plan, source, is_json_output).await;
     }
     let report = execute_store_port(
         plan,
@@ -5574,91 +5941,81 @@ pub(crate) fn cmd_store_graduate_closure(request: StoreGraduateClosureCliRequest
     rt.block_on(cmd_store_graduate_closure_async(request))
 }
 
-async fn cmd_store_graduate_closure_async(request: StoreGraduateClosureCliRequest<'_>) -> Result<(), RunError> {
-    let signing_key = if request.stamp_hw_kind.is_some() {
-        let mut hints: Vec<String> = request
-            .root_paths
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
-            })
-            .collect();
-        hints.sort();
-        hints.dedup();
-        let hint = hints.join(",");
-        Some(crate::store_relocate::load_or_derive_signing_key(request.signing_key_file, &hint)?)
-    } else {
-        None
-    };
-
-    let provenance = match (request.stamp_hw_kind, signing_key.as_ref()) {
-        (Some(raw_kind), Some(key)) => Some(crate::store_relocate::RelocateProvenanceOptions {
-            hw_attestation_kind: crate::store_relocate::parse_hw_attestation_kind(raw_kind)?,
-            hw_attestation_digest: request.hw_digest,
-            signing_key: key,
-        }),
-        _ => None,
-    };
-
-    let witness = crate::closure_graduate::graduate_closure(&crate::closure_graduate::GraduateClosureRequest {
-        root_paths: request.root_paths,
-        dest_store: request.dest_store,
-        extra_source_stores: request.source_stores,
-        provenance,
-        allowlist_out: request.allowlist_out,
-        max_entries: request.max_entries,
-        max_jobs: request.max_jobs,
-        max_allowlist_digests: request.max_allowlist_digests,
-    })?;
-
-    let mut adopted: Vec<crunch_store::AdoptPathEntry> = Vec::new();
-    if let Some(adopt_state_dir) = request.adopt_state_dir {
-        let adopt_paths: Vec<String> = witness
-            .graduated_entries()
-            .iter()
-            .map(|rec| {
-                rec.receipt
-                    .dest_path
-                    .to_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| RunError::Internal("graduated dest_path is not valid UTF-8".to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !adopt_paths.is_empty() {
-            let dest_store_str = witness
-                .dest_store()
-                .to_str()
-                .ok_or_else(|| RunError::Internal("graduated dest_store is not valid UTF-8".to_string()))?;
-            let adopt_ctx = StoreCommandContext {
-                output_dir: witness.dest_store(),
-                state_dir: adopt_state_dir,
-                backend: request.backend,
-                store_dir: dest_store_str,
-                base_state_dirs: request.base_state_dirs,
-                source_admission: request.source_admission,
-                view: None,
-                is_json_output: request.is_json_output,
-                plan: StoreCommandPlan {
-                    operation: StorePlan::new(StoreLeaf::List),
-                    selection: None,
-                },
-            };
-            let guard = store_mutation_guard(adopt_ctx, "store-graduate-closure-adopt")?;
-            let store = open_store_under_guard(adopt_ctx, &guard).await?;
-            let report = crunch_store::adopt_store_paths(&store, &adopt_paths, None)
-                .await
-                .map_err(|error| RunError::Build(format!("store graduate-closure auto-adopt failed: {error}")))?;
-            adopted = report.paths;
-        }
+fn resolve_graduate_signing_key(
+    request: &StoreGraduateClosureCliRequest<'_>,
+) -> Result<Option<crate::store_relocate::SigningKey>, RunError> {
+    if request.stamp_hw_kind.is_none() {
+        return Ok(None);
     }
+    let mut hints: Vec<String> = request
+        .root_paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        })
+        .collect();
+    hints.sort();
+    hints.dedup();
+    let hint = hints.join(",");
+    Ok(Some(crate::store_relocate::load_or_derive_signing_key(request.signing_key_file, &hint)?))
+}
 
-    if request.is_json_output {
-        let output = GraduateClosureCliJsonReceipt {
-            witness: &witness,
-            adopted,
-        };
+async fn adopt_graduated_closure_entries(
+    request: &StoreGraduateClosureCliRequest<'_>,
+    witness: &crate::closure_graduate::VerifiedClosureGraduation,
+) -> Result<Vec<crunch_store::AdoptPathEntry>, RunError> {
+    let Some(adopt_state_dir) = request.adopt_state_dir else {
+        return Ok(Vec::new());
+    };
+    let adopt_paths: Vec<String> = witness
+        .graduated_entries()
+        .iter()
+        .map(|rec| {
+            rec.receipt
+                .dest_path
+                .to_str()
+                .map(str::to_string)
+                .ok_or_else(|| RunError::Internal("graduated dest_path is not valid UTF-8".to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if adopt_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dest_store_str = witness
+        .dest_store()
+        .to_str()
+        .ok_or_else(|| RunError::Internal("graduated dest_store is not valid UTF-8".to_string()))?;
+    let adopt_ctx = StoreCommandContext {
+        output_dir: witness.dest_store(),
+        state_dir: adopt_state_dir,
+        backend: request.backend,
+        store_dir: dest_store_str,
+        base_state_dirs: request.base_state_dirs,
+        source_admission: request.source_admission,
+        view: None,
+        is_json_output: request.is_json_output,
+        plan: StoreCommandPlan {
+            operation: StorePlan::new(StoreLeaf::List),
+            selection: None,
+        },
+    };
+    let guard = store_mutation_guard(adopt_ctx, "store-graduate-closure-adopt")?;
+    let store = open_store_under_guard(adopt_ctx, &guard).await?;
+    let report = crunch_store::adopt_store_paths(&store, &adopt_paths, None)
+        .await
+        .map_err(|error| RunError::Build(format!("store graduate-closure auto-adopt failed: {error}")))?;
+    Ok(report.paths)
+}
+
+fn print_graduate_closure_output(
+    witness: &crate::closure_graduate::VerifiedClosureGraduation,
+    adopted: Vec<crunch_store::AdoptPathEntry>,
+    is_json_output: bool,
+) -> Result<(), RunError> {
+    if is_json_output {
+        let output = GraduateClosureCliJsonReceipt { witness, adopted };
         let json = serde_json::to_string_pretty(&output)
             .map_err(|error| RunError::Internal(format!("serializing store graduate-closure JSON: {error}")))?;
         println!("{json}");
@@ -5674,6 +6031,30 @@ async fn cmd_store_graduate_closure_async(request: StoreGraduateClosureCliReques
         );
     }
     Ok(())
+}
+
+async fn cmd_store_graduate_closure_async(request: StoreGraduateClosureCliRequest<'_>) -> Result<(), RunError> {
+    let signing_key = resolve_graduate_signing_key(&request)?;
+    let provenance = match (request.stamp_hw_kind, signing_key.as_ref()) {
+        (Some(raw_kind), Some(key)) => Some(crate::store_relocate::RelocateProvenanceOptions {
+            hw_attestation_kind: crate::store_relocate::parse_hw_attestation_kind(raw_kind)?,
+            hw_attestation_digest: request.hw_digest,
+            signing_key: key,
+        }),
+        _ => None,
+    };
+    let witness = crate::closure_graduate::graduate_closure(&crate::closure_graduate::GraduateClosureRequest {
+        root_paths: request.root_paths,
+        dest_store: request.dest_store,
+        extra_source_stores: request.source_stores,
+        provenance,
+        allowlist_out: request.allowlist_out,
+        max_entries: request.max_entries,
+        max_jobs: request.max_jobs,
+        max_allowlist_digests: request.max_allowlist_digests,
+    })?;
+    let adopted = adopt_graduated_closure_entries(&request, &witness).await?;
+    print_graduate_closure_output(&witness, adopted, request.is_json_output)
 }
 
 struct VerifyReceiptEmitRequest<'a> {

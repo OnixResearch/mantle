@@ -6,6 +6,7 @@
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
+use std::time::Instant;
 
 use super::*;
 use crate::source_built_fixed_point::ProofHermeticityMode;
@@ -61,7 +62,7 @@ fn protected_initial_exec_decision_has_a_deadline() {
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let start = Instant::now();
     let worker = std::thread::spawn(move || {
-        protected_launch(Command::new(executable), expected, Duration::from_millis(250), 4096, send, None)
+        protected_launch(Command::new(executable), expected, (Duration::from_millis(250), 4096), send, None)
     });
     let pending = loop {
         let pending = receive.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -103,7 +104,13 @@ fn protected_parallel_launch_timeout_does_not_cancel_another_listener() {
     let first_executable = executable.clone();
     let first_expected = expected.clone();
     let first = std::thread::spawn(move || {
-        protected_launch(Command::new(first_executable), first_expected, Duration::from_secs(8), 4096, first_send, None)
+        protected_launch(
+            Command::new(first_executable),
+            first_expected,
+            (Duration::from_secs(8), 4096),
+            first_send,
+            None,
+        )
     });
     let pending = loop {
         let pending = first_receive.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -115,7 +122,7 @@ fn protected_parallel_launch_timeout_does_not_cancel_another_listener() {
     let (second_send, second_receive) = std::sync::mpsc::sync_channel(1);
     let started = Instant::now();
     let second = std::thread::spawn(move || {
-        protected_launch(Command::new(executable), expected, Duration::from_secs(1), 4096, second_send, None)
+        protected_launch(Command::new(executable), expected, (Duration::from_secs(1), 4096), second_send, None)
     });
     let second_pending = second_receive.recv_timeout(Duration::from_secs(2)).unwrap();
     let second_result = second.join().unwrap();
@@ -153,10 +160,10 @@ fn protected_filter_preserves_legacy_threads_without_clone3() {
         }
         assert_eq!(std::thread::spawn(|| 42).join().unwrap(), 42);
     });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(3);
     let mut admitted_threads = 0;
     while !worker.is_finished() {
-        assert!(Instant::now() < deadline);
+        assert!(crate::host_environment::monotonic_now() < deadline);
         let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
         if pump.receive(&mut notification).unwrap() {
             assert_eq!(notification.data.nr as i64, libc::SYS_clone);
@@ -1000,11 +1007,10 @@ fn recipe_case(mode: &str, seconds: u64) -> (PreparedRecipe, PathBuf) {
     let runtime = root.join("runtime");
     let prepared = crate::source_built_recipe::prepare_from_reference(
         &proof,
-        "stagex-transition",
-        &crate::source_built_recipe::ArtifactRef::Source {
+        ("stagex-transition", &crate::source_built_recipe::ArtifactRef::Source {
             role: SourceAuthorityRole::StagexLineage,
             path: ("").to_string(),
-        },
+        }),
         &RecipePaths {
             source_roots: &roots,
             runtime_root: &runtime,
@@ -1555,11 +1561,10 @@ fn prepare_fetcher_fixture(
     let sandbox = fs::canonicalize(env!("SNIX_BUILD_SANDBOX_SHELL")).unwrap();
     crate::source_built_recipe::prepare_from_reference(
         &proof,
-        "stagex-transition",
-        &crate::source_built_recipe::ArtifactRef::Source {
+        ("stagex-transition", &crate::source_built_recipe::ArtifactRef::Source {
             role: SourceAuthorityRole::StagexLineage,
             path: ("").to_string(),
-        },
+        }),
         &RecipePaths {
             source_roots: &roots,
             runtime_root: &root.join("runtime"),
@@ -2183,7 +2188,7 @@ fn shared_timeout_arena_never_restarts_for_resumed_leaves_or_observation() {
         last_step: "observe".into(),
         seconds_max: 1,
     }];
-    let start = Instant::now();
+    let start = crate::host_environment::monotonic_now();
     let mut deadlines = RecipeDeadlines::new(&recipe, 30, start).unwrap();
     deadlines.begin(0, start).unwrap();
     deadlines.begin(1, start + Duration::from_millis(800)).unwrap();
@@ -2218,7 +2223,7 @@ fn nested_source_timeout_uses_tightest_original_deadline_not_a_per_leaf_cap() {
             seconds_max: 2,
         },
     ];
-    let start = Instant::now();
+    let start = crate::host_environment::monotonic_now();
     let mut deadlines = RecipeDeadlines::new(&recipe, 30, start).unwrap();
     deadlines.begin(0, start).unwrap();
     deadlines.begin(1, start + Duration::from_secs(1)).unwrap();

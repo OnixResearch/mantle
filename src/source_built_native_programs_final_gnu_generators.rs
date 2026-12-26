@@ -63,25 +63,19 @@ pub(crate) fn append_source_projector(
     Ok(executable)
 }
 
-/// The original Flex filter graph selects the actual m4 child. Original tee,
-/// skeleton processing, header output, and line-directive behavior remain intact.
-pub(crate) fn append_flex_source_patch(
+pub(crate) struct FlexSourcePatch<'a> {
+    pub id: String,
+    pub source_editor: ArtifactRef,
+    pub source: ArtifactRef,
+    pub source_path: &'a str,
+    pub runtime: &'a GeneratorRuntime,
+}
+
+fn register_flex_phase_inputs(
     program: &mut NativeNodeProgram,
-    id: String,
-    source_editor: ArtifactRef,
-    source: ArtifactRef,
-    source_path: &str,
-    runtime: &GeneratorRuntime,
-) -> Result<ArtifactRef, RunError> {
+    inputs: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     use crate::source_built_stagex_programs::generators as shared;
-    require_produced(&source_editor)?;
-    require_produced(&source)?;
-    crate::source_built_recipe::relative(&id, false)?;
-    crate::source_built_recipe::relative(source_path, true)?;
-    let mut inputs = runtime.inputs.clone();
-    if inputs.insert("generator-source".into(), source).is_some() {
-        return Err(error("reserved generator source input"));
-    }
     for (name, member, text) in [
         (
             "generator-capture",
@@ -113,7 +107,11 @@ pub(crate) fn append_flex_source_patch(
             return Err(error("reserved generator phase input"));
         }
     }
-    let seams_id = format!("{id}.seams");
+    Ok(())
+}
+
+fn append_flex_seams_step(program: &mut NativeNodeProgram, id: &str, seams_id: &str) -> Result<ArtifactRef, RunError> {
+    use crate::source_built_stagex_programs::generators as shared;
     let mut seams = String::new();
     for text in [
         shared::FLEX_TEE_PIPE_START,
@@ -129,7 +127,7 @@ pub(crate) fn append_flex_source_patch(
         return Err(error("Flex source patch identity collides"));
     }
     program.steps.push(RecipeStep {
-        id: seams_id.clone(),
+        id: seams_id.to_string(),
         inputs: BTreeMap::new(),
         outputs: BTreeMap::from([("text".into(), definition(ArtifactKind::Text, super::TEXT_BYTES_MAX))]),
         operation: RecipeOperation::WriteText {
@@ -137,21 +135,41 @@ pub(crate) fn append_flex_source_patch(
             text: seams,
         },
     });
-    if inputs.insert("generator-seams".into(), produced(&seams_id, "text")).is_some()
-        || inputs.insert("generator-tool".into(), source_editor).is_some()
+    Ok(produced(seams_id, "text"))
+}
+
+/// The original Flex filter graph selects the actual m4 child. Original tee,
+/// skeleton processing, header output, and line-directive behavior remain intact.
+pub(crate) fn append_flex_source_patch(
+    program: &mut NativeNodeProgram,
+    patch: FlexSourcePatch<'_>,
+) -> Result<ArtifactRef, RunError> {
+    require_produced(&patch.source_editor)?;
+    require_produced(&patch.source)?;
+    crate::source_built_recipe::relative(&patch.id, false)?;
+    crate::source_built_recipe::relative(patch.source_path, true)?;
+    let mut inputs = patch.runtime.inputs.clone();
+    if inputs.insert("generator-source".into(), patch.source).is_some() {
+        return Err(error("reserved generator source input"));
+    }
+    register_flex_phase_inputs(program, &mut inputs)?;
+    let seams_id = format!("{}.seams", patch.id);
+    let seams_ref = append_flex_seams_step(program, &patch.id, &seams_id)?;
+    if inputs.insert("generator-seams".into(), seams_ref).is_some()
+        || inputs.insert("generator-tool".into(), patch.source_editor).is_some()
     {
         return Err(error("reserved generator source adapter inputs"));
     }
     let mut outputs = logs();
     outputs.insert("state".into(), definition(ArtifactKind::Tree, TREE_BYTES_MAX));
     program.steps.push(RecipeStep {
-        id: id.clone(),
+        id: patch.id.clone(),
         inputs,
         outputs,
         operation: RecipeOperation::Exec {
             executable_input: "generator-tool".into(),
             arguments: vec![
-                input("generator-source", source_path),
+                input("generator-source", patch.source_path),
                 output("state", ""),
                 input("generator-capture", ""),
                 input("generator-tee", ""),
@@ -159,8 +177,8 @@ pub(crate) fn append_flex_source_patch(
                 input("generator-seams", ""),
                 input("generator-child", ""),
             ],
-            environment: runtime.environment.clone(),
-            runtime_mounts: runtime.runtime_mounts.clone(),
+            environment: patch.runtime.environment.clone(),
+            runtime_mounts: patch.runtime.runtime_mounts.clone(),
             cwd_input: None,
             cwd_output: None,
             stdin_input: None,
@@ -172,5 +190,5 @@ pub(crate) fn append_flex_source_patch(
             invocation_input: None,
         },
     });
-    Ok(produced(&id, "state"))
+    Ok(produced(&patch.id, "state"))
 }

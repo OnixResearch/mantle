@@ -6,10 +6,12 @@
 use std::collections::BTreeMap;
 
 use super::Author;
+use super::ExecSpec;
 use super::FILE_BYTES_MAX;
 use super::Files;
 use super::GENERATORS;
 use super::HELPERS;
+use super::LdWriterVariantSpec;
 use super::NativeHelpers;
 use super::TREE_BYTES_MAX;
 use super::error;
@@ -54,18 +56,22 @@ fn relative(path: &str) -> Result<String, RunError> {
         .ok_or_else(|| error("binutils initial path escaped its explicit logical root"))
 }
 fn strings(source: &str) -> Result<Vec<String>, RunError> {
-    let mut result = Vec::new();
+    const MAX_SOURCE_STRINGS: usize = 4_096;
+    let mut result = Vec::with_capacity(16);
     let mut position = 0;
     while let Some(start) = source[position..].find('"') {
+        if result.len() >= MAX_SOURCE_STRINGS {
+            return Err(error("binutils source string inventory limit exceeded"));
+        }
         let start = position + start;
         let mut end = start + 1;
-        let mut escaped = false;
+        let mut is_escaped = false;
         for byte in source.as_bytes()[end..].iter() {
             end += 1;
-            if *byte == b'"' && !escaped {
+            if *byte == b'"' && !is_escaped {
                 break;
             }
-            escaped = *byte == b'\\' && !escaped;
+            is_escaped = *byte == b'\\' && !is_escaped;
         }
         result.push(
             serde_json::from_str(&source[start..end]).map_err(|e| error(format!("binutils source literal: {e}")))?,
@@ -95,75 +101,85 @@ fn bytes(name: &str) -> Result<String, RunError> {
     let body = start.split_once(" =").ok_or_else(|| error("original binutils source value"))?.1;
     let first = body.find('"').ok_or_else(|| error("missing binutils smoke literal"))?;
     let mut end = first + 1;
-    let mut escaped = false;
+    let mut is_escaped = false;
     for byte in body.as_bytes()[end..].iter() {
         end += 1;
-        if *byte == b'"' && !escaped {
+        if *byte == b'"' && !is_escaped {
             break;
         }
-        escaped = *byte == b'\\' && !escaped;
+        is_escaped = *byte == b'\\' && !is_escaped;
     }
     serde_json::from_str(&body[first..end]).map_err(|e| error(format!("original binutils smoke literal: {e}")))
 }
 fn authored(author: &mut Author<'_>, name: &str, text: String) -> Result<ArtifactRef, RunError> {
     author.builder.authored(&format!("helpers/binutils-runtime/{name}"), text)
 }
-fn project(
-    author: &mut Author<'_>,
-    native: &NativeHelpers,
-    tool: &str,
-    id: &str,
+
+struct ProjectSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
     tree: ArtifactRef,
-    path: &str,
+    path: &'a str,
     kind: ArtifactKind,
-) -> Result<ArtifactRef, RunError> {
-    author.exec(
-        tool,
-        id,
-        native.transform.clone(),
-        Files::from([("tree".into(), tree)]),
-        vec![
-            literal(if kind == ArtifactKind::Tree { "tree" } else { "copy" }),
-            input("tree", path),
+}
+
+fn project(author: &mut Author<'_>, native: &NativeHelpers, spec: ProjectSpec<'_>) -> Result<ArtifactRef, RunError> {
+    author.exec(ExecSpec {
+        tool: spec.tool,
+        id: spec.id,
+        executable: native.transform.clone(),
+        inputs: Files::from([("tree".into(), spec.tree)]),
+        arguments: vec![
+            literal(if spec.kind == ArtifactKind::Tree {
+                "tree"
+            } else {
+                "copy"
+            }),
+            input("tree", spec.path),
             output("result", ""),
         ],
-        kind,
-    )
+        kind: spec.kind,
+    })
 }
-fn installed(
-    author: &mut Author<'_>,
-    controller: &ArtifactRef,
-    tree: &ArtifactRef,
-    generated: &ArtifactRef,
-    tool: &str,
-    id: &str,
-    path: &str,
-) -> Result<ArtifactRef, RunError> {
-    author.exec(
-        tool,
-        id,
-        controller.clone(),
-        Files::from([("tree".into(), tree.clone()), ("catalog".into(), generated.clone())]),
-        vec![
+
+struct InstalledSpec<'a> {
+    controller: &'a ArtifactRef,
+    tree: &'a ArtifactRef,
+    generated: &'a ArtifactRef,
+    tool: &'a str,
+    id: &'a str,
+    path: &'a str,
+}
+
+fn installed(author: &mut Author<'_>, spec: InstalledSpec<'_>) -> Result<ArtifactRef, RunError> {
+    author.exec(ExecSpec {
+        tool: spec.tool,
+        id: spec.id,
+        executable: spec.controller.clone(),
+        inputs: Files::from([
+            ("tree".into(), spec.tree.clone()),
+            ("catalog".into(), spec.generated.clone()),
+        ]),
+        arguments: vec![
             literal("--mantle-native-installed"),
-            input("tree", path),
+            input("tree", spec.path),
             input("catalog", ""),
             output("result", ""),
         ],
-        ArtifactKind::Executable,
-    )
+        kind: ArtifactKind::Executable,
+    })
 }
 
 fn utility_variant(author: &mut Author<'_>, native: &NativeHelpers) -> Result<ArtifactRef, RunError> {
     let source = author.builder.source("stagex-configure-utility-source")?;
     let headers = author.builder.artifact("musl-native-headers")?;
     let compiler = author.builder.artifact("tcc-musl-v2")?;
-    let object = author.exec(
-        HELPERS,
-        "binutils-configure-utility-command-compile",
-        compiler,
-        Files::from([("source".into(), source), ("headers".into(), headers)]),
-        vec![
+    let object = author.exec(ExecSpec {
+        tool: HELPERS,
+        id: "binutils-configure-utility-command-compile",
+        executable: compiler,
+        inputs: Files::from([("source".into(), source), ("headers".into(), headers)]),
+        arguments: vec![
             literal("-c"),
             literal("-I"),
             input("headers", ""),
@@ -171,8 +187,8 @@ fn utility_variant(author: &mut Author<'_>, native: &NativeHelpers) -> Result<Ar
             literal("-o"),
             output("result", ""),
         ],
-        ArtifactKind::Object,
-    )?;
+        kind: ArtifactKind::Object,
+    })?;
     author.link(
         HELPERS,
         "binutils-configure-utility-command-link",
@@ -313,8 +329,7 @@ fn smoke_inputs(author: &mut Author<'_>, initial: &mut Files) -> Result<(), RunE
     Ok(())
 }
 
-fn helper_smokes() -> String {
-    let mut script=r###"
+const HELPER_SMOKES_TEMPLATE: &str = r###"
 @TCC@ -c elf-canonicalizer-smoke.c -o elf-canonicalizer-smoke-a.o
 @TCC@ -c elf-canonicalizer-smoke.c -o elf-canonicalizer-smoke-b.o
 @CANON@ "$PWD/elf-canonicalizer-smoke-a.o"
@@ -404,7 +419,10 @@ cd @RUNTIME@/sed-bridge-smoke
 expect_status 125 @LAUNCHER@ s/LTLIBOBJS/rejected/ "$PWD/input.txt" < input.txt > negative.stdout.txt 2> negative.stderr.txt
 @GREP@ -q mixed-input-authority negative.stderr.txt
 cd @RUNTIME@
-"###.to_owned();
+"###;
+
+fn helper_smokes() -> String {
+    let mut script = HELPER_SMOKES_TEMPLATE.to_owned();
     for (marker, value) in [
         ("@TCC@", dependency("tcc-musl-v2", "bin/tcc-0.9.27-musl-v2")),
         ("@CANON@", format!("{RUNTIME}/stagex-elf-local-symbol-canonicalizer")),
@@ -421,8 +439,29 @@ cd @RUNTIME@
     }
     script
 }
-fn driver(compiler_runtime_root: &str) -> Result<String, RunError> {
-    let mut script = format!("set -eu\ncd {}\n", quote(RUNTIME));
+
+fn driver_configure_cli() -> Result<String, RunError> {
+    // These are the original configure CLI, not cached substitutions.
+    let configure = ORIGINAL
+        .split_once("fn configure_arguments() -> Vec<String> {")
+        .ok_or_else(|| error("original configure CLI disappeared"))?
+        .1;
+    let configure = configure.split_once(".into_iter()").ok_or_else(|| error("original configure CLI terminator"))?.0;
+    let mut configure_args: Vec<String> = strings(configure)?.into_iter().map(|s| quote(&s)).collect();
+    let prefix_position = configure_args
+        .iter()
+        .position(|s| s == "'--with-sysroot='")
+        .ok_or_else(|| error("original configure prefix insertion point"))?;
+    configure_args.splice(prefix_position..prefix_position, [
+        quote(&format!("--prefix={PREFIX}")),
+        quote(&format!("--libdir={PREFIX}/lib")),
+    ]);
+    Ok(configure_args.join(" "))
+}
+
+fn driver_setup_section(compiler_runtime_root: &str) -> Result<String, RunError> {
+    let mut script = String::with_capacity(8_192);
+    script.push_str(&format!("set -eu\ncd {}\n", quote(RUNTIME)));
     script.push_str("expect_status() { expected=$1; shift; set +e; \"$@\"; actual=$?; set -e; test \"$actual\" -eq \"$expected\"; }\n");
     script.push_str(&format!(
         "{} -p {}/sed-spool {}/ar-scratch {}/install-destdir\n",
@@ -454,24 +493,11 @@ fn driver(compiler_runtime_root: &str) -> Result<String, RunError> {
     ));
     script.push_str(&format!("{} -s {RUNTIME}/stagex-configure-utility configure-file-symlink\nexpect_status 125 {RUNTIME}/tools/file configure-file-symlink\n",dependency("coreutils","bin/ln")));
     script.push_str(&format!("{} {RUNTIME}/source/config.sub sun4 > config-sub-sun4.stdout.txt\ntest \"$({} config-sub-sun4.stdout.txt)\" = sparc-sun-sunos4.1.1\n",dependency("bash-full","bin/bash-full"),dependency("coreutils","bin/cat")));
-    // These are the original configure CLI, not cached substitutions.
-    let configure = ORIGINAL
-        .split_once("fn configure_arguments() -> Vec<String> {")
-        .ok_or_else(|| error("original configure CLI disappeared"))?
-        .1;
-    let configure = configure.split_once(".into_iter()").ok_or_else(|| error("original configure CLI terminator"))?.0;
-    let arguments = strings(configure)?;
-    let arguments = arguments.into_iter().map(|s| quote(&s)).collect::<Vec<_>>();
-    let mut configure_args = arguments;
-    let prefix_position = configure_args
-        .iter()
-        .position(|s| s == "'--with-sysroot='")
-        .ok_or_else(|| error("original configure prefix insertion point"))?;
-    configure_args.splice(prefix_position..prefix_position, [
-        quote(&format!("--prefix={PREFIX}")),
-        quote(&format!("--libdir={PREFIX}/lib")),
-    ]);
-    let cli = configure_args.join(" ");
+    Ok(script)
+}
+
+fn driver_build_section(cli: &str) -> Result<String, RunError> {
+    let mut script = String::with_capacity(8_192);
     for class in array("CONFIGURE_CLASSES")? {
         script.push_str(&format!("cd {RUNTIME}/source/{class}\nexport MANTLE_BINUTILS_CONFIGURE_PROBE_DIR={RUNTIME}/source/{class}\nexport MANTLE_BINUTILS_CONFIGURE_PROBE_CLASS={class}\n{} {cli} > {RUNTIME}/{class}.stdout.txt 2> {RUNTIME}/{class}.stderr.txt\n",dependency("bash-full","bin/bash-full")));
     }
@@ -513,31 +539,54 @@ fn driver(compiler_runtime_root: &str) -> Result<String, RunError> {
     Ok(script)
 }
 
-pub(super) fn extend(
-    author: &mut Author<'_>,
-    native: &NativeHelpers,
-    sources: &mut Files,
-    request: &AuthoringRequest<'_>,
-) -> Result<(), RunError> {
+fn driver(compiler_runtime_root: &str) -> Result<String, RunError> {
+    let mut script = driver_setup_section(compiler_runtime_root)?;
+    let cli = driver_configure_cli()?;
+    script.push_str(&driver_build_section(&cli)?);
+    Ok(script)
+}
+
+fn adapted_slot(id: &str, raw: ArtifactRef, executable: ArtifactRef, has_generated_outputs: bool) -> ControllerSlot {
+    ControllerSlot {
+        id: id.into(),
+        executable: ControllerExecutable::Adapted {
+            executable,
+            original_image: raw,
+        },
+        inputs: Files::new(),
+        runtime_mounts: BTreeMap::new(),
+        exit_policy: RecipeExitPolicy::Normal,
+        merge_stderr: false,
+        generated_outputs: has_generated_outputs,
+    }
+}
+
+fn build_runtime_controller(author: &mut Author<'_>, native: &NativeHelpers) -> Result<ArtifactRef, RunError> {
     let bison = dependency("bison", "bin/bison");
     let flex = dependency("flex", "bin/flex");
     let source = authored(author, "controller.c", super::dispatch::controller_source(&bison, &flex)?)?;
     let object = author.compile(GENERATORS, "binutils-original-controller-compile", source, "")?;
-    let controller = author.link(
+    author.link(
         GENERATORS,
         "binutils-original-controller-link",
         &[object, native.runtime.clone(), native.assembly.clone()],
         false,
-    )?;
-    let utility = utility_variant(author, native)?;
-    let empty = author.exec(
-        GENERATORS,
-        "binutils-original-empty-tree",
-        author.builder.artifact("coreutils-mkdir")?,
-        Files::new(),
-        vec![literal("-p"), output("result", "")],
-        ArtifactKind::Tree,
-    )?;
+    )
+}
+
+fn seed_initial_workspace(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    sources: &Files,
+) -> Result<(Files, ArtifactRef), RunError> {
+    let empty = author.exec(ExecSpec {
+        tool: GENERATORS,
+        id: "binutils-original-empty-tree",
+        executable: author.builder.artifact("coreutils-mkdir")?,
+        inputs: Files::new(),
+        arguments: vec![literal("-p"), output("result", "")],
+        kind: ArtifactKind::Tree,
+    })?;
     let mut initial = Files::from([
         ("tmp".into(), empty.clone()),
         (format!("{RELATIVE}/sed-spool"), empty.clone()),
@@ -563,26 +612,30 @@ pub(super) fn extend(
     ] {
         initial.insert(format!("{RELATIVE}/{name}"), author.builder.source(id)?);
     }
-    let mut slots = Vec::new();
-    let command_inputs = Files::new();
-    let slot = |id: &str, raw: ArtifactRef, executable: ArtifactRef, generated_outputs: bool| ControllerSlot {
-        id: id.into(),
-        executable: ControllerExecutable::Adapted {
-            executable,
-            original_image: raw,
-        },
-        inputs: command_inputs.clone(),
-        runtime_mounts: BTreeMap::new(),
-        exit_policy: RecipeExitPolicy::Normal,
-        merge_stderr: false,
-        generated_outputs,
-    };
-    for name in array("COREUTILS_TOOL_NAMES")? {
+    initial.insert(relative(&dependency("musl-native", "include"))?, author.builder.artifact("musl-native-headers")?);
+    initial
+        .insert(relative(&dependency("musl-native", "lib"))?, author.builder.artifact("musl-native-libraries-tree")?);
+    initial.insert(relative(&dependency("bison", "share/bison"))?, author.builder.artifact("bison-2.3-runtime-data")?);
+    Ok((initial, empty))
+}
+
+fn register_core_and_stage_slots(
+    author: &mut Author<'_>,
+    initial: &mut Files,
+    slots: &mut Vec<ControllerSlot>,
+) -> Result<(), RunError> {
+    const MAX_RUNTIME_SLOTS: usize = 512;
+    let coreutils = array("COREUTILS_TOOL_NAMES")?;
+    slots.reserve(coreutils.len() + 32);
+    for name in coreutils {
+        if slots.len() >= MAX_RUNTIME_SLOTS {
+            return Err(error("binutils runtime slot limit exceeded"));
+        }
         let id = format!("coreutils-{name}");
         let raw = author.builder.artifact(&id)?;
         initial.insert(relative(&dependency("coreutils", &format!("bin/{name}")))?, raw.clone());
         initial.insert(format!("{RELATIVE}/tools/{name}"), raw.clone());
-        slots.push(slot(&name, raw, author.builder.artifact(&format!("phase-tool:{id}"))?, false));
+        slots.push(adapted_slot(&name, raw, author.builder.artifact(&format!("phase-tool:{id}"))?, false));
     }
     for (name, stage, path, id) in [
         ("bash-full", "bash-full", "bin/bash-full", "bash-2.05b-full"),
@@ -612,74 +665,62 @@ pub(super) fn extend(
         }
         if name != "bash-full" {
             let controlled = author.builder.artifact(&format!("phase-tool:{id}"))?;
-            slots.push(slot(name, raw.clone(), controlled.clone(), name == "tcc-0.9.27-musl-v2"));
+            if slots.len() >= MAX_RUNTIME_SLOTS {
+                return Err(error("binutils runtime slot limit exceeded"));
+            }
+            slots.push(adapted_slot(name, raw.clone(), controlled.clone(), name == "tcc-0.9.27-musl-v2"));
             for alias in aliases {
                 if *alias != name {
-                    slots.push(slot(alias, raw.clone(), controlled.clone(), name == "tcc-0.9.27-musl-v2"));
+                    if slots.len() >= MAX_RUNTIME_SLOTS {
+                        return Err(error("binutils runtime slot limit exceeded"));
+                    }
+                    slots.push(adapted_slot(alias, raw.clone(), controlled.clone(), name == "tcc-0.9.27-musl-v2"));
                 }
             }
         }
     }
-    for (name, id) in [
-        ("stagex-sed-bridge-launcher", "binutils-sed-bridge-launcher"),
-        ("stagex-configure-utility", "binutils-configure-utility"),
-        ("stagex-ylwrap-sed-runner", "binutils-ylwrap-runner"),
-        ("stagex-elf-local-symbol-canonicalizer", "binutils-elf-symbol-canonicalizer"),
-    ] {
-        let raw = author.builder.artifact(id)?;
-        initial.insert(format!("{RELATIVE}/{name}"), raw.clone());
-        if name == "stagex-configure-utility" {
-            for alias in ["sleep", "file", "emit"] {
-                initial.insert(format!("{RELATIVE}/tools/{alias}"), raw.clone());
-                slots.push(slot(alias, raw.clone(), utility.clone(), false));
-            }
-        }
-        if name == "stagex-sed-bridge-launcher" {
-            initial.insert(format!("{RELATIVE}/tools/sed"), raw.clone());
-            slots.push(slot(name, raw.clone(), raw.clone(), false));
-        }
-        if name == "stagex-ylwrap-sed-runner" {
-            let source = author.builder.source("stagex-ylwrap-sed-runner-source")?;
-            let object = author.exec(
-                HELPERS,
-                "binutils-ylwrap-command-compile",
-                author.builder.artifact("tcc-musl-v2")?,
-                Files::from([
-                    ("source".into(), source),
-                    ("headers".into(), author.builder.artifact("musl-native-headers")?),
-                ]),
-                vec![
-                    literal("-c"),
-                    literal("-I"),
-                    input("headers", ""),
-                    input("source", ""),
-                    literal("-o"),
-                    output("result", ""),
-                ],
-                ArtifactKind::Object,
-            )?;
-            let controlled = author.link(
-                HELPERS,
-                "binutils-ylwrap-command-link",
-                &[object, native.runtime.clone(), native.assembly.clone()],
-                false,
-            )?;
-            slots.push(slot(name, raw.clone(), controlled, false));
-        }
-        if name == "stagex-elf-local-symbol-canonicalizer" {
-            slots.push(slot(name, raw, author.builder.artifact("phase-tool:binutils-elf-symbol-canonicalizer")?, true));
-        }
-    }
+    Ok(())
+}
+
+fn build_ylwrap_command(author: &mut Author<'_>, native: &NativeHelpers) -> Result<ArtifactRef, RunError> {
+    let source = author.builder.source("stagex-ylwrap-sed-runner-source")?;
+    let object = author.exec(ExecSpec {
+        tool: HELPERS,
+        id: "binutils-ylwrap-command-compile",
+        executable: author.builder.artifact("tcc-musl-v2")?,
+        inputs: Files::from([
+            ("source".into(), source),
+            ("headers".into(), author.builder.artifact("musl-native-headers")?),
+        ]),
+        arguments: vec![
+            literal("-c"),
+            literal("-I"),
+            input("headers", ""),
+            input("source", ""),
+            literal("-o"),
+            output("result", ""),
+        ],
+        kind: ArtifactKind::Object,
+    })?;
+    author.link(
+        HELPERS,
+        "binutils-ylwrap-command-link",
+        &[object, native.runtime.clone(), native.assembly.clone()],
+        false,
+    )
+}
+
+fn build_chew_command(author: &mut Author<'_>, native: &NativeHelpers) -> Result<ArtifactRef, RunError> {
     let chew_source = author.builder.fetcher(GENERATORS, super::SOURCE)?;
-    let chew_object = author.exec(
-        GENERATORS,
-        "binutils-bfd-chew-command-compile",
-        author.builder.artifact("tcc-musl-v2")?,
-        Files::from([
+    let chew_object = author.exec(ExecSpec {
+        tool: GENERATORS,
+        id: "binutils-bfd-chew-command-compile",
+        executable: author.builder.artifact("tcc-musl-v2")?,
+        inputs: Files::from([
             ("source".into(), chew_source),
             ("headers".into(), author.builder.artifact("musl-native-headers")?),
         ]),
-        vec![
+        arguments: vec![
             literal("-c"),
             literal("-I"),
             input("headers", ""),
@@ -691,15 +732,56 @@ pub(super) fn extend(
             literal("-o"),
             output("result", ""),
         ],
-        ArtifactKind::Object,
-    )?;
-    let chew = author.link(
+        kind: ArtifactKind::Object,
+    })?;
+    author.link(
         GENERATORS,
         "binutils-bfd-chew-command-link",
         &[chew_object, native.runtime.clone(), native.assembly.clone()],
         false,
-    )?;
-    slots.push(slot("chew", author.builder.artifact("binutils-bfd-chew")?, chew, false));
+    )
+}
+
+fn register_helper_slots(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    initial: &mut Files,
+    slots: &mut Vec<ControllerSlot>,
+) -> Result<(), RunError> {
+    const MAX_RUNTIME_SLOTS: usize = 512;
+    let utility = utility_variant(author, native)?;
+    for (name, id) in [
+        ("stagex-sed-bridge-launcher", "binutils-sed-bridge-launcher"),
+        ("stagex-configure-utility", "binutils-configure-utility"),
+        ("stagex-ylwrap-sed-runner", "binutils-ylwrap-runner"),
+        ("stagex-elf-local-symbol-canonicalizer", "binutils-elf-symbol-canonicalizer"),
+    ] {
+        let raw = author.builder.artifact(id)?;
+        initial.insert(format!("{RELATIVE}/{name}"), raw.clone());
+        if name == "stagex-configure-utility" {
+            for alias in ["sleep", "file", "emit"] {
+                if slots.len() >= MAX_RUNTIME_SLOTS {
+                    return Err(error("binutils runtime slot limit exceeded"));
+                }
+                initial.insert(format!("{RELATIVE}/tools/{alias}"), raw.clone());
+                slots.push(adapted_slot(alias, raw.clone(), utility.clone(), false));
+            }
+        }
+        if name == "stagex-sed-bridge-launcher" {
+            initial.insert(format!("{RELATIVE}/tools/sed"), raw.clone());
+            slots.push(adapted_slot(name, raw.clone(), raw.clone(), false));
+        }
+        if name == "stagex-ylwrap-sed-runner" {
+            let controlled = build_ylwrap_command(author, native)?;
+            slots.push(adapted_slot(name, raw.clone(), controlled, false));
+        }
+        if name == "stagex-elf-local-symbol-canonicalizer" {
+            let phase = author.builder.artifact("phase-tool:binutils-elf-symbol-canonicalizer")?;
+            slots.push(adapted_slot(name, raw, phase, true));
+        }
+    }
+    let chew = build_chew_command(author, native)?;
+    slots.push(adapted_slot("chew", author.builder.artifact("binutils-bfd-chew")?, chew, false));
     slots.push(ControllerSlot {
         id: "generated".into(),
         executable: ControllerExecutable::RequestOutput {
@@ -715,10 +797,21 @@ pub(super) fn extend(
         merge_stderr: false,
         generated_outputs: false,
     });
-    initial.insert(relative(&dependency("musl-native", "include"))?, author.builder.artifact("musl-native-headers")?);
-    initial
-        .insert(relative(&dependency("musl-native", "lib"))?, author.builder.artifact("musl-native-libraries-tree")?);
-    initial.insert(relative(&dependency("bison", "share/bison"))?, author.builder.artifact("bison-2.3-runtime-data")?);
+    Ok(())
+}
+
+struct RuntimeLaunch {
+    result: crate::source_built_stagex_programs::controller::ControllerResult,
+    variant_slots: Vec<ControllerSlot>,
+    roots: ArtifactRef,
+    env: ArtifactRef,
+}
+
+fn prepare_runtime_mounts(
+    author: &mut Author<'_>,
+    request: &AuthoringRequest<'_>,
+    slots: &mut [ControllerSlot],
+) -> Result<(String, ArtifactRef), RunError> {
     // Preserve the original relative TinyCC runtime suffix at each actual
     // compiler cwd. No argv flag or configured path is substituted.
     let compiler_runtime = author.tree(
@@ -732,12 +825,7 @@ pub(super) fn extend(
         ]),
     )?;
     let compiler_runtime_root = format!("{}/stagex-binutils-original-runtime", request.proof.logical_store_prefix);
-    for slot in &mut slots {
-        slot.inputs.insert("original-compiler-runtime".into(), compiler_runtime.clone());
-        slot.runtime_mounts.insert(compiler_runtime_root.clone(), "original-compiler-runtime".into());
-    }
-    let initial = author.tree(GENERATORS, "binutils-original-initial-workspace", initial)?;
-    let mut roots = String::new();
+    let mut roots_text = String::with_capacity(256);
     for value in [
         "MANTLE-CONTROLLER-ROOTS-1",
         "mutable",
@@ -746,38 +834,48 @@ pub(super) fn extend(
         "mutable",
         "/tmp",
         "tmp",
-    ] {
-        netstring(&mut roots, value);
-    }
-    for value in [
         "runtime",
         compiler_runtime_root.as_str(),
         compiler_runtime_root.as_str(),
     ] {
-        netstring(&mut roots, value);
+        netstring(&mut roots_text, value);
     }
+    let roots = authored(author, "roots.netstrings", roots_text)?;
+    for slot in slots {
+        slot.inputs.insert("original-compiler-runtime".into(), compiler_runtime.clone());
+        slot.runtime_mounts.insert(compiler_runtime_root.clone(), "original-compiler-runtime".into());
+        slot.inputs.insert("command-roots".into(), roots.clone());
+    }
+    Ok((compiler_runtime_root, roots))
+}
+
+fn build_runtime_controller_inputs(
+    author: &mut Author<'_>,
+    (initial, empty): (Files, ArtifactRef),
+    roots: &ArtifactRef,
+    compiler_runtime_root: &str,
+) -> Result<(Files, ArtifactRef), RunError> {
+    let initial = author.tree(GENERATORS, "binutils-original-initial-workspace", initial)?;
     // All initial entries above are beneath this one carrier directory.
     let initial = author.tree(
         GENERATORS,
         "binutils-original-logical-workspace",
-        Files::from([("stagex".into(), initial.clone()), ("tmp".into(), empty)]),
+        Files::from([("stagex".into(), initial), ("tmp".into(), empty)]),
     )?;
-    let roots = authored(author, "roots.netstrings", roots)?;
-    for slot in &mut slots {
-        slot.inputs.insert("command-roots".into(), roots.clone());
-    }
     let cwd = authored(author, "cwd.txt", format!("{RUNTIME}\n"))?;
     let zero = authored(author, "zero.txt", format!("{}\n", dependency("bash-full", "bin/bash-full")))?;
-    let mut env = String::new();
+    let mut env_text = String::with_capacity(4_096);
     for (key, value) in environment() {
-        netstring(&mut env, &key);
-        netstring(&mut env, &value);
+        netstring(&mut env_text, &key);
+        netstring(&mut env_text, &value);
     }
-    let env = authored(author, "environment.netstrings", env)?;
-    let driver = authored(author, "recipe.sh", driver(&compiler_runtime_root)?)?;
-    let scripts =
-        author.tree(GENERATORS, "binutils-original-driver-source", Files::from([("recipe.sh".into(), driver)]))?;
-    let variant_slots = slots.clone();
+    let env = authored(author, "environment.netstrings", env_text)?;
+    let driver_script = authored(author, "recipe.sh", driver(compiler_runtime_root)?)?;
+    let scripts = author.tree(
+        GENERATORS,
+        "binutils-original-driver-source",
+        Files::from([("recipe.sh".into(), driver_script)]),
+    )?;
     let inputs = Files::from([
         ("scripts".into(), scripts),
         ("initial-environment".into(), env.clone()),
@@ -786,6 +884,19 @@ pub(super) fn extend(
         ("initial-cwd".into(), cwd),
         ("original-zero".into(), zero),
     ]);
+    Ok((inputs, env))
+}
+
+fn launch_runtime_controller(
+    author: &mut Author<'_>,
+    controller: &ArtifactRef,
+    workspace_seed: (Files, ArtifactRef),
+    mut slots: Vec<ControllerSlot>,
+    request: &AuthoringRequest<'_>,
+) -> Result<RuntimeLaunch, RunError> {
+    let (compiler_runtime_root, roots) = prepare_runtime_mounts(author, request, &mut slots)?;
+    let (inputs, env) = build_runtime_controller_inputs(author, workspace_seed, &roots, &compiler_runtime_root)?;
+    let variant_slots = slots.clone();
     let result = author.builder.register_controller(GENERATORS, ControllerSpec {
         id: "binutils-original-runtime".into(),
         controller: controller.clone(),
@@ -814,7 +925,21 @@ pub(super) fn extend(
         file_bytes_max: FILE_BYTES_MAX,
         tree_bytes_max: TREE_BYTES_MAX.min(request.proof.resource_bounds.disk_bytes_max),
     })?;
-    let workspace = result.workspace.clone();
+    Ok(RuntimeLaunch {
+        result,
+        variant_slots,
+        roots,
+        env,
+    })
+}
+
+fn publish_component_outputs(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    controller: &ArtifactRef,
+    result: &crate::source_built_stagex_programs::controller::ControllerResult,
+) -> Result<(), RunError> {
+    let workspace = &result.workspace;
     author
         .builder
         .publish(GENERATORS, "binutils-configure-probe-executables", result.generated.clone())?;
@@ -830,28 +955,34 @@ pub(super) fn extend(
     ] {
         let path = format!("stagex/{RELATIVE}/{path}");
         let value = if kind == ArtifactKind::Executable {
-            installed(
-                author,
-                &controller,
-                &workspace,
-                &result.generated,
-                COMPONENTS,
-                &format!("binutils-original-publish-{id}"),
-                &path,
-            )?
+            installed(author, InstalledSpec {
+                controller,
+                tree: workspace,
+                generated: &result.generated,
+                tool: COMPONENTS,
+                id: &format!("binutils-original-publish-{id}"),
+                path: &path,
+            })?
         } else {
-            project(
-                author,
-                native,
-                COMPONENTS,
-                &format!("binutils-original-publish-{id}"),
-                workspace.clone(),
-                &path,
+            project(author, native, ProjectSpec {
+                tool: COMPONENTS,
+                id: &format!("binutils-original-publish-{id}"),
+                tree: workspace.clone(),
+                path: &path,
                 kind,
-            )?
+            })?
         };
         author.builder.publish(COMPONENTS, id, value)?;
     }
+    Ok(())
+}
+
+fn publish_generated_and_headers(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    workspace: &ArtifactRef,
+) -> Result<(), RunError> {
+    const MAX_RUNTIME_PRODUCTS: usize = 256;
     let mut generated = Files::new();
     for path in crate::stagex_binutils::BINUTILS_GENERATED_SOURCE_OUTPUTS.iter().copied().chain([
         "opcodes/i386-init.h",
@@ -861,67 +992,110 @@ pub(super) fn extend(
         "binutils/sysroff.h",
         "ld/ldemul-list.h",
     ]) {
-        let reference = project(
-            author,
-            native,
-            COMPONENTS,
-            &format!("binutils-original-source-{}", generated.len()),
-            workspace.clone(),
-            &format!("stagex/{RELATIVE}/source/{path}"),
-            ArtifactKind::Text,
-        )?;
+        if generated.len() >= MAX_RUNTIME_PRODUCTS {
+            return Err(error("binutils generated source product limit exceeded"));
+        }
+        let reference = project(author, native, ProjectSpec {
+            tool: COMPONENTS,
+            id: &format!("binutils-original-source-{}", generated.len()),
+            tree: workspace.clone(),
+            path: &format!("stagex/{RELATIVE}/source/{path}"),
+            kind: ArtifactKind::Text,
+        })?;
         generated.insert(path.into(), reference);
     }
     let generated = author.tree(COMPONENTS, "binutils-original-generated-source-products", generated)?;
     author.builder.publish(COMPONENTS, "binutils-generated-sources", generated)?;
+    publish_headers_and_ldscripts(author, native, workspace)
+}
+
+fn publish_headers_and_ldscripts(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    workspace: &ArtifactRef,
+) -> Result<(), RunError> {
+    const MAX_RUNTIME_PRODUCTS: usize = 256;
     let mut headers = Files::new();
     for (name, path) in [
         ("bfd.h", "bfd/bfd.h"),
         ("ansidecl.h", "include/ansidecl.h"),
         ("symcat.h", "include/symcat.h"),
     ] {
+        if headers.len() >= MAX_RUNTIME_PRODUCTS {
+            return Err(error("binutils publication header limit exceeded"));
+        }
         headers.insert(
             name.into(),
-            project(
-                author,
-                native,
-                INSTALL,
-                &format!("binutils-original-header-{name}"),
-                workspace.clone(),
-                &format!("stagex/{RELATIVE}/source/{path}"),
-                ArtifactKind::Text,
-            )?,
+            project(author, native, ProjectSpec {
+                tool: INSTALL,
+                id: &format!("binutils-original-header-{name}"),
+                tree: workspace.clone(),
+                path: &format!("stagex/{RELATIVE}/source/{path}"),
+                kind: ArtifactKind::Text,
+            })?,
         );
     }
     let headers = author.tree(INSTALL, "binutils-original-publication-headers", headers)?;
     author.builder.artifacts.insert("publication-binutils-headers".into(), headers);
-    let ldscripts = project(
-        author,
-        native,
-        INSTALL,
-        "binutils-original-publication-ldscripts",
-        workspace.clone(),
-        &format!("stagex/{INSTALLED}/lib/ldscripts"),
-        ArtifactKind::Tree,
-    )?;
+    let ldscripts = project(author, native, ProjectSpec {
+        tool: INSTALL,
+        id: "binutils-original-publication-ldscripts",
+        tree: workspace.clone(),
+        path: &format!("stagex/{INSTALLED}/lib/ldscripts"),
+        kind: ArtifactKind::Tree,
+    })?;
     author.builder.artifacts.insert("publication-binutils-ldscripts".into(), ldscripts);
+    Ok(())
+}
+
+fn publish_installed_tools(
+    author: &mut Author<'_>,
+    controller: &ArtifactRef,
+    result: &crate::source_built_stagex_programs::controller::ControllerResult,
+) -> Result<Files, RunError> {
+    const MAX_INSTALLED_TOOLS: usize = 128;
     let mut tools = Files::new();
     for (name, _) in crate::stagex_binutils::BINUTILS_REQUIRED_TOOLS {
+        if tools.len() >= MAX_INSTALLED_TOOLS {
+            return Err(error("binutils installed tool limit exceeded"));
+        }
         let id = format!("binutils-installed-{name}");
-        let executable = installed(
-            author,
-            &controller,
-            &workspace,
-            &result.generated,
-            INSTALL,
-            &format!("binutils-original-publish-{id}"),
-            &format!("stagex/{INSTALLED}/bin/{name}"),
-        )?;
+        let executable = installed(author, InstalledSpec {
+            controller,
+            tree: &result.workspace,
+            generated: &result.generated,
+            tool: INSTALL,
+            id: &format!("binutils-original-publish-{id}"),
+            path: &format!("stagex/{INSTALLED}/bin/{name}"),
+        })?;
         author.builder.publish(INSTALL, &id, executable.clone())?;
         tools.insert(name.into(), executable);
     }
-    let writer =
-        super::ld_writer_variant(author, native, result.workspace.clone(), controller, variant_slots, roots, env)?;
+    Ok(tools)
+}
+
+pub(super) fn extend(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    sources: &mut Files,
+    request: &AuthoringRequest<'_>,
+) -> Result<(), RunError> {
+    let controller = build_runtime_controller(author, native)?;
+    let (mut initial, empty) = seed_initial_workspace(author, native, sources)?;
+    let mut slots = Vec::with_capacity(64);
+    register_core_and_stage_slots(author, &mut initial, &mut slots)?;
+    register_helper_slots(author, native, &mut initial, &mut slots)?;
+    let launch = launch_runtime_controller(author, &controller, (initial, empty), slots, request)?;
+    publish_component_outputs(author, native, &controller, &launch.result)?;
+    publish_generated_and_headers(author, native, &launch.result.workspace)?;
+    let tools = publish_installed_tools(author, &controller, &launch.result)?;
+    let writer = super::ld_writer_variant(author, native, LdWriterVariantSpec {
+        workspace: launch.result.workspace,
+        controller,
+        slots: launch.variant_slots,
+        roots: launch.roots,
+        environment: launch.env,
+    })?;
     author.builder.artifacts.insert("phase-tool:binutils-ld".into(), writer);
     let checks = authored(author, "checks.c", CHECKS.into())?;
     let checks = author.compile(SMOKE, "binutils-original-checks-compile", checks, "")?;
@@ -934,18 +1108,27 @@ pub(super) fn extend(
     smokes(author, native, &checks, &tools)
 }
 
-fn smoke(
-    author: &mut Author<'_>,
-    owner: &str,
-    id: &str,
+struct SmokeSpec<'a> {
+    owner: &'a str,
+    id: &'a str,
     executable: ArtifactRef,
-    mut inputs: Files,
+    inputs: Files,
     arguments: Vec<RecipeWord>,
     outputs: BTreeMap<String, RecipeOutput>,
     policy: RecipeExitPolicy,
-) -> Result<Files, RunError> {
+}
+
+fn smoke(author: &mut Author<'_>, spec: SmokeSpec<'_>) -> Result<Files, RunError> {
+    let SmokeSpec {
+        owner,
+        id,
+        executable,
+        mut inputs,
+        arguments,
+        mut outputs,
+        policy,
+    } = spec;
     inputs.insert("executable".into(), executable);
-    let mut outputs = outputs;
     for name in ["stdout", "stderr"] {
         outputs.insert(name.into(), super::spec(ArtifactKind::Text));
     }
@@ -974,129 +1157,158 @@ fn smoke(
         },
     })
 }
-fn smokes(
+
+struct PositiveSmokeArtifacts {
+    object: ArtifactRef,
+    executed_status: ArtifactRef,
+    ranlib_archive: ArtifactRef,
+    copied_object: ArtifactRef,
+}
+
+fn smokes_build_positive(
     author: &mut Author<'_>,
     native: &NativeHelpers,
-    checks: &ArtifactRef,
     tools: &Files,
-) -> Result<(), RunError> {
+) -> Result<PositiveSmokeArtifacts, RunError> {
     let source = authored(author, "positive.s", bytes("BINUTILS_POSITIVE_ASSEMBLY")?)?;
-    let assembled = smoke(
-        author,
-        INSTALL,
-        "binutils-original-assemble-positive",
-        tools["as"].clone(),
-        Files::from([("source".into(), source)]),
-        vec![literal("-o"), output("object", ""), input("source", "")],
-        BTreeMap::from([("object".into(), super::spec(ArtifactKind::Object))]),
-        RecipeExitPolicy::Exact { code: 0 },
-    )?;
+    let assembled = smoke(author, SmokeSpec {
+        owner: INSTALL,
+        id: "binutils-original-assemble-positive",
+        executable: tools["as"].clone(),
+        inputs: Files::from([("source".into(), source)]),
+        arguments: vec![literal("-o"), output("object", ""), input("source", "")],
+        outputs: BTreeMap::from([("object".into(), super::spec(ArtifactKind::Object))]),
+        policy: RecipeExitPolicy::Exact { code: 0 },
+    })?;
     let object = assembled["object"].clone();
-    let linked = smoke(
-        author,
-        INSTALL,
-        "binutils-original-link-positive",
-        tools["ld"].clone(),
-        Files::from([("object".into(), object.clone())]),
-        vec![literal("-o"), output("program", ""), input("object", "")],
-        BTreeMap::from([("program".into(), super::spec(ArtifactKind::Executable))]),
-        RecipeExitPolicy::Exact { code: 0 },
-    )?;
+    let linked = smoke(author, SmokeSpec {
+        owner: INSTALL,
+        id: "binutils-original-link-positive",
+        executable: tools["ld"].clone(),
+        inputs: Files::from([("object".into(), object.clone())]),
+        arguments: vec![literal("-o"), output("program", ""), input("object", "")],
+        outputs: BTreeMap::from([("program".into(), super::spec(ArtifactKind::Executable))]),
+        policy: RecipeExitPolicy::Exact { code: 0 },
+    })?;
     let positive = linked["program"].clone();
-    let published = project(
-        author,
-        native,
-        INSTALL,
-        "binutils-original-publish-positive-smoke",
-        positive.clone(),
-        "",
-        ArtifactKind::Executable,
-    )?;
+    let published = project(author, native, ProjectSpec {
+        tool: INSTALL,
+        id: "binutils-original-publish-positive-smoke",
+        tree: positive.clone(),
+        path: "",
+        kind: ArtifactKind::Executable,
+    })?;
     author.builder.publish(INSTALL, "binutils-positive-smoke-executable", published)?;
-    let executed = smoke(
-        author,
-        SMOKE,
-        "binutils-original-execute-positive",
-        positive,
-        Files::new(),
-        Vec::new(),
-        BTreeMap::new(),
-        RecipeExitPolicy::Exact { code: 42 },
-    )?;
+    let executed = smoke(author, SmokeSpec {
+        owner: SMOKE,
+        id: "binutils-original-execute-positive",
+        executable: positive,
+        inputs: Files::new(),
+        arguments: Vec::new(),
+        outputs: BTreeMap::new(),
+        policy: RecipeExitPolicy::Exact { code: 42 },
+    })?;
+    let (ranlib_archive, copied_object) = smokes_archive_and_copy(author, tools, &object)?;
+    Ok(PositiveSmokeArtifacts {
+        object,
+        executed_status: executed["exit-status"].clone(),
+        ranlib_archive,
+        copied_object,
+    })
+}
+
+fn smokes_archive_and_copy(
+    author: &mut Author<'_>,
+    tools: &Files,
+    object: &ArtifactRef,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
     let object_tree = author.tree(
         SMOKE,
         "binutils-original-smoke-object-tree",
         Files::from([("positive.o".into(), object.clone())]),
     )?;
-    let archive = smoke(
-        author,
-        SMOKE,
-        "binutils-original-archive-positive",
-        tools["ar"].clone(),
-        Files::from([("object".into(), object_tree)]),
-        vec![literal("rc"), output("archive", ""), input("object", "positive.o")],
-        BTreeMap::from([("archive".into(), super::spec(ArtifactKind::Archive))]),
-        RecipeExitPolicy::Exact { code: 0 },
-    )?;
-    let ranlib = smoke(
-        author,
-        SMOKE,
-        "binutils-original-ranlib-positive",
-        tools["ranlib"].clone(),
-        Files::from([("seed".into(), archive["archive"].clone())]),
-        vec![output("archive", "")],
-        BTreeMap::from([("archive".into(), super::spec(ArtifactKind::Archive))]),
-        RecipeExitPolicy::Exact { code: 0 },
-    )?;
+    let archive = smoke(author, SmokeSpec {
+        owner: SMOKE,
+        id: "binutils-original-archive-positive",
+        executable: tools["ar"].clone(),
+        inputs: Files::from([("object".into(), object_tree)]),
+        arguments: vec![literal("rc"), output("archive", ""), input("object", "positive.o")],
+        outputs: BTreeMap::from([("archive".into(), super::spec(ArtifactKind::Archive))]),
+        policy: RecipeExitPolicy::Exact { code: 0 },
+    })?;
+    let ranlib = smoke(author, SmokeSpec {
+        owner: SMOKE,
+        id: "binutils-original-ranlib-positive",
+        executable: tools["ranlib"].clone(),
+        inputs: Files::from([("seed".into(), archive["archive"].clone())]),
+        arguments: vec![output("archive", "")],
+        outputs: BTreeMap::from([("archive".into(), super::spec(ArtifactKind::Archive))]),
+        policy: RecipeExitPolicy::Exact { code: 0 },
+    })?;
     if let Some(last) = author.builder.recipe.steps.last_mut()
         && let RecipeOperation::Exec { output_seeds, .. } = &mut last.operation
     {
         output_seeds.insert("archive".into(), "seed".into());
     }
-    let copied = smoke(
-        author,
-        SMOKE,
-        "binutils-original-objcopy-positive",
-        tools["objcopy"].clone(),
-        Files::from([("object".into(), object.clone())]),
-        vec![input("object", ""), output("object", "")],
-        BTreeMap::from([("object".into(), super::spec(ArtifactKind::Object))]),
-        RecipeExitPolicy::Exact { code: 0 },
-    )?;
-    let mut observations = Files::from([("execution-status".into(), executed["exit-status"].clone())]);
-    for (tool, id, source, args, marker) in [
-        ("ar", "archive-list", ranlib["archive"].clone(), vec![literal("t")], "positive.o"),
-        ("nm", "nm-positive", object.clone(), vec![], "_start"),
-        ("objdump", "objdump-positive", copied["object"].clone(), vec![literal("-d")], "syscall"),
-        ("readelf", "readelf-positive", object, vec![literal("-h")], "ELF64"),
+    let copied = smoke(author, SmokeSpec {
+        owner: SMOKE,
+        id: "binutils-original-objcopy-positive",
+        executable: tools["objcopy"].clone(),
+        inputs: Files::from([("object".into(), object.clone())]),
+        arguments: vec![input("object", ""), output("object", "")],
+        outputs: BTreeMap::from([("object".into(), super::spec(ArtifactKind::Object))]),
+        policy: RecipeExitPolicy::Exact { code: 0 },
+    })?;
+    Ok((ranlib["archive"].clone(), copied["object"].clone()))
+}
+
+fn smokes_positive_checks(
+    author: &mut Author<'_>,
+    checks: &ArtifactRef,
+    tools: &Files,
+    built: PositiveSmokeArtifacts,
+    observations: &mut Files,
+) -> Result<(), RunError> {
+    for (tool, id, source, mut args, marker) in [
+        ("ar", "archive-list", built.ranlib_archive, vec![literal("t")], "positive.o"),
+        ("nm", "nm-positive", built.object.clone(), vec![], "_start"),
+        ("objdump", "objdump-positive", built.copied_object, vec![literal("-d")], "syscall"),
+        ("readelf", "readelf-positive", built.object, vec![literal("-h")], "ELF64"),
     ] {
-        let mut args = args;
         args.push(input("source", ""));
-        let result = smoke(
-            author,
-            SMOKE,
-            &format!("binutils-original-{id}"),
-            tools[tool].clone(),
-            Files::from([("source".into(), source)]),
-            args,
-            BTreeMap::new(),
-            RecipeExitPolicy::Exact { code: 0 },
-        )?;
-        let checked = author.exec(
-            SMOKE,
-            &format!("binutils-original-{id}-marker"),
-            checks.clone(),
-            Files::from([("source".into(), result["stdout"].clone())]),
-            vec![
+        let result = smoke(author, SmokeSpec {
+            owner: SMOKE,
+            id: &format!("binutils-original-{id}"),
+            executable: tools[tool].clone(),
+            inputs: Files::from([("source".into(), source)]),
+            arguments: args,
+            outputs: BTreeMap::new(),
+            policy: RecipeExitPolicy::Exact { code: 0 },
+        })?;
+        let checked = author.exec(ExecSpec {
+            tool: SMOKE,
+            id: &format!("binutils-original-{id}-marker"),
+            executable: checks.clone(),
+            inputs: Files::from([("source".into(), result["stdout"].clone())]),
+            arguments: vec![
                 literal("contains"),
                 input("source", ""),
                 output("result", ""),
                 literal(marker),
             ],
-            ArtifactKind::Text,
-        )?;
+            kind: ArtifactKind::Text,
+        })?;
         observations.insert(id.into(), checked);
     }
+    Ok(())
+}
+
+fn smokes_negative_checks(
+    author: &mut Author<'_>,
+    checks: &ArtifactRef,
+    tools: &Files,
+    observations: &mut Files,
+) -> Result<(), RunError> {
     for (tool, id, constant, args, has_output) in [
         (
             "as",
@@ -1120,16 +1332,15 @@ fn smokes(
         } else {
             BTreeMap::new()
         };
-        let result = smoke(
-            author,
-            SMOKE,
-            &format!("binutils-original-{id}"),
-            tools[tool].clone(),
-            Files::from([("source".into(), source)]),
-            args,
+        let result = smoke(author, SmokeSpec {
+            owner: SMOKE,
+            id: &format!("binutils-original-{id}"),
+            executable: tools[tool].clone(),
+            inputs: Files::from([("source".into(), source)]),
+            arguments: args,
             outputs,
-            RecipeExitPolicy::Normal,
-        )?;
+            policy: RecipeExitPolicy::Normal,
+        })?;
         if has_output
             && let Some(last) = author.builder.recipe.steps.last_mut()
             && let RecipeOperation::Exec { cwd_output, .. } = &mut last.operation
@@ -1142,16 +1353,29 @@ fn smokes(
             inputs.insert("work".into(), result["work"].clone());
             arguments.push(input("work", "rejected"));
         }
-        let checked = author.exec(
-            SMOKE,
-            &format!("binutils-original-{id}-check"),
-            checks.clone(),
+        let checked = author.exec(ExecSpec {
+            tool: SMOKE,
+            id: &format!("binutils-original-{id}-check"),
+            executable: checks.clone(),
             inputs,
             arguments,
-            ArtifactKind::Text,
-        )?;
+            kind: ArtifactKind::Text,
+        })?;
         observations.insert(id.into(), checked);
     }
+    Ok(())
+}
+
+fn smokes(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    checks: &ArtifactRef,
+    tools: &Files,
+) -> Result<(), RunError> {
+    let built = smokes_build_positive(author, native, tools)?;
+    let mut observations = Files::from([("execution-status".into(), built.executed_status.clone())]);
+    smokes_positive_checks(author, checks, tools, built, &mut observations)?;
+    smokes_negative_checks(author, checks, tools, &mut observations)?;
     let receipt = author.tree(SMOKE, "binutils-original-runtime-smoke-observations", observations)?;
     author.builder.publish(SMOKE, "binutils-runtime-smoke", receipt)
 }

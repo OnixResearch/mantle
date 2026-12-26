@@ -32,7 +32,9 @@ use fs2::FileExt;
 use serde::Deserialize;
 use serde::Serialize;
 use snix_store::path_info::PathInfo;
+#[cfg(test)]
 use tokio::io::AsyncRead;
+#[cfg(test)]
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
@@ -41,6 +43,7 @@ pub const REMOTE_TRANSFER_DURABLE_STATE_SCHEMA: &str = "mantle-remote-transfer-s
 pub const REMOTE_TRANSFER_DATA_FRAME_SCHEMA: &str = "mantle-remote-transfer-data-frame-v1";
 pub const REMOTE_TRANSFER_STATE_DIR: &str = "remote-transfers";
 pub const REMOTE_TRANSFER_RECEIVER_DIR: &str = "remote-transfer-receiver";
+#[cfg(test)]
 pub const MAX_REMOTE_INLINE_FIXTURE_BOOTSTRAP_BYTES: u64 = 262_144;
 pub const MAX_REMOTE_TRANSFER_DURABLE_STATE_BYTES_HARD: u64 = 2_097_152;
 pub const MAX_REMOTE_TRANSFER_LEASE_REFS_HARD: u32 = 1_000_000;
@@ -64,6 +67,7 @@ pub enum RemoteTransferDirection {
     Download,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteInlinePayloadCapability {
     Fixture,
@@ -147,7 +151,7 @@ pub struct RemoteTransferShellReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTransferStateLoad {
     Missing,
-    Loaded(RemoteTransferDurableState),
+    Loaded(Box<RemoteTransferDurableState>),
     StaleInvalidated,
     ExpiredInvalidated,
 }
@@ -450,6 +454,7 @@ pub fn prepare_file_transfer_artifact(
     })
 }
 
+#[cfg(test)]
 pub struct InlineTransferArtifactRequest<'a> {
     capability: RemoteInlinePayloadCapability,
     artifact_id: RemoteTransferArtifactId,
@@ -461,6 +466,7 @@ pub struct InlineTransferArtifactRequest<'a> {
 }
 
 /// The only inline path is explicit and hard-capped for fixtures/bootstrap.
+#[cfg(test)]
 #[expect(
     tigerstyle::too_many_parameters,
     reason = "stable fixture/bootstrap API delegates immediately to the named inline artifact request"
@@ -485,6 +491,7 @@ pub fn prepare_inline_fixture_or_bootstrap_artifact(
     })
 }
 
+#[cfg(test)]
 fn prepare_inline_transfer_artifact(
     request: InlineTransferArtifactRequest<'_>,
 ) -> Result<PreparedRemoteTransferArtifact, String> {
@@ -629,6 +636,7 @@ async fn prepare_nar_transfer_artifact_request(
     Ok(prepared)
 }
 
+#[cfg(test)]
 pub async fn prepare_castore_blob_transfer_artifact(
     store: &crunch_store::OwnedTransferObjectStore,
     digest: snix_castore::B3Digest,
@@ -661,6 +669,7 @@ pub async fn prepare_castore_blob_transfer_artifact(
     Ok(prepared)
 }
 
+#[cfg(test)]
 pub async fn prepare_castore_directory_transfer_artifact(
     store: &crunch_store::OwnedTransferObjectStore,
     digest: snix_castore::B3Digest,
@@ -691,6 +700,7 @@ pub async fn prepare_castore_directory_transfer_artifact(
     })
 }
 
+#[cfg(test)]
 pub fn prepare_pathinfo_transfer_artifact(
     path_info: &PathInfo,
     spool_dir: &Path,
@@ -721,6 +731,7 @@ pub fn prepare_pathinfo_transfer_artifact_with_id(
     })
 }
 
+#[cfg(test)]
 pub fn prepare_attestation_transfer_artifact(
     identity_blake3: &str,
     canonical_bytes: &[u8],
@@ -746,6 +757,7 @@ pub fn prepare_attestation_transfer_artifact(
     })
 }
 
+#[cfg(test)]
 pub fn prepare_source_bundle_transfer_artifact(
     source_identity: &str,
     bundle_path: &Path,
@@ -766,6 +778,7 @@ pub fn prepare_source_bundle_transfer_artifact(
     })
 }
 
+#[cfg(test)]
 pub fn prepare_delta_transfer_artifacts(
     frames: &[crunch_delta::DeltaTransferFrame],
     spool_dir: &Path,
@@ -871,6 +884,7 @@ fn scan_artifact_file(path: &Path, policy: RemoteTransferPolicy) -> Result<Artif
     })
 }
 
+#[cfg(test)]
 async fn copy_async_reader_bounded<R: AsyncRead + Unpin>(reader: R, path: &Path, max_bytes: u64) -> Result<(), String> {
     let mut file = tokio::fs::File::create(path).await.map_err(|err| format!("creating spool: {err}"))?;
     let copied = tokio::io::copy(&mut reader.take(max_bytes.saturating_add(1)), &mut file)
@@ -887,6 +901,7 @@ async fn copy_async_reader_bounded<R: AsyncRead + Unpin>(reader: R, path: &Path,
     file.flush().await.map_err(|err| format!("flushing transfer spool: {err}"))
 }
 
+#[cfg(test)]
 struct DeltaBytesRequest<'a> {
     prefix: &'a str,
     expected: &'a snix_castore::B3Digest,
@@ -896,6 +911,7 @@ struct DeltaBytesRequest<'a> {
     policy: RemoteTransferPolicy,
 }
 
+#[cfg(test)]
 fn prepare_delta_bytes(request: DeltaBytesRequest<'_>) -> Result<PreparedRemoteTransferArtifact, String> {
     let digest = data_encoding::HEXLOWER.encode(request.expected.as_ref());
     if blake3::hash(request.bytes).to_hex().as_str() != digest {
@@ -1014,6 +1030,7 @@ fn begin_remote_transfer_receive_request(
 }
 
 impl RemoteTransferReceiveSession {
+    #[cfg(test)]
     pub fn manifest(&self) -> &CanonicalRemoteTransferManifest {
         &self.manifest
     }
@@ -1148,6 +1165,7 @@ impl RemoteTransferReceiveSession {
 }
 
 /// Run receiver-demanded chunks with one bounded reservation before each read.
+#[cfg(test)]
 pub fn execute_prepared_remote_transfer(
     prepared: &PreparedRemoteTransfer,
     policy: RemoteTransferPolicy,
@@ -1164,7 +1182,7 @@ pub fn execute_prepared_remote_transfer(
     let _session_lock = acquire_remote_transfer_session_lock(state_dir, &scope.session_id)?;
     let checkpoint_path = remote_transfer_state_path(state_dir, &scope.session_id);
     let previous = match load_remote_transfer_state(state_dir, &scope, policy, options.now_unix_s)? {
-        RemoteTransferStateLoad::Loaded(state) => Some(state),
+        RemoteTransferStateLoad::Loaded(state) => Some(*state),
         RemoteTransferStateLoad::Missing
         | RemoteTransferStateLoad::StaleInvalidated
         | RemoteTransferStateLoad::ExpiredInvalidated => None,
@@ -1208,6 +1226,7 @@ pub fn execute_prepared_remote_transfer(
     })
 }
 
+#[cfg(test)]
 struct RunMissingChunksRequest<'a> {
     prepared: &'a PreparedRemoteTransfer,
     policy: RemoteTransferPolicy,
@@ -1219,6 +1238,7 @@ struct RunMissingChunksRequest<'a> {
     resume: RemoteTransferResumePlan,
 }
 
+#[cfg(test)]
 fn run_missing_chunks(request: RunMissingChunksRequest<'_>) -> Result<RemoteTransferShellReport, String> {
     debug_assert!(!request.prepared.sources.is_empty());
     debug_assert!(request.resume.demand.missing_bytes <= request.prepared.manifest.total_bytes);
@@ -1282,6 +1302,7 @@ fn run_missing_chunks(request: RunMissingChunksRequest<'_>) -> Result<RemoteTran
     })
 }
 
+#[cfg(test)]
 fn initial_transfer_credit(
     resume: &mut RemoteTransferResumePlan,
     previous: Option<&RemoteTransferDurableState>,
@@ -1297,6 +1318,7 @@ fn initial_transfer_credit(
     }
 }
 
+#[cfg(test)]
 struct FinishMissingChunksRequest<'a> {
     prepared: &'a PreparedRemoteTransfer,
     policy: RemoteTransferPolicy,
@@ -1313,6 +1335,7 @@ struct FinishMissingChunksRequest<'a> {
     checkpoint_path: &'a Path,
 }
 
+#[cfg(test)]
 fn finish_missing_chunks(request: FinishMissingChunksRequest<'_>) -> Result<RemoteTransferShellReport, String> {
     assemble_remote_transfer_artifacts(request.receiver_root, &request.prepared.manifest)?;
     let receiver_after =
@@ -1354,6 +1377,7 @@ fn finish_missing_chunks(request: FinishMissingChunksRequest<'_>) -> Result<Remo
     })
 }
 
+#[cfg(test)]
 struct TransferChunkRequest<'a> {
     prepared: &'a PreparedRemoteTransfer,
     policy: RemoteTransferPolicy,
@@ -1367,6 +1391,7 @@ struct TransferChunkRequest<'a> {
     progress_step: u64,
 }
 
+#[cfg(test)]
 fn transfer_one_chunk(request: TransferChunkRequest<'_>) -> Result<RemoteTransferCreditState, String> {
     let missing = request.missing;
     let grant = RemoteTransferCreditGrant {
@@ -1517,7 +1542,7 @@ pub fn load_remote_transfer_state(
     validate_durable_state(&state, policy)?;
     assert_eq!(state.checkpoint.scope, *expected_scope);
     assert!(now_unix_s <= state.lease.expires_unix_s);
-    Ok(RemoteTransferStateLoad::Loaded(state))
+    Ok(RemoteTransferStateLoad::Loaded(Box::new(state)))
 }
 
 fn read_transfer_checkpoint_bounded(file: File, capacity_hint_bytes: u64) -> Result<Vec<u8>, String> {
@@ -1680,6 +1705,7 @@ fn validate_canonical_remote_transfer_manifest(
     Ok(())
 }
 
+#[cfg(test)]
 fn transfer_lease(
     prepared: &PreparedRemoteTransfer,
     options: RemoteTransferRunOptions,
@@ -1782,6 +1808,7 @@ fn validate_run_options(options: RemoteTransferRunOptions) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(test)]
 fn should_interrupt(limit: Option<u32>, sent_count: usize) -> Result<bool, String> {
     let sent = u32::try_from(sent_count).map_err(|_| reason(RemoteTransferReasonCode::ArithmeticOverflow))?;
     Ok(limit.is_some_and(|limit| sent >= limit))
@@ -1934,6 +1961,7 @@ fn receiver_artifact_path(root: &Path, id: &RemoteTransferArtifactId) -> PathBuf
     root.join("artifacts").join(blake3::hash(id.as_str().as_bytes()).to_hex().to_string())
 }
 
+#[cfg(test)]
 fn hash_file_blake3(path: &Path) -> Result<RemoteTransferDigest, String> {
     let mut file = File::open(path).map_err(|err| format!("opening content for BLAKE3: {err}"))?;
     hash_reader_blake3(&mut file)
@@ -1983,6 +2011,7 @@ fn verify_nar_sha256(path: &Path, path_info: &PathInfo) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn copy_file_bounded(source: &Path, target: &Path, max_bytes: u64) -> Result<(), String> {
     let metadata = fs::metadata(source).map_err(|err| format!("reading source metadata: {err}"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes {
@@ -2198,6 +2227,7 @@ fn reason(code: RemoteTransferReasonCode) -> String {
     code.as_str().to_string()
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RemoteTransferFallbackReason {
@@ -2206,6 +2236,7 @@ pub enum RemoteTransferFallbackReason {
     FullNarUnavailable,
 }
 
+#[cfg(test)]
 impl RemoteTransferFallbackReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2216,6 +2247,7 @@ impl RemoteTransferFallbackReason {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteTransferFallbackReport {
     pub transfer: RemoteTransferShellReport,
@@ -2224,6 +2256,7 @@ pub struct RemoteTransferFallbackReport {
 
 /// Try ordinary delta identities first, then an ordinary full-NAR manifest.
 /// Both paths retain the same digest, closure, PathInfo, and admission gates.
+#[cfg(test)]
 pub fn execute_delta_with_full_nar_fallback(
     delta: Option<&PreparedRemoteTransfer>,
     full_nar: Option<&PreparedRemoteTransfer>,

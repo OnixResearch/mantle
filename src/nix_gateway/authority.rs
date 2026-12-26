@@ -28,6 +28,9 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const MAX_AUTHORITY_BYTES: u64 = 1024 * 1024;
+const MAX_HOLDER_AUDIENCE_BYTES: usize = 512;
+const MAX_HOLDER_RESOURCE_BYTES: usize = 4 * 1024;
+const MAX_HOLDER_ABILITY_BYTES: usize = 256;
 /// Both paths must already exist and be owner-private. Updating the authority
 /// file atomically updates policy, keys, proofs, revocation and generation.
 #[derive(Deserialize)]
@@ -323,7 +326,7 @@ impl GatewayVerifier {
             return Err(Error);
         }
         let replay = self.replay_for(&request)?;
-        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay);
+        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay)?;
         let inner = loaded.verifier().verify(request, &invocation, &boundaries)?;
         Ok(GatewaySession { inner, project_filter })
     }
@@ -354,7 +357,7 @@ impl GatewayVerifier {
         // Constructing this replay adapter is non-consuming. Basalt revalidation
         // does NOT call it; only initial verify can spend the holder nonce.
         let replay = self.replay_for(request)?;
-        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay);
+        let boundaries = loaded.boundaries(now, &revocations, &policies, &replay)?;
         loaded.verifier().revalidate(&session.inner, &boundaries)?;
         Ok(session.admission_facts())
     }
@@ -479,8 +482,14 @@ impl Loaded {
         revocations: &'a dyn ucan::RevocationChecker,
         policies: &'a dyn ucan::CaveatPolicySet,
         replay: &'a dyn ucan::HolderInvocationReplayAdmission,
-    ) -> UcanEnforcementBoundaries<'a> {
-        UcanEnforcementBoundaries {
+    ) -> Result<UcanEnforcementBoundaries<'a>, Error> {
+        let holder_limits = ucan::HolderInvocationLimits::try_new(
+            MAX_HOLDER_AUDIENCE_BYTES,
+            MAX_HOLDER_RESOURCE_BYTES,
+            MAX_HOLDER_ABILITY_BYTES,
+        )
+        .map_err(|_| Error)?;
+        Ok(UcanEnforcementBoundaries {
             verification_time: ucan::VerificationTime::from_unix_seconds(now),
             key_resolver: &self.keys,
             trusted_roots: &self.snapshot.trusted_roots,
@@ -489,8 +498,8 @@ impl Loaded {
             caveat_policies: policies,
             replay,
             verification_limits: ucan::VerificationLimits::strict(),
-            holder_limits: ucan::HolderInvocationLimits::default(),
-        }
+            holder_limits,
+        })
     }
 }
 struct CurrentRevocations {
@@ -567,9 +576,10 @@ fn private_read(path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
     {
         return Err(Error);
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    let capacity = usize::try_from(metadata.len()).map_err(|_| Error)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
     file.take(MAX_AUTHORITY_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Error)?;
-    if bytes.len() as u64 > MAX_AUTHORITY_BYTES {
+    if u64::try_from(bytes.len()).map_err(|_| Error)? > MAX_AUTHORITY_BYTES {
         return Err(Error);
     }
     Ok(bytes)

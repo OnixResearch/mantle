@@ -2,13 +2,12 @@
 //! overlay. All original output/status calls use the compiled standard library.
 pub(super) fn source() -> String {
     let original = include_str!("source_built_mantle_programs_rust_probes.rs");
-    let stdin = original
-        .split_once("const AUTOCFG_STDIN_BEFORE:")
-        .expect("original autocfg stdin declaration")
-        .1
-        .split_once("/// Preserve actual random UUID")
-        .expect("original autocfg stdin boundary")
-        .0;
+    let Some((_, after_decl)) = original.split_once("const AUTOCFG_STDIN_BEFORE:") else {
+        return String::from("compile_error!(\"missing original autocfg stdin declaration\");\n");
+    };
+    let Some((stdin, _)) = after_decl.split_once("/// Preserve actual random UUID") else {
+        return String::from("compile_error!(\"missing original autocfg stdin boundary\");\n");
+    };
     format!(
         r#"
 const AUTOCFG_STDIN_BEFORE:{stdin}

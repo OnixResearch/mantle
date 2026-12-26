@@ -69,6 +69,129 @@ pub struct GatewayEvidence<'a> {
     attempt_identity: String,
 }
 
+fn validate_public_identity(record: &GatewayAttemptRecord) -> Result<(), Error> {
+    if !crunch_remote_core::output::is_blake3_hex_digest(&record.public_id)
+        || !crunch_nix_gateway_core::valid_store_path(&record.drv_path, true)
+        || [&record.subject, &record.account, &record.project, &record.request_id]
+            .iter()
+            .any(|id| !resource::valid_id(id))
+    {
+        return Err(Error("gateway-evidence-public-identity"));
+    }
+    Ok(())
+}
+
+fn validate_single_entry_quota_ledger<'a>(
+    record: &'a GatewayAttemptRecord,
+    entry: &quota::Entry,
+) -> Result<&'a crate::remote_build::RemoteProductionAttemptBinding, Error> {
+    let binding = record.binding.as_ref().ok_or(Error("gateway-evidence-binding-missing"))?;
+    let r = &entry.reservation;
+    if record.request_digest != *blake3::hash(record.drv_path.as_bytes()).as_bytes()
+        || r.job != binding.job_id
+        || r.attempt != binding.attempt_id
+        || r.fence != binding.fence_generation
+        || r.project != record.project
+        || r.account != record.account
+        || r.request_digest != hex(&record.request_digest)
+    {
+        return Err(Error("gateway-evidence-scope-conflict"));
+    }
+    let mut ledger = quota::Ledger {
+        schema: String::from(quota::LEDGER_SCHEMA),
+        revision: 0,
+        entries: std::collections::BTreeMap::new(),
+        observations: std::collections::BTreeMap::new(),
+        resource_contexts: std::collections::BTreeMap::new(),
+    };
+    ledger.entries.insert(r.attempt.as_str().to_owned(), entry.clone());
+    ledger.validate().map_err(|_| Error("gateway-evidence-quota-invalid"))?;
+    Ok(binding)
+}
+
+fn initial_execution_bundle(
+    producer_policy: [u8; 32],
+    request: v::ServiceRequestRecord,
+    attempt: v::AttemptRecord,
+) -> v::BuildServiceBundle {
+    v::BuildServiceBundle {
+        profile: v::BuildServiceEvidenceProfile {
+            profile_id: v::BUILD_SERVICE_PROFILE_ID.into(),
+            profile_version: 1,
+            canonicalization: v::BUILD_SERVICE_CANONICALIZATION.into(),
+            producer_policy: hex(&producer_policy),
+            claimed_observation_classes: vec!["usage".into()],
+            non_claims: boundary(),
+        },
+        service_requests: vec![request],
+        attempts: vec![attempt],
+        transitions: vec![],
+        authority_decisions: vec![],
+        machine_classes: vec![],
+        resource_decisions: vec![],
+        resource_observations: vec![],
+        retry_edges: vec![],
+        usage_records: vec![],
+        build_results: vec![],
+        reuse_edges: vec![],
+        orchestration_jobs: vec![],
+        external_statuses: vec![],
+    }
+}
+
+fn verify_reuse_alignment(
+    record: &GatewayAttemptRecord,
+    reuse: &crate::remote_build::gateway::GatewayReuseRecord,
+    producer_bundle: &v::BuildServiceBundle,
+) -> Result<String, Error> {
+    let digest = reuse
+        .producer_evidence
+        .strip_suffix(".json")
+        .ok_or(Error("gateway-evidence-reuse-producer-reference"))?;
+    let bytes = serde_json::to_vec(producer_bundle).map_err(|_| Error("gateway-evidence-encoding"))?;
+    if bytes.len() > MAX_EVIDENCE_BYTES || blake3::hash(&bytes).to_hex().as_str() != digest {
+        return Err(Error("gateway-evidence-reuse-producer-content"));
+    }
+    let binding = record.binding.as_ref().ok_or(Error("gateway-evidence-binding-missing"))?;
+    let producer_request = producer_bundle
+        .service_requests
+        .iter()
+        .find(|r| r.request_id == reuse.producer_public_id)
+        .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
+    let producer_identity = v::service_request_identity(producer_request);
+    let result = producer_bundle
+        .build_results
+        .iter()
+        .find(|r| r.result_id == hex(&reuse.result_evidence) && r.request_identity == producer_identity)
+        .ok_or(Error("gateway-evidence-reuse-result-missing"))?;
+    let attempt = producer_bundle
+        .attempts
+        .iter()
+        .find(|a| v::attempt_identity(a) == result.attempt_identity)
+        .ok_or(Error("gateway-evidence-reuse-parent-missing"))?;
+    if reuse.consumer_project != record.project
+        || record.public_id == reuse.producer_public_id
+        || record.request_digest != *blake3::hash(record.drv_path.as_bytes()).as_bytes()
+        || record.request_id != reuse.producer_request_id
+        || producer_request.concrete_request_hash != hex(&record.request_digest)
+        || record.result_evidence != Some(reuse.result_evidence)
+        || attempt.attempt_id != binding.attempt_id.as_str()
+        || u64::from(attempt.generation) != binding.fence_generation.get()
+        || result.platform != record.platform
+        || result.outputs.len() != record.produced_outputs.len()
+        || result.outputs.iter().any(|o| {
+            !record
+                .produced_outputs
+                .iter()
+                .any(|p| p.logical_path == o.path && p.content_digest_blake3 == o.content_hash)
+        })
+        || (reuse.producer_project != reuse.consumer_project && reuse.sharing_scope.is_none())
+    {
+        return Err(Error("gateway-evidence-reuse-scope"));
+    }
+    Ok(result.attempt_identity.clone())
+}
+
 impl<'a> GatewayEvidence<'a> {
     // r[impl remote_builds.gateway_non_claims]
     pub fn new(
@@ -79,29 +202,8 @@ impl<'a> GatewayEvidence<'a> {
         if record.reuse.is_some() {
             return Err(Error("gateway-evidence-reuse-no-reservation"));
         }
-        let binding = record.binding.as_ref().ok_or(Error("gateway-evidence-binding-missing"))?;
-        let r = &entry.reservation;
-        if !crunch_remote_core::output::is_blake3_hex_digest(&record.public_id)
-            || !crunch_nix_gateway_core::valid_store_path(&record.drv_path, true)
-            || [&record.subject, &record.account, &record.project, &record.request_id]
-                .iter()
-                .any(|id| !resource::valid_id(id))
-        {
-            return Err(Error("gateway-evidence-public-identity"));
-        }
-        if record.request_digest != *blake3::hash(record.drv_path.as_bytes()).as_bytes()
-            || r.job != binding.job_id
-            || r.attempt != binding.attempt_id
-            || r.fence != binding.fence_generation
-            || r.project != record.project
-            || r.account != record.account
-            || r.request_digest != hex(&record.request_digest)
-        {
-            return Err(Error("gateway-evidence-scope-conflict"));
-        }
-        let mut ledger = quota::Ledger::default();
-        ledger.entries.insert(r.attempt.as_str().to_owned(), entry.clone());
-        ledger.validate().map_err(|_| Error("gateway-evidence-quota-invalid"))?;
+        validate_public_identity(record)?;
+        let binding = validate_single_entry_quota_ledger(record, entry)?;
         let request = v::ServiceRequestRecord {
             request_id: record.public_id.clone(),
             concrete_request_hash: hex(&record.request_digest),
@@ -123,29 +225,7 @@ impl<'a> GatewayEvidence<'a> {
             non_claims: boundary(),
         };
         let attempt_identity = v::attempt_identity(&attempt);
-        let bundle = v::BuildServiceBundle {
-            profile: v::BuildServiceEvidenceProfile {
-                profile_id: v::BUILD_SERVICE_PROFILE_ID.into(),
-                profile_version: 1,
-                canonicalization: v::BUILD_SERVICE_CANONICALIZATION.into(),
-                producer_policy: hex(&producer_policy),
-                claimed_observation_classes: vec!["usage".into()],
-                non_claims: boundary(),
-            },
-            service_requests: vec![request],
-            attempts: vec![attempt],
-            transitions: vec![],
-            authority_decisions: vec![],
-            machine_classes: vec![],
-            resource_decisions: vec![],
-            resource_observations: vec![],
-            retry_edges: vec![],
-            usage_records: vec![],
-            build_results: vec![],
-            reuse_edges: vec![],
-            orchestration_jobs: vec![],
-            external_statuses: vec![],
-        };
+        let bundle = initial_execution_bundle(producer_policy, request, attempt);
         let mut out = Self {
             bundle,
             gateway: record,
@@ -164,60 +244,9 @@ impl<'a> GatewayEvidence<'a> {
         producer_bundle: &v::BuildServiceBundle,
     ) -> Result<Self, Error> {
         validate(producer_bundle)?;
-        if !crunch_remote_core::output::is_blake3_hex_digest(&record.public_id)
-            || !crunch_nix_gateway_core::valid_store_path(&record.drv_path, true)
-            || [&record.subject, &record.account, &record.project, &record.request_id]
-                .iter()
-                .any(|id| !resource::valid_id(id))
-        {
-            return Err(Error("gateway-evidence-public-identity"));
-        }
+        validate_public_identity(record)?;
         let reuse = record.reuse.as_ref().ok_or(Error("gateway-evidence-reuse-missing"))?;
-        let digest = reuse
-            .producer_evidence
-            .strip_suffix(".json")
-            .ok_or(Error("gateway-evidence-reuse-producer-reference"))?;
-        let bytes = serde_json::to_vec(producer_bundle).map_err(|_| Error("gateway-evidence-encoding"))?;
-        if bytes.len() > MAX_EVIDENCE_BYTES || blake3::hash(&bytes).to_hex().as_str() != digest {
-            return Err(Error("gateway-evidence-reuse-producer-content"));
-        }
-        let binding = record.binding.as_ref().ok_or(Error("gateway-evidence-binding-missing"))?;
-        let producer_request = producer_bundle
-            .service_requests
-            .iter()
-            .find(|r| r.request_id == reuse.producer_public_id)
-            .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
-        let producer_identity = v::service_request_identity(producer_request);
-        let result = producer_bundle
-            .build_results
-            .iter()
-            .find(|r| r.result_id == hex(&reuse.result_evidence) && r.request_identity == producer_identity)
-            .ok_or(Error("gateway-evidence-reuse-result-missing"))?;
-        let attempt = producer_bundle
-            .attempts
-            .iter()
-            .find(|a| v::attempt_identity(a) == result.attempt_identity)
-            .ok_or(Error("gateway-evidence-reuse-parent-missing"))?;
-        if reuse.consumer_project != record.project
-            || record.public_id == reuse.producer_public_id
-            || record.request_digest != *blake3::hash(record.drv_path.as_bytes()).as_bytes()
-            || record.request_id != reuse.producer_request_id
-            || producer_request.concrete_request_hash != hex(&record.request_digest)
-            || record.result_evidence != Some(reuse.result_evidence)
-            || attempt.attempt_id != binding.attempt_id.as_str()
-            || u64::from(attempt.generation) != binding.fence_generation.get()
-            || result.platform != record.platform
-            || result.outputs.len() != record.produced_outputs.len()
-            || result.outputs.iter().any(|o| {
-                !record
-                    .produced_outputs
-                    .iter()
-                    .any(|p| p.logical_path == o.path && p.content_digest_blake3 == o.content_hash)
-            })
-            || (reuse.producer_project != reuse.consumer_project && reuse.sharing_scope.is_none())
-        {
-            return Err(Error("gateway-evidence-reuse-scope"));
-        }
+        let attempt_identity = verify_reuse_alignment(record, reuse, producer_bundle)?;
         let request = v::ServiceRequestRecord {
             request_id: record.public_id.clone(),
             concrete_request_hash: hex(&record.request_digest),
@@ -226,7 +255,6 @@ impl<'a> GatewayEvidence<'a> {
             non_claims: boundary(),
         };
         let request_identity = v::service_request_identity(&request);
-        let attempt_identity = result.attempt_identity.clone();
         let mut bundle = producer_bundle.clone();
         bundle.profile.producer_policy = hex(&producer_policy);
         bundle.profile.claimed_observation_classes = vec!["build".into(), "reuse".into()];
@@ -475,14 +503,14 @@ impl<'a> GatewayEvidence<'a> {
         }
         let replay = Replay::read(evaluation)?;
         let selected = evaluation.decision.active.as_ref().map_err(|_| Error("gateway-evidence-selection-rejected"))?;
-        let mut classes = Vec::new();
+        let mut classes = Vec::with_capacity(replay.classes.len());
         for class in &replay.classes {
             classes.push(class_record(class)?);
         }
         let identities: Vec<_> = classes.iter().map(v::machine_class_identity).collect();
         let selected_identity =
             identities.get(selected.class_index).ok_or(Error("gateway-evidence-selection-index"))?.clone();
-        let mut history_links = Vec::new();
+        let mut history_links = Vec::with_capacity(replay.history.len());
         for (index, observation) in replay.history.iter().enumerate() {
             if selected.samples == 0 || selected.exclusions.iter().any(|(excluded, _)| *excluded == index) {
                 continue;
@@ -504,7 +532,7 @@ impl<'a> GatewayEvidence<'a> {
             .enumerate()
             .filter_map(|(index, class)| {
                 // The selector itself, not this adapter, owns hard-feature eligibility.
-                let fits = resource::select(resource::SelectionRequest {
+                let is_fit = resource::select(resource::SelectionRequest {
                     declared: replay.declared(),
                     features: &replay.features,
                     family: &replay.family,
@@ -515,7 +543,7 @@ impl<'a> GatewayEvidence<'a> {
                     policy: replay.policy,
                 })
                 .is_ok();
-                (class.available && class.existing_admission_compatible && fits).then(|| identities[index].clone())
+                (class.available && class.existing_admission_compatible && is_fit).then(|| identities[index].clone())
             })
             .collect();
         self.bundle.resource_decisions.push(v::ResourceDecisionRecord {
@@ -584,12 +612,12 @@ impl<'a> GatewayEvidence<'a> {
         Ok(identity)
     }
 
-    pub fn record_retained_retry(
-        &mut self,
+    fn parse_retained_retry_replay(
+        &self,
         retained: &crate::remote_build::gateway::GatewayRetryRecord,
         predecessor: &v::BuildServiceBundle,
         usage: &crate::remote_build::usage::RemoteAuthenticatedUsage,
-    ) -> Result<(), Error> {
+    ) -> Result<EscalationReplay, Error> {
         use serde::Deserialize;
 
         use crate::remote_build::usage::RemoteUsageCompleteness;
@@ -613,7 +641,7 @@ impl<'a> GatewayEvidence<'a> {
         usage
             .validate_current(&retained.predecessor, &self.gateway.request_id, &failure)
             .map_err(|_| Error("gateway-evidence-retry-usage"))?;
-        if !matches!(usage.oom_evidence(),RemoteUsageOomEvidence::DedicatedCgroupOom {oom_kill_delta} if oom_kill_delta>0)
+        if !matches!(usage.oom_evidence(), RemoteUsageOomEvidence::DedicatedCgroupOom { oom_kill_delta } if oom_kill_delta > 0)
             || usage.measurement_completeness() != RemoteUsageCompleteness::DedicatedCgroup
             || replay.evidence.category != resource::OomCategory::LinuxCgroupV2Kill
             || !replay.evidence.trusted_positive_platform_evidence
@@ -631,6 +659,16 @@ impl<'a> GatewayEvidence<'a> {
         {
             return Err(Error("gateway-evidence-retry-source-conflict"));
         }
+        Ok(replay)
+    }
+
+    fn verify_predecessor_retry_link(
+        &self,
+        retained: &crate::remote_build::gateway::GatewayRetryRecord,
+        predecessor: &v::BuildServiceBundle,
+        usage: &crate::remote_build::usage::RemoteAuthenticatedUsage,
+        prior_class: &resource::MachineClass,
+    ) -> Result<v::ResourceObservationRecord, Error> {
         let prior = predecessor
             .attempts
             .iter()
@@ -641,8 +679,8 @@ impl<'a> GatewayEvidence<'a> {
             .ok_or(Error("gateway-evidence-retry-parent-missing"))?;
         let parent = v::attempt_identity(prior);
         let observation = signed_usage_record(usage, parent.clone())?;
-        let class_identity = v::machine_class_identity(&class_record(&replay.prior)?);
-        let selected_prior = predecessor
+        let class_identity = v::machine_class_identity(&class_record(prior_class)?);
+        let has_selected_prior = predecessor
             .resource_decisions
             .iter()
             .any(|d| d.attempt_identity == parent && d.selected_class_identity == class_identity)
@@ -653,10 +691,21 @@ impl<'a> GatewayEvidence<'a> {
         if prior.request_identity != self.request_identity
             || predecessor.service_requests.iter().any(|r| v::service_request_identity(r) != self.request_identity)
             || !predecessor.resource_observations.contains(&observation)
-            || !selected_prior
+            || !has_selected_prior
         {
             return Err(Error("gateway-evidence-retry-observation-link"));
         }
+        Ok(observation)
+    }
+
+    pub fn record_retained_retry(
+        &mut self,
+        retained: &crate::remote_build::gateway::GatewayRetryRecord,
+        predecessor: &v::BuildServiceBundle,
+        usage: &crate::remote_build::usage::RemoteAuthenticatedUsage,
+    ) -> Result<(), Error> {
+        let replay = self.parse_retained_retry_replay(retained, predecessor, usage)?;
+        let observation = self.verify_predecessor_retry_link(retained, predecessor, usage, &replay.prior)?;
         let context = replay.context.borrowed();
         let evidence = replay.evidence.borrowed();
         let quota = replay.quota.borrowed();
@@ -708,6 +757,57 @@ impl<'a> GatewayEvidence<'a> {
         self.record_retry_inner(facts, None)
     }
 
+    fn has_positive_oom_observation(
+        facts: &RetryFacts<'_>,
+        parent: &str,
+        authenticated_event: Option<&str>,
+    ) -> Result<bool, Error> {
+        let expected_oom =
+            serde_json::to_value(facts.evidence.category).map_err(|_| Error("gateway-evidence-encoding"))?;
+        Ok(facts.predecessor_bundle.resource_observations.iter().any(|o| {
+            if let Some(event) = authenticated_event {
+                return o.attempt_identity == parent && o.observation_id == event;
+            }
+            if o.attempt_identity != parent || o.terminal_outcome != "\"Failed\"" {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(&o.compatibility_scope).ok().is_some_and(|scope| {
+                scope.get("oom") == Some(&expected_oom)
+                    && scope.get("machine_class").and_then(serde_json::Value::as_str) == Some(facts.prior.id.as_str())
+                    && scope.get("features").and_then(|f| f.get("platform")).and_then(serde_json::Value::as_str)
+                        == Some(facts.evidence.platform)
+            })
+        }))
+    }
+
+    fn build_retry_edge(
+        facts: &RetryFacts<'_>,
+        parent: String,
+        successor: String,
+        planned: &resource::EscalationPlan,
+    ) -> Result<(v::MachineClassRecord, v::MachineClassRecord, v::RetryEdgeRecord), Error> {
+        let prior = class_record(facts.prior)?;
+        let next = class_record(&facts.classes[planned.class_index])?;
+        let edge = v::RetryEdgeRecord {
+            predecessor_attempt_identity: parent,
+            successor_attempt_identity: successor,
+            trigger: "oom_escalation".into(),
+            trigger_evidence: json(
+                &serde_json::json!({"category":facts.evidence.category,"job":facts.evidence.job,"attempt":facts.evidence.attempt,"fence":facts.evidence.fence,"platform":facts.evidence.platform}),
+            )?,
+            prior_class_identity: v::machine_class_identity(&prior),
+            next_class_identity: v::machine_class_identity(&next),
+            limit_state: json(
+                &serde_json::json!({"retries":facts.context.retries,"cumulative_units":facts.context.cumulative_units,"elapsed_ms":facts.context.elapsed_ms,
+                "max_retries":facts.policy.max_retries,"largest_class_order":facts.policy.largest_class_order,"max_cumulative_units":facts.policy.max_cumulative_units,"max_wall_ms":facts.policy.max_wall_ms}),
+            )?,
+            policy: format!("mantle-resource-escalation-v{}", facts.policy.version),
+            role: v::BuildServiceRole::Verified,
+            non_claims: boundary(),
+        };
+        Ok((prior, next, edge))
+    }
+
     fn record_retry_inner(&mut self, facts: RetryFacts<'_>, authenticated_event: Option<&str>) -> Result<(), Error> {
         if self.gateway.reuse.is_some() {
             return Err(Error("gateway-evidence-reuse-not-execution"));
@@ -742,23 +842,10 @@ impl<'a> GatewayEvidence<'a> {
             .find(|a| a.attempt_id == planned.predecessor.as_str())
             .ok_or(Error("gateway-evidence-retry-parent-missing"))?;
         let parent = v::attempt_identity(predecessor);
-        let expected_oom =
-            serde_json::to_value(facts.evidence.category).map_err(|_| Error("gateway-evidence-encoding"))?;
-        let positive_observation = facts.predecessor_bundle.resource_observations.iter().any(|o| {
-            if let Some(event) = authenticated_event {
-                return o.attempt_identity == parent && o.observation_id == event;
-            }
-            if o.attempt_identity != parent || o.terminal_outcome != "\"Failed\"" {
-                return false;
-            }
-            serde_json::from_str::<serde_json::Value>(&o.compatibility_scope).ok().is_some_and(|scope| {
-                scope.get("oom") == Some(&expected_oom)
-                    && scope.get("machine_class").and_then(serde_json::Value::as_str) == Some(facts.prior.id.as_str())
-                    && scope.get("features").and_then(|f| f.get("platform")).and_then(serde_json::Value::as_str)
-                        == Some(facts.evidence.platform)
-            })
-        });
-        if predecessor.generation.checked_add(1) != Some(self.bundle.attempts[0].generation) || !positive_observation {
+        let has_positive_observation = Self::has_positive_oom_observation(&facts, &parent, authenticated_event)?;
+        if predecessor.generation.checked_add(1) != Some(self.bundle.attempts[0].generation)
+            || !has_positive_observation
+        {
             return Err(Error("gateway-evidence-retry-parent-conflict"));
         }
         self.bundle.attempts[0].parent_attempt_identity = Some(parent.clone());
@@ -767,25 +854,7 @@ impl<'a> GatewayEvidence<'a> {
             usage.attempt_identity = self.attempt_identity.clone();
         }
         self.include(facts.predecessor_bundle)?;
-        let prior = class_record(facts.prior)?;
-        let next = class_record(&facts.classes[planned.class_index])?;
-        let edge = v::RetryEdgeRecord {
-            predecessor_attempt_identity: parent,
-            successor_attempt_identity: self.attempt_identity.clone(),
-            trigger: "oom_escalation".into(),
-            trigger_evidence: json(
-                &serde_json::json!({"category":facts.evidence.category,"job":facts.evidence.job,"attempt":facts.evidence.attempt,"fence":facts.evidence.fence,"platform":facts.evidence.platform}),
-            )?,
-            prior_class_identity: v::machine_class_identity(&prior),
-            next_class_identity: v::machine_class_identity(&next),
-            limit_state: json(
-                &serde_json::json!({"retries":facts.context.retries,"cumulative_units":facts.context.cumulative_units,"elapsed_ms":facts.context.elapsed_ms,
-                "max_retries":facts.policy.max_retries,"largest_class_order":facts.policy.largest_class_order,"max_cumulative_units":facts.policy.max_cumulative_units,"max_wall_ms":facts.policy.max_wall_ms}),
-            )?,
-            policy: format!("mantle-resource-escalation-v{}", facts.policy.version),
-            role: v::BuildServiceRole::Verified,
-            non_claims: boundary(),
-        };
+        let (prior, next, edge) = Self::build_retry_edge(&facts, parent, self.attempt_identity.clone(), &planned)?;
         for class in [prior, next] {
             if !self.bundle.machine_classes.contains(&class) {
                 self.bundle.machine_classes.push(class);
@@ -882,7 +951,7 @@ impl<'a> GatewayEvidence<'a> {
     }
 
     pub fn finish(self) -> Result<Export, Error> {
-        let current_authority = self.bundle.authority_decisions.iter().any(|a| {
+        let has_current_authority = self.bundle.authority_decisions.iter().any(|a| {
             a.attempt_identity == self.attempt_identity
                 && serde_json::from_str::<serde_json::Value>(&a.subject_projection).ok().is_some_and(|p| {
                     p.get("request_identity").and_then(serde_json::Value::as_str)
@@ -891,7 +960,7 @@ impl<'a> GatewayEvidence<'a> {
                         && p.get("project").and_then(serde_json::Value::as_str) == Some(self.gateway.project.as_str())
                 })
         });
-        if !current_authority {
+        if !has_current_authority {
             return Err(Error("gateway-evidence-authority-missing"));
         }
         if self.gateway.reuse.is_some()
@@ -975,6 +1044,82 @@ pub fn verify_bytes(bytes: &[u8], expected_blake3: &str) -> Result<v::BuildServi
     Ok(bundle)
 }
 
+fn validate_bundle_roles(bundle: &v::BuildServiceBundle) -> Result<(), Error> {
+    if bundle.resource_observations.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
+        || bundle.usage_records.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
+        || bundle.transitions.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
+        || bundle.build_results.iter().any(|r| r.role != v::BuildServiceRole::Signed)
+    {
+        return Err(Error("gateway-evidence-role-conflict"));
+    }
+    if bundle.service_requests.iter().any(|r| r.role != v::BuildServiceRole::Linked)
+        || bundle.attempts.iter().any(|r| r.role != v::BuildServiceRole::Linked)
+        || bundle.machine_classes.iter().any(|r| r.role != v::BuildServiceRole::Linked)
+        || bundle
+            .authority_decisions
+            .iter()
+            .any(|r| r.role != v::BuildServiceRole::Verified || r.decision_id.is_empty())
+        || bundle.resource_decisions.iter().any(|r| r.role != v::BuildServiceRole::Verified)
+        || bundle.retry_edges.iter().any(|r| r.role != v::BuildServiceRole::Verified)
+        || bundle.reuse_edges.iter().any(|r| r.role != v::BuildServiceRole::Verified)
+    {
+        return Err(Error("gateway-evidence-role-conflict"));
+    }
+    Ok(())
+}
+
+fn validate_bundle_reuse_edges(bundle: &v::BuildServiceBundle) -> Result<(), Error> {
+    for edge in &bundle.reuse_edges {
+        if edge.usability_outcome != "usable" {
+            continue;
+        }
+        let authority = bundle
+            .authority_decisions
+            .iter()
+            .find(|a| Some(v::authority_decision_identity(a)) == edge.authorization_decision_identity);
+        let consumer_projection =
+            authority.and_then(|a| serde_json::from_str::<serde_json::Value>(&a.subject_projection).ok());
+        let producer = bundle
+            .build_results
+            .iter()
+            .find(|r| v::build_result_identity(r) == edge.producer_result_identity)
+            .ok_or(Error("gateway-evidence-reuse-result-missing"))?;
+        let producer_request = bundle
+            .service_requests
+            .iter()
+            .find(|r| v::service_request_identity(r) == producer.request_identity)
+            .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
+        let consumer_request = bundle
+            .service_requests
+            .iter()
+            .find(|r| v::service_request_identity(r) == edge.consumer_request_identity)
+            .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
+        if producer_request.concrete_request_hash != consumer_request.concrete_request_hash
+            || edge.signature_ref.as_deref() != Some(producer.producer_signature_ref.as_str())
+            || consumer_projection.as_ref().and_then(|p| p.get("platform")).and_then(serde_json::Value::as_str)
+                != Some(producer.platform.as_str())
+        {
+            return Err(Error("gateway-evidence-reuse-fact-conflict"));
+        }
+        if edge.sharing_policy.is_empty()
+            || authority.is_none_or(|a| {
+                a.decision != "allow" || a.operation != "result-read" || a.role != v::BuildServiceRole::Verified
+            })
+            || consumer_projection
+                .as_ref()
+                .and_then(|p| p.get("request_identity"))
+                .and_then(serde_json::Value::as_str)
+                != Some(edge.consumer_request_identity.as_str())
+            || edge.output_check_ref.as_deref().is_none_or(str::is_empty)
+            || edge.signature_ref.as_deref().is_none_or(str::is_empty)
+            || edge.cas_observation.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(Error("gateway-evidence-reuse-unauthorized"));
+        }
+    }
+    Ok(())
+}
+
 fn validate(bundle: &v::BuildServiceBundle) -> Result<v::BuildServiceReport, Error> {
     let counts = [
         bundle.service_requests.len(),
@@ -1018,26 +1163,7 @@ fn validate(bundle: &v::BuildServiceBundle) -> Result<v::BuildServiceReport, Err
     if !report.valid {
         return Err(Error("gateway-evidence-profile-invalid"));
     }
-    if bundle.resource_observations.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
-        || bundle.usage_records.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
-        || bundle.transitions.iter().any(|r| r.role != v::BuildServiceRole::RecordedOnly)
-        || bundle.build_results.iter().any(|r| r.role != v::BuildServiceRole::Signed)
-    {
-        return Err(Error("gateway-evidence-role-conflict"));
-    }
-    if bundle.service_requests.iter().any(|r| r.role != v::BuildServiceRole::Linked)
-        || bundle.attempts.iter().any(|r| r.role != v::BuildServiceRole::Linked)
-        || bundle.machine_classes.iter().any(|r| r.role != v::BuildServiceRole::Linked)
-        || bundle
-            .authority_decisions
-            .iter()
-            .any(|r| r.role != v::BuildServiceRole::Verified || r.decision_id.is_empty())
-        || bundle.resource_decisions.iter().any(|r| r.role != v::BuildServiceRole::Verified)
-        || bundle.retry_edges.iter().any(|r| r.role != v::BuildServiceRole::Verified)
-        || bundle.reuse_edges.iter().any(|r| r.role != v::BuildServiceRole::Verified)
-    {
-        return Err(Error("gateway-evidence-role-conflict"));
-    }
+    validate_bundle_roles(bundle)?;
     for (index, record) in bundle.usage_records.iter().enumerate() {
         if bundle.usage_records[..index].iter().any(|prior| prior.usage_id == record.usage_id) {
             return Err(Error("gateway-evidence-charge-conflict"));
@@ -1052,53 +1178,7 @@ fn validate(bundle: &v::BuildServiceBundle) -> Result<v::BuildServiceReport, Err
             return Err(Error("gateway-evidence-result-scope"));
         }
     }
-    for edge in &bundle.reuse_edges {
-        if edge.usability_outcome == "usable" {
-            let authority = bundle
-                .authority_decisions
-                .iter()
-                .find(|a| Some(v::authority_decision_identity(a)) == edge.authorization_decision_identity);
-            let consumer_projection =
-                authority.and_then(|a| serde_json::from_str::<serde_json::Value>(&a.subject_projection).ok());
-            let producer = bundle
-                .build_results
-                .iter()
-                .find(|r| v::build_result_identity(r) == edge.producer_result_identity)
-                .ok_or(Error("gateway-evidence-reuse-result-missing"))?;
-            let producer_request = bundle
-                .service_requests
-                .iter()
-                .find(|r| v::service_request_identity(r) == producer.request_identity)
-                .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
-            let consumer_request = bundle
-                .service_requests
-                .iter()
-                .find(|r| v::service_request_identity(r) == edge.consumer_request_identity)
-                .ok_or(Error("gateway-evidence-reuse-request-missing"))?;
-            if producer_request.concrete_request_hash != consumer_request.concrete_request_hash
-                || edge.signature_ref.as_deref() != Some(producer.producer_signature_ref.as_str())
-                || consumer_projection.as_ref().and_then(|p| p.get("platform")).and_then(serde_json::Value::as_str)
-                    != Some(producer.platform.as_str())
-            {
-                return Err(Error("gateway-evidence-reuse-fact-conflict"));
-            }
-            if edge.sharing_policy.is_empty()
-                || authority.is_none_or(|a| {
-                    a.decision != "allow" || a.operation != "result-read" || a.role != v::BuildServiceRole::Verified
-                })
-                || consumer_projection
-                    .as_ref()
-                    .and_then(|p| p.get("request_identity"))
-                    .and_then(serde_json::Value::as_str)
-                    != Some(edge.consumer_request_identity.as_str())
-                || edge.output_check_ref.as_deref().is_none_or(str::is_empty)
-                || edge.signature_ref.as_deref().is_none_or(str::is_empty)
-                || edge.cas_observation.as_deref().is_none_or(str::is_empty)
-            {
-                return Err(Error("gateway-evidence-reuse-unauthorized"));
-            }
-        }
-    }
+    validate_bundle_reuse_edges(bundle)?;
     Ok(report)
 }
 
@@ -1273,7 +1353,14 @@ impl Export {
                 directory.sync_all().map_err(|_| Error("gateway-evidence-durability"))?;
                 Ok(leaf)
             }
-            _ => Err(Error("gateway-evidence-publication-not-durable")),
+            PublicationDisposition::DestinationExists {
+                cleanup: CleanupDisposition::NotNeeded | CleanupDisposition::Failed,
+            }
+            | PublicationDisposition::NotCommitted { .. }
+            | PublicationDisposition::CommittedVisibilityOnly
+            | PublicationDisposition::CommittedDurabilityUnknown => {
+                Err(Error("gateway-evidence-publication-not-durable"))
+            }
         }
     }
 }

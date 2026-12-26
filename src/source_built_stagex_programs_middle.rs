@@ -36,22 +36,34 @@ const SELFHOST: &str = include_str!("stagex_tcc_selfhost.rs");
 // Read source literals, not evaluated Rust expressions. The accepted constants
 // are bounded lists of strings and records; changes outside that grammar fail
 // authoring rather than silently selecting a different source closure.
+const MAX_SOURCE_STRINGS: usize = 4096;
+const MAX_TRANSFORM_INPUTS: usize = 4096;
+const MAX_LINK_INPUTS: usize = 4096;
+const MAX_ARCHIVE_INPUTS: usize = 4096;
+const MAX_READINESS_INPUTS: usize = 4096;
+const MAX_ORIGINAL_CALLS: usize = 4096;
+const MAX_MUSL_MEMBERS: usize = 8192;
+
 fn strings(text: &str) -> Result<Vec<String>, RunError> {
-    let mut result = Vec::new();
+    let estimated = text.as_bytes().iter().filter(|&&b| b == b'"').count() / 2;
+    let mut result = Vec::with_capacity(estimated);
     let mut at = 0;
     while let Some(start) = text[at..].find('"') {
         let start = at + start;
         let mut end = start + 1;
-        let mut escaped = false;
+        let mut is_escaped = false;
         for byte in text.as_bytes()[end..].iter() {
             end += 1;
-            if *byte == b'"' && !escaped {
+            if *byte == b'"' && !is_escaped {
                 break;
             }
-            escaped = *byte == b'\\' && !escaped;
+            is_escaped = *byte == b'\\' && !is_escaped;
         }
         let value: String = serde_json::from_str(&text[start..end])
             .map_err(|e| error(format!("original StageX string literal: {e}")))?;
+        if result.len() >= MAX_SOURCE_STRINGS {
+            return Err(error("original StageX string literal list exceeded bound"));
+        }
         result.push(value);
         at = end;
     }
@@ -65,18 +77,18 @@ fn constant<'a>(source: &'a str, name: &str) -> Result<&'a str, RunError> {
         let end = value.find("\"#;").ok_or_else(|| error("unterminated raw source constant"))?;
         return Ok(&value[..end + 2]);
     }
-    let mut quote = false;
-    let mut escaped = false;
+    let mut is_quoted = false;
+    let mut is_escaped = false;
     let mut depth = 0_i32;
     for (at, ch) in value.char_indices() {
-        if quote {
-            if ch == '"' && !escaped {
-                quote = false;
+        if is_quoted {
+            if ch == '"' && !is_escaped {
+                is_quoted = false;
             }
-            escaped = ch == '\\' && !escaped;
+            is_escaped = ch == '\\' && !is_escaped;
         } else {
             match ch {
-                '"' => quote = true,
+                '"' => is_quoted = true,
                 '[' | '{' | '(' => depth += 1,
                 ']' | '}' | ')' => depth -= 1,
                 ';' if depth == 0 => return Ok(&value[..at]),
@@ -106,25 +118,25 @@ fn records(source: &str, name: &str, record: &str) -> Result<Vec<Vec<String>>, R
 fn words(values: &[String]) -> Vec<RecipeWord> {
     values.iter().map(|s| literal(s)).collect()
 }
-fn step(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
+struct StepSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
     executable: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
+    inputs: BTreeMap<String, ArtifactRef>,
     arguments: Vec<RecipeWord>,
-    kinds: &[(&str, ArtifactKind)],
-    cwd: Option<&str>,
-    stdin: Option<&str>,
+    kinds: &'a [(&'a str, ArtifactKind)],
+    cwd: Option<&'a str>,
+    stdin: Option<&'a str>,
     exit: i32,
-) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
-    inputs.insert("exe".into(), executable);
-    b.add(tool, RecipeStep {
-        id: id.into(),
-        inputs,
+}
+fn step(b: &mut TransitionBuilder, mut spec: StepSpec<'_>) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    spec.inputs.insert("exe".into(), spec.executable);
+    b.add(spec.tool, RecipeStep {
+        id: spec.id.into(),
+        inputs: spec.inputs,
         outputs: [("stdout", ArtifactKind::Text), ("stderr", ArtifactKind::Text)]
             .iter()
-            .chain(kinds.iter())
+            .chain(spec.kinds.iter())
             .map(|(name, kind)| {
                 ((*name).into(), RecipeOutput {
                     kind: *kind,
@@ -136,36 +148,36 @@ fn step(
             command_state: None,
             executable_input: "exe".into(),
             invocation_input: None,
-            arguments,
+            arguments: spec.arguments,
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
             output_seeds: BTreeMap::new(),
             guard: None,
             merge_stderr: false,
-            cwd_input: cwd.map(str::to_string),
+            cwd_input: spec.cwd.map(str::to_string),
             cwd_output: None,
-            stdin_input: stdin.map(str::to_string),
-            exit_policy: crate::source_built_recipe::RecipeExitPolicy::Exact { code: exit },
+            stdin_input: spec.stdin.map(str::to_string),
+            exit_policy: crate::source_built_recipe::RecipeExitPolicy::Exact { code: spec.exit },
         },
     })
 }
 fn one(map: BTreeMap<String, ArtifactRef>, name: &str) -> Result<ArtifactRef, RunError> {
     map.get(name).cloned().ok_or_else(|| error(format!("missing authored output {name}")))
 }
-fn rejected(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
+struct RejectedSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
     executable: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
+    inputs: BTreeMap<String, ArtifactRef>,
     arguments: Vec<RecipeWord>,
-    stdin: Option<&str>,
-) -> Result<ArtifactRef, RunError> {
-    inputs.insert("exe".into(), executable);
+    stdin: Option<&'a str>,
+}
+fn rejected(b: &mut TransitionBuilder, mut spec: RejectedSpec<'_>) -> Result<ArtifactRef, RunError> {
+    spec.inputs.insert("exe".into(), spec.executable);
     one(
-        b.add(tool, RecipeStep {
-            id: id.into(),
-            inputs,
+        b.add(spec.tool, RecipeStep {
+            id: spec.id.into(),
+            inputs: spec.inputs,
             outputs: [
                 ("stdout", ArtifactKind::Text),
                 ("stderr", ArtifactKind::Text),
@@ -179,7 +191,7 @@ fn rejected(
                 command_state: None,
                 executable_input: "exe".into(),
                 invocation_input: None,
-                arguments,
+                arguments: spec.arguments,
                 environment: BTreeMap::new(),
                 runtime_mounts: BTreeMap::new(),
                 output_seeds: BTreeMap::new(),
@@ -187,7 +199,7 @@ fn rejected(
                 merge_stderr: false,
                 cwd_input: None,
                 cwd_output: Some("work".into()),
-                stdin_input: stdin.map(str::to_string),
+                stdin_input: spec.stdin.map(str::to_string),
                 exit_policy: crate::source_built_recipe::RecipeExitPolicy::OneOf { codes: vec![1, 2, 255] },
             },
         })?,
@@ -198,7 +210,9 @@ fn artifact_suffix(b: &TransitionBuilder, reference: &ArtifactRef) -> Result<&'s
     match produced_kind(b, reference)? {
         ArtifactKind::Archive => Ok("a"),
         ArtifactKind::Object => Ok("o"),
-        _ => Err(error("compiler link input is not an individually produced object/archive")),
+        ArtifactKind::Text | ArtifactKind::Executable | ArtifactKind::Tree => {
+            Err(error("compiler link input is not an individually produced object/archive"))
+        }
     }
 }
 fn produced_kind(b: &TransitionBuilder, reference: &ArtifactRef) -> Result<ArtifactKind, RunError> {
@@ -229,42 +243,115 @@ struct Middle<'a> {
     headers: ArtifactRef,
     command_groups: Vec<CommandGroup>,
 }
+struct TransformSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    source: ArtifactRef,
+    args: Vec<RecipeWord>,
+    extras: BTreeMap<String, ArtifactRef>,
+    kind: ArtifactKind,
+}
+pub(super) struct ReplaceSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) source: ArtifactRef,
+    pub(super) path: &'a str,
+    pub(super) old: &'a str,
+    pub(super) new: &'a str,
+}
+struct CompileSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    compiler: &'a str,
+    source: ArtifactRef,
+    path: &'a str,
+    flags: &'a [String],
+    headers: Option<ArtifactRef>,
+}
+fn collect_compile_flags(flags: &[String], has_headers: bool) -> (Vec<RecipeWord>, String) {
+    let mut args = Vec::with_capacity(flags.len().saturating_mul(2).saturating_add(8));
+    let mut definitions =
+        String::with_capacity(flags.iter().map(String::len).sum::<usize>().saturating_add(flags.len()));
+    if has_headers {
+        args.extend([literal("-I"), input("headers", "")]);
+    }
+    for flag in flags {
+        if let Some(path) = flag.strip_prefix("-I") {
+            let path = path.strip_prefix("./").unwrap_or(path);
+            let path = if path == "." { "" } else { path };
+            if path.is_empty() || !path.starts_with('-') {
+                args.extend([literal("-I"), input("source", path)]);
+            }
+        } else if (flag.contains('/') || flag.contains('\\')) && flag.starts_with("-D") {
+            definitions.push_str(&flag[2..]);
+            definitions.push('\n');
+        } else {
+            args.push(literal(flag));
+        }
+    }
+    (args, definitions)
+}
+fn published_member_path(tool: &str, id: &str) -> Option<String> {
+    if id == "make-3.82" {
+        Some("make-stage/runtime/output/bin/make".to_string())
+    } else if id == "make-recipe-runner" {
+        Some("make-stage/runtime/output/bin/make-recipe-runner".to_string())
+    } else if id == "sed-4.0.9" {
+        Some("sed-stage/runtime/output/bin/sed".to_string())
+    } else if tool == "coreutils-build-exec" && id.starts_with("coreutils-") {
+        Some(format!(
+            "coreutils-stage/runtime/output/bin/{}",
+            if id == "coreutils-bracket" { "[" } else { &id[10..] }
+        ))
+    } else if id == "bash-2.05b" {
+        Some("bash-stage/runtime/output/bin/bash".to_string())
+    } else if id == "sh-2.05b" {
+        Some("bash-stage/runtime/output/bin/sh".to_string())
+    } else {
+        None
+    }
+}
 impl Middle<'_> {
-    fn transform(
-        &mut self,
-        tool: &str,
-        id: &str,
-        source: ArtifactRef,
-        mut args: Vec<RecipeWord>,
-        extras: BTreeMap<String, ArtifactRef>,
-        kind: ArtifactKind,
-    ) -> Result<ArtifactRef, RunError> {
-        let mut inputs = extras;
-        inputs.insert("source".into(), source);
-        for (i, word) in args.iter_mut().enumerate() {
+    fn transform(&mut self, mut spec: TransformSpec<'_>) -> Result<ArtifactRef, RunError> {
+        let mut inputs = spec.extras;
+        inputs.insert("source".into(), spec.source);
+        for (i, word) in spec.args.iter_mut().enumerate() {
             if let [crate::source_built_recipe::WordPart::Literal { text }] = word.parts.as_slice()
                 && (text.contains('/') || text.contains('\\'))
             {
+                if inputs.len() >= MAX_TRANSFORM_INPUTS {
+                    return Err(error("transform input count exceeded bound"));
+                }
                 let name = format!("operand{i}");
-                let reference = self.b.authored(&format!("instructions/{id}-{i}.txt"), text.clone())?;
+                let reference = self.b.authored(&format!("instructions/{}-{i}.txt", spec.id), text.clone())?;
                 inputs.insert(name.clone(), reference);
                 *word = input(&name, "");
             }
         }
         one(
-            step(self.b, tool, id, self.helper.clone(), inputs, args, &[("result", kind)], None, None, 0)?,
+            step(self.b, StepSpec {
+                tool: spec.tool,
+                id: spec.id,
+                executable: self.helper.clone(),
+                inputs,
+                arguments: spec.args,
+                kinds: &[("result", spec.kind)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "result",
         )
     }
     fn tree(&mut self, tool: &str, id: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
             source,
-            vec![literal("tree"), input("source", ""), output("result", "")],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            args: vec![literal("tree"), input("source", ""), output("result", "")],
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn copy(
         &mut self,
@@ -274,39 +361,31 @@ impl Middle<'_> {
         path: &str,
         kind: ArtifactKind,
     ) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
             source,
-            vec![literal("copy"), input("source", path), output("result", "")],
-            BTreeMap::new(),
+            args: vec![literal("copy"), input("source", path), output("result", "")],
+            extras: BTreeMap::new(),
             kind,
-        )
+        })
     }
-    fn replace(
-        &mut self,
-        tool: &str,
-        id: &str,
-        source: ArtifactRef,
-        path: &str,
-        old: &str,
-        new: &str,
-    ) -> Result<ArtifactRef, RunError> {
-        self.transform(
-            tool,
-            id,
-            source,
-            vec![
+    fn replace(&mut self, spec: ReplaceSpec<'_>) -> Result<ArtifactRef, RunError> {
+        self.transform(TransformSpec {
+            tool: spec.tool,
+            id: spec.id,
+            source: spec.source,
+            args: vec![
                 literal("tree-replace"),
                 input("source", ""),
                 output("result", ""),
-                literal(path),
-                literal(old),
-                literal(new),
+                literal(spec.path),
+                literal(spec.old),
+                literal(spec.new),
             ],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn install(
         &mut self,
@@ -316,20 +395,20 @@ impl Middle<'_> {
         file: ArtifactRef,
         path: &str,
     ) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
             source,
-            vec![
+            args: vec![
                 literal("tree-install"),
                 input("source", ""),
                 output("result", ""),
                 input("file", ""),
                 literal(path),
             ],
-            BTreeMap::from([("file".into(), file)]),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::from([("file".into(), file)]),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn text(
         &mut self,
@@ -339,83 +418,69 @@ impl Middle<'_> {
         path: &str,
         text: &str,
     ) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
             source,
-            vec![
+            args: vec![
                 literal("tree-text"),
                 input("source", ""),
                 output("result", ""),
                 literal(path),
                 literal(text),
             ],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
-    fn compile(
-        &mut self,
-        tool: &str,
-        id: &str,
-        compiler: &str,
-        source: ArtifactRef,
-        path: &str,
-        flags: &[String],
-        headers: Option<ArtifactRef>,
-    ) -> Result<ArtifactRef, RunError> {
-        let mut inputs = BTreeMap::from([("source".into(), source.clone())]);
-        let mut args = Vec::new();
-        let mut definitions = String::new();
-        if let Some(headers) = headers {
+    fn compile(&mut self, spec: CompileSpec<'_>) -> Result<ArtifactRef, RunError> {
+        let mut inputs = BTreeMap::from([("source".into(), spec.source.clone())]);
+        let has_headers = spec.headers.is_some();
+        if let Some(headers) = spec.headers {
             inputs.insert("headers".into(), headers);
-            args.extend([literal("-I"), input("headers", "")]);
         }
-        for flag in flags {
-            if let Some(path) = flag.strip_prefix("-I") {
-                let path = path.strip_prefix("./").unwrap_or(path);
-                let path = if path == "." { "" } else { path };
-                if path.is_empty() || !path.starts_with('-') {
-                    args.extend([literal("-I"), input("source", path)]);
-                }
-            } else if (flag.contains('/') || flag.contains('\\')) && flag.starts_with("-D") {
-                definitions.push_str(&flag[2..]);
-                definitions.push('\n');
-            } else {
-                args.push(literal(flag));
-            }
-        }
+        let (mut args, definitions) = collect_compile_flags(spec.flags, has_headers);
         if !definitions.is_empty() {
-            let instructions = self.b.authored(&format!("instructions/{id}-defines.txt"), definitions)?;
-            let header = self.transform(
-                tool,
-                &format!("{id}-define-header"),
-                instructions,
-                vec![literal("defines"), input("source", ""), output("result", "")],
-                BTreeMap::new(),
-                ArtifactKind::Text,
-            )?;
+            let instructions = self.b.authored(&format!("instructions/{}-defines.txt", spec.id), definitions)?;
+            let header = self.transform(TransformSpec {
+                tool: spec.tool,
+                id: &format!("{}-define-header", spec.id),
+                source: instructions,
+                args: vec![literal("defines"), input("source", ""), output("result", "")],
+                extras: BTreeMap::new(),
+                kind: ArtifactKind::Text,
+            })?;
             inputs.insert("defines.h".into(), header);
             args.extend([literal("-include"), input("defines.h", "")]);
         }
-        if path.ends_with(".s") && compiler == "tcc-musl-v2" {
-            let inline = self.transform(
-                tool,
-                &format!("{id}-inline-assembly"),
-                source,
-                vec![literal("inline"), input("source", path), output("result", "")],
-                BTreeMap::new(),
-                ArtifactKind::Text,
-            )?;
+        if spec.path.ends_with(".s") && spec.compiler == "tcc-musl-v2" {
+            let inline = self.transform(TransformSpec {
+                tool: spec.tool,
+                id: &format!("{}-inline-assembly", spec.id),
+                source: spec.source,
+                args: vec![literal("inline"), input("source", spec.path), output("result", "")],
+                extras: BTreeMap::new(),
+                kind: ArtifactKind::Text,
+            })?;
             inputs.insert("inline.c".into(), inline);
             args.extend([literal("-c"), input("inline.c", "")]);
         } else {
-            args.extend([literal("-c"), input("source", path)]);
+            args.extend([literal("-c"), input("source", spec.path)]);
         }
         args.extend([literal("-o"), output("object.o", "")]);
-        let exe = self.b.artifact(compiler)?;
+        let exe = self.b.artifact(spec.compiler)?;
         one(
-            step(self.b, tool, id, exe, inputs, args, &[("object.o", ArtifactKind::Object)], Some("source"), None, 0)?,
+            step(self.b, StepSpec {
+                tool: spec.tool,
+                id: spec.id,
+                executable: exe,
+                inputs,
+                arguments: args,
+                kinds: &[("object.o", ArtifactKind::Object)],
+                cwd: Some("source"),
+                stdin: None,
+                exit: 0,
+            })?,
             "object.o",
         )
     }
@@ -434,20 +499,37 @@ impl Middle<'_> {
             literal("-o"),
             output("binary", ""),
         ];
+        args.reserve(objects.len().saturating_add(extras.len()));
         for (i, object) in objects.iter().enumerate() {
+            if inputs.len() >= MAX_LINK_INPUTS {
+                return Err(error("compiler link input count exceeded bound"));
+            }
             let suffix = artifact_suffix(self.b, object)?;
             let name = format!("object{i}.{suffix}");
             inputs.insert(name.clone(), object.clone());
             args.push(input(&name, ""));
         }
         for (name, reference) in extras {
+            if inputs.len() >= MAX_LINK_INPUTS {
+                return Err(error("compiler link input count exceeded bound"));
+            }
             let name = format!("{name}.{}", artifact_suffix(self.b, reference)?);
             inputs.insert(name.clone(), reference.clone());
             args.push(input(&name, ""));
         }
         let exe = self.b.artifact(compiler)?;
         one(
-            step(self.b, tool, id, exe, inputs, args, &[("binary", ArtifactKind::Executable)], None, None, 0)?,
+            step(self.b, StepSpec {
+                tool,
+                id,
+                executable: exe,
+                inputs,
+                arguments: args,
+                kinds: &[("binary", ArtifactKind::Executable)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "binary",
         )
     }
@@ -456,10 +538,10 @@ impl Middle<'_> {
         tool: &str,
         id: &str,
         objects: &[ArtifactRef],
-        getopt: bool,
+        has_getopt: bool,
     ) -> Result<ArtifactRef, RunError> {
-        let mut extras = Vec::new();
-        if getopt {
+        let mut extras = Vec::with_capacity(4);
+        if has_getopt {
             extras.push(("getopt", self.b.artifact("tinycc-libgetopt")?));
         }
         extras.extend([
@@ -479,13 +561,27 @@ impl Middle<'_> {
     ) -> Result<ArtifactRef, RunError> {
         let mut inputs = BTreeMap::new();
         let mut args = vec![literal("-ar"), literal(mode), output("archive", "")];
+        args.reserve(objects.len());
         for (name, reference) in objects {
+            if inputs.len() >= MAX_ARCHIVE_INPUTS {
+                return Err(error("archive input count exceeded bound"));
+            }
             inputs.insert(name.clone(), reference.clone());
             args.push(input(name, ""));
         }
         let exe = self.b.artifact(compiler)?;
         one(
-            step(self.b, tool, id, exe, inputs, args, &[("archive", ArtifactKind::Archive)], None, None, 0)?,
+            step(self.b, StepSpec {
+                tool,
+                id,
+                executable: exe,
+                inputs,
+                arguments: args,
+                kinds: &[("archive", ArtifactKind::Archive)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "archive",
         )
     }
@@ -503,9 +599,13 @@ impl Middle<'_> {
             input("source", ""),
             output("result", ""),
         ];
+        arguments.reserve(required.len().saturating_mul(2));
         for (_, dependency) in required {
             if !matches!(dependency, ArtifactRef::Produced { .. }) {
                 continue;
+            }
+            if inputs.len() >= MAX_READINESS_INPUTS {
+                return Err(error("readiness input count exceeded bound"));
             }
             let dependency_kind = produced_kind(self.b, &dependency)?;
             let name = format!("ready{}", inputs.len());
@@ -521,27 +621,16 @@ impl Middle<'_> {
         let reference = if inputs.is_empty() {
             reference
         } else {
-            self.transform(tool, &format!("{id}-original-readiness"), reference, arguments, inputs, kind)?
+            self.transform(TransformSpec {
+                tool,
+                id: &format!("{id}-original-readiness"),
+                source: reference,
+                args: arguments,
+                extras: inputs,
+                kind,
+            })?
         };
-        let member = if id == "make-3.82" {
-            Some("make-stage/runtime/output/bin/make".to_string())
-        } else if id == "make-recipe-runner" {
-            Some("make-stage/runtime/output/bin/make-recipe-runner".to_string())
-        } else if id == "sed-4.0.9" {
-            Some("sed-stage/runtime/output/bin/sed".to_string())
-        } else if tool == "coreutils-build-exec" && id.starts_with("coreutils-") {
-            Some(format!(
-                "coreutils-stage/runtime/output/bin/{}",
-                if id == "coreutils-bracket" { "[" } else { &id[10..] }
-            ))
-        } else if id == "bash-2.05b" {
-            Some("bash-stage/runtime/output/bin/bash".to_string())
-        } else if id == "sh-2.05b" {
-            Some("bash-stage/runtime/output/bin/sh".to_string())
-        } else {
-            None
-        };
-        if let Some(member) = member {
+        if let Some(member) = published_member_path(tool, id) {
             self.b.artifacts.insert(format!("member:{member}"), reference.clone());
         }
         self.b.publish(tool, id, reference)
@@ -551,7 +640,7 @@ impl Middle<'_> {
         tool: &str,
         source: ArtifactRef,
         specs: &[(String, Vec<String>)],
-        getopt: bool,
+        has_getopt: bool,
     ) -> Result<ArtifactRef, RunError> {
         let command = match tool {
             "gnu-patch-build-exec" => Some("gnu-patch-2.5.9"),
@@ -569,19 +658,19 @@ impl Middle<'_> {
                 commands: vec![(id.into(), specs.to_vec())],
             });
         }
-        let mut objects = Vec::new();
+        let mut objects = Vec::with_capacity(specs.len());
         for (i, (path, flags)) in specs.iter().enumerate() {
-            objects.push(self.compile(
+            objects.push(self.compile(CompileSpec {
                 tool,
-                &format!("{tool}-compile-{i:04}"),
-                "tinycc-0.9.27",
-                source.clone(),
+                id: &format!("{tool}-compile-{i:04}"),
+                compiler: "tinycc-0.9.27",
+                source: source.clone(),
                 path,
                 flags,
-                Some(self.headers.clone()),
-            )?);
+                headers: Some(self.headers.clone()),
+            })?);
         }
-        self.mes_link(tool, &format!("{tool}-link"), &objects, getopt)
+        self.mes_link(tool, &format!("{tool}-link"), &objects, has_getopt)
     }
 }
 
@@ -745,35 +834,62 @@ fn named_specs(
 ) -> Result<Vec<(String, Vec<String>)>, RunError> {
     Ok(indexed_specs(list(source, name)?.into_iter().map(|p| format!("{prefix}{p}.c")).collect(), flags))
 }
+struct SmokeStdoutSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    executable: &'a str,
+    args: &'a [&'a str],
+    stdin: Option<ArtifactRef>,
+    exit: i32,
+}
+struct HeredocSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    tree: ArtifactRef,
+    recipe: ArtifactRef,
+    target: &'a str,
+    marker: &'a str,
+    end: &'a str,
+}
+struct CheckedHeredocSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    tree: ArtifactRef,
+    recipe: ArtifactRef,
+    helper_id: &'a str,
+    target: &'a str,
+    marker: &'a str,
+    end: &'a str,
+}
+struct RangeSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    tree: ArtifactRef,
+    path: &'a str,
+    start: &'a str,
+    end: &'a str,
+    replacement: &'a str,
+}
 impl Middle<'_> {
-    fn smoke_stdout(
-        &mut self,
-        tool: &str,
-        id: &str,
-        executable: &str,
-        args: &[&str],
-        stdin: Option<ArtifactRef>,
-        exit: i32,
-    ) -> Result<ArtifactRef, RunError> {
+    fn smoke_stdout(&mut self, spec: SmokeStdoutSpec<'_>) -> Result<ArtifactRef, RunError> {
         let mut inputs = BTreeMap::new();
-        if let Some(source) = stdin {
+        if let Some(source) = spec.stdin {
             inputs.insert("stdin".into(), source);
         }
         let has_stdin = inputs.contains_key("stdin");
-        let exe = self.b.artifact(executable)?;
+        let exe = self.b.artifact(spec.executable)?;
         one(
-            step(
-                self.b,
-                tool,
-                id,
-                exe,
+            step(self.b, StepSpec {
+                tool: spec.tool,
+                id: spec.id,
+                executable: exe,
                 inputs,
-                args.iter().map(|s| literal(s)).collect(),
-                &[("stdout", ArtifactKind::Text)],
-                None,
-                has_stdin.then_some("stdin"),
-                exit,
-            )?,
+                arguments: spec.args.iter().map(|s| literal(s)).collect(),
+                kinds: &[("stdout", ArtifactKind::Text)],
+                cwd: None,
+                stdin: has_stdin.then_some("stdin"),
+                exit: spec.exit,
+            })?,
             "stdout",
         )
     }
@@ -792,14 +908,14 @@ impl Middle<'_> {
             return Err(error(format!("original {id} lacks a unique source root for {marker}")));
         }
         let root = roots.into_iter().next().ok_or_else(|| error("missing original archive root"))?;
-        self.transform(
+        self.transform(TransformSpec {
             tool,
-            &format!("{tool}-{id}-source-root"),
+            id: &format!("{tool}-{id}-source-root"),
             source,
-            vec![literal("tree"), input("source", root), output("result", "")],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            args: vec![literal("tree"), input("source", root), output("result", "")],
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn musl_members(&mut self) -> Result<Vec<String>, RunError> {
         let members = self.b.members("musl-1.1.24-source")?;
@@ -811,60 +927,49 @@ impl Middle<'_> {
     fn source(&mut self, id: &str) -> Result<ArtifactRef, RunError> {
         self.b.source(id)
     }
-    fn heredoc(
-        &mut self,
-        tool: &str,
-        id: &str,
-        tree: ArtifactRef,
-        recipe: ArtifactRef,
-        target: &str,
-        marker: &str,
-        end: &str,
-    ) -> Result<ArtifactRef, RunError> {
-        self.transform(
-            tool,
-            id,
-            tree,
-            vec![
+    fn heredoc(&mut self, spec: HeredocSpec<'_>) -> Result<ArtifactRef, RunError> {
+        self.transform(TransformSpec {
+            tool: spec.tool,
+            id: spec.id,
+            source: spec.tree,
+            args: vec![
                 literal("tree-heredoc"),
                 input("source", ""),
                 output("result", ""),
-                literal(target),
+                literal(spec.target),
                 input("recipe", ""),
-                literal(marker),
-                literal(end),
+                literal(spec.marker),
+                literal(spec.end),
             ],
-            BTreeMap::from([("recipe".into(), recipe)]),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::from([("recipe".into(), spec.recipe)]),
+            kind: ArtifactKind::Tree,
+        })
     }
-    fn checked_heredoc(
-        &mut self,
-        tool: &str,
-        id: &str,
-        tree: ArtifactRef,
-        recipe: ArtifactRef,
-        helper_id: &str,
-        target: &str,
-        marker: &str,
-        end: &str,
-    ) -> Result<ArtifactRef, RunError> {
-        let tree = self.heredoc(tool, id, tree, recipe, target, marker, end)?;
-        let expected = self.source(helper_id)?;
-        self.transform(
-            tool,
-            &format!("{id}-validate-original"),
-            tree,
-            vec![
+    fn checked_heredoc(&mut self, spec: CheckedHeredocSpec<'_>) -> Result<ArtifactRef, RunError> {
+        let tree = self.heredoc(HeredocSpec {
+            tool: spec.tool,
+            id: spec.id,
+            tree: spec.tree,
+            recipe: spec.recipe,
+            target: spec.target,
+            marker: spec.marker,
+            end: spec.end,
+        })?;
+        let expected = self.source(spec.helper_id)?;
+        self.transform(TransformSpec {
+            tool: spec.tool,
+            id: &format!("{}-validate-original", spec.id),
+            source: tree,
+            args: vec![
                 literal("tree-validate-helper"),
                 input("source", ""),
                 output("result", ""),
-                literal(target),
+                literal(spec.target),
                 input("expected", ""),
             ],
-            BTreeMap::from([("expected".into(), expected)]),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::from([("expected".into(), expected)]),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn empty_tcc_config(
         &mut self,
@@ -874,66 +979,65 @@ impl Middle<'_> {
         recipe_id: &str,
     ) -> Result<ArtifactRef, RunError> {
         let recipe = self.source(recipe_id)?;
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
-            tree,
-            vec![
+            source: tree,
+            args: vec![
                 literal("tree-empty-config"),
                 input("source", ""),
                 output("result", ""),
                 literal("config.h"),
                 input("recipe", ""),
             ],
-            BTreeMap::from([("recipe".into(), recipe)]),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::from([("recipe".into(), recipe)]),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn tcc_source(&mut self, tool: &str, prefix: &str, recipe_id: &str) -> Result<ArtifactRef, RunError> {
         let source = self.archive_source(tool, "tinycc-0.9.27-source", "tcc.c")?;
         let patch = self.source("tinycc-0.9.27-stagex-patch")?;
         let source = self.patch_tree(tool, &format!("{prefix}-stagex-patch"), source, patch)?;
-        let source = self.replace(
+        let replacement = bytes_constant(include_str!("stagex_tcc_musl_prep.rs"), "FIXED_WIDTH_ALIAS_INSERTION")?;
+        let source = self.replace(ReplaceSpec {
             tool,
-            &format!("{prefix}-fixed-width"),
+            id: &format!("{prefix}-fixed-width"),
             source,
-            "elf.h",
-            "#include <inttypes.h>\n",
-            &bytes_constant(include_str!("stagex_tcc_musl_prep.rs"), "FIXED_WIDTH_ALIAS_INSERTION")?,
-        )?;
+            path: "elf.h",
+            old: "#include <inttypes.h>\n",
+            new: &replacement,
+        })?;
         self.empty_tcc_config(tool, &format!("{prefix}-empty-config"), source, recipe_id)
     }
-    fn range(
-        &mut self,
-        tool: &str,
-        id: &str,
-        tree: ArtifactRef,
-        path: &str,
-        start: &str,
-        end: &str,
-        replacement: &str,
-    ) -> Result<ArtifactRef, RunError> {
-        self.transform(
-            tool,
-            id,
-            tree,
-            vec![
+    fn range(&mut self, spec: RangeSpec<'_>) -> Result<ArtifactRef, RunError> {
+        self.transform(TransformSpec {
+            tool: spec.tool,
+            id: spec.id,
+            source: spec.tree,
+            args: vec![
                 literal("tree-range"),
                 input("source", ""),
                 output("result", ""),
-                literal(path),
-                literal(start),
-                literal(end),
-                literal(replacement),
+                literal(spec.path),
+                literal(spec.start),
+                literal(spec.end),
+                literal(spec.replacement),
             ],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn remove(&mut self, tool: &str, id: &str, tree: ArtifactRef, paths: &[String]) -> Result<ArtifactRef, RunError> {
         let mut args = vec![literal("tree-remove"), input("source", ""), output("result", "")];
         args.extend(words(paths));
-        self.transform(tool, id, tree, args, BTreeMap::new(), ArtifactKind::Tree)
+        self.transform(TransformSpec {
+            tool,
+            id,
+            source: tree,
+            args,
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn compile_file(
         &mut self,
@@ -952,18 +1056,17 @@ impl Middle<'_> {
             output("object.o", ""),
         ]);
         one(
-            step(
-                self.b,
+            step(self.b, StepSpec {
                 tool,
                 id,
-                exe,
-                BTreeMap::from([("source.c".into(), file), ("headers".into(), self.headers.clone())]),
-                args,
-                &[("object.o", ArtifactKind::Object)],
-                None,
-                None,
-                0,
-            )?,
+                executable: exe,
+                inputs: BTreeMap::from([("source.c".into(), file), ("headers".into(), self.headers.clone())]),
+                arguments: args,
+                kinds: &[("object.o", ArtifactKind::Object)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "object.o",
         )
     }
@@ -1007,20 +1110,20 @@ impl Middle<'_> {
                 "result",
             );
         }
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
-            tree,
-            vec![
+            source: tree,
+            args: vec![
                 literal("tree-patch"),
                 input("source", ""),
                 output("result", ""),
                 input("patch", ""),
                 literal("2"),
             ],
-            BTreeMap::from([("patch".into(), patch)]),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::from([("patch".into(), patch)]),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn utility_smoke(&mut self, name: &str, executable: &str, source: &str, args: &[&str]) -> Result<(), RunError> {
         let tool = format!("{name}-smoke-exec");
@@ -1029,42 +1132,50 @@ impl Middle<'_> {
             let script = self.authored_text("programs/stagex/sed-positive.sed", &format!("{}\n", args[0]))?;
             let exe = self.b.artifact(executable)?;
             one(
-                step(
-                    self.b,
-                    &tool,
-                    &format!("{name}-positive"),
-                    exe,
-                    BTreeMap::from([("data".into(), data), ("script".into(), script)]),
-                    vec![literal("-f"), input("script", ""), input("data", "")],
-                    &[("stdout", ArtifactKind::Text)],
-                    None,
-                    None,
-                    0,
-                )?,
+                step(self.b, StepSpec {
+                    tool: &tool,
+                    id: &format!("{name}-positive"),
+                    executable: exe,
+                    inputs: BTreeMap::from([("data".into(), data), ("script".into(), script)]),
+                    arguments: vec![literal("-f"), input("script", ""), input("data", "")],
+                    kinds: &[("stdout", ArtifactKind::Text)],
+                    cwd: None,
+                    stdin: None,
+                    exit: 0,
+                })?,
                 "stdout",
             )?
         } else {
-            self.smoke_stdout(&tool, &format!("{name}-positive"), executable, args, Some(data), 0)?
+            self.smoke_stdout(SmokeStdoutSpec {
+                tool: &tool,
+                id: &format!("{name}-positive"),
+                executable,
+                args,
+                stdin: Some(data),
+                exit: 0,
+            })?
         };
         self.publish(&tool, &format!("{name}-smoke"), reference)
     }
 }
 
-fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
+fn build_make_recipe_runner(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "make-recipe-runner-build-exec";
     let runner = m.source("make-recipe-runner-source")?;
-    let runner = m.transform(
+    let runner = m.transform(TransformSpec {
         tool,
-        "make-runner-output-relocation",
-        runner,
-        vec![literal("runner-source"), input("source", ""), output("result", "")],
-        BTreeMap::new(),
-        ArtifactKind::Text,
-    )?;
+        id: "make-runner-output-relocation",
+        source: runner,
+        args: vec![literal("runner-source"), input("source", ""), output("result", "")],
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Text,
+    })?;
     let object = m.compile_file(tool, "make-recipe-runner-compile", runner, &[])?;
     let binary = m.mes_link(tool, "make-recipe-runner-link", &[object], false)?;
-    m.publish(tool, "make-recipe-runner", binary)?;
+    m.publish(tool, "make-recipe-runner", binary)
+}
 
+fn build_make_and_smoke(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "make-build-exec";
     let source = m.archive_source(tool, "make-3.82-source", "main.c")?;
     let patch = m.source("make-3.82-stagex-patch")?;
@@ -1086,22 +1197,23 @@ fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
     // exact bounded recipe runner is the sole execution leaf for that recipe.
     let runner = m.b.artifact("make-recipe-runner")?;
     let smoke = one(
-        step(
-            m.b,
-            "make-smoke-exec",
-            "make-bounded-recipe",
-            runner,
-            BTreeMap::new(),
-            vec![literal("-c"), literal("write smoke-out smoke-ok")],
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: "make-smoke-exec",
+            id: "make-bounded-recipe",
+            executable: runner,
+            inputs: BTreeMap::new(),
+            arguments: vec![literal("-c"), literal("write smoke-out smoke-ok")],
+            kinds: &[("stdout", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "stdout",
     )?;
-    m.publish("make-smoke-exec", "make-recipe-smoke", smoke)?;
+    m.publish("make-smoke-exec", "make-recipe-smoke", smoke)
+}
 
+fn build_gnu_patch(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "gnu-patch-build-exec";
     let source = m.archive_source(tool, "gnu-patch-2.5.9-source", "patch.c")?;
     let config = bytes_constant(PATCH, "GNU_PATCH_CONFIG_H")?;
@@ -1110,6 +1222,10 @@ fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
     let specs = named_specs(PATCH, "GNU_PATCH_SOURCE_NAMES", "", vec!["-I.".into(), "-DHAVE_CONFIG_H".into()])?;
     let binary = m.build_set(tool, source, &specs, false)?;
     m.publish(tool, "gnu-patch-2.5.9", binary)?;
+    smoke_gnu_patch(m)
+}
+
+fn smoke_gnu_patch(m: &mut Middle<'_>) -> Result<(), RunError> {
     let old = m.authored_text("programs/stagex/patch-positive.txt", "old\n")?;
     let diff = m.authored_text(
         "programs/stagex/patch-positive.diff",
@@ -1117,96 +1233,111 @@ fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
     )?;
     let exe = m.b.artifact("gnu-patch-2.5.9")?;
     let smoke = one(
-        step(
-            m.b,
-            "gnu-patch-smoke-exec",
-            "gnu-patch-positive",
-            exe,
-            BTreeMap::from([("old".into(), old), ("patch".into(), diff)]),
-            vec![
+        step(m.b, StepSpec {
+            tool: "gnu-patch-smoke-exec",
+            id: "gnu-patch-positive",
+            executable: exe,
+            inputs: BTreeMap::from([("old".into(), old), ("patch".into(), diff)]),
+            arguments: vec![
                 literal("-o"),
                 output("result", ""),
                 literal("-i"),
                 input("patch", ""),
                 input("old", ""),
             ],
-            &[("result", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+            kinds: &[("result", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "result",
     )?;
     m.publish("gnu-patch-smoke-exec", "gnu-patch-smoke", smoke)?;
     let malformed =
         m.authored_text("programs/stagex/patch-malformed.diff", &bytes_constant(PATCH, "GNU_PATCH_MALFORMED_DIFF")?)?;
     let exe = m.b.artifact("gnu-patch-2.5.9")?;
-    rejected(
-        m.b,
-        "gnu-patch-smoke-exec",
-        "gnu-patch-reject-malformed",
-        exe,
-        BTreeMap::from([("patch".into(), malformed)]),
-        vec![literal("-i"), input("patch", "")],
-        None,
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: "gnu-patch-smoke-exec",
+        id: "gnu-patch-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::from([("patch".into(), malformed)]),
+        arguments: vec![literal("-i"), input("patch", "")],
+        stdin: None,
+    })?;
+    Ok(())
+}
 
+fn build_gzip_generator(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let tool = "gzip-generator-build-exec";
     let generator = m.source("gzip-makecrc-source")?;
     // The original generator's fixed output pathname is redirected in source,
     // never by a launching shell or by importing a precomputed CRC table.
-    let generator_tree = m.transform(
+    let generator_tree = m.transform(TransformSpec {
         tool,
-        "gzip-generator-source",
-        generator,
-        vec![literal("generator-source"), input("source", ""), output("result", "")],
-        BTreeMap::new(),
-        ArtifactKind::Text,
-    )?;
+        id: "gzip-generator-source",
+        source: generator,
+        args: vec![literal("generator-source"), input("source", ""), output("result", "")],
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Text,
+    })?;
     let object = m.compile_file(tool, "gzip-generator-compile", generator_tree, &[])?;
     let binary = m.mes_link(tool, "gzip-generator-link", &[object], false)?;
     m.publish(tool, "gzip-makecrc", binary.clone())?;
     let crc = one(
-        step(
-            m.b,
-            "gzip-generator-run-exec",
-            "gzip-generate-crc",
-            binary,
-            BTreeMap::new(),
-            vec![output("crc", "")],
-            &[("crc", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: "gzip-generator-run-exec",
+            id: "gzip-generate-crc",
+            executable: binary,
+            inputs: BTreeMap::new(),
+            arguments: vec![output("crc", "")],
+            kinds: &[("crc", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "crc",
     )?;
     m.publish("gzip-generator-run-exec", "gzip-crc-table", crc.clone())?;
+    Ok(crc)
+}
+
+fn build_gzip(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let crc = build_gzip_generator(m)?;
     let tool = "gzip-build-exec";
     let source = m.archive_source(tool, "gzip-1.2.4-source", "gzip.c")?;
-    let source = m.range(tool, "gzip-remove-original-crc", source, "util.c", "ulg crc_32_tab", "};", "")?;
-    let source = m.transform(
+    let source = m.range(RangeSpec {
         tool,
-        "gzip-install-generated-crc",
+        id: "gzip-remove-original-crc",
+        tree: source,
+        path: "util.c",
+        start: "ulg crc_32_tab",
+        end: "};",
+        replacement: "",
+    })?;
+    let source = m.transform(TransformSpec {
+        tool,
+        id: "gzip-install-generated-crc",
         source,
-        vec![
+        args: vec![
             literal("tree-append"),
             input("source", ""),
             output("result", ""),
             literal("util.c"),
             input("crc", ""),
         ],
-        BTreeMap::from([("crc".into(), crc)]),
-        ArtifactKind::Tree,
-    )?;
+        extras: BTreeMap::from([("crc".into(), crc)]),
+        kind: ArtifactKind::Tree,
+    })?;
     let specs =
         named_specs(GZIP, "GZIP_SOURCE_NAMES", "", vec!["-I.".into(), "-DNO_UTIME".into(), "-Dstrlwr=unused".into()])?;
     let binary = m.build_set(tool, source, &specs, false)?;
     m.publish(tool, "gzip-1.2.4", binary.clone())?;
     let alias = m.copy(tool, "gzip-gunzip-alias", binary, "", ArtifactKind::Executable)?;
     m.publish(tool, "gunzip-1.2.4", alias)?;
-    compression_smoke(m, "gzip", "gzip-1.2.4", "gunzip-1.2.4", "gzip smoke\n")?;
+    compression_smoke(m, "gzip", "gzip-1.2.4", "gunzip-1.2.4", "gzip smoke\n")
+}
 
+fn build_tar(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "tar-build-exec";
     let source = m.archive_source(tool, "tar-1.12-source", "src/tar.c")?;
     let source = m.text(tool, "tar-config", source, "config.h", &bytes_constant(TAR, "TAR_CONFIG_H")?)?;
@@ -1219,59 +1350,63 @@ fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
     specs.extend(named_specs(TAR, "TAR_SRC_SOURCES", "src/", flags)?);
     let binary = m.build_set(tool, source, &specs, false)?;
     m.publish(tool, "tar-1.12", binary)?;
+    smoke_tar(m)
+}
+
+fn smoke_tar(m: &mut Middle<'_>) -> Result<(), RunError> {
     let smoke_data = m.authored_text("programs/stagex/tar-positive.txt", "tar112-ok\n")?;
     let smoke_tree = m.assemble("tar-smoke-exec", "tar-positive-tree", &[("positive.txt".into(), smoke_data)])?;
     let exe = m.b.artifact("tar-1.12")?;
     let archive = one(
-        step(
-            m.b,
-            "tar-smoke-exec",
-            "tar-create-positive",
-            exe.clone(),
-            BTreeMap::from([("source".into(), smoke_tree)]),
-            vec![
+        step(m.b, StepSpec {
+            tool: "tar-smoke-exec",
+            id: "tar-create-positive",
+            executable: exe.clone(),
+            inputs: BTreeMap::from([("source".into(), smoke_tree)]),
+            arguments: vec![
                 literal("-cf"),
                 output("archive", ""),
                 literal("-C"),
                 input("source", ""),
                 literal("positive.txt"),
             ],
-            &[("archive", ArtifactKind::Archive)],
-            None,
-            None,
-            0,
-        )?,
+            kinds: &[("archive", ArtifactKind::Archive)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "archive",
     )?;
     let smoke = one(
-        step(
-            m.b,
-            "tar-smoke-exec",
-            "tar-extract-positive",
-            exe,
-            BTreeMap::from([("archive".into(), archive)]),
-            vec![literal("-xOf"), input("archive", ""), literal("positive.txt")],
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: "tar-smoke-exec",
+            id: "tar-extract-positive",
+            executable: exe,
+            inputs: BTreeMap::from([("archive".into(), archive)]),
+            arguments: vec![literal("-xOf"), input("archive", ""), literal("positive.txt")],
+            kinds: &[("stdout", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "stdout",
     )?;
     m.publish("tar-smoke-exec", "tar-smoke", smoke)?;
     let malformed =
         m.authored_text("programs/stagex/tar-malformed.txt", &bytes_constant(TAR, "TAR_MALFORMED_INPUT")?)?;
     let exe = m.b.artifact("tar-1.12")?;
-    rejected(
-        m.b,
-        "tar-smoke-exec",
-        "tar-reject-malformed",
-        exe,
-        BTreeMap::from([("archive".into(), malformed)]),
-        vec![literal("-tf"), input("archive", "")],
-        None,
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: "tar-smoke-exec",
+        id: "tar-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::from([("archive".into(), malformed)]),
+        arguments: vec![literal("-tf"), input("archive", "")],
+        stdin: None,
+    })?;
+    Ok(())
+}
 
+fn build_sed(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "sed-build-exec";
     let source = m.archive_source(tool, "sed-4.0.9-source", "sed/sed.c")?;
     let source = m.text(tool, "sed-config", source, "config.h", "")?;
@@ -1284,20 +1419,28 @@ fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
     let script = m.authored_text("programs/stagex/sed-malformed.sed", "s/[//\n")?;
     let data = m.authored_text("programs/stagex/sed-malformed-input.txt", "sed409-input\n")?;
     let exe = m.b.artifact("sed-4.0.9")?;
-    rejected(
-        m.b,
-        "sed-smoke-exec",
-        "sed-reject-malformed",
-        exe,
-        BTreeMap::from([("script".into(), script), ("data".into(), data)]),
-        vec![literal("-f"), input("script", ""), input("data", "")],
-        None,
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: "sed-smoke-exec",
+        id: "sed-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::from([("script".into(), script), ("data".into(), data)]),
+        arguments: vec![literal("-f"), input("script", ""), input("data", "")],
+        stdin: None,
+    })?;
+    Ok(())
+}
 
+fn utilities(m: &mut Middle<'_>) -> Result<(), RunError> {
+    build_make_recipe_runner(m)?;
+    build_make_and_smoke(m)?;
+    build_gnu_patch(m)?;
+    build_gzip(m)?;
+    build_tar(m)?;
+    build_sed(m)?;
     bzip_core_bash(m)
 }
 
-fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
+fn build_bzip2_source(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let tool = "bzip2-rewrite-exec";
     let mut source = m.archive_source(tool, "bzip2-1.0.8-source", "bzip2.c")?;
     let header = m.source("bzip2-utime-header-source")?;
@@ -1306,25 +1449,32 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
         let exe = m.b.artifact("sed-4.0.9")?;
         let script = m.authored_text(&format!("instructions/bzip2-{i}.sed"), &format!("{}\n", script[0]))?;
         let rewritten = one(
-            step(
-                m.b,
+            step(m.b, StepSpec {
                 tool,
-                &format!("bzip2-sed-{i}"),
-                exe,
-                BTreeMap::from([("source".into(), source.clone()), ("script".into(), script)]),
-                vec![literal("-f"), input("script", ""), input("source", "bzip2.c")],
-                &[("stdout", ArtifactKind::Text)],
-                None,
-                None,
-                0,
-            )?,
+                id: &format!("bzip2-sed-{i}"),
+                executable: exe,
+                inputs: BTreeMap::from([("source".into(), source.clone()), ("script".into(), script)]),
+                arguments: vec![literal("-f"), input("script", ""), input("source", "bzip2.c")],
+                kinds: &[("stdout", ArtifactKind::Text)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "stdout",
         )?;
         source = m.install(tool, &format!("bzip2-install-rewrite-{i}"), source, rewritten, "bzip2.c")?;
     }
     m.publish(tool, "bzip2-configured-source", source.clone())?;
+    Ok(source)
+}
+
+fn register_bzip2_command_groups(
+    m: &mut Middle<'_>,
+    source: &ArtifactRef,
+    library_sources: &[String],
+    flags: &[String],
+) {
     let tool = "bzip2-build-exec";
-    let flags = vec!["-D_FILE_OFFSET_BITS=64".into(), "-I.".into()];
     m.command_groups.push(CommandGroup {
         tool: tool.into(),
         source: source.clone(),
@@ -1332,12 +1482,12 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
         commands: vec![(
             "bzip2-1.0.8".into(),
             indexed_specs(
-                list(BZIP, "BZIP2_LIBRARY_SOURCES")?
-                    .into_iter()
+                library_sources
+                    .iter()
                     .map(|name| format!("{name}.c"))
                     .chain(std::iter::once("bzip2.c".into()))
                     .collect(),
-                flags.clone(),
+                flags.to_vec(),
             ),
         )],
     });
@@ -1345,38 +1495,55 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
         tool: tool.into(),
         source: source.clone(),
         support: Vec::new(),
-        commands: vec![("bzip2recover-1.0.8".into(), vec![("bzip2recover.c".into(), flags.clone())])],
+        commands: vec![("bzip2recover-1.0.8".into(), vec![("bzip2recover.c".into(), flags.to_vec())])],
     });
-    let mut library = Vec::new();
-    for (i, name) in list(BZIP, "BZIP2_LIBRARY_SOURCES")?.iter().enumerate() {
-        library.push(m.compile(
+}
+
+fn build_bzip2(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let source = build_bzip2_source(m)?;
+    let tool = "bzip2-build-exec";
+    let flags = vec!["-D_FILE_OFFSET_BITS=64".into(), "-I.".into()];
+    let library_sources = list(BZIP, "BZIP2_LIBRARY_SOURCES")?;
+    register_bzip2_command_groups(m, &source, &library_sources, &flags);
+    let mut library = Vec::with_capacity(library_sources.len().saturating_add(1));
+    for (i, name) in library_sources.iter().enumerate() {
+        library.push(m.compile(CompileSpec {
             tool,
-            &format!("bzip2-library-{i}"),
-            "tinycc-0.9.27",
-            source.clone(),
-            &format!("{name}.c"),
-            &flags,
-            Some(m.headers.clone()),
-        )?);
+            id: &format!("bzip2-library-{i}"),
+            compiler: "tinycc-0.9.27",
+            source: source.clone(),
+            path: &format!("{name}.c"),
+            flags: &flags,
+            headers: Some(m.headers.clone()),
+        })?);
     }
-    let app =
-        m.compile(tool, "bzip2-app", "tinycc-0.9.27", source.clone(), "bzip2.c", &flags, Some(m.headers.clone()))?;
+    let app = m.compile(CompileSpec {
+        tool,
+        id: "bzip2-app",
+        compiler: "tinycc-0.9.27",
+        source: source.clone(),
+        path: "bzip2.c",
+        flags: &flags,
+        headers: Some(m.headers.clone()),
+    })?;
     library.push(app);
     let binary = m.mes_link(tool, "bzip2-link", &library, false)?;
     m.publish(tool, "bzip2-1.0.8", binary)?;
-    let object = m.compile(
+    let object = m.compile(CompileSpec {
         tool,
-        "bzip2recover-app",
-        "tinycc-0.9.27",
+        id: "bzip2recover-app",
+        compiler: "tinycc-0.9.27",
         source,
-        "bzip2recover.c",
-        &flags,
-        Some(m.headers.clone()),
-    )?;
+        path: "bzip2recover.c",
+        flags: &flags,
+        headers: Some(m.headers.clone()),
+    })?;
     let binary = m.mes_link(tool, "bzip2recover-link", &[object], false)?;
     m.publish(tool, "bzip2recover-1.0.8", binary)?;
-    compression_smoke(m, "bzip2", "bzip2-1.0.8", "bzip2-1.0.8", "bzip2-108-ok\n")?;
+    compression_smoke(m, "bzip2", "bzip2-1.0.8", "bzip2-1.0.8", "bzip2-108-ok\n")
+}
 
+fn build_coreutils_source(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let tool = "coreutils-patch-exec";
     let mut source = m.archive_source(tool, "coreutils-5.0-source", "src/cat.c")?;
     let header = m.source("coreutils-5.0-config-header-source")?;
@@ -1397,14 +1564,49 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
         source = m.install(tool, &format!("coreutils-header-install-{i}"), source, file, new)?;
     }
     m.publish(tool, "coreutils-configured-source", source.clone())?;
+    Ok(source)
+}
+
+fn build_coreutils_support(
+    m: &mut Middle<'_>,
+    source: &ArtifactRef,
+    flags: &[String],
+) -> Result<ArtifactRef, RunError> {
+    let tool = "coreutils-build-exec";
+    let library_sources = list(CORE, "LIBRARY_SOURCES")?;
+    let mut objects = Vec::with_capacity(library_sources.len());
+    for (i, path) in library_sources.iter().enumerate() {
+        objects.push(m.compile(CompileSpec {
+            tool,
+            id: &format!("coreutils-library-{i:03}"),
+            compiler: "tinycc-0.9.27",
+            source: source.clone(),
+            path,
+            flags,
+            headers: Some(m.headers.clone()),
+        })?);
+    }
+    let members = library_sources
+        .into_iter()
+        .zip(objects)
+        .map(|(path, object)| {
+            (format!("{}.o", path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".c")), object)
+        })
+        .collect::<Vec<_>>();
+    m.archive(tool, "coreutils-support-archive", "tinycc-0.9.27", &members, "cr")
+}
+
+fn build_coreutils(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let source = build_coreutils_source(m)?;
     let tool = "coreutils-build-exec";
     let flags = list(CORE, "COMMON_FLAGS")?.into_iter().filter(|s| s != "-c").collect::<Vec<_>>();
-    let commands = records(CORE, "UTILITY_SPECS", "UtilitySpec")?
-        .into_iter()
+    let utility_specs = records(CORE, "UTILITY_SPECS", "UtilitySpec")?;
+    let commands = utility_specs
+        .iter()
         .map(|record| {
             (
                 format!("coreutils-{}", record[0]),
-                indexed_specs(record.into_iter().skip(1).collect(), flags.clone()),
+                indexed_specs(record.iter().skip(1).cloned().collect(), flags.clone()),
             )
         })
         .collect();
@@ -1414,39 +1616,20 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
         support: indexed_specs(list(CORE, "LIBRARY_SOURCES")?, flags.clone()),
         commands,
     });
-    let mut objects = Vec::new();
-    for (i, path) in list(CORE, "LIBRARY_SOURCES")?.iter().enumerate() {
-        objects.push(m.compile(
-            tool,
-            &format!("coreutils-library-{i:03}"),
-            "tinycc-0.9.27",
-            source.clone(),
-            path,
-            &flags,
-            Some(m.headers.clone()),
-        )?);
-    }
-    let members = list(CORE, "LIBRARY_SOURCES")?
-        .into_iter()
-        .zip(objects)
-        .map(|(path, object)| {
-            (format!("{}.o", path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".c")), object)
-        })
-        .collect::<Vec<_>>();
-    let archive = m.archive(tool, "coreutils-support-archive", "tinycc-0.9.27", &members, "cr")?;
-    for (i, record) in records(CORE, "UTILITY_SPECS", "UtilitySpec")?.iter().enumerate() {
+    let archive = build_coreutils_support(m, &source, &flags)?;
+    for (i, record) in utility_specs.iter().enumerate() {
         let name = &record[0];
-        let mut objects = Vec::new();
+        let mut objects = Vec::with_capacity(record.len());
         for (j, path) in record.iter().skip(1).enumerate() {
-            objects.push(m.compile(
+            objects.push(m.compile(CompileSpec {
                 tool,
-                &format!("coreutils-{name}-{i}-{j}"),
-                "tinycc-0.9.27",
-                source.clone(),
+                id: &format!("coreutils-{name}-{i}-{j}"),
+                compiler: "tinycc-0.9.27",
+                source: source.clone(),
                 path,
-                &flags,
-                Some(m.headers.clone()),
-            )?);
+                flags: &flags,
+                headers: Some(m.headers.clone()),
+            })?);
         }
         objects.push(archive.clone());
         let binary = m.mes_link(tool, &format!("coreutils-{name}-link"), &objects, false)?;
@@ -1455,83 +1638,96 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
     let test = m.b.artifact("coreutils-test")?;
     let bracket = m.copy(tool, "coreutils-bracket-alias", test, "", ArtifactKind::Executable)?;
     m.publish(tool, "coreutils-bracket", bracket)?;
-    let smoke_tool = "coreutils-smoke-exec";
+    smoke_coreutils(m)
+}
+
+fn smoke_coreutils_copy_and_cat(m: &mut Middle<'_>, smoke_tool: &str) -> Result<ArtifactRef, RunError> {
     let data =
         m.authored_text("programs/stagex/coreutils-positive.txt", &bytes_constant(CORE, "COREUTILS_SMOKE_INPUT")?)?;
-    let exe = m.b.artifact("coreutils-mkdir")?;
-    let directory = one(
-        step(
-            m.b,
-            smoke_tool,
-            "coreutils-mkdir-positive",
-            exe,
-            BTreeMap::new(),
-            vec![literal("-p"), output("tree", "dir")],
-            &[("tree", ArtifactKind::Tree)],
-            None,
-            None,
-            0,
-        )?,
-        "tree",
-    )?;
-    m.smoke_stdout(smoke_tool, "coreutils-echo-positive", "coreutils-echo", &["coreutils-smoke"], None, 0)?;
     let exe = m.b.artifact("coreutils-cp")?;
     let copied = one(
-        step(
-            m.b,
-            smoke_tool,
-            "coreutils-copy-positive",
-            exe,
-            BTreeMap::from([("data".into(), data)]),
-            vec![input("data", ""), output("copied", "")],
-            &[("copied", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: smoke_tool,
+            id: "coreutils-copy-positive",
+            executable: exe,
+            inputs: BTreeMap::from([("data".into(), data)]),
+            arguments: vec![input("data", ""), output("copied", "")],
+            kinds: &[("copied", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "copied",
     )?;
     let exe = m.b.artifact("coreutils-cat")?;
     let smoke = one(
-        step(
-            m.b,
-            smoke_tool,
-            "coreutils-cat-positive",
-            exe,
-            BTreeMap::from([("data".into(), copied.clone())]),
-            vec![input("data", "")],
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: smoke_tool,
+            id: "coreutils-cat-positive",
+            executable: exe,
+            inputs: BTreeMap::from([("data".into(), copied.clone())]),
+            arguments: vec![input("data", "")],
+            kinds: &[("stdout", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "stdout",
     )?;
     let exe = m.b.artifact("coreutils-test")?;
-    step(
-        m.b,
-        smoke_tool,
-        "coreutils-test-positive",
-        exe,
-        BTreeMap::from([("data".into(), copied)]),
-        vec![literal("-f"), input("data", "")],
-        &[],
-        None,
-        None,
-        0,
-    )?;
-    let exe = m.b.artifact("coreutils-cp")?;
-    rejected(
-        m.b,
-        smoke_tool,
-        "coreutils-reject-missing",
-        exe,
-        BTreeMap::from([("directory".into(), directory)]),
-        vec![input("directory", "missing"), output("work", "rejected")],
-        None,
-    )?;
-    m.publish(smoke_tool, "coreutils-smoke", smoke)?;
+    step(m.b, StepSpec {
+        tool: smoke_tool,
+        id: "coreutils-test-positive",
+        executable: exe,
+        inputs: BTreeMap::from([("data".into(), copied)]),
+        arguments: vec![literal("-f"), input("data", "")],
+        kinds: &[],
+        cwd: None,
+        stdin: None,
+        exit: 0,
+    })?;
+    Ok(smoke)
+}
 
+fn smoke_coreutils(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let smoke_tool = "coreutils-smoke-exec";
+    let exe = m.b.artifact("coreutils-mkdir")?;
+    let directory = one(
+        step(m.b, StepSpec {
+            tool: smoke_tool,
+            id: "coreutils-mkdir-positive",
+            executable: exe,
+            inputs: BTreeMap::new(),
+            arguments: vec![literal("-p"), output("tree", "dir")],
+            kinds: &[("tree", ArtifactKind::Tree)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
+        "tree",
+    )?;
+    m.smoke_stdout(SmokeStdoutSpec {
+        tool: smoke_tool,
+        id: "coreutils-echo-positive",
+        executable: "coreutils-echo",
+        args: &["coreutils-smoke"],
+        stdin: None,
+        exit: 0,
+    })?;
+    let smoke = smoke_coreutils_copy_and_cat(m, smoke_tool)?;
+    let exe = m.b.artifact("coreutils-cp")?;
+    rejected(m.b, RejectedSpec {
+        tool: smoke_tool,
+        id: "coreutils-reject-missing",
+        executable: exe,
+        inputs: BTreeMap::from([("directory".into(), directory)]),
+        arguments: vec![input("directory", "missing"), output("work", "rejected")],
+        stdin: None,
+    })?;
+    m.publish(smoke_tool, "coreutils-smoke", smoke)
+}
+
+fn build_oyacc(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "oyacc-patch-exec";
     m.b.dispose_input(
         tool,
@@ -1554,50 +1750,55 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
     let specs = named_specs(OYACC, "OYACC_SOURCES", "", vec!["-D__dead=".into(), "-D__unused=".into()])?;
     let binary = m.build_set("oyacc-build-exec", source, &specs, false)?;
     m.publish("oyacc-build-exec", "oyacc-6.6", binary)?;
+    smoke_oyacc(m)
+}
+
+fn smoke_oyacc(m: &mut Middle<'_>) -> Result<(), RunError> {
     let grammar = m.source("oyacc-smoke-grammar-source")?;
     let exe = m.b.artifact("oyacc-6.6")?;
     let generated = one(
-        step(
-            m.b,
-            "oyacc-smoke-exec",
-            "oyacc-generate-parser",
-            exe,
-            BTreeMap::from([("grammar".into(), grammar)]),
-            vec![literal("-o"), output("parser", ""), input("grammar", "")],
-            &[("parser", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: "oyacc-smoke-exec",
+            id: "oyacc-generate-parser",
+            executable: exe,
+            inputs: BTreeMap::from([("grammar".into(), grammar)]),
+            arguments: vec![literal("-o"), output("parser", ""), input("grammar", "")],
+            kinds: &[("parser", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "parser",
     )?;
     m.publish("oyacc-smoke-exec", "oyacc-smoke-output", generated)?;
     let malformed = m.source("oyacc-malformed-grammar-source")?;
     let exe = m.b.artifact("oyacc-6.6")?;
-    rejected(
-        m.b,
-        "oyacc-smoke-exec",
-        "oyacc-reject-malformed",
-        exe,
-        BTreeMap::from([("grammar".into(), malformed)]),
-        vec![input("grammar", "")],
-        None,
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: "oyacc-smoke-exec",
+        id: "oyacc-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::from([("grammar".into(), malformed)]),
+        arguments: vec![input("grammar", "")],
+        stdin: None,
+    })?;
+    Ok(())
+}
 
+fn build_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "bash-build-exec";
     let mut source = m.archive_source(tool, "bash-2.05b-source", "shell.c")?;
     let recipe = m.source("bash-2.05b-recipe-source")?;
     for (i, helper) in records(BASH, "BASH_HELPERS", "BashHelperSpec")?.iter().enumerate() {
-        source = m.checked_heredoc(
+        source = m.checked_heredoc(CheckedHeredocSpec {
             tool,
-            &format!("bash-helper-{i}"),
-            source,
-            recipe.clone(),
-            &helper[0],
-            &helper[2],
-            &format!("<< '{}'\n", helper[1]),
-            &format!("\n{}\n", helper[1]),
-        )?;
+            id: &format!("bash-helper-{i}"),
+            tree: source,
+            recipe: recipe.clone(),
+            helper_id: &helper[0],
+            target: &helper[2],
+            marker: &format!("<< '{}'\n", helper[1]),
+            end: &format!("\n{}\n", helper[1]),
+        })?;
     }
     m.publish(tool, "bash-configured-source", source.clone())?;
     let flags = vec![
@@ -1618,20 +1819,32 @@ fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
     m.publish(tool, "bash-2.05b", binary.clone())?;
     let alias = m.copy(tool, "bash-sh-alias", binary, "", ArtifactKind::Executable)?;
     m.publish(tool, "sh-2.05b", alias)?;
-    let smoke =
-        m.smoke_stdout("bash-smoke-exec", "bash-builtin-positive", "bash-2.05b", &["-c", "echo bash-ok"], None, 0)?;
+    let smoke = m.smoke_stdout(SmokeStdoutSpec {
+        tool: "bash-smoke-exec",
+        id: "bash-builtin-positive",
+        executable: "bash-2.05b",
+        args: &["-c", "echo bash-ok"],
+        stdin: None,
+        exit: 0,
+    })?;
     m.publish("bash-smoke-exec", "bash-smoke-output", smoke)?;
     let exe = m.b.artifact("bash-2.05b")?;
-    rejected(
-        m.b,
-        "bash-smoke-exec",
-        "bash-reject-malformed",
-        exe,
-        BTreeMap::new(),
-        vec![literal("-c"), literal("if")],
-        None,
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: "bash-smoke-exec",
+        id: "bash-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::new(),
+        arguments: vec![literal("-c"), literal("if")],
+        stdin: None,
+    })?;
     Ok(())
+}
+
+fn bzip_core_bash(m: &mut Middle<'_>) -> Result<(), RunError> {
+    build_bzip2(m)?;
+    build_coreutils(m)?;
+    build_oyacc(m)?;
+    build_bash(m)
 }
 
 fn compression_smoke(
@@ -1651,34 +1864,38 @@ fn compression_smoke(
     let malformed =
         m.authored_text(&format!("programs/stagex/{name}-malformed.txt"), &bytes_constant(original, constant)?)?;
     let exe = m.b.artifact(decompressor)?;
-    rejected(
-        m.b,
-        &tool,
-        &format!("{name}-reject-malformed"),
-        exe,
-        BTreeMap::from([("stdin".into(), malformed)]),
-        vec![literal("-cd")],
-        Some("stdin"),
-    )?;
+    rejected(m.b, RejectedSpec {
+        tool: &tool,
+        id: &format!("{name}-reject-malformed"),
+        executable: exe,
+        inputs: BTreeMap::from([("stdin".into(), malformed)]),
+        arguments: vec![literal("-cd")],
+        stdin: Some("stdin"),
+    })?;
     let data = m.authored_text(&format!("programs/stagex/{name}-positive.txt"), text)?;
     let exe = m.b.artifact(compressor)?;
     let packed = one(
-        step(
-            m.b,
-            &tool,
-            &format!("{name}-compress-positive"),
-            exe,
-            BTreeMap::from([("stdin".into(), data)]),
-            vec![literal("-c")],
-            &[("stdout", ArtifactKind::Archive)],
-            None,
-            Some("stdin"),
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: &tool,
+            id: &format!("{name}-compress-positive"),
+            executable: exe,
+            inputs: BTreeMap::from([("stdin".into(), data)]),
+            arguments: vec![literal("-c")],
+            kinds: &[("stdout", ArtifactKind::Archive)],
+            cwd: None,
+            stdin: Some("stdin"),
+            exit: 0,
+        })?,
         "stdout",
     )?;
-    let unpacked =
-        m.smoke_stdout(&tool, &format!("{name}-decompress-positive"), decompressor, &["-cd"], Some(packed), 0)?;
+    let unpacked = m.smoke_stdout(SmokeStdoutSpec {
+        tool: &tool,
+        id: &format!("{name}-decompress-positive"),
+        executable: decompressor,
+        args: &["-cd"],
+        stdin: Some(packed),
+        exit: 0,
+    })?;
     m.publish(&tool, &format!("{name}-smoke"), unpacked)
 }
 
@@ -1689,22 +1906,22 @@ fn function<'a>(source: &'a str, name: &str) -> Result<&'a str, RunError> {
     Ok(&source[start..end])
 }
 fn calls(source: &str, needle: &str) -> Result<Vec<Vec<String>>, RunError> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(source.matches(needle).count());
     let mut tail = source;
     while let Some((_, rest)) = tail.split_once(needle) {
         let mut depth = 1;
-        let mut quoted = false;
-        let mut escape = false;
+        let mut is_quoted = false;
+        let mut is_escaped = false;
         let mut end = None;
         for (i, ch) in rest.char_indices() {
-            if quoted {
-                if ch == '"' && !escape {
-                    quoted = false;
+            if is_quoted {
+                if ch == '"' && !is_escaped {
+                    is_quoted = false;
                 }
-                escape = ch == '\\' && !escape;
+                is_escaped = ch == '\\' && !is_escaped;
             } else {
                 match ch {
-                    '"' => quoted = true,
+                    '"' => is_quoted = true,
                     '(' => depth += 1,
                     ')' => {
                         depth -= 1;
@@ -1718,6 +1935,9 @@ fn calls(source: &str, needle: &str) -> Result<Vec<Vec<String>>, RunError> {
             }
         }
         let end = end.ok_or_else(|| error("unterminated original transformation call"))?;
+        if result.len() >= MAX_ORIGINAL_CALLS {
+            return Err(error("original transformation call count exceeded bound"));
+        }
         result.push(strings(&rest[..end])?);
         tail = &rest[end + 1..];
     }
@@ -1734,20 +1954,20 @@ fn first_literal_after(source: &str, marker: &str) -> Result<String, RunError> {
     .next()
     .ok_or_else(|| error("missing original source literal"))
 }
-pub(super) fn tcc_flags(tcc: &str, musl: &str, one_source: bool) -> Vec<String> {
-    let prep = tcc.ends_with("tcc-musl-prep");
-    let runtime = format!("{tcc}/lib/{}tcc", if prep { "mes/" } else { "" });
-    let libraries = if prep {
+pub(super) fn tcc_flags(tcc: &str, musl: &str, is_one_source: bool) -> Vec<String> {
+    let is_prep = tcc.ends_with("tcc-musl-prep");
+    let runtime = format!("{tcc}/lib/{}tcc", if is_prep { "mes/" } else { "" });
+    let libraries = if is_prep {
         format!("{tcc}/lib/mes:{runtime}:{musl}/lib")
     } else {
         format!("{musl}/lib:{runtime}")
     };
-    let includes = if one_source {
+    let includes = if is_one_source {
         format!("{musl}/include")
     } else {
         format!("{runtime}/include:{musl}/include")
     };
-    let libgcc = if prep {
+    let libgcc = if is_prep {
         format!("{tcc}/lib/mes/libc.a")
     } else {
         format!("{musl}/lib/libc.a")
@@ -1775,55 +1995,71 @@ pub(super) fn tcc_flags(tcc: &str, musl: &str, one_source: bool) -> Vec<String> 
         format!("-DCONFIG_TCC_LIBPATHS=\"{libraries}\""),
         format!("-DCONFIG_TCC_SYSINCLUDEPATHS=\"{includes}\""),
         format!("-DTCC_LIBGCC=\"{libgcc}\""),
-        format!("-DONE_SOURCE={}", u8::from(one_source)),
+        format!("-DONE_SOURCE={}", u8::from(is_one_source)),
         "-I.".into(),
     ])
     .collect()
 }
+struct OriginalReplacementsSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    tree: ArtifactRef,
+    source: &'a str,
+    path: Option<&'a str>,
+    needle: &'a str,
+}
+struct MuslLinkSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    compiler: &'a str,
+    prefix: &'a str,
+    objects: &'a [ArtifactRef],
+    runtime: &'a str,
+}
 impl Middle<'_> {
-    fn original_replacements(
-        &mut self,
-        tool: &str,
-        id: &str,
-        mut tree: ArtifactRef,
-        source: &str,
-        path: Option<&str>,
-        needle: &str,
-    ) -> Result<ArtifactRef, RunError> {
-        for (i, values) in calls(source, needle)?.iter().enumerate() {
-            let (path, old, new) = match (path, values.as_slice()) {
+    fn original_replacements(&mut self, spec: OriginalReplacementsSpec<'_>) -> Result<ArtifactRef, RunError> {
+        let mut tree = spec.tree;
+        for (i, values) in calls(spec.source, spec.needle)?.iter().enumerate() {
+            let (path, old, new) = match (spec.path, values.as_slice()) {
                 (Some(path), [old, new]) => (path, old.as_str(), new.as_str()),
                 (_, [path, old, new]) => (path.as_str(), old.as_str(), new.as_str()),
-                _ => return Err(error(format!("unsupported original replacement in {id}"))),
+                _ => return Err(error(format!("unsupported original replacement in {}", spec.id))),
             };
-            tree = self.replace(tool, &format!("{id}-{i}"), tree, path, old, new)?;
+            tree = self.replace(ReplaceSpec {
+                tool: spec.tool,
+                id: &format!("{}-{i}", spec.id),
+                source: tree,
+                path,
+                old,
+                new,
+            })?;
         }
         Ok(tree)
     }
     fn generate_headers(&mut self, tool: &str, id: &str, tree: ArtifactRef) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
-            tree,
-            vec![
+            source: tree,
+            args: vec![
                 literal("tree-generate"),
                 input("source", ""),
                 output("result", ""),
                 literal("obj"),
             ],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn installed_headers(&mut self, tool: &str, id: &str, tree: ArtifactRef) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
-            tree,
-            vec![literal("headers"), input("source", ""), output("result", "")],
-            BTreeMap::new(),
-            ArtifactKind::Tree,
-        )
+            source: tree,
+            args: vec![literal("headers"), input("source", ""), output("result", "")],
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Tree,
+        })
     }
     fn assemble(&mut self, tool: &str, id: &str, files: &[(String, ArtifactRef)]) -> Result<ArtifactRef, RunError> {
         // AssembleTree merely binds the already individually produced leaves;
@@ -1853,18 +2089,17 @@ impl Middle<'_> {
     fn empty_archive(&mut self, tool: &str, id: &str) -> Result<ArtifactRef, RunError> {
         let exe = self.helper.clone();
         one(
-            step(
-                self.b,
+            step(self.b, StepSpec {
                 tool,
                 id,
-                exe,
-                BTreeMap::new(),
-                vec![literal("text"), literal("!<arch>\n"), output("archive", "")],
-                &[("archive", ArtifactKind::Archive)],
-                None,
-                None,
-                0,
-            )?,
+                executable: exe,
+                inputs: BTreeMap::new(),
+                arguments: vec![literal("text"), literal("!<arch>\n"), output("archive", "")],
+                kinds: &[("archive", ArtifactKind::Archive)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "archive",
         )
     }
@@ -1879,13 +2114,12 @@ impl Middle<'_> {
         let file = self.authored_text(&format!("programs/stagex/{id}.c"), text)?;
         let exe = self.b.artifact(compiler)?;
         one(
-            step(
-                self.b,
+            step(self.b, StepSpec {
                 tool,
                 id,
-                exe,
-                BTreeMap::from([("source.c".into(), file), ("headers".into(), headers)]),
-                vec![
+                executable: exe,
+                inputs: BTreeMap::from([("source.c".into(), file), ("headers".into(), headers)]),
+                arguments: vec![
                     literal("-nostdinc"),
                     literal("-I"),
                     input("headers", ""),
@@ -1894,11 +2128,11 @@ impl Middle<'_> {
                     literal("-o"),
                     output("object.o", ""),
                 ],
-                &[("object.o", ArtifactKind::Object)],
-                None,
-                None,
-                0,
-            )?,
+                kinds: &[("object.o", ArtifactKind::Object)],
+                cwd: None,
+                stdin: None,
+                exit: 0,
+            })?,
             "object.o",
         )
     }
@@ -1911,13 +2145,12 @@ impl Middle<'_> {
         headers: ArtifactRef,
     ) -> Result<ArtifactRef, RunError> {
         let executable = self.b.artifact(compiler)?;
-        rejected(
-            self.b,
+        rejected(self.b, RejectedSpec {
             tool,
             id,
             executable,
-            BTreeMap::from([("source.c".into(), source), ("headers".into(), headers)]),
-            vec![
+            inputs: BTreeMap::from([("source.c".into(), source), ("headers".into(), headers)]),
+            arguments: vec![
                 literal("-nostdinc"),
                 literal("-I"),
                 input("headers", ""),
@@ -1926,46 +2159,38 @@ impl Middle<'_> {
                 literal("-o"),
                 output("work", "malformed.o"),
             ],
-            None,
-        )
+            stdin: None,
+        })
     }
-    fn musl_link(
-        &mut self,
-        tool: &str,
-        id: &str,
-        compiler: &str,
-        prefix: &str,
-        objects: &[ArtifactRef],
-        runtime: &str,
-    ) -> Result<ArtifactRef, RunError> {
+    fn musl_link(&mut self, spec: MuslLinkSpec<'_>) -> Result<ArtifactRef, RunError> {
         let mut ordered = vec![
-            self.b.artifact(&format!("{prefix}-crt1"))?,
-            self.b.artifact(&format!("{prefix}-crti"))?,
+            self.b.artifact(&format!("{}-crt1", spec.prefix))?,
+            self.b.artifact(&format!("{}-crti", spec.prefix))?,
         ];
-        ordered.extend_from_slice(objects);
+        ordered.extend_from_slice(spec.objects);
         let extras = [
-            ("libc", self.b.artifact(&format!("{prefix}-libc"))?),
-            ("runtime", self.b.artifact(runtime)?),
-            ("crtn", self.b.artifact(&format!("{prefix}-crtn"))?),
+            ("libc", self.b.artifact(&format!("{}-libc", spec.prefix))?),
+            ("runtime", self.b.artifact(spec.runtime)?),
+            ("crtn", self.b.artifact(&format!("{}-crtn", spec.prefix))?),
         ];
-        self.link(tool, id, compiler, &ordered, &extras)
+        self.link(spec.tool, spec.id, spec.compiler, &ordered, &extras)
     }
 }
 
-fn bridge(m: &mut Middle<'_>) -> Result<(), RunError> {
+fn bridge_tcc_prep(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "tcc-musl-prep-build-exec";
     let source = m.tcc_source(tool, "tcc-musl-prep", "tcc-musl-prep-recipe-source")?;
     m.publish(tool, "tcc-musl-prep-configured-source", source.clone())?;
     let flags = tcc_flags("/stagex/tcc-musl-prep", "/stagex/musl-1.1.24", true);
-    let object = m.compile(
+    let object = m.compile(CompileSpec {
         tool,
-        "tcc-musl-prep-compile",
-        "tinycc-0.9.27",
-        source.clone(),
-        "tcc.c",
-        &flags,
-        Some(m.headers.clone()),
-    )?;
+        id: "tcc-musl-prep-compile",
+        compiler: "tinycc-0.9.27",
+        source: source.clone(),
+        path: "tcc.c",
+        flags: &flags,
+        headers: Some(m.headers.clone()),
+    })?;
     let va = m.b.artifact("tinycc27-va-list")?;
     let binary = m.mes_link(tool, "tcc-musl-prep-link", &[object, va], false)?;
     m.publish(tool, "tcc-musl-prep", binary.clone())?;
@@ -1998,14 +2223,23 @@ fn bridge(m: &mut Middle<'_>) -> Result<(), RunError> {
         malformed,
         m.headers.clone(),
     )?;
+    Ok(())
+}
 
-    reduced_musl(m, false)?;
+fn bridge_tcc_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
     let tool = "tcc-musl-build-exec";
     let source = m.tcc_source(tool, "tcc-musl", "tcc-musl-recipe-source")?;
     m.publish(tool, "tcc-musl-configured-source", source.clone())?;
     let flags = tcc_flags("/stagex/tcc-musl", "/stagex/musl-1.1.24", true);
-    let object =
-        m.compile(tool, "tcc-musl-compile", "tcc-musl-prep", source.clone(), "tcc.c", &flags, Some(m.headers.clone()))?;
+    let object = m.compile(CompileSpec {
+        tool,
+        id: "tcc-musl-compile",
+        compiler: "tcc-musl-prep",
+        source: source.clone(),
+        path: "tcc.c",
+        flags: &flags,
+        headers: Some(m.headers.clone()),
+    })?;
     let extras = [
         ("crt1", m.b.artifact("tcc-musl-prep-crt1")?),
         ("libc", m.b.artifact("tcc-musl-prep-libc")?),
@@ -2018,12 +2252,18 @@ fn bridge(m: &mut Middle<'_>) -> Result<(), RunError> {
     let runtime = m.b.artifact("tcc-musl-prep-libtcc1")?;
     let runtime = m.copy(tool, "tcc-musl-runtime-copy", runtime, "", ArtifactKind::Archive)?;
     m.publish(tool, "tcc-musl-libtcc1", runtime)?;
-    compiler_smoke(m, "tcc-musl", "musl", "tcc-musl-libtcc1", "int main(void) { return 0; }\n")?;
+    compiler_smoke(m, "tcc-musl", "musl", "tcc-musl-libtcc1", "int main(void) { return 0; }\n")
+}
+
+fn bridge(m: &mut Middle<'_>) -> Result<(), RunError> {
+    bridge_tcc_prep(m)?;
+    reduced_musl(m, false)?;
+    bridge_tcc_musl(m)?;
     reduced_musl(m, true)?;
     v2_and_selfhost(m)
 }
 
-fn selected_musl_members(members: &BTreeSet<String>, native: bool) -> Vec<String> {
+fn selected_musl_members(members: &BTreeSet<String>, is_native: bool) -> Result<Vec<String>, RunError> {
     let mut base = BTreeMap::new();
     let mut arch = BTreeMap::new();
     for path in members {
@@ -2038,13 +2278,22 @@ fn selected_musl_members(members: &BTreeSet<String>, native: bool) -> Vec<String
             // only; arch subdirectory CRT assemblies are not part of that
             // selection and would collide on the installed `crti`/`crtn` names.
             if path.matches('/').count() == 1 {
+                if base.len() >= MAX_MUSL_MEMBERS {
+                    return Err(error("musl base member count exceeded bound"));
+                }
                 base.insert(path.clone(), path.clone());
             }
             continue;
         }
         if let Some((directory, leaf)) = path.split_once("/x86_64/") {
+            if arch.len() >= MAX_MUSL_MEMBERS {
+                return Err(error("musl arch member count exceeded bound"));
+            }
             arch.insert(format!("{directory}/{leaf}"), path.clone());
         } else if path.matches('/').count() == 2 {
+            if base.len() >= MAX_MUSL_MEMBERS {
+                return Err(error("musl base member count exceeded bound"));
+            }
             base.insert(path.clone(), path.clone());
         }
     }
@@ -2055,38 +2304,72 @@ fn selected_musl_members(members: &BTreeSet<String>, native: bool) -> Vec<String
         arch.keys().filter_map(|p| p.rsplit_once('.').map(|(p, _)| p.to_string())).collect::<BTreeSet<_>>();
     let mut selected = base
         .into_values()
-        .filter(|p| !native || !arch_stems.contains(p.rsplit_once('.').map_or(p.as_str(), |(stem, _)| stem)))
+        .filter(|p| !is_native || !arch_stems.contains(p.rsplit_once('.').map_or(p.as_str(), |(stem, _)| stem)))
         .chain(arch.into_values())
         .collect::<Vec<_>>();
     selected.sort();
-    selected
+    Ok(selected)
 }
-fn reduced_musl(m: &mut Middle<'_>, second: bool) -> Result<(), RunError> {
-    let prefix = if second { "musl-pass2" } else { "musl" };
-    let compiler = if second { "tcc-musl" } else { "tcc-musl-prep" };
-    let runtime = if second {
-        "tcc-musl-libtcc1"
+
+fn apply_reduced_musl_helpers(
+    m: &mut Middle<'_>,
+    prefix: &str,
+    mut source: ArtifactRef,
+    is_second: bool,
+) -> Result<(ArtifactRef, Vec<Vec<String>>), RunError> {
+    let tool = format!("{prefix}-build-exec");
+    let helpers = records(
+        MUSL,
+        if is_second {
+            "MUSL_PASS2_HELPERS"
+        } else {
+            "MUSL_HELPERS"
+        },
+        "MuslHelperSpec",
+    )?;
+    let recipe = m.source(if is_second {
+        "musl-pass2-recipe-source"
     } else {
-        "tcc-musl-prep-libtcc1"
-    };
+        "musl-1.1.24-recipe-source"
+    })?;
+    for (i, helper) in helpers.iter().enumerate() {
+        source = m.checked_heredoc(CheckedHeredocSpec {
+            tool: &tool,
+            id: &format!("{prefix}-helper-{i}"),
+            tree: source,
+            recipe: recipe.clone(),
+            helper_id: &helper[0],
+            target: &helper[1],
+            marker: &format!("cat > {} <<'EOF'\n", helper[1]),
+            end: "\nEOF\n",
+        })?;
+    }
+    Ok((source, helpers))
+}
+
+fn configure_reduced_musl_source(
+    m: &mut Middle<'_>,
+    prefix: &str,
+    is_second: bool,
+) -> Result<(ArtifactRef, Vec<String>), RunError> {
     let tool = format!("{prefix}-build-exec");
     let mut source = m.archive_source(&tool, "musl-1.1.24-source", "src/internal/libc.h")?;
     let mut removed = list(MUSL, "REMOVED_SOURCE_DIRECTORIES")?;
     removed.extend(["crt/Scrt1.c".into(), "crt/rcrt1.c".into()]);
     source = m.remove(&tool, &format!("{prefix}-remove-sources"), source, &removed)?;
-    source = m.replace(
-        &tool,
-        &format!("{prefix}-va-list"),
+    source = m.replace(ReplaceSpec {
+        tool: &tool,
+        id: &format!("{prefix}-va-list"),
         source,
-        "arch/x86_64/bits/alltypes.h.in",
-        "TYPEDEF __builtin_va_list va_list;",
-        "#if defined(__TINYC__)\ntypedef char *__builtin_va_list;\n#endif\nTYPEDEF __builtin_va_list va_list;",
-    )?;
-    source = m.transform(
-        &tool,
-        &format!("{prefix}-syscall-cut"),
+        path: "arch/x86_64/bits/alltypes.h.in",
+        old: "TYPEDEF __builtin_va_list va_list;",
+        new: "#if defined(__TINYC__)\ntypedef char *__builtin_va_list;\n#endif\nTYPEDEF __builtin_va_list va_list;",
+    })?;
+    source = m.transform(TransformSpec {
+        tool: &tool,
+        id: &format!("{prefix}-syscall-cut"),
         source,
-        vec![
+        args: vec![
             literal("tree-truncate"),
             input("source", ""),
             output("result", ""),
@@ -2094,28 +2377,11 @@ fn reduced_musl(m: &mut Middle<'_>, second: bool) -> Result<(), RunError> {
             literal("fixup legacy"),
             literal("#endif\n"),
         ],
-        BTreeMap::new(),
-        ArtifactKind::Tree,
-    )?;
-    let helpers = records(MUSL, if second { "MUSL_PASS2_HELPERS" } else { "MUSL_HELPERS" }, "MuslHelperSpec")?;
-    let recipe = m.source(if second {
-        "musl-pass2-recipe-source"
-    } else {
-        "musl-1.1.24-recipe-source"
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Tree,
     })?;
-    for (i, helper) in helpers.iter().enumerate() {
-        source = m.checked_heredoc(
-            &tool,
-            &format!("{prefix}-helper-{i}"),
-            source,
-            recipe.clone(),
-            &helper[0],
-            &helper[1],
-            &format!("cat > {} <<'EOF'\n", helper[1]),
-            "\nEOF\n",
-        )?;
-    }
-    source = m.generate_headers(&tool, &format!("{prefix}-generate-headers"), source)?;
+    let (source, helpers) = apply_reduced_musl_helpers(m, prefix, source, is_second)?;
+    let source = m.generate_headers(&tool, &format!("{prefix}-generate-headers"), source)?;
     m.publish(&tool, &format!("{prefix}-configured-source"), source.clone())?;
     let mut members = m
         .musl_members()?
@@ -2123,8 +2389,11 @@ fn reduced_musl(m: &mut Middle<'_>, second: bool) -> Result<(), RunError> {
         .filter(|p| !removed.iter().any(|r| p == r || p.starts_with(&format!("{r}/"))))
         .collect::<BTreeSet<_>>();
     members.extend(helpers.iter().map(|helper| helper[1].clone()));
-    let selected = selected_musl_members(&members, false);
-    finish_musl(m, prefix, compiler, runtime, source, &selected, false)?;
+    let selected = selected_musl_members(&members, false)?;
+    Ok((source, selected))
+}
+
+fn smoke_reduced_musl(m: &mut Middle<'_>, prefix: &str, compiler: &str, runtime: &str) -> Result<(), RunError> {
     let smoke_tool = format!("{prefix}-smoke-exec");
     let headers = m.b.artifact(&format!("{prefix}-headers"))?;
     let object = m.smoke_compile(
@@ -2134,7 +2403,14 @@ fn reduced_musl(m: &mut Middle<'_>, second: bool) -> Result<(), RunError> {
         "#include <stddef.h>\nint main(void) { return sizeof(size_t) == 0; }\n",
         headers,
     )?;
-    let binary = m.musl_link(&smoke_tool, &format!("{prefix}-smoke-link"), compiler, prefix, &[object], runtime)?;
+    let binary = m.musl_link(MuslLinkSpec {
+        tool: &smoke_tool,
+        id: &format!("{prefix}-smoke-link"),
+        compiler,
+        prefix,
+        objects: &[object],
+        runtime,
+    })?;
     m.publish(&smoke_tool, &format!("{prefix}-smoke-binary"), binary)?;
     let malformed = m.authored_text(
         &format!("programs/stagex/{prefix}-malformed.c"),
@@ -2144,33 +2420,67 @@ fn reduced_musl(m: &mut Middle<'_>, second: bool) -> Result<(), RunError> {
     m.malformed_compile(&smoke_tool, &format!("{prefix}-reject-malformed"), compiler, malformed, headers)?;
     Ok(())
 }
-fn finish_musl(
-    m: &mut Middle<'_>,
-    prefix: &str,
-    compiler: &str,
-    runtime: &str,
+
+fn reduced_musl(m: &mut Middle<'_>, is_second: bool) -> Result<(), RunError> {
+    let prefix = if is_second { "musl-pass2" } else { "musl" };
+    let compiler = if is_second { "tcc-musl" } else { "tcc-musl-prep" };
+    let runtime = if is_second {
+        "tcc-musl-libtcc1"
+    } else {
+        "tcc-musl-prep-libtcc1"
+    };
+    let (source, selected) = configure_reduced_musl_source(m, prefix, is_second)?;
+    finish_musl(m, MuslBuildSpec {
+        prefix,
+        compiler,
+        runtime,
+        source,
+        selected: &selected,
+        is_native: false,
+    })?;
+    smoke_reduced_musl(m, prefix, compiler, runtime)
+}
+
+struct MuslBuildSpec<'a> {
+    prefix: &'a str,
+    compiler: &'a str,
+    runtime: &'a str,
     source: ArtifactRef,
-    selected: &[String],
-    native: bool,
-) -> Result<(), RunError> {
-    let tool = format!("{prefix}-build-exec");
-    let flags = list(if native { NATIVE } else { MUSL }, "COMMON_COMPILE_FLAGS")?;
-    let mut objects = Vec::new();
-    let mut libraries = Vec::new();
-    for (i, path) in selected.iter().enumerate() {
-        let compiler = if native
+    selected: &'a [String],
+    is_native: bool,
+}
+
+type MuslCompiledObjects = (Vec<ArtifactRef>, Vec<(String, ArtifactRef)>);
+
+fn compile_musl_objects(
+    m: &mut Middle<'_>,
+    spec: &MuslBuildSpec<'_>,
+    tool: &str,
+) -> Result<MuslCompiledObjects, RunError> {
+    let flags = list(if spec.is_native { NATIVE } else { MUSL }, "COMMON_COMPILE_FLAGS")?;
+    let mut objects = Vec::with_capacity(spec.selected.len());
+    let mut libraries = Vec::with_capacity(spec.selected.len().saturating_add(9));
+    for (i, path) in spec.selected.iter().enumerate() {
+        let compiler = if spec.is_native
             && ((path.starts_with("src/") && path.contains("/x86_64/") && path.ends_with(".s"))
                 || path.starts_with("src/math/")
                 || path == "crt/crt1.c")
         {
             "tcc-musl-v2"
         } else {
-            compiler
+            spec.compiler
         };
-        let object =
-            m.compile(&tool, &format!("{prefix}-compile-{i:04}"), compiler, source.clone(), path, &flags, None)?;
-        let object = if native {
-            m.canonicalize(&tool, &format!("{prefix}-canonical-{i:04}"), object)?
+        let object = m.compile(CompileSpec {
+            tool,
+            id: &format!("{}-compile-{i:04}", spec.prefix),
+            compiler,
+            source: spec.source.clone(),
+            path,
+            flags: &flags,
+            headers: None,
+        })?;
+        let object = if spec.is_native {
+            m.canonicalize(tool, &format!("{}-canonical-{i:04}", spec.prefix), object)?
         } else {
             object
         };
@@ -2181,19 +2491,29 @@ fn finish_musl(
                 .and_then(|p| p.rsplit_once('.'))
                 .ok_or_else(|| error("invalid original CRT source"))?
                 .0;
-            let installed = m.copy(&tool, &format!("{prefix}-install-{name}"), object, "", ArtifactKind::Object)?;
-            m.publish(&tool, &format!("{prefix}-{name}"), installed.clone())?;
+            let installed =
+                m.copy(tool, &format!("{}-install-{name}", spec.prefix), object, "", ArtifactKind::Object)?;
+            m.publish(tool, &format!("{}-{name}", spec.prefix), installed.clone())?;
             libraries.push((format!("{name}.o"), installed));
         } else {
             objects.push(object);
         }
     }
+    Ok((objects, libraries))
+}
+
+fn archive_musl_libc(
+    m: &mut Middle<'_>,
+    spec: &MuslBuildSpec<'_>,
+    tool: &str,
+    objects: Vec<ArtifactRef>,
+) -> Result<ArtifactRef, RunError> {
     let members = objects
         .into_iter()
         .enumerate()
         .map(|(i, object)| {
             (
-                if native {
+                if spec.is_native {
                     format!("o{i:04}.o")
                 } else {
                     format!("libc-{i:04}.o")
@@ -2202,44 +2522,65 @@ fn finish_musl(
             )
         })
         .collect::<Vec<_>>();
-    let libc =
-        m.archive(&tool, &format!("{prefix}-archive-libc"), compiler, &members, if native { "rcs" } else { "rc" })?;
-    let libc = if native {
-        m.transform(
-            &tool,
-            &format!("{prefix}-normalize-archive"),
-            libc,
-            vec![literal("normalize-ar"), input("source", ""), output("result", "")],
-            BTreeMap::new(),
-            ArtifactKind::Archive,
-        )?
+    let libc = m.archive(
+        tool,
+        &format!("{}-archive-libc", spec.prefix),
+        spec.compiler,
+        &members,
+        if spec.is_native { "rcs" } else { "rc" },
+    )?;
+    if spec.is_native {
+        m.transform(TransformSpec {
+            tool,
+            id: &format!("{}-normalize-archive", spec.prefix),
+            source: libc,
+            args: vec![literal("normalize-ar"), input("source", ""), output("result", "")],
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Archive,
+        })
     } else {
-        libc
-    };
-    m.publish(&tool, &format!("{prefix}-libc"), libc.clone())?;
+        Ok(libc)
+    }
+}
+
+fn finish_musl(m: &mut Middle<'_>, spec: MuslBuildSpec<'_>) -> Result<(), RunError> {
+    let tool = format!("{}-build-exec", spec.prefix);
+    let (objects, mut libraries) = compile_musl_objects(m, &spec, &tool)?;
+    let libc = archive_musl_libc(m, &spec, &tool, objects)?;
+    m.publish(&tool, &format!("{}-libc", spec.prefix), libc.clone())?;
+    let empty_names = ["m", "rt", "pthread", "crypt", "util", "xnet", "resolv", "dl"];
+    libraries.reserve(empty_names.len().saturating_add(1));
     libraries.push(("libc.a".into(), libc));
-    for name in ["m", "rt", "pthread", "crypt", "util", "xnet", "resolv", "dl"] {
-        let archive = m.empty_archive(&tool, &format!("{prefix}-empty-lib{name}"))?;
-        m.publish(&tool, &format!("{prefix}-lib{name}"), archive.clone())?;
+    for name in empty_names {
+        let archive = m.empty_archive(&tool, &format!("{}-empty-lib{name}", spec.prefix))?;
+        m.publish(&tool, &format!("{}-lib{name}", spec.prefix), archive.clone())?;
         libraries.push((format!("lib{name}.a"), archive));
     }
-    let headers = m.installed_headers(&tool, &format!("{prefix}-install-headers"), source)?;
-    m.publish(&tool, &format!("{prefix}-headers"), headers.clone())?;
-    let libraries = m.assemble(&tool, &format!("{prefix}-installed-libraries"), &libraries)?;
-    m.b.artifacts.insert(format!("{prefix}-libraries-tree"), libraries.clone());
-    if native {
+    let headers = m.installed_headers(&tool, &format!("{}-install-headers", spec.prefix), spec.source)?;
+    m.publish(&tool, &format!("{}-headers", spec.prefix), headers.clone())?;
+    let libraries = m.assemble(&tool, &format!("{}-installed-libraries", spec.prefix), &libraries)?;
+    m.b.artifacts.insert(format!("{}-libraries-tree", spec.prefix), libraries.clone());
+    if spec.is_native {
         m.b.artifacts.insert("publication-musl-libraries".into(), libraries);
         m.b.artifacts.insert("publication-musl-headers".into(), headers);
     }
-    let _ = runtime;
+    let _ = spec.runtime;
     Ok(())
 }
+
 fn compiler_smoke(m: &mut Middle<'_>, prefix: &str, musl: &str, runtime: &str, text: &str) -> Result<(), RunError> {
     let tool = format!("{prefix}-smoke-exec");
     let headers = m.b.artifact(&format!("{musl}-headers"))?;
     let object = m.smoke_compile(&tool, &format!("{prefix}-positive-compile"), prefix, text, headers)?;
     m.publish(&tool, &format!("{prefix}-positive-object"), object.clone())?;
-    let binary = m.musl_link(&tool, &format!("{prefix}-positive-link"), prefix, musl, &[object], runtime)?;
+    let binary = m.musl_link(MuslLinkSpec {
+        tool: &tool,
+        id: &format!("{prefix}-positive-link"),
+        compiler: prefix,
+        prefix: musl,
+        objects: &[object],
+        runtime,
+    })?;
     m.publish(&tool, &format!("{prefix}-positive-binary"), binary)?;
     let malformed = m.authored_text(&format!("programs/stagex/{prefix}-malformed.c"), "int broken( {\n")?;
     let headers = m.b.artifact(&format!("{musl}-headers"))?;
@@ -2247,7 +2588,7 @@ fn compiler_smoke(m: &mut Middle<'_>, prefix: &str, musl: &str, runtime: &str, t
     Ok(())
 }
 
-fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
+fn build_v2_source(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let tool = "tcc-musl-v2-build-exec";
     let source = m.tcc_source(tool, "tcc-musl-v2", "tcc-musl-v2-recipe-source")?;
     let adjustments = function(V2, "apply_v2_codegen_adjustments")?;
@@ -2255,30 +2596,47 @@ fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
         .split_once("let library =")
         .ok_or_else(|| error("original v2 library boundary missing"))?;
     let (library, tools) = rest.split_once("let tools =").ok_or_else(|| error("original v2 tools boundary missing"))?;
-    let source =
-        m.original_replacements(tool, "v2-codegen", source, codegen, Some("x86_64-gen.c"), "replace_required_text(")?;
-    let source =
-        m.original_replacements(tool, "v2-diagnostics", source, library, Some("libtcc.c"), "replace_required_text(")?;
-    let source = m.original_replacements(
+    let source = m.original_replacements(OriginalReplacementsSpec {
         tool,
-        "v2-archive-format",
-        source,
-        tools,
-        Some("tcctools.c"),
-        "replace_required_text(",
-    )?;
+        id: "v2-codegen",
+        tree: source,
+        source: codegen,
+        path: Some("x86_64-gen.c"),
+        needle: "replace_required_text(",
+    })?;
+    let source = m.original_replacements(OriginalReplacementsSpec {
+        tool,
+        id: "v2-diagnostics",
+        tree: source,
+        source: library,
+        path: Some("libtcc.c"),
+        needle: "replace_required_text(",
+    })?;
+    let source = m.original_replacements(OriginalReplacementsSpec {
+        tool,
+        id: "v2-archive-format",
+        tree: source,
+        source: tools,
+        path: Some("tcctools.c"),
+        needle: "replace_required_text(",
+    })?;
     m.publish(tool, "tcc-musl-v2-configured-source", source.clone())?;
+    Ok(source)
+}
+
+fn build_v2_compiler_and_runtime(m: &mut Middle<'_>, source: &ArtifactRef) -> Result<ArtifactRef, RunError> {
+    let tool = "tcc-musl-v2-build-exec";
     let flags = tcc_flags("runtime/tcc-musl-v2", "runtime/musl-1.1.24-pass2", true);
     let headers26 = m.b.artifact("tinycc26-include-tree")?;
-    let object = m.compile(
+    let object = m.compile(CompileSpec {
         tool,
-        "tcc-musl-v2-compile",
-        "tinycc-0.9.26",
-        source.clone(),
-        "tcc.c",
-        &flags,
-        Some(headers26.clone()),
-    )?;
+        id: "tcc-musl-v2-compile",
+        compiler: "tinycc-0.9.26",
+        source: source.clone(),
+        path: "tcc.c",
+        flags: &flags,
+        headers: Some(headers26.clone()),
+    })?;
     let extras = [
         ("crt1", m.b.artifact("tinycc-crt1")?),
         ("libc", m.b.artifact("tinycc-libc")?),
@@ -2289,46 +2647,55 @@ fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
     let alias = m.copy(tool, "tcc-musl-v2-alias-copy", binary, "", ArtifactKind::Executable)?;
     m.publish(tool, "tcc-musl-v2-alias", alias)?;
     let recipe = m.source("tcc-musl-v2-recipe-source")?;
-    let runtime_source = m.checked_heredoc(
+    let runtime_source = m.checked_heredoc(CheckedHeredocSpec {
         tool,
-        "tcc-musl-v2-runtime-source",
-        source.clone(),
+        id: "tcc-musl-v2-runtime-source",
+        tree: source.clone(),
         recipe,
-        "tcc-musl-v2-stdarg-runtime-source",
-        "tcc-stdarg-runtime.c",
-        "cat > /tmp/tcc-stdarg-runtime.c <<'EOF'\n",
-        "\nEOF\n",
-    )?;
-    let runtime_object = m.compile(
+        helper_id: "tcc-musl-v2-stdarg-runtime-source",
+        target: "tcc-stdarg-runtime.c",
+        marker: "cat > /tmp/tcc-stdarg-runtime.c <<'EOF'\n",
+        end: "\nEOF\n",
+    })?;
+    let runtime_object = m.compile(CompileSpec {
         tool,
-        "tcc-musl-v2-runtime-compile",
-        "tinycc-0.9.26",
-        runtime_source,
-        "tcc-stdarg-runtime.c",
-        &[],
-        Some(headers26),
-    )?;
+        id: "tcc-musl-v2-runtime-compile",
+        compiler: "tinycc-0.9.26",
+        source: runtime_source,
+        path: "tcc-stdarg-runtime.c",
+        flags: &[],
+        headers: Some(headers26),
+    })?;
     let predecessor = m.b.artifact("tcc-musl-prep-libtcc1")?;
     let runtime =
         m.extend_archive(tool, "tcc-musl-v2-runtime-archive", "tinycc-0.9.26", predecessor, &[runtime_object])?;
     m.publish(tool, "tcc-musl-v2-libtcc1", runtime.clone())?;
-    let exported = m.transform(
+    Ok(runtime)
+}
+
+fn export_v2_trees(
+    m: &mut Middle<'_>,
+    source: &ArtifactRef,
+    runtime: ArtifactRef,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let tool = "tcc-musl-v2-build-exec";
+    let exported = m.transform(TransformSpec {
         tool,
-        "tcc-musl-v2-export-source",
-        source.clone(),
-        vec![literal("source-contract"), input("source", ""), output("result", "")],
-        BTreeMap::new(),
-        ArtifactKind::Tree,
-    )?;
+        id: "tcc-musl-v2-export-source",
+        source: source.clone(),
+        args: vec![literal("source-contract"), input("source", ""), output("result", "")],
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Tree,
+    })?;
     m.publish(tool, "tcc-musl-v2-source-tree", exported.clone())?;
-    let headers = m.transform(
+    let headers = m.transform(TransformSpec {
         tool,
-        "tcc-musl-v2-export-headers",
-        source.clone(),
-        vec![literal("tree"), input("source", "include"), output("result", "")],
-        BTreeMap::new(),
-        ArtifactKind::Tree,
-    )?;
+        id: "tcc-musl-v2-export-headers",
+        source: source.clone(),
+        args: vec![literal("tree"), input("source", "include"), output("result", "")],
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Tree,
+    })?;
     m.publish(tool, "tcc-musl-v2-header-tree", headers.clone())?;
     let runtime_tree = m.assemble(tool, "tcc-musl-v2-installed-runtime", &[
         ("libtcc1.a".into(), runtime),
@@ -2340,22 +2707,22 @@ fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
     let runtime_original =
         m.copy(tool, "publication-original-runtime-source", original_tree, "lib/libtcc1.c", ArtifactKind::Text)?;
     m.b.artifacts.insert("publication-tcc-runtime-source".into(), runtime_original);
-    let positive = bytes_constant(V2, "POSITIVE_SOURCE")?;
-    let prefix_header = m.copy(tool, "v2-smoke-prefix-header", source, "include/stdarg.h", ArtifactKind::Text)?;
-    let positive = m.b.authored("programs/stagex/v2-positive.c", positive)?;
+    Ok((exported, headers))
+}
+
+fn smoke_v2_reject_malformed(m: &mut Middle<'_>, prefix_header: ArtifactRef) -> Result<(), RunError> {
     let malformed = m.authored_text("programs/stagex/v2-malformed.c", &bytes_constant(V2, "MALFORMED_SOURCE")?)?;
     let malformed_tree = m.assemble("tcc-musl-v2-smoke-exec", "v2-malformed-source-tree", &[
-        ("tcc-stdarg-prefix.h".into(), prefix_header.clone()),
+        ("tcc-stdarg-prefix.h".into(), prefix_header),
         ("negative.c".into(), malformed),
     ])?;
     let exe = m.b.artifact("tcc-musl-v2")?;
-    rejected(
-        m.b,
-        "tcc-musl-v2-smoke-exec",
-        "v2-reject-malformed",
-        exe,
-        BTreeMap::from([("source".into(), malformed_tree)]),
-        vec![
+    rejected(m.b, RejectedSpec {
+        tool: "tcc-musl-v2-smoke-exec",
+        id: "v2-reject-malformed",
+        executable: exe,
+        inputs: BTreeMap::from([("source".into(), malformed_tree)]),
+        arguments: vec![
             literal("-I"),
             input("source", ""),
             literal("-c"),
@@ -2363,47 +2730,62 @@ fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
             literal("-o"),
             output("work", "negative.o"),
         ],
-        None,
-    )?;
+        stdin: None,
+    })?;
+    Ok(())
+}
+
+fn smoke_v2_compiler(m: &mut Middle<'_>, source: ArtifactRef, headers: ArtifactRef) -> Result<(), RunError> {
+    let tool = "tcc-musl-v2-build-exec";
+    let positive = bytes_constant(V2, "POSITIVE_SOURCE")?;
+    let prefix_header = m.copy(tool, "v2-smoke-prefix-header", source, "include/stdarg.h", ArtifactKind::Text)?;
+    let positive = m.b.authored("programs/stagex/v2-positive.c", positive)?;
+    smoke_v2_reject_malformed(m, prefix_header.clone())?;
     let smoke_tree = m.assemble("tcc-musl-v2-smoke-exec", "v2-smoke-source-tree", &[
         ("tcc-stdarg-prefix.h".into(), prefix_header),
         ("positive.c".into(), positive),
     ])?;
-    let object = m.compile(
-        "tcc-musl-v2-smoke-exec",
-        "tcc-musl-v2-positive-compile",
-        "tcc-musl-v2",
-        smoke_tree,
-        "positive.c",
-        &["-I.".into()],
-        Some(headers),
-    )?;
+    let object = m.compile(CompileSpec {
+        tool: "tcc-musl-v2-smoke-exec",
+        id: "tcc-musl-v2-positive-compile",
+        compiler: "tcc-musl-v2",
+        source: smoke_tree,
+        path: "positive.c",
+        flags: &["-I.".into()],
+        headers: Some(headers),
+    })?;
     m.publish("tcc-musl-v2-smoke-exec", "tcc-musl-v2-positive-object", object.clone())?;
-    let binary = m.musl_link(
-        "tcc-musl-v2-smoke-exec",
-        "tcc-musl-v2-positive-link",
-        "tcc-musl-v2",
-        "musl-pass2",
-        &[object],
-        "tcc-musl-v2-libtcc1",
-    )?;
+    let binary = m.musl_link(MuslLinkSpec {
+        tool: "tcc-musl-v2-smoke-exec",
+        id: "tcc-musl-v2-positive-link",
+        compiler: "tcc-musl-v2",
+        prefix: "musl-pass2",
+        objects: &[object],
+        runtime: "tcc-musl-v2-libtcc1",
+    })?;
     m.publish("tcc-musl-v2-smoke-exec", "tcc-musl-v2-positive-binary", binary.clone())?;
     let execution = one(
-        step(
-            m.b,
-            "tcc-musl-v2-execution-exec",
-            "tcc-musl-v2-positive-execute",
-            binary,
-            BTreeMap::new(),
-            Vec::new(),
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+        step(m.b, StepSpec {
+            tool: "tcc-musl-v2-execution-exec",
+            id: "tcc-musl-v2-positive-execute",
+            executable: binary,
+            inputs: BTreeMap::new(),
+            arguments: Vec::new(),
+            kinds: &[("stdout", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "stdout",
     )?;
-    m.publish("tcc-musl-v2-execution-exec", "tcc-musl-v2-positive-execution", execution)?;
+    m.publish("tcc-musl-v2-execution-exec", "tcc-musl-v2-positive-execution", execution)
+}
+
+fn v2_and_selfhost(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let source = build_v2_source(m)?;
+    let runtime = build_v2_compiler_and_runtime(m, &source)?;
+    let (exported, headers) = export_v2_trees(m, &source, runtime)?;
+    smoke_v2_compiler(m, source, headers)?;
     selfhost(m, exported)
 }
 impl Middle<'_> {
@@ -2460,52 +2842,53 @@ impl Middle<'_> {
         )
     }
     fn canonicalize(&mut self, tool: &str, id: &str, object: ArtifactRef) -> Result<ArtifactRef, RunError> {
-        self.transform(
+        self.transform(TransformSpec {
             tool,
             id,
-            object,
-            vec![literal("canonical-elf"), input("source", ""), output("result", "")],
-            BTreeMap::new(),
-            ArtifactKind::Object,
-        )
+            source: object,
+            args: vec![literal("canonical-elf"), input("source", ""), output("result", "")],
+            extras: BTreeMap::new(),
+            kind: ArtifactKind::Object,
+        })
     }
 }
-fn selfhost(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<(), RunError> {
+
+fn patch_selfhost_source(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<ArtifactRef, RunError> {
     let tool = "tcc-musl-selfhost-build-exec";
     source = m.empty_tcc_config(tool, "selfhost-empty-config", source, "tcc-musl-selfhost-recipe-source")?;
-    source = m.original_replacements(
+    source = m.original_replacements(OriginalReplacementsSpec {
         tool,
-        "selfhost-main-adjustments",
-        source,
-        function(SELFHOST, "apply_selfhost_adjustments")?,
-        None,
-        "replace_required_text(",
-    )?;
-    source = m.original_replacements(
+        id: "selfhost-main-adjustments",
+        tree: source,
+        source: function(SELFHOST, "apply_selfhost_adjustments")?,
+        path: None,
+        needle: "replace_required_text(",
+    })?;
+    source = m.original_replacements(OriginalReplacementsSpec {
         tool,
-        "selfhost-weak-symbols",
-        source,
-        function(SELFHOST, "add_weak_archive_symbols")?,
-        Some("tcctools.c"),
-        "replace_required_text(",
-    )?;
-    source = m.original_replacements(
+        id: "selfhost-weak-symbols",
+        tree: source,
+        source: function(SELFHOST, "add_weak_archive_symbols")?,
+        path: Some("tcctools.c"),
+        needle: "replace_required_text(",
+    })?;
+    source = m.original_replacements(OriginalReplacementsSpec {
         tool,
-        "selfhost-got-adjustments",
-        source,
-        function(SELFHOST, "patch_got_handling")?,
-        Some("tccelf.c"),
-        "replace_required_text(",
-    )?;
+        id: "selfhost-got-adjustments",
+        tree: source,
+        source: function(SELFHOST, "patch_got_handling")?,
+        path: Some("tccelf.c"),
+        needle: "replace_required_text(",
+    })?;
     let got = strings(function(SELFHOST, "local_got_replacement")?)?
         .into_iter()
         .next()
         .ok_or_else(|| error("original GOT replacement missing"))?;
-    source = m.transform(
+    source = m.transform(TransformSpec {
         tool,
-        "selfhost-local-got-function",
+        id: "selfhost-local-got-function",
         source,
-        vec![
+        args: vec![
             literal("tree-function"),
             input("source", ""),
             output("result", ""),
@@ -2513,34 +2896,42 @@ fn selfhost(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<(), RunError>
             literal("static void fill_local_got_entries"),
             literal(&got),
         ],
-        BTreeMap::new(),
-        ArtifactKind::Tree,
-    )?;
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Tree,
+    })?;
     let diagnostic = first_literal_after(function(SELFHOST, "restore_variadic_diagnostics")?, "let replacement = ")?;
-    source = m.range(
+    source = m.range(RangeSpec {
         tool,
-        "selfhost-variadic-diagnostics",
-        source,
-        "libtcc.c",
-        "static void crunch_diag_putc",
-        "static void strcat_printf",
-        &(diagnostic + "static void strcat_printf"),
-    )?;
+        id: "selfhost-variadic-diagnostics",
+        tree: source,
+        path: "libtcc.c",
+        start: "static void crunch_diag_putc",
+        end: "static void strcat_printf",
+        replacement: &(diagnostic + "static void strcat_printf"),
+    })?;
     m.publish(tool, "tcc-musl-selfhost-patched-source", source.clone())?;
+    Ok(source)
+}
+
+fn build_selfhost_compiler(
+    m: &mut Middle<'_>,
+    source: ArtifactRef,
+) -> Result<(Vec<String>, Vec<ArtifactRef>), RunError> {
+    let tool = "tcc-musl-selfhost-build-exec";
     let flags = tcc_flags("output", "../../musl-pass2-stage/runtime/output", false);
     let headers = m.b.artifact("tinycc26-include-tree")?;
     let paths = list(SELFHOST, "COMPILER_SOURCES")?;
-    let mut objects = Vec::new();
+    let mut objects = Vec::with_capacity(paths.len());
     for (i, path) in paths.iter().enumerate() {
-        objects.push(m.compile(
+        objects.push(m.compile(CompileSpec {
             tool,
-            &format!("selfhost-compile-{i}"),
-            "tcc-musl-v2",
-            source.clone(),
+            id: &format!("selfhost-compile-{i}"),
+            compiler: "tcc-musl-v2",
+            source: source.clone(),
             path,
-            &flags,
-            Some(headers.clone()),
-        )?);
+            flags: &flags,
+            headers: Some(headers.clone()),
+        })?);
     }
     let members = paths
         .iter()
@@ -2558,7 +2949,12 @@ fn selfhost(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<(), RunError>
     m.publish(tool, "tcc-musl-selfhost", binary.clone())?;
     let alias = m.copy(tool, "selfhost-alias-copy", binary, "", ArtifactKind::Executable)?;
     m.publish(tool, "tcc-musl-selfhost-alias", alias)?;
-    let mut retained = Vec::new();
+    Ok((paths, objects))
+}
+
+fn retain_and_smoke_selfhost(m: &mut Middle<'_>, paths: &[String], objects: Vec<ArtifactRef>) -> Result<(), RunError> {
+    let tool = "tcc-musl-selfhost-build-exec";
+    let mut retained = Vec::with_capacity(paths.len());
     for (i, (path, object)) in paths.iter().zip(objects).enumerate() {
         let canonical = m.canonicalize(tool, &format!("selfhost-canonical-object-{i}"), object)?;
         retained.push((path.replace(".c", ".o"), canonical));
@@ -2577,19 +2973,27 @@ fn selfhost(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<(), RunError>
         &smoke,
         headers,
     )?;
-    m.publish("tcc-musl-selfhost-smoke-exec", "tcc-musl-selfhost-smoke-object", object)?;
+    m.publish("tcc-musl-selfhost-smoke-exec", "tcc-musl-selfhost-smoke-object", object)
+}
+
+fn selfhost(m: &mut Middle<'_>, source: ArtifactRef) -> Result<(), RunError> {
+    let source = patch_selfhost_source(m, source)?;
+    let (paths, objects) = build_selfhost_compiler(m, source)?;
+    retain_and_smoke_selfhost(m, &paths, objects)?;
     native_musl(m)
 }
 
-fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
+type NativeMuslBase = (ArtifactRef, Vec<String>, Vec<(String, ArtifactRef)>);
+
+fn prepare_native_musl_base(m: &mut Middle<'_>) -> Result<NativeMuslBase, RunError> {
     let tool = "musl-native-build-exec";
     let mut source = m.archive_source(tool, "musl-1.1.24-source", "src/internal/libc.h")?;
     let mut removed = list(NATIVE, "REMOVED_DIRECTORIES")?;
     removed.extend(list(NATIVE, "REMOVED_FILES")?);
-    let original_members = m.musl_members()?.into_iter().collect::<BTreeSet<_>>();
     // Preserve the declared upstream math files before removing src/math.
-    let mut preserved = Vec::new();
-    for (i, name) in list(NATIVE, "PRESERVED_MATH_FILES")?.iter().enumerate() {
+    let preserved_names = list(NATIVE, "PRESERVED_MATH_FILES")?;
+    let mut preserved = Vec::with_capacity(preserved_names.len());
+    for (i, name) in preserved_names.iter().enumerate() {
         let path = format!("src/math/{name}");
         preserved.push((
             path.clone(),
@@ -2602,75 +3006,105 @@ fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
     }
     for (i, line) in list(NATIVE, "HEADER_DECLARATIONS_REMOVED")?.iter().enumerate() {
         for (j, path) in ["include/wchar.h", "include/wctype.h"].iter().enumerate() {
-            source = m.transform(
+            source = m.transform(TransformSpec {
                 tool,
-                &format!("native-musl-remove-wide-declaration-{i}-{j}"),
+                id: &format!("native-musl-remove-wide-declaration-{i}-{j}"),
                 source,
-                vec![
+                args: vec![
                     literal("tree-declaration"),
                     input("source", ""),
                     output("result", ""),
                     literal(path),
                     literal(line),
                 ],
-                BTreeMap::new(),
-                ArtifactKind::Tree,
-            )?;
+                extras: BTreeMap::new(),
+                kind: ArtifactKind::Tree,
+            })?;
         }
     }
+    Ok((source, removed, preserved))
+}
+
+fn apply_native_musl_rewrites(
+    m: &mut Middle<'_>,
+    mut source: ArtifactRef,
+) -> Result<(ArtifactRef, Vec<String>), RunError> {
+    let tool = "musl-native-build-exec";
     let recipe = m.source("musl-native-recipe-source")?;
     let helpers = list(NATIVE, "HELPER_TARGETS")?;
     for (i, path) in helpers.iter().enumerate() {
-        source = m.heredoc(
+        source = m.heredoc(HeredocSpec {
             tool,
-            &format!("native-musl-helper-{i}"),
-            source,
-            recipe.clone(),
-            path,
-            &format!("$BB cat > {path} <<'EOF'\n"),
-            "\nEOF\n",
-        )?;
+            id: &format!("native-musl-helper-{i}"),
+            tree: source,
+            recipe: recipe.clone(),
+            target: path,
+            marker: &format!("$BB cat > {path} <<'EOF'\n"),
+            end: "\nEOF\n",
+        })?;
     }
     let rewrites = function(NATIVE, "apply_text_rewrites")?;
-    source = m.original_replacements(tool, "native-musl-text-rewrite", source, rewrites, None, "replace_required(")?;
-    source = m.replace(
+    source = m.original_replacements(OriginalReplacementsSpec {
         tool,
-        "native-musl-tls-declaration",
-        source,
-        "src/env/__init_tls.c",
-        "volatile int __thread_list_lock;",
-        "hidden void *__bootstrap_anonymous_mmap(size_t);\nvolatile int __thread_list_lock;",
-    )?;
-    source = m.range(
+        id: "native-musl-text-rewrite",
+        tree: source,
+        source: rewrites,
+        path: None,
+        needle: "replace_required(",
+    })?;
+    source = m.replace(ReplaceSpec {
         tool,
-        "native-musl-tls-mmap",
+        id: "native-musl-tls-declaration",
         source,
-        "src/env/__init_tls.c",
-        "mem = (void *)__syscall(",
-        "0);",
-        "mem = __bootstrap_anonymous_mmap(libc.tls_size);",
-    )?;
+        path: "src/env/__init_tls.c",
+        old: "volatile int __thread_list_lock;",
+        new: "hidden void *__bootstrap_anonymous_mmap(size_t);\nvolatile int __thread_list_lock;",
+    })?;
+    source = m.range(RangeSpec {
+        tool,
+        id: "native-musl-tls-mmap",
+        tree: source,
+        path: "src/env/__init_tls.c",
+        start: "mem = (void *)__syscall(",
+        end: "0);",
+        replacement: "mem = __bootstrap_anonymous_mmap(libc.tls_size);",
+    })?;
+    Ok((source, helpers))
+}
+
+fn lower_native_musl_assembly_and_threads(
+    m: &mut Middle<'_>,
+    mut source: ArtifactRef,
+    original_members: &BTreeSet<String>,
+) -> Result<(ArtifactRef, Vec<String>), RunError> {
+    let tool = "musl-native-build-exec";
     for (i, tokens) in calls(function(NATIVE, "lower_assembly_constants")?, "replace_tokens(")?.iter().enumerate() {
         let path = tokens.first().ok_or_else(|| error("original assembly token path missing"))?;
         if path.ends_with(".s") {
-            source = m.transform(
+            source = m.transform(TransformSpec {
                 tool,
-                &format!("native-musl-equ-lines-{i}"),
+                id: &format!("native-musl-equ-lines-{i}"),
                 source,
-                vec![
+                args: vec![
                     literal("tree-lines"),
                     input("source", ""),
                     output("result", ""),
                     literal(path),
                     literal(".equ "),
                 ],
-                BTreeMap::new(),
-                ArtifactKind::Tree,
-            )?;
+                extras: BTreeMap::new(),
+                kind: ArtifactKind::Tree,
+            })?;
         }
         for (j, pair) in tokens[1..].as_chunks::<2>().0.iter().enumerate() {
-            source =
-                m.replace(tool, &format!("native-musl-assembly-token-{i}-{j}"), source, path, &pair[0], &pair[1])?;
+            source = m.replace(ReplaceSpec {
+                tool,
+                id: &format!("native-musl-assembly-token-{i}-{j}"),
+                source,
+                path,
+                old: &pair[0],
+                new: &pair[1],
+            })?;
         }
     }
     let prefixes = list(NATIVE, "REMOVED_GLOB_PREFIXES")?;
@@ -2691,50 +3125,51 @@ fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
         .cloned()
         .collect::<Vec<_>>();
     source = m.remove(tool, "native-musl-remove-thread-globs", source, &glob_removed)?;
+    Ok((source, glob_removed))
+}
+
+fn rewrite_native_musl_alltypes(m: &mut Middle<'_>, mut source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    let tool = "musl-native-build-exec";
     source = m.generate_headers(tool, "native-musl-generate-headers", source)?;
     let alltypes = function(NATIVE, "rewrite_alltypes_text")?;
     let prefix = first_literal_after(alltypes, "const PREFIX: &str = ")?;
     let va_list = first_literal_after(alltypes, "let va_list = ")?;
     let isoc = first_literal_after(alltypes, "let isoc = ")?;
-    source = m.replace(
+    source = m.replace(ReplaceSpec {
         tool,
-        "native-musl-alltypes-va-list",
+        id: "native-musl-alltypes-va-list",
         source,
-        "obj/include/bits/alltypes.h",
-        "typedef __builtin_va_list va_list;",
-        &va_list,
-    )?;
-    source = m.replace(
+        path: "obj/include/bits/alltypes.h",
+        old: "typedef __builtin_va_list va_list;",
+        new: &va_list,
+    })?;
+    source = m.replace(ReplaceSpec {
         tool,
-        "native-musl-alltypes-isoc-list",
+        id: "native-musl-alltypes-isoc-list",
         source,
-        "obj/include/bits/alltypes.h",
-        "typedef __builtin_va_list __isoc_va_list;",
-        &isoc,
-    )?;
-    source = m.transform(
+        path: "obj/include/bits/alltypes.h",
+        old: "typedef __builtin_va_list __isoc_va_list;",
+        new: &isoc,
+    })?;
+    source = m.transform(TransformSpec {
         tool,
-        "native-musl-alltypes-prefix",
+        id: "native-musl-alltypes-prefix",
         source,
-        vec![
+        args: vec![
             literal("tree-prepend"),
             input("source", ""),
             output("result", ""),
             literal("obj/include/bits/alltypes.h"),
             literal(&prefix),
         ],
-        BTreeMap::new(),
-        ArtifactKind::Tree,
-    )?;
+        extras: BTreeMap::new(),
+        kind: ArtifactKind::Tree,
+    })?;
     m.publish(tool, "musl-native-configured-source", source.clone())?;
-    let mut members = original_members
-        .into_iter()
-        .filter(|p| !removed.iter().any(|r| p == r || p.starts_with(&format!("{r}/"))) && !glob_removed.contains(p))
-        .collect::<BTreeSet<_>>();
-    members.extend(preserved.into_iter().map(|(path, _)| path));
-    members.extend(helpers);
-    let selected = selected_musl_members(&members, true);
-    finish_musl(m, "musl-native", "tcc-musl-selfhost", "tcc-musl-v2-libtcc1", source, &selected, true)?;
+    Ok(source)
+}
+
+fn smoke_native_musl_positive(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let smoke_recipe = include_str!("../bootstrap/musl-1.1.24-native.ncl");
     let marker = "\"$WORK/native-musl-smoke.c\"";
     let start = smoke_recipe.find(marker).ok_or_else(|| error("original native musl positive source missing"))?;
@@ -2750,30 +3185,33 @@ fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
     let headers = m.b.artifact("musl-native-headers")?;
     let object =
         m.smoke_compile("musl-native-smoke-exec", "native-musl-positive-compile", "tcc-musl-selfhost", text, headers)?;
-    let binary = m.musl_link(
-        "musl-native-smoke-exec",
-        "native-musl-positive-link",
-        "tcc-musl-selfhost",
-        "musl-native",
-        &[object],
-        "tcc-musl-v2-libtcc1",
-    )?;
+    let binary = m.musl_link(MuslLinkSpec {
+        tool: "musl-native-smoke-exec",
+        id: "native-musl-positive-link",
+        compiler: "tcc-musl-selfhost",
+        prefix: "musl-native",
+        objects: &[object],
+        runtime: "tcc-musl-v2-libtcc1",
+    })?;
     m.publish("musl-native-smoke-exec", "musl-native-smoke-binary", binary.clone())?;
-    let execution = one(
-        step(
-            m.b,
-            "musl-native-execution-exec",
-            "native-musl-positive-execute",
-            binary,
-            BTreeMap::new(),
-            Vec::new(),
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            None,
-            0,
-        )?,
+    one(
+        step(m.b, StepSpec {
+            tool: "musl-native-execution-exec",
+            id: "native-musl-positive-execute",
+            executable: binary,
+            inputs: BTreeMap::new(),
+            arguments: Vec::new(),
+            kinds: &[("stdout", ArtifactKind::Text)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "stdout",
-    )?;
+    )
+}
+
+fn smoke_native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let execution = smoke_native_musl_positive(m)?;
     let malformed =
         m.authored_text("programs/stagex/native-musl-malformed.c", &bytes_constant(NATIVE, "MALFORMED_SMOKE_SOURCE")?)?;
     let headers = m.b.artifact("musl-native-headers")?;
@@ -2784,11 +3222,11 @@ fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
         malformed,
         headers,
     )?;
-    let receipt = m.transform(
-        "musl-native-execution-exec",
-        "native-musl-validation-receipt",
-        execution,
-        vec![
+    let receipt = m.transform(TransformSpec {
+        tool: "musl-native-execution-exec",
+        id: "native-musl-validation-receipt",
+        source: execution,
+        args: vec![
             literal("gate-text"),
             input("source", ""),
             output("result", ""),
@@ -2796,15 +3234,62 @@ fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
             input("rejection", ""),
             literal(&bytes_constant(NATIVE, "VALIDATION_RECEIPT_BYTES")?),
         ],
-        BTreeMap::from([("rejection".into(), rejection)]),
-        ArtifactKind::Text,
-    )?;
+        extras: BTreeMap::from([("rejection".into(), rejection)]),
+        kind: ArtifactKind::Text,
+    })?;
     m.publish("musl-native-execution-exec", "musl-native-validation-receipt", receipt)
 }
-// The phase capability is a separately linked original Make 3.82. The public
-// MES-linked Make above is untouched; the controller needs the later, genuine
-// musl runtime for seekable request descriptors and replay filesystem state.
-fn make_control(m: &mut Middle<'_>) -> Result<(), RunError> {
+
+fn native_musl(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let original_members = m.musl_members()?.into_iter().collect::<BTreeSet<_>>();
+    let (source, removed, preserved) = prepare_native_musl_base(m)?;
+    let (source, helpers) = apply_native_musl_rewrites(m, source)?;
+    let (source, glob_removed) = lower_native_musl_assembly_and_threads(m, source, &original_members)?;
+    let source = rewrite_native_musl_alltypes(m, source)?;
+    let mut members = original_members
+        .into_iter()
+        .filter(|p| !removed.iter().any(|r| p == r || p.starts_with(&format!("{r}/"))) && !glob_removed.contains(p))
+        .collect::<BTreeSet<_>>();
+    members.extend(preserved.into_iter().map(|(path, _)| path));
+    members.extend(helpers);
+    let selected = selected_musl_members(&members, true)?;
+    finish_musl(m, MuslBuildSpec {
+        prefix: "musl-native",
+        compiler: "tcc-musl-selfhost",
+        runtime: "tcc-musl-v2-libtcc1",
+        source,
+        selected: &selected,
+        is_native: true,
+    })?;
+    smoke_native_musl(m)
+}
+
+// 3.82 forks in the callers, unlike 4.4's child_execute_job. Intercept
+// before either vfork, leaving the original parent/reap transitions intact.
+const MAKE_CONTROL_HOOKS: &[(&str, &str, &str)] = &[
+    ("main.c", "  exit (status);", "  mantle_make_exit (status);"),
+    ("job.c", "pid = WAIT_NOHANG (&status);", "pid = mantle_make_wait (&status, 1);"),
+    ("job.c", "EINTRLOOP(pid, wait (&status));", "EINTRLOOP(pid, mantle_make_wait (&status, 0));"),
+    (
+        "job.c",
+        "child->pid = vfork ();",
+        "child->pid = mantle_make_active () ? mantle_make_child (argv, child->environment, child->good_stdin ? 0 : bad_stdin, 1, 2) : vfork ();",
+    ),
+    (
+        "job.c",
+        "exec_command (char **argv, char **envp)\n{",
+        "exec_command (char **argv, char **envp)\n{\n  if (mantle_make_active ()) mantle_make_replace (argv, envp);",
+    ),
+    ("function.c", "if (pipe (pipedes) < 0)", "if (mantle_make_pipe (pipedes) < 0)"),
+    (
+        "function.c",
+        "pid = vfork ();",
+        "pid = mantle_make_active () ? mantle_make_child (command_argv, envp, 0, pipedes[1], 2) : vfork ();",
+    ),
+    ("commands.c", "kill (c->pid, SIGTERM)", "mantle_make_cancel (c->pid, SIGTERM)"),
+];
+
+fn patch_make_control_source(m: &mut Middle<'_>) -> Result<ArtifactRef, RunError> {
     let tool = "make-build-exec";
     let mut source = m.b.artifact("make-3.82-configured-source")?;
     source = m.text(tool, "make-control-config", source, "config.h", "")?;
@@ -2821,51 +3306,51 @@ fn make_control(m: &mut Middle<'_>) -> Result<(), RunError> {
         } else {
             "#include \"make.h\"\n#include \"mantle_make_control.h\""
         };
-        source = m.replace(tool, &format!("make-control-include-{i}"), source, path, "#include \"make.h\"", header)?;
+        source = m.replace(ReplaceSpec {
+            tool,
+            id: &format!("make-control-include-{i}"),
+            source,
+            path,
+            old: "#include \"make.h\"",
+            new: header,
+        })?;
     }
-    // 3.82 forks in the callers, unlike 4.4's child_execute_job. Intercept
-    // before either vfork, leaving the original parent/reap transitions intact.
-    let patches = [
-        ("main.c", "  exit (status);", "  mantle_make_exit (status);"),
-        ("job.c", "pid = WAIT_NOHANG (&status);", "pid = mantle_make_wait (&status, 1);"),
-        ("job.c", "EINTRLOOP(pid, wait (&status));", "EINTRLOOP(pid, mantle_make_wait (&status, 0));"),
-        (
-            "job.c",
-            "child->pid = vfork ();",
-            "child->pid = mantle_make_active () ? mantle_make_child (argv, child->environment, child->good_stdin ? 0 : bad_stdin, 1, 2) : vfork ();",
-        ),
-        (
-            "job.c",
-            "exec_command (char **argv, char **envp)\n{",
-            "exec_command (char **argv, char **envp)\n{\n  if (mantle_make_active ()) mantle_make_replace (argv, envp);",
-        ),
-        ("function.c", "if (pipe (pipedes) < 0)", "if (mantle_make_pipe (pipedes) < 0)"),
-        (
-            "function.c",
-            "pid = vfork ();",
-            "pid = mantle_make_active () ? mantle_make_child (command_argv, envp, 0, pipedes[1], 2) : vfork ();",
-        ),
-        ("commands.c", "kill (c->pid, SIGTERM)", "mantle_make_cancel (c->pid, SIGTERM)"),
-    ];
-    for (i, (path, old, new)) in patches.iter().enumerate() {
-        source = m.replace(tool, &format!("make-control-source-hook-{i}"), source, path, old, new)?;
+    for (i, (path, old, new)) in MAKE_CONTROL_HOOKS.iter().enumerate() {
+        source = m.replace(ReplaceSpec {
+            tool,
+            id: &format!("make-control-source-hook-{i}"),
+            source,
+            path,
+            old,
+            new,
+        })?;
     }
+    Ok(source)
+}
+
+// The phase capability is a separately linked original Make 3.82. The public
+// MES-linked Make above is untouched; the controller needs the later, genuine
+// musl runtime for seekable request descriptors and replay filesystem state.
+fn make_control(m: &mut Middle<'_>) -> Result<(), RunError> {
+    let tool = "make-build-exec";
+    let source = patch_make_control_source(m)?;
     let headers = m.b.artifact("musl-native-headers")?;
     let common = list(MAKE, "MAKE_COMMON_FLAGS")?;
-    let mut objects = Vec::new();
-    for (i, record) in records(MAKE, "MAKE_COMPILE_SPECS", "MakeCompileSpec")?.iter().enumerate() {
+    let compile_specs = records(MAKE, "MAKE_COMPILE_SPECS", "MakeCompileSpec")?;
+    let mut objects = Vec::with_capacity(compile_specs.len().saturating_add(1));
+    for (i, record) in compile_specs.iter().enumerate() {
         let mut flags = common.clone();
         flags.extend(record.iter().skip(2).cloned());
         flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
-        objects.push(m.compile(
+        objects.push(m.compile(CompileSpec {
             tool,
-            &format!("make-control-compile-{i:04}"),
-            "tcc-musl-v2",
-            source.clone(),
-            &record[0],
-            &flags,
-            Some(headers.clone()),
-        )?);
+            id: &format!("make-control-compile-{i:04}"),
+            compiler: "tcc-musl-v2",
+            source: source.clone(),
+            path: &record[0],
+            flags: &flags,
+            headers: Some(headers.clone()),
+        })?);
     }
     let mut bridge = crate::source_built_stagex_programs::shellvm::library_source()?;
     bridge.push_str(&include_str!("source_built_native_programs_host_make_control.c").replace(
@@ -2874,18 +3359,163 @@ fn make_control(m: &mut Middle<'_>) -> Result<(), RunError> {
     ));
     let bridge = m.authored_text("programs/stagex/make-3.82-control.c", &bridge)?;
     let bridge = m.assemble(tool, "make-control-bridge-source", &[("control.c".into(), bridge)])?;
-    objects.push(m.compile(
+    objects.push(m.compile(CompileSpec {
         tool,
-        "make-control-bridge-compile",
-        "tcc-musl-v2",
-        bridge,
-        "control.c",
-        &["-D_GNU_SOURCE".into(), "-nostdinc".into(), "-std=gnu11".into()],
-        Some(headers),
-    )?);
-    let binary =
-        m.musl_link(tool, "make-3.82-control-link", "tcc-musl-v2", "musl-native", &objects, "tcc-musl-v2-libtcc1")?;
+        id: "make-control-bridge-compile",
+        compiler: "tcc-musl-v2",
+        source: bridge,
+        path: "control.c",
+        flags: &["-D_GNU_SOURCE".into(), "-nostdinc".into(), "-std=gnu11".into()],
+        headers: Some(headers),
+    })?);
+    let binary = m.musl_link(MuslLinkSpec {
+        tool,
+        id: "make-3.82-control-link",
+        compiler: "tcc-musl-v2",
+        prefix: "musl-native",
+        objects: &objects,
+        runtime: "tcc-musl-v2-libtcc1",
+    })?;
     m.b.artifacts.insert("phase-tool:make-3.82".into(), binary);
+    Ok(())
+}
+
+fn compile_command_support(
+    m: &mut Middle<'_>,
+    group_index: usize,
+    group: &CommandGroup,
+    headers: &ArtifactRef,
+) -> Result<Option<ArtifactRef>, RunError> {
+    let mut support = Vec::with_capacity(group.support.len());
+    for (i, (path, flags)) in group.support.iter().enumerate() {
+        let mut flags = flags.clone();
+        flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
+        let object = m.compile(CompileSpec {
+            tool: &group.tool,
+            id: &format!("command-support-{group_index}-{i:04}"),
+            compiler: "tcc-musl-v2",
+            source: group.source.clone(),
+            path,
+            flags: &flags,
+            headers: Some(headers.clone()),
+        })?;
+        support.push((format!("unit-{i:04}.o"), object));
+    }
+    if support.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(m.archive(
+            &group.tool,
+            &format!("command-support-{group_index}-archive"),
+            "tcc-musl-v2",
+            &support,
+            "rcs",
+        )?))
+    }
+}
+
+fn compile_command_group(
+    m: &mut Middle<'_>,
+    group_index: usize,
+    group: CommandGroup,
+    headers: &ArtifactRef,
+) -> Result<(), RunError> {
+    let support = compile_command_support(m, group_index, &group, headers)?;
+    for (name, specs) in group.commands {
+        let mut objects = Vec::with_capacity(specs.len().saturating_add(usize::from(support.is_some())));
+        for (i, (path, flags)) in specs.iter().enumerate() {
+            let mut flags = flags.clone();
+            flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
+            objects.push(m.compile(CompileSpec {
+                tool: &group.tool,
+                id: &format!("command-{name}-{i:04}"),
+                compiler: "tcc-musl-v2",
+                source: group.source.clone(),
+                path,
+                flags: &flags,
+                headers: Some(headers.clone()),
+            })?);
+        }
+        if let Some(support) = &support {
+            objects.push(support.clone());
+        }
+        let executable = m.musl_link(MuslLinkSpec {
+            tool: &group.tool,
+            id: &format!("command-{name}-link"),
+            compiler: "tcc-musl-v2",
+            prefix: "musl-native",
+            objects: &objects,
+            runtime: "tcc-musl-v2-libtcc1",
+        })?;
+        // These two original aliases are explicitly argv[0]-selected modes
+        // of the same upstream program, not substitutes for other tools.
+        if name == "gzip-1.2.4" {
+            m.b.artifacts.insert("phase-tool:gunzip-1.2.4".into(), executable.clone());
+        }
+        if name == "coreutils-test" {
+            m.b.artifacts.insert("phase-tool:coreutils-bracket".into(), executable.clone());
+        }
+        m.b.artifacts.insert(format!("phase-tool:{name}"), executable);
+    }
+    Ok(())
+}
+
+fn build_tcc_native_command(m: &mut Middle<'_>, headers: ArtifactRef) -> Result<(), RunError> {
+    let tool = "tcc-musl-v2-build-exec";
+    let source = m.b.artifact("tcc-musl-v2-configured-source")?;
+    let source = m.replace(ReplaceSpec {
+        tool,
+        id: "tcc-writer-declaration",
+        source,
+        path: "tccelf.c",
+        old: "static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,",
+        new: "extern void mantle_native_generated_created(const char *filename);\nstatic int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,",
+    })?;
+    // Original 0.9.27 tccelf.c closes the actual output stream here. Preserve
+    // its return policy, but never catalogue bytes after a failed close.
+    let source = m.replace(ReplaceSpec {
+        tool,
+        id: "tcc-successful-writer",
+        source,
+        path: "tccelf.c",
+        old: "    fclose(f);\n\n    return 0;\n}",
+        new: "    if (fclose(f) == 0 && file_type == TCC_OUTPUT_EXE && s1->output_format == TCC_OUTPUT_FORMAT_ELF)\n        mantle_native_generated_created(filename);\n\n    return 0;\n}",
+    })?;
+    let mut flags = tcc_flags("runtime/tcc-musl-v2", "runtime/musl-1.1.24-pass2", true);
+    flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
+    let compiler = m.compile(CompileSpec {
+        tool,
+        id: "tcc-native-command-main",
+        compiler: "tcc-musl-v2",
+        source,
+        path: "tcc.c",
+        flags: &flags,
+        headers: Some(headers.clone()),
+    })?;
+    let publisher = m.authored_text(
+        "programs/stagex/tcc-generated-writer.c",
+        include_str!("source_built_native_programs_generated.c"),
+    )?;
+    let publisher = m.assemble(tool, "tcc-generated-writer-source", &[("writer.c".into(), publisher)])?;
+    let publisher = m.compile(CompileSpec {
+        tool,
+        id: "tcc-generated-writer-compile",
+        compiler: "tcc-musl-v2",
+        source: publisher,
+        path: "writer.c",
+        flags: &["-D_GNU_SOURCE".into(), "-nostdinc".into()],
+        headers: Some(headers),
+    })?;
+    let executable = m.musl_link(MuslLinkSpec {
+        tool,
+        id: "tcc-native-command-link",
+        compiler: "tcc-musl-v2",
+        prefix: "musl-native",
+        objects: &[compiler, publisher],
+        runtime: "tcc-musl-v2-libtcc1",
+    })?;
+    m.b.artifacts.insert("phase-tool:tcc-musl-v2".into(), executable.clone());
+    m.b.artifacts.insert("phase-tool:tcc-musl-v2-alias".into(), executable);
     Ok(())
 }
 
@@ -2895,108 +3525,9 @@ fn make_control(m: &mut Middle<'_>) -> Result<(), RunError> {
 fn command_variants(m: &mut Middle<'_>) -> Result<(), RunError> {
     let headers = m.b.artifact("musl-native-headers")?;
     for (group_index, group) in std::mem::take(&mut m.command_groups).into_iter().enumerate() {
-        let mut support = Vec::new();
-        for (i, (path, flags)) in group.support.iter().enumerate() {
-            let mut flags = flags.clone();
-            flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
-            let object = m.compile(
-                &group.tool,
-                &format!("command-support-{group_index}-{i:04}"),
-                "tcc-musl-v2",
-                group.source.clone(),
-                path,
-                &flags,
-                Some(headers.clone()),
-            )?;
-            support.push((format!("unit-{i:04}.o"), object));
-        }
-        let support = if support.is_empty() {
-            None
-        } else {
-            Some(m.archive(
-                &group.tool,
-                &format!("command-support-{group_index}-archive"),
-                "tcc-musl-v2",
-                &support,
-                "rcs",
-            )?)
-        };
-        for (name, specs) in group.commands {
-            let mut objects = Vec::new();
-            for (i, (path, flags)) in specs.iter().enumerate() {
-                let mut flags = flags.clone();
-                flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
-                objects.push(m.compile(
-                    &group.tool,
-                    &format!("command-{name}-{i:04}"),
-                    "tcc-musl-v2",
-                    group.source.clone(),
-                    path,
-                    &flags,
-                    Some(headers.clone()),
-                )?);
-            }
-            if let Some(support) = &support {
-                objects.push(support.clone());
-            }
-            let executable = m.musl_link(
-                &group.tool,
-                &format!("command-{name}-link"),
-                "tcc-musl-v2",
-                "musl-native",
-                &objects,
-                "tcc-musl-v2-libtcc1",
-            )?;
-            // These two original aliases are explicitly argv[0]-selected modes
-            // of the same upstream program, not substitutes for other tools.
-            if name == "gzip-1.2.4" {
-                m.b.artifacts.insert("phase-tool:gunzip-1.2.4".into(), executable.clone());
-            }
-            if name == "coreutils-test" {
-                m.b.artifacts.insert("phase-tool:coreutils-bracket".into(), executable.clone());
-            }
-            m.b.artifacts.insert(format!("phase-tool:{name}"), executable);
-        }
+        compile_command_group(m, group_index, group, &headers)?;
     }
-    let tool = "tcc-musl-v2-build-exec";
-    let source = m.b.artifact("tcc-musl-v2-configured-source")?;
-    let source=m.replace(tool,"tcc-writer-declaration",source,"tccelf.c",
-        "static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,",
-        "extern void mantle_native_generated_created(const char *filename);\nstatic int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,")?;
-    // Original 0.9.27 tccelf.c closes the actual output stream here. Preserve
-    // its return policy, but never catalogue bytes after a failed close.
-    let source=m.replace(tool,"tcc-successful-writer",source,"tccelf.c",
-        "    fclose(f);\n\n    return 0;\n}",
-        "    if (fclose(f) == 0 && file_type == TCC_OUTPUT_EXE && s1->output_format == TCC_OUTPUT_FORMAT_ELF)\n        mantle_native_generated_created(filename);\n\n    return 0;\n}")?;
-    let mut flags = tcc_flags("runtime/tcc-musl-v2", "runtime/musl-1.1.24-pass2", true);
-    flags.extend(["-D_GNU_SOURCE".into(), "-nostdinc".into()]);
-    let compiler =
-        m.compile(tool, "tcc-native-command-main", "tcc-musl-v2", source, "tcc.c", &flags, Some(headers.clone()))?;
-    let publisher = m.authored_text(
-        "programs/stagex/tcc-generated-writer.c",
-        include_str!("source_built_native_programs_generated.c"),
-    )?;
-    let publisher = m.assemble(tool, "tcc-generated-writer-source", &[("writer.c".into(), publisher)])?;
-    let publisher = m.compile(
-        tool,
-        "tcc-generated-writer-compile",
-        "tcc-musl-v2",
-        publisher,
-        "writer.c",
-        &["-D_GNU_SOURCE".into(), "-nostdinc".into()],
-        Some(headers),
-    )?;
-    let executable = m.musl_link(
-        tool,
-        "tcc-native-command-link",
-        "tcc-musl-v2",
-        "musl-native",
-        &[compiler, publisher],
-        "tcc-musl-v2-libtcc1",
-    )?;
-    m.b.artifacts.insert("phase-tool:tcc-musl-v2".into(), executable.clone());
-    m.b.artifacts.insert("phase-tool:tcc-musl-v2-alias".into(), executable);
-    Ok(())
+    build_tcc_native_command(m, headers)
 }
 
 pub(super) fn extend(builder: &mut TransitionBuilder, _request: &AuthoringRequest<'_>) -> Result<(), RunError> {
@@ -3011,13 +3542,12 @@ pub(super) fn extend(builder: &mut TransitionBuilder, _request: &AuthoringReques
         ("libtcc1.a".into(), builder.artifact("tinycc-libtcc1")?),
     ]);
     let helper = one(
-        step(
-            builder,
-            "make-recipe-runner-build-exec",
-            "middle-source-helper-build",
-            compiler,
+        step(builder, StepSpec {
+            tool: "make-recipe-runner-build-exec",
+            id: "middle-source-helper-build",
+            executable: compiler,
             inputs,
-            vec![
+            arguments: vec![
                 literal("-static"),
                 literal("-nostdlib"),
                 literal("-I"),
@@ -3029,11 +3559,11 @@ pub(super) fn extend(builder: &mut TransitionBuilder, _request: &AuthoringReques
                 input("libc.a", ""),
                 input("libtcc1.a", ""),
             ],
-            &[("helper", ArtifactKind::Executable)],
-            None,
-            None,
-            0,
-        )?,
+            kinds: &[("helper", ArtifactKind::Executable)],
+            cwd: None,
+            stdin: None,
+            exit: 0,
+        })?,
         "helper",
     )?;
     let mut middle = Middle {

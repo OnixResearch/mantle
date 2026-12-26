@@ -26,7 +26,6 @@ use crate::source_built_recipe::RecipeExitPolicy;
 use crate::source_built_recipe::RecipeOperation;
 use crate::source_built_recipe::RecipeOutput;
 use crate::source_built_recipe::RecipeStep;
-use crate::source_built_recipe::RecipeWord;
 use crate::source_built_recipe::SourceRecipe;
 use crate::source_built_recipe::error;
 
@@ -46,25 +45,29 @@ fn flag_probe(phases: &mut Vec<NativeCommandPhase>) {
     detector(phases);
     phases.push(NativeCommandPhase::CapabilityCompile);
 }
-fn batch(phases: &mut Vec<NativeCommandPhase>, files: &[String]) {
+fn batch(phases: &mut Vec<NativeCommandPhase>, files: &[String]) -> Result<(), RunError> {
     phases.extend(files.iter().map(|_| NativeCommandPhase::Compile));
     // Original cc::assemble's 4000-byte immutable object-path batch budget.
     let mut remaining = 4000usize;
-    let mut occupied = false;
+    let mut is_occupied = false;
     for file in files {
-        let stem = Path::new(file).file_stem().unwrap().to_str().unwrap();
+        let stem = Path::new(file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| error("native schedule source inventory requires UTF-8 stems"))?;
         let length = "/outputs/out-dir/".len() + 16 + 1 + stem.len() + 2;
-        if occupied && length > remaining {
+        if is_occupied && length > remaining {
             phases.push(NativeCommandPhase::ArchiveCreate);
             remaining = 4000;
         }
         remaining = remaining.saturating_sub(length);
-        occupied = true;
+        is_occupied = true;
     }
-    if occupied {
+    if is_occupied {
         phases.push(NativeCommandPhase::ArchiveCreate);
     }
     phases.push(NativeCommandPhase::ArchiveIndex);
+    Ok(())
 }
 fn names(values: &str) -> Vec<String> {
     values.split_whitespace().map(str::to_owned).collect()
@@ -103,7 +106,7 @@ pub(crate) fn selected_schedule(
             detector(&mut phases);
             flag_probe(&mut phases);
             let version = if features.contains("v3") { "v3" } else { "v2" };
-            batch(&mut phases, &[format!("c_src/mimalloc/{version}/src/static.c")]);
+            batch(&mut phases, &[format!("c_src/mimalloc/{version}/src/static.c")])?;
         }
         "blake3" => {
             detector(&mut phases);
@@ -114,7 +117,7 @@ pub(crate) fn selected_schedule(
                 batch(
                     &mut phases,
                     &names("c/blake3_sse2_x86-64_unix.S c/blake3_sse41_x86-64_unix.S c/blake3_avx2_x86-64_unix.S"),
-                );
+                )?;
             }
             if !features.contains("pure") {
                 detector(&mut phases);
@@ -125,7 +128,7 @@ pub(crate) fn selected_schedule(
                     } else {
                         "c/blake3_avx512_x86-64_unix.S"
                     }),
-                );
+                )?;
             }
         }
         "ring" => {
@@ -134,11 +137,11 @@ pub(crate) fn selected_schedule(
                 "crypto/curve25519/curve25519.c crypto/fipsmodule/aes/aes_nohw.c crypto/fipsmodule/bn/montgomery.c crypto/fipsmodule/bn/montgomery_inv.c crypto/fipsmodule/ec/ecp_nistz.c crypto/fipsmodule/ec/gfp_p256.c crypto/fipsmodule/ec/gfp_p384.c crypto/fipsmodule/ec/p256.c crypto/limbs/limbs.c crypto/mem.c crypto/poly1305/poly1305.c crypto/crypto.c crypto/cpu_intel.c crypto/curve25519/curve25519_64_adx.c third_party/fiat/asm/fiat_curve25519_adx_mul.S third_party/fiat/asm/fiat_curve25519_adx_square.S crypto/fipsmodule/ec/p256-nistz.c",
             );
             files.extend(RING_PERLASM.iter().map(|(_, name)| format!("pregenerated/{name}")));
-            batch(&mut phases, &files);
+            batch(&mut phases, &files)?;
             detector(&mut phases);
-            batch(&mut phases, &names("crypto/constant_time_test.c"));
+            batch(&mut phases, &names("crypto/constant_time_test.c"))?;
         }
-        _ => unreachable!(),
+        _ => return Ok(None),
     }
     Ok(Some(NativeSchedule {
         package: package.into(),
@@ -224,22 +227,45 @@ fn mantle_generate_sources(c_root_dir: &Path, core_name_and_version: &str) {
         ],
     }))
 }
+struct RingPerlAsmRequest<'a> {
+    request: ArtifactRef,
+    source: &'a str,
+    filename: &'a str,
+    perl: ArtifactRef,
+}
+
 fn perlasm(
     program: &mut SourceRecipe,
     tools: &NativeRequestTools,
     id: &str,
-    request: ArtifactRef,
-    source: &str,
-    filename: &str,
-    perl: ArtifactRef,
+    spec: RingPerlAsmRequest<'_>,
 ) -> Result<NativeCommandProducts, RunError> {
+    let authenticate_id = append_ring_perlasm_authenticate(program, tools, id, &spec);
+    let assembly = append_x86_64_perlasm(program, id, super::PerlAsmSpec {
+        perl: spec.perl,
+        original_script: (product(&program.stage_id, &authenticate_id, "authenticated"), ""),
+        source_tree: tools.package.clone(),
+        source_path: spec.source,
+        output_filename: spec.filename,
+        environment: tools.native.environment.clone(),
+        runtime_mounts: tools.native.runtime_mounts.clone(),
+    })?;
+    Ok(append_ring_perlasm_result(program, tools, id, assembly, spec.filename))
+}
+
+fn append_ring_perlasm_authenticate(
+    program: &mut SourceRecipe,
+    tools: &NativeRequestTools,
+    id: &str,
+    spec: &RingPerlAsmRequest<'_>,
+) -> String {
     let authenticate_id = format!("{id}.authenticate");
     program.steps.push(RecipeStep {
         id: authenticate_id.clone(),
         inputs: BTreeMap::from([
             ("helper".into(), tools.phase_helper.clone()),
-            ("request".into(), request),
-            ("native-perl".into(), perl.clone()),
+            ("request".into(), spec.request.clone()),
+            ("native-perl".into(), spec.perl.clone()),
             ("package".into(), tools.package.clone()),
         ]),
         outputs: outputs("authenticated", ArtifactKind::Text, super::BYTES_MAX),
@@ -252,8 +278,8 @@ fn perlasm(
                 lit("--ring-request"),
                 input("request", ""),
                 input("native-perl", ""),
-                input("package", source),
-                lit(filename),
+                input("package", spec.source),
+                lit(spec.filename),
                 output("authenticated"),
             ],
             environment: tools.native.environment.clone(),
@@ -266,17 +292,16 @@ fn perlasm(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    let assembly = append_x86_64_perlasm(
-        program,
-        id,
-        perl,
-        (product(&program.stage_id, &authenticate_id, "authenticated"), ""),
-        tools.package.clone(),
-        source,
-        filename,
-        tools.native.environment.clone(),
-        tools.native.runtime_mounts.clone(),
-    )?;
+    authenticate_id
+}
+
+fn append_ring_perlasm_result(
+    program: &mut SourceRecipe,
+    tools: &NativeRequestTools,
+    id: &str,
+    assembly: ArtifactRef,
+    filename: &str,
+) -> NativeCommandProducts {
     let generate = format!("{id}.generate");
     let translate = format!("{id}.translate");
     let result = format!("{id}.result");
@@ -327,103 +352,113 @@ fn perlasm(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    Ok(NativeCommandProducts {
+    NativeCommandProducts {
         stdout: product(&program.stage_id, &result, "command-stdout"),
         stderr: product(&program.stage_id, &result, "command-stderr"),
         status: product(&program.stage_id, &result, "command-status"),
         files: product(&program.stage_id, &result, "files"),
         complete_state: false,
-    })
+    }
 }
+
 pub(crate) fn append_schedule(
     program: &mut SourceRecipe,
     tools: &NativeRequestTools,
     schedule: &NativeSchedule,
-    id: &str,
-    script: ArtifactRef,
-    environment: BTreeMap<String, RecipeWord>,
-    extra_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    invocation: super::super::compression::ScheduleInvocation<'_>,
 ) -> Result<ScriptRun, RunError> {
     let mut selected_tools = tools.clone();
     if schedule.package == "ring" {
-        let generator = extra_inputs
-            .get("ring-generator")
-            .ok_or_else(|| error("ring needs original build.rs generator executable"))?
-            .clone();
-        let perl = extra_inputs
-            .get("native-perl")
-            .ok_or_else(|| error("ring needs source-produced original Perl executable"))?
-            .clone();
-        let mut generation_env = environment.clone();
-        generation_env.insert("PERL_EXECUTABLE".into(), input("native-perl", ""));
-        let generation_id = format!("{id}.sources");
-        let generated = append_schedule_with(
-            program,
-            tools,
-            RING_PERLASM,
-            &generation_id,
-            generator,
-            generation_env,
-            extra_inputs.clone(),
-            runtime_mounts.clone(),
-            |program, ordinal, (source, filename), request, _partial| {
-                perlasm(
-                    program,
-                    tools,
-                    &format!("{generation_id}.perl-{ordinal}"),
-                    request,
-                    source,
-                    filename,
-                    perl.clone(),
-                )
-            },
-        )?;
-        let generated_dir = generated.out_dir.clone();
-        program.steps.push(generated.step);
-        let package_id = format!("{id}.generated-package");
-        program.steps.push(RecipeStep {
-            id: package_id.clone(),
-            inputs: BTreeMap::from([
-                ("helper".into(), tools.phase_helper.clone()),
-                ("package".into(), tools.package.clone()),
-                ("generated".into(), generated_dir),
-            ]),
-            outputs: outputs("package", ArtifactKind::Tree, super::BYTES_MAX),
-            operation: RecipeOperation::Exec {
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "helper".into(),
-                invocation_input: None,
-                arguments: vec![
-                    lit("--ring-package"),
-                    input("package", ""),
-                    input("generated", ""),
-                    output("package"),
-                ],
-                environment: tools.native.environment.clone(),
-                runtime_mounts: tools.native.runtime_mounts.clone(),
-                cwd_input: None,
-                cwd_output: None,
-                output_seeds: BTreeMap::new(),
-                stdin_input: None,
-                guard: None,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            },
-        });
-        selected_tools.package = product(&program.stage_id, &package_id, "package");
+        selected_tools.package = prepare_ring_generated_package(program, tools, &invocation)?;
     }
+    let id = invocation.id;
     append_schedule_with(
         program,
         &selected_tools,
         &schedule.phases,
-        id,
-        script,
-        environment,
-        extra_inputs,
-        runtime_mounts,
+        invocation,
         |program, ordinal, phase, request, partial| {
-            append_native_request(program, &selected_tools, *phase, &format!("{id}.native-{ordinal}"), request, partial)
+            append_native_request(
+                program,
+                &selected_tools,
+                *phase,
+                &format!("{id}.native-{ordinal}"),
+                (request, partial),
+            )
         },
     )
+}
+
+fn prepare_ring_generated_package(
+    program: &mut SourceRecipe,
+    tools: &NativeRequestTools,
+    invocation: &super::super::compression::ScheduleInvocation<'_>,
+) -> Result<ArtifactRef, RunError> {
+    let id = invocation.id;
+    let generator = invocation
+        .extra_inputs
+        .get("ring-generator")
+        .ok_or_else(|| error("ring needs original build.rs generator executable"))?
+        .clone();
+    let perl = invocation
+        .extra_inputs
+        .get("native-perl")
+        .ok_or_else(|| error("ring needs source-produced original Perl executable"))?
+        .clone();
+    let mut generation_env = invocation.environment.clone();
+    generation_env.insert("PERL_EXECUTABLE".into(), input("native-perl", ""));
+    let generation_id = format!("{id}.sources");
+    let generated = append_schedule_with(
+        program,
+        tools,
+        RING_PERLASM,
+        super::super::compression::ScheduleInvocation {
+            id: &generation_id,
+            script: generator,
+            environment: generation_env,
+            extra_inputs: invocation.extra_inputs.clone(),
+            runtime_mounts: invocation.runtime_mounts.clone(),
+        },
+        |program, ordinal, (source, filename), request, _partial| {
+            perlasm(program, tools, &format!("{generation_id}.perl-{ordinal}"), RingPerlAsmRequest {
+                request,
+                source,
+                filename,
+                perl: perl.clone(),
+            })
+        },
+    )?;
+    let generated_dir = generated.out_dir.clone();
+    program.steps.push(generated.step);
+    let package_id = format!("{id}.generated-package");
+    program.steps.push(RecipeStep {
+        id: package_id.clone(),
+        inputs: BTreeMap::from([
+            ("helper".into(), tools.phase_helper.clone()),
+            ("package".into(), tools.package.clone()),
+            ("generated".into(), generated_dir),
+        ]),
+        outputs: outputs("package", ArtifactKind::Tree, super::BYTES_MAX),
+        operation: RecipeOperation::Exec {
+            command_state: None,
+            merge_stderr: false,
+            executable_input: "helper".into(),
+            invocation_input: None,
+            arguments: vec![
+                lit("--ring-package"),
+                input("package", ""),
+                input("generated", ""),
+                output("package"),
+            ],
+            environment: tools.native.environment.clone(),
+            runtime_mounts: tools.native.runtime_mounts.clone(),
+            cwd_input: None,
+            cwd_output: None,
+            output_seeds: BTreeMap::new(),
+            stdin_input: None,
+            guard: None,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    Ok(product(&program.stage_id, &package_id, "package"))
 }

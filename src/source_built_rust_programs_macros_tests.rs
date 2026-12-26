@@ -66,16 +66,16 @@ fn append_fixture(
     slots: usize,
     tmp: Option<ArtifactRef>,
 ) -> Result<(ArtifactRef, ArtifactRef), RunError> {
-    append(
-        recipe,
-        "crate",
+    let plugins = BTreeMap::from([("derive-original".into(), reference("plugin"))]);
+    append(recipe, AppendRequest {
+        id: "crate",
         compiler,
-        reference("helper"),
-        &BTreeMap::from([("derive-original".into(), reference("plugin"))]),
+        helper: reference("helper"),
+        plugins: &plugins,
         slots,
-        tmp,
-        DISK,
-    )
+        captured_tmp: tmp,
+        disk: DISK,
+    })
 }
 
 fn specification(recipe: &SourceRecipe) -> &ControllerSpec {
@@ -359,17 +359,17 @@ fn macro_inventory_rejects_non_basenames_and_non_produced_images() {
         ("plugin", source),
     ] {
         let mut program = recipe();
+        let plugins = BTreeMap::from([(name.into(), image)]);
         assert!(
-            append(
-                &mut program,
-                "crate",
-                compiler(),
-                reference("helper"),
-                &BTreeMap::from([(name.into(), image)]),
-                1,
-                None,
-                DISK
-            )
+            append(&mut program, AppendRequest {
+                id: "crate",
+                compiler: compiler(),
+                helper: reference("helper"),
+                plugins: &plugins,
+                slots: 1,
+                captured_tmp: None,
+                disk: DISK,
+            })
             .is_err()
         );
         assert!(program.steps.is_empty());

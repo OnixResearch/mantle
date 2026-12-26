@@ -227,16 +227,16 @@ fn macro_recipe(count: u32, slots: usize) -> (SourceRecipe, ArtifactRef, Artifac
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     };
-    let (translation, tmp) = macros::append(
-        &mut recipe,
-        "smoke",
+    let plugins = BTreeMap::from([("plugin".into(), reference("stagex-transition", "fixture", "plugin"))]);
+    let (translation, tmp) = macros::append(&mut recipe, macros::AppendRequest {
+        id: "smoke",
         compiler,
-        reference("stagex-transition", "fixture", "helper"),
-        &BTreeMap::from([("plugin".into(), reference("stagex-transition", "fixture", "plugin"))]),
+        helper: reference("stagex-transition", "fixture", "helper"),
+        plugins: &plugins,
         slots,
-        None,
-        1024 * 1024 * 1024,
-    )
+        captured_tmp: None,
+        disk: 1024 * 1024 * 1024,
+    })
     .unwrap();
     recipe.roots.extend([translation.clone(), tmp.clone()]);
     (recipe, translation, tmp)
@@ -398,11 +398,10 @@ fn exercise(root: &Path, seed: &Path, sandbox: &Path, count: u32, slots: usize, 
     let host = digest(&std::env::current_exe().unwrap()).unwrap().1;
     let stage = crate::source_built_recipe::prepare_from_reference(
         &proof,
-        "stagex-transition",
-        &crate::source_built_recipe::ArtifactRef::Source {
+        ("stagex-transition", &crate::source_built_recipe::ArtifactRef::Source {
             role: SourceAuthorityRole::StagexLineage,
             path: ("").to_string(),
-        },
+        }),
         &RecipePaths {
             source_roots: &roots,
             runtime_root: &root.join("macros"),

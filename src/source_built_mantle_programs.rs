@@ -267,7 +267,7 @@ impl Stage<'_> {
         // fragment, with hyphens folded.
         let identity_tail = identity.rsplit('#').next().unwrap_or(identity);
         let package_tail = identity_tail.split(':').next().unwrap_or(identity_tail).replace('-', "_");
-        let host_consumer = unit.unit_id.ends_with(crate::rust_plan::HOST_DEPENDENCY_UNIT_ID_SUFFIX);
+        let is_host_consumer = unit.unit_id.ends_with(crate::rust_plan::HOST_DEPENDENCY_UNIT_ID_SUFFIX);
         let mut matches = self
             .products
             .iter()
@@ -276,11 +276,11 @@ impl Stage<'_> {
                 // A package's build script shares its package identity but never
                 // produces a linkable dependency artifact.
                 let is_artifact_producer = !unit_id.contains(":custom-build");
-                let tail_matches = unit_id
+                let has_matching_tail = unit_id
                     .rsplit('#')
                     .next()
                     .is_some_and(|tail| tail.replace('-', "_").starts_with(package_tail.as_str()));
-                is_artifact_producer && is_host_producer == host_consumer && tail_matches
+                is_artifact_producer && is_host_producer == is_host_consumer && has_matching_tail
             })
             .map(|(_, product)| product);
         let first = matches.next()?;
@@ -415,23 +415,50 @@ impl Stage<'_> {
         index: usize,
         unit: &RustUnitDerivationSummary,
         effect: &mantle_rust_plan_core::ExistingUnitEffect,
-        mut extra_tree_inputs: BTreeMap<String, ArtifactRef>,
-        extra_arguments: Vec<RecipeWord>,
-        extra_environment: BTreeMap<String, RecipeWord>,
+        extras: CompileUnitExtras,
     ) -> Result<UnitProduct, RunError> {
         if unit.unit_id != effect.unit_id.0 || unit.derivation.args != effect.arguments {
             return Err(error("unit/effect identity or native rustc arguments changed"));
         }
-        let links = matches!(unit.target_kind.as_str(), "bin" | "proc-macro" | "custom-build")
+        let is_linking = matches!(unit.target_kind.as_str(), "bin" | "proc-macro" | "custom-build")
             || unit.crate_types.iter().any(|kind| matches!(kind.as_str(), "dylib" | "cdylib"));
-        // Extra bindings are source packages, overlays, and generated metadata Trees.
-        let mut readonly_trees = if links {
+        let mut extra_tree_inputs = extras.tree_inputs;
+        let mut readonly_trees = if is_linking {
             extra_tree_inputs.keys().cloned().collect::<BTreeSet<_>>()
         } else {
             BTreeSet::new()
         };
         let mut inputs = self.compiler_inputs()?;
         inputs.append(&mut extra_tree_inputs);
+        let (dependencies, dependency_directories) = self.collect_unit_dependencies(unit, effect)?;
+        inputs.extend(dependencies.clone());
+        if is_linking {
+            readonly_trees.extend(dependency_directories.iter().cloned());
+        }
+        let mut arguments = self.lower_unit_arguments(unit, effect, &mut inputs, &dependency_directories)?;
+        arguments.extend(extras.arguments);
+        let mut environment = self.lower_unit_environment(unit, effect, &mut inputs)?;
+        environment.extend(extras.environment);
+        let product = self.emit_unit_compile_step(index, unit, effect, UnitCompilePayload {
+            is_linking,
+            inputs,
+            arguments,
+            environment,
+            dependencies,
+            dependency_directories,
+            readonly_trees,
+        })?;
+        self.semantic_roots
+            .insert(format!("rust-unit:{}", effect.unit_id.0), vec![product.reference.clone()]);
+        self.products.insert(effect.unit_id.0.clone(), product.clone());
+        Ok(product)
+    }
+
+    fn collect_unit_dependencies(
+        &self,
+        unit: &RustUnitDerivationSummary,
+        effect: &mantle_rust_plan_core::ExistingUnitEffect,
+    ) -> Result<(BTreeMap<String, ArtifactRef>, BTreeSet<String>), RunError> {
         let mut dependencies = BTreeMap::new();
         let mut dependency_directories = BTreeSet::new();
         for dependency in &effect.dependency_unit_ids {
@@ -453,11 +480,66 @@ impl Stage<'_> {
                 }
             }
         }
-        inputs.extend(dependencies.clone());
-        if links {
-            readonly_trees.extend(dependency_directories.iter().cloned());
+        Ok((dependencies, dependency_directories))
+    }
+
+    fn resolve_extern_producer<'a>(
+        &'a self,
+        unit: &RustUnitDerivationSummary,
+        operand: &str,
+        name: &str,
+        artifact: &str,
+    ) -> Result<&'a UnitProduct, RunError> {
+        let matching_artifacts = unit
+            .dependency_artifacts
+            .iter()
+            .filter(|dependency| dependency.name == name && dependency.artifact == artifact)
+            .collect::<Vec<_>>();
+        let dependency_package = matching_artifacts.first().map(|dependency| &dependency.package_id);
+        let dependency_id = matching_artifacts
+            .iter()
+            .filter_map(|dependency| dependency.producer_unit_id.as_ref())
+            .chain(
+                unit.consumed_host_artifacts
+                    .iter()
+                    .filter(|dependency| {
+                        dependency.target_name.replace('-', "_") == name
+                            || dependency.target_name == name
+                            || dependency.artifact == artifact
+                    })
+                    .filter_map(|dependency| dependency.producer_unit_id.as_ref()),
+            )
+            .collect::<BTreeSet<_>>();
+        let planned_producer = dependency_package.and_then(|package| self.lib_producers.get(package));
+        if dependency_id.len() == 1
+            && let Some(producer) = dependency_id.first().copied()
+        {
+            self.products
+                .get(producer)
+                .ok_or_else(|| error(format!("unlowered exact extern producer {operand}")))
+        } else if dependency_id.is_empty()
+            && let Some(planned) = planned_producer
+            && let Some(product) = self.products.get(planned)
+        {
+            Ok(product)
+        } else if dependency_id.is_empty()
+            && let Some(product) = self.extern_artifact_producer(unit, artifact)
+        {
+            Ok(product)
+        } else {
+            Err(error(format!("ambiguous exact extern producer {operand}")))
         }
-        let mut arguments = Vec::new();
+    }
+
+    fn lower_unit_arguments(
+        &mut self,
+        unit: &RustUnitDerivationSummary,
+        effect: &mantle_rust_plan_core::ExistingUnitEffect,
+        inputs: &mut BTreeMap<String, ArtifactRef>,
+        dependency_directories: &BTreeSet<String>,
+    ) -> Result<Vec<RecipeWord>, RunError> {
+        let capacity = effect.arguments.len().saturating_add(dependency_directories.len()).saturating_add(16);
+        let mut arguments = Vec::with_capacity(capacity);
         let mut cursor = 0;
         while cursor < effect.arguments.len() {
             let argument = &effect.arguments[cursor];
@@ -469,57 +551,7 @@ impl Stage<'_> {
                 } else {
                     let (name, artifact) =
                         operand.split_once('=').ok_or_else(|| error("malformed --extern operand"))?;
-                    let matching_artifacts = unit
-                        .dependency_artifacts
-                        .iter()
-                        .filter(|dependency| dependency.name == name && dependency.artifact == artifact)
-                        .collect::<Vec<_>>();
-                    let dependency_package = matching_artifacts.first().map(|dependency| &dependency.package_id);
-                    let dependency_id = matching_artifacts
-                        .iter()
-                        .filter_map(|dependency| dependency.producer_unit_id.as_ref())
-                        .chain(
-                            // A host-built dependency (a proc macro, for
-                            // example) names its producer through the host
-                            // artifact, whose identity differs from the
-                            // registry artifact spelling in the extern operand.
-                            unit.consumed_host_artifacts
-                                .iter()
-                                .filter(|dependency| {
-                                    // Extern names use crate-name spelling, while a
-                                    // host target name keeps the package spelling.
-                                    dependency.target_name.replace('-', "_") == name
-                                        || dependency.target_name == name
-                                        || dependency.artifact == artifact
-                                })
-                                .filter_map(|dependency| dependency.producer_unit_id.as_ref()),
-                        )
-                        .collect::<BTreeSet<_>>();
-                    let planned_producer = dependency_package.and_then(|package| self.lib_producers.get(package));
-                    let producer = if dependency_id.len() == 1 {
-                        let producer = *dependency_id.first().expect("one producer");
-                        self.products
-                            .get(producer)
-                            .ok_or_else(|| error(format!("unlowered exact extern producer {operand}")))?
-                    } else if dependency_id.is_empty()
-                        && let Some(planned) = planned_producer
-                        && let Some(product) = self.products.get(planned)
-                    {
-                        // The planner selects the first target lib unit for the
-                        // package; use that exact producer rather than guessing
-                        // between several units that build the same package.
-                        product
-                    } else if dependency_id.is_empty()
-                        && let Some(product) = self.extern_artifact_producer(unit, artifact)
-                    {
-                        // A dependency whose plan entry names no producer is
-                        // resolved by its artifact identity, preferring the
-                        // producer built for this consumer's own role (a
-                        // target lib rather than its host-dependency copy).
-                        product
-                    } else {
-                        return Err(error(format!("ambiguous exact extern producer {operand}")));
-                    };
+                    let producer = self.resolve_extern_producer(unit, operand, name, artifact)?;
                     arguments.push(prefixed(&format!("{name}="), input(&producer.filename, &producer.member)));
                 }
                 cursor += 2;
@@ -527,17 +559,8 @@ impl Stage<'_> {
             }
             if argument == "--remap-path-prefix" {
                 let remap = effect.arguments.get(cursor + 1).ok_or_else(|| error("missing path remap operand"))?;
-                let (source, destination) = remap.rsplit_once('=').ok_or_else(|| error("malformed path remap"))?;
                 arguments.push(literal(argument));
-                let word = if Path::new(source) == self.runtime_root {
-                    self.image_word(&mut inputs, &format!("/outputs={destination}"))?
-                } else {
-                    let mut word = self.source_word(source)?;
-                    word.parts.push(WordPart::Literal { text: "=".into() });
-                    word.parts.extend(self.image_word(&mut inputs, destination)?.parts);
-                    word
-                };
-                arguments.push(word);
+                arguments.push(self.lower_remap_operand(inputs, "", remap)?);
                 cursor += 2;
                 continue;
             }
@@ -552,33 +575,57 @@ impl Stage<'_> {
             if !argument.starts_with('-') && argument.ends_with(".rs") {
                 arguments.push(self.source_word(argument)?);
             } else if let Some(remap) = argument.strip_prefix("--remap-path-prefix=") {
-                let (source, destination) = remap.rsplit_once('=').ok_or_else(|| error("malformed path remap"))?;
-                if Path::new(source) == self.runtime_root {
-                    arguments
-                        .push(self.image_word(&mut inputs, &format!("--remap-path-prefix=/outputs={destination}"))?);
-                } else {
-                    let mut word = prefixed("--remap-path-prefix=", self.source_word(source)?);
-                    word.parts.push(WordPart::Literal { text: "=".into() });
-                    word.parts.extend(self.image_word(&mut inputs, destination)?.parts);
-                    arguments.push(word);
-                }
+                arguments.push(self.lower_remap_operand(inputs, "--remap-path-prefix=", remap)?);
             } else {
                 arguments.push(literal(argument));
             }
             cursor += 1;
         }
         arguments.extend([literal("--sysroot"), input("rust-provider", "")]);
-        for name in &dependency_directories {
+        for name in dependency_directories {
             arguments.push(prefixed("-Ldependency=", input(name, "")));
         }
         if unit.execution_kind == "target" {
             arguments.extend([literal("--target"), literal(&unit.selected_triple)]);
         }
-        arguments.extend(extra_arguments);
+        Ok(arguments)
+    }
+
+    fn lower_remap_operand(
+        &mut self,
+        inputs: &mut BTreeMap<String, ArtifactRef>,
+        prefix: &str,
+        remap: &str,
+    ) -> Result<RecipeWord, RunError> {
+        let (source, destination) = remap.rsplit_once('=').ok_or_else(|| error("malformed path remap"))?;
+        if Path::new(source) == self.runtime_root {
+            self.image_word(inputs, &format!("{prefix}/outputs={destination}"))
+        } else {
+            let mut word = if prefix.is_empty() {
+                self.source_word(source)?
+            } else {
+                prefixed(prefix, self.source_word(source)?)
+            };
+            word.parts.push(WordPart::Literal { text: "=".into() });
+            word.parts.extend(self.image_word(inputs, destination)?.parts);
+            Ok(word)
+        }
+    }
+
+    fn lower_unit_environment(
+        &mut self,
+        unit: &RustUnitDerivationSummary,
+        effect: &mantle_rust_plan_core::ExistingUnitEffect,
+        inputs: &mut BTreeMap<String, ArtifactRef>,
+    ) -> Result<BTreeMap<String, RecipeWord>, RunError> {
+        const MAX_UNIT_ENV_VARS: usize = 4_096;
         let mut environment = BTreeMap::new();
         for (name, value) in &effect.environment {
             if name == "SOURCE_CLOSURE_DIGEST" {
                 continue;
+            }
+            if environment.len() >= MAX_UNIT_ENV_VARS {
+                return Err(error("unit environment variable count exceeded"));
             }
             let word = if name == "CARGO_MANIFEST_DIR" {
                 if unit.target_kind == "custom-build" {
@@ -587,11 +634,91 @@ impl Stage<'_> {
                     self.source_word(value)?
                 }
             } else {
-                self.image_word(&mut inputs, value)?
+                self.image_word(inputs, value)?
             };
             environment.insert(name.clone(), word);
         }
-        environment.extend(extra_environment);
+        Ok(environment)
+    }
+
+    fn emit_linked_unit_compile_step(
+        &mut self,
+        index: usize,
+        unit: &RustUnitDerivationSummary,
+        names: (&str, String),
+        mut payload: UnitCompilePayload,
+    ) -> Result<UnitProduct, RunError> {
+        let (step_id, filename) = names;
+        payload.arguments.extend([
+            literal("-Ctarget-feature=-crt-static"),
+            literal("-Csave-temps"),
+            literal("-Clinker-flavor=gcc"),
+            prefixed("-Clinker=", input("package", "target-wrappers/cc")),
+            literal("--out-dir"),
+            output("link-work", ""),
+            literal("-o"),
+            output("link-work", "product"),
+        ]);
+        payload.environment.insert("MANTLE_CAIRN_LINK_WORK".into(), output("link-work", ""));
+        payload
+            .environment
+            .insert("MANTLE_CAIRN_LINK_RESPONSE".into(), output("link-work", "native-link.argv"));
+        payload.environment.insert("MANTLE_CAIRN_TARGET_CC".into(), input("package", "target-wrappers/cc"));
+        payload.environment.insert("TMPDIR".into(), output("link-work", ""));
+        self.steps.push(RecipeStep {
+            id: step_id.into(),
+            inputs: payload.inputs.clone(),
+            outputs: BTreeMap::from([
+                ("link-work".into(), self.bound(ArtifactKind::Tree)),
+                ("stdout".into(), self.bound(ArtifactKind::Text)),
+                ("stderr".into(), self.bound(ArtifactKind::Text)),
+            ]),
+            operation: RecipeOperation::Exec {
+                command_state: None,
+                executable_input: "rustc".into(),
+                invocation_input: None,
+                merge_stderr: false,
+                arguments: payload.arguments,
+                environment: payload.environment,
+                runtime_mounts: self.runtime_mounts()?,
+                cwd_input: Some("mantle-source".into()),
+                cwd_output: None,
+                stdin_input: None,
+                output_seeds: BTreeMap::new(),
+                guard: None,
+                exit_policy: RecipeExitPolicy::Exact { code: 0 },
+            },
+        });
+        let link_id = format!("unit-{index:05}-link");
+        let output_id = if unit.target_name == "mantle" && unit.target_kind == "bin" {
+            self.id.clone()
+        } else {
+            "product".into()
+        };
+        let reference = self.link_product(
+            &link_id,
+            payload.inputs,
+            self.produced(step_id, "link-work"),
+            &output_id,
+            payload.readonly_trees,
+        )?;
+        Ok(UnitProduct {
+            reference,
+            member: String::new(),
+            kind: ArtifactKind::Executable,
+            filename,
+            dependencies: payload.dependencies,
+            dependency_directories: payload.dependency_directories,
+        })
+    }
+
+    fn emit_unit_compile_step(
+        &mut self,
+        index: usize,
+        unit: &RustUnitDerivationSummary,
+        effect: &mantle_rust_plan_core::ExistingUnitEffect,
+        mut payload: UnitCompilePayload,
+    ) -> Result<UnitProduct, RunError> {
         let step_id = format!("unit-{index:05}-compile");
         let crate_name = effect
             .arguments
@@ -601,108 +728,64 @@ impl Stage<'_> {
             .ok_or_else(|| error("unit has no original crate name"))?;
         let filename = if unit.target_kind == "proc-macro" {
             format!("lib{crate_name}-{}.so", unit.rustc_metadata_hash)
-        } else if links {
+        } else if payload.is_linking {
             format!("{crate_name}-{}", unit.rustc_metadata_hash)
         } else {
             format!("lib{crate_name}-{}.rlib", unit.rustc_metadata_hash)
         };
-        if links {
-            arguments.push(literal("-Ctarget-feature=-crt-static"));
+        if payload.is_linking {
+            return self.emit_linked_unit_compile_step(index, unit, (&step_id, filename), payload);
         }
-        let product = if links {
-            arguments.extend([
-                literal("-Csave-temps"),
-                literal("-Clinker-flavor=gcc"),
-                prefixed("-Clinker=", input("package", "target-wrappers/cc")),
-                literal("--out-dir"),
-                output("link-work", ""),
-                literal("-o"),
-                output("link-work", "product"),
-            ]);
-            environment.insert("MANTLE_CAIRN_LINK_WORK".into(), output("link-work", ""));
-            environment.insert("MANTLE_CAIRN_LINK_RESPONSE".into(), output("link-work", "native-link.argv"));
-            environment.insert("MANTLE_CAIRN_TARGET_CC".into(), input("package", "target-wrappers/cc"));
-            environment.insert("TMPDIR".into(), output("link-work", ""));
-            self.steps.push(RecipeStep {
-                id: step_id.clone(),
-                inputs: inputs.clone(),
-                outputs: BTreeMap::from([
-                    ("link-work".into(), self.bound(ArtifactKind::Tree)),
-                    ("stdout".into(), self.bound(ArtifactKind::Text)),
-                    ("stderr".into(), self.bound(ArtifactKind::Text)),
-                ]),
-                operation: RecipeOperation::Exec {
-                    command_state: None,
-                    executable_input: "rustc".into(),
-                    invocation_input: None,
-                    merge_stderr: false,
-                    arguments,
-                    environment,
-                    runtime_mounts: self.runtime_mounts()?,
-                    cwd_input: Some("mantle-source".into()),
-                    cwd_output: None,
-                    stdin_input: None,
-                    output_seeds: BTreeMap::new(),
-                    guard: None,
-                    exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                },
-            });
-            let link_id = format!("unit-{index:05}-link");
-            let output_id = if unit.target_name == "mantle" && unit.target_kind == "bin" {
-                self.id.clone()
-            } else {
-                "product".into()
-            };
-            let reference =
-                self.link_product(&link_id, inputs, self.produced(&step_id, "link-work"), &output_id, readonly_trees)?;
-            UnitProduct {
-                reference,
-                member: String::new(),
-                kind: ArtifactKind::Executable,
-                filename,
-                dependencies,
-                dependency_directories,
-            }
-        } else {
-            arguments.extend([literal("-o"), output("product", &filename)]);
-            self.steps.push(RecipeStep {
-                id: step_id.clone(),
-                inputs,
-                outputs: BTreeMap::from([
-                    ("product".into(), self.bound(ArtifactKind::Tree)),
-                    ("stdout".into(), self.bound(ArtifactKind::Text)),
-                    ("stderr".into(), self.bound(ArtifactKind::Text)),
-                ]),
-                operation: RecipeOperation::Exec {
-                    command_state: None,
-                    executable_input: "rustc".into(),
-                    invocation_input: None,
-                    merge_stderr: false,
-                    arguments,
-                    environment,
-                    runtime_mounts: self.runtime_mounts()?,
-                    cwd_input: Some("mantle-source".into()),
-                    cwd_output: None,
-                    stdin_input: None,
-                    output_seeds: BTreeMap::new(),
-                    guard: None,
-                    exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                },
-            });
-            UnitProduct {
-                reference: self.produced(&step_id, "product"),
-                member: filename.clone(),
-                kind: ArtifactKind::Tree,
-                filename,
-                dependencies,
-                dependency_directories,
-            }
-        };
-        self.semantic_roots
-            .insert(format!("rust-unit:{}", effect.unit_id.0), vec![product.reference.clone()]);
-        self.products.insert(effect.unit_id.0.clone(), product.clone());
-        Ok(product)
+        payload.arguments.extend([literal("-o"), output("product", &filename)]);
+        self.steps.push(RecipeStep {
+            id: step_id.clone(),
+            inputs: payload.inputs,
+            outputs: BTreeMap::from([
+                ("product".into(), self.bound(ArtifactKind::Tree)),
+                ("stdout".into(), self.bound(ArtifactKind::Text)),
+                ("stderr".into(), self.bound(ArtifactKind::Text)),
+            ]),
+            operation: RecipeOperation::Exec {
+                command_state: None,
+                executable_input: "rustc".into(),
+                invocation_input: None,
+                merge_stderr: false,
+                arguments: payload.arguments,
+                environment: payload.environment,
+                runtime_mounts: self.runtime_mounts()?,
+                cwd_input: Some("mantle-source".into()),
+                cwd_output: None,
+                stdin_input: None,
+                output_seeds: BTreeMap::new(),
+                guard: None,
+                exit_policy: RecipeExitPolicy::Exact { code: 0 },
+            },
+        });
+        Ok(UnitProduct {
+            reference: self.produced(&step_id, "product"),
+            member: filename.clone(),
+            kind: ArtifactKind::Tree,
+            filename,
+            dependencies: payload.dependencies,
+            dependency_directories: payload.dependency_directories,
+        })
     }
+}
+
+pub(super) struct CompileUnitExtras {
+    pub(super) tree_inputs: BTreeMap<String, ArtifactRef>,
+    pub(super) arguments: Vec<RecipeWord>,
+    pub(super) environment: BTreeMap<String, RecipeWord>,
+}
+
+struct UnitCompilePayload {
+    is_linking: bool,
+    inputs: BTreeMap<String, ArtifactRef>,
+    arguments: Vec<RecipeWord>,
+    environment: BTreeMap<String, RecipeWord>,
+    dependencies: BTreeMap<String, ArtifactRef>,
+    dependency_directories: BTreeSet<String>,
+    readonly_trees: BTreeSet<String>,
 }
 
 impl Stage<'_> {
@@ -780,6 +863,32 @@ impl Stage<'_> {
     }
 
     pub fn finish(mut self, topology: &CargoFreeUnitTopology) -> Result<SourceRecipe, RunError> {
+        let binary = self.verify_and_select_mantle_binary(topology)?;
+        let smoke = self.append_mantle_smoke_step(&binary)?;
+        let host = crate::source_built_rust_programs::source_route(self.request.source_roots)?.host_triple;
+        let stage_inputs = self.compiler_inputs()?;
+        let mut program = self.take_program();
+        let steps = std::mem::take(&mut program.steps);
+        for step in steps {
+            self.finalize_stage_step(&mut program, step, &stage_inputs, &host)?;
+        }
+        self.steps = program.steps;
+        Ok(SourceRecipe {
+            schema: crate::source_built_recipe::SCHEMA.into(),
+            stage_id: self.id.clone(),
+            preparation: RecipePreparation {
+                tool: "mantle-source-author".into(),
+                provenance: "source-only Cargo-free topology and original generator phases".into(),
+            },
+            steps: self.steps,
+            roots: execution_roots(&self.semantic_roots, &binary, &smoke),
+            timeout_groups: program.timeout_groups,
+            exports: BTreeMap::from([(self.id, binary), ("mantle-smoke".into(), smoke)]),
+            semantic_roots: self.semantic_roots,
+        })
+    }
+
+    fn verify_and_select_mantle_binary(&self, topology: &CargoFreeUnitTopology) -> Result<ArtifactRef, RunError> {
         let expected = topology
             .effects
             .iter()
@@ -799,12 +908,15 @@ impl Stage<'_> {
         if main.len() != 1 {
             return Err(error("Cargo-free inventory needs one exact Mantle binary"));
         }
-        let binary = self
+        Ok(self
             .products
             .get(&main[0].unit_id.0)
             .ok_or_else(|| error("Mantle binary has no unit producer"))?
             .reference
-            .clone();
+            .clone())
+    }
+
+    fn append_mantle_smoke_step(&mut self, binary: &ArtifactRef) -> Result<ArtifactRef, RunError> {
         let smoke = self.produced("mantle-help", "stdout");
         self.steps.push(RecipeStep {
             id: "mantle-help".into(),
@@ -834,118 +946,115 @@ impl Stage<'_> {
                 exit_policy: RecipeExitPolicy::Exact { code: 0 },
             },
         });
-        let host = crate::source_built_rust_programs::source_route(self.request.source_roots)?.host_triple;
-        let stage_inputs = self.compiler_inputs()?;
-        let mut program = self.take_program();
-        let steps = std::mem::take(&mut program.steps);
-        for mut step in steps {
-            // Shared original environment words address stage-wide exact
-            // artifacts (for example the produced Rust provider). Bind every
-            // name the operation addresses from the stage inventory so a step
-            // only declares the artifacts its own words consume.
-            let referenced = crate::source_built_fixed_point_stagex_actions::referenced_input_names(&step)
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            for name in referenced {
-                if let std::collections::btree_map::Entry::Vacant(slot) = step.inputs.entry(name.clone())
-                    && let Some(reference) = stage_inputs.get(&name)
-                {
-                    slot.insert(reference.clone());
-                }
-            }
-            if let RecipeOperation::Exec {
-                environment,
-                runtime_mounts,
-                invocation_input,
-                ..
-            } = &mut step.operation
-            {
-                step.inputs.extend(self.runtime_bindings.clone());
-                for (path, alias) in &self.runtime_aliases {
-                    if let Some(previous) = runtime_mounts.insert(path.clone(), alias.clone())
-                        && previous != *alias
-                    {
-                        return Err(error("inconsistent original runtime mount"));
-                    }
-                }
-                if invocation_input.is_none() && !environment.contains_key("LD_LIBRARY_PATH") {
-                    let mut path = runtime_word("/mantle-rust-runtime", "");
-                    if step.inputs.contains_key("rust-provider") {
-                        for member in ["lib".to_owned(), format!("lib/rustlib/{host}/lib")] {
-                            path.parts.push(WordPart::Literal { text: ":".into() });
-                            path.parts.extend(input("rust-provider", &member).parts);
-                        }
-                    }
-                    environment.insert("LD_LIBRARY_PATH".into(), path);
-                }
-                for (key, word) in environment.iter_mut().filter(|(key, _)| key.starts_with("CARGO_PKG_")) {
-                    program.steps.extend(metadata::lower_source_data(
-                        &self.id,
-                        &format!("{}-source-env-{key}", step.id),
-                        &mut step.inputs,
-                        std::slice::from_mut(word),
-                    )?);
-                }
-            }
-            let metadata = if let RecipeOperation::Exec { environment, .. } = &step.operation {
-                environment
-                    .get(metadata::COMPILE_ENVIRONMENT_VARIABLE)
-                    .or_else(|| environment.get(metadata::SCRIPT_ENVIRONMENT_VARIABLE))
-                    .map(|word| {
-                        let [WordPart::Input { name, path }] = word.parts.as_slice() else {
-                            return Err(error("actual metadata environment is not an exact typed input"));
-                        };
-                        if path != "compiler.env" {
-                            return Err(error("actual metadata environment names another member"));
-                        }
-                        step.inputs
-                            .get(name)
-                            .cloned()
-                            .ok_or_else(|| error("actual metadata environment binding is absent"))
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            if let Some(actual) = metadata {
-                let helper = self
-                    .metadata_helper
-                    .clone()
-                    .ok_or_else(|| error("actual metadata has no source-built invocation helper"))?;
-                let resolvers = self
-                    .metadata_resolvers
-                    .get(&actual)
-                    .ok_or_else(|| error("actual metadata has no original source resolver policy"))?;
-                metadata::append_metadata_invocation(&mut program, &mut step, helper, actual, resolvers)?;
-            }
-            let used = crate::source_built_fixed_point_stagex_actions::used_inputs(&step);
-            let unused = step
-                .inputs
-                .iter()
-                .filter(|(_, reference)| !used.contains(reference))
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            for name in unused {
-                step.inputs.remove(&name);
-            }
-            program.steps.push(step);
-        }
-        self.steps = program.steps;
-        Ok(SourceRecipe {
-            schema: crate::source_built_recipe::SCHEMA.into(),
-            stage_id: self.id.clone(),
-            preparation: RecipePreparation {
-                tool: "mantle-source-author".into(),
-                provenance: "source-only Cargo-free topology and original generator phases".into(),
-            },
-            steps: self.steps,
-            roots: execution_roots(&self.semantic_roots, &binary, &smoke),
-            timeout_groups: program.timeout_groups,
-            exports: BTreeMap::from([(self.id, binary), ("mantle-smoke".into(), smoke)]),
-            semantic_roots: self.semantic_roots,
-        })
+        Ok(smoke)
     }
+
+    fn finalize_stage_step(
+        &self,
+        program: &mut SourceRecipe,
+        mut step: RecipeStep,
+        stage_inputs: &BTreeMap<String, ArtifactRef>,
+        host: &str,
+    ) -> Result<(), RunError> {
+        let referenced = crate::source_built_fixed_point_stagex_actions::referenced_input_names(&step)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for name in referenced {
+            if let std::collections::btree_map::Entry::Vacant(slot) = step.inputs.entry(name.clone())
+                && let Some(reference) = stage_inputs.get(&name)
+            {
+                slot.insert(reference.clone());
+            }
+        }
+        self.rewrite_exec_runtime_and_env(program, &mut step, host)?;
+        if let Some(actual) = extract_step_metadata_ref(&step)? {
+            let helper = self
+                .metadata_helper
+                .clone()
+                .ok_or_else(|| error("actual metadata has no source-built invocation helper"))?;
+            let resolvers = self
+                .metadata_resolvers
+                .get(&actual)
+                .ok_or_else(|| error("actual metadata has no original source resolver policy"))?;
+            metadata::append_metadata_invocation(program, &mut step, helper, actual, resolvers)?;
+        }
+        let used = crate::source_built_fixed_point_stagex_actions::used_inputs(&step);
+        let unused = step
+            .inputs
+            .iter()
+            .filter(|(_, reference)| !used.contains(reference))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in unused {
+            step.inputs.remove(&name);
+        }
+        program.steps.push(step);
+        Ok(())
+    }
+
+    fn rewrite_exec_runtime_and_env(
+        &self,
+        program: &mut SourceRecipe,
+        step: &mut RecipeStep,
+        host: &str,
+    ) -> Result<(), RunError> {
+        let RecipeOperation::Exec {
+            environment,
+            runtime_mounts,
+            invocation_input,
+            ..
+        } = &mut step.operation
+        else {
+            return Ok(());
+        };
+        step.inputs.extend(self.runtime_bindings.clone());
+        for (path, alias) in &self.runtime_aliases {
+            if let Some(previous) = runtime_mounts.insert(path.clone(), alias.clone())
+                && previous != *alias
+            {
+                return Err(error("inconsistent original runtime mount"));
+            }
+        }
+        if invocation_input.is_none() && !environment.contains_key("LD_LIBRARY_PATH") {
+            let mut path = runtime_word("/mantle-rust-runtime", "");
+            if step.inputs.contains_key("rust-provider") {
+                for member in ["lib".to_owned(), format!("lib/rustlib/{host}/lib")] {
+                    path.parts.push(WordPart::Literal { text: ":".into() });
+                    path.parts.extend(input("rust-provider", &member).parts);
+                }
+            }
+            environment.insert("LD_LIBRARY_PATH".into(), path);
+        }
+        for (key, word) in environment.iter_mut().filter(|(key, _)| key.starts_with("CARGO_PKG_")) {
+            program.steps.extend(metadata::lower_source_data(
+                &self.id,
+                &format!("{}-source-env-{key}", step.id),
+                &mut step.inputs,
+                std::slice::from_mut(word),
+            )?);
+        }
+        Ok(())
+    }
+}
+
+fn extract_step_metadata_ref(step: &RecipeStep) -> Result<Option<ArtifactRef>, RunError> {
+    let RecipeOperation::Exec { environment, .. } = &step.operation else {
+        return Ok(None);
+    };
+    environment
+        .get(metadata::COMPILE_ENVIRONMENT_VARIABLE)
+        .or_else(|| environment.get(metadata::SCRIPT_ENVIRONMENT_VARIABLE))
+        .map(|word| {
+            let [WordPart::Input { name, path }] = word.parts.as_slice() else {
+                return Err(error("actual metadata environment is not an exact typed input"));
+            };
+            if path != "compiler.env" {
+                return Err(error("actual metadata environment names another member"));
+            }
+            step.inputs.get(name).cloned().ok_or_else(|| error("actual metadata environment binding is absent"))
+        })
+        .transpose()
 }
 
 #[cfg(test)]

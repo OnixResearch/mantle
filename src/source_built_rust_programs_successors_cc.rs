@@ -1,30 +1,30 @@
 //! Source transformations shared with the direct native continuation ABI.
 //! The canonical overlay descriptors own cc option/tool/source selection.
-use std::fmt::Write;
-
 use crate::source_built_fixed_point::SourceAuthorityRole;
 use crate::source_built_mantle_programs::native;
 use crate::source_built_recipe::ArtifactRef;
 
 pub(super) fn source() -> String {
-    let overlays = native::cc_library_overlays(
+    let Ok(overlays) = native::cc_library_overlays(
         &ArtifactRef::Source {
             role: SourceAuthorityRole::RustSourceArchiveSet,
             path: String::new(),
         },
         "cc",
-    )
-    .expect("static source-relative cc overlay paths");
+    ) else {
+        return String::from("compile_error!(\"static source-relative cc overlay paths\");\n");
+    };
     let process = super::process_source();
     let mut descriptors = String::from("const CC_OVERLAYS: &[(&str, &[(&str, &str)], &[&str])] = &[\n");
     for overlay in overlays {
-        let member = overlay.compiler_path.strip_prefix("cc/").expect("cc compiler package prefix");
-        write!(&mut descriptors, "({member:?}, &{:?}, &[", overlay.replacements).expect("writing source string");
+        let Some(member) = overlay.compiler_path.strip_prefix("cc/") else {
+            return String::from("compile_error!(\"missing cc compiler package prefix\");\n");
+        };
+        descriptors.push_str(&format!("({member:?}, &{:?}, &[", overlay.replacements));
         for addition in overlay.append {
             // The successor's instrumented std::process owns child requests;
             // retain the shared random boundary but not native replay dispatch.
-            write!(&mut descriptors, "{:?},", addition.replace(native::CC_PROCESS_SOURCE, &process))
-                .expect("writing source string");
+            descriptors.push_str(&format!("{:?},", addition.replace(native::CC_PROCESS_SOURCE, &process)));
         }
         descriptors.push_str("]),\n");
     }

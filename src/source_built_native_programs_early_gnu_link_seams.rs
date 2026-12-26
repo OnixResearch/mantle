@@ -68,26 +68,60 @@ pub(crate) struct Gcc4LinkSeamExpansion {
     pub outcome: ArtifactRef,
 }
 
+fn ensure_helper(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+) -> Result<ArtifactRef, RunError> {
+    const KEY: &str = "gcc4-link-seam";
+    const MEMBER: &str = "source-built/native/early-gnu-link-seams.c";
+    if let Some(reference) = program.phase_tools.get(KEY) {
+        return Ok(reference.clone());
+    }
+    let reference = c_helper(
+        request,
+        program,
+        MEMBER,
+        include_str!("source_built_native_programs_early_gnu_link_seams.c"),
+        "gcc4-link-seam-tool",
+    )?;
+    program.phase_tools.insert(KEY.into(), reference.clone());
+    Ok(reference)
+}
+
+fn append_outcome(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    id: &str,
+    is_guarded: bool,
+) -> ArtifactRef {
+    // An unguarded seam has no guarded-continuation authority to observe; its
+    // diagnostic stream remains the exact produced evidence for assertions.
+    if !is_guarded {
+        return produced(id, "stdout");
+    }
+    let observation = format!("{id}.observation");
+    program.steps.push(RecipeStep {
+        id: observation.clone(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::from([(
+            "outcome".into(),
+            bounded(ArtifactKind::Tree, request.request.proof.resource_bounds.disk_bytes_max),
+        )]),
+        operation: RecipeOperation::ObservePhase {
+            phase: id.to_string(),
+            output: "outcome".into(),
+            state: None,
+        },
+    });
+    produced(&observation, "outcome")
+}
+
 pub(crate) fn append_gcc4_link_seam(
     request: &NativeNodeRequest<'_, '_>,
     program: &mut NativeNodeProgram,
     invocation: Gcc4LinkSeamInvocation,
 ) -> Result<Gcc4LinkSeamExpansion, RunError> {
-    const KEY: &str = "gcc4-link-seam";
-    const MEMBER: &str = "source-built/native/early-gnu-link-seams.c";
-    let helper = if let Some(reference) = program.phase_tools.get(KEY) {
-        reference.clone()
-    } else {
-        let reference = c_helper(
-            request,
-            program,
-            MEMBER,
-            include_str!("source_built_native_programs_early_gnu_link_seams.c"),
-            "gcc4-link-seam-tool",
-        )?;
-        program.phase_tools.insert(KEY.into(), reference.clone());
-        reference
-    };
+    let helper = ensure_helper(request, program)?;
     if !matches!(invocation.query, ArtifactRef::Produced { .. }) {
         return Err(error("GCC4 seam query must come from its actual original source phase"));
     }
@@ -96,7 +130,7 @@ pub(crate) fn append_gcc4_link_seam(
     {
         return Err(error("reserved GCC4 source seam input"));
     }
-    let guarded = invocation.guard.is_some();
+    let is_guarded = invocation.guard.is_some();
     let id = invocation.id;
     let outputs = BTreeMap::from([
         ("result".into(), bounded(ArtifactKind::Text, FILE_MAX)),
@@ -138,27 +172,7 @@ pub(crate) fn append_gcc4_link_seam(
             command_state: None,
         },
     });
-    // An unguarded seam has no guarded-continuation authority to observe; its
-    // diagnostic stream remains the exact produced evidence for assertions.
-    let outcome = if guarded {
-        let observation = format!("{id}.observation");
-        program.steps.push(RecipeStep {
-            id: observation.clone(),
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::from([(
-                "outcome".into(),
-                bounded(ArtifactKind::Tree, request.request.proof.resource_bounds.disk_bytes_max),
-            )]),
-            operation: RecipeOperation::ObservePhase {
-                phase: id.clone(),
-                output: "outcome".into(),
-                state: None,
-            },
-        });
-        produced(&observation, "outcome")
-    } else {
-        produced(&id, "stdout")
-    };
+    let outcome = append_outcome(request, program, &id, is_guarded);
     Ok(Gcc4LinkSeamExpansion {
         query: produced(&id, "result"),
         outcome,

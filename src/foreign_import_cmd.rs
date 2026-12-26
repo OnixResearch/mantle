@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use crunch_build::ExecutionProfile;
-use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -84,15 +83,7 @@ const PRODUCER_ARTIFACTS_EFFECT: &str = "foreign-producer-artifacts";
 const REALIZATION_LOCKS_EFFECT: &str = "foreign-realization-locks";
 /// Route-v2 realize publishes the receipt write-once into this built-root index.
 const REALIZATION_BUILT_ROOT_INDEX_EFFECT: &str = "foreign-realization-built-root-index";
-
-/// The effect-relevant fields of an executable plan, read before the effect plan is sized.
-#[derive(Deserialize)]
-struct RealizationEffectPlanHint {
-    #[serde(default)]
-    realization_route: Option<String>,
-    #[serde(default)]
-    roots: Vec<serde::de::IgnoredAny>,
-}
+const MAX_BACKEND_EVAL_ARGS: usize = 64;
 const PRODUCE_ATERM_COMMAND: &str = "produce-aterm";
 const PRODUCE_BACKEND_COMMAND: &str = "produce-backend";
 const ACCEPTED_VERDICT: &str = "accepted";
@@ -713,11 +704,17 @@ fn foreign_effect_outputs(
 /// Bound the v2-only realize state writes by the plan's selected root count.
 fn realization_effect_bounds(plan_path: &Path) -> Option<u32> {
     let bytes = fs::read(plan_path).ok()?;
-    let hint: RealizationEffectPlanHint = serde_json::from_slice(&bytes).ok()?;
-    if hint.realization_route.as_deref() != Some(crate::foreign_executable_plan::CACHE_INPUTS_BUILD_OR_REUSE_ROUTE) {
+    let hint: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let object = hint.as_object()?;
+    let route = object.get("realization_route")?.as_str()?;
+    if route != crate::foreign_executable_plan::CACHE_INPUTS_BUILD_OR_REUSE_ROUTE {
         return None;
     }
-    let root_count = u32::try_from(hint.roots.len()).ok()?;
+    let root_len = match object.get("roots") {
+        None => 0,
+        Some(value) => value.as_array()?.len(),
+    };
+    let root_count = u32::try_from(root_len).ok()?;
     Some(root_count.max(1))
 }
 
@@ -826,18 +823,35 @@ fn foreign_skipped_write(id: &str) -> mantle_application_contract::Observation {
     }
 }
 
+struct ForeignEffectsSummary<'a> {
+    is_read_ok: bool,
+    read_calls: u32,
+    store_ok: Option<(Option<&'a Path>, bool)>,
+    written: &'a [(&'a str, &'a Path)],
+    is_rejected: bool,
+}
+
+struct ForeignReportEmission<'a> {
+    is_json: bool,
+    is_read_ok: bool,
+    read_calls: u32,
+    written: &'a [(&'a str, &'a Path)],
+}
+
 fn foreign_finish_effects(
     plan: &mantle_application_contract::EffectPlan,
-    read_ok: bool,
-    read_calls: u32,
-    store_ok: Option<(Option<&Path>, bool)>,
-    written: &[(&str, &Path)],
-    rejected: bool,
+    summary: ForeignEffectsSummary<'_>,
 ) -> Result<(), RunError> {
     use mantle_application_contract::EffectKind;
     let mut observations = Vec::with_capacity(plan.effects.len());
-    observations.push(foreign_observation("foreign-input-read", EffectKind::ReadFiles, None, read_ok, read_calls));
-    if let Some((state_dir, success)) = store_ok {
+    observations.push(foreign_observation(
+        "foreign-input-read",
+        EffectKind::ReadFiles,
+        None,
+        summary.is_read_ok,
+        summary.read_calls,
+    ));
+    if let Some((state_dir, success)) = summary.store_ok {
         observations.push(foreign_observation("foreign-store-access", EffectKind::StoreAccess, state_dir, success, 1));
     } else if plan.effects.iter().any(|effect| effect.kind == EffectKind::StoreAccess) {
         observations.push(mantle_application_contract::Observation {
@@ -851,31 +865,34 @@ fn foreign_finish_effects(
     }
     for effect in plan.effects.iter().filter(|effect| effect.kind == EffectKind::WriteFiles) {
         let id = effect.effect_id.0.as_str();
-        if let Some((_, path)) = written.iter().find(|(observed_id, _)| *observed_id == id) {
+        if let Some((_, path)) = summary.written.iter().find(|(observed_id, _)| *observed_id == id) {
             observations.push(foreign_observation(id, EffectKind::WriteFiles, Some(path), true, 1));
         } else {
             observations.push(foreign_skipped_write(id));
         }
     }
-    let expected_failure = !read_ok
-        || (rejected
-            && (store_ok.is_some_and(|(_, success)| !success)
+    let is_expected_failure = !summary.is_read_ok
+        || (summary.is_rejected
+            && (summary.store_ok.is_some_and(|(_, success)| !success)
                 || observations
                     .iter()
                     .any(|observed| observed.status == mantle_application_contract::ObservationStatus::Skipped)));
-    classify_foreign_observations(plan, &observations, expected_failure)
+    classify_foreign_observations(plan, &observations, is_expected_failure)
 }
 
 fn emit_foreign_report(
     plan: &mantle_application_contract::EffectPlan,
     report: ForeignImportCliReport,
-    json: bool,
-    read_ok: bool,
-    read_calls: u32,
-    written: &[(&str, &Path)],
+    emission: ForeignReportEmission<'_>,
 ) -> Result<(), RunError> {
-    foreign_finish_effects(plan, read_ok, read_calls, None, written, !report.accepted)?;
-    emit_report(report, json)
+    foreign_finish_effects(plan, ForeignEffectsSummary {
+        is_read_ok: emission.is_read_ok,
+        read_calls: emission.read_calls,
+        store_ok: None,
+        written: emission.written,
+        is_rejected: !report.accepted,
+    })?;
+    emit_report(report, emission.is_json)
 }
 /// Effects of the five application operations are mediated by this host port.
 trait ForeignEffectPort {
@@ -884,12 +901,12 @@ trait ForeignEffectPort {
     fn read<T: DeserializeOwned>(
         &self,
         request: JsonReadRequest<'_>,
-    ) -> Result<Result<T, ForeignImportCliReport>, RunError>;
+    ) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError>;
     fn read_with_limit<T: DeserializeOwned>(
         &self,
         request: JsonReadRequest<'_>,
         max_bytes: u64,
-    ) -> Result<Result<T, ForeignImportCliReport>, RunError>;
+    ) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError>;
     fn publish<T: Serialize>(&self, path: &Path, value: &T, artifact: &str) -> Result<(), RunError>;
     fn verify_written<T: DeserializeOwned + PartialEq>(
         &self,
@@ -972,7 +989,7 @@ impl ForeignEffectPort for ForeignHostPort {
     fn read<T: DeserializeOwned>(
         &self,
         request: JsonReadRequest<'_>,
-    ) -> Result<Result<T, ForeignImportCliReport>, RunError> {
+    ) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError> {
         self.admit_reads(1)?;
         read_json(request)
     }
@@ -980,7 +997,7 @@ impl ForeignEffectPort for ForeignHostPort {
         &self,
         request: JsonReadRequest<'_>,
         max_bytes: u64,
-    ) -> Result<Result<T, ForeignImportCliReport>, RunError> {
+    ) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError> {
         self.admit_reads(1)?;
         read_json_with_limit(request, max_bytes)
     }
@@ -1050,10 +1067,10 @@ impl ForeignEffectPort for ForeignHostPort {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| crate::signing_key::default_signing_key_path(state_dir));
         self.admit_reads(1)?;
-        let existed = key_path.exists();
+        let has_existing_key = key_path.exists();
         self.admit_reads(1)?;
         let keypair = crate::signing_key::load_or_generate_signing_keypair(explicit_path, state_dir, emit_human)?;
-        if !existed {
+        if !has_existing_key {
             self.admit_reads(1)?;
             let (observed, _) = crate::signing_key::load_existing_signing_keypair(Some(&key_path), state_dir)?;
             if observed.verifying_key != keypair.verifying_key {
@@ -1106,294 +1123,522 @@ pub(crate) fn cmd_foreign_import(
     cmd_foreign_import_with_observation(action, context, |_| Ok(()))
 }
 
+struct ForeignValidateRequest<'a> {
+    graph_path: &'a Path,
+    index_path: Option<&'a Path>,
+    policy_path: &'a Path,
+    receipt_path: Option<&'a Path>,
+    is_json: bool,
+}
+
+fn resolve_foreign_read_limit(effect_plan: &mantle_application_contract::EffectPlan) -> u32 {
+    effect_plan
+        .effects
+        .iter()
+        .find(|effect| effect.effect_id.0 == "foreign-input-read")
+        .and_then(|effect| {
+            if let mantle_application_contract::EffectMeasure::Calls(count) = effect.limit {
+                Some(count)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1)
+}
+
 /// Observe the persisted realization before either CLI branch reports it.
 pub(crate) fn cmd_foreign_import_with_observation(
     action: ForeignImportAction,
     context: ForeignImportContext<'_>,
     on_realize: impl FnOnce(&crate::foreign_realization_receipt::ForeignRealizationReceiptAny) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
-    let json = context.json;
-    let effect_plan = foreign_effect_plan(&action, &context)?;
-    let read_limit = effect_plan
-        .as_ref()
-        .and_then(|plan| {
-            plan.effects.iter().find(|effect| effect.effect_id.0 == "foreign-input-read").and_then(|effect| {
-                if let mantle_application_contract::EffectMeasure::Calls(count) = effect.limit {
-                    Some(count)
-                } else {
-                    None
-                }
-            })
-        })
-        .unwrap_or(1);
+    let is_json = context.json;
+    let effect_plan = foreign_effect_plan(&action, &context)?
+        .ok_or_else(|| RunError::Internal("foreign import effect plan is missing".to_string()))?;
     let port = ForeignHostPort {
         read_calls: Cell::new(0),
-        read_limit,
+        read_limit: resolve_foreign_read_limit(&effect_plan),
     };
     match action {
-        ForeignImportAction::Validate {
-            graph,
-            package_index,
-            policy,
-            receipt,
-        } => run_validate(
-            &graph,
-            package_index.as_deref(),
-            &policy,
-            receipt.as_deref(),
-            json,
-            effect_plan.as_ref().expect("foreign validate effect plan"),
-            &port,
-        ),
-        ForeignImportAction::Plan {
-            graph,
-            package_index,
-            policy,
-            package,
-            system,
-            execution_profile,
-            realization_route,
-            plan_out,
-            receipt_out,
-        } => run_plan(
-            ForeignPlanRequest {
-                graph_path: &graph,
-                index_path: &package_index,
-                policy_path: &policy,
-                package: &package,
-                system: &system,
-                execution_profile_path: execution_profile.as_deref(),
-                realization_route: realization_route.as_deref(),
-                plan_out: plan_out.as_deref(),
-                receipt_out: receipt_out.as_deref(),
-                json,
-            },
-            effect_plan.as_ref().expect("foreign plan effect plan"),
-            &port,
-        ),
-        ForeignImportAction::PrepareSources {
-            plan,
-            sources,
-            nario_v2,
-            nario_trust_unsigned,
-            nario_trusted_public_keys,
-            nario_evidence_out,
-            out,
-        } => run_prepare_sources(
-            &plan,
-            &sources,
-            &nario_v2,
-            nario_trust_unsigned,
-            &nario_trusted_public_keys,
-            nario_evidence_out.as_deref(),
-            &out,
-            context.backend,
-            json,
-            effect_plan.as_ref().expect("foreign source effect plan"),
-            &port,
-        ),
-        ForeignImportAction::Realize {
-            plan,
-            import_receipt,
-            source_bundle,
-            source_bundle_blake3,
-            execution_profiles,
-            cache_closure_policy,
-            roots,
-            receipt_out,
+        ForeignImportAction::Validate { .. } => dispatch_validate_action(action, is_json, &effect_plan, &port),
+        ForeignImportAction::Plan { .. } => dispatch_plan_action(action, is_json, &effect_plan, &port),
+        ForeignImportAction::PrepareSources { .. } => {
+            dispatch_prepare_sources_action(action, &context, &effect_plan, &port)
+        }
+        ForeignImportAction::Realize { .. } => {
+            dispatch_realize_action(action, &context, &effect_plan, &port, on_realize)
+        }
+        ForeignImportAction::Audit { .. } => dispatch_audit_action(action, &context, &effect_plan, &port),
+        ForeignImportAction::ProduceAterm { .. } => dispatch_produce_aterm_action(action, is_json, &effect_plan),
+        ForeignImportAction::ProduceBackend { .. } => dispatch_produce_backend_action(action, is_json, &effect_plan),
+        ForeignImportAction::ProduceNix { .. } => dispatch_produce_nix_action(action, is_json, &effect_plan),
+    }
+}
+
+fn dispatch_validate_action(
+    action: ForeignImportAction,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let ForeignImportAction::Validate {
+        graph,
+        package_index,
+        policy,
+        receipt,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign validate action".to_string()));
+    };
+    run_validate(
+        ForeignValidateRequest {
+            graph_path: &graph,
+            index_path: package_index.as_deref(),
+            policy_path: &policy,
+            receipt_path: receipt.as_deref(),
+            is_json,
+        },
+        effect_plan,
+        port,
+    )
+}
+
+fn dispatch_plan_action(
+    action: ForeignImportAction,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let ForeignImportAction::Plan {
+        graph,
+        package_index,
+        policy,
+        package,
+        system,
+        execution_profile,
+        realization_route,
+        plan_out,
+        receipt_out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign plan action".to_string()));
+    };
+    run_plan(
+        ForeignPlanRequest {
+            graph_path: &graph,
+            index_path: &package_index,
+            policy_path: &policy,
+            package: &package,
+            system: &system,
+            execution_profile_path: execution_profile.as_deref(),
+            realization_route: realization_route.as_deref(),
+            plan_out: plan_out.as_deref(),
+            receipt_out: receipt_out.as_deref(),
+            json: is_json,
+        },
+        effect_plan,
+        port,
+    )
+}
+
+fn dispatch_prepare_sources_action(
+    action: ForeignImportAction,
+    context: &ForeignImportContext<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let ForeignImportAction::PrepareSources {
+        plan,
+        sources,
+        nario_v2,
+        nario_trust_unsigned,
+        nario_trusted_public_keys,
+        nario_evidence_out,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign prepare-sources action".to_string()));
+    };
+    run_prepare_sources(
+        ForeignPrepareSourcesRequest {
+            plan_path: &plan,
+            source_specs: &sources,
+            nario_paths: &nario_v2,
+            is_nario_trust_unsigned: nario_trust_unsigned,
+            nario_trusted_public_keys: &nario_trusted_public_keys,
+            nario_evidence_out: nario_evidence_out.as_deref(),
+            output_path: &out,
+            backend: context.backend,
+            is_json: context.json,
+        },
+        effect_plan,
+        port,
+    )
+}
+
+fn dispatch_realize_action(
+    action: ForeignImportAction,
+    context: &ForeignImportContext<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+    on_realize: impl FnOnce(&crate::foreign_realization_receipt::ForeignRealizationReceiptAny) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    let ForeignImportAction::Realize {
+        plan,
+        import_receipt,
+        source_bundle,
+        source_bundle_blake3,
+        execution_profiles,
+        cache_closure_policy,
+        roots,
+        receipt_out,
+        jobs,
+        build_cores,
+        substitute,
+        no_substitute,
+        offline,
+        remote,
+        signing_key,
+        trusted_builder_public_keys,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign realize action".to_string()));
+    };
+    run_realize(
+        ForeignRealizeCommandRequest {
+            plan_path: &plan,
+            import_receipt_path: &import_receipt,
+            source_bundle_path: &source_bundle,
+            source_bundle_blake3: &source_bundle_blake3,
+            execution_profile_paths: &execution_profiles,
+            cache_closure_policy_path: cache_closure_policy.as_deref(),
+            selected_roots: &roots,
+            receipt_out: &receipt_out,
             jobs,
             build_cores,
             substitute,
             no_substitute,
             offline,
             remote,
-            signing_key,
-            trusted_builder_public_keys,
-        } => run_realize(
-            ForeignRealizeCommandRequest {
-                plan_path: &plan,
-                import_receipt_path: &import_receipt,
-                source_bundle_path: &source_bundle,
-                source_bundle_blake3: &source_bundle_blake3,
-                execution_profile_paths: &execution_profiles,
-                cache_closure_policy_path: cache_closure_policy.as_deref(),
-                selected_roots: &roots,
-                receipt_out: &receipt_out,
-                jobs,
-                build_cores,
-                substitute,
-                no_substitute,
-                offline,
-                remote,
-                signing_key_path: signing_key.as_deref(),
-                trusted_builder_public_keys: &trusted_builder_public_keys,
-            },
-            &context,
-            effect_plan.as_ref().expect("foreign realize effect plan"),
-            &port,
-            on_realize,
-        ),
-        ForeignImportAction::Audit {
-            plan,
-            realization_receipt,
-            policy,
-            roots,
-            out,
-            signing_key,
-        } => run_audit(
-            ForeignAuditCommandRequest {
-                plan_path: &plan,
-                realization_receipt_path: &realization_receipt,
-                policy_path: &policy,
-                selected_roots: &roots,
-                output_path: &out,
-                signing_key_path: signing_key.as_deref(),
-            },
-            &context,
-            effect_plan.as_ref().expect("foreign audit effect plan"),
-            &port,
-        ),
-        ForeignImportAction::ProduceAterm {
-            source_prefix,
-            drv_files,
-            drv_dir,
-            root_derivation,
-            producer_kind,
-            package,
-            system,
-            producer_identity,
-            producer_revision,
-            cache_urls,
-            cache_trust_scope,
-            unsupported_metadata_classes,
-            out_dir,
-        } => run_produce_aterm(
-            AtermProducerRequest {
-                source_prefix: &source_prefix,
-                drv_file_specs: &drv_files,
-                drv_dir: drv_dir.as_deref(),
-                root_derivation: &root_derivation,
-                producer_kind: &producer_kind,
-                package: &package,
-                system: &system,
-                producer_identity: &producer_identity,
-                producer_revision: &producer_revision,
-                cache_urls: &cache_urls,
-                cache_trust_scope: &cache_trust_scope,
-                unsupported_metadata_classes: &unsupported_metadata_classes,
-                out_dir: &out_dir,
-                json,
-            },
-            effect_plan.as_ref().expect("foreign producer effect plan"),
-        ),
-        ForeignImportAction::ProduceBackend {
-            backend,
-            backend_binary,
-            backend_version,
-            file,
-            expr,
-            attribute,
-            eval_args,
-            package,
-            system,
-            work_dir,
+            signing_key_path: signing_key.as_deref(),
+            trusted_builder_public_keys: &trusted_builder_public_keys,
+        },
+        context,
+        effect_plan,
+        port,
+        on_realize,
+    )
+}
+
+fn dispatch_audit_action(
+    action: ForeignImportAction,
+    context: &ForeignImportContext<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let ForeignImportAction::Audit {
+        plan,
+        realization_receipt,
+        policy,
+        roots,
+        out,
+        signing_key,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign audit action".to_string()));
+    };
+    run_audit(
+        ForeignAuditCommandRequest {
+            plan_path: &plan,
+            realization_receipt_path: &realization_receipt,
+            policy_path: &policy,
+            selected_roots: &roots,
+            output_path: &out,
+            signing_key_path: signing_key.as_deref(),
+        },
+        context,
+        effect_plan,
+        port,
+    )
+}
+
+fn dispatch_produce_aterm_action(
+    action: ForeignImportAction,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+) -> Result<(), RunError> {
+    let ForeignImportAction::ProduceAterm {
+        source_prefix,
+        drv_files,
+        drv_dir,
+        root_derivation,
+        producer_kind,
+        package,
+        system,
+        producer_identity,
+        producer_revision,
+        cache_urls,
+        cache_trust_scope,
+        unsupported_metadata_classes,
+        out_dir,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign produce-aterm action".to_string()));
+    };
+    run_produce_aterm(
+        AtermProducerRequest {
+            source_prefix: &source_prefix,
+            drv_file_specs: &drv_files,
+            drv_dir: drv_dir.as_deref(),
+            root_derivation: &root_derivation,
+            producer_kind: &producer_kind,
+            package: &package,
+            system: &system,
+            producer_identity: &producer_identity,
+            producer_revision: &producer_revision,
+            cache_urls: &cache_urls,
+            cache_trust_scope: &cache_trust_scope,
+            unsupported_metadata_classes: &unsupported_metadata_classes,
+            out_dir: &out_dir,
+            json: is_json,
+        },
+        effect_plan,
+    )
+}
+
+fn dispatch_produce_backend_action(
+    action: ForeignImportAction,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+) -> Result<(), RunError> {
+    let ForeignImportAction::ProduceBackend {
+        backend,
+        backend_binary,
+        backend_version,
+        file,
+        expr,
+        attribute,
+        eval_args,
+        package,
+        system,
+        work_dir,
+        wall_time_ms_max,
+        memory_bytes_max,
+        output_bytes_max,
+        drv_file_count_max,
+        out_dir,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign produce-backend action".to_string()));
+    };
+    run_produce_backend(
+        BackendProducerCliRequest {
+            backend: &backend,
+            backend_binary: &backend_binary,
+            backend_version: &backend_version,
+            file: file.as_deref(),
+            expr: expr.as_deref(),
+            attribute: attribute.as_deref(),
+            eval_args: &eval_args,
+            package: &package,
+            system: &system,
+            work_dir: &work_dir,
             wall_time_ms_max,
             memory_bytes_max,
             output_bytes_max,
             drv_file_count_max,
-            out_dir,
-        } => run_produce_backend(
-            BackendProducerCliRequest {
-                backend: &backend,
-                backend_binary: &backend_binary,
-                backend_version: &backend_version,
-                file: file.as_deref(),
-                expr: expr.as_deref(),
-                attribute: attribute.as_deref(),
-                eval_args: &eval_args,
-                package: &package,
-                system: &system,
-                work_dir: &work_dir,
-                wall_time_ms_max,
-                memory_bytes_max,
-                output_bytes_max,
-                drv_file_count_max,
-                out_dir: &out_dir,
-                json,
-            },
-            effect_plan.as_ref().expect("foreign producer effect plan"),
-        ),
-        ForeignImportAction::ProduceNix {
-            derivation_json,
-            drv_files,
-            drv_dir,
-            root_derivation,
-            package,
-            system,
-            producer_identity,
-            producer_revision,
-            cache_urls,
-            cache_trust_scope,
-            unsupported_metadata_classes,
-            out_dir,
-        } => run_produce_nix(
-            NixProducerRequest {
-                derivation_json_path: derivation_json.as_deref(),
-                drv_file_specs: &drv_files,
-                drv_dir: drv_dir.as_deref(),
-                root_derivation: &root_derivation,
-                package: &package,
-                system: &system,
-                producer_identity: &producer_identity,
-                producer_revision: &producer_revision,
-                cache_urls: &cache_urls,
-                cache_trust_scope: &cache_trust_scope,
-                unsupported_metadata_classes: &unsupported_metadata_classes,
-                out_dir: &out_dir,
-                json,
-            },
-            effect_plan.as_ref().expect("foreign producer effect plan"),
-        ),
-    }
+            out_dir: &out_dir,
+            json: is_json,
+        },
+        effect_plan,
+    )
+}
+
+fn dispatch_produce_nix_action(
+    action: ForeignImportAction,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+) -> Result<(), RunError> {
+    let ForeignImportAction::ProduceNix {
+        derivation_json,
+        drv_files,
+        drv_dir,
+        root_derivation,
+        package,
+        system,
+        producer_identity,
+        producer_revision,
+        cache_urls,
+        cache_trust_scope,
+        unsupported_metadata_classes,
+        out_dir,
+    } = action
+    else {
+        return Err(RunError::Internal("expected foreign produce-nix action".to_string()));
+    };
+    run_produce_nix(
+        NixProducerRequest {
+            derivation_json_path: derivation_json.as_deref(),
+            drv_file_specs: &drv_files,
+            drv_dir: drv_dir.as_deref(),
+            root_derivation: &root_derivation,
+            package: &package,
+            system: &system,
+            producer_identity: &producer_identity,
+            producer_revision: &producer_revision,
+            cache_urls: &cache_urls,
+            cache_trust_scope: &cache_trust_scope,
+            unsupported_metadata_classes: &unsupported_metadata_classes,
+            out_dir: &out_dir,
+            json: is_json,
+        },
+        effect_plan,
+    )
 }
 
 fn run_validate(
-    graph_path: &Path,
-    index_path: Option<&Path>,
-    policy_path: &Path,
-    receipt_path: Option<&Path>,
-    json: bool,
+    request: ForeignValidateRequest<'_>,
     effect_plan: &mantle_application_contract::EffectPlan,
     port: &impl ForeignEffectPort,
 ) -> Result<(), RunError> {
     assert!(!VALIDATE_COMMAND.is_empty(), "foreign validation command identity must not be empty");
     assert!(!CLI_REPORT_SCHEMA.is_empty(), "foreign import report schema must not be empty");
+    let fail_emission = |calls| ForeignReportEmission {
+        is_json: request.is_json,
+        is_read_ok: false,
+        read_calls: calls,
+        written: &[],
+    };
     let graph = match port.read::<ForeignDerivationGraph>(JsonReadRequest {
-        path: graph_path,
+        path: request.graph_path,
         artifact: "graph",
         command: VALIDATE_COMMAND,
     })? {
         Ok(graph) => graph,
-        Err(report) => return emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]),
+        Err(report) => return emit_foreign_report(effect_plan, *report, fail_emission(port.read_calls())),
     };
-    let index = match read_optional_index(index_path, VALIDATE_COMMAND, port)? {
+    let index = match read_optional_index(request.index_path, VALIDATE_COMMAND, port)? {
         Ok(index) => index,
-        Err(report) => return emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]),
+        Err(report) => return emit_foreign_report(effect_plan, *report, fail_emission(port.read_calls())),
     };
     let policy = match port.read::<TranslationPolicy>(JsonReadRequest {
-        path: policy_path,
+        path: request.policy_path,
         artifact: "policy",
         command: VALIDATE_COMMAND,
     })? {
         Ok(policy) => policy,
-        Err(report) => return emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]),
+        Err(report) => return emit_foreign_report(effect_plan, *report, fail_emission(port.read_calls())),
     };
-    let receipt = match read_optional_receipt(receipt_path, VALIDATE_COMMAND, port)? {
+    let receipt = match read_optional_receipt(request.receipt_path, VALIDATE_COMMAND, port)? {
         Ok(receipt) => receipt,
-        Err(report) => return emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]),
+        Err(report) => return emit_foreign_report(effect_plan, *report, fail_emission(port.read_calls())),
     };
     let outcome = validate_inputs(graph, index, policy, receipt);
-    emit_foreign_report(effect_plan, outcome, json, true, port.read_calls(), &[])
+    emit_foreign_report(effect_plan, outcome, ForeignReportEmission {
+        is_json: request.is_json,
+        is_read_ok: true,
+        read_calls: port.read_calls(),
+        written: &[],
+    })
+}
+
+enum PlanReadOutcome {
+    ReadFailed(Box<ForeignImportCliReport>),
+    Planned(Box<ForeignImportCliReport>),
+}
+
+fn read_and_plan_foreign_inputs(
+    request: &ForeignPlanRequest<'_>,
+    port: &impl ForeignEffectPort,
+) -> Result<PlanReadOutcome, RunError> {
+    let graph = match port.read::<ForeignDerivationGraph>(JsonReadRequest {
+        path: request.graph_path,
+        artifact: "graph",
+        command: PLAN_COMMAND,
+    })? {
+        Ok(graph) => graph,
+        Err(report) => return Ok(PlanReadOutcome::ReadFailed(report)),
+    };
+    let index = match port.read::<PackageIndex>(JsonReadRequest {
+        path: request.index_path,
+        artifact: "package-index",
+        command: PLAN_COMMAND,
+    })? {
+        Ok(index) => index,
+        Err(report) => return Ok(PlanReadOutcome::ReadFailed(report)),
+    };
+    let policy = match port.read::<TranslationPolicy>(JsonReadRequest {
+        path: request.policy_path,
+        artifact: "policy",
+        command: PLAN_COMMAND,
+    })? {
+        Ok(policy) => policy,
+        Err(report) => return Ok(PlanReadOutcome::ReadFailed(report)),
+    };
+    let inputs = ForeignPlanInputs {
+        graph,
+        index,
+        package: request.package,
+        policy,
+        system: request.system,
+        realization_route: request.realization_route,
+    };
+    let outcome = if let Some(path) = request.execution_profile_path {
+        let execution_profile = match port.read::<ExecutionProfile>(JsonReadRequest {
+            path,
+            artifact: "execution-profile",
+            command: PLAN_COMMAND,
+        })? {
+            Ok(profile) => profile,
+            Err(report) => return Ok(PlanReadOutcome::ReadFailed(report)),
+        };
+        plan_inputs_with_profile(inputs, &execution_profile)
+    } else {
+        plan_inputs(inputs)
+    };
+    Ok(PlanReadOutcome::Planned(Box::new(outcome)))
+}
+
+fn publish_foreign_plan_outputs<'a>(
+    request: &ForeignPlanRequest<'a>,
+    outcome: &ForeignImportCliReport,
+    port: &impl ForeignEffectPort,
+) -> Result<Vec<(&'static str, &'a Path)>, RunError> {
+    let mut written = Vec::with_capacity(2);
+    if !outcome.accepted {
+        return Ok(written);
+    }
+    if let Some(path) = request.plan_out {
+        let plan = outcome
+            .plan
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("accepted foreign plan report has no plan".to_string()))?;
+        port.publish(path, plan, "foreign executable plan")?;
+    }
+    if let Some(path) = request.receipt_out {
+        let receipt = outcome
+            .receipt
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("accepted foreign plan report has no receipt".to_string()))?;
+        port.publish(path, receipt, "foreign import receipt")?;
+    }
+    if let Some(path) = request.plan_out {
+        let plan = outcome
+            .plan
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("accepted foreign plan report has no plan".to_string()))?;
+        port.verify_written(path, plan, "executable plan", PLAN_COMMAND)?;
+        written.push(("foreign-executable-plan", path));
+    }
+    if let Some(path) = request.receipt_out {
+        let receipt = outcome
+            .receipt
+            .as_ref()
+            .ok_or_else(|| RunError::Internal("accepted foreign plan report has no receipt".to_string()))?;
+        port.verify_written(path, receipt, "import receipt", PLAN_COMMAND)?;
+        written.push(("foreign-import-receipt", path));
+    }
+    Ok(written)
 }
 
 fn run_plan(
@@ -1403,96 +1648,27 @@ fn run_plan(
 ) -> Result<(), RunError> {
     assert!(!PLAN_COMMAND.is_empty(), "foreign plan command identity must not be empty");
     assert!(!CLI_REPORT_SCHEMA.is_empty(), "foreign plan report schema must not be empty");
-    let graph = match port.read::<ForeignDerivationGraph>(JsonReadRequest {
-        path: request.graph_path,
-        artifact: "graph",
-        command: PLAN_COMMAND,
-    })? {
-        Ok(graph) => graph,
-        Err(report) => return emit_foreign_report(effect_plan, report, request.json, false, port.read_calls(), &[]),
-    };
-    let index = match port.read::<PackageIndex>(JsonReadRequest {
-        path: request.index_path,
-        artifact: "package-index",
-        command: PLAN_COMMAND,
-    })? {
-        Ok(index) => index,
-        Err(report) => return emit_foreign_report(effect_plan, report, request.json, false, port.read_calls(), &[]),
-    };
-    let policy = match port.read::<TranslationPolicy>(JsonReadRequest {
-        path: request.policy_path,
-        artifact: "policy",
-        command: PLAN_COMMAND,
-    })? {
-        Ok(policy) => policy,
-        Err(report) => return emit_foreign_report(effect_plan, report, request.json, false, port.read_calls(), &[]),
-    };
-    let outcome = if let Some(path) = request.execution_profile_path {
-        let execution_profile = match port.read::<ExecutionProfile>(JsonReadRequest {
-            path,
-            artifact: "execution-profile",
-            command: PLAN_COMMAND,
-        })? {
-            Ok(profile) => profile,
-            Err(report) => {
-                return emit_foreign_report(effect_plan, report, request.json, false, port.read_calls(), &[]);
-            }
-        };
-        plan_inputs_with_profile(
-            graph,
-            index,
-            request.package,
-            policy,
-            request.system,
-            &execution_profile,
-            request.realization_route,
-        )
-    } else {
-        plan_inputs(graph, index, request.package, policy, request.system, request.realization_route)
+    let outcome = match read_and_plan_foreign_inputs(&request, port)? {
+        PlanReadOutcome::ReadFailed(report) => {
+            return emit_foreign_report(effect_plan, *report, ForeignReportEmission {
+                is_json: request.json,
+                is_read_ok: false,
+                read_calls: port.read_calls(),
+                written: &[],
+            });
+        }
+        PlanReadOutcome::Planned(outcome) => *outcome,
     };
     if request.plan_out.is_some() && request.plan_out == request.receipt_out {
         return Err(RunError::Internal("foreign plan and import receipt output paths must differ".to_string()));
     }
-    if outcome.accepted {
-        if let Some(path) = request.plan_out {
-            let plan = outcome
-                .plan
-                .as_ref()
-                .ok_or_else(|| RunError::Internal("accepted foreign plan report has no plan".to_string()))?;
-            port.publish(path, plan, "foreign executable plan")?;
-        }
-        if let Some(path) = request.receipt_out {
-            let receipt = outcome
-                .receipt
-                .as_ref()
-                .ok_or_else(|| RunError::Internal("accepted foreign plan report has no receipt".to_string()))?;
-            port.publish(path, receipt, "foreign import receipt")?;
-        }
-        if let Some(path) = request.plan_out {
-            let plan = outcome
-                .plan
-                .as_ref()
-                .ok_or_else(|| RunError::Internal("accepted foreign plan report has no plan".to_string()))?;
-            port.verify_written(path, plan, "executable plan", PLAN_COMMAND)?;
-        }
-        if let Some(path) = request.receipt_out {
-            let receipt = outcome
-                .receipt
-                .as_ref()
-                .ok_or_else(|| RunError::Internal("accepted foreign plan report has no receipt".to_string()))?;
-            port.verify_written(path, receipt, "import receipt", PLAN_COMMAND)?;
-        }
-    }
-    let mut written = Vec::with_capacity(2);
-    if outcome.accepted {
-        if let Some(path) = request.plan_out {
-            written.push(("foreign-executable-plan", path));
-        }
-        if let Some(path) = request.receipt_out {
-            written.push(("foreign-import-receipt", path));
-        }
-    }
-    emit_foreign_report(effect_plan, outcome, request.json, true, port.read_calls(), &written)
+    let written = publish_foreign_plan_outputs(&request, &outcome, port)?;
+    emit_foreign_report(effect_plan, outcome, ForeignReportEmission {
+        is_json: request.json,
+        is_read_ok: true,
+        read_calls: port.read_calls(),
+        written: &written,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1528,95 +1704,93 @@ struct NarioSourceProjectionEvidence {
     target_content_blake3: String,
 }
 
-fn run_prepare_sources(
-    plan_path: &Path,
-    source_specs: &[String],
-    nario_paths: &[PathBuf],
-    nario_trust_unsigned: bool,
-    nario_trusted_public_keys: &[String],
-    nario_evidence_out: Option<&Path>,
-    output_path: &Path,
+struct ForeignPrepareSourcesRequest<'a> {
+    plan_path: &'a Path,
+    source_specs: &'a [String],
+    nario_paths: &'a [PathBuf],
+    is_nario_trust_unsigned: bool,
+    nario_trusted_public_keys: &'a [String],
+    nario_evidence_out: Option<&'a Path>,
+    output_path: &'a Path,
     backend: crunch_store::StoreBackend,
-    json: bool,
-    effect_plan: &mantle_application_contract::EffectPlan,
+    is_json: bool,
+}
+
+struct PreparedSourceInputs {
+    bindings: Vec<ForeignSourcePathBinding>,
+    nario_evidence: Option<(PathBuf, NarioSourcePreparationEvidence)>,
+    _nario_staging: Option<tempfile::TempDir>,
+}
+
+fn prepare_source_bindings_and_nario(
+    plan: &ForeignExecutablePlan,
+    request: &ForeignPrepareSourcesRequest<'_>,
     port: &impl ForeignEffectPort,
-) -> Result<(), RunError> {
-    let plan = match port.read::<ForeignExecutablePlan>(JsonReadRequest {
-        path: plan_path,
-        artifact: "plan",
-        command: PREPARE_SOURCES_COMMAND,
-    })? {
-        Ok(plan) => plan,
-        Err(report) => return emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]),
-    };
-    crate::foreign_executable_plan::validate_foreign_executable_plan(&plan)
-        .map_err(|diagnostic| RunError::Internal(format!("foreign source plan is invalid: {}", diagnostic.class)))?;
-    let mut bindings = parse_source_bindings(source_specs)?;
-    let mut nario_evidence = None;
-    let _nario_staging = if nario_paths.is_empty() {
-        if nario_evidence_out.is_some() || nario_trust_unsigned || !nario_trusted_public_keys.is_empty() {
+) -> Result<PreparedSourceInputs, RunError> {
+    let mut bindings = parse_source_bindings(request.source_specs)?;
+    if request.nario_paths.is_empty() {
+        if request.nario_evidence_out.is_some()
+            || request.is_nario_trust_unsigned
+            || !request.nario_trusted_public_keys.is_empty()
+        {
             return Err(RunError::Internal("Nario trust or evidence options require --nario-v2".to_string()));
         }
-        None
-    } else {
-        let evidence_path = nario_evidence_out
-            .ok_or_else(|| RunError::Internal("--nario-evidence-out is required with --nario-v2".to_string()))?;
-        let (staging, mut projected, evidence) =
-            port.prepare_nario(&plan, nario_paths, nario_trust_unsigned, nario_trusted_public_keys, backend)?;
-        bindings.append(&mut projected);
-        nario_evidence = Some((evidence_path.to_path_buf(), evidence));
-        Some(staging)
-    };
-    let cache_hydrated_plan =
-        is_cache_only_foreign_plan(&plan) || crate::foreign_realization::is_cache_inputs_build_route_plan(&plan);
-    let manifest = if cache_hydrated_plan {
-        if !bindings.is_empty() {
-            return Err(RunError::Internal(
-                "cache-only foreign source preparation rejects builder source bindings".to_string(),
-            ));
-        }
-        plan_empty_source_bundle(&plan.target_store_prefix)?
-    } else {
-        port.plan_source_bundle(&plan.source_requirements, &bindings, &plan.target_store_prefix)?
-    };
-    let imported_archive_count = nario_evidence.as_ref().map_or(0, |(_, evidence)| evidence.archives.len());
-    if let Some((evidence_path, evidence)) = nario_evidence.as_mut() {
-        evidence.source_bundle_blake3 = manifest.manifest_blake3.clone();
-        for projection in &mut evidence.projections {
-            let record =
-                manifest.records.iter().find(|record| record.identity == projection.payload_id).ok_or_else(|| {
-                    RunError::Internal(format!(
-                        "Nario projection has no target source record for {}",
-                        projection.payload_id
-                    ))
-                })?;
-            projection.target_source_identity = record.identity.clone();
-            projection.target_content_blake3 = record.content_blake3.clone();
-        }
-        port.publish_nario(evidence_path, evidence)?;
+        return Ok(PreparedSourceInputs {
+            bindings,
+            nario_evidence: None,
+            _nario_staging: None,
+        });
     }
-    port.publish(output_path, &manifest, "foreign source bundle")?;
-    if let Some((evidence_path, evidence)) = nario_evidence.as_ref() {
-        port.verify_nario(evidence_path, evidence)?;
-    }
-    port.verify_written(output_path, &manifest, "source bundle", PREPARE_SOURCES_COMMAND)?;
-    let mut written = Vec::with_capacity(2);
-    if let Some(path) = nario_evidence_out {
-        written.push(("foreign-nario-evidence", path));
-    }
-    written.push(("foreign-source-bundle", output_path));
-    foreign_finish_effects(
-        effect_plan,
-        true,
-        port.read_calls(),
-        (!nario_paths.is_empty()).then_some((None, imported_archive_count == nario_paths.len())),
-        &written,
-        false,
+    let evidence_path = request
+        .nario_evidence_out
+        .ok_or_else(|| RunError::Internal("--nario-evidence-out is required with --nario-v2".to_string()))?;
+    let (staging, mut projected, evidence) = port.prepare_nario(
+        plan,
+        request.nario_paths,
+        request.is_nario_trust_unsigned,
+        request.nario_trusted_public_keys,
+        request.backend,
     )?;
-    if json {
+    bindings.append(&mut projected);
+    Ok(PreparedSourceInputs {
+        bindings,
+        nario_evidence: Some((evidence_path.to_path_buf(), evidence)),
+        _nario_staging: Some(staging),
+    })
+}
+
+fn finalize_nario_evidence(
+    nario_evidence: &mut Option<(PathBuf, NarioSourcePreparationEvidence)>,
+    manifest: &SourceBundleManifest,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let Some((evidence_path, evidence)) = nario_evidence.as_mut() else {
+        return Ok(());
+    };
+    evidence.source_bundle_blake3 = manifest.manifest_blake3.clone();
+    for projection in &mut evidence.projections {
+        let record =
+            manifest.records.iter().find(|record| record.identity == projection.payload_id).ok_or_else(|| {
+                RunError::Internal(format!(
+                    "Nario projection has no target source record for {}",
+                    projection.payload_id
+                ))
+            })?;
+        projection.target_source_identity = record.identity.clone();
+        projection.target_content_blake3 = record.content_blake3.clone();
+    }
+    port.publish_nario(evidence_path, evidence)
+}
+
+fn print_prepared_source_bundle(
+    manifest: &SourceBundleManifest,
+    output_path: &Path,
+    is_json: bool,
+) -> Result<(), RunError> {
+    if is_json {
         println!(
             "{}",
-            serde_json::to_string(&manifest)
+            serde_json::to_string(manifest)
                 .map_err(|error| RunError::Internal(format!("serializing foreign source bundle: {error}")))?
         );
     } else {
@@ -1628,6 +1802,64 @@ fn run_prepare_sources(
         );
     }
     Ok(())
+}
+
+fn run_prepare_sources(
+    request: ForeignPrepareSourcesRequest<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<(), RunError> {
+    let plan = match port.read::<ForeignExecutablePlan>(JsonReadRequest {
+        path: request.plan_path,
+        artifact: "plan",
+        command: PREPARE_SOURCES_COMMAND,
+    })? {
+        Ok(plan) => plan,
+        Err(report) => {
+            return emit_foreign_report(effect_plan, *report, ForeignReportEmission {
+                is_json: request.is_json,
+                is_read_ok: false,
+                read_calls: port.read_calls(),
+                written: &[],
+            });
+        }
+    };
+    crate::foreign_executable_plan::validate_foreign_executable_plan(&plan)
+        .map_err(|diagnostic| RunError::Internal(format!("foreign source plan is invalid: {}", diagnostic.class)))?;
+    let mut prepared = prepare_source_bindings_and_nario(&plan, &request, port)?;
+    let is_cache_hydrated_plan =
+        is_cache_only_foreign_plan(&plan) || crate::foreign_realization::is_cache_inputs_build_route_plan(&plan);
+    let manifest = if is_cache_hydrated_plan {
+        if !prepared.bindings.is_empty() {
+            return Err(RunError::Internal(
+                "cache-only foreign source preparation rejects builder source bindings".to_string(),
+            ));
+        }
+        plan_empty_source_bundle(&plan.target_store_prefix)?
+    } else {
+        port.plan_source_bundle(&plan.source_requirements, &prepared.bindings, &plan.target_store_prefix)?
+    };
+    let imported_archive_count = prepared.nario_evidence.as_ref().map_or(0, |(_, evidence)| evidence.archives.len());
+    finalize_nario_evidence(&mut prepared.nario_evidence, &manifest, port)?;
+    port.publish(request.output_path, &manifest, "foreign source bundle")?;
+    if let Some((evidence_path, evidence)) = prepared.nario_evidence.as_ref() {
+        port.verify_nario(evidence_path, evidence)?;
+    }
+    port.verify_written(request.output_path, &manifest, "source bundle", PREPARE_SOURCES_COMMAND)?;
+    let mut written = Vec::with_capacity(2);
+    if let Some(path) = request.nario_evidence_out {
+        written.push(("foreign-nario-evidence", path));
+    }
+    written.push(("foreign-source-bundle", request.output_path));
+    foreign_finish_effects(effect_plan, ForeignEffectsSummary {
+        is_read_ok: true,
+        read_calls: port.read_calls(),
+        store_ok: (!request.nario_paths.is_empty())
+            .then_some((None, imported_archive_count == request.nario_paths.len())),
+        written: &written,
+        is_rejected: false,
+    })?;
+    print_prepared_source_bundle(&manifest, request.output_path, request.is_json)
 }
 
 fn parse_source_bindings(source_specs: &[String]) -> Result<Vec<ForeignSourcePathBinding>, RunError> {
@@ -1781,10 +2013,14 @@ fn project_nario_source_records(
         .iter()
         .map(|requirement| (requirement.foreign_path.as_str(), requirement))
         .collect::<BTreeMap<_, _>>();
+    let max_records = plan.source_requirements.len().min(MAX_SOURCE_PAYLOADS);
     let mut matched_payloads = BTreeSet::new();
-    let mut bindings = Vec::new();
-    let mut projections = Vec::new();
+    let mut bindings = Vec::with_capacity(max_records);
+    let mut projections = Vec::with_capacity(max_records);
     for original in archives.iter().flat_map(|archive| &archive.original_paths) {
+        if bindings.len() >= MAX_SOURCE_PAYLOADS || projections.len() >= MAX_SOURCE_PAYLOADS {
+            return Err(RunError::Internal(format!("Nario source projections exceed limit of {MAX_SOURCE_PAYLOADS}")));
+        }
         let requirement = requirements.get(original.store_path.as_str()).ok_or_else(|| {
             RunError::Internal(format!(
                 "Nario record {} is not an exact non-derivation source requirement",
@@ -1816,6 +2052,87 @@ fn project_nario_source_records(
     Ok((bindings, projections))
 }
 
+struct LoadedAuditInputs {
+    plan: ForeignExecutablePlan,
+    realization_receipt: crate::foreign_realization_receipt::ForeignRealizationReceipt,
+    policy: crunch_store::ForeignProvenancePolicy,
+}
+
+fn load_audit_inputs(
+    request: &ForeignAuditCommandRequest<'_>,
+    is_json: bool,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+) -> Result<LoadedAuditInputs, RunError> {
+    let plan = read_required_foreign_json::<ForeignExecutablePlan>(
+        JsonReadRequest {
+            path: request.plan_path,
+            artifact: "plan",
+            command: AUDIT_COMMAND,
+        },
+        is_json,
+        effect_plan,
+        port,
+    )?;
+    let realization_receipt =
+        read_required_foreign_json::<crate::foreign_realization_receipt::ForeignRealizationReceipt>(
+            JsonReadRequest {
+                path: request.realization_receipt_path,
+                artifact: "realization-receipt",
+                command: AUDIT_COMMAND,
+            },
+            is_json,
+            effect_plan,
+            port,
+        )?;
+    let policy = read_required_foreign_json::<crunch_store::ForeignProvenancePolicy>(
+        JsonReadRequest {
+            path: request.policy_path,
+            artifact: "provenance-policy",
+            command: AUDIT_COMMAND,
+        },
+        is_json,
+        effect_plan,
+        port,
+    )?;
+    Ok(LoadedAuditInputs {
+        plan,
+        realization_receipt,
+        policy,
+    })
+}
+
+fn emit_audit_receipt(
+    receipt: &ForeignProvenanceAuditReceipt,
+    output_path: &Path,
+    is_json: bool,
+) -> Result<(), RunError> {
+    if is_json {
+        println!(
+            "{}",
+            serde_json::to_string(receipt).map_err(|error| RunError::Internal(format!(
+                "serializing foreign provenance audit receipt: {error}"
+            )))?
+        );
+    } else {
+        println!(
+            "status={} strongest_state={} audit_blake3={} roots={} closure_paths={} findings={} path={}",
+            receipt.status,
+            receipt.strongest_state,
+            receipt.audit_blake3,
+            receipt.selected_root_node_ids.len(),
+            receipt.closure_paths.len(),
+            receipt.findings.len(),
+            output_path.display()
+        );
+    }
+    if receipt.status == "pass" {
+        Ok(())
+    } else {
+        Err(RunError::Reported(FAILURE_EXIT_CODE))
+    }
+}
+
 fn run_audit(
     request: ForeignAuditCommandRequest<'_>,
     context: &ForeignImportContext<'_>,
@@ -1829,38 +2146,14 @@ fn run_audit(
             request.output_path.display()
         )));
     }
-    let plan = read_required_foreign_json::<ForeignExecutablePlan>(
-        request.plan_path,
-        "plan",
-        AUDIT_COMMAND,
-        context.json,
-        effect_plan,
-        port,
-    )?;
-    let realization_receipt =
-        read_required_foreign_json::<crate::foreign_realization_receipt::ForeignRealizationReceipt>(
-            request.realization_receipt_path,
-            "realization-receipt",
-            AUDIT_COMMAND,
-            context.json,
-            effect_plan,
-            port,
-        )?;
-    let policy = read_required_foreign_json::<crunch_store::ForeignProvenancePolicy>(
-        request.policy_path,
-        "provenance-policy",
-        AUDIT_COMMAND,
-        context.json,
-        effect_plan,
-        port,
-    )?;
+    let inputs = load_audit_inputs(&request, context.json, effect_plan, port)?;
     let (keypair, _key_path) = port.load_existing_key(request.signing_key_path, context.state_dir)?;
-    let cache_keys = trusted_cache_keys_from_plan(&plan)?;
+    let cache_keys = trusted_cache_keys_from_plan(&inputs.plan)?;
     let trusted_keys = crunch_build::build_trusted_keys(&keypair, Some(&cache_keys));
     let receipt: ForeignProvenanceAuditReceipt = port.audit(ForeignProvenanceAuditRequest {
-        plan: &plan,
-        realization_receipt: &realization_receipt,
-        policy: &policy,
+        plan: &inputs.plan,
+        realization_receipt: &inputs.realization_receipt,
+        policy: &inputs.policy,
         selected_root_node_ids: request.selected_roots,
         output_dir: context.output_dir,
         state_dir: context.state_dir,
@@ -1871,38 +2164,14 @@ fn run_audit(
     })?;
     port.publish(request.output_path, &receipt, "foreign provenance audit receipt")?;
     port.verify_written(request.output_path, &receipt, "provenance audit receipt", AUDIT_COMMAND)?;
-    foreign_finish_effects(
-        effect_plan,
-        true,
-        port.read_calls(),
-        Some((Some(context.state_dir), receipt.status == "pass")),
-        &[("foreign-audit-receipt", request.output_path)],
-        receipt.status != "pass",
-    )?;
-    if context.json {
-        println!(
-            "{}",
-            serde_json::to_string(&receipt).map_err(|error| RunError::Internal(format!(
-                "serializing foreign provenance audit receipt: {error}"
-            )))?
-        );
-    } else {
-        println!(
-            "status={} strongest_state={} audit_blake3={} roots={} closure_paths={} findings={} path={}",
-            receipt.status,
-            receipt.strongest_state,
-            receipt.audit_blake3,
-            receipt.selected_root_node_ids.len(),
-            receipt.closure_paths.len(),
-            receipt.findings.len(),
-            request.output_path.display()
-        );
-    }
-    if receipt.status == "pass" {
-        Ok(())
-    } else {
-        Err(RunError::Reported(FAILURE_EXIT_CODE))
-    }
+    foreign_finish_effects(effect_plan, ForeignEffectsSummary {
+        is_read_ok: true,
+        read_calls: port.read_calls(),
+        store_ok: Some((Some(context.state_dir), receipt.status == "pass")),
+        written: &[("foreign-audit-receipt", request.output_path)],
+        is_rejected: receipt.status != "pass",
+    })?;
+    emit_audit_receipt(&receipt, request.output_path, context.json)
 }
 
 // Compile-time: the build core bound is positive and well formed.
@@ -1930,20 +2199,26 @@ fn validate_foreign_build_cores(build_cores: u32, plan: &ForeignExecutablePlan) 
     Ok(())
 }
 
-fn run_realize(
-    request: ForeignRealizeCommandRequest<'_>,
+struct RealizeLoadedInputs {
+    plan: ForeignExecutablePlan,
+    import_receipt: ImportReceipt,
+    source_bundle: SourceBundleManifest,
+    cache_closure_policy: Option<ForeignCacheClosurePolicy>,
+    execution_profiles: BTreeMap<String, ExecutionProfile>,
+}
+
+struct RealizeTrustedKeys {
+    cache_keys: Vec<nix_compat::narinfo::VerifyingKey>,
+    trusted_keys: Vec<nix_compat::narinfo::VerifyingKey>,
+    trusted_builder_public_keys: Vec<nix_compat::narinfo::VerifyingKey>,
+}
+
+fn load_realize_inputs(
+    request: &ForeignRealizeCommandRequest<'_>,
     context: &ForeignImportContext<'_>,
     effect_plan: &mantle_application_contract::EffectPlan,
     port: &impl ForeignEffectPort,
-    on_realize: impl FnOnce(&crate::foreign_realization_receipt::ForeignRealizationReceiptAny) -> Result<(), RunError>,
-) -> Result<(), RunError> {
-    assert!(!REALIZE_COMMAND.is_empty(), "foreign realize command identity must not be empty");
-    if port.output_exists(request.receipt_out)? {
-        return Err(RunError::Internal(format!(
-            "foreign realization receipt output already exists: {}",
-            request.receipt_out.display()
-        )));
-    }
+) -> Result<RealizeLoadedInputs, RunError> {
     let plan = read_required_realization_json::<ForeignExecutablePlan>(
         request.plan_path,
         "plan",
@@ -1958,11 +2233,14 @@ fn run_realize(
         effect_plan,
         port,
     )?;
-    let source_bundle = read_required_realization_json_with_limit::<SourceBundleManifest>(
-        request.source_bundle_path,
-        "source-bundle",
-        context.json,
-        context.source_bundle_bytes_max,
+    let source_bundle = read_required_foreign_json_with_limit::<SourceBundleManifest>(
+        ForeignRequiredJsonRead {
+            path: request.source_bundle_path,
+            artifact: "source-bundle",
+            command: REALIZE_COMMAND,
+            is_json: context.json,
+            max_bytes: context.source_bundle_bytes_max,
+        },
         effect_plan,
         port,
     )?;
@@ -1991,8 +2269,21 @@ fn run_realize(
             return Err(RunError::Internal("foreign realization repeats an execution profile ID".to_string()));
         }
     }
+    Ok(RealizeLoadedInputs {
+        plan,
+        import_receipt,
+        source_bundle,
+        cache_closure_policy,
+        execution_profiles,
+    })
+}
+
+fn validate_realize_request_and_admission(
+    request: &ForeignRealizeCommandRequest<'_>,
+    inputs: &RealizeLoadedInputs,
+) -> Result<Vec<String>, RunError> {
     let mut selected_roots = if request.selected_roots.is_empty() {
-        plan.selected_roots.iter().map(|root| root.node_id.clone()).collect::<Vec<_>>()
+        inputs.plan.selected_roots.iter().map(|root| root.node_id.clone()).collect::<Vec<_>>()
     } else {
         request.selected_roots.to_vec()
     };
@@ -2010,56 +2301,56 @@ fn run_realize(
     if request.offline && request.substitute {
         return Err(RunError::Internal("offline foreign realization cannot enable cache substitution".to_string()));
     }
-    let cache_only = is_cache_only_foreign_plan(&plan);
-    let cache_inputs_build_roots = crate::foreign_realization::is_cache_inputs_build_roots_plan(&plan);
-    let cache_inputs_build_or_reuse = crate::foreign_realization::is_cache_inputs_build_or_reuse_plan(&plan);
-    validate_foreign_build_cores(request.build_cores, &plan)?;
-    let cache_hydrated = cache_only || cache_inputs_build_roots || cache_inputs_build_or_reuse;
-    if cache_hydrated && (!request.substitute || request.offline) {
+    let is_cache_only = is_cache_only_foreign_plan(&inputs.plan);
+    let is_cache_inputs_build_roots = crate::foreign_realization::is_cache_inputs_build_roots_plan(&inputs.plan);
+    let is_cache_inputs_build_or_reuse = crate::foreign_realization::is_cache_inputs_build_or_reuse_plan(&inputs.plan);
+    validate_foreign_build_cores(request.build_cores, &inputs.plan)?;
+    let is_cache_hydrated = is_cache_only || is_cache_inputs_build_roots || is_cache_inputs_build_or_reuse;
+    if is_cache_hydrated && (!request.substitute || request.offline) {
         return Err(RunError::Internal("cache-hydrated foreign realization requires online substitution".to_string()));
     }
-    if cache_hydrated && cache_closure_policy.is_none() {
+    if is_cache_hydrated && inputs.cache_closure_policy.is_none() {
         return Err(RunError::Internal(
             "cache-hydrated foreign realization requires --cache-closure-policy".to_string(),
         ));
     }
-    if !cache_hydrated && cache_closure_policy.is_some() {
+    if !is_cache_hydrated && inputs.cache_closure_policy.is_some() {
         return Err(RunError::Internal(
             "cache closure policy is only valid for a cache-hydrated foreign plan".to_string(),
         ));
     }
     validate_foreign_realization_admission(ForeignRealizationAdmission {
-        plan: &plan,
-        import_receipt: &import_receipt,
+        plan: &inputs.plan,
+        import_receipt: &inputs.import_receipt,
         selected_root_node_ids: &selected_roots,
-        execution_profiles: &execution_profiles,
+        execution_profiles: &inputs.execution_profiles,
         remote_execution_requested: request.remote,
     })
     .map_err(|error| RunError::Internal(error.to_string()))?;
-    if let Some(policy) = cache_closure_policy.as_ref() {
+    if let Some(policy) = inputs.cache_closure_policy.as_ref() {
         validate_foreign_cache_closure_policy(policy).map_err(|error| RunError::Internal(error.to_string()))?;
-        validate_cache_only_source_bundle(&source_bundle, request.source_bundle_blake3)
+        validate_cache_only_source_bundle(&inputs.source_bundle, request.source_bundle_blake3)
             .map_err(|error| RunError::Internal(error.to_string()))?;
     } else {
         validate_foreign_source_admission(ForeignSourceAdmission {
-            source_requirements: &plan.source_requirements,
-            source_bundle: &source_bundle,
+            source_requirements: &inputs.plan.source_requirements,
+            source_bundle: &inputs.source_bundle,
             expected_manifest_blake3: request.source_bundle_blake3,
         })
         .map_err(|error| RunError::Internal(error.to_string()))?;
     }
-    port.preflight_store(
-        context.backend,
-        context.state_dir,
-        &plan.target_store_prefix,
-        context.base_state_dirs,
-        context.source_admission.map(std::sync::Arc::as_ref),
-    )?;
-    let keypair = port.load_or_generate_key(request.signing_key_path, context.state_dir, !context.json)?;
-    let cache_keys = trusted_cache_keys_from_plan(&plan)?;
-    let mut trusted_keys = crunch_build::build_trusted_keys(&keypair, Some(&cache_keys));
-    let mut trusted_builder_public_keys = Vec::with_capacity(request.trusted_builder_public_keys.len());
-    for raw in request.trusted_builder_public_keys {
+    Ok(selected_roots)
+}
+
+fn resolve_realize_trusted_keys(
+    raw_builder_keys: &[String],
+    plan: &ForeignExecutablePlan,
+    keypair: &crunch_build::signing::KeyPair,
+) -> Result<RealizeTrustedKeys, RunError> {
+    let cache_keys = trusted_cache_keys_from_plan(plan)?;
+    let mut trusted_keys = crunch_build::build_trusted_keys(keypair, Some(&cache_keys));
+    let mut trusted_builder_public_keys = Vec::with_capacity(raw_builder_keys.len());
+    for raw in raw_builder_keys {
         let key = nix_compat::narinfo::VerifyingKey::parse(raw)
             .map_err(|error| RunError::Internal(format!("parsing --trusted-builder-public-key {raw}: {error}")))?;
         if !trusted_keys.iter().any(|existing| existing.public_key_bytes() == key.public_key_bytes()) {
@@ -2072,30 +2363,20 @@ fn run_realize(
             trusted_builder_public_keys.push(key);
         }
     }
-    let outcome = port.realize(ForeignRealizationRequest {
-        plan: &plan,
-        import_receipt: &import_receipt,
-        source_bundle: &source_bundle,
-        expected_source_bundle_blake3: request.source_bundle_blake3,
-        selected_root_node_ids: &selected_roots,
-        execution_profiles: &execution_profiles,
-        cache_closure_policy: cache_closure_policy.as_ref(),
-        output_dir: context.output_dir,
-        state_dir: context.state_dir,
-        backend: context.backend,
-        base_state_dirs: context.base_state_dirs,
-        source_admission: context.source_admission,
-        keypair: &keypair,
-        trusted_keys: &trusted_keys,
-        max_jobs: crunch_pipeline::resolve_max_jobs(request.jobs),
-        substitution_enabled: request.substitute,
-        offline: request.offline,
-        remote_execution_requested: request.remote,
-        verbose: context.verbose,
-        cache_keys: &cache_keys,
-        trusted_builder_public_keys: &trusted_builder_public_keys,
-        build_cores: request.build_cores,
-    })?;
+    Ok(RealizeTrustedKeys {
+        cache_keys,
+        trusted_keys,
+        trusted_builder_public_keys,
+    })
+}
+
+fn publish_realize_receipt_and_effects(
+    receipt_out: &Path,
+    context: &ForeignImportContext<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+    outcome: &crate::foreign_realization_shell::ForeignRealizationOutcome,
+) -> Result<bool, RunError> {
     let receipt = &outcome.receipt;
     if context.json {
         // stdout carries the receipt itself, so each failure is one JSON line on stderr.
@@ -2105,15 +2386,15 @@ fn run_realize(
     } else {
         crate::build_cmd::print_diagnostic_persistence_failures(&outcome.diagnostic_persistence_failures);
     }
-    port.publish(request.receipt_out, receipt, "foreign realization receipt")?;
+    port.publish(receipt_out, receipt, "foreign realization receipt")?;
     for (path, bytes) in &outcome.built_root_index {
         publish_built_root_index(path, bytes)?;
     }
-    port.verify_written(request.receipt_out, receipt, "realization receipt", REALIZE_COMMAND)?;
+    port.verify_written(receipt_out, receipt, "realization receipt", REALIZE_COMMAND)?;
     let locks_dir = crate::foreign_realization_shell::root_lock_dir(context.state_dir);
     let index_dir = crate::foreign_realization_shell::built_root_index_dir(context.state_dir);
     let declares = |id: &str| effect_plan.effects.iter().any(|effect| effect.effect_id.0 == id);
-    let mut written = vec![("foreign-realization-receipt", request.receipt_out)];
+    let mut written = vec![("foreign-realization-receipt", receipt_out)];
     if declares(REALIZATION_LOCKS_EFFECT) {
         // Locks are acquired before the store opens; the directory exists on every v2 run.
         fs::create_dir_all(&locks_dir)
@@ -2126,20 +2407,26 @@ fn run_realize(
             .map_err(|error| RunError::Internal(format!("creating {}: {error}", index_dir.display())))?;
         written.push((REALIZATION_BUILT_ROOT_INDEX_EFFECT, index_dir.as_path()));
     }
-    let failed = receipt.failure().is_some();
-    foreign_finish_effects(
-        effect_plan,
-        true,
-        port.read_calls(),
-        Some((
+    let is_failed = receipt.failure().is_some();
+    foreign_finish_effects(effect_plan, ForeignEffectsSummary {
+        is_read_ok: true,
+        read_calls: port.read_calls(),
+        store_ok: Some((
             Some(context.state_dir),
-            !failed && receipt.status() == crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS,
+            !is_failed && receipt.status() == crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS,
         )),
-        &written,
-        failed,
-    )?;
-    on_realize(receipt)?;
-    if context.json {
+        written: &written,
+        is_rejected: is_failed,
+    })?;
+    Ok(is_failed)
+}
+
+fn emit_realize_receipt(
+    receipt: &crate::foreign_realization_receipt::ForeignRealizationReceiptAny,
+    receipt_out: &Path,
+    is_json: bool,
+) -> Result<(), RunError> {
+    if is_json {
         println!(
             "{}",
             serde_json::to_string(receipt)
@@ -2153,11 +2440,66 @@ fn run_realize(
             receipt.selected_root_node_ids().len(),
             receipt.units().len(),
             receipt.sources().len(),
-            request.receipt_out.display()
+            receipt_out.display()
         );
     }
+    Ok(())
+}
+
+fn run_realize(
+    request: ForeignRealizeCommandRequest<'_>,
+    context: &ForeignImportContext<'_>,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    port: &impl ForeignEffectPort,
+    on_realize: impl FnOnce(&crate::foreign_realization_receipt::ForeignRealizationReceiptAny) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    assert!(!REALIZE_COMMAND.is_empty(), "foreign realize command identity must not be empty");
+    if port.output_exists(request.receipt_out)? {
+        return Err(RunError::Internal(format!(
+            "foreign realization receipt output already exists: {}",
+            request.receipt_out.display()
+        )));
+    }
+    let inputs = load_realize_inputs(&request, context, effect_plan, port)?;
+    let selected_roots = validate_realize_request_and_admission(&request, &inputs)?;
+    port.preflight_store(
+        context.backend,
+        context.state_dir,
+        &inputs.plan.target_store_prefix,
+        context.base_state_dirs,
+        context.source_admission.map(std::sync::Arc::as_ref),
+    )?;
+    let keypair = port.load_or_generate_key(request.signing_key_path, context.state_dir, !context.json)?;
+    let keys = resolve_realize_trusted_keys(request.trusted_builder_public_keys, &inputs.plan, &keypair)?;
+    let outcome = port.realize(ForeignRealizationRequest {
+        plan: &inputs.plan,
+        import_receipt: &inputs.import_receipt,
+        source_bundle: &inputs.source_bundle,
+        expected_source_bundle_blake3: request.source_bundle_blake3,
+        selected_root_node_ids: &selected_roots,
+        execution_profiles: &inputs.execution_profiles,
+        cache_closure_policy: inputs.cache_closure_policy.as_ref(),
+        output_dir: context.output_dir,
+        state_dir: context.state_dir,
+        backend: context.backend,
+        base_state_dirs: context.base_state_dirs,
+        source_admission: context.source_admission,
+        keypair: &keypair,
+        trusted_keys: &keys.trusted_keys,
+        max_jobs: crunch_pipeline::resolve_max_jobs(request.jobs),
+        substitution_enabled: request.substitute,
+        offline: request.offline,
+        remote_execution_requested: request.remote,
+        verbose: context.verbose,
+        cache_keys: &keys.cache_keys,
+        trusted_builder_public_keys: &keys.trusted_builder_public_keys,
+        build_cores: request.build_cores,
+    })?;
+    let is_failed = publish_realize_receipt_and_effects(request.receipt_out, context, effect_plan, port, &outcome)?;
+    on_realize(&outcome.receipt)?;
+    emit_realize_receipt(&outcome.receipt, request.receipt_out, context.json)?;
     drop(outcome);
-    if failed {
+    if is_failed {
         Err(RunError::Reported(FAILURE_EXIT_CODE))
     } else {
         Ok(())
@@ -2238,69 +2580,77 @@ fn trusted_cache_keys_from_plan(
     Ok(keys_by_encoding.into_values().collect())
 }
 
+struct ForeignRequiredJsonRead<'a> {
+    path: &'a Path,
+    artifact: &'a str,
+    command: &'a str,
+    is_json: bool,
+    max_bytes: u64,
+}
+
 fn read_required_realization_json<T: DeserializeOwned>(
     path: &Path,
     artifact: &str,
-    json: bool,
+    is_json: bool,
     effect_plan: &mantle_application_contract::EffectPlan,
     port: &impl ForeignEffectPort,
 ) -> Result<T, RunError> {
-    read_required_foreign_json(path, artifact, REALIZE_COMMAND, json, effect_plan, port)
-}
-
-fn read_required_realization_json_with_limit<T: DeserializeOwned>(
-    path: &Path,
-    artifact: &str,
-    json: bool,
-    max_bytes: u64,
-    effect_plan: &mantle_application_contract::EffectPlan,
-    port: &impl ForeignEffectPort,
-) -> Result<T, RunError> {
-    read_required_foreign_json_with_limit(path, artifact, REALIZE_COMMAND, json, max_bytes, effect_plan, port)
+    read_required_foreign_json(
+        JsonReadRequest {
+            path,
+            artifact,
+            command: REALIZE_COMMAND,
+        },
+        is_json,
+        effect_plan,
+        port,
+    )
 }
 
 fn read_required_foreign_json<T: DeserializeOwned>(
-    path: &Path,
-    artifact: &str,
-    command: &str,
-    json: bool,
+    request: JsonReadRequest<'_>,
+    is_json: bool,
     effect_plan: &mantle_application_contract::EffectPlan,
     port: &impl ForeignEffectPort,
 ) -> Result<T, RunError> {
     read_required_foreign_json_with_limit(
-        path,
-        artifact,
-        command,
-        json,
-        DEFAULT_FOREIGN_JSON_ARTIFACT_BYTES_MAX,
+        ForeignRequiredJsonRead {
+            path: request.path,
+            artifact: request.artifact,
+            command: request.command,
+            is_json,
+            max_bytes: DEFAULT_FOREIGN_JSON_ARTIFACT_BYTES_MAX,
+        },
         effect_plan,
         port,
     )
 }
 
 fn read_required_foreign_json_with_limit<T: DeserializeOwned>(
-    path: &Path,
-    artifact: &str,
-    command: &str,
-    json: bool,
-    max_bytes: u64,
+    read: ForeignRequiredJsonRead<'_>,
     effect_plan: &mantle_application_contract::EffectPlan,
     port: &impl ForeignEffectPort,
 ) -> Result<T, RunError> {
     match port.read_with_limit::<T>(
         JsonReadRequest {
-            path,
-            artifact,
-            command,
+            path: read.path,
+            artifact: read.artifact,
+            command: read.command,
         },
-        max_bytes,
+        read.max_bytes,
     )? {
         Ok(value) => Ok(value),
-        Err(report) => match emit_foreign_report(effect_plan, report, json, false, port.read_calls(), &[]) {
+        Err(report) => match emit_foreign_report(effect_plan, *report, ForeignReportEmission {
+            is_json: read.is_json,
+            is_read_ok: false,
+            read_calls: port.read_calls(),
+            written: &[],
+        }) {
             Err(error) => Err(error),
-            Ok(()) => {
-                Err(RunError::Internal(format!("rejected foreign {command} input unexpectedly returned success")))
-            }
+            Ok(()) => Err(RunError::Internal(format!(
+                "rejected foreign {} input unexpectedly returned success",
+                read.command
+            ))),
         },
     }
 }
@@ -2318,7 +2668,7 @@ fn run_produce_nix(
         request.root_derivation,
     )? {
         Ok(closure) => closure,
-        Err(report) => return emit_producer_report(plan, report, request.json, false, None),
+        Err(report) => return emit_producer_report(plan, *report, request.json, false, None),
     };
     let config = NixProducerConfig {
         package_name: request.package.to_string(),
@@ -2377,7 +2727,7 @@ fn run_produce_aterm(
     assert_ne!(ATERM_GRAPH_FILE, ATERM_INDEX_FILE, "ATerm producer artifact names must differ");
     let inputs = match read_aterm_producer_inputs(request.source_prefix, request.drv_file_specs, request.drv_dir)? {
         Ok(inputs) => inputs,
-        Err(report) => return emit_producer_report(plan, report, request.json, false, None),
+        Err(report) => return emit_producer_report(plan, *report, request.json, false, None),
     };
     let closure = match parse_prefix_aware_aterm_bundle(request.source_prefix, &inputs) {
         Ok(closure) => closure,
@@ -2437,13 +2787,13 @@ fn run_produce_aterm(
 
 fn backend_contract_request(
     request: &BackendProducerCliRequest<'_>,
-) -> Result<BackendContractRequest, ForeignImportCliReport> {
+) -> Result<BackendContractRequest, Box<ForeignImportCliReport>> {
     debug_assert!(!request.backend.is_empty(), "backend flag is required by clap");
     let kind = ProducerBackendKind::parse(request.backend).ok_or_else(|| {
-        rejected_report(
+        Box::new(rejected_report(
             PRODUCE_BACKEND_COMMAND,
             diagnostic("unknown-backend", None, "backend must be one of: fix, host-nix"),
-        )
+        ))
     })?;
     let attribute = request.attribute.map(ToOwned::to_owned);
     let target = match (request.file, request.expr) {
@@ -2456,20 +2806,26 @@ fn backend_contract_request(
             attribute,
         },
         _ => {
-            return Err(rejected_report(
+            return Err(Box::new(rejected_report(
                 PRODUCE_BACKEND_COMMAND,
                 diagnostic("invalid-request", None, "provide exactly one of --file or --expr"),
-            ));
+            )));
         }
     };
     let mut eval_args: BTreeMap<String, String> = BTreeMap::new();
     for raw_arg in request.eval_args {
         let Some((key, value)) = raw_arg.split_once(DRV_SPEC_SEPARATOR) else {
-            return Err(rejected_report(
+            return Err(Box::new(rejected_report(
                 PRODUCE_BACKEND_COMMAND,
                 diagnostic("invalid-request", None, "--arg entries must use key=value form"),
-            ));
+            )));
         };
+        if eval_args.len() >= MAX_BACKEND_EVAL_ARGS {
+            return Err(Box::new(rejected_report(
+                PRODUCE_BACKEND_COMMAND,
+                diagnostic("invalid-request", None, &format!("--arg entries exceed {MAX_BACKEND_EVAL_ARGS} entries")),
+            )));
+        }
         eval_args.insert(key.to_string(), value.to_string());
     }
     let defaults = ProducerBudget::default();
@@ -2492,7 +2848,7 @@ fn lower_backend_closure(
     request: &BackendProducerCliRequest<'_>,
     kind: ProducerBackendKind,
     success: &crate::nix_producer::ProducerSuccess,
-) -> Result<Result<(PathBuf, PathBuf), ForeignImportCliReport>, RunError> {
+) -> Result<Result<(PathBuf, PathBuf), Box<ForeignImportCliReport>>, RunError> {
     let drv_dir = PathBuf::from(&success.drv_dir);
     let inputs = match read_aterm_drv_dir(NIX_LOGICAL_STORE_PREFIX, &drv_dir)? {
         Ok(inputs) => inputs,
@@ -2500,7 +2856,7 @@ fn lower_backend_closure(
     };
     let closure = match parse_prefix_aware_aterm_bundle(NIX_LOGICAL_STORE_PREFIX, &inputs) {
         Ok(closure) => closure,
-        Err(diagnostic) => return Ok(Err(rejected_report(PRODUCE_BACKEND_COMMAND, diagnostic))),
+        Err(diagnostic) => return Ok(Err(Box::new(rejected_report(PRODUCE_BACKEND_COMMAND, diagnostic)))),
     };
     let config = AtermProducerConfig {
         source_prefix: NIX_LOGICAL_STORE_PREFIX.to_string(),
@@ -2515,7 +2871,7 @@ fn lower_backend_closure(
     };
     let artifacts = match lower_prefix_aware_aterm_closure(&closure, &config) {
         Ok(artifacts) => artifacts,
-        Err(diagnostic) => return Ok(Err(rejected_report(PRODUCE_BACKEND_COMMAND, diagnostic))),
+        Err(diagnostic) => return Ok(Err(Box::new(rejected_report(PRODUCE_BACKEND_COMMAND, diagnostic)))),
     };
     fs::create_dir_all(request.out_dir).map_err(|error| {
         RunError::Internal(format!("creating foreign import artifact directory {}: {error}", request.out_dir.display()))
@@ -2535,7 +2891,7 @@ fn run_produce_backend(
     assert!(request.backend_binary.is_absolute(), "backend binary path must be absolute");
     let contract_request = match backend_contract_request(&request) {
         Ok(contract_request) => contract_request,
-        Err(report) => return emit_producer_report(plan, report, request.json, false, None),
+        Err(report) => return emit_producer_report(plan, *report, request.json, false, None),
     };
     let run_config = BackendRunConfig {
         binary_path: request.backend_binary.to_path_buf(),
@@ -2557,7 +2913,7 @@ fn run_produce_backend(
     };
     let (graph_path, index_path) = match lower_backend_closure(&request, contract_request.backend, &success)? {
         Ok(paths) => paths,
-        Err(report) => return emit_producer_report(plan, report, request.json, true, None),
+        Err(report) => return emit_producer_report(plan, *report, request.json, true, None),
     };
     let published = ProducerArtifacts {
         out_dir: request.out_dir,
@@ -2612,7 +2968,13 @@ fn classify_producer_effects(
         .map(|artifacts| (PRODUCER_ARTIFACTS_EFFECT, artifacts.out_dir))
         .into_iter()
         .collect();
-    foreign_finish_effects(plan, read_ok, 1, None, &written, !accepted)
+    foreign_finish_effects(plan, ForeignEffectsSummary {
+        is_read_ok: read_ok,
+        read_calls: 1,
+        store_ok: None,
+        written: &written,
+        is_rejected: !accepted,
+    })
 }
 
 /// Classify before the terminal report is emitted; the report, its stream and the exit class stay
@@ -2645,19 +3007,19 @@ fn read_aterm_producer_inputs(
     source_prefix: &str,
     drv_file_specs: &[String],
     drv_dir: Option<&Path>,
-) -> Result<Result<Vec<AtermDerivationInput>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Vec<AtermDerivationInput>, Box<ForeignImportCliReport>>, RunError> {
     let mode_count = [!drv_file_specs.is_empty(), drv_dir.is_some()].into_iter().filter(|selected| *selected).count();
     if mode_count == 0 {
-        return Ok(Err(rejected_report(
+        return Ok(Err(Box::new(rejected_report(
             PRODUCE_ATERM_COMMAND,
             diagnostic("missing-aterm-producer-input", None, "provide --drv logical=file inputs or --drv-dir"),
-        )));
+        ))));
     }
     if mode_count != 1 {
-        return Ok(Err(rejected_report(
+        return Ok(Err(Box::new(rejected_report(
             PRODUCE_ATERM_COMMAND,
             diagnostic("aterm-producer-input-mode-conflict", None, "provide exactly one of --drv inputs or --drv-dir"),
-        )));
+        ))));
     }
     let result = if let Some(dir) = drv_dir {
         read_aterm_drv_dir(source_prefix, dir)
@@ -2671,23 +3033,23 @@ fn read_aterm_producer_inputs(
 
 fn read_aterm_drv_specs(
     drv_file_specs: &[String],
-) -> Result<Result<Vec<AtermDerivationInput>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Vec<AtermDerivationInput>, Box<ForeignImportCliReport>>, RunError> {
     if drv_file_specs.len() > MAX_ATERM_BUNDLE_DERIVATIONS {
-        return Ok(Err(rejected_report(
+        return Ok(Err(Box::new(rejected_report(
             PRODUCE_ATERM_COMMAND,
             diagnostic(
                 "foreign-aterm-derivation-count-out-of-range",
                 None,
                 "foreign ATerm explicit bundle exceeds the derivation limit",
             ),
-        )));
+        ))));
     }
     let mut inputs = Vec::with_capacity(drv_file_specs.len());
     let mut total_bytes = 0usize;
     for spec in drv_file_specs {
         let (logical_path, file_path) = match parse_aterm_file_spec(spec) {
             Ok(pair) => pair,
-            Err(diagnostic) => return Ok(Err(rejected_report(PRODUCE_ATERM_COMMAND, diagnostic))),
+            Err(diagnostic) => return Ok(Err(Box::new(rejected_report(PRODUCE_ATERM_COMMAND, diagnostic)))),
         };
         let bytes = match read_aterm_file(&logical_path, &file_path) {
             Ok(bytes) => bytes,
@@ -2708,7 +3070,7 @@ fn read_aterm_drv_specs(
 fn read_aterm_drv_dir(
     source_prefix: &str,
     drv_dir: &Path,
-) -> Result<Result<Vec<AtermDerivationInput>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Vec<AtermDerivationInput>, Box<ForeignImportCliReport>>, RunError> {
     let entries = fs::read_dir(drv_dir).map_err(|error| {
         RunError::Internal(format!("reading foreign import drv dir {}: {error}", drv_dir.display()))
     })?;
@@ -2722,14 +3084,14 @@ fn read_aterm_drv_dir(
             continue;
         }
         if file_paths.len() >= MAX_ATERM_BUNDLE_DERIVATIONS {
-            return Ok(Err(rejected_report(
+            return Ok(Err(Box::new(rejected_report(
                 PRODUCE_ATERM_COMMAND,
                 diagnostic(
                     "foreign-aterm-derivation-count-out-of-range",
                     None,
                     "foreign ATerm directory bundle exceeds the derivation limit",
                 ),
-            )));
+            ))));
         }
         file_paths.push(file_path);
     }
@@ -2739,10 +3101,10 @@ fn read_aterm_drv_dir(
     let mut total_bytes = 0usize;
     for file_path in file_paths {
         let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(Err(rejected_report(
+            return Ok(Err(Box::new(rejected_report(
                 PRODUCE_ATERM_COMMAND,
                 diagnostic("non-utf8-foreign-derivation-filename", None, "drv directory contains non-UTF-8 filename"),
-            )));
+            ))));
         };
         let logical_path = format!("{source_prefix}/{file_name}");
         let bytes = match read_aterm_file(&logical_path, &file_path) {
@@ -2765,26 +3127,26 @@ fn push_bounded_aterm_input(
     inputs: &mut Vec<AtermDerivationInput>,
     total_bytes: &mut usize,
     input: AtermDerivationInput,
-) -> Result<(), ForeignImportCliReport> {
+) -> Result<(), Box<ForeignImportCliReport>> {
     let next_total = total_bytes.checked_add(input.bytes.len()).ok_or_else(|| {
-        rejected_report(
+        Box::new(rejected_report(
             PRODUCE_ATERM_COMMAND,
             diagnostic(
                 "foreign-aterm-bundle-bytes-out-of-range",
                 None,
                 "foreign ATerm bundle byte count overflowed while reading",
             ),
-        )
+        ))
     })?;
     if next_total > MAX_ATERM_BUNDLE_BYTES {
-        return Err(rejected_report(
+        return Err(Box::new(rejected_report(
             PRODUCE_ATERM_COMMAND,
             diagnostic(
                 "foreign-aterm-bundle-bytes-out-of-range",
                 None,
                 "foreign ATerm bundle exceeds the total byte limit while reading",
             ),
-        ));
+        )));
     }
     *total_bytes = next_total;
     inputs.push(input);
@@ -2793,15 +3155,26 @@ fn push_bounded_aterm_input(
     Ok(())
 }
 
-fn read_aterm_file(logical_path: &str, file_path: &Path) -> Result<Vec<u8>, ForeignImportCliReport> {
-    let read_limit = MAX_ATERM_DERIVATION_BYTES.checked_add(1).expect("ATerm read limit must fit usize");
-    let read_limit_u64 = u64::try_from(read_limit).expect("ATerm read limit must fit u64");
-    let file = fs::File::open(file_path).map_err(|error| unreadable_aterm_report(logical_path, file_path, error))?;
+fn read_aterm_file(logical_path: &str, file_path: &Path) -> Result<Vec<u8>, Box<ForeignImportCliReport>> {
+    let read_limit = MAX_ATERM_DERIVATION_BYTES.checked_add(1).ok_or_else(|| {
+        Box::new(rejected_report(
+            PRODUCE_ATERM_COMMAND,
+            diagnostic("foreign-aterm-read-limit-overflow", None, "ATerm read limit overflowed usize"),
+        ))
+    })?;
+    let read_limit_u64 = u64::try_from(read_limit).map_err(|_| {
+        Box::new(rejected_report(
+            PRODUCE_ATERM_COMMAND,
+            diagnostic("foreign-aterm-read-limit-overflow", None, "ATerm read limit does not fit u64"),
+        ))
+    })?;
+    let file =
+        fs::File::open(file_path).map_err(|error| Box::new(unreadable_aterm_report(logical_path, file_path, error)))?;
     let mut reader = file.take(read_limit_u64);
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
-        .map_err(|error| unreadable_aterm_report(logical_path, file_path, error))?;
+        .map_err(|error| Box::new(unreadable_aterm_report(logical_path, file_path, error)))?;
     debug_assert!(bytes.len() <= read_limit);
     debug_assert!(read_limit > MAX_ATERM_DERIVATION_BYTES);
     Ok(bytes)
@@ -2845,7 +3218,7 @@ fn read_nix_producer_closure(
     drv_file_specs: &[String],
     drv_dir: Option<&Path>,
     root_derivation: &str,
-) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, ForeignImportCliReport>, RunError> {
+) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, Box<ForeignImportCliReport>>, RunError> {
     let mode_count = [
         derivation_json_path.is_some(),
         !drv_file_specs.is_empty(),
@@ -2855,24 +3228,24 @@ fn read_nix_producer_closure(
     .filter(|selected| *selected)
     .count();
     if mode_count == 0 {
-        return Ok(Err(rejected_report(
+        return Ok(Err(Box::new(rejected_report(
             PRODUCE_NIX_COMMAND,
             diagnostic(
                 "missing-nix-producer-input",
                 None,
                 "provide --derivation-json, --drv logical=file inputs, or --drv-dir",
             ),
-        )));
+        ))));
     }
     if mode_count != 1 {
-        return Ok(Err(rejected_report(
+        return Ok(Err(Box::new(rejected_report(
             PRODUCE_NIX_COMMAND,
             diagnostic(
                 "nix-producer-input-mode-conflict",
                 None,
                 "provide exactly one of --derivation-json, --drv inputs, or --drv-dir",
             ),
-        )));
+        ))));
     }
     assert_eq!(mode_count, 1, "admitted Nix producer input must select exactly one mode");
     assert!(mode_count > 0, "admitted Nix producer input mode count must be positive");
@@ -2887,7 +3260,7 @@ fn read_nix_producer_closure(
 
 fn read_nix_derivation_json_closure(
     derivation_json_path: &Path,
-) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, ForeignImportCliReport>, RunError> {
+) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, Box<ForeignImportCliReport>>, RunError> {
     let json_input = match read_json::<NixDerivationJsonExport>(JsonReadRequest {
         path: derivation_json_path,
         artifact: "derivation-json",
@@ -2898,26 +3271,26 @@ fn read_nix_derivation_json_closure(
     };
     Ok(match normalize_nix_derivation_json_export(json_input) {
         Ok(closure) => Ok(closure),
-        Err(diagnostic) => Err(rejected_report(PRODUCE_NIX_COMMAND, diagnostic)),
+        Err(diagnostic) => Err(Box::new(rejected_report(PRODUCE_NIX_COMMAND, diagnostic))),
     })
 }
 
 fn read_nix_aterm_drv_closure(
     drv_file_specs: &[String],
-) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, ForeignImportCliReport>, RunError> {
+) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, Box<ForeignImportCliReport>>, RunError> {
     assert!(!drv_file_specs.is_empty(), "explicit ATerm closure requires at least one drv file");
     if drv_file_specs.len() > MAX_ATERM_BUNDLE_DERIVATIONS {
-        return Ok(Err(nix_input_rejection(
+        return Ok(Err(Box::new(nix_input_rejection(
             "nix-derivation-count-out-of-range",
             "explicit Nix derivation closure exceeds the file-count limit",
-        )));
+        ))));
     }
     let mut inputs = Vec::with_capacity(drv_file_specs.len());
     let mut total_bytes = 0usize;
     for spec in drv_file_specs {
         let (logical_path, file_path) = match parse_drv_file_spec(spec) {
             Ok(pair) => pair,
-            Err(diagnostic) => return Ok(Err(rejected_report(PRODUCE_NIX_COMMAND, diagnostic))),
+            Err(diagnostic) => return Ok(Err(Box::new(rejected_report(PRODUCE_NIX_COMMAND, diagnostic)))),
         };
         let input = match read_nix_aterm_input(&logical_path, &file_path) {
             Ok(input) => input,
@@ -2933,7 +3306,7 @@ fn read_nix_aterm_drv_closure(
 fn read_nix_aterm_drv_dir_closure(
     drv_dir: &Path,
     root_derivation: &str,
-) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, ForeignImportCliReport>, RunError> {
+) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, Box<ForeignImportCliReport>>, RunError> {
     let inputs = match read_nix_aterm_drv_dir(drv_dir)? {
         Ok(inputs) => inputs,
         Err(report) => return Ok(Err(report)),
@@ -2944,13 +3317,13 @@ fn read_nix_aterm_drv_dir_closure(
     };
     Ok(match select_nix_derivation_json_closure(&closure, root_derivation) {
         Ok(selected) => Ok(selected),
-        Err(diagnostic) => Err(rejected_report(PRODUCE_NIX_COMMAND, diagnostic)),
+        Err(diagnostic) => Err(Box::new(rejected_report(PRODUCE_NIX_COMMAND, diagnostic))),
     })
 }
 
 fn read_nix_aterm_drv_dir(
     drv_dir: &Path,
-) -> Result<Result<Vec<AtermDerivationInput>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Vec<AtermDerivationInput>, Box<ForeignImportCliReport>>, RunError> {
     assert!(!NIX_LOGICAL_STORE_PREFIX.is_empty(), "Nix logical store prefix must not be empty");
     assert!(!DRV_FILE_EXTENSION.is_empty(), "ATerm drv extension must not be empty");
     let entries = fs::read_dir(drv_dir).map_err(|error| {
@@ -2966,10 +3339,10 @@ fn read_nix_aterm_drv_dir(
             continue;
         }
         if file_paths.len() >= MAX_ATERM_BUNDLE_DERIVATIONS {
-            return Ok(Err(nix_input_rejection(
+            return Ok(Err(Box::new(nix_input_rejection(
                 "nix-derivation-count-out-of-range",
                 "Nix derivation directory exceeds the file-count limit",
-            )));
+            ))));
         }
         file_paths.push(file_path);
     }
@@ -2979,15 +3352,15 @@ fn read_nix_aterm_drv_dir(
 
 fn read_nix_aterm_paths(
     file_paths: &[PathBuf],
-) -> Result<Result<Vec<AtermDerivationInput>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Vec<AtermDerivationInput>, Box<ForeignImportCliReport>>, RunError> {
     let mut inputs = Vec::with_capacity(file_paths.len());
     let mut total_bytes = 0usize;
     for file_path in file_paths {
         let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(Err(nix_input_rejection(
+            return Ok(Err(Box::new(nix_input_rejection(
                 "non-utf8-nix-derivation-filename",
                 "Nix derivation directory contains a non-UTF-8 filename",
-            )));
+            ))));
         };
         let logical_path = format!("{NIX_LOGICAL_STORE_PREFIX}/{file_name}");
         let input = match read_nix_aterm_input(&logical_path, file_path) {
@@ -3001,21 +3374,34 @@ fn read_nix_aterm_paths(
     Ok(Ok(inputs))
 }
 
-fn read_nix_aterm_input(logical_path: &str, file_path: &Path) -> Result<AtermDerivationInput, ForeignImportCliReport> {
-    let read_limit = MAX_ATERM_DERIVATION_BYTES.checked_add(1).expect("Nix derivation read limit must fit usize");
-    let read_limit_u64 = u64::try_from(read_limit).expect("Nix derivation read limit must fit u64");
+fn read_nix_aterm_input(
+    logical_path: &str,
+    file_path: &Path,
+) -> Result<AtermDerivationInput, Box<ForeignImportCliReport>> {
+    let read_limit = MAX_ATERM_DERIVATION_BYTES.checked_add(1).ok_or_else(|| {
+        Box::new(nix_input_rejection(
+            "nix-derivation-read-limit-overflow",
+            "Nix derivation read limit overflowed usize",
+        ))
+    })?;
+    let read_limit_u64 = u64::try_from(read_limit).map_err(|_| {
+        Box::new(nix_input_rejection(
+            "nix-derivation-read-limit-overflow",
+            "Nix derivation read limit does not fit u64",
+        ))
+    })?;
     let file = fs::File::open(file_path).map_err(|error| {
-        nix_input_rejection(
+        Box::new(nix_input_rejection(
             "unreadable-nix-derivation-file",
             &format!("reading {logical_path} from {}: {error}", file_path.display()),
-        )
+        ))
     })?;
     let mut bytes = Vec::new();
     file.take(read_limit_u64).read_to_end(&mut bytes).map_err(|error| {
-        nix_input_rejection(
+        Box::new(nix_input_rejection(
             "unreadable-nix-derivation-file",
             &format!("reading {logical_path} from {}: {error}", file_path.display()),
-        )
+        ))
     })?;
     Ok(AtermDerivationInput {
         logical_path: logical_path.to_string(),
@@ -3027,15 +3413,18 @@ fn push_bounded_nix_input(
     inputs: &mut Vec<AtermDerivationInput>,
     total_bytes: &mut usize,
     input: AtermDerivationInput,
-) -> Result<(), ForeignImportCliReport> {
+) -> Result<(), Box<ForeignImportCliReport>> {
     let next_total = total_bytes.checked_add(input.bytes.len()).ok_or_else(|| {
-        nix_input_rejection("nix-derivation-bundle-bytes-out-of-range", "Nix derivation bundle byte count overflowed")
+        Box::new(nix_input_rejection(
+            "nix-derivation-bundle-bytes-out-of-range",
+            "Nix derivation bundle byte count overflowed",
+        ))
     })?;
     if next_total > MAX_ATERM_BUNDLE_BYTES {
-        return Err(nix_input_rejection(
+        return Err(Box::new(nix_input_rejection(
             "nix-derivation-bundle-bytes-out-of-range",
             "Nix derivation bundle exceeds the total byte limit",
-        ));
+        )));
     }
     *total_bytes = next_total;
     inputs.push(input);
@@ -3044,10 +3433,10 @@ fn push_bounded_nix_input(
 
 fn parse_reviewed_nix_inputs(
     inputs: &[AtermDerivationInput],
-) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, ForeignImportCliReport>, RunError> {
+) -> Result<Result<crate::foreign_derivation_import::NixDerivationJsonClosure, Box<ForeignImportCliReport>>, RunError> {
     Ok(match parse_prefix_aware_aterm_bundle(NIX_LOGICAL_STORE_PREFIX, inputs) {
         Ok(closure) => Ok(closure),
-        Err(diagnostic) => Err(rejected_report(PRODUCE_NIX_COMMAND, diagnostic)),
+        Err(diagnostic) => Err(Box::new(rejected_report(PRODUCE_NIX_COMMAND, diagnostic))),
     })
 }
 
@@ -3081,36 +3470,33 @@ fn validate_inputs(
     accepted_report(VALIDATE_COMMAND, Some(translated), None)
 }
 
-fn plan_inputs(
+struct ForeignPlanInputs<'a> {
     graph: ForeignDerivationGraph,
     index: PackageIndex,
-    package: &str,
+    package: &'a str,
     policy: TranslationPolicy,
-    system: &str,
-    realization_route: Option<&str>,
-) -> ForeignImportCliReport {
-    let execution_profile = crunch_build::foreign_profile_for_producer(&graph.producer.kind);
-    plan_inputs_with_profile(graph, index, package, policy, system, &execution_profile, realization_route)
+    system: &'a str,
+    realization_route: Option<&'a str>,
+}
+
+fn plan_inputs(inputs: ForeignPlanInputs<'_>) -> ForeignImportCliReport {
+    let execution_profile = crunch_build::foreign_profile_for_producer(&inputs.graph.producer.kind);
+    plan_inputs_with_profile(inputs, &execution_profile)
 }
 
 fn plan_inputs_with_profile(
-    graph: ForeignDerivationGraph,
-    index: PackageIndex,
-    package: &str,
-    policy: TranslationPolicy,
-    system: &str,
+    inputs: ForeignPlanInputs<'_>,
     execution_profile: &ExecutionProfile,
-    realization_route: Option<&str>,
 ) -> ForeignImportCliReport {
     let (plan, receipt) = match compile_foreign_executable_plan_with_profile_and_route(
         &crate::foreign_executable_plan::ForeignExecutablePlanCompileRequest {
-            graph: &graph,
-            package_index: &index,
-            policy: &policy,
-            package,
-            system,
+            graph: &inputs.graph,
+            package_index: &inputs.index,
+            policy: &inputs.policy,
+            package: inputs.package,
+            system: inputs.system,
             execution_profile,
-            requested_route: realization_route,
+            requested_route: inputs.realization_route,
         },
     ) {
         Ok(result) => result,
@@ -3123,7 +3509,7 @@ fn read_optional_index(
     path: Option<&Path>,
     command: &str,
     port: &impl ForeignEffectPort,
-) -> Result<Result<Option<PackageIndex>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Option<PackageIndex>, Box<ForeignImportCliReport>>, RunError> {
     let Some(path) = path else {
         return Ok(Ok(None));
     };
@@ -3139,7 +3525,7 @@ fn read_optional_receipt(
     path: Option<&Path>,
     command: &str,
     port: &impl ForeignEffectPort,
-) -> Result<Result<Option<ImportReceipt>, ForeignImportCliReport>, RunError> {
+) -> Result<Result<Option<ImportReceipt>, Box<ForeignImportCliReport>>, RunError> {
     let Some(path) = path else {
         return Ok(Ok(None));
     };
@@ -3189,14 +3575,16 @@ fn verify_foreign_nario_evidence(path: &Path, expected: &NarioSourcePreparationE
     Ok(())
 }
 
-fn read_json<T: DeserializeOwned>(request: JsonReadRequest<'_>) -> Result<Result<T, ForeignImportCliReport>, RunError> {
+fn read_json<T: DeserializeOwned>(
+    request: JsonReadRequest<'_>,
+) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError> {
     read_json_with_limit(request, DEFAULT_FOREIGN_JSON_ARTIFACT_BYTES_MAX)
 }
 
 fn read_json_with_limit<T: DeserializeOwned>(
     request: JsonReadRequest<'_>,
     max_bytes: u64,
-) -> Result<Result<T, ForeignImportCliReport>, RunError> {
+) -> Result<Result<T, Box<ForeignImportCliReport>>, RunError> {
     assert!(max_bytes > 0, "foreign JSON byte limit must be positive");
     let read_limit = max_bytes
         .checked_add(1)
@@ -3208,22 +3596,24 @@ fn read_json_with_limit<T: DeserializeOwned>(
     file.take(read_limit).read_to_end(&mut contents).map_err(|error| {
         RunError::Internal(format!("reading foreign import {} {}: {error}", request.artifact, request.path.display()))
     })?;
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Ok(Err(rejected_report(
+    let content_len = u64::try_from(contents.len())
+        .map_err(|_| RunError::Internal(format!("{} byte length exceeds u64", request.artifact)))?;
+    if content_len > max_bytes {
+        return Ok(Err(Box::new(rejected_report(
             request.command,
             diagnostic(
                 "foreign-json-bytes-out-of-range",
                 None,
                 &format!("{} exceeds {max_bytes} bytes", request.artifact),
             ),
-        )));
+        ))));
     }
     match serde_json::from_slice::<T>(&contents) {
         Ok(value) => Ok(Ok(value)),
-        Err(error) => Ok(Err(rejected_report(
+        Err(error) => Ok(Err(Box::new(rejected_report(
             request.command,
             diagnostic("malformed-json", None, &format!("{}: {error}", request.artifact)),
-        ))),
+        )))),
     }
 }
 
@@ -3712,7 +4102,14 @@ mod tests {
         let (graph, index) = crate::foreign_derivation_import::guix_like_hello_fixture();
         let policy = fixture_policy();
 
-        let report = plan_inputs(graph, index, DEFAULT_PACKAGE_NAME, policy, DEFAULT_SYSTEM, None);
+        let report = plan_inputs(ForeignPlanInputs {
+            graph,
+            index,
+            package: DEFAULT_PACKAGE_NAME,
+            policy,
+            system: DEFAULT_SYSTEM,
+            realization_route: None,
+        });
         let plan = report
             .plan
             .as_ref()
@@ -3728,9 +4125,16 @@ mod tests {
     #[test]
     fn validate_foreign_build_cores_bounds_and_route() {
         let (graph, index) = crate::foreign_derivation_import::guix_like_hello_fixture();
-        let mut plan = plan_inputs(graph, index, DEFAULT_PACKAGE_NAME, fixture_policy(), DEFAULT_SYSTEM, None)
-            .plan
-            .unwrap();
+        let mut plan = plan_inputs(ForeignPlanInputs {
+            graph,
+            index,
+            package: DEFAULT_PACKAGE_NAME,
+            policy: fixture_policy(),
+            system: DEFAULT_SYSTEM,
+            realization_route: None,
+        })
+        .plan
+        .unwrap();
 
         assert!(validate_foreign_build_cores(1, &plan).is_ok());
         assert!(validate_foreign_build_cores(0, &plan).is_err());
@@ -3768,7 +4172,14 @@ mod tests {
     #[test]
     fn nario_source_request_core_rejects_archive_key_and_route_limits() {
         let (graph, index) = crate::foreign_derivation_import::guix_like_hello_fixture();
-        let report = plan_inputs(graph, index, DEFAULT_PACKAGE_NAME, fixture_policy(), DEFAULT_SYSTEM, None);
+        let report = plan_inputs(ForeignPlanInputs {
+            graph,
+            index,
+            package: DEFAULT_PACKAGE_NAME,
+            policy: fixture_policy(),
+            system: DEFAULT_SYSTEM,
+            realization_route: None,
+        });
         let mut plan = report.plan.unwrap();
         let too_many_archives = vec![PathBuf::from("fixture.nario"); NARIO_SOURCE_ARCHIVE_COUNT_MAX.saturating_add(1)];
         let too_many_keys = vec!["key".to_string(); crunch_store::NARIO_V2_TRUSTED_KEYS_MAX.saturating_add(1)];
@@ -3805,7 +4216,14 @@ mod tests {
     fn cache_only_plan_trust_keys_are_loaded_from_bound_cache_urls() {
         const CACHE_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
         let (graph, index) = crate::foreign_derivation_import::guix_like_hello_fixture();
-        let report = plan_inputs(graph, index, DEFAULT_PACKAGE_NAME, fixture_policy(), DEFAULT_SYSTEM, None);
+        let report = plan_inputs(ForeignPlanInputs {
+            graph,
+            index,
+            package: DEFAULT_PACKAGE_NAME,
+            policy: fixture_policy(),
+            system: DEFAULT_SYSTEM,
+            realization_route: None,
+        });
         let mut plan = report.plan.unwrap();
         plan.realization_route = Some(crate::foreign_executable_plan::CACHE_ONLY_PRESERVE_ROUTE.to_string());
         plan.substitution_audit = vec![crate::foreign_derivation_import::SubstitutionAuditEvent {

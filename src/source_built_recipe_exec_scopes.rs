@@ -27,7 +27,8 @@ impl SourceScopes {
         let scopes = attributes.map_or(&[][..], |attributes| attributes.timeout_scopes.as_slice());
         let common = self.active.iter().zip(scopes).take_while(|(old, new)| old.as_str() == new.id).count();
         for id in self.active.drain(common..) {
-            self.seen.get_mut(&id).expect("active original timeout identity").closed = true;
+            let record = self.seen.get_mut(&id).ok_or_else(|| error("active original timeout identity missing"))?;
+            record.closed = true;
         }
         for scope in scopes {
             if let Some(original) = self.seen.get(&scope.id) {
@@ -41,28 +42,28 @@ impl SourceScopes {
                 }
                 continue;
             }
-            let now = Instant::now();
-            let deadline = if let Some(absolute) = scope.monotonic_deadline_ns {
-                let clock = monotonic_ns()?;
-                let duration = scope
-                    .seconds_max
-                    .checked_mul(1_000_000_000)
-                    .ok_or_else(|| error("source timeout duration overflow"))?;
-                if absolute > clock.checked_add(duration).ok_or_else(|| error("source timeout clock overflow"))? {
-                    return Err(error("source timeout deadline increases its declared original arena"));
-                }
-                let remaining = absolute
-                    .checked_sub(clock)
-                    .filter(|ns| *ns > 0)
-                    .ok_or_else(|| error("actual original source timeout expired"))?;
-                now.checked_add(Duration::from_nanos(remaining))
-            } else {
+            let now = crate::host_environment::monotonic_now();
+            let Some(absolute) = scope.monotonic_deadline_ns else {
                 return Err(error("source timeout scope lacks its authenticated original entry deadline"));
+            };
+            let clock = monotonic_ns()?;
+            let duration = scope
+                .seconds_max
+                .checked_mul(1_000_000_000)
+                .ok_or_else(|| error("source timeout duration overflow"))?;
+            if absolute > clock.checked_add(duration).ok_or_else(|| error("source timeout clock overflow"))? {
+                return Err(error("source timeout deadline increases its declared original arena"));
             }
-            .ok_or_else(|| error("source timeout deadline overflow"))?;
+            let remaining = absolute
+                .checked_sub(clock)
+                .filter(|ns| *ns > 0)
+                .ok_or_else(|| error("actual original source timeout expired"))?;
+            let deadline = now
+                .checked_add(Duration::from_nanos(remaining))
+                .ok_or_else(|| error("source timeout deadline overflow"))?;
             self.seen.insert(scope.id.clone(), ScopeRecord {
                 seconds_max: scope.seconds_max,
-                monotonic_deadline_ns: scope.monotonic_deadline_ns.expect("authenticated original deadline"),
+                monotonic_deadline_ns: absolute,
                 deadline,
                 closed: false,
             });
@@ -74,7 +75,7 @@ impl SourceScopes {
         self.active.iter().fold(outer, |deadline, id| deadline.min(self.seen[id].deadline))
     }
     pub(super) fn check(&self) -> Result<(), RunError> {
-        let now = Instant::now();
+        let now = crate::host_environment::monotonic_now();
         if self.active.iter().any(|id| now >= self.seen[id].deadline) {
             return Err(error("actual original source timeout arena expired"));
         }
@@ -82,7 +83,9 @@ impl SourceScopes {
     }
     pub(super) fn finish(&mut self) {
         for id in self.active.drain(..) {
-            self.seen.get_mut(&id).expect("active original timeout identity").closed = true;
+            if let Some(record) = self.seen.get_mut(&id) {
+                record.closed = true;
+            }
         }
     }
 }

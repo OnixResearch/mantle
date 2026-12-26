@@ -50,7 +50,8 @@ impl HostContextPort for ProcessLocationPort {
     }
 
     fn unix_time(&self) -> Result<std::time::Duration, std::time::SystemTimeError> {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        let clock = cap_std::time::SystemClock::new(cap_std::ambient_authority());
+        clock.now().into_std().duration_since(std::time::UNIX_EPOCH)
     }
 }
 
@@ -74,18 +75,18 @@ fn observe_location(
     }])
     .map_err(|error| RunError::Internal(error.code().to_string()))?;
     let result = read();
-    let succeeded = result.as_ref().is_ok_and(|path| path.is_absolute());
+    let is_absolute_location = result.as_ref().is_ok_and(|path| path.is_absolute());
     let observation = Observation {
         effect_id: EffectId(id.to_string()),
         kind,
-        status: if succeeded {
+        status: if is_absolute_location {
             ObservationStatus::Succeeded
         } else {
             ObservationStatus::Failed
         },
         output: EffectOutput::None,
         usage: EffectMeasure::Calls(1),
-        diagnostics_code: (!succeeded).then(|| "host-location-unavailable".to_string()),
+        diagnostics_code: (!is_absolute_location).then(|| "host-location-unavailable".to_string()),
     };
     let outcome = classify_observations(&plan, &[observation]);
     let path = result.map_err(|error| RunError::Internal(format!("{label}: {error}")))?;
@@ -100,9 +101,12 @@ pub(crate) fn unix_time_now() -> Result<std::time::Duration, std::time::SystemTi
     ProcessLocationPort.unix_time()
 }
 
+/// Monotonic clock instant produced by the capability-based host clock port.
+pub(crate) type MonotonicInstant = cap_std::time::Instant;
+
 /// Capture one explicit monotonic instant via the host port.
-pub(crate) fn monotonic_now() -> std::time::Instant {
-    std::time::Instant::now()
+pub(crate) fn monotonic_now() -> MonotonicInstant {
+    cap_std::time::MonotonicClock::new(cap_std::ambient_authority()).now()
 }
 
 /// Capture one explicit wall-clock input before time-dependent policy runs.
@@ -171,31 +175,32 @@ pub(crate) fn export_state_dir(state_dir: &Path) -> Result<(), RunError> {
     // SAFETY: the CLI exports one state directory before it spawns any child, so
     // no other thread in this process reads the environment concurrently.
     unsafe { ProcessLocationPort.export_state_directory(exported_state_dir) };
-    let matches = ProcessLocationPort.inherited_state_directory().as_deref() == Some(exported_state_dir.as_os_str());
+    let is_matching_export =
+        ProcessLocationPort.inherited_state_directory().as_deref() == Some(exported_state_dir.as_os_str());
     let observations = [
         Observation {
             effect_id: EffectId("state-directory-environment-export".to_string()),
             kind: EffectKind::WriteEnvironment,
-            status: if matches {
+            status: if is_matching_export {
                 ObservationStatus::Succeeded
             } else {
                 ObservationStatus::Failed
             },
             output: EffectOutput::None,
             usage: EffectMeasure::Calls(1),
-            diagnostics_code: (!matches).then(|| "state-directory-environment-mismatch".to_string()),
+            diagnostics_code: (!is_matching_export).then(|| "state-directory-environment-mismatch".to_string()),
         },
         Observation {
             effect_id: EffectId("state-directory-environment-readback".to_string()),
             kind: EffectKind::ReadEnvironment,
-            status: if matches {
+            status: if is_matching_export {
                 ObservationStatus::Succeeded
             } else {
                 ObservationStatus::Failed
             },
             output: EffectOutput::None,
             usage: EffectMeasure::Calls(1),
-            diagnostics_code: (!matches).then(|| "state-directory-environment-mismatch".to_string()),
+            diagnostics_code: (!is_matching_export).then(|| "state-directory-environment-mismatch".to_string()),
         },
     ];
     if classify_observations(&plan, &observations) != ApplicationOutcome::Completed {

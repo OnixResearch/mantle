@@ -138,14 +138,13 @@ impl Bundle<'_, '_, '_> {
         for (index, reference) in self.assertions.drain(..).enumerate() {
             inputs.insert(format!("assertion-{index}"), reference);
         }
-        let reference = super::exec(
-            &mut self.program,
+        let reference = super::exec(&mut self.program, super::ExecSpec {
             id,
-            cp,
+            executable: cp,
             inputs,
-            vec![input("source", path), out("")],
-            ArtifactKind::Executable,
-        );
+            arguments: vec![input("source", path), out("")],
+            kind: ArtifactKind::Executable,
+        });
         self.members.insert(format!("gcc/{path}"), reference.clone());
         Ok(reference)
     }
@@ -277,11 +276,18 @@ impl Bundle<'_, '_, '_> {
     }
     fn stagex_tree(&mut self, suffix: &str, entries: &[(&str, &str)]) -> Result<ArtifactRef, RunError> {
         let id = self.id(suffix);
+        let max_entries = entries.len();
         let mut inputs = Files::new();
         let mut paths = BTreeMap::new();
         for (index, (path, key)) in entries.iter().enumerate() {
             let name = format!("member-{index}");
             let reference = predecessor(self.request, key)?;
+            if inputs.len() >= max_entries {
+                return Err(error("StageX tree inputs exceeded declared entry count"));
+            }
+            if paths.len() >= max_entries {
+                return Err(error("StageX tree paths exceeded declared entry count"));
+            }
             inputs.insert(name.clone(), reference.clone());
             paths.insert((*path).into(), name);
             self.members.insert(format!("{suffix}/{path}"), reference);
@@ -302,40 +308,79 @@ impl Bundle<'_, '_, '_> {
     }
 }
 
-pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
-    let (_, gcc) = dep(request, "gcc-4.0.4-musl-pass4-v7")?;
-    let (_, musl) = dep(request, "musl-1.1.24-gcc-pass4-v2")?;
-    let (_, binutils) = dep(request, "binutils-2.30-gcc-pass4-v17")?;
-    let (_, make) = dep(request, "make-3.82-tcc")?;
-    let (_, stage0) = dep(request, "stage0-posix")?;
-    let own_drv = request.node.drv_path.to_absolute_path_with_prefix(&request.request.proof.logical_store_prefix);
-    let prefix = request
-        .logical_outputs
-        .get(&format!("{own_drv}:out"))
-        .ok_or_else(|| error("generator bundle original output path is missing"))?;
-    let mut b = Bundle {
-        request,
-        program: NativeNodeProgram {
-            steps: Vec::new(),
-            timeout_groups: Vec::new(),
-            outputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            phase_tools: BTreeMap::new(),
-            files: BTreeMap::new(),
-        },
-        tree: None,
-        assertions: Vec::new(),
-        members: Files::new(),
-    };
-    let cp = predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/cp")?;
-    let chmod = predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/chmod")?;
-    let mkdir = predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/mkdir")?;
-    let sed = b.stagex_tree("sed", &[("bin/sed", "stagex-transition:sed-4.0.9")])?;
-    let diffutils = b.stagex_tree("diffutils", &[
-        ("bin/cmp", "stagex-transition:diffutils-cmp-2.7"),
-        ("bin/diff", "stagex-transition:diffutils-diff-2.7"),
-    ])?;
-    let gcc_tree = gcc
+struct BundleDeps<'a> {
+    gcc: &'a NativeNodeProgram,
+    musl: &'a NativeNodeProgram,
+    binutils: &'a NativeNodeProgram,
+    make: &'a NativeNodeProgram,
+    stage0: &'a NativeNodeProgram,
+}
+
+struct CoreTools {
+    cp: ArtifactRef,
+    chmod: ArtifactRef,
+    mkdir: ArtifactRef,
+}
+
+struct SmokeTools {
+    gcc_driver: ArtifactRef,
+    gcc_cc1: ArtifactRef,
+    collect_tool: ArtifactRef,
+}
+
+struct PhaseSpec {
+    executable: ArtifactRef,
+    expected_image: RecipeWord,
+    inputs: Files,
+    outputs: BTreeMap<String, RecipeOutput>,
+    path_mappings: BTreeMap<String, String>,
+}
+
+fn build_gcc_phase(mounts: &BTreeMap<String, String>, spec: PhaseSpec) -> GccPhase {
+    GccPhase {
+        executable: spec.executable,
+        expected_image: spec.expected_image,
+        inputs: spec.inputs,
+        outputs: spec.outputs,
+        path_mappings: spec.path_mappings,
+        runtime_mounts: mounts.clone(),
+        environment: BTreeMap::new(),
+        output_seeds: BTreeMap::new(),
+        cwd_output: None,
+        guard: None,
+        exit_policy: exact(),
+        merge_stderr: false,
+        invocation_input: None,
+    }
+}
+
+fn input_path_maps(inputs: &Files, prefix: &str) -> BTreeMap<String, String> {
+    let mut maps = inputs
+        .keys()
+        .map(|name| (format!("/inputs/{name}"), format!("/inputs/{name}")))
+        .collect::<BTreeMap<_, _>>();
+    maps.insert(prefix.to_string(), prefix.to_string());
+    maps
+}
+
+fn resolve_deps<'a>(request: &'a NativeNodeRequest<'_, '_>) -> Result<BundleDeps<'a>, RunError> {
+    Ok(BundleDeps {
+        gcc: dep(request, "gcc-4.0.4-musl-pass4-v7")?.1,
+        musl: dep(request, "musl-1.1.24-gcc-pass4-v2")?.1,
+        binutils: dep(request, "binutils-2.30-gcc-pass4-v17")?.1,
+        make: dep(request, "make-3.82-tcc")?.1,
+        stage0: dep(request, "stage0-posix")?.1,
+    })
+}
+
+fn verify_prerequisites(
+    b: &mut Bundle<'_, '_, '_>,
+    deps: &BundleDeps<'_>,
+    sed: &ArtifactRef,
+    diffutils: &ArtifactRef,
+) -> Result<(ArtifactRef, &'static str), RunError> {
+    let gcc_tree = deps
+        .gcc
         .outputs
         .get("out")
         .cloned()
@@ -343,17 +388,18 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
     b.check("require-gcc", gcc_tree.clone(), "bin/gcc", "-x")?;
     b.check("require-cc1", gcc_tree, "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1", "-x")?;
     for (label, reference, flag) in [
-        ("libc", member(musl, "lib/libc.a")?, "-s"),
-        ("make", member(make, "bin/make")?, "-x"),
+        ("libc", member(deps.musl, "lib/libc.a")?, "-s"),
+        ("make", member(deps.make, "bin/make")?, "-x"),
     ] {
         b.check(&format!("require-{label}"), reference, "", flag)?;
     }
     for tool in ["as", "ld", "ar", "ranlib", "readelf"] {
-        b.check(&format!("require-{tool}"), member(binutils, &format!("bin/{tool}"))?, "", "-x")?;
+        b.check(&format!("require-{tool}"), member(deps.binutils, &format!("bin/{tool}"))?, "", "-x")?;
     }
     b.check("require-sed", sed.clone(), "bin/sed", "-x")?;
     b.check("require-diff", diffutils.clone(), "bin/diff", "-x")?;
-    let mut archives = request
+    let mut archives = b
+        .request
         .sources
         .values()
         .filter(|source| source.original_output.ends_with("-automake-1.15.1-config-sub-src"));
@@ -367,25 +413,31 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
         .into_iter()
         .find(|path| archive.preparation_path.join(path).is_file())
         .ok_or_else(|| error("missing original Automake 1.15.1 lib/config.sub"))?;
-    b.check("require-config-sub", archive.artifact.clone(), config_sub, "-s")?;
-    let gcc_driver = b.project_compiler(gcc, "bin/gcc", "select-gcc", cp.clone())?;
-    let gcc_cc1 =
-        b.project_compiler(gcc, "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1", "select-cc1", cp.clone())?;
-    let collect_tool =
-        b.project_compiler(gcc, "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/collect2", "select-collect2", cp.clone())?;
+    let artifact = archive.artifact.clone();
+    b.check("require-config-sub", artifact.clone(), config_sub, "-s")?;
+    Ok((artifact, config_sub))
+}
+
+fn copy_bundle_trees(
+    b: &mut Bundle<'_, '_, '_>,
+    deps: &BundleDeps<'_>,
+    tools: &CoreTools,
+    extras: [(&str, ArtifactRef); 2],
+    prefix: &str,
+) -> Result<ArtifactRef, RunError> {
     for (destination, dependency) in [
-        ("gcc", gcc),
-        ("musl", musl),
-        ("binutils", binutils),
-        ("make", make),
-        ("stage0", stage0),
+        ("gcc", deps.gcc),
+        ("musl", deps.musl),
+        ("binutils", deps.binutils),
+        ("make", deps.make),
+        ("stage0", deps.stage0),
     ] {
         let tree = dependency
             .outputs
             .get("out")
             .cloned()
             .ok_or_else(|| error("original generator dependency has no out tree"))?;
-        b.change(&format!("copy-{destination}"), cp.clone(), Files::from([("source".into(), tree)]), vec![
+        b.change(&format!("copy-{destination}"), tools.cp.clone(), Files::from([("source".into(), tree)]), vec![
             literal("-R"),
             input("source", ""),
             out(destination),
@@ -396,14 +448,14 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
             }
         }
     }
-    for (destination, tree) in [("sed", sed), ("diffutils", diffutils)] {
-        b.change(&format!("copy-{destination}"), cp.clone(), Files::from([("source".into(), tree)]), vec![
+    for (destination, tree) in extras {
+        b.change(&format!("copy-{destination}"), tools.cp.clone(), Files::from([("source".into(), tree)]), vec![
             literal("-R"),
             input("source", ""),
             out(destination),
         ]);
     }
-    b.change("gcc-writable", chmod.clone(), Files::new(), vec![literal("-R"), literal("u+w"), out("gcc")]);
+    b.change("gcc-writable", tools.chmod.clone(), Files::new(), vec![literal("-R"), literal("u+w"), out("gcc")]);
     for name in ["as", "ld"] {
         let template = source_block(&format!("      $BB cat > \"$out/gcc/bin/{name}\" <<EOF\n"))?;
         let text = template
@@ -412,11 +464,13 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
             .replace("$GCC_VERSION", "4.0.4")
             .replace("\\$", "$");
         let text = b.text(&format!("{name}-source"), text);
-        let text = b.executable_text(&format!("{name}-mode"), text, chmod.clone());
-        b.change(&format!("install-{name}-source"), cp.clone(), Files::from([("source".into(), text.clone())]), vec![
-            input("source", ""),
-            out(&format!("gcc/bin/{name}")),
-        ]);
+        let text = b.executable_text(&format!("{name}-mode"), text, tools.chmod.clone());
+        b.change(
+            &format!("install-{name}-source"),
+            tools.cp.clone(),
+            Files::from([("source".into(), text.clone())]),
+            vec![input("source", ""), out(&format!("gcc/bin/{name}"))],
+        );
         b.members.insert(format!("gcc/bin/{name}"), text);
     }
     let tree = b.tree.clone().ok_or_else(|| error("generator bundle installation produced no tree"))?;
@@ -428,79 +482,41 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
     ] {
         b.check(&format!("installed-{suffix}"), tree.clone(), path, flag)?;
     }
-    let smoke =
-        b.text("relocated-smoke-source", source_block("      $BB cat > \"$WORK/relocated-smoke.c\" <<'EOF'\n")?);
-    let target = b.text(
-        "relocated-smoke-target",
-        "Original specs-query output pathname; the actual linker owns its executable output.\n".into(),
-    );
-    let mounts = BTreeMap::from([(prefix.clone(), "bundle".into())]);
-    let mut inputs = Files::from([
-        ("bundle".into(), tree),
-        ("unit.c".into(), smoke),
-        ("target".into(), target),
-    ]);
-    for (index, reference) in b.assertions.drain(..).enumerate() {
-        inputs.insert(format!("assertion-{index}"), reference);
-    }
-    let environment = BTreeMap::from([
-        ("MANTLE_GCC_ASSEMBLER".into(), runtime(prefix, "binutils/bin/as")),
-        ("MANTLE_GCC_LINKER".into(), runtime(prefix, "binutils/bin/ld")),
-        ("MANTLE_GCC_LINK_LIBC".into(), runtime(prefix, "musl/lib/libc.a")),
-        ("MANTLE_GCC_LINK_LIBM".into(), runtime(prefix, "musl/lib/libm.a")),
-        ("MANTLE_GCC_LINK_CRT".into(), runtime(prefix, "musl/lib")),
-    ]);
-    let maps = || {
-        let mut maps = inputs
-            .keys()
-            .map(|name| (format!("/inputs/{name}"), format!("/inputs/{name}")))
-            .collect::<BTreeMap<_, _>>();
-        maps.insert(prefix.clone(), prefix.clone());
-        maps
-    };
-    let phase = |executable: ArtifactRef,
-                 image: RecipeWord,
-                 extra: Files,
-                 outputs: BTreeMap<String, RecipeOutput>,
-                 path_mappings: BTreeMap<String, String>| GccPhase {
-        executable,
-        expected_image: image,
-        inputs: extra,
-        outputs,
-        path_mappings,
-        runtime_mounts: mounts.clone(),
-        environment: BTreeMap::new(),
-        output_seeds: BTreeMap::new(),
-        cwd_output: None,
-        guard: None,
-        exit_policy: exact(),
-        merge_stderr: false,
-        invocation_input: None,
-    };
-    let id = b.id("relocated-smoke");
+    Ok(tree)
+}
+
+fn build_smoke_phases(
+    request: &NativeNodeRequest<'_, '_>,
+    id: &str,
+    prefix: &str,
+    inputs: &Files,
+    smoke: &(&BundleDeps<'_>, &SmokeTools),
+) -> Result<(Vec<GccPhase>, ArtifactRef), RunError> {
+    let (deps, tools) = *smoke;
+    let mounts = BTreeMap::from([(prefix.to_string(), "bundle".into())]);
     let disk = request.request.proof.resource_bounds.disk_bytes_max;
-    let mut cc_map = maps();
+    let mut cc_map = input_path_maps(inputs, prefix);
     cc_map.insert("/tmp".into(), "/outputs/temps".into());
-    let mut cc1 = phase(
-        gcc_cc1,
-        runtime(prefix, format!("{GCC_EXEC}/cc1")),
-        Files::new(),
-        BTreeMap::from([("temps".into(), bounded(ArtifactKind::Tree, disk))]),
-        cc_map,
-    );
+    let mut cc1 = build_gcc_phase(&mounts, PhaseSpec {
+        executable: tools.gcc_cc1.clone(),
+        expected_image: runtime(prefix, format!("{GCC_EXEC}/cc1")),
+        inputs: Files::new(),
+        outputs: BTreeMap::from([("temps".into(), bounded(ArtifactKind::Tree, disk))]),
+        path_mappings: cc_map,
+    });
     cc1.cwd_output = Some("temps".into());
-    let mut as_map = maps();
+    let mut as_map = input_path_maps(inputs, prefix);
     as_map.insert("/tmp".into(), "/outputs/temps".into());
-    let mut assembler = phase(
-        member(binutils, "bin/as")?,
-        runtime(prefix, "gcc/bin/as"),
-        Files::from([("assembly".into(), gcc_phase_output(STAGE, &id, 0, "temps"))]),
-        BTreeMap::from([("temps".into(), bounded(ArtifactKind::Tree, disk))]),
-        as_map,
-    );
+    let mut assembler = build_gcc_phase(&mounts, PhaseSpec {
+        executable: member(deps.binutils, "bin/as")?,
+        expected_image: runtime(prefix, "gcc/bin/as"),
+        inputs: Files::from([("assembly".into(), gcc_phase_output(STAGE, id, 0, "temps"))]),
+        outputs: BTreeMap::from([("temps".into(), bounded(ArtifactKind::Tree, disk))]),
+        path_mappings: as_map,
+    });
     assembler.cwd_output = Some("temps".into());
     assembler.output_seeds.insert("temps".into(), "assembly".into());
-    let mut collect_map = maps();
+    let mut collect_map = input_path_maps(inputs, prefix);
     collect_map.insert("/tmp".into(), "/inputs/objects".into());
     // The original bundle explicitly normalizes absolute predecessor libgcc
     // archives. Bind that file-only policy before collect2's query; no prior
@@ -516,113 +532,33 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
             );
         }
     }
-    let objects = gcc_phase_output(STAGE, &id, 1, "temps");
-    let mut collect = phase(
-        collect_tool.clone(),
-        runtime(prefix, format!("{GCC_EXEC}/collect2")),
-        Files::from([("objects".into(), objects.clone())]),
-        BTreeMap::from([("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX))]),
-        collect_map,
-    );
+    let objects = gcc_phase_output(STAGE, id, 1, "temps");
+    let mut collect = build_gcc_phase(&mounts, PhaseSpec {
+        executable: tools.collect_tool.clone(),
+        expected_image: runtime(prefix, format!("{GCC_EXEC}/collect2")),
+        inputs: Files::from([("objects".into(), objects.clone())]),
+        outputs: BTreeMap::from([("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX))]),
+        path_mappings: collect_map,
+    });
     collect.environment.insert("MANTLE_COLLECT2_PHASE_QUERY".into(), literal("1"));
     collect.environment.insert("MANTLE_COLLECT2_PHASE_LINKER".into(), runtime(prefix, "gcc/bin/ld"));
-    let args = vec![
-        runtime_flag("-B", prefix, "gcc/bin"),
-        runtime_flag("-B", prefix, GCC_EXEC),
-        runtime_flag("-B", prefix, GCC_LIB),
-        prefixed("-I", runtime(prefix, "musl/include")),
-        literal("-static"),
-        input("unit.c", ""),
-        literal("-o"),
-        input("target", ""),
-        literal("-###"),
-    ];
-    let request_inputs = referenced_input_names(args.iter(), &mounts, &environment);
-    let driver = gcc_driver;
-    let command = b.text(
-        "relocated-smoke-request",
-        serde_json::to_string(&RecipeInvocation {
-            arguments: args,
-            environment: environment.clone(),
-            cwd: None,
-            argv0: Some(runtime(prefix, "gcc/bin/gcc")),
-            executable_path: None,
-            workspace_mounts: BTreeMap::new(),
-            readonly_input_roots: Vec::new(),
-            process_attributes: None,
-            descriptors: None,
-        })
-        .map_err(|cause| error(format!("original generator smoke request: {cause}")))?,
-    );
-    let mut query_inputs = inputs.clone();
-    query_inputs.insert("original-invocation".into(), command);
-    let mut r = recipe(&mut b.program);
-    let query = append_gcc_request_invocation(
-        &mut r,
-        GccInvocation {
-            id: id.clone(),
-            driver: driver.clone(),
-            splitter: request.gcc_splitter.clone(),
-            inputs: query_inputs,
-            arguments: Vec::new(),
-            environment: BTreeMap::new(),
-            runtime_mounts: mounts.clone(),
-            cwd_input: None,
-            phases: vec![cc1, assembler, collect],
-        },
-        "original-invocation".into(),
-        request_inputs,
-    )?;
-    b.program.steps = r.steps;
-    b.program.timeout_groups = r.timeout_groups;
-    inputs.insert("objects".into(), objects);
-    let adapted = append_gcc4_link_seam(request, &mut b.program, Gcc4LinkSeamInvocation {
-        id: format!("{id}.linker-seam"),
-        query: query.phase_outputs[2]["stdout"].clone(),
-        seam: Gcc4LinkSeam::GeneratorBase,
-        inputs: inputs.clone(),
-        expected_image: runtime(prefix, "gcc/bin/ld"),
-        linker_image: runtime(prefix, "binutils/bin/ld"),
-        crt_directory: runtime(prefix, "musl/lib"),
-        libc: runtime(prefix, "musl/lib/libc.a"),
-        libm: runtime(prefix, "musl/lib/libm.a"),
-        libgcc: runtime(prefix, format!("{GCC_LIB}/libgcc.a")),
-        runtime_supplement: literal(""),
-        compatibility_object: literal(""),
-        runtime_mounts: mounts.clone(),
-        guard: None,
-        exit_policy: exact(),
-    })?;
-    let mut ld_map = inputs
-        .keys()
-        .map(|name| (format!("/inputs/{name}"), format!("/inputs/{name}")))
-        .collect::<BTreeMap<_, _>>();
-    ld_map.insert(prefix.clone(), prefix.clone());
-    ld_map.insert("/inputs/target".into(), "/outputs/result".into());
-    let linker = phase(
-        member(binutils, "bin/ld")?,
-        runtime(prefix, "binutils/bin/ld"),
-        Files::new(),
-        BTreeMap::from([("result".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-        ld_map,
-    );
-    let mut r = recipe(&mut b.program);
-    let linked = append_gcc_response_phases(&mut r, GccResponseInvocation {
-        authored_inputs: std::collections::BTreeSet::new(),
-        id: format!("{id}.ld"),
-        splitter: request.gcc_splitter.clone(),
-        inputs,
-        log: adapted.query,
-        environment,
-        cwd_input: None,
-        phases: vec![linker],
-    })?;
-    b.program.steps = r.steps;
-    b.program.timeout_groups = r.timeout_groups;
+    Ok((vec![cc1, assembler, collect], objects))
+}
+
+struct SmokeLinkSpec<'a> {
+    id: &'a str,
+    prefix: &'a str,
+    binutils: &'a NativeNodeProgram,
+    query_stdout: ArtifactRef,
+    inputs: Files,
+    environment: BTreeMap<String, RecipeWord>,
+}
+
+fn append_smoke_run_step(b: &mut Bundle<'_, '_, '_>, executable: ArtifactRef, outcome: ArtifactRef) {
     let run_id = b.id("relocated-smoke-run");
     b.program.steps.push(RecipeStep {
         id: run_id.clone(),
-        inputs: Files::from([("executable".into(), linked.phase_outputs[0]["result"].clone())]),
+        inputs: Files::from([("executable".into(), executable)]),
         outputs: BTreeMap::from([
             ("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX)),
             ("stderr".into(), bounded(ArtifactKind::Text, FILE_MAX)),
@@ -644,28 +580,233 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodePro
             command_state: None,
         },
     });
-    b.assertions.extend([produced(&run_id, "exit-status"), adapted.outcome]);
-    b.change("config-sub-directory", mkdir, Files::new(), vec![literal("-p"), out("share/automake")]);
-    let config_id = b.id("config-sub-copy");
-    let config = super::exec(
-        &mut b.program,
-        config_id,
-        cp.clone(),
-        Files::from([("source".into(), archive.artifact.clone())]),
-        vec![input("source", config_sub), out("")],
-        ArtifactKind::Text,
+    b.assertions.extend([produced(&run_id, "exit-status"), outcome]);
+}
+
+fn append_smoke_link_and_run(b: &mut Bundle<'_, '_, '_>, spec: SmokeLinkSpec<'_>) -> Result<(), RunError> {
+    let mounts = BTreeMap::from([(spec.prefix.to_string(), "bundle".into())]);
+    let adapted = append_gcc4_link_seam(b.request, &mut b.program, Gcc4LinkSeamInvocation {
+        id: format!("{}.linker-seam", spec.id),
+        query: spec.query_stdout,
+        seam: Gcc4LinkSeam::GeneratorBase,
+        inputs: spec.inputs.clone(),
+        expected_image: runtime(spec.prefix, "gcc/bin/ld"),
+        linker_image: runtime(spec.prefix, "binutils/bin/ld"),
+        crt_directory: runtime(spec.prefix, "musl/lib"),
+        libc: runtime(spec.prefix, "musl/lib/libc.a"),
+        libm: runtime(spec.prefix, "musl/lib/libm.a"),
+        libgcc: runtime(spec.prefix, format!("{GCC_LIB}/libgcc.a")),
+        runtime_supplement: literal(""),
+        compatibility_object: literal(""),
+        runtime_mounts: mounts.clone(),
+        guard: None,
+        exit_policy: exact(),
+    })?;
+    let mut ld_map = input_path_maps(&spec.inputs, spec.prefix);
+    ld_map.insert("/inputs/target".into(), "/outputs/result".into());
+    let linker = build_gcc_phase(&mounts, PhaseSpec {
+        executable: member(spec.binutils, "bin/ld")?,
+        expected_image: runtime(spec.prefix, "binutils/bin/ld"),
+        inputs: Files::new(),
+        outputs: BTreeMap::from([("result".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+        path_mappings: ld_map,
+    });
+    let mut r = recipe(&mut b.program);
+    let linked = append_gcc_response_phases(&mut r, GccResponseInvocation {
+        authored_inputs: std::collections::BTreeSet::new(),
+        id: format!("{}.ld", spec.id),
+        splitter: b.request.gcc_splitter.clone(),
+        inputs: spec.inputs,
+        log: adapted.query,
+        environment: spec.environment,
+        cwd_input: None,
+        phases: vec![linker],
+    })?;
+    b.program.steps = r.steps;
+    b.program.timeout_groups = r.timeout_groups;
+    append_smoke_run_step(b, linked.phase_outputs[0]["result"].clone(), adapted.outcome);
+    Ok(())
+}
+
+fn build_smoke_request_invocation(
+    b: &mut Bundle<'_, '_, '_>,
+    prefix: &str,
+    mounts: &BTreeMap<String, String>,
+    environment: &BTreeMap<String, RecipeWord>,
+) -> Result<(ArtifactRef, std::collections::BTreeSet<String>), RunError> {
+    let args = vec![
+        runtime_flag("-B", prefix, "gcc/bin"),
+        runtime_flag("-B", prefix, GCC_EXEC),
+        runtime_flag("-B", prefix, GCC_LIB),
+        prefixed("-I", runtime(prefix, "musl/include")),
+        literal("-static"),
+        input("unit.c", ""),
+        literal("-o"),
+        input("target", ""),
+        literal("-###"),
+    ];
+    let request_inputs = referenced_input_names(args.iter(), mounts, environment);
+    let command = b.text(
+        "relocated-smoke-request",
+        serde_json::to_string(&RecipeInvocation {
+            arguments: args,
+            environment: environment.clone(),
+            cwd: None,
+            argv0: Some(runtime(prefix, "gcc/bin/gcc")),
+            executable_path: None,
+            workspace_mounts: BTreeMap::new(),
+            readonly_input_roots: Vec::new(),
+            process_attributes: None,
+            descriptors: None,
+        })
+        .map_err(|cause| error(format!("original generator smoke request: {cause}")))?,
     );
-    let config = b.executable_text("config-sub-mode", config, chmod);
-    let tree = b.change("install-config-sub", cp, Files::from([("source".into(), config.clone())]), vec![
+    Ok((command, request_inputs))
+}
+
+fn run_relocated_smoke(
+    b: &mut Bundle<'_, '_, '_>,
+    deps: &BundleDeps<'_>,
+    tools: &SmokeTools,
+    prefix: &str,
+    tree: ArtifactRef,
+) -> Result<(), RunError> {
+    let smoke =
+        b.text("relocated-smoke-source", source_block("      $BB cat > \"$WORK/relocated-smoke.c\" <<'EOF'\n")?);
+    let target = b.text(
+        "relocated-smoke-target",
+        "Original specs-query output pathname; the actual linker owns its executable output.\n".into(),
+    );
+    let mounts = BTreeMap::from([(prefix.to_string(), "bundle".into())]);
+    let mut inputs = Files::from([
+        ("bundle".into(), tree),
+        ("unit.c".into(), smoke),
+        ("target".into(), target),
+    ]);
+    for (index, reference) in b.assertions.drain(..).enumerate() {
+        inputs.insert(format!("assertion-{index}"), reference);
+    }
+    let environment = BTreeMap::from([
+        ("MANTLE_GCC_ASSEMBLER".into(), runtime(prefix, "binutils/bin/as")),
+        ("MANTLE_GCC_LINKER".into(), runtime(prefix, "binutils/bin/ld")),
+        ("MANTLE_GCC_LINK_LIBC".into(), runtime(prefix, "musl/lib/libc.a")),
+        ("MANTLE_GCC_LINK_LIBM".into(), runtime(prefix, "musl/lib/libm.a")),
+        ("MANTLE_GCC_LINK_CRT".into(), runtime(prefix, "musl/lib")),
+    ]);
+    let id = b.id("relocated-smoke");
+    let (phases, objects) = build_smoke_phases(b.request, &id, prefix, &inputs, &(deps, tools))?;
+    let (command, request_inputs) = build_smoke_request_invocation(b, prefix, &mounts, &environment)?;
+    let mut query_inputs = inputs.clone();
+    query_inputs.insert("original-invocation".into(), command);
+    let mut r = recipe(&mut b.program);
+    let query = append_gcc_request_invocation(
+        &mut r,
+        GccInvocation {
+            id: id.clone(),
+            driver: tools.gcc_driver.clone(),
+            splitter: b.request.gcc_splitter.clone(),
+            inputs: query_inputs,
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+            runtime_mounts: mounts,
+            cwd_input: None,
+            phases,
+        },
+        "original-invocation".into(),
+        request_inputs,
+    )?;
+    b.program.steps = r.steps;
+    b.program.timeout_groups = r.timeout_groups;
+    inputs.insert("objects".into(), objects);
+    append_smoke_link_and_run(b, SmokeLinkSpec {
+        id: &id,
+        prefix,
+        binutils: deps.binutils,
+        query_stdout: query.phase_outputs[2]["stdout"].clone(),
+        inputs,
+        environment,
+    })
+}
+
+fn install_config_sub(
+    b: &mut Bundle<'_, '_, '_>,
+    archive_artifact: ArtifactRef,
+    config_sub: &str,
+    tools: CoreTools,
+) -> ArtifactRef {
+    b.change("config-sub-directory", tools.mkdir, Files::new(), vec![literal("-p"), out("share/automake")]);
+    let config_id = b.id("config-sub-copy");
+    let config = super::exec(&mut b.program, super::ExecSpec {
+        id: config_id,
+        executable: tools.cp.clone(),
+        inputs: Files::from([("source".into(), archive_artifact)]),
+        arguments: vec![input("source", config_sub), out("")],
+        kind: ArtifactKind::Text,
+    });
+    let config = b.executable_text("config-sub-mode", config, tools.chmod);
+    let tree = b.change("install-config-sub", tools.cp, Files::from([("source".into(), config.clone())]), vec![
         input("source", ""),
         out("share/automake/config.sub"),
     ]);
     b.members.insert("share/automake/config.sub".into(), config);
+    tree
+}
+
+pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
+    let deps = resolve_deps(request)?;
+    let own_drv = request.node.drv_path.to_absolute_path_with_prefix(&request.request.proof.logical_store_prefix);
+    let prefix = request
+        .logical_outputs
+        .get(&format!("{own_drv}:out"))
+        .ok_or_else(|| error("generator bundle original output path is missing"))?;
+    let mut b = Bundle {
+        request,
+        program: NativeNodeProgram {
+            steps: Vec::new(),
+            timeout_groups: Vec::new(),
+            outputs: BTreeMap::new(),
+            members: BTreeMap::new(),
+            phase_tools: BTreeMap::new(),
+            files: BTreeMap::new(),
+        },
+        tree: None,
+        assertions: Vec::new(),
+        members: Files::new(),
+    };
+    let tools = CoreTools {
+        cp: predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/cp")?,
+        chmod: predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/chmod")?,
+        mkdir: predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/mkdir")?,
+    };
+    let sed = b.stagex_tree("sed", &[("bin/sed", "stagex-transition:sed-4.0.9")])?;
+    let diffutils = b.stagex_tree("diffutils", &[
+        ("bin/cmp", "stagex-transition:diffutils-cmp-2.7"),
+        ("bin/diff", "stagex-transition:diffutils-diff-2.7"),
+    ])?;
+    let (archive_artifact, config_sub) = verify_prerequisites(&mut b, &deps, &sed, &diffutils)?;
+    let smoke_tools = SmokeTools {
+        gcc_driver: b.project_compiler(deps.gcc, "bin/gcc", "select-gcc", tools.cp.clone())?,
+        gcc_cc1: b.project_compiler(
+            deps.gcc,
+            "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1",
+            "select-cc1",
+            tools.cp.clone(),
+        )?,
+        collect_tool: b.project_compiler(
+            deps.gcc,
+            "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/collect2",
+            "select-collect2",
+            tools.cp.clone(),
+        )?,
+    };
+    let tree = copy_bundle_trees(&mut b, &deps, &tools, [("sed", sed), ("diffutils", diffutils)], prefix)?;
+    run_relocated_smoke(&mut b, &deps, &smoke_tools, prefix, tree)?;
+    let tree = install_config_sub(&mut b, archive_artifact, config_sub, tools);
     b.program.outputs.insert("out".into(), tree);
     b.program.members.insert("out".into(), b.members);
-    b.program.phase_tools.insert("gcc".into(), driver);
-    b.program.phase_tools.insert("collect2".into(), collect_tool);
-    if let Some(tool) = make.phase_tools.get("make") {
+    b.program.phase_tools.insert("gcc".into(), smoke_tools.gcc_driver);
+    b.program.phase_tools.insert("collect2".into(), smoke_tools.collect_tool);
+    if let Some(tool) = deps.make.phase_tools.get("make") {
         b.program.phase_tools.insert("make".into(), tool.clone());
     }
     Ok(b.program)

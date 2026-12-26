@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::Author;
+use super::ExecSpec;
 use super::FILE_BYTES_MAX;
 use super::Files;
 use super::NativeHelpers;
@@ -58,16 +59,19 @@ fn workspace_times(author: &Author<'_>, workspace: &ArtifactRef) -> Result<Artif
     })
 }
 
-pub(super) fn ld_writer_variant(
+pub(super) struct LdWriterVariantSpec {
+    pub(super) workspace: ArtifactRef,
+    pub(super) controller: ArtifactRef,
+    pub(super) slots: Vec<ControllerSlot>,
+    pub(super) roots: ArtifactRef,
+    pub(super) environment: ArtifactRef,
+}
+
+fn adapt_ld_writer_source(
     author: &mut Author<'_>,
     native: &NativeHelpers,
     workspace: ArtifactRef,
-    controller: ArtifactRef,
-    slots: Vec<ControllerSlot>,
-    roots: ArtifactRef,
-    environment: ArtifactRef,
 ) -> Result<ArtifactRef, RunError> {
-    let times = workspace_times(author, &workspace)?;
     // Reuse the Native source adapter's exact unique success-close and argv0
     // seams. It copies the completed workspace first; the provider stays intact.
     let adapter_source = authored(
@@ -83,21 +87,29 @@ pub(super) fn ld_writer_variant(
         false,
     )?;
     let publisher = authored(author, "generated.c", include_str!("source_built_native_programs_generated.c").into())?;
-    let adapted = author.exec(
-        INSTALL,
-        "binutils-ld-writer-adapt-source",
-        adapter,
-        Files::from([("original".into(), workspace), ("publisher".into(), publisher)]),
-        vec![
+    author.exec(ExecSpec {
+        tool: INSTALL,
+        id: "binutils-ld-writer-adapt-source",
+        executable: adapter,
+        inputs: Files::from([("original".into(), workspace), ("publisher".into(), publisher)]),
+        arguments: vec![
             literal("ld-source"),
             input("original", ""),
             output("result", ""),
             input("publisher", ""),
             literal(SOURCE_MEMBER),
         ],
-        ArtifactKind::Tree,
-    )?;
+        kind: ArtifactKind::Tree,
+    })
+}
 
+fn build_ld_writer_driver_inputs(
+    author: &mut Author<'_>,
+    adapted: ArtifactRef,
+    times: ArtifactRef,
+    roots: ArtifactRef,
+    environment: ArtifactRef,
+) -> Result<Files, RunError> {
     // Restoring the genuine observed times retains the completed Make state.
     // Remove only the altered translation unit and final image, so the original
     // Makefile executes its actual compile and link recipes unconditionally.
@@ -114,7 +126,7 @@ pub(super) fn ld_writer_variant(
         author.tree(INSTALL, "binutils-ld-writer-driver-source", Files::from([("recipe.sh".into(), script)]))?;
     let cwd = authored(author, "cwd.txt", format!("{RUNTIME}\n"))?;
     let zero = authored(author, "zero.txt", format!("{TOOLS}/bash-full-stage/runtime/output/bin/bash-full\n"))?;
-    let inputs = Files::from([
+    Ok(Files::from([
         ("scripts".into(), scripts),
         ("initial-environment".into(), environment),
         ("initial-workspace".into(), adapted),
@@ -122,7 +134,24 @@ pub(super) fn ld_writer_variant(
         ("controller-roots".into(), roots),
         ("initial-cwd".into(), cwd),
         ("original-zero".into(), zero),
-    ]);
+    ]))
+}
+
+pub(super) fn ld_writer_variant(
+    author: &mut Author<'_>,
+    native: &NativeHelpers,
+    spec: LdWriterVariantSpec,
+) -> Result<ArtifactRef, RunError> {
+    let LdWriterVariantSpec {
+        workspace,
+        controller,
+        slots,
+        roots,
+        environment,
+    } = spec;
+    let times = workspace_times(author, &workspace)?;
+    let adapted = adapt_ld_writer_source(author, native, workspace)?;
+    let inputs = build_ld_writer_driver_inputs(author, adapted, times, roots, environment)?;
     let result = author.builder.register_controller(INSTALL, ControllerSpec {
         id: "binutils-original-ld-writer".into(),
         controller: controller.clone(),
@@ -154,20 +183,20 @@ pub(super) fn ld_writer_variant(
     })?;
     // The shared copier requires byte identity with a genuine isolated compiler
     // or canonicalizer product. No executable is promoted from a workspace walk.
-    author.exec(
-        INSTALL,
-        "binutils-ld-writer-publish",
-        controller,
-        Files::from([
+    author.exec(ExecSpec {
+        tool: INSTALL,
+        id: "binutils-ld-writer-publish",
+        executable: controller,
+        inputs: Files::from([
             ("workspace".into(), result.workspace),
             ("catalog".into(), result.generated),
         ]),
-        vec![
+        arguments: vec![
             literal("--mantle-native-installed"),
             input("workspace", LD_MEMBER),
             input("catalog", ""),
             output("result", ""),
         ],
-        ArtifactKind::Executable,
-    )
+        kind: ArtifactKind::Executable,
+    })
 }

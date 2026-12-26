@@ -116,7 +116,7 @@ fn accepts(requirement: &str, version: &Version) -> Result<bool, RunError> {
         // patch only when BOTH operands have patch_set. Its ^/~ lower bound is
         // prev_compat, not Cargo's conventional lower bound; preserve that.
         let cmp = version.cmp(&lower);
-        let good = match op {
+        let is_good = match op {
             ">=" => cmp.is_ge(),
             "<=" => cmp.is_le(),
             ">" => cmp.is_gt(),
@@ -135,47 +135,65 @@ fn accepts(requirement: &str, version: &Version) -> Result<bool, RunError> {
             "^" => version.cmp(&lower.previous()).is_ge() && version.cmp(&lower.next_breaking()).is_lt(),
             _ => return Err(error("unknown original requirement operator")),
         };
-        if !good {
+        if !is_good {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn cfg(text: &str, features: &BTreeSet<String>) -> Result<bool, RunError> {
-    let text = text.trim();
-    for name in ["cfg", "all", "any", "not"] {
-        if let Some(inner) = text.strip_prefix(&format!("{name}(")).and_then(|s| s.strip_suffix(')')) {
-            let mut values = Vec::new();
-            let mut depth = 0;
-            let mut quoted = false;
-            let mut start = 0;
-            for (i, c) in inner.char_indices() {
-                match c {
-                    '"' => quoted = !quoted,
-                    '(' if !quoted => depth += 1,
-                    ')' if !quoted => depth -= 1,
-                    ',' if !quoted && depth == 0 => {
-                        values.push(cfg(&inner[start..i], features)?);
-                        start = i + 1;
-                    }
-                    _ => (),
+const MAX_CFG_ARGS: usize = 256;
+const MAX_CFG_NODES: usize = 4_096;
+
+enum CfgFrame<'a> {
+    Eval(&'a str),
+    CombineAll(usize),
+    CombineAny(usize),
+    CombineNot(usize),
+}
+
+fn split_cfg_args(inner: &str) -> Result<Vec<&str>, RunError> {
+    let mut args = Vec::with_capacity(8);
+    let mut depth = 0i32;
+    let mut is_quoted = false;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '"' => is_quoted = !is_quoted,
+            '(' if !is_quoted => depth += 1,
+            ')' if !is_quoted => depth -= 1,
+            ',' if !is_quoted && depth == 0 => {
+                if args.len() >= MAX_CFG_ARGS {
+                    return Err(error("original cfg argument bound exceeded"));
                 }
+                args.push(&inner[start..i]);
+                start = i + 1;
             }
-            if !inner[start..].trim().is_empty() {
-                values.push(cfg(&inner[start..], features)?);
-            }
-            return match name {
-                "not" if values.len() == 1 => Ok(!values[0]),
-                "not" => Err(error("invalid original not cfg")),
-                "any" => Ok(values.into_iter().any(|b| b)),
-                _ => Ok(values.into_iter().all(|b| b)),
-            };
+            _ => (),
         }
     }
+    if !inner[start..].trim().is_empty() {
+        if args.len() >= MAX_CFG_ARGS {
+            return Err(error("original cfg argument bound exceeded"));
+        }
+        args.push(&inner[start..]);
+    }
+    Ok(args)
+}
+
+fn parse_cfg_group(text: &str) -> Option<(&'static str, &str)> {
+    for name in ["cfg", "all", "any", "not"] {
+        if let Some(inner) = text.strip_prefix(&format!("{name}(")).and_then(|s| s.strip_suffix(')')) {
+            return Some((name, inner));
+        }
+    }
+    None
+}
+
+fn eval_cfg_leaf(text: &str, features: &BTreeSet<String>) -> bool {
     if let Some((name, value)) = text.split_once('=') {
         let value = value.trim().trim_matches('"');
-        return Ok(match name.trim() {
+        return match name.trim() {
             "feature" => features.contains(value),
             "rust_compiler" => value == "mrustc",
             "target_arch" => value == "x86_64",
@@ -191,14 +209,95 @@ fn cfg(text: &str, features: &BTreeSet<String>) -> Result<bool, RunError> {
                 ["8", "16", "32", "64", "ptr"].contains(&value)
             }
             _ => false,
-        });
+        };
     }
     // target.cpp's original Linux cfgs include linux+unix; callback-only values
     // (feature and target_feature) aren't present in Cfg_Dump's queried table.
-    Ok(matches!(text, "unix" | "linux" | "x86_64-unknown-linux-musl"))
+    matches!(text, "unix" | "linux" | "x86_64-unknown-linux-musl")
 }
+
+fn cfg(text: &str, features: &BTreeSet<String>) -> Result<bool, RunError> {
+    let mut stack = Vec::with_capacity(16);
+    let mut results = Vec::with_capacity(16);
+    stack.push(CfgFrame::Eval(text));
+    let mut steps = 0usize;
+    while let Some(frame) = stack.pop() {
+        steps += 1;
+        if steps > MAX_CFG_NODES {
+            return Err(error("original cfg expression exceeds node bound"));
+        }
+        match frame {
+            CfgFrame::Eval(expr) => {
+                let expr = expr.trim();
+                let Some((name, inner)) = parse_cfg_group(expr) else {
+                    if results.len() >= MAX_CFG_NODES {
+                        return Err(error("original cfg result stack bound exceeded"));
+                    }
+                    results.push(eval_cfg_leaf(expr, features));
+                    continue;
+                };
+                let args = split_cfg_args(inner)?;
+                if stack.len().saturating_add(args.len()).saturating_add(1) > MAX_CFG_NODES {
+                    return Err(error("original cfg stack bound exceeded"));
+                }
+                let combine = match name {
+                    "any" => CfgFrame::CombineAny(args.len()),
+                    "not" => CfgFrame::CombineNot(args.len()),
+                    _ => CfgFrame::CombineAll(args.len()),
+                };
+                stack.push(combine);
+                for arg in args.into_iter().rev() {
+                    stack.push(CfgFrame::Eval(arg));
+                }
+            }
+            CfgFrame::CombineAll(arg_count) | CfgFrame::CombineAny(arg_count) | CfgFrame::CombineNot(arg_count) => {
+                let split_at = results
+                    .len()
+                    .checked_sub(arg_count)
+                    .ok_or_else(|| error("malformed original cfg evaluation stack"))?;
+                let mut vals = results.drain(split_at..);
+                let is_satisfied = match frame {
+                    CfgFrame::CombineNot(_) => {
+                        let Some(is_inner) = vals.next() else {
+                            return Err(error("invalid original not cfg"));
+                        };
+                        if vals.next().is_some() {
+                            return Err(error("invalid original not cfg"));
+                        }
+                        !is_inner
+                    }
+                    CfgFrame::CombineAny(_) => vals.any(|is_true| is_true),
+                    CfgFrame::CombineAll(_) => vals.all(|is_true| is_true),
+                    CfgFrame::Eval(_) => return Err(error("invalid original cfg frame")),
+                };
+                drop(vals);
+                if results.len() >= MAX_CFG_NODES {
+                    return Err(error("original cfg result stack bound exceeded"));
+                }
+                results.push(is_satisfied);
+            }
+        }
+    }
+    results.pop().ok_or_else(|| error("empty original cfg evaluation"))
+}
+
 fn dep_tables(manifest: &toml::Value) -> Vec<(String, String, toml::Value)> {
-    let mut result = Vec::new();
+    let mut total = 0usize;
+    for kind in ["dependencies", "build-dependencies"] {
+        if let Some(t) = table(manifest, kind) {
+            total = total.saturating_add(t.len());
+        }
+    }
+    if let Some(t) = table(manifest, "target") {
+        for groups in t.values() {
+            for kind in ["dependencies", "build-dependencies"] {
+                if let Some(dep_table) = table(groups, kind) {
+                    total = total.saturating_add(dep_table.len());
+                }
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(total);
     for kind in ["dependencies", "build-dependencies"] {
         if let Some(t) = table(manifest, kind) {
             for (name, v) in t {
@@ -304,13 +403,20 @@ struct Decision {
 }
 
 struct Candidates {
-    matching: bool,
+    has_matching: bool,
     available: Vec<(Version, String)>,
     blocked: Causes,
 }
 
+struct VersionChoice<'a> {
+    dep: &'a Pending,
+    name: &'a str,
+    candidate: (Version, String),
+    causes: Causes,
+}
+
 const MAX_RESOLUTION_STEPS: u32 = 65_536;
-const MAX_RESOLUTION_DECISIONS: u32 = 4_096;
+const MAX_RESOLUTION_DECISIONS: usize = 4_096;
 fn push(s: &Sources, state: &mut Selection, path: &str) -> Result<(), RunError> {
     if !state.visited.insert(path.into()) {
         return Ok(());
@@ -339,15 +445,13 @@ fn push(s: &Sources, state: &mut Selection, path: &str) -> Result<(), RunError> 
     }
     Ok(())
 }
-fn select_version(
-    s: &Sources,
-    state: &mut Selection,
-    dep: &Pending,
-    name: &str,
-    candidate: (Version, String),
-    causes: Causes,
-) -> Result<(), RunError> {
-    let (version, path) = candidate;
+fn select_version(s: &Sources, state: &mut Selection, choice: VersionChoice<'_>) -> Result<(), RunError> {
+    let VersionChoice {
+        dep,
+        name,
+        candidate: (version, path),
+        causes,
+    } = choice;
     state.edges.insert((dep.owner.clone(), dep.alias.clone()), path.clone());
     state.causes.entry(path.clone()).or_insert_with(|| causes.clone());
     state.resolved.entry(name.into()).or_default().insert(version, ResolvedVersion {
@@ -364,8 +468,8 @@ fn candidates(
     name: &str,
     requirement: &str,
 ) -> Result<Candidates, RunError> {
-    let mut matching = false;
-    let mut available = Vec::new();
+    let mut has_matching = false;
+    let mut available = Vec::with_capacity(paths.len());
     let mut blocked = Causes::new();
     for path in paths {
         let version = Version::parse(
@@ -378,7 +482,7 @@ fn candidates(
         if !accepts(requirement, &version)? {
             continue;
         }
-        matching = true;
+        has_matching = true;
         let conflict = state
             .resolved
             .get(name)
@@ -391,10 +495,17 @@ fn candidates(
     }
     available.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Candidates {
-        matching,
+        has_matching,
         available,
         blocked,
     })
+}
+
+fn decision_level(decision_count: usize) -> Result<u32, RunError> {
+    u32::try_from(decision_count)
+        .map_err(|_| error("original decision stack overflow"))?
+        .checked_add(1)
+        .ok_or_else(|| error("original decision level overflow"))
 }
 
 fn backtrack(
@@ -404,7 +515,7 @@ fn backtrack(
     mut conflict: Causes,
 ) -> Result<bool, RunError> {
     while let Some(mut decision) = decisions.pop() {
-        let level = u32::try_from(decisions.len()).expect("bounded decision stack") + 1;
+        let level = decision_level(decisions.len())?;
         if !conflict.remove(&level) {
             continue;
         }
@@ -413,13 +524,20 @@ fn backtrack(
             conflict = decision.failures;
             continue;
         };
-        let saved = decision.saved.as_mut().expect("untried candidates retain a snapshot");
         *state = if decision.remaining.is_empty() {
-            decision.saved.take().expect("last candidate consumes snapshot")
+            decision.saved.take().ok_or_else(|| error("missing saved selection snapshot"))?
         } else {
-            saved.clone()
+            decision.saved.as_ref().ok_or_else(|| error("missing saved selection snapshot"))?.clone()
         };
-        select_version(s, state, &decision.dep, &decision.name, candidate, Causes::from([level]))?;
+        select_version(s, state, VersionChoice {
+            dep: &decision.dep,
+            name: &decision.name,
+            candidate,
+            causes: Causes::from([level]),
+        })?;
+        if decisions.len() >= MAX_RESOLUTION_DECISIONS {
+            return Err(error("original dependency resolver exceeded finite decision bound"));
+        }
         decisions.push(decision);
         return Ok(true);
     }
@@ -448,6 +566,29 @@ fn reuse_version(state: &Selection, name: &str, requirement: &str) -> Result<Opt
     Ok(None)
 }
 
+fn record_decision(decisions: &mut Vec<Decision>, decision: Decision) -> Result<Causes, RunError> {
+    if decisions.len() >= MAX_RESOLUTION_DECISIONS {
+        return Err(error("original dependency resolver exceeded finite decision bound"));
+    }
+    let level = decision_level(decisions.len())?;
+    decisions.push(decision);
+    Ok(Causes::from([level]))
+}
+
+fn direct_dependency_path(
+    s: &Sources,
+    dep: &Pending,
+    base: &str,
+    value: &toml::Value,
+    goal_workspace: Option<&str>,
+) -> Result<Option<String>, RunError> {
+    if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
+        return Ok(Some(format!("{}/Cargo.toml", normalize(base, path)?)));
+    }
+    let name = value.get("package").and_then(toml::Value::as_str).unwrap_or(&dep.alias);
+    patch_path(s, &dep.owner, name, goal_workspace)
+}
+
 fn choose(
     s: &Sources,
     mut state: Selection,
@@ -455,7 +596,7 @@ fn choose(
     steps_max: u32,
 ) -> Result<Option<Selection>, RunError> {
     let catalog = vendor_catalog(s);
-    let mut decisions = Vec::new();
+    let mut decisions = Vec::with_capacity(64);
     let mut steps = 0u32;
     while let Some(dep) = state.queue.pop_front() {
         if steps >= steps_max {
@@ -465,12 +606,7 @@ fn choose(
         let (base, value) = inherited(s, &dep.owner, &dep.alias, &dep.value)?;
         let name = value.get("package").and_then(toml::Value::as_str).unwrap_or(&dep.alias);
         let mut causes = state.causes[&dep.owner].clone();
-        let path = if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
-            Some(format!("{}/Cargo.toml", normalize(&base, path)?))
-        } else {
-            patch_path(s, &dep.owner, name, goal_workspace)?
-        };
-        if let Some(path) = path {
+        if let Some(path) = direct_dependency_path(s, &dep, &base, &value, goal_workspace)? {
             state.edges.insert((dep.owner.clone(), dep.alias), path.clone());
             state.causes.entry(path.clone()).or_insert(causes);
             push(s, &mut state, &path)?;
@@ -482,13 +618,13 @@ fn choose(
             continue;
         }
         let Candidates {
-            matching,
+            has_matching,
             mut available,
             blocked,
         } = candidates(s, &state, catalog.get(name).map_or(&[], Vec::as_slice), name, requirement)?;
         // Only a genuinely absent vendor version soft-fails (e.g. an optional
         // simd-adler32). A filtered version is a conflict, never a missing edge.
-        if !matching {
+        if !has_matching {
             continue;
         }
         causes.extend(blocked);
@@ -499,20 +635,20 @@ fn choose(
             continue;
         };
         if !available.is_empty() {
-            let level = u32::try_from(decisions.len()).expect("bounded decision stack") + 1;
-            if level > MAX_RESOLUTION_DECISIONS {
-                return Err(error("original dependency resolver exceeded finite decision bound"));
-            }
-            decisions.push(Decision {
+            causes = record_decision(&mut decisions, Decision {
                 dep: dep.clone(),
                 name: name.into(),
                 remaining: available,
                 saved: Some(state.clone()),
                 failures: causes,
-            });
-            causes = Causes::from([level]);
+            })?;
         }
-        select_version(s, &mut state, &dep, name, candidate, causes)?;
+        select_version(s, &mut state, VersionChoice {
+            dep: &dep,
+            name,
+            candidate,
+            causes,
+        })?;
     }
     Ok(Some(state))
 }
@@ -570,11 +706,132 @@ pub(crate) struct ReservationHints {
     pub native_files: usize,
 }
 
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let c = bytes[start];
+    let hash_start = if c == b'r' {
+        start + 1
+    } else if matches!(c, b'b' | b'c') && bytes.get(start + 1) == Some(&b'r') {
+        start + 2
+    } else {
+        return None;
+    };
+    let mut quote = hash_start;
+    while bytes.get(quote) == Some(&b'#') {
+        quote += 1;
+    }
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let hashes = quote - hash_start;
+    let mut i = quote + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' && bytes.get(i + 1..i + 1 + hashes).is_some_and(|s| s.iter().all(|b| *b == b'#')) {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+fn skip_string_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_char_escape(bytes: &[u8], mut end: usize) -> usize {
+    if bytes.get(end) == Some(&b'u') && bytes.get(end + 1) == Some(&b'{') {
+        end += 2;
+        while end < bytes.len() && bytes[end] != b'}' {
+            end += 1;
+        }
+        return end + 1;
+    }
+    if bytes.get(end) == Some(&b'x') {
+        return end + 3;
+    }
+    end + 1
+}
+
+fn utf8_byte_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut end = start + 1;
+    if bytes.get(end) == Some(&b'\\') {
+        end = skip_char_escape(bytes, end + 1);
+    } else if let Some(&first) = bytes.get(end) {
+        end += utf8_byte_width(first);
+    }
+    if bytes.get(end) == Some(&b'\'') {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
+fn skip_identifier(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_opaque_token(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some(next) = skip_raw_string(bytes, i) {
+        return Some(next);
+    }
+    if bytes[i] == b'"' {
+        return Some(skip_string_literal(bytes, i));
+    }
+    // A lifetime is not a character literal. Skip only a closed scalar or
+    // escaped scalar; this also handles byte character literals.
+    if bytes[i] == b'\'' {
+        return skip_char_literal(bytes, i);
+    }
+    None
+}
+
 pub(crate) fn source_site_hint(source: &[u8]) -> usize {
     let mut i = 0;
     let mut sites = 0;
-    let mut identifier = false;
-    let mut attribute = false;
+    let mut has_identifier = false;
+    let mut has_attribute = false;
     while i < source.len() {
         let c = source[i];
         if c.is_ascii_whitespace() {
@@ -588,124 +845,36 @@ pub(crate) fn source_site_hint(source: &[u8]) -> usize {
             continue;
         }
         if source[i..].starts_with(b"/*") {
-            i += 2;
-            let mut depth = 1;
-            while i < source.len() && depth > 0 {
-                if source[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if source[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            i = skip_block_comment(source, i);
             continue;
         }
         // Raw string contents (including byte/C string prefixes) are opaque.
-        let raw = if c == b'r' {
-            Some(i + 1)
-        } else if matches!(c, b'b' | b'c') && source.get(i + 1) == Some(&b'r') {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut quote) = raw {
-            while source.get(quote) == Some(&b'#') {
-                quote += 1;
-            }
-            if source.get(quote) == Some(&b'"') {
-                let hashes = quote - raw.unwrap();
-                i = quote + 1;
-                while i < source.len() {
-                    if source[i] == b'"'
-                        && source.get(i + 1..i + 1 + hashes).map(|s| s.iter().all(|c| *c == b'#')).unwrap_or(false)
-                    {
-                        i += 1 + hashes;
-                        break;
-                    }
-                    i += 1;
-                }
-                identifier = false;
-                attribute = false;
-                continue;
-            }
-        }
-        if c == b'"' {
-            i += 1;
-            while i < source.len() {
-                if source[i] == b'\\' {
-                    i = (i + 2).min(source.len());
-                } else if source[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            identifier = false;
-            attribute = false;
+        if let Some(next) = skip_opaque_token(source, i) {
+            i = next;
+            has_identifier = false;
+            has_attribute = false;
             continue;
         }
-        // A lifetime is not a character literal. Skip only a closed scalar or
-        // escaped scalar; this also handles byte character literals.
-        if c == b'\'' {
-            let mut end = i + 1;
-            if source.get(end) == Some(&b'\\') {
-                end += 1;
-                if source.get(end) == Some(&b'u') && source.get(end + 1) == Some(&b'{') {
-                    end += 2;
-                    while end < source.len() && source[end] != b'}' {
-                        end += 1;
-                    }
-                    end += 1;
-                } else if source.get(end) == Some(&b'x') {
-                    end += 3;
-                } else {
-                    end += 1;
-                }
-            } else if let Some(first) = source.get(end) {
-                end += if *first < 0x80 {
-                    1
-                } else if *first < 0xe0 {
-                    2
-                } else if *first < 0xf0 {
-                    3
-                } else {
-                    4
-                };
-            }
-            if source.get(end) == Some(&b'\'') {
-                i = end + 1;
-                identifier = false;
-                attribute = false;
-                continue;
-            }
-        }
         if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
-            i += 1;
-            while i < source.len() && (source[i].is_ascii_alphanumeric() || source[i] == b'_' || source[i] >= 0x80) {
-                i += 1;
-            }
-            identifier = true;
-            attribute = false;
+            i = skip_identifier(source, i);
+            has_identifier = true;
+            has_attribute = false;
             continue;
         }
         if c == b'#' {
-            attribute = true;
-            identifier = false;
-        } else if c == b'!' && attribute {
-            identifier = false;
+            has_attribute = true;
+            has_identifier = false;
+        } else if c == b'!' && has_attribute {
+            has_identifier = false;
         } else {
-            if c == b'!' && identifier && source.get(i + 1) != Some(&b'=') {
+            if c == b'!' && has_identifier && source.get(i + 1) != Some(&b'=') {
                 sites += 1;
             }
-            if c == b'[' && attribute {
+            if c == b'[' && has_attribute {
                 sites += 1;
             }
-            identifier = false;
-            attribute = false;
+            has_identifier = false;
+            has_attribute = false;
         }
         i += 1;
     }
@@ -769,6 +938,50 @@ pub(crate) fn reservation_hints(
     Ok(hints)
 }
 
+fn apply_manifest_overrides(s: &mut Sources) -> Result<(), RunError> {
+    // Original minicargo parses only selected packages. Cargo's release source
+    // intentionally contains invalid Cargo.toml test fixtures; retain their
+    // diagnostics and reject one if selected, rather than parsing test data as
+    // a build package or treating a lockfile as executable selection authority.
+    // Match the cold selected driver_rlib source patch, preserving its exact
+    // original dylib anchor rather than inventing a second manifest profile.
+    let kinds = s
+        .manifests
+        .get_mut("compiler/rustc_driver/Cargo.toml")
+        .and_then(|m| m.get_mut("lib"))
+        .and_then(|lib| lib.get_mut("crate-type"))
+        .ok_or_else(|| error("original driver manifest lacks selected crate type"))?;
+    if kinds.as_array().map(|kinds| kinds.iter().map(toml::Value::as_str).collect::<Vec<_>>())
+        != Some(vec![Some("dylib")])
+    {
+        return Err(error("original driver crate type differs from selected source patch anchor"));
+    }
+    *kinds = toml::Value::Array(vec![toml::Value::String("rlib".into())]);
+    // Original --manifest-overrides rustc-1.90.0-overrides.toml, not a Cargo
+    // compatibility invention: these are its complete two transformations.
+    let core = s
+        .manifests
+        .get_mut("library/rustc-std-workspace-core/Cargo.toml")
+        .ok_or_else(|| error("missing original workspace core"))?;
+    let dependency = core
+        .get_mut("dependencies")
+        .and_then(|v| v.get_mut("compiler_builtins"))
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| error("missing original compiler_builtins edge"))?;
+    let mut features = strings(dependency.get("features"));
+    features.push("no-asm".into());
+    dependency.insert("features".into(), toml::Value::Array(features.into_iter().map(toml::Value::String).collect()));
+    let proc = s
+        .manifests
+        .get_mut("library/proc_macro/Cargo.toml")
+        .and_then(|v| v.get_mut("dependencies"))
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| error("missing original proc_macro dependencies"))?;
+    proc.remove("std");
+    proc.remove("core");
+    Ok(())
+}
+
 pub(crate) fn load(request: &AuthoringRequest<'_>) -> Result<Sources, RunError> {
     let path = archive(request, "rust-1.90.0")?;
     let mut archive =
@@ -814,48 +1027,54 @@ pub(crate) fn load(request: &AuthoringRequest<'_>) -> Result<Sources, RunError> 
             }
         }
     }
-    // Original minicargo parses only selected packages. Cargo's release source
-    // intentionally contains invalid Cargo.toml test fixtures; retain their
-    // diagnostics and reject one if selected, rather than parsing test data as
-    // a build package or treating a lockfile as executable selection authority.
-    // Match the cold selected driver_rlib source patch, preserving its exact
-    // original dylib anchor rather than inventing a second manifest profile.
-    let kinds = s
-        .manifests
-        .get_mut("compiler/rustc_driver/Cargo.toml")
-        .and_then(|m| m.get_mut("lib"))
-        .and_then(|lib| lib.get_mut("crate-type"))
-        .ok_or_else(|| error("original driver manifest lacks selected crate type"))?;
-    if kinds.as_array().map(|kinds| kinds.iter().map(toml::Value::as_str).collect::<Vec<_>>())
-        != Some(vec![Some("dylib")])
-    {
-        return Err(error("original driver crate type differs from selected source patch anchor"));
-    }
-    *kinds = toml::Value::Array(vec![toml::Value::String("rlib".into())]);
-    // Original --manifest-overrides rustc-1.90.0-overrides.toml, not a Cargo
-    // compatibility invention: these are its complete two transformations.
-    let core = s
-        .manifests
-        .get_mut("library/rustc-std-workspace-core/Cargo.toml")
-        .ok_or_else(|| error("missing original workspace core"))?;
-    let dependency = core
-        .get_mut("dependencies")
-        .and_then(|v| v.get_mut("compiler_builtins"))
-        .and_then(toml::Value::as_table_mut)
-        .ok_or_else(|| error("missing original compiler_builtins edge"))?;
-    let mut features = strings(dependency.get("features"));
-    features.push("no-asm".into());
-    dependency.insert("features".into(), toml::Value::Array(features.into_iter().map(toml::Value::String).collect()));
-    let proc = s
-        .manifests
-        .get_mut("library/proc_macro/Cargo.toml")
-        .and_then(|v| v.get_mut("dependencies"))
-        .and_then(toml::Value::as_table_mut)
-        .ok_or_else(|| error("missing original proc_macro dependencies"))?;
-    proc.remove("std");
-    proc.remove("core");
+    apply_manifest_overrides(&mut s)?;
     Ok(s)
 }
+
+fn rewrite_selected_edges(
+    s: &Sources,
+    local: &mut Sources,
+    edges: BTreeMap<(String, String), String>,
+) -> Result<(), RunError> {
+    // Encode the resolver's own selected edges as source-path references. The
+    // shared feature fixed point never consults an imported/frozen Cargo.lock.
+    for ((owner, alias), path) in edges {
+        let original = local.manifests[&owner].clone();
+        let base = directory(&owner);
+        for (kind, name, value) in dep_tables(&original) {
+            if name != alias {
+                continue;
+            }
+            let (_, mut value) = inherited(s, &owner, &name, &value)?;
+            if let toml::Value::String(v) = value {
+                value = toml::Value::Table(toml::map::Map::from_iter([("version".into(), toml::Value::String(v))]));
+            }
+            let table = value.as_table_mut().ok_or_else(|| error("invalid dependency"))?;
+            let from = base.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            let to = directory(&path).split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+            let relative = std::iter::repeat_n("..", from.len() - shared)
+                .chain(to[shared..].iter().copied())
+                .collect::<Vec<_>>()
+                .join("/");
+            table.insert("path".into(), toml::Value::String(if relative.is_empty() { ".".into() } else { relative }));
+            let mut dest = local.manifests.get_mut(&owner).ok_or_else(|| error("missing original owner manifest"))?;
+            if let Some(rest) = kind.strip_prefix("target.") {
+                let (predicate, group) = rest.rsplit_once('.').ok_or_else(|| error("invalid target group"))?;
+                dest = dest
+                    .get_mut("target")
+                    .and_then(|v| v.get_mut(predicate))
+                    .and_then(|v| v.get_mut(group))
+                    .ok_or_else(|| error("missing source target group"))?;
+            } else {
+                dest = dest.get_mut(&kind).ok_or_else(|| error("missing source group"))?;
+            }
+            dest.as_table_mut().ok_or_else(|| error("non-table group"))?.insert(name, value);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve(s: &Sources, goals: &[(&str, &[&str])], scripts: bool) -> Result<Topology, RunError> {
     let mut state = Selection::default();
     for (path, _) in goals {
@@ -879,42 +1098,7 @@ pub(crate) fn resolve(s: &Sources, goals: &[(&str, &[&str])], scripts: bool) -> 
         members: s.members.clone(),
         policy: s.policy.clone(),
     };
-    // Encode the resolver's own selected edges as source-path references. The
-    // shared feature fixed point never consults an imported/frozen Cargo.lock.
-    for ((owner, alias), path) in selected.edges {
-        let original = local.manifests[&owner].clone();
-        let base = directory(&owner);
-        for (kind, name, value) in dep_tables(&original) {
-            if name != alias {
-                continue;
-            }
-            let (_, mut value) = inherited(s, &owner, &name, &value)?;
-            if let toml::Value::String(v) = value {
-                value = toml::Value::Table(toml::map::Map::from_iter([("version".into(), toml::Value::String(v))]));
-            }
-            let table = value.as_table_mut().ok_or_else(|| error("invalid dependency"))?;
-            let from = base.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
-            let to = directory(&path).split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
-            let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-            let relative = std::iter::repeat_n("..", from.len() - shared)
-                .chain(to[shared..].iter().copied())
-                .collect::<Vec<_>>()
-                .join("/");
-            table.insert("path".into(), toml::Value::String(if relative.is_empty() { ".".into() } else { relative }));
-            let mut dest = local.manifests.get_mut(&owner).unwrap();
-            if let Some(rest) = kind.strip_prefix("target.") {
-                let (predicate, group) = rest.rsplit_once('.').ok_or_else(|| error("invalid target group"))?;
-                dest = dest
-                    .get_mut("target")
-                    .and_then(|v| v.get_mut(predicate))
-                    .and_then(|v| v.get_mut(group))
-                    .ok_or_else(|| error("missing source target group"))?;
-            } else {
-                dest = dest.get_mut(&kind).ok_or_else(|| error("missing source group"))?;
-            }
-            dest.as_table_mut().ok_or_else(|| error("non-table group"))?.insert(name, value);
-        }
-    }
+    rewrite_selected_edges(s, &mut local, selected.edges)?;
     if !scripts {
         for manifest in local.manifests.values_mut() {
             if let Some(p) = manifest.get_mut("package").and_then(toml::Value::as_table_mut) {
@@ -923,6 +1107,162 @@ pub(crate) fn resolve(s: &Sources, goals: &[(&str, &[&str])], scripts: bool) -> 
         }
     }
     activate(&local, goals)
+}
+
+const MAX_ACTIVE_PACKAGES: usize = 4_096;
+const MAX_TOPO_STACK: usize = 65_536;
+
+struct ExpandedFeatures {
+    active: BTreeSet<String>,
+    forwarded: BTreeMap<String, BTreeSet<String>>,
+}
+
+enum TopoStep {
+    Enter(Key),
+    Exit(Key),
+}
+
+fn expand_features(
+    manifest: &toml::Value,
+    requested: BTreeSet<String>,
+    all_deps: &[(String, String, toml::Value)],
+) -> ExpandedFeatures {
+    let mut active = requested;
+    let mut forwarded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut definitions = table(manifest, "features").cloned().unwrap_or_default();
+    // manifest.cpp adds implicit dep:name entries for EVERY dependency,
+    // including nonoptional dependencies and target/dev groups.
+    for (_, alias, _) in all_deps {
+        let mut values = strings(definitions.get(alias));
+        values.push(format!("dep:{alias}"));
+        definitions.insert(alias.clone(), toml::Value::Array(values.into_iter().map(toml::Value::String).collect()));
+    }
+    loop {
+        let old = (active.clone(), forwarded.clone());
+        for feature in active.clone() {
+            for sub in strings(definitions.get(&feature)) {
+                if let Some((dep, feat)) = sub.split_once('/') {
+                    let (name, should_enable) = dep.strip_suffix('?').map_or((dep, true), |v| (v, false));
+                    if should_enable {
+                        active.insert(name.into());
+                        active.insert(format!("dep:{name}"));
+                    }
+                    forwarded.entry(name.into()).or_default().insert(feat.into());
+                } else {
+                    active.insert(sub);
+                }
+            }
+        }
+        if old == (active.clone(), forwarded.clone()) {
+            break;
+        }
+    }
+    ExpandedFeatures { active, forwarded }
+}
+
+fn collect_active_edges(
+    s: &Sources,
+    p: &mut Package,
+    all_deps: Vec<(String, String, toml::Value)>,
+    expanded: &ExpandedFeatures,
+) -> Result<Vec<(Key, Vec<String>, bool)>, RunError> {
+    let mut queued = Vec::with_capacity(all_deps.len());
+    for (kind, alias, original) in all_deps {
+        let group = kind.rsplit('.').next().unwrap_or(&kind);
+        if group == "build-dependencies" && p.script.is_none() {
+            continue;
+        }
+        if let Some(rest) = kind.strip_prefix("target.") {
+            let (predicate, _) = rest.rsplit_once('.').ok_or_else(|| error("invalid original target group"))?;
+            if !cfg(predicate, &expanded.active)? {
+                continue;
+            }
+        }
+        let (base, value) = inherited(s, &p.key.manifest, &alias, &original)?;
+        if value.get("optional").and_then(toml::Value::as_bool) == Some(true)
+            && !expanded.active.contains(&format!("dep:{alias}"))
+        {
+            continue;
+        }
+        let path = value.get("path").and_then(toml::Value::as_str).ok_or_else(|| {
+            error(format!("selected dependency {} -> {alias} has no original vendored version", p.name))
+        })?;
+        let dependency = Key {
+            manifest: format!("{}/Cargo.toml", normalize(&base, path)?),
+            host: false,
+        };
+        let mut features = strings(value.get("features"));
+        if let Some(f) = expanded.forwarded.get(&alias) {
+            features.extend(f.iter().cloned());
+        }
+        let has_defaults = value.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true);
+        let edge = Edge {
+            name: alias.replace('-', "_"),
+            key: dependency.clone(),
+        };
+        if group == "build-dependencies" {
+            p.build_dependencies.push(edge);
+        } else {
+            p.dependencies.push(edge);
+        }
+        if queued.len() >= MAX_ACTIVE_PACKAGES {
+            return Err(error("original package edge list exceeds bound"));
+        }
+        queued.push((dependency, features, has_defaults));
+    }
+    Ok(queued)
+}
+
+fn topological_order(roots: &[Key], packages: &BTreeMap<Key, Package>) -> Result<Vec<Key>, RunError> {
+    let max_packages = packages.len();
+    let mut order = Vec::with_capacity(max_packages);
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    let mut stack = Vec::with_capacity(max_packages.saturating_mul(2).max(16));
+    for root in roots {
+        if stack.len() >= MAX_TOPO_STACK {
+            return Err(error("original build dependency stack bound exceeded"));
+        }
+        stack.push(TopoStep::Enter(root.clone()));
+        while let Some(step) = stack.pop() {
+            match step {
+                TopoStep::Enter(key) => {
+                    if done.contains(&key) {
+                        continue;
+                    }
+                    if active.contains(&key) {
+                        return Err(error(format!("original build dependency cycle at {}", key.manifest)));
+                    }
+                    if active.len() >= max_packages {
+                        return Err(error("original build dependency graph exceeds bound"));
+                    }
+                    active.insert(key.clone());
+                    let p = packages
+                        .get(&key)
+                        .ok_or_else(|| error(format!("missing original package {}", key.manifest)))?;
+                    if stack.len() >= MAX_TOPO_STACK {
+                        return Err(error("original build dependency stack bound exceeded"));
+                    }
+                    stack.push(TopoStep::Exit(key));
+                    for edge in p.dependencies.iter().chain(&p.build_dependencies).rev() {
+                        if stack.len() >= MAX_TOPO_STACK {
+                            return Err(error("original build dependency stack bound exceeded"));
+                        }
+                        stack.push(TopoStep::Enter(edge.key.clone()));
+                    }
+                }
+                TopoStep::Exit(key) => {
+                    active.remove(&key);
+                    if done.len() >= max_packages || order.len() >= max_packages {
+                        return Err(error("original build dependency graph exceeds bound"));
+                    }
+                    done.insert(key.clone());
+                    order.push(key);
+                }
+            }
+        }
+    }
+    Ok(order)
 }
 
 fn activate(s: &Sources, goals: &[(&str, &[&str])]) -> Result<Topology, RunError> {
@@ -935,136 +1275,53 @@ fn activate(s: &Sources, goals: &[(&str, &[&str])]) -> Result<Topology, RunError
             host: false,
         })
         .collect::<Vec<_>>();
-    let mut pending = VecDeque::new();
+    let mut pending = VecDeque::with_capacity(roots.len().max(16));
     for ((_, features), key) in goals.iter().zip(&roots) {
         pending.push_back((key.clone(), features.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), true));
     }
     let mut requests: BTreeMap<Key, BTreeSet<String>> = BTreeMap::new();
     let mut packages = BTreeMap::new();
-    while let Some((key, features, defaults)) = pending.pop_front() {
+    while let Some((key, features, has_defaults)) = pending.pop_front() {
         let mut p = s.package(&key)?;
         let mut requested = requests.get(&key).cloned().unwrap_or_default();
         let before = requested.clone();
         requested.extend(features);
         let definitions = table(&p.manifest, "features");
-        if defaults {
+        if has_defaults {
             requested.extend(strings(definitions.and_then(|v| v.get("default"))));
         }
         if requests.contains_key(&key) && before == requested {
             continue;
         }
-        requests.insert(key.clone(), requested.clone());
-        let mut active = requested;
-        let mut forwarded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if let Some(existing) = requests.get_mut(&key) {
+            *existing = requested.clone();
+        } else {
+            if requests.len() >= MAX_ACTIVE_PACKAGES {
+                return Err(error("original package graph exceeds bound"));
+            }
+            requests.insert(key.clone(), requested.clone());
+        }
         let all_deps = dep_tables(&p.manifest);
-        let mut definitions = definitions.cloned().unwrap_or_default();
-        // manifest.cpp adds implicit dep:name entries for EVERY dependency,
-        // including nonoptional dependencies and target/dev groups.
-        for (_, alias, _) in &all_deps {
-            let mut values = strings(definitions.get(alias));
-            values.push(format!("dep:{alias}"));
-            definitions
-                .insert(alias.clone(), toml::Value::Array(values.into_iter().map(toml::Value::String).collect()));
-        }
-        loop {
-            let old = (active.clone(), forwarded.clone());
-            for feature in active.clone() {
-                for sub in strings(definitions.get(&feature)) {
-                    if let Some((dep, feat)) = sub.split_once('/') {
-                        let (name, enable) = dep.strip_suffix('?').map_or((dep, true), |v| (v, false));
-                        if enable {
-                            active.insert(name.into());
-                            active.insert(format!("dep:{name}"));
-                        }
-                        forwarded.entry(name.into()).or_default().insert(feat.into());
-                    } else {
-                        active.insert(sub);
-                    }
-                }
-            }
-            if old == (active.clone(), forwarded.clone()) {
-                break;
-            }
-        }
+        let expanded = expand_features(&p.manifest, requested, &all_deps);
         // Dependency selectors activate edges, not compiler cfg or Cargo environment features.
-        p.features = active
+        p.features = expanded
+            .active
             .iter()
             .filter(|feature| !feature.starts_with("dep:") && !feature.contains('/'))
             .cloned()
             .collect();
-        for (kind, alias, original) in all_deps {
-            let group = kind.rsplit('.').next().unwrap_or(&kind);
-            if group == "build-dependencies" && p.script.is_none() {
-                continue;
+        let queued = collect_active_edges(s, &mut p, all_deps, &expanded)?;
+        pending.extend(queued);
+        if let Some(existing) = packages.get_mut(&key) {
+            *existing = p;
+        } else {
+            if packages.len() >= MAX_ACTIVE_PACKAGES {
+                return Err(error("original package graph exceeds bound"));
             }
-            if let Some(rest) = kind.strip_prefix("target.") {
-                let (predicate, _) = rest.rsplit_once('.').ok_or_else(|| error("invalid original target group"))?;
-                if !cfg(predicate, &active)? {
-                    continue;
-                }
-            }
-            let (base, value) = inherited(s, &key.manifest, &alias, &original)?;
-            if value.get("optional").and_then(toml::Value::as_bool) == Some(true)
-                && !active.contains(&format!("dep:{alias}"))
-            {
-                continue;
-            }
-            let path = value.get("path").and_then(toml::Value::as_str).ok_or_else(|| {
-                error(format!("selected dependency {} -> {alias} has no original vendored version", p.name))
-            })?;
-            let dependency = Key {
-                manifest: format!("{}/Cargo.toml", normalize(&base, path)?),
-                host: false,
-            };
-            let mut features = strings(value.get("features"));
-            if let Some(f) = forwarded.get(&alias) {
-                features.extend(f.iter().cloned());
-            }
-            let defaults = value.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true);
-            let edge = Edge {
-                name: alias.replace('-', "_"),
-                key: dependency.clone(),
-            };
-            if group == "build-dependencies" {
-                p.build_dependencies.push(edge);
-            } else {
-                p.dependencies.push(edge);
-            }
-            pending.push_back((dependency, features, defaults));
-        }
-        packages.insert(key, p);
-        if packages.len() > 4096 {
-            return Err(error("original package graph exceeds bound"));
+            packages.insert(key, p);
         }
     }
-    fn visit(
-        key: &Key,
-        packages: &BTreeMap<Key, Package>,
-        active: &mut BTreeSet<Key>,
-        done: &mut BTreeSet<Key>,
-        order: &mut Vec<Key>,
-    ) -> Result<(), RunError> {
-        if done.contains(key) {
-            return Ok(());
-        }
-        if !active.insert(key.clone()) {
-            return Err(error(format!("original build dependency cycle at {}", key.manifest)));
-        }
-        let p = &packages[key];
-        for edge in p.dependencies.iter().chain(&p.build_dependencies) {
-            visit(&edge.key, packages, active, done, order)?;
-        }
-        active.remove(key);
-        done.insert(key.clone());
-        order.push(key.clone());
-        Ok(())
-    }
-    let mut order = Vec::new();
-    let mut active = BTreeSet::new();
-    let mut done = BTreeSet::new();
-    for root in &roots {
-        visit(root, &packages, &mut active, &mut done, &mut order)?;
-    }
+    let order = topological_order(&roots, &packages)?;
     Ok(Topology { packages, roots, order })
 }
 pub(crate) fn suffix(package: &Package) -> String {

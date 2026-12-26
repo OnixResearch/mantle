@@ -37,7 +37,6 @@ use std::process::Output;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use clap::Subcommand;
 use crunch_build::ExecutionProfile;
@@ -164,6 +163,7 @@ use crate::foreign_import_cmd::ForeignImportAction;
 use crate::foreign_import_cmd::ForeignImportContext;
 use crate::foreign_import_cmd::cmd_foreign_import_with_observation;
 use crate::foreign_realization_receipt::ForeignRealizationReceiptAny;
+use crate::host_environment::MonotonicInstant as Instant;
 use crate::linux_rename::rename_path_no_replace;
 use crate::mantlepkgs_adapter::MergedForeignArtifacts;
 use crate::mantlepkgs_adapter::ProducedPackageFacts;
@@ -219,6 +219,7 @@ const UPDATE_DENIAL_GENERIC_REASON: &str = "update-execution-denied";
 const DOMAIN_SHARD_PACKAGE_LIMIT: u32 = 65_536;
 const DOMAIN_SHARD_ALIAS_LIMIT: u32 = 65_536;
 const DOMAIN_SHARD_ARTIFACT_LIMIT: u32 = 65_536;
+const MAX_CATALOG_ARTIFACTS: usize = 65_536;
 const NIX_EXPERIMENTAL_FEATURES: &str = "nix-command flakes";
 const FAILURE_EXIT_CODE: u8 = 1;
 
@@ -232,14 +233,22 @@ type PolicyArtifacts = (Vec<u8>, Vec<u8>, TranslationPolicy, ExecutionProfile);
 
 enum CatalogPublication {
     Published {
-        catalog: MantlepkgsCatalog,
+        catalog: Box<MantlepkgsCatalog>,
         path: PathBuf,
     },
     Blocked {
-        plan: CatalogPlan,
+        plan: Box<CatalogPlan>,
         report: PathBuf,
         bytes: Vec<u8>,
     },
+}
+
+struct UpdateResponseAcquireRequest<'a> {
+    response_path: Option<&'a Path>,
+    url: Option<&'a str>,
+    requested_status: &'a str,
+    reasons: &'a [String],
+    expected_url: &'a str,
 }
 
 trait MantlepkgsPort {
@@ -270,11 +279,7 @@ trait MantlepkgsPort {
     fn acquire_response(
         &self,
         policy: &UpdatePolicy,
-        response: Option<&Path>,
-        url: Option<&str>,
-        status: &str,
-        reasons: &[String],
-        expected_url: &str,
+        request: &UpdateResponseAcquireRequest<'_>,
     ) -> Result<ResponseAcquisition, RunError>;
     fn read_mutation_document(&self, policy: &UpdatePolicy, root: &Path) -> Result<MutationDocument, RunError>;
     fn execute_update(
@@ -310,10 +315,10 @@ struct FsMantlepkgsPort;
 
 impl MantlepkgsPort for FsMantlepkgsPort {
     fn read_clock(&self) -> Instant {
-        Instant::now()
+        crate::host_environment::monotonic_now()
     }
     fn elapsed_millis(&self, start: Instant) -> Result<u64, RunError> {
-        u64::try_from(start.elapsed().as_millis())
+        u64::try_from(crate::host_environment::monotonic_now().saturating_duration_since(start).as_millis())
             .map_err(|_| RunError::Internal("validation elapsed milliseconds overflow".into()))
     }
     fn read_manifest(&self, path: &Path) -> Result<MantlepkgsManifest, RunError> {
@@ -364,13 +369,9 @@ impl MantlepkgsPort for FsMantlepkgsPort {
     fn acquire_response(
         &self,
         policy: &UpdatePolicy,
-        response: Option<&Path>,
-        url: Option<&str>,
-        status: &str,
-        reasons: &[String],
-        expected_url: &str,
+        request: &UpdateResponseAcquireRequest<'_>,
     ) -> Result<ResponseAcquisition, RunError> {
-        acquire_update_response(policy, response, url, status, reasons, expected_url)
+        acquire_update_response(policy, request)
     }
     fn read_mutation_document(&self, policy: &UpdatePolicy, root: &Path) -> Result<MutationDocument, RunError> {
         observe_update_mutation_document(policy, root)
@@ -440,7 +441,7 @@ impl MantlepkgsPort for FsMantlepkgsPort {
         match result {
             CatalogPublication::Published { catalog, path } => {
                 let observed = verify_generation(path)?;
-                if observed.catalog != *catalog {
+                if observed.catalog != **catalog {
                     return Err(RunError::Internal("published Mantlepkgs catalog changed before reporting".into()));
                 }
             }
@@ -1037,213 +1038,314 @@ pub(crate) fn cmd_mantlepkgs(action: MantlepkgsAction, context: MantlepkgsContex
             output_root,
         } => run_publish(&manifest, &producer_batch, &output_root, context.json),
         MantlepkgsAction::Verify { generation } => run_verify(&generation, context.json),
-        MantlepkgsAction::Plan {
-            generation,
-            package,
-            system,
-            plan_out,
-            import_receipt_out,
-        } => run_plan(&generation, &package, &system, &plan_out, &import_receipt_out, context.json),
+        MantlepkgsAction::Plan { .. } => dispatch_plan_action(action, context.json),
         MantlepkgsAction::PrepareSources {
             generation,
             package,
             system,
             out,
         } => run_prepare_sources(&generation, &package, &system, &out, context.json),
-        MantlepkgsAction::Build {
-            generation,
-            package,
-            system,
-            source_bundle,
-            source_bundle_blake3,
-            plan_out,
-            import_receipt_out,
-            receipt_out,
-            jobs,
-            signing_key,
-            offline,
-        } => run_build(
-            BuildRequest {
-                generation: &generation,
-                package: &package,
-                system: &system,
-                source_bundle: &source_bundle,
-                source_bundle_blake3: &source_bundle_blake3,
-                plan_out: &plan_out,
-                import_receipt_out: &import_receipt_out,
-                receipt_out: &receipt_out,
-                jobs,
-                signing_key: signing_key.as_deref(),
-                offline,
-            },
-            &context,
-        ),
-        MantlepkgsAction::DomainAdapt {
-            generation,
-            name,
-            class,
-            owner_label,
-            source_repository,
-            out,
-        } => run_domain_adapt(&generation, &name, &class, &owner_label, &source_repository, &out, context.json),
+        MantlepkgsAction::Build { .. } => dispatch_build_action(action, &context),
+        MantlepkgsAction::DomainAdapt { .. } => dispatch_domain_adapt_action(action, context.json),
         MantlepkgsAction::DomainCompose {
             manifest,
             sealed_manifest_out,
             out,
         } => run_domain_compose(&manifest, &sealed_manifest_out, &out, context.json),
-        MantlepkgsAction::ValidationBuild {
-            domain_catalog,
-            validation_root,
-            generation,
-            source_bundle,
-            source_bundle_blake3,
-            validation_plan_out,
-            plan_out,
-            import_receipt_out,
-            realization_receipt_out,
-            validation_receipt_out,
-            jobs,
-            signing_key,
-            offline,
-        } => run_validation_build(
-            ValidationBuildRequest {
-                domain_catalog: &domain_catalog,
-                validation_root: &validation_root,
-                generation: &generation,
-                source_bundle: &source_bundle,
-                source_bundle_blake3: &source_bundle_blake3,
-                validation_plan_out: &validation_plan_out,
-                plan_out: &plan_out,
-                import_receipt_out: &import_receipt_out,
-                realization_receipt_out: &realization_receipt_out,
-                validation_receipt_out: &validation_receipt_out,
-                jobs,
-                signing_key: signing_key.as_deref(),
-                offline,
-            },
-            &context,
-        ),
+        MantlepkgsAction::ValidationBuild { .. } => dispatch_validation_build_action(action, &context),
         MantlepkgsAction::CorpusVerify {
             evidence,
             artifact_root,
             sealed_evidence_out,
         } => run_corpus_verify(&evidence, &artifact_root, &sealed_evidence_out, context.json),
-        MantlepkgsAction::Impact {
-            policy,
-            base,
-            head,
-            action_result_reports,
-            out,
-        } => run_impact(ImpactRequest {
-            policy_path: &policy,
-            base_path: &base,
-            head_path: &head,
-            action_result_report_paths: &action_result_reports,
-            output: &out,
-            is_json: context.json,
-        }),
+        MantlepkgsAction::Impact { .. } => dispatch_impact_action(action, context.json),
         MantlepkgsAction::Version { action } => cmd_mantlepkgs_version(action, context.json),
         MantlepkgsAction::UpdatePolicySeal { policy, out } => run_update_policy_seal(&policy, &out, context.json),
-        MantlepkgsAction::UpdateSourceObserve {
-            policy,
-            response,
-            url,
-            status,
-            reasons,
-            out,
-        } => run_update_source_observe(UpdateObserveRequest {
-            policy_path: &policy,
-            response_path: response.as_deref(),
-            url: url.as_deref(),
-            requested_status: &status,
-            reasons: &reasons,
-            output: &out,
-            is_json: context.json,
-        }),
-        MantlepkgsAction::UpdateAdvisoryObserve {
-            policy,
-            service,
-            version,
-            response,
-            url,
-            status,
-            reasons,
-            out,
-        } => run_update_advisory_observe(UpdateAdvisoryObserveRequest {
-            policy_path: &policy,
-            service: &service,
-            version: &version,
-            response_path: response.as_deref(),
-            url: url.as_deref(),
-            requested_status: &status,
-            reasons: &reasons,
-            output: &out,
-            is_json: context.json,
-        }),
-        MantlepkgsAction::UpdatePlan {
-            policy,
-            source_observation,
-            advisory_observations,
-            validation_evidence,
-            source_root,
-            out,
-        } => run_update_plan(UpdatePlanRequest {
-            policy_path: &policy,
-            source_observation_path: &source_observation,
-            advisory_observation_paths: &advisory_observations,
-            validation_evidence_path: &validation_evidence,
-            source_root: &source_root,
-            output: &out,
-            is_json: context.json,
-        }),
-        MantlepkgsAction::UpdateExecute {
-            plan,
-            source_root,
-            output_root,
-            denial_receipt_out,
-        } => run_update_execute(UpdateExecuteRequest {
-            plan_path: &plan,
-            source_root: &source_root,
-            output_root: &output_root,
-            denial_receipt_output: &denial_receipt_out,
-            is_json: context.json,
-        }),
-        MantlepkgsAction::Minify {
-            generation,
-            out,
-            emit_config_site,
-        } => crate::mantlepkgs_minify_cmd::run_minify_cohort(crate::mantlepkgs_minify_cmd::MinifyCohortRequest {
-            generation: &generation,
-            out: out.as_deref(),
-            emit_config_site: emit_config_site.as_deref(),
-            is_json: context.json,
-        }),
-        MantlepkgsAction::MinifyProve {
-            package,
-            strategy,
-            original_cmd,
-            minified_cmd,
-            original_out,
-            minified_out,
-            platform_digest,
-            configure_inputs,
-            witness_out,
-        } => {
-            let _ = crate::mantlepkgs_minify_cmd::run_minify_prove(crate::mantlepkgs_minify_cmd::MinifyProveRequest {
-                package_name: &package,
-                strategy_kind: &strategy,
-                original_cmd: &original_cmd,
-                minified_cmd: &minified_cmd,
-                original_out: &original_out,
-                minified_out: &minified_out,
-                platform_digest_blake3: &platform_digest,
-                configure_inputs: &configure_inputs,
-                witness_out: witness_out.as_deref(),
-                is_json: context.json,
-            })?;
-            Ok(())
-        }
+        MantlepkgsAction::UpdateSourceObserve { .. } => dispatch_update_source_observe_action(action, context.json),
+        MantlepkgsAction::UpdateAdvisoryObserve { .. } => dispatch_update_advisory_observe_action(action, context.json),
+        MantlepkgsAction::UpdatePlan { .. } => dispatch_update_plan_action(action, context.json),
+        MantlepkgsAction::UpdateExecute { .. } => dispatch_update_execute_action(action, context.json),
+        MantlepkgsAction::Minify { .. } => dispatch_minify_action(action, context.json),
+        MantlepkgsAction::MinifyProve { .. } => dispatch_minify_prove_action(action, context.json),
     }
+}
+
+fn dispatch_plan_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::Plan {
+        generation,
+        package,
+        system,
+        plan_out,
+        import_receipt_out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs plan action".into()));
+    };
+    run_plan(PlanRequest {
+        generation: &generation,
+        package: &package,
+        system: &system,
+        plan_out: &plan_out,
+        import_receipt_out: &import_receipt_out,
+        is_json,
+    })
+}
+
+fn dispatch_build_action(action: MantlepkgsAction, context: &MantlepkgsContext<'_>) -> Result<(), RunError> {
+    let MantlepkgsAction::Build {
+        generation,
+        package,
+        system,
+        source_bundle,
+        source_bundle_blake3,
+        plan_out,
+        import_receipt_out,
+        receipt_out,
+        jobs,
+        signing_key,
+        offline,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs build action".into()));
+    };
+    run_build(
+        BuildRequest {
+            generation: &generation,
+            package: &package,
+            system: &system,
+            source_bundle: &source_bundle,
+            source_bundle_blake3: &source_bundle_blake3,
+            plan_out: &plan_out,
+            import_receipt_out: &import_receipt_out,
+            receipt_out: &receipt_out,
+            jobs,
+            signing_key: signing_key.as_deref(),
+            offline,
+        },
+        context,
+    )
+}
+
+fn dispatch_domain_adapt_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::DomainAdapt {
+        generation,
+        name,
+        class,
+        owner_label,
+        source_repository,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs domain-adapt action".into()));
+    };
+    run_domain_adapt(DomainAdaptRequest {
+        generation: &generation,
+        name: &name,
+        class: &class,
+        owner_label: &owner_label,
+        source_repository: &source_repository,
+        output: &out,
+        is_json,
+    })
+}
+
+fn dispatch_validation_build_action(action: MantlepkgsAction, context: &MantlepkgsContext<'_>) -> Result<(), RunError> {
+    let MantlepkgsAction::ValidationBuild {
+        domain_catalog,
+        validation_root,
+        generation,
+        source_bundle,
+        source_bundle_blake3,
+        validation_plan_out,
+        plan_out,
+        import_receipt_out,
+        realization_receipt_out,
+        validation_receipt_out,
+        jobs,
+        signing_key,
+        offline,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs validation-build action".into()));
+    };
+    run_validation_build(
+        ValidationBuildRequest {
+            domain_catalog: &domain_catalog,
+            validation_root: &validation_root,
+            generation: &generation,
+            source_bundle: &source_bundle,
+            source_bundle_blake3: &source_bundle_blake3,
+            validation_plan_out: &validation_plan_out,
+            plan_out: &plan_out,
+            import_receipt_out: &import_receipt_out,
+            realization_receipt_out: &realization_receipt_out,
+            validation_receipt_out: &validation_receipt_out,
+            jobs,
+            signing_key: signing_key.as_deref(),
+            offline,
+        },
+        context,
+    )
+}
+
+fn dispatch_impact_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::Impact {
+        policy,
+        base,
+        head,
+        action_result_reports,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs impact action".into()));
+    };
+    run_impact(ImpactRequest {
+        policy_path: &policy,
+        base_path: &base,
+        head_path: &head,
+        action_result_report_paths: &action_result_reports,
+        output: &out,
+        is_json,
+    })
+}
+
+fn dispatch_update_source_observe_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::UpdateSourceObserve {
+        policy,
+        response,
+        url,
+        status,
+        reasons,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs update-source-observe action".into()));
+    };
+    run_update_source_observe(UpdateObserveRequest {
+        policy_path: &policy,
+        response_path: response.as_deref(),
+        url: url.as_deref(),
+        requested_status: &status,
+        reasons: &reasons,
+        output: &out,
+        is_json,
+    })
+}
+
+fn dispatch_update_advisory_observe_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::UpdateAdvisoryObserve {
+        policy,
+        service,
+        version,
+        response,
+        url,
+        status,
+        reasons,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs update-advisory-observe action".into()));
+    };
+    run_update_advisory_observe(UpdateAdvisoryObserveRequest {
+        policy_path: &policy,
+        service: &service,
+        version: &version,
+        response_path: response.as_deref(),
+        url: url.as_deref(),
+        requested_status: &status,
+        reasons: &reasons,
+        output: &out,
+        is_json,
+    })
+}
+
+fn dispatch_update_plan_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::UpdatePlan {
+        policy,
+        source_observation,
+        advisory_observations,
+        validation_evidence,
+        source_root,
+        out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs update-plan action".into()));
+    };
+    run_update_plan(UpdatePlanRequest {
+        policy_path: &policy,
+        source_observation_path: &source_observation,
+        advisory_observation_paths: &advisory_observations,
+        validation_evidence_path: &validation_evidence,
+        source_root: &source_root,
+        output: &out,
+        is_json,
+    })
+}
+
+fn dispatch_update_execute_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::UpdateExecute {
+        plan,
+        source_root,
+        output_root,
+        denial_receipt_out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs update-execute action".into()));
+    };
+    run_update_execute(UpdateExecuteRequest {
+        plan_path: &plan,
+        source_root: &source_root,
+        output_root: &output_root,
+        denial_receipt_output: &denial_receipt_out,
+        is_json,
+    })
+}
+
+fn dispatch_minify_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::Minify {
+        generation,
+        out,
+        emit_config_site,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs minify action".into()));
+    };
+    crate::mantlepkgs_minify_cmd::run_minify_cohort(crate::mantlepkgs_minify_cmd::MinifyCohortRequest {
+        generation: &generation,
+        out: out.as_deref(),
+        emit_config_site: emit_config_site.as_deref(),
+        is_json,
+    })
+}
+
+fn dispatch_minify_prove_action(action: MantlepkgsAction, is_json: bool) -> Result<(), RunError> {
+    let MantlepkgsAction::MinifyProve {
+        package,
+        strategy,
+        original_cmd,
+        minified_cmd,
+        original_out,
+        minified_out,
+        platform_digest,
+        configure_inputs,
+        witness_out,
+    } = action
+    else {
+        return Err(RunError::Internal("expected mantlepkgs minify-prove action".into()));
+    };
+    let _ = crate::mantlepkgs_minify_cmd::run_minify_prove(crate::mantlepkgs_minify_cmd::MinifyProveRequest {
+        package_name: &package,
+        strategy_kind: &strategy,
+        original_cmd: &original_cmd,
+        minified_cmd: &minified_cmd,
+        original_out: &original_out,
+        minified_out: &minified_out,
+        platform_digest_blake3: &platform_digest,
+        configure_inputs: &configure_inputs,
+        witness_out: witness_out.as_deref(),
+        is_json,
+    })?;
+    Ok(())
 }
 
 struct BuildRequest<'a> {
@@ -1377,34 +1479,36 @@ fn run_validate(manifest_path: &Path, json: bool) -> Result<(), RunError> {
     Ok(())
 }
 
-fn run_domain_adapt(
-    generation: &Path,
-    name: &str,
-    class: &str,
-    owner_label: &str,
-    source_repository: &str,
-    output: &Path,
-    json: bool,
-) -> Result<(), RunError> {
-    let output_identity = output.display().to_string();
+struct DomainAdaptRequest<'a> {
+    generation: &'a Path,
+    name: &'a str,
+    class: &'a str,
+    owner_label: &'a str,
+    source_repository: &'a str,
+    output: &'a Path,
+    is_json: bool,
+}
+
+fn run_domain_adapt(request: DomainAdaptRequest<'_>) -> Result<(), RunError> {
+    let output_identity = request.output.display().to_string();
     let mut effects = MantlepkgsEffects::new(&[
         mantlepkgs_effect("domain-adapt-generation", EffectKind::ReadFiles, ExpectedOutput::None),
         mantlepkgs_effect("domain-adapt-write", EffectKind::WriteFiles, ExpectedOutput::None),
         mantlepkgs_effect("domain-adapt-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&output_identity)),
     ])?;
-    if output.starts_with(generation) {
+    if request.output.starts_with(request.generation) {
         return Err(RunError::Eval("domain shard output must remain outside the immutable source generation".into()));
     }
     let verified = effects.call(&FsMantlepkgsPort, "domain-adapt-generation", EffectKind::ReadFiles, |port| {
-        port.verify_generation(generation)
+        port.verify_generation(request.generation)
     })?;
     let shard = effects.domain(
         adapt_v1_catalog_to_domain_shard(V1DomainShardInput {
             catalog: &verified.catalog,
-            name,
-            class,
-            owner_label,
-            source_repository,
+            name: request.name,
+            class: request.class,
+            owner_label: request.owner_label,
+            source_repository: request.source_repository,
             limits: DomainShardLimits {
                 max_packages: DOMAIN_SHARD_PACKAGE_LIMIT,
                 max_aliases: DOMAIN_SHARD_ALIAS_LIMIT,
@@ -1414,11 +1518,11 @@ fn run_domain_adapt(
         .map_err(core_eval_error),
     )?;
     effects.call(&FsMantlepkgsPort, "domain-adapt-write", EffectKind::WriteFiles, |port| {
-        port.write_json(output, &shard, "Mantlepkgs domain shard")
+        port.write_json(request.output, &shard, "Mantlepkgs domain shard")
     })?;
-    effects.readback(&FsMantlepkgsPort, "domain-adapt-readback", output, &shard, DOMAIN_ARTIFACT_BYTES_MAX)?;
+    effects.readback(&FsMantlepkgsPort, "domain-adapt-readback", request.output, &shard, DOMAIN_ARTIFACT_BYTES_MAX)?;
     effects.finish()?;
-    if json {
+    if request.is_json {
         println!(
             "{}",
             serde_json::to_string(&shard)
@@ -1429,7 +1533,7 @@ fn run_domain_adapt(
             "mantlepkgs domain shard adapted: identity={} packages={} path={}",
             shard.shard_identity_blake3,
             shard.packages.len(),
-            output.display()
+            request.output.display()
         );
     }
     Ok(())
@@ -1504,21 +1608,12 @@ fn run_domain_compose(
     Ok(())
 }
 
-fn run_validation_build(request: ValidationBuildRequest<'_>, context: &MantlepkgsContext<'_>) -> Result<(), RunError> {
-    reject_output_path_collisions(&[
-        request.validation_plan_out,
-        request.plan_out,
-        request.import_receipt_out,
-        request.realization_receipt_out,
-        request.validation_receipt_out,
-    ])?;
-    let plan_identity = request.validation_plan_out.display().to_string();
-    let receipt_identity = request.validation_receipt_out.display().to_string();
-    let mut effects = MantlepkgsEffects::new(&[
+fn build_validation_effects(plan_identity: &str, receipt_identity: &str) -> Result<MantlepkgsEffects, RunError> {
+    MantlepkgsEffects::new(&[
         mantlepkgs_effect("validation-domain-read", EffectKind::ReadFiles, ExpectedOutput::None),
         mantlepkgs_effect("validation-generation-read", EffectKind::ReadFiles, ExpectedOutput::None),
         mantlepkgs_effect("validation-plan-write", EffectKind::WriteFiles, ExpectedOutput::None),
-        mantlepkgs_effect("validation-plan-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&plan_identity)),
+        mantlepkgs_effect("validation-plan-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(plan_identity)),
         mantlepkgs_effect("validation-clock-start", EffectKind::ReadClock, ExpectedOutput::None),
         mantlepkgs_effect("validation-build", EffectKind::RunProcess, ExpectedOutput::None),
         mantlepkgs_effect("validation-clock-elapsed", EffectKind::ReadClock, ExpectedOutput::None),
@@ -1526,9 +1621,15 @@ fn run_validation_build(request: ValidationBuildRequest<'_>, context: &Mantlepkg
         mantlepkgs_effect(
             "validation-receipt-readback",
             EffectKind::ReadFiles,
-            ExpectedOutput::Identity(&receipt_identity),
+            ExpectedOutput::Identity(receipt_identity),
         ),
-    ])?;
+    ])
+}
+
+fn prepare_validation_build_plan(
+    request: &ValidationBuildRequest<'_>,
+    effects: &mut MantlepkgsEffects,
+) -> Result<(DomainCatalog, mantlepkgs_core::ValidationRootPlan), RunError> {
     let domain_catalog = effects.call(&FsMantlepkgsPort, "validation-domain-read", EffectKind::ReadFiles, |port| {
         port.read_json::<DomainCatalog>(request.domain_catalog, DOMAIN_ARTIFACT_BYTES_MAX)
     })?;
@@ -1553,6 +1654,82 @@ fn run_validation_build(request: ValidationBuildRequest<'_>, context: &Mantlepkg
         &validation_plan,
         DOMAIN_ARTIFACT_BYTES_MAX,
     )?;
+    Ok((domain_catalog, validation_plan))
+}
+
+fn record_validation_realization(
+    effects: &mut MantlepkgsEffects,
+    validation_plan: &mantlepkgs_core::ValidationRootPlan,
+    receipt_out: &Path,
+    build_started: Instant,
+    realization: &ForeignRealizationReceiptAny,
+) -> Result<mantlepkgs_core::ValidationReceipt, RunError> {
+    effects.call(&FsMantlepkgsPort, "validation-build", EffectKind::RunProcess, |_| Ok(()))?;
+    let is_failed = realization.status() != crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS;
+    if is_failed {
+        effects.record_response_failure("validation-build-incomplete");
+    }
+    let elapsed_milliseconds =
+        effects.call(&FsMantlepkgsPort, "validation-clock-elapsed", EffectKind::ReadClock, |port| {
+            port.elapsed_millis(build_started)
+        })?;
+    let observation = effects.domain(validation_observation(validation_plan, realization, elapsed_milliseconds))?;
+    let receipt =
+        effects.domain(record_validation_observation(validation_plan, &observation).map_err(core_eval_error))?;
+    effects.call(&FsMantlepkgsPort, "validation-receipt-write", EffectKind::WriteFiles, |port| {
+        port.write_json(receipt_out, &receipt, "Mantlepkgs validation-root receipt")
+    })?;
+    effects.readback(
+        &FsMantlepkgsPort,
+        "validation-receipt-readback",
+        receipt_out,
+        &receipt,
+        DOMAIN_ARTIFACT_BYTES_MAX,
+    )?;
+    effects.finish_recorded_status(if is_failed {
+        ObservationStatus::Failed
+    } else {
+        ObservationStatus::Success
+    })?;
+    Ok(receipt)
+}
+
+fn emit_validation_receipt(
+    receipt: &mantlepkgs_core::ValidationReceipt,
+    build_result: Result<(), RunError>,
+    is_json: bool,
+) -> Result<(), RunError> {
+    if is_json {
+        println!(
+            "{}",
+            serde_json::to_string(receipt)
+                .map_err(|error| RunError::Internal(format!("serializing validation-root receipt: {error}")))?
+        );
+    } else {
+        println!(
+            "mantlepkgs validation recorded: root={} outcome={} accepted={} receipt={}",
+            receipt.validation_root_identity_blake3, receipt.outcome, receipt.accepted, receipt.receipt_identity_blake3
+        );
+    }
+    build_result?;
+    if !receipt.accepted {
+        return Err(RunError::Reported(FAILURE_EXIT_CODE));
+    }
+    Ok(())
+}
+
+fn run_validation_build(request: ValidationBuildRequest<'_>, context: &MantlepkgsContext<'_>) -> Result<(), RunError> {
+    reject_output_path_collisions(&[
+        request.validation_plan_out,
+        request.plan_out,
+        request.import_receipt_out,
+        request.realization_receipt_out,
+        request.validation_receipt_out,
+    ])?;
+    let plan_identity = request.validation_plan_out.display().to_string();
+    let receipt_identity = request.validation_receipt_out.display().to_string();
+    let mut effects = build_validation_effects(&plan_identity, &receipt_identity)?;
+    let (domain_catalog, validation_plan) = prepare_validation_build_plan(&request, &mut effects)?;
     let build_started = effects
         .call(&FsMantlepkgsPort, "validation-clock-start", EffectKind::ReadClock, |port| Ok(port.read_clock()))?;
     let mut completed_receipt = None;
@@ -1572,35 +1749,13 @@ fn run_validation_build(request: ValidationBuildRequest<'_>, context: &Mantlepkg
         },
         context,
         |realization| {
-            effects.call(&FsMantlepkgsPort, "validation-build", EffectKind::RunProcess, |_| Ok(()))?;
-            let failed =
-                realization.status() != crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS;
-            if failed {
-                effects.record_response_failure("validation-build-incomplete");
-            }
-            let elapsed_milliseconds =
-                effects.call(&FsMantlepkgsPort, "validation-clock-elapsed", EffectKind::ReadClock, |port| {
-                    port.elapsed_millis(build_started)
-                })?;
-            let observation =
-                effects.domain(validation_observation(&validation_plan, realization, elapsed_milliseconds))?;
-            let receipt = effects
-                .domain(record_validation_observation(&validation_plan, &observation).map_err(core_eval_error))?;
-            effects.call(&FsMantlepkgsPort, "validation-receipt-write", EffectKind::WriteFiles, |port| {
-                port.write_json(request.validation_receipt_out, &receipt, "Mantlepkgs validation-root receipt")
-            })?;
-            effects.readback(
-                &FsMantlepkgsPort,
-                "validation-receipt-readback",
+            let receipt = record_validation_realization(
+                &mut effects,
+                &validation_plan,
                 request.validation_receipt_out,
-                &receipt,
-                DOMAIN_ARTIFACT_BYTES_MAX,
+                build_started,
+                realization,
             )?;
-            effects.finish_recorded_status(if failed {
-                ObservationStatus::Failed
-            } else {
-                ObservationStatus::Success
-            })?;
             completed_receipt = Some(receipt);
             Ok(())
         },
@@ -1618,23 +1773,7 @@ fn run_validation_build(request: ValidationBuildRequest<'_>, context: &Mantlepkg
             Ok(()) => Err(RunError::Internal("foreign realization returned without a durable receipt".into())),
         });
     };
-    if context.json {
-        println!(
-            "{}",
-            serde_json::to_string(&receipt)
-                .map_err(|error| RunError::Internal(format!("serializing validation-root receipt: {error}")))?
-        );
-    } else {
-        println!(
-            "mantlepkgs validation recorded: root={} outcome={} accepted={} receipt={}",
-            receipt.validation_root_identity_blake3, receipt.outcome, receipt.accepted, receipt.receipt_identity_blake3
-        );
-    }
-    build_result?;
-    if !receipt.accepted {
-        return Err(RunError::Reported(FAILURE_EXIT_CODE));
-    }
-    Ok(())
+    emit_validation_receipt(&receipt, build_result, context.json)
 }
 
 fn run_corpus_verify(
@@ -1919,57 +2058,93 @@ fn run_update_policy_seal(policy_path: &Path, output: &Path, is_json: bool) -> R
     Ok(())
 }
 
-fn run_update_source_observe(request: UpdateObserveRequest<'_>) -> Result<(), RunError> {
-    let output_identity = request.output.display().to_string();
-    let acquisition_kind = if request.url.is_some() {
+struct ObserveEffectIds<'a> {
+    policy_read: &'a str,
+    response_acquire: &'a str,
+    observation_write: &'a str,
+    observation_readback: &'a str,
+}
+
+fn determine_observe_acquisition_kind(url: Option<&str>, response_path: Option<&Path>) -> Option<EffectKind> {
+    if url.is_some() {
         Some(EffectKind::UseNetwork)
-    } else if request.response_path.is_some() {
+    } else if response_path.is_some() {
         Some(EffectKind::ReadFiles)
     } else {
         None
-    };
+    }
+}
+
+fn build_observe_effects(
+    ids: &ObserveEffectIds<'_>,
+    acquisition_kind: Option<EffectKind>,
+    output_identity: &str,
+) -> Result<MantlepkgsEffects, RunError> {
     let mut specs = vec![mantlepkgs_effect(
-        "source-policy-read",
+        ids.policy_read,
         EffectKind::ReadFiles,
         ExpectedOutput::None,
     )];
     if let Some(kind) = acquisition_kind {
-        specs.push(mantlepkgs_effect("source-response-acquire", kind, ExpectedOutput::None));
+        specs.push(mantlepkgs_effect(ids.response_acquire, kind, ExpectedOutput::None));
     }
     specs.extend([
-        mantlepkgs_effect("source-observation-write", EffectKind::WriteFiles, ExpectedOutput::None),
-        mantlepkgs_effect(
-            "source-observation-readback",
-            EffectKind::ReadFiles,
-            ExpectedOutput::Identity(&output_identity),
-        ),
+        mantlepkgs_effect(ids.observation_write, EffectKind::WriteFiles, ExpectedOutput::None),
+        mantlepkgs_effect(ids.observation_readback, EffectKind::ReadFiles, ExpectedOutput::Identity(output_identity)),
     ]);
-    let mut effects = MantlepkgsEffects::new(&specs)?;
+    MantlepkgsEffects::new(&specs)
+}
+
+fn acquire_update_for_observe(
+    effects: &mut MantlepkgsEffects,
+    effect_id: &str,
+    acquisition_kind: Option<EffectKind>,
+    policy: &UpdatePolicy,
+    acquire: &UpdateResponseAcquireRequest<'_>,
+) -> Result<ResponseAcquisition, RunError> {
+    match acquisition_kind {
+        Some(kind) => effects.call(&FsMantlepkgsPort, effect_id, kind, |port| port.acquire_response(policy, acquire)),
+        None => effects.domain(acquire_update_response(policy, acquire)),
+    }
+}
+
+fn publish_observe_artifact<T: Serialize>(
+    effects: &mut MantlepkgsEffects,
+    ids: &ObserveEffectIds<'_>,
+    output: &Path,
+    observation: &T,
+    label: &str,
+) -> Result<(), RunError> {
+    effects.call(&FsMantlepkgsPort, ids.observation_write, EffectKind::WriteFiles, |port| {
+        port.write_json(output, observation, label)
+    })?;
+    effects.readback(&FsMantlepkgsPort, ids.observation_readback, output, observation, UPDATE_INPUT_BYTES_MAX)
+}
+
+fn run_update_source_observe(request: UpdateObserveRequest<'_>) -> Result<(), RunError> {
+    let output_identity = request.output.display().to_string();
+    let acquisition_kind = determine_observe_acquisition_kind(request.url, request.response_path);
+    let ids = ObserveEffectIds {
+        policy_read: "source-policy-read",
+        response_acquire: "source-response-acquire",
+        observation_write: "source-observation-write",
+        observation_readback: "source-observation-readback",
+    };
+    let mut effects = build_observe_effects(&ids, acquisition_kind, &output_identity)?;
     reject_update_observation_output_collision(request.response_path, request.output)?;
-    let policy = effects.call(&FsMantlepkgsPort, "source-policy-read", EffectKind::ReadFiles, |port| {
+    let policy = effects.call(&FsMantlepkgsPort, ids.policy_read, EffectKind::ReadFiles, |port| {
         port.read_update_policy(request.policy_path)
     })?;
     let expected_url = configured_source_url(&policy);
-    let mut acquisition = match acquisition_kind {
-        Some(kind) => effects.call(&FsMantlepkgsPort, "source-response-acquire", kind, |port| {
-            port.acquire_response(
-                &policy,
-                request.response_path,
-                request.url,
-                request.requested_status,
-                request.reasons,
-                &expected_url,
-            )
-        })?,
-        None => effects.domain(acquire_update_response(
-            &policy,
-            None,
-            None,
-            request.requested_status,
-            request.reasons,
-            &expected_url,
-        ))?,
+    let acquire = UpdateResponseAcquireRequest {
+        response_path: request.response_path,
+        url: request.url,
+        requested_status: request.requested_status,
+        reasons: request.reasons,
+        expected_url: &expected_url,
     };
+    let mut acquisition =
+        acquire_update_for_observe(&mut effects, ids.response_acquire, acquisition_kind, &policy, &acquire)?;
     if acquisition_kind.is_some() && acquisition.status != ObservationStatus::Success {
         effects.record_response_failure("source-response-not-successful");
     }
@@ -1992,16 +2167,7 @@ fn run_update_source_observe(request: UpdateObserveRequest<'_>) -> Result<(), Ru
         })
         .map_err(core_eval_error),
     )?;
-    effects.call(&FsMantlepkgsPort, "source-observation-write", EffectKind::WriteFiles, |port| {
-        port.write_json(request.output, &observation, "Mantlepkgs source observation")
-    })?;
-    effects.readback(
-        &FsMantlepkgsPort,
-        "source-observation-readback",
-        request.output,
-        &observation,
-        UPDATE_INPUT_BYTES_MAX,
-    )?;
+    publish_observe_artifact(&mut effects, &ids, request.output, &observation, "Mantlepkgs source observation")?;
     effects.finish_recorded_status(observation.status)?;
     print_update_observation_result(
         "source",
@@ -2014,32 +2180,16 @@ fn run_update_source_observe(request: UpdateObserveRequest<'_>) -> Result<(), Ru
 
 fn run_update_advisory_observe(request: UpdateAdvisoryObserveRequest<'_>) -> Result<(), RunError> {
     let output_identity = request.output.display().to_string();
-    let acquisition_kind = if request.url.is_some() {
-        Some(EffectKind::UseNetwork)
-    } else if request.response_path.is_some() {
-        Some(EffectKind::ReadFiles)
-    } else {
-        None
+    let acquisition_kind = determine_observe_acquisition_kind(request.url, request.response_path);
+    let ids = ObserveEffectIds {
+        policy_read: "advisory-policy-read",
+        response_acquire: "advisory-response-acquire",
+        observation_write: "advisory-observation-write",
+        observation_readback: "advisory-observation-readback",
     };
-    let mut specs = vec![mantlepkgs_effect(
-        "advisory-policy-read",
-        EffectKind::ReadFiles,
-        ExpectedOutput::None,
-    )];
-    if let Some(kind) = acquisition_kind {
-        specs.push(mantlepkgs_effect("advisory-response-acquire", kind, ExpectedOutput::None));
-    }
-    specs.extend([
-        mantlepkgs_effect("advisory-observation-write", EffectKind::WriteFiles, ExpectedOutput::None),
-        mantlepkgs_effect(
-            "advisory-observation-readback",
-            EffectKind::ReadFiles,
-            ExpectedOutput::Identity(&output_identity),
-        ),
-    ]);
-    let mut effects = MantlepkgsEffects::new(&specs)?;
+    let mut effects = build_observe_effects(&ids, acquisition_kind, &output_identity)?;
     reject_update_observation_output_collision(request.response_path, request.output)?;
-    let policy = effects.call(&FsMantlepkgsPort, "advisory-policy-read", EffectKind::ReadFiles, |port| {
+    let policy = effects.call(&FsMantlepkgsPort, ids.policy_read, EffectKind::ReadFiles, |port| {
         port.read_update_policy(request.policy_path)
     })?;
     let service = effects.domain(parse_advisory_service(request.service))?;
@@ -2047,27 +2197,15 @@ fn run_update_advisory_observe(request: UpdateAdvisoryObserveRequest<'_>) -> Res
         AdvisoryService::Osv => &policy.advisory_policy.osv,
         AdvisoryService::Repology => &policy.advisory_policy.repology,
     };
-    let expected_url = requirement.query.clone();
-    let mut acquisition = match acquisition_kind {
-        Some(kind) => effects.call(&FsMantlepkgsPort, "advisory-response-acquire", kind, |port| {
-            port.acquire_response(
-                &policy,
-                request.response_path,
-                request.url,
-                request.requested_status,
-                request.reasons,
-                &expected_url,
-            )
-        })?,
-        None => effects.domain(acquire_update_response(
-            &policy,
-            None,
-            None,
-            request.requested_status,
-            request.reasons,
-            &expected_url,
-        ))?,
+    let acquire = UpdateResponseAcquireRequest {
+        response_path: request.response_path,
+        url: request.url,
+        requested_status: request.requested_status,
+        reasons: request.reasons,
+        expected_url: &requirement.query,
     };
+    let mut acquisition =
+        acquire_update_for_observe(&mut effects, ids.response_acquire, acquisition_kind, &policy, &acquire)?;
     if acquisition_kind.is_some() && acquisition.status != ObservationStatus::Success {
         effects.record_response_failure("advisory-response-not-successful");
     }
@@ -2094,16 +2232,7 @@ fn run_update_advisory_observe(request: UpdateAdvisoryObserveRequest<'_>) -> Res
         })
         .map_err(core_eval_error),
     )?;
-    effects.call(&FsMantlepkgsPort, "advisory-observation-write", EffectKind::WriteFiles, |port| {
-        port.write_json(request.output, &observation, "Mantlepkgs advisory observation")
-    })?;
-    effects.readback(
-        &FsMantlepkgsPort,
-        "advisory-observation-readback",
-        request.output,
-        &observation,
-        UPDATE_INPUT_BYTES_MAX,
-    )?;
+    publish_observe_artifact(&mut effects, &ids, request.output, &observation, "Mantlepkgs advisory observation")?;
     effects.finish_recorded_status(observation.status)?;
     print_update_observation_result(
         "advisory",
@@ -2112,6 +2241,25 @@ fn run_update_advisory_observe(request: UpdateAdvisoryObserveRequest<'_>) -> Res
         request.output,
         request.is_json.then_some(&observation),
     )
+}
+
+fn emit_update_plan(plan: &UpdatePlan, output: &Path, is_json: bool) -> Result<(), RunError> {
+    if is_json {
+        println!(
+            "{}",
+            serde_json::to_string(plan)
+                .map_err(|error| RunError::Internal(format!("serializing Mantlepkgs update plan: {error}")))?
+        );
+    } else {
+        println!(
+            "mantlepkgs update plan written: identity={} status={:?} effects={} path={}",
+            plan.plan_identity_blake3,
+            plan.proposal_status,
+            plan.effects.len(),
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn run_update_plan(request: UpdatePlanRequest<'_>) -> Result<(), RunError> {
@@ -2171,22 +2319,65 @@ fn run_update_plan(request: UpdatePlanRequest<'_>) -> Result<(), RunError> {
     })?;
     effects.readback(&FsMantlepkgsPort, "update-plan-readback", request.output, &plan, UPDATE_INPUT_BYTES_MAX)?;
     effects.finish()?;
+    emit_update_plan(&plan, request.output, request.is_json)
+}
+
+fn finish_applied_update_execution(
+    effects: &mut MantlepkgsEffects,
+    request: &UpdateExecuteRequest<'_>,
+    receipt_path: &Path,
+    receipt: &mantlepkgs_core::UpdateExecutionReceipt,
+) -> Result<(), RunError> {
+    effects.readback(&FsMantlepkgsPort, "execute-receipt-readback", receipt_path, receipt, UPDATE_INPUT_BYTES_MAX)?;
+    effects.call(&FsMantlepkgsPort, "execute-output-readback", EffectKind::ReadFiles, |port| {
+        port.confirm_update_tree(request.output_root, receipt)
+    })?;
+    effects.finish()?;
     if request.is_json {
         println!(
             "{}",
-            serde_json::to_string(&plan)
-                .map_err(|error| RunError::Internal(format!("serializing Mantlepkgs update plan: {error}")))?
+            serde_json::to_string(receipt).map_err(|error| {
+                RunError::Internal(format!("serializing Mantlepkgs update execution receipt: {error}"))
+            })?
         );
     } else {
         println!(
-            "mantlepkgs update plan written: identity={} status={:?} effects={} path={}",
-            plan.plan_identity_blake3,
-            plan.proposal_status,
-            plan.effects.len(),
-            request.output.display()
+            "mantlepkgs update tree published: receipt={} path={}",
+            receipt.receipt_identity_blake3,
+            request.output_root.display()
         );
     }
     Ok(())
+}
+
+fn record_denied_update_execution(
+    denial_effects: &mut MantlepkgsEffects,
+    plan: &UpdatePlan,
+    denial_receipt_output: &Path,
+    error: RunError,
+) -> Result<(), RunError> {
+    let denial = denial_effects.domain(
+        record_update_execution(
+            plan,
+            UpdateExecutionDisposition::Denied,
+            None,
+            Vec::new(),
+            update_denial_reason_codes(&error),
+        )
+        .map_err(core_eval_error),
+    )?;
+    denial_effects.call(&FsMantlepkgsPort, "execute-denial-write", EffectKind::WriteFiles, |port| {
+        port.write_json(denial_receipt_output, &denial, "Mantlepkgs update denial receipt")
+    })?;
+    denial_effects.readback(
+        &FsMantlepkgsPort,
+        "execute-denial-readback",
+        denial_receipt_output,
+        &denial,
+        UPDATE_INPUT_BYTES_MAX,
+    )?;
+    denial_effects.finish()?;
+    Err(error)
 }
 
 fn run_update_execute(request: UpdateExecuteRequest<'_>) -> Result<(), RunError> {
@@ -2219,58 +2410,8 @@ fn run_update_execute(request: UpdateExecuteRequest<'_>) -> Result<(), RunError>
         port.execute_update(&plan, &request)
     });
     match result {
-        Ok(receipt) => {
-            effects.readback(
-                &FsMantlepkgsPort,
-                "execute-receipt-readback",
-                &receipt_path,
-                &receipt,
-                UPDATE_INPUT_BYTES_MAX,
-            )?;
-            effects.call(&FsMantlepkgsPort, "execute-output-readback", EffectKind::ReadFiles, |port| {
-                port.confirm_update_tree(request.output_root, &receipt)
-            })?;
-            effects.finish()?;
-            if request.is_json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&receipt).map_err(|error| {
-                        RunError::Internal(format!("serializing Mantlepkgs update execution receipt: {error}"))
-                    })?
-                );
-            } else {
-                println!(
-                    "mantlepkgs update tree published: receipt={} path={}",
-                    receipt.receipt_identity_blake3,
-                    request.output_root.display()
-                );
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let denial = denial_effects.domain(
-                record_update_execution(
-                    &plan,
-                    UpdateExecutionDisposition::Denied,
-                    None,
-                    Vec::new(),
-                    update_denial_reason_codes(&error),
-                )
-                .map_err(core_eval_error),
-            )?;
-            denial_effects.call(&FsMantlepkgsPort, "execute-denial-write", EffectKind::WriteFiles, |port| {
-                port.write_json(request.denial_receipt_output, &denial, "Mantlepkgs update denial receipt")
-            })?;
-            denial_effects.readback(
-                &FsMantlepkgsPort,
-                "execute-denial-readback",
-                request.denial_receipt_output,
-                &denial,
-                UPDATE_INPUT_BYTES_MAX,
-            )?;
-            denial_effects.finish()?;
-            Err(error)
-        }
+        Ok(receipt) => finish_applied_update_execution(&mut effects, &request, &receipt_path, &receipt),
+        Err(error) => record_denied_update_execution(&mut denial_effects, &plan, request.denial_receipt_output, error),
     }
 }
 
@@ -2444,15 +2585,11 @@ fn read_sealed_update_policy(path: &Path) -> Result<UpdatePolicy, RunError> {
 
 fn acquire_update_response(
     policy: &UpdatePolicy,
-    response_path: Option<&Path>,
-    url: Option<&str>,
-    requested_status: &str,
-    reasons: &[String],
-    expected_url: &str,
+    request: &UpdateResponseAcquireRequest<'_>,
 ) -> Result<ResponseAcquisition, RunError> {
-    let status = parse_observation_status(requested_status)?;
+    let status = parse_observation_status(request.requested_status)?;
     if status != ObservationStatus::Success {
-        if response_path.is_some() || url.is_some() {
+        if request.response_path.is_some() || request.url.is_some() {
             return Err(RunError::Eval(
                 "explicit unavailable or failed observation cannot include a response input".into(),
             ));
@@ -2461,7 +2598,7 @@ fn acquire_update_response(
             status,
             bytes: None,
             response_identity_blake3: None,
-            reason_codes: reasons.to_vec(),
+            reason_codes: request.reasons.to_vec(),
             collection: CollectionFacts {
                 response_bytes: 0,
                 redirect_count: 0,
@@ -2470,12 +2607,12 @@ fn acquire_update_response(
             },
         });
     }
-    if !reasons.is_empty() {
+    if !request.reasons.is_empty() {
         return Err(RunError::Eval("successful observation cannot include failure reasons".into()));
     }
-    match (response_path, url) {
+    match (request.response_path, request.url) {
         (Some(path), None) => acquire_saved_update_response(path, policy.limits.max_response_bytes),
-        (None, Some(url)) => acquire_live_update_response(policy, url, expected_url),
+        (None, Some(url)) => acquire_live_update_response(policy, url, request.expected_url),
         _ => Err(RunError::Eval("successful observation requires exactly one --response or --url input".into())),
     }
 }
@@ -2500,7 +2637,7 @@ fn acquire_live_update_response(
     if url != expected_url || !url.starts_with("https://") {
         return Err(RunError::Eval("update URL differs from configured HTTPS query authority".into()));
     }
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -2522,7 +2659,11 @@ fn acquire_live_update_response(
         .ok_or_else(|| RunError::Eval("update response byte limit overflow".into()))?;
     let mut bytes = Vec::new();
     let read = response.into_body().with_config().limit(body_limit).reader().read_to_end(&mut bytes);
-    if read.is_err() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > policy.limits.max_response_bytes {
+    let is_size_exceeded = match u64::try_from(bytes.len()) {
+        Ok(len) => len > policy.limits.max_response_bytes,
+        Err(_) => true,
+    };
+    if read.is_err() || is_size_exceeded {
         return Ok(failed_acquisition(ObservationStatus::Failed, "response-byte-limit-exceeded", elapsed_millis));
     }
     Ok(classify_update_http_response(status, bytes, elapsed_millis))
@@ -2542,7 +2683,9 @@ fn classify_update_http_response(status: u16, bytes: Vec<u8>, elapsed_millis: u6
 }
 
 fn successful_acquisition(bytes: Vec<u8>, elapsed_millis: u64) -> ResponseAcquisition {
-    let response_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let Ok(response_bytes) = u64::try_from(bytes.len()) else {
+        return failed_acquisition(ObservationStatus::Failed, "response-byte-length-overflow", elapsed_millis);
+    };
     let identity = blake3::hash(&bytes).to_hex().to_string();
     ResponseAcquisition {
         status: ObservationStatus::Success,
@@ -2677,20 +2820,20 @@ fn reject_update_observation_output_collision(response: Option<&Path>, output: &
 }
 
 fn reject_update_plan_output_collisions(request: &UpdatePlanRequest<'_>) -> Result<(), RunError> {
-    let primary_collision = request.output == request.policy_path
+    let has_primary_collision = request.output == request.policy_path
         || request.output == request.source_observation_path
         || request.output == request.validation_evidence_path;
-    let advisory_collision = request.advisory_observation_paths.iter().any(|path| path == request.output);
-    if primary_collision || advisory_collision {
+    let has_advisory_collision = request.advisory_observation_paths.iter().any(|path| path == request.output);
+    if has_primary_collision || has_advisory_collision {
         return Err(RunError::Eval("update plan output must differ from every input artifact".into()));
     }
     Ok(())
 }
 
 fn reject_update_execution_path_collisions(request: &UpdateExecuteRequest<'_>) -> Result<(), RunError> {
-    let output_overlaps_source =
+    let has_output_source_overlap =
         request.output_root.starts_with(request.source_root) || request.source_root.starts_with(request.output_root);
-    if output_overlaps_source
+    if has_output_source_overlap
         || request.denial_receipt_output == request.plan_path
         || request.denial_receipt_output.starts_with(request.output_root)
         || request.denial_receipt_output.starts_with(request.source_root)
@@ -2744,7 +2887,11 @@ fn write_update_json_create_new(path: &Path, value: &impl Serialize) -> Result<(
 }
 
 fn elapsed_millis_bounded(started: Instant, maximum: u64) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).min(maximum)
+    let elapsed = crate::host_environment::monotonic_now().saturating_duration_since(started).as_millis();
+    match u64::try_from(elapsed) {
+        Ok(millis) => millis.min(maximum),
+        Err(_) => maximum,
+    }
 }
 
 fn print_update_observation_result<T: Serialize>(
@@ -2983,16 +3130,18 @@ fn run_verify(generation: &Path, json: bool) -> Result<(), RunError> {
     Ok(())
 }
 
-fn run_plan(
-    generation: &Path,
-    package: &str,
-    system: &str,
-    plan_out: &Path,
-    import_receipt_out: &Path,
-    json: bool,
-) -> Result<(), RunError> {
-    let plan_identity = plan_out.display().to_string();
-    let receipt_identity = import_receipt_out.display().to_string();
+struct PlanRequest<'a> {
+    generation: &'a Path,
+    package: &'a str,
+    system: &'a str,
+    plan_out: &'a Path,
+    import_receipt_out: &'a Path,
+    is_json: bool,
+}
+
+fn run_plan(request: PlanRequest<'_>) -> Result<(), RunError> {
+    let plan_identity = request.plan_out.display().to_string();
+    let receipt_identity = request.import_receipt_out.display().to_string();
     let mut effects = MantlepkgsEffects::new(&[
         mantlepkgs_effect("plan-selection", EffectKind::ReadFiles, ExpectedOutput::None),
         mantlepkgs_effect("plan-write", EffectKind::WriteFiles, ExpectedOutput::None),
@@ -3000,26 +3149,32 @@ fn run_plan(
         mantlepkgs_effect("plan-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&plan_identity)),
         mantlepkgs_effect("plan-receipt-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&receipt_identity)),
     ])?;
-    reject_equal_output_paths(plan_out, import_receipt_out)?;
+    reject_equal_output_paths(request.plan_out, request.import_receipt_out)?;
     let selection = effects.call(&FsMantlepkgsPort, "plan-selection", EffectKind::ReadFiles, |port| {
-        port.select(generation, package, system)
+        port.select(request.generation, request.package, request.system)
     })?;
     effects.call(&FsMantlepkgsPort, "plan-write", EffectKind::WriteFiles, |port| {
-        port.write_json(plan_out, &selection.plan, "Mantlepkgs foreign executable plan")
+        port.write_json(request.plan_out, &selection.plan, "Mantlepkgs foreign executable plan")
     })?;
     effects.call(&FsMantlepkgsPort, "plan-receipt-write", EffectKind::WriteFiles, |port| {
-        port.write_json(import_receipt_out, &selection.import_receipt, "Mantlepkgs foreign import receipt")
+        port.write_json(request.import_receipt_out, &selection.import_receipt, "Mantlepkgs foreign import receipt")
     })?;
-    effects.readback(&FsMantlepkgsPort, "plan-readback", plan_out, &selection.plan, DOMAIN_ARTIFACT_BYTES_MAX)?;
+    effects.readback(
+        &FsMantlepkgsPort,
+        "plan-readback",
+        request.plan_out,
+        &selection.plan,
+        DOMAIN_ARTIFACT_BYTES_MAX,
+    )?;
     effects.readback(
         &FsMantlepkgsPort,
         "plan-receipt-readback",
-        import_receipt_out,
+        request.import_receipt_out,
         &selection.import_receipt,
         DOMAIN_ARTIFACT_BYTES_MAX,
     )?;
     effects.finish()?;
-    if json {
+    if request.is_json {
         println!(
             "{}",
             serde_json::to_string(&selection.plan)
@@ -3027,8 +3182,8 @@ fn run_plan(
         );
     } else {
         println!(
-            "mantlepkgs package planned: package={package} system={system} plan_blake3={}",
-            selection.plan.plan_identity.value
+            "mantlepkgs package planned: package={} system={} plan_blake3={}",
+            request.package, request.system, selection.plan.plan_identity.value
         );
     }
     Ok(())
@@ -3089,24 +3244,10 @@ fn run_build(request: BuildRequest<'_>, context: &MantlepkgsContext<'_>) -> Resu
     run_build_with_observation(request, context, |_| Ok(()))
 }
 
-fn run_build_with_observation(
-    request: BuildRequest<'_>,
-    context: &MantlepkgsContext<'_>,
-    on_realize: impl FnOnce(&ForeignRealizationReceiptAny) -> Result<(), RunError>,
-) -> Result<(), RunError> {
-    reject_distinct_build_outputs(&request)?;
-    let plan_identity = request.plan_out.display().to_string();
-    let import_identity = request.import_receipt_out.display().to_string();
-    let receipt_identity = request.receipt_out.display().to_string();
-    let mut effects = MantlepkgsEffects::new(&[
-        mantlepkgs_effect("build-selection", EffectKind::ReadFiles, ExpectedOutput::None),
-        mantlepkgs_effect("build-plan-write", EffectKind::WriteFiles, ExpectedOutput::None),
-        mantlepkgs_effect("build-plan-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&plan_identity)),
-        mantlepkgs_effect("build-import-write", EffectKind::WriteFiles, ExpectedOutput::None),
-        mantlepkgs_effect("build-import-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&import_identity)),
-        mantlepkgs_effect("build-realize", EffectKind::RunProcess, ExpectedOutput::None),
-        mantlepkgs_effect("build-receipt-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&receipt_identity)),
-    ])?;
+fn stage_build_selection_artifacts(
+    request: &BuildRequest<'_>,
+    effects: &mut MantlepkgsEffects,
+) -> Result<CompiledSelection, RunError> {
     let selection = effects.call(&FsMantlepkgsPort, "build-selection", EffectKind::ReadFiles, |port| {
         port.select(request.generation, request.package, request.system)
     })?;
@@ -3130,7 +3271,48 @@ fn run_build_with_observation(
         &selection.import_receipt,
         DOMAIN_ARTIFACT_BYTES_MAX,
     )?;
-    let mut observed = false;
+    Ok(selection)
+}
+
+fn observe_build_realization_receipt(
+    effects: &mut MantlepkgsEffects,
+    receipt_out: &Path,
+    receipt: &ForeignRealizationReceiptAny,
+) -> Result<(), RunError> {
+    effects.call(&FsMantlepkgsPort, "build-realize", EffectKind::RunProcess, |_| Ok(()))?;
+    let is_complete = receipt.status() == crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS;
+    if !is_complete {
+        effects.record_response_failure("foreign-realization-incomplete");
+    }
+    effects.readback(&FsMantlepkgsPort, "build-receipt-readback", receipt_out, receipt, DOMAIN_ARTIFACT_BYTES_MAX)?;
+    let status = if is_complete {
+        ObservationStatus::Success
+    } else {
+        ObservationStatus::Failed
+    };
+    effects.finish_recorded_status(status)
+}
+
+fn run_build_with_observation(
+    request: BuildRequest<'_>,
+    context: &MantlepkgsContext<'_>,
+    on_realize: impl FnOnce(&ForeignRealizationReceiptAny) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    reject_distinct_build_outputs(&request)?;
+    let plan_identity = request.plan_out.display().to_string();
+    let import_identity = request.import_receipt_out.display().to_string();
+    let receipt_identity = request.receipt_out.display().to_string();
+    let mut effects = MantlepkgsEffects::new(&[
+        mantlepkgs_effect("build-selection", EffectKind::ReadFiles, ExpectedOutput::None),
+        mantlepkgs_effect("build-plan-write", EffectKind::WriteFiles, ExpectedOutput::None),
+        mantlepkgs_effect("build-plan-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&plan_identity)),
+        mantlepkgs_effect("build-import-write", EffectKind::WriteFiles, ExpectedOutput::None),
+        mantlepkgs_effect("build-import-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&import_identity)),
+        mantlepkgs_effect("build-realize", EffectKind::RunProcess, ExpectedOutput::None),
+        mantlepkgs_effect("build-receipt-readback", EffectKind::ReadFiles, ExpectedOutput::Identity(&receipt_identity)),
+    ])?;
+    let selection = stage_build_selection_artifacts(&request, &mut effects)?;
+    let mut has_observed_realization = false;
     let result = cmd_foreign_import_with_observation(
         ForeignImportAction::Realize {
             plan: request.plan_out.to_path_buf(),
@@ -3161,29 +3343,12 @@ fn run_build_with_observation(
             json: context.json,
         },
         |receipt| {
-            observed = true;
-            effects.call(&FsMantlepkgsPort, "build-realize", EffectKind::RunProcess, |_| Ok(()))?;
-            if receipt.status() != crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS {
-                effects.record_response_failure("foreign-realization-incomplete");
-            }
-            effects.readback(
-                &FsMantlepkgsPort,
-                "build-receipt-readback",
-                request.receipt_out,
-                receipt,
-                DOMAIN_ARTIFACT_BYTES_MAX,
-            )?;
-            let status = if receipt.status() == crate::foreign_realization_receipt::FOREIGN_REALIZATION_COMPLETE_STATUS
-            {
-                ObservationStatus::Success
-            } else {
-                ObservationStatus::Failed
-            };
-            effects.finish_recorded_status(status)?;
+            has_observed_realization = true;
+            observe_build_realization_receipt(&mut effects, request.receipt_out, receipt)?;
             on_realize(receipt)
         },
     );
-    if !observed {
+    if !has_observed_realization {
         return effects.call(&FsMantlepkgsPort, "build-realize", EffectKind::RunProcess, |_| result);
     }
     result
@@ -3212,14 +3377,18 @@ fn publish_batch(
     let plan = plan_catalog(manifest, &batch.producer, &observations).map_err(core_eval_error)?;
     if !plan.batch_complete {
         let (report, bytes) = publish_failure_report(output_root, &plan)?;
-        return Ok(CatalogPublication::Blocked { plan, report, bytes });
+        return Ok(CatalogPublication::Blocked {
+            plan: Box::new(plan),
+            report,
+            bytes,
+        });
     }
     let merged = merge_buildable_packages(&facts, &manifest.selectors).map_err(blocker_error)?;
     validate_compilation_contract(manifest, &merged, policy, profile)?;
     let publication = prepare_publication(&plan, &merged, policy_bytes, profile_bytes, batch)?;
     let path = publish_generation(output_root, &plan, &publication)?;
     Ok(CatalogPublication::Published {
-        catalog: publication.catalog,
+        catalog: Box::new(publication.catalog),
         path,
     })
 }
@@ -3270,6 +3439,13 @@ fn prepare_publication(
     Ok(PreparedPublication { catalog, files })
 }
 
+fn cleanup_failed_generation_stage(stage: &Path) -> Option<String> {
+    match fs::remove_dir_all(stage) {
+        Ok(()) => None,
+        Err(cleanup_error) => Some(format!(" (cleanup of {} failed: {cleanup_error})", stage.display())),
+    }
+}
+
 fn publish_generation(
     output_root: &Path,
     plan: &CatalogPlan,
@@ -3285,16 +3461,20 @@ fn publish_generation(
         .map_err(|error| RunError::Internal(format!("creating Mantlepkgs stage {}: {error}", stage.display())))?;
     let staged = stage_publication(&stage, publication).and_then(|()| verify_generation(&stage).map(|_| ()));
     if let Err(error) = staged {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error);
+        return match cleanup_failed_generation_stage(&stage) {
+            Some(note) => Err(RunError::Internal(format!("{error}{note}"))),
+            None => Err(error),
+        };
     }
     sync_directory(&stage)?;
     if let Err(error) = rename_path_no_replace(&stage, &final_path) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(RunError::Internal(format!(
-            "publishing Mantlepkgs generation without replacement {}: {error}",
-            final_path.display()
-        )));
+        let base_message =
+            format!("publishing Mantlepkgs generation without replacement {}: {error}", final_path.display());
+        let message = match cleanup_failed_generation_stage(&stage) {
+            Some(note) => format!("{base_message}{note}"),
+            None => base_message,
+        };
+        return Err(RunError::Internal(message));
     }
     sync_directory(&generations)?;
     Ok(final_path)
@@ -3334,6 +3514,9 @@ fn verify_generation(generation: &Path) -> Result<VerifiedGeneration, RunError> 
             digest_blake3: blake3_hex(&bytes),
             bytes: bytes.len() as u64,
         });
+        if artifact_bytes.len() >= MAX_CATALOG_ARTIFACTS {
+            return Err(RunError::Internal(format!("catalog artifact count exceeds limit of {MAX_CATALOG_ARTIFACTS}")));
+        }
         artifact_bytes.insert(artifact.role.clone(), bytes);
     }
     validate_catalog_artifacts(&catalog, &observations).map_err(core_internal_error)?;
@@ -3346,14 +3529,14 @@ fn verify_generation(generation: &Path) -> Result<VerifiedGeneration, RunError> 
     let execution_profile = deserialize_role::<ExecutionProfile>(&artifact_bytes, ROLE_EXECUTION_PROFILE)?;
     let source_inventory = deserialize_role::<SourceRequirementInventory>(&artifact_bytes, ROLE_SOURCE_INVENTORY)?;
     verify_policy(&catalog, &translation_policy)?;
-    verify_generation_structure(
-        &catalog,
-        &graph,
-        &package_index,
-        &source_inventory,
-        &translation_policy,
-        &execution_profile,
-    )?;
+    verify_generation_structure(GenerationStructureArtifacts {
+        catalog: &catalog,
+        graph: &graph,
+        index: &package_index,
+        sources: &source_inventory,
+        policy: &translation_policy,
+        profile: &execution_profile,
+    })?;
     let profile_artifact = catalog
         .artifacts
         .iter()
@@ -3501,7 +3684,8 @@ fn produce_selector_result(
     .map_err(|error| producer_blocker("nix-root-evaluation-failed", selector, &error.to_string()))?;
     require_success(&root_output, "nix-root-evaluation-failed", selector)?;
     let root_derivation = String::from_utf8_lossy(&root_output.stdout).trim().to_string();
-    let graph_limit = usize::try_from(manifest.limits.max_graph_bytes).unwrap_or(usize::MAX);
+    let graph_limit = usize::try_from(manifest.limits.max_graph_bytes)
+        .map_err(|_| producer_blocker("nix-graph-limit-overflow", selector, "max_graph_bytes exceeds usize"))?;
     let graph_output = run_nix(
         nix_program,
         &[
@@ -3548,7 +3732,7 @@ fn produce_selector_result(
 
 fn fixed_output_seed_candidates(graph: &ForeignDerivationGraph) -> Result<Vec<FixedOutputSeedCandidate>, String> {
     let mut seen_outputs = BTreeSet::new();
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         if node.fixed_output.is_none() {
             continue;
@@ -3889,35 +4073,37 @@ fn verify_policy(catalog: &MantlepkgsCatalog, policy: &TranslationPolicy) -> Res
     Ok(())
 }
 
-fn verify_generation_structure(
-    catalog: &MantlepkgsCatalog,
-    graph: &ForeignDerivationGraph,
-    index: &PackageIndex,
-    sources: &SourceRequirementInventory,
-    policy: &TranslationPolicy,
-    profile: &ExecutionProfile,
-) -> Result<(), RunError> {
-    let node_count = u32::try_from(graph.nodes.len())
+struct GenerationStructureArtifacts<'a> {
+    catalog: &'a MantlepkgsCatalog,
+    graph: &'a ForeignDerivationGraph,
+    index: &'a PackageIndex,
+    sources: &'a SourceRequirementInventory,
+    policy: &'a TranslationPolicy,
+    profile: &'a ExecutionProfile,
+}
+
+fn verify_generation_structure(artifacts: GenerationStructureArtifacts<'_>) -> Result<(), RunError> {
+    let node_count = u32::try_from(artifacts.graph.nodes.len())
         .map_err(|_| RunError::Internal("Mantlepkgs graph node count overflow".into()))?;
-    let source_count = u32::try_from(sources.requirements.len())
+    let source_count = u32::try_from(artifacts.sources.requirements.len())
         .map_err(|_| RunError::Internal("Mantlepkgs source requirement count overflow".into()))?;
-    if node_count != catalog.shared_node_count || source_count != catalog.source_requirement_count {
+    if node_count != artifacts.catalog.shared_node_count || source_count != artifacts.catalog.source_requirement_count {
         return Err(RunError::Internal("Mantlepkgs catalog count differs from a bound artifact".into()));
     }
-    if graph.producer.revision != catalog.source_lock.revision {
+    if artifacts.graph.producer.revision != artifacts.catalog.source_lock.revision {
         return Err(RunError::Internal("Mantlepkgs graph revision differs from the catalog source lock".into()));
     }
-    for package in &catalog.packages {
+    for package in &artifacts.catalog.packages {
         let PackageDisposition::Buildable { root_node_id, .. } = &package.disposition else {
             return Err(RunError::Internal("a published success catalog contains a blocked package".into()));
         };
-        let exact_entry = index.entries.iter().any(|entry| {
+        let has_exact_entry = artifacts.index.entries.iter().any(|entry| {
             entry.name == package.name
                 && entry.system == package.system
                 && entry.aliases == package.aliases
                 && entry.root_derivation_id == *root_node_id
         });
-        if !exact_entry || !graph.root_derivation_ids.contains(root_node_id) {
+        if !has_exact_entry || !artifacts.graph.root_derivation_ids.contains(root_node_id) {
             return Err(RunError::Internal(format!(
                 "Mantlepkgs catalog, graph, and index differ for package {}",
                 package.name
@@ -3925,13 +4111,13 @@ fn verify_generation_structure(
         }
     }
     let compiled = compile_foreign_graph_with_profile_and_output_mode(
-        graph,
-        &policy.target_prefix,
-        profile,
-        &policy.output_path_recompute_mode,
+        artifacts.graph,
+        &artifacts.policy.target_prefix,
+        artifacts.profile,
+        &artifacts.policy.output_path_recompute_mode,
     )
     .map_err(import_diagnostic_error)?;
-    if compiled.source_requirements.len() != sources.requirements.len() {
+    if compiled.source_requirements.len() != artifacts.sources.requirements.len() {
         return Err(RunError::Internal(
             "Mantlepkgs compiled source requirement count differs from the inventory".into(),
         ));
@@ -4107,7 +4293,7 @@ pub(crate) fn run_nix(program: &Path, arguments: &[&str], max_stdout_bytes: usiz
         .stderr(Stdio::from(child_stderr))
         .spawn()
         .map_err(|error| RunError::Internal(format!("running explicit Nix producer {}: {error}", program.display())))?;
-    let deadline = Instant::now() + Duration::from_secs(PRODUCER_COMMAND_TIMEOUT_SECS);
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(PRODUCER_COMMAND_TIMEOUT_SECS);
     let status = loop {
         if let Some(status) = child
             .try_wait()
@@ -4115,11 +4301,18 @@ pub(crate) fn run_nix(program: &Path, arguments: &[&str], max_stdout_bytes: usiz
         {
             break status;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now() >= deadline {
+            let kill_note = match child.kill() {
+                Ok(()) => String::new(),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => String::new(),
+                Err(error) => format!("; kill failed: {error}"),
+            };
+            let wait_note = match child.wait() {
+                Ok(_) => String::new(),
+                Err(error) => format!("; wait failed: {error}"),
+            };
             return Err(RunError::Internal(format!(
-                "explicit Nix producer exceeded {PRODUCER_COMMAND_TIMEOUT_SECS} seconds"
+                "explicit Nix producer exceeded {PRODUCER_COMMAND_TIMEOUT_SECS} seconds{kill_note}{wait_note}"
             )));
         }
         thread::sleep(Duration::from_millis(PRODUCER_COMMAND_POLL_MILLIS));
@@ -5185,10 +5378,10 @@ mod tests {
         let published = publish_batch(&manifest, &batch, &policy_artifacts, temp.path()).unwrap();
         FsMantlepkgsPort.verify_publication(&published).unwrap();
         if let CatalogPublication::Published { catalog, path } = &published {
-            let mut mismatched = catalog.clone();
+            let mut mismatched = catalog.as_ref().clone();
             mismatched.catalog_identity_blake3 = "0".repeat(64);
             let false_publication = CatalogPublication::Published {
-                catalog: mismatched,
+                catalog: Box::new(mismatched),
                 path: path.clone(),
             };
             assert!(FsMantlepkgsPort.verify_publication(&false_publication).is_err());

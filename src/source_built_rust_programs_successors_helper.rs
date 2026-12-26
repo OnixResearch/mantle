@@ -64,13 +64,14 @@ pub(super) fn source() -> String {
 }
 
 pub(super) fn process_source() -> String {
-    let random = crate::source_built_mantle_programs::native::CC_PROCESS_SOURCE
-        .split_once("static RANDOM_NEXT:")
-        .expect("source-owned cc random declaration")
-        .1
-        .split_once("fn next_command()")
-        .expect("source-owned cc random boundary")
-        .0;
+    let Some((_, after_decl)) =
+        crate::source_built_mantle_programs::native::CC_PROCESS_SOURCE.split_once("static RANDOM_NEXT:")
+    else {
+        return String::from("compile_error!(\"missing source-owned cc random declaration\");\n");
+    };
+    let Some((random, _)) = after_decl.split_once("fn next_command()") else {
+        return String::from("compile_error!(\"missing source-owned cc random boundary\");\n");
+    };
     format!(
         "use std::{{fs, io, path::Path, process::{{Command, Output}}, sync::atomic::{{AtomicUsize, Ordering}}}};\nstatic RANDOM_NEXT:{random}\npub(crate) fn output(command: &mut Command) -> io::Result<Output> {{ command.output() }}\n"
     )

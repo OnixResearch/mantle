@@ -438,40 +438,25 @@ fn source_action_declaration(
                 .saturating_add(import_paths.len())
                 .saturating_add(cached_fetches.len()),
         ),
-        crate::SourceBundleAction::BootstrapProfile {
-            bootstrap_sources,
-            proof_inputs,
-            include_bundles,
-            stagex_source_bundle,
-            mantle_source,
-            vendor_deps,
-            toolchain_source_root,
-            lock_vendor_producer,
-            lock_vendor_selected_table,
-            lock_vendor_output,
-            excluded_vendor_deps,
-            to,
-            preflight,
-            ..
-        } => (
+        crate::SourceBundleAction::BootstrapProfile(args) => (
             Action::BootstrapProfile {
-                publish: to.is_some(),
-                preflight: *preflight,
+                publish: args.to.is_some(),
+                preflight: args.preflight,
             },
             2usize
-                .saturating_add(bootstrap_sources.len())
-                .saturating_add(proof_inputs.len())
-                .saturating_add(include_bundles.len())
+                .saturating_add(args.bootstrap_sources.len())
+                .saturating_add(args.proof_inputs.len())
+                .saturating_add(args.include_bundles.len())
                 .saturating_add(
                     [
-                        stagex_source_bundle,
-                        mantle_source,
-                        vendor_deps,
-                        toolchain_source_root,
-                        lock_vendor_producer,
-                        lock_vendor_selected_table,
-                        lock_vendor_output,
-                        excluded_vendor_deps,
+                        &args.stagex_source_bundle,
+                        &args.mantle_source,
+                        &args.vendor_deps,
+                        &args.toolchain_source_root,
+                        &args.lock_vendor_producer,
+                        &args.lock_vendor_selected_table,
+                        &args.lock_vendor_output,
+                        &args.excluded_vendor_deps,
                     ]
                     .iter()
                     .filter(|path| path.is_some())
@@ -623,45 +608,26 @@ fn cmd_source_bundle(action: crate::SourceBundleAction, context: &SourceBundleCl
             &plan,
             &mut port,
         ),
-        crate::SourceBundleAction::BootstrapProfile {
-            mode,
-            provider_archive,
-            provider_manifest,
-            bootstrap_sources,
-            stagex_source_bundle,
-            mantle_source,
-            vendor_deps,
-            toolchain_source_root,
-            lock_vendor_producer,
-            lock_vendor_selected_table,
-            lock_vendor_output,
-            lock_vendor_parent_drv_path,
-            lock_vendor_plan_digest,
-            excluded_vendor_deps,
-            proof_inputs,
-            include_bundles,
-            to,
-            preflight,
-        } => cmd_bootstrap_profile(
+        crate::SourceBundleAction::BootstrapProfile(args) => cmd_bootstrap_profile(
             BootstrapProfileCliInput {
-                mode,
-                provider_archive,
-                provider_manifest,
-                bootstrap_sources,
-                stagex_source_bundle,
-                mantle_source,
-                vendor_deps,
-                toolchain_source_root,
-                lock_vendor_producer,
-                lock_vendor_selected_table,
-                lock_vendor_output,
-                lock_vendor_parent_drv_path,
-                lock_vendor_plan_digest,
-                excluded_vendor_deps,
-                proof_inputs,
-                include_bundles,
-                to,
-                preflight,
+                mode: args.mode,
+                provider_archive: args.provider_archive,
+                provider_manifest: args.provider_manifest,
+                bootstrap_sources: args.bootstrap_sources,
+                stagex_source_bundle: args.stagex_source_bundle,
+                mantle_source: args.mantle_source,
+                vendor_deps: args.vendor_deps,
+                toolchain_source_root: args.toolchain_source_root,
+                lock_vendor_producer: args.lock_vendor_producer,
+                lock_vendor_selected_table: args.lock_vendor_selected_table,
+                lock_vendor_output: args.lock_vendor_output,
+                lock_vendor_parent_drv_path: args.lock_vendor_parent_drv_path,
+                lock_vendor_plan_digest: args.lock_vendor_plan_digest,
+                excluded_vendor_deps: args.excluded_vendor_deps,
+                proof_inputs: args.proof_inputs,
+                include_bundles: args.include_bundles,
+                to: args.to,
+                preflight: args.preflight,
             },
             context,
             &plan,

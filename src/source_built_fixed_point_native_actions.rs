@@ -168,12 +168,11 @@ pub(crate) fn prepare_actions(
     let _ = manifest_member(proof, paths, paths.recipe_member)?;
     let prepared = recipe::prepare_from_reference(
         proof,
-        STAGE,
-        &ArtifactRef::ManifestSource {
+        (STAGE, &ArtifactRef::ManifestSource {
             role: SourceAuthorityRole::NativeSourceBundle,
             record_identity: paths.record_identity.to_string(),
             member: paths.recipe_member.to_string(),
-        },
+        }),
         paths.recipe_paths,
         paths.stagex_recipes,
         host_mantle_digest_blake3,

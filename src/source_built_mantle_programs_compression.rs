@@ -56,7 +56,7 @@ fn flag_probe(phases: &mut Vec<CompressionPhase>, _flag: &str, driver_rejects: b
 fn names(dir: &str, values: &str) -> Vec<String> {
     values.split_whitespace().map(|name| format!("{dir}/{name}")).collect()
 }
-fn compile_batch(phases: &mut Vec<CompressionPhase>, files: &[String], nested_lib: bool) {
+fn compile_batch(phases: &mut Vec<CompressionPhase>, files: &[String], nested_lib: bool) -> Result<(), RunError> {
     for _file in files {
         phases.push(CompressionPhase {
             kind: NativeCommandPhase::Compile,
@@ -71,25 +71,25 @@ fn compile_batch(phases: &mut Vec<CompressionPhase>, files: &[String], nested_li
         "/outputs/out-dir/"
     };
     let mut remaining = 4000usize;
-    let mut occupied = false;
+    let mut is_occupied = false;
     for file in files {
         let stem = Path::new(file)
             .file_stem()
-            .expect("source inventory has stems")
-            .to_str()
-            .expect("source inventory is UTF-8");
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| error("compression source inventory requires UTF-8 stems"))?;
         let length = out.len() + 16 + 1 + stem.len() + 2;
-        if occupied && length > remaining {
+        if is_occupied && length > remaining {
             phases.push(phase(NativeCommandPhase::ArchiveCreate));
             remaining = 4000;
         }
         remaining = remaining.saturating_sub(length);
-        occupied = true;
+        is_occupied = true;
     }
-    if occupied {
+    if is_occupied {
         phases.push(phase(NativeCommandPhase::ArchiveCreate));
     }
     phases.push(phase(NativeCommandPhase::ArchiveIndex));
+    Ok(())
 }
 
 /// Pinned Linux/GNU source policy. Feature selection is the original compiler's
@@ -108,100 +108,109 @@ pub(crate) fn selected_schedule(
             "{package} original native schedule requires the selected x86_64 Linux GNU compiler, not {target}"
         )));
     }
-    let has = |feature: &str| features.contains(feature);
     let mut phases = Vec::new();
     match package {
         "bzip2-sys" => {
-            if !has("__disabled") {
+            if !features.contains("__disabled") {
                 detector(&mut phases);
                 let files = names(
                     "bzip2-1.0.8",
                     "blocksort.c huffman.c crctable.c randtable.c compress.c decompress.c bzlib.c",
                 );
-                compile_batch(&mut phases, &files, true);
+                compile_batch(&mut phases, &files, true)?;
             }
         }
-        "lzma-sys" => {
-            detector(&mut phases);
-            let mut files = names(
-                "xz-5.2/src/liblzma/common",
-                "alone_decoder.c alone_encoder.c auto_decoder.c block_buffer_decoder.c block_buffer_encoder.c block_decoder.c block_encoder.c block_header_decoder.c block_header_encoder.c block_util.c common.c easy_buffer_encoder.c easy_decoder_memusage.c easy_encoder_memusage.c easy_encoder.c easy_preset.c filter_buffer_decoder.c filter_buffer_encoder.c filter_common.c filter_decoder.c filter_encoder.c filter_flags_decoder.c filter_flags_encoder.c hardware_cputhreads.c hardware_physmem.c index_decoder.c index_encoder.c index_hash.c index.c outqueue.c stream_buffer_decoder.c stream_buffer_encoder.c stream_decoder.c stream_encoder_mt.c stream_encoder.c stream_flags_common.c stream_flags_decoder.c stream_flags_encoder.c vli_decoder.c vli_encoder.c vli_size.c",
-            );
-            files.extend(names("xz-5.2/src/liblzma/lzma", "fastpos_table.c lzma_decoder.c lzma_encoder_optimum_fast.c lzma_encoder_optimum_normal.c lzma_encoder_presets.c lzma_encoder.c lzma2_decoder.c lzma2_encoder.c"));
-            files.extend(names("xz-5.2/src/liblzma/lz", "lz_decoder.c lz_encoder_mf.c lz_encoder.c"));
-            files.extend(names(
-                "xz-5.2/src/liblzma/check",
-                "check.c crc32_fast.c crc32_table.c crc64_fast.c crc64_table.c sha256.c",
-            ));
-            files.extend(names("xz-5.2/src/liblzma/delta", "delta_common.c delta_decoder.c delta_encoder.c"));
-            files.extend(names("xz-5.2/src/liblzma/rangecoder", "price_table.c"));
-            files.extend(names(
-                "xz-5.2/src/liblzma/simple",
-                "arm.c armthumb.c ia64.c powerpc.c simple_coder.c simple_decoder.c simple_encoder.c sparc.c x86.c",
-            ));
-            files.extend(names("xz-5.2/src/common", "tuklib_cpucores.c tuklib_physmem.c"));
-            files.sort();
-            compile_batch(&mut phases, &files, false);
-        }
-        "zstd-sys" => {
-            if has("pkg-config") {
-                return Err(error(
-                    "zstd pkg-config-selected source branch needs its original pkg-config generator schedule",
-                ));
-            }
-            if has("bindgen") {
-                return Err(error(
-                    "zstd bindgen-selected source branch additionally needs its original libclang binding generator phases",
-                ));
-            }
-            detector(&mut phases);
-            // thin-lto probes are immediate; the three section/merge probes are
-            // deferred until compile's first get_compiler call.
-            if !has("fat-lto") && has("thin-lto") {
-                flag_probe(&mut phases, "-flto=thin", true);
-                flag_probe(&mut phases, "-flto", false);
-            }
-            for flag in ["-ffunction-sections", "-fdata-sections", "-fmerge-all-constants"] {
-                flag_probe(&mut phases, flag, false);
-            }
-            if has("fat-lto") {
-                flag_probe(&mut phases, "-flto", false);
-            }
-            let mut files = names(
-                "zstd/lib/common",
-                "debug.c entropy_common.c error_private.c fse_decompress.c pool.c threading.c zstd_common.c",
-            );
-            let mut compress = names(
-                "zstd/lib/compress",
-                "fse_compress.c hist.c huf_compress.c zstd_compress_literals.c zstd_compress_sequences.c zstd_compress_superblock.c zstd_compress.c zstd_double_fast.c zstd_fast.c zstd_lazy.c zstd_ldm.c zstd_opt.c zstd_preSplit.c zstdmt_compress.c",
-            );
-            compress.sort();
-            files.extend(compress);
-            let mut decompress =
-                names("zstd/lib/decompress", "huf_decompress.c zstd_ddict.c zstd_decompress_block.c zstd_decompress.c");
-            decompress.sort();
-            files.extend(decompress);
-            if has("seekable") {
-                files.extend(names("zstd/contrib/seekable_format", "zstdseek_compress.c zstdseek_decompress.c"));
-            }
-            if has("zdict_builder") {
-                files.extend(names("zstd/lib/dictBuilder", "cover.c divsufsort.c fastcover.c zdict.c"));
-            }
-            if has("legacy") {
-                files.extend(names(
-                    "zstd/lib/legacy",
-                    "zstd_v01.c zstd_v02.c zstd_v03.c zstd_v04.c zstd_v05.c zstd_v06.c zstd_v07.c",
-                ));
-            }
-            if !has("no_asm") {
-                files.push("zstd/lib/decompress/huf_decompress_amd64.S".into());
-            }
-            compile_batch(&mut phases, &files, false);
-        }
-        _ => unreachable!(),
+        "lzma-sys" => append_lzma_phases(&mut phases)?,
+        "zstd-sys" => append_zstd_phases(&mut phases, features)?,
+        _ => return Ok(None),
     }
     Ok(Some(CompressionSchedule { phases }))
 }
+
+fn append_lzma_phases(phases: &mut Vec<CompressionPhase>) -> Result<(), RunError> {
+    detector(phases);
+    let mut files = names(
+        "xz-5.2/src/liblzma/common",
+        "alone_decoder.c alone_encoder.c auto_decoder.c block_buffer_decoder.c block_buffer_encoder.c block_decoder.c block_encoder.c block_header_decoder.c block_header_encoder.c block_util.c common.c easy_buffer_encoder.c easy_decoder_memusage.c easy_encoder_memusage.c easy_encoder.c easy_preset.c filter_buffer_decoder.c filter_buffer_encoder.c filter_common.c filter_decoder.c filter_encoder.c filter_flags_decoder.c filter_flags_encoder.c hardware_cputhreads.c hardware_physmem.c index_decoder.c index_encoder.c index_hash.c index.c outqueue.c stream_buffer_decoder.c stream_buffer_encoder.c stream_decoder.c stream_encoder_mt.c stream_encoder.c stream_flags_common.c stream_flags_decoder.c stream_flags_encoder.c vli_decoder.c vli_encoder.c vli_size.c",
+    );
+    files.extend(names("xz-5.2/src/liblzma/lzma", "fastpos_table.c lzma_decoder.c lzma_encoder_optimum_fast.c lzma_encoder_optimum_normal.c lzma_encoder_presets.c lzma_encoder.c lzma2_decoder.c lzma2_encoder.c"));
+    files.extend(names("xz-5.2/src/liblzma/lz", "lz_decoder.c lz_encoder_mf.c lz_encoder.c"));
+    files.extend(names(
+        "xz-5.2/src/liblzma/check",
+        "check.c crc32_fast.c crc32_table.c crc64_fast.c crc64_table.c sha256.c",
+    ));
+    files.extend(names("xz-5.2/src/liblzma/delta", "delta_common.c delta_decoder.c delta_encoder.c"));
+    files.extend(names("xz-5.2/src/liblzma/rangecoder", "price_table.c"));
+    files.extend(names(
+        "xz-5.2/src/liblzma/simple",
+        "arm.c armthumb.c ia64.c powerpc.c simple_coder.c simple_decoder.c simple_encoder.c sparc.c x86.c",
+    ));
+    files.extend(names("xz-5.2/src/common", "tuklib_cpucores.c tuklib_physmem.c"));
+    files.sort();
+    compile_batch(phases, &files, false)
+}
+
+fn append_zstd_phases(phases: &mut Vec<CompressionPhase>, features: &BTreeSet<String>) -> Result<(), RunError> {
+    let has = |feature: &str| features.contains(feature);
+    if has("pkg-config") {
+        return Err(error("zstd pkg-config-selected source branch needs its original pkg-config generator schedule"));
+    }
+    if has("bindgen") {
+        return Err(error(
+            "zstd bindgen-selected source branch additionally needs its original libclang binding generator phases",
+        ));
+    }
+    detector(phases);
+    if !has("fat-lto") && has("thin-lto") {
+        flag_probe(phases, "-flto=thin", true);
+        flag_probe(phases, "-flto", false);
+    }
+    for flag in ["-ffunction-sections", "-fdata-sections", "-fmerge-all-constants"] {
+        flag_probe(phases, flag, false);
+    }
+    if has("fat-lto") {
+        flag_probe(phases, "-flto", false);
+    }
+    let mut files = names(
+        "zstd/lib/common",
+        "debug.c entropy_common.c error_private.c fse_decompress.c pool.c threading.c zstd_common.c",
+    );
+    let mut compress = names(
+        "zstd/lib/compress",
+        "fse_compress.c hist.c huf_compress.c zstd_compress_literals.c zstd_compress_sequences.c zstd_compress_superblock.c zstd_compress.c zstd_double_fast.c zstd_fast.c zstd_lazy.c zstd_ldm.c zstd_opt.c zstd_preSplit.c zstdmt_compress.c",
+    );
+    compress.sort();
+    files.extend(compress);
+    let mut decompress =
+        names("zstd/lib/decompress", "huf_decompress.c zstd_ddict.c zstd_decompress_block.c zstd_decompress.c");
+    decompress.sort();
+    files.extend(decompress);
+    if has("seekable") {
+        files.extend(names("zstd/contrib/seekable_format", "zstdseek_compress.c zstdseek_decompress.c"));
+    }
+    if has("zdict_builder") {
+        files.extend(names("zstd/lib/dictBuilder", "cover.c divsufsort.c fastcover.c zdict.c"));
+    }
+    if has("legacy") {
+        files.extend(names(
+            "zstd/lib/legacy",
+            "zstd_v01.c zstd_v02.c zstd_v03.c zstd_v04.c zstd_v05.c zstd_v06.c zstd_v07.c",
+        ));
+    }
+    if !has("no_asm") {
+        files.push("zstd/lib/decompress/huf_decompress_amd64.S".into());
+    }
+    compile_batch(phases, &files, false)
+}
+
+pub(crate) struct ScheduleInvocation<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) script: ArtifactRef,
+    pub(crate) environment: BTreeMap<String, RecipeWord>,
+    pub(crate) extra_inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) runtime_mounts: BTreeMap<String, String>,
+}
+
 fn product(stage: &str, step: &str, name: &str) -> ArtifactRef {
     ArtifactRef::Produced {
         action_id: format!("{stage}/{step}"),
@@ -219,23 +228,16 @@ pub(crate) fn append_schedule(
     program: &mut SourceRecipe,
     tools: &NativeRequestTools,
     schedule: &CompressionSchedule,
-    id: &str,
-    script: ArtifactRef,
-    environment: BTreeMap<String, RecipeWord>,
-    extra_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    invocation: ScheduleInvocation<'_>,
 ) -> Result<ScriptRun, RunError> {
+    let id = invocation.id;
     append_schedule_with(
         program,
         tools,
         &schedule.phases,
-        id,
-        script,
-        environment,
-        extra_inputs,
-        runtime_mounts,
+        invocation,
         |program, ordinal, selected, request, partial| {
-            append_native_request(program, tools, selected.kind, &format!("{id}.native-{ordinal}"), request, partial)
+            append_native_request(program, tools, selected.kind, &format!("{id}.native-{ordinal}"), (request, partial))
         },
     )
 }
@@ -246,11 +248,7 @@ pub(crate) fn append_schedule_with<P, F>(
     program: &mut SourceRecipe,
     tools: &NativeRequestTools,
     phases: &[P],
-    id: &str,
-    script: ArtifactRef,
-    environment: BTreeMap<String, RecipeWord>,
-    extra_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    invocation: ScheduleInvocation<'_>,
     mut produce: F,
 ) -> Result<ScriptRun, RunError>
 where
@@ -262,21 +260,12 @@ where
         ArtifactRef,
     ) -> Result<super::native::NativeCommandProducts, RunError>,
 {
-    let mut replies = Vec::new();
+    let id = invocation.id;
+    let mut replies = Vec::with_capacity(phases.len());
     let mut previous_state = None;
     for (ordinal, selected) in phases.iter().enumerate() {
         let step_id = format!("{id}.continuation-{ordinal}");
-        let mut run = continuation(
-            program,
-            tools,
-            &step_id,
-            script.clone(),
-            &environment,
-            &extra_inputs,
-            &runtime_mounts,
-            &replies,
-            previous_state.as_ref(),
-        )?;
+        let mut run = continuation(program, tools, &step_id, &invocation, (&replies, previous_state.as_ref()))?;
         run.step.outputs.insert("request".into(), spec(ArtifactKind::Object, 16 * 1024 * 1024));
         let RecipeOperation::Exec {
             environment,
@@ -284,52 +273,41 @@ where
             ..
         } = &mut run.step.operation
         else {
-            unreachable!()
+            return Err(error("compression continuation requires an exec step"));
         };
         environment.insert("MANTLE_CC_REQUEST".into(), output("request"));
         *exit_policy = RecipeExitPolicy::Exact { code: 75 };
         let request = product(&program.stage_id, &step_id, "request");
-        previous_state = Some(run.out_dir.clone());
+        let current_state = run.out_dir.clone();
+        previous_state = Some(current_state.clone());
         program.steps.push(run.step);
-        let products = produce(program, ordinal, selected, request.clone(), previous_state.clone().unwrap())?;
+        let products = produce(program, ordinal, selected, request.clone(), current_state)?;
         let reply_id = format!("{id}.reply-{ordinal}");
         replies.push(append_cc_reply_files_tree(program, &reply_id, request, products)?);
     }
     let final_id = format!("{id}.complete");
-    let mut run = continuation(
-        program,
-        tools,
-        &final_id,
-        script,
-        &environment,
-        &extra_inputs,
-        &runtime_mounts,
-        &replies,
-        previous_state.as_ref(),
-    )?;
+    let mut run = continuation(program, tools, &final_id, &invocation, (&replies, previous_state.as_ref()))?;
     // An unexpected additional request exits75 and fails the Exact0 action.
     // A successful original process need not create a request artifact.
     let RecipeOperation::Exec { environment, .. } = &mut run.step.operation else {
-        unreachable!()
+        return Err(error("compression final run requires an exec step"));
     };
     environment.insert("MANTLE_CC_REQUEST".into(), output_member("out-dir", ".unexpected-native-request"));
     Ok(run)
 }
+
 pub(crate) fn continuation(
     program: &mut SourceRecipe,
     tools: &NativeRequestTools,
     id: &str,
-    script: ArtifactRef,
-    environment: &BTreeMap<String, RecipeWord>,
-    extra_inputs: &BTreeMap<String, ArtifactRef>,
-    runtime_mounts: &BTreeMap<String, String>,
-    replies: &[ArtifactRef],
-    previous_state: Option<&ArtifactRef>,
+    invocation: &ScheduleInvocation<'_>,
+    state: (&[ArtifactRef], Option<&ArtifactRef>),
 ) -> Result<ScriptRun, RunError> {
+    let (replies, previous_state) = state;
     let replies_id = format!("{id}.replies");
     // AssembleTree intentionally rejects an empty tree. A nonnumeric marker is
     // inert to the original cc ordinal lookup and also binds the real script.
-    let mut inputs = BTreeMap::from([("original-script".into(), script.clone())]);
+    let mut inputs = BTreeMap::from([("original-script".into(), invocation.script.clone())]);
     let mut entries = BTreeMap::from([("original-script".into(), "original-script".into())]);
     for (ordinal, reply) in replies.iter().enumerate() {
         let alias = format!("reply-{ordinal}");
@@ -345,8 +323,8 @@ pub(crate) fn continuation(
             entries,
         },
     });
-    let mut inputs = extra_inputs.clone();
-    let mut environment = environment.clone();
+    let mut inputs = invocation.extra_inputs.clone();
+    let mut environment = invocation.environment.clone();
     inputs.insert("cc-replies".into(), product(&program.stage_id, &replies_id, "replies"));
     environment.insert("MANTLE_CC_REPLIES".into(), input("cc-replies", ""));
     if let Some(state) = previous_state {
@@ -363,11 +341,13 @@ pub(crate) fn continuation(
     original_script_run(
         &program.stage_id,
         id,
-        script,
+        invocation.script.clone(),
         tools.package.clone(),
-        environment,
-        inputs,
-        runtime_mounts.clone(),
+        super::metadata::ScriptFrame {
+            environment,
+            extra_inputs: inputs,
+            runtime_mounts: invocation.runtime_mounts.clone(),
+        },
     )
 }
 

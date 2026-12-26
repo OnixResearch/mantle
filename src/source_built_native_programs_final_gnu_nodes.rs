@@ -175,6 +175,145 @@ fn source_exec(
     produced(&id, "state")
 }
 
+fn adapt_bison_source(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    overrides: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let source_editor = append_source_projector(request, program)?;
+    let source = archive(request, "bison-3.4.1-src")?;
+    let root = source_root(source, "bison-3.4.1-src", "src/output.c")?;
+    program.files.insert(BISON_PHASE_MEMBER.into(), BISON_PHASE_SOURCE.into());
+    let phase = ArtifactRef::ManifestSource {
+        role: SourceAuthorityRole::NativeSourceBundle,
+        record_identity: RECORD_IDENTITY.into(),
+        member: BISON_PHASE_MEMBER.into(),
+    };
+    let tree = source_exec(
+        program,
+        format!("{}.bison-source-phase", request.id),
+        source_editor,
+        BTreeMap::from([("original".into(), source.artifact.clone()), ("phase".into(), phase)]),
+        vec![
+            literal("bison-source"),
+            input("original", ""),
+            output("state", ""),
+            input("phase", ""),
+            literal(&root),
+        ],
+    );
+    overrides.insert(source.original_output.clone(), tree);
+    Ok(())
+}
+
+fn adapt_flex_source(
+    request: &NativeNodeRequest<'_, '_>,
+    name: &str,
+    program: &mut NativeNodeProgram,
+    overrides: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let source_editor = append_source_projector(request, program)?;
+    let archive_name = if name.starts_with("flex-2.5.36-") {
+        "flex-2.5.36-src"
+    } else {
+        "flex-2.6.4-src"
+    };
+    let source = archive(request, archive_name)?;
+    let member = if name.starts_with("flex-2.5.36-") {
+        "filter.c"
+    } else {
+        "src/filter.c"
+    };
+    let root = source_root(source, archive_name, member)?;
+    let runtime = GeneratorRuntime {
+        inputs: BTreeMap::new(),
+        environment: BTreeMap::new(),
+        runtime_mounts: BTreeMap::new(),
+    };
+    let tree = append_flex_source_patch(program, super::generators::FlexSourcePatch {
+        id: format!("{}.flex-source-phase", request.id),
+        source_editor,
+        source: source.artifact.clone(),
+        source_path: &root,
+        runtime: &runtime,
+    })?;
+    if !root.is_empty() {
+        return Err(error("original Flex fetch must expose its authenticated release source root"));
+    }
+    overrides.insert(source.original_output.clone(), tree);
+    Ok(())
+}
+
+fn adapt_binutils_source(
+    request: &NativeNodeRequest<'_, '_>,
+    is_final_version: bool,
+    program: &mut NativeNodeProgram,
+    overrides: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let source_editor = append_source_projector(request, program)?;
+    let (logical, source, root) = if is_final_version {
+        let (logical, source) = dependency_source(request, "binutils-2.41-regeneration-ready-source-v1")?;
+        (logical, source, String::new())
+    } else {
+        let source = archive(request, "binutils-2.30-src")?;
+        (
+            source.original_output.clone(),
+            source.artifact.clone(),
+            source_root(source, "binutils-2.30-src", "ld/ldmain.c")?,
+        )
+    };
+    let publisher = ArtifactRef::ManifestSource {
+        role: SourceAuthorityRole::NativeSourceBundle,
+        record_identity: RECORD_IDENTITY.into(),
+        member: "source-built/native/generated.c".into(),
+    };
+    let tree = source_exec(
+        program,
+        format!("{}.ld-writer-source", request.id),
+        source_editor,
+        BTreeMap::from([("original".into(), source), ("publisher".into(), publisher)]),
+        vec![
+            literal("ld-source"),
+            input("original", ""),
+            output("state", ""),
+            input("publisher", ""),
+            literal(&root),
+        ],
+    );
+    overrides.insert(logical, tree);
+    Ok(())
+}
+
+fn adapt_gcc_source(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    overrides: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let (logical, source) = dependency_source(request, "gcc-10.5.0-regenerated-source-v1")?;
+    let collect2 = crate::source_built_native_programs::append_gcc10_collect2_source(
+        request,
+        program,
+        "final-native",
+        source.clone(),
+        "gcc/collect2.c",
+    )?;
+    let editor = append_source_projector(request, program)?;
+    let tree = source_exec(
+        program,
+        format!("{}.gcc-collect2-source-tree", request.id),
+        editor,
+        BTreeMap::from([("original".into(), source), ("member".into(), collect2)]),
+        vec![
+            literal("gcc-source"),
+            input("original", ""),
+            output("state", ""),
+            input("member", ""),
+        ],
+    );
+    overrides.insert(logical, tree);
+    Ok(())
+}
+
 fn adapt_source(
     request: &NativeNodeRequest<'_, '_>,
     node: Node,
@@ -183,274 +322,165 @@ fn adapt_source(
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
     let mut overrides = BTreeMap::new();
     match node {
-        Node::Bison | Node::Flex(true) | Node::Binutils(_) => {
-            let source_editor = append_source_projector(request, program)?;
-            match node {
-                Node::Bison => {
-                    let source = archive(request, "bison-3.4.1-src")?;
-                    let root = source_root(source, "bison-3.4.1-src", "src/output.c")?;
-                    program.files.insert(BISON_PHASE_MEMBER.into(), BISON_PHASE_SOURCE.into());
-                    let phase = ArtifactRef::ManifestSource {
-                        role: SourceAuthorityRole::NativeSourceBundle,
-                        record_identity: RECORD_IDENTITY.into(),
-                        member: BISON_PHASE_MEMBER.into(),
-                    };
-                    let tree = source_exec(
-                        program,
-                        format!("{}.bison-source-phase", request.id),
-                        source_editor,
-                        BTreeMap::from([("original".into(), source.artifact.clone()), ("phase".into(), phase)]),
-                        vec![
-                            literal("bison-source"),
-                            input("original", ""),
-                            output("state", ""),
-                            input("phase", ""),
-                            literal(&root),
-                        ],
-                    );
-                    overrides.insert(source.original_output.clone(), tree);
-                }
-                Node::Flex(true) => {
-                    let archive_name = if name.starts_with("flex-2.5.36-") {
-                        "flex-2.5.36-src"
-                    } else {
-                        "flex-2.6.4-src"
-                    };
-                    let source = archive(request, archive_name)?;
-                    let member = if name.starts_with("flex-2.5.36-") {
-                        "filter.c"
-                    } else {
-                        "src/filter.c"
-                    };
-                    let root = source_root(source, archive_name, member)?;
-                    let runtime = GeneratorRuntime {
-                        inputs: BTreeMap::new(),
-                        environment: BTreeMap::new(),
-                        runtime_mounts: BTreeMap::new(),
-                    };
-                    let tree = append_flex_source_patch(
-                        program,
-                        format!("{}.flex-source-phase", request.id),
-                        source_editor,
-                        source.artifact.clone(),
-                        &root,
-                        &runtime,
-                    )?;
-                    if !root.is_empty() {
-                        return Err(error("original Flex fetch must expose its authenticated release source root"));
-                    }
-                    overrides.insert(source.original_output.clone(), tree);
-                }
-                Node::Binutils(final_version) => {
-                    let (logical, source, root) = if final_version {
-                        let (logical, source) =
-                            dependency_source(request, "binutils-2.41-regeneration-ready-source-v1")?;
-                        (logical, source, String::new())
-                    } else {
-                        let source = archive(request, "binutils-2.30-src")?;
-                        (
-                            source.original_output.clone(),
-                            source.artifact.clone(),
-                            source_root(source, "binutils-2.30-src", "ld/ldmain.c")?,
-                        )
-                    };
-                    let publisher = ArtifactRef::ManifestSource {
-                        role: SourceAuthorityRole::NativeSourceBundle,
-                        record_identity: RECORD_IDENTITY.into(),
-                        member: "source-built/native/generated.c".into(),
-                    };
-                    let tree = source_exec(
-                        program,
-                        format!("{}.ld-writer-source", request.id),
-                        source_editor,
-                        BTreeMap::from([("original".into(), source), ("publisher".into(), publisher)]),
-                        vec![
-                            literal("ld-source"),
-                            input("original", ""),
-                            output("state", ""),
-                            input("publisher", ""),
-                            literal(&root),
-                        ],
-                    );
-                    overrides.insert(logical, tree);
-                }
-                _ => unreachable!(),
-            }
-        }
-        Node::Gcc => {
-            let (logical, source) = dependency_source(request, "gcc-10.5.0-regenerated-source-v1")?;
-            let collect2 = crate::source_built_native_programs::append_gcc10_collect2_source(
-                request,
-                program,
-                "final-native",
-                source.clone(),
-                "gcc/collect2.c",
-            )?;
-            let editor = append_source_projector(request, program)?;
-            let tree = source_exec(
-                program,
-                format!("{}.gcc-collect2-source-tree", request.id),
-                editor,
-                BTreeMap::from([("original".into(), source), ("member".into(), collect2)]),
-                vec![
-                    literal("gcc-source"),
-                    input("original", ""),
-                    output("state", ""),
-                    input("member", ""),
-                ],
-            );
-            overrides.insert(logical, tree);
-        }
+        Node::Bison => adapt_bison_source(request, program, &mut overrides)?,
+        Node::Flex(true) => adapt_flex_source(request, name, program, &mut overrides)?,
+        Node::Binutils(is_final_version) => adapt_binutils_source(request, is_final_version, program, &mut overrides)?,
+        Node::Gcc => adapt_gcc_source(request, program, &mut overrides)?,
         _ => {}
     }
     Ok(overrides)
 }
 
+fn installed_regeneration(is_gcc: bool, members: &mut BTreeMap<String, ArtifactKind>) {
+    let directories: &[&str] = if is_gcc {
+        &[
+            "",
+            "fixincludes",
+            "intl",
+            "gcc",
+            "libcpp",
+            "libdecnumber",
+            "libgcc",
+            "libiberty",
+            "libstdc++-v3",
+            "lto-plugin",
+            "zlib",
+        ]
+    } else {
+        &[
+            "",
+            "bfd",
+            "binutils",
+            "gas",
+            "gprof",
+            "intl",
+            "ld",
+            "libctf",
+            "libiberty",
+            "libsframe",
+            "opcodes",
+        ]
+    };
+    members.extend(directories.iter().map(|directory| {
+        let path = if directory.is_empty() {
+            "configure".into()
+        } else {
+            format!("{directory}/configure")
+        };
+        (path, ArtifactKind::Text)
+    }));
+    members.insert(".mantle-regeneration/provenance.txt".into(), ArtifactKind::Text);
+    let extras: &[&str] = if is_gcc {
+        &[
+            "intl/plural.c",
+            "gcc/config.in",
+            "gcc/gengtype-lex.c",
+            ".mantle-regeneration/gcc-10.5.0-files.txt",
+        ]
+    } else {
+        &[
+            ".mantle-regeneration/binutils-2.41-configure-files.txt",
+            ".mantle-regeneration/binutils-2.41-removed-generated-files.txt",
+        ]
+    };
+    members.extend(extras.iter().map(|path| ((*path).into(), ArtifactKind::Text)));
+}
+
+fn installed_toolchain(node: Node, members: &mut BTreeMap<String, ArtifactKind>) {
+    match node {
+        Node::Binutils(_) => {
+            members.extend(
+                [
+                    "as", "ld", "ar", "ranlib", "nm", "objcopy", "objdump", "readelf", "size", "strings", "strip",
+                ]
+                .into_iter()
+                .map(|tool| (format!("bin/{tool}"), ArtifactKind::Executable)),
+            );
+        }
+        Node::Gcc => {
+            members.extend(
+                ["gcc", "g++", "cpp"].into_iter().map(|tool| (format!("bin/{tool}"), ArtifactKind::Executable)),
+            );
+            members.extend(["cc1", "cc1plus", "collect2"].into_iter().map(|tool| {
+                (format!("libexec/gcc/x86_64-unknown-linux-musl/10.5.0/{tool}"), ArtifactKind::Executable)
+            }));
+            members.extend(
+                [
+                    "lib/gcc/x86_64-unknown-linux-musl/10.5.0/libgcc.a",
+                    "lib/gcc/x86_64-unknown-linux-musl/10.5.0/libgcc_eh.a",
+                ]
+                .into_iter()
+                .map(|path| (path.into(), ArtifactKind::Text)),
+            );
+        }
+        Node::Musl => {
+            members.extend(
+                [
+                    "lib/libc.a",
+                    "lib/libc.so",
+                    "lib/crt1.o",
+                    "lib/Scrt1.o",
+                    "lib/crti.o",
+                    "lib/crtn.o",
+                ]
+                .into_iter()
+                .map(|path| (path.into(), ArtifactKind::Text)),
+            );
+        }
+        _ => {}
+    }
+}
+
 fn installed(node: Node, name: &str) -> BTreeMap<String, ArtifactKind> {
     let mut members = BTreeMap::new();
-    let mut add = |path: &str, kind| {
-        members.insert(path.into(), kind);
-    };
     match node {
         Node::Autoconf => {
-            for tool in [
-                "autoconf",
-                "autoheader",
-                "autoreconf",
-                "autoscan",
-                "autoupdate",
-                "ifnames",
-            ] {
-                add(&format!("bin/{tool}"), ArtifactKind::Text);
-            }
+            members.extend(
+                [
+                    "autoconf",
+                    "autoheader",
+                    "autoreconf",
+                    "autoscan",
+                    "autoupdate",
+                    "ifnames",
+                ]
+                .into_iter()
+                .map(|tool| (format!("bin/{tool}"), ArtifactKind::Text)),
+            );
             if !name.starts_with("autoconf-2.13-") {
-                add("bin/autom4te", ArtifactKind::Text);
+                members.insert("bin/autom4te".into(), ArtifactKind::Text);
             }
-            add("share/autoconf", ArtifactKind::Tree);
+            members.insert("share/autoconf".into(), ArtifactKind::Tree);
         }
         Node::Automake => {
-            for tool in ["automake", "aclocal"] {
-                add(&format!("bin/{tool}"), ArtifactKind::Text);
-            }
+            members.extend(["bin/automake", "bin/aclocal"].into_iter().map(|path| (path.into(), ArtifactKind::Text)));
         }
         Node::Bison => {
-            add("bin/bison", ArtifactKind::Executable);
-            add("share/bison", ArtifactKind::Tree);
+            members.insert("bin/bison".into(), ArtifactKind::Executable);
+            members.insert("share/bison".into(), ArtifactKind::Tree);
         }
         Node::Flex(_) => {
-            add("bin/flex", ArtifactKind::Executable);
+            members.insert("bin/flex".into(), ArtifactKind::Executable);
             if !name.starts_with("flex-2.5.11-") {
-                add("lib/libfl.a", ArtifactKind::Text);
-                add("include/FlexLexer.h", ArtifactKind::Text);
+                members.insert("lib/libfl.a".into(), ArtifactKind::Text);
+                members.insert("include/FlexLexer.h".into(), ArtifactKind::Text);
             }
         }
         Node::Gmp => {
-            for path in ["lib/libgmp.a", "include/gmp.h"] {
-                add(path, ArtifactKind::Text);
-            }
+            members.extend(["lib/libgmp.a", "include/gmp.h"].into_iter().map(|path| (path.into(), ArtifactKind::Text)));
         }
         Node::Mpfr => {
-            for path in ["lib/libmpfr.a", "include/mpfr.h", "include/mpf2mpfr.h"] {
-                add(path, ArtifactKind::Text);
-            }
+            members.extend(
+                ["lib/libmpfr.a", "include/mpfr.h", "include/mpf2mpfr.h"]
+                    .into_iter()
+                    .map(|path| (path.into(), ArtifactKind::Text)),
+            );
         }
         Node::Mpc => {
-            for path in ["lib/libmpc.a", "include/mpc.h"] {
-                add(path, ArtifactKind::Text);
-            }
+            members.extend(["lib/libmpc.a", "include/mpc.h"].into_iter().map(|path| (path.into(), ArtifactKind::Text)));
         }
-        Node::Binutils(_) => {
-            for tool in [
-                "as", "ld", "ar", "ranlib", "nm", "objcopy", "objdump", "readelf", "size", "strings", "strip",
-            ] {
-                add(&format!("bin/{tool}"), ArtifactKind::Executable);
-            }
-        }
-        Node::Gcc => {
-            for tool in ["gcc", "g++", "cpp"] {
-                add(&format!("bin/{tool}"), ArtifactKind::Executable);
-            }
-            for tool in ["cc1", "cc1plus", "collect2"] {
-                add(&format!("libexec/gcc/x86_64-unknown-linux-musl/10.5.0/{tool}"), ArtifactKind::Executable);
-            }
-            for path in [
-                "lib/gcc/x86_64-unknown-linux-musl/10.5.0/libgcc.a",
-                "lib/gcc/x86_64-unknown-linux-musl/10.5.0/libgcc_eh.a",
-            ] {
-                add(path, ArtifactKind::Text);
-            }
-        }
-        Node::Musl => {
-            for path in [
-                "lib/libc.a",
-                "lib/libc.so",
-                "lib/crt1.o",
-                "lib/Scrt1.o",
-                "lib/crti.o",
-                "lib/crtn.o",
-            ] {
-                add(path, ArtifactKind::Text);
-            }
-        }
-        Node::Regeneration(gcc) => {
-            let directories: &[&str] = if gcc {
-                &[
-                    "",
-                    "fixincludes",
-                    "intl",
-                    "gcc",
-                    "libcpp",
-                    "libdecnumber",
-                    "libgcc",
-                    "libiberty",
-                    "libstdc++-v3",
-                    "lto-plugin",
-                    "zlib",
-                ]
-            } else {
-                &[
-                    "",
-                    "bfd",
-                    "binutils",
-                    "gas",
-                    "gprof",
-                    "intl",
-                    "ld",
-                    "libctf",
-                    "libiberty",
-                    "libsframe",
-                    "opcodes",
-                ]
-            };
-            for directory in directories {
-                add(
-                    &if directory.is_empty() {
-                        "configure".into()
-                    } else {
-                        format!("{directory}/configure")
-                    },
-                    ArtifactKind::Text,
-                );
-            }
-            add(".mantle-regeneration/provenance.txt", ArtifactKind::Text);
-            if gcc {
-                for path in [
-                    "intl/plural.c",
-                    "gcc/config.in",
-                    "gcc/gengtype-lex.c",
-                    ".mantle-regeneration/gcc-10.5.0-files.txt",
-                ] {
-                    add(path, ArtifactKind::Text);
-                }
-            } else {
-                for path in [
-                    ".mantle-regeneration/binutils-2.41-configure-files.txt",
-                    ".mantle-regeneration/binutils-2.41-removed-generated-files.txt",
-                ] {
-                    add(path, ArtifactKind::Text);
-                }
-            }
-        }
+        Node::Binutils(_) | Node::Gcc | Node::Musl => installed_toolchain(node, &mut members),
+        Node::Regeneration(is_gcc) => installed_regeneration(is_gcc, &mut members),
     }
     members
 }
@@ -473,16 +503,19 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
         _ => {}
     }
     let source = super::controller_source(request)?;
-    let program = crate::source_built_native_programs::host::original_node_prepared(
+    let hooks = [super::controller_hooks(&source)];
+    let program = crate::source_built_native_programs::host::original_node(
         request,
-        overrides,
-        BTreeMap::new(),
-        BTreeMap::from([("out".into(), installed(node, name))]),
-        phases,
-        &[super::controller_hooks(&source)],
-        preparation.steps,
-        preparation.timeout_groups,
-        preparation.files,
+        crate::source_built_native_programs::host::OriginalNodeSpec {
+            source_overrides: overrides,
+            installed_members: BTreeMap::from([("out".into(), installed(node, name))]),
+            phase_members: phases,
+            extensions: &hooks,
+            steps: preparation.steps,
+            timeout_groups: preparation.timeout_groups,
+            source_files: preparation.files,
+            ..crate::source_built_native_programs::host::OriginalNodeSpec::default()
+        },
     )?;
     Ok(Some(program))
 }

@@ -148,7 +148,7 @@ pub(crate) fn prepare_actions(
         let _ = one_prior(prior, stage)?;
     }
     validate_native(native)?;
-    let prepared = recipe::prepare_from_reference(proof, STAGE, recipe_ref, paths, prior, host_digest)?;
+    let prepared = recipe::prepare_from_reference(proof, (STAGE, recipe_ref), paths, prior, host_digest)?;
     validate_expansion(&route, &index, &prepared, native, root)?;
     Ok(PreparedRustActions {
         prepared,

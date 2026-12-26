@@ -51,7 +51,6 @@ pub struct ResolvedProject {
 }
 
 /// What to extract from the project output.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectTarget {
     /// Build the default package(s).
@@ -176,7 +175,11 @@ pub fn resolve_project_target(
 
 /// Map a selector's segments to a project target.
 fn resolve_selector_to_target(sel: &Selector) -> ProjectTarget {
-    ProjectTarget::Attribute(sel.segments.clone())
+    match sel.segments.as_slice() {
+        [segment] if segment == "packages" => ProjectTarget::AllPackages,
+        [segment] if segment == "checks" => ProjectTarget::AllChecks,
+        _ => ProjectTarget::Attribute(sel.segments.clone()),
+    }
 }
 
 /// Generate a Nickel expression that evaluates `crunch.ncl` and extracts

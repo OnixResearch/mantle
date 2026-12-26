@@ -176,10 +176,10 @@ fn required_tool_roles() -> BTreeSet<&'static str> {
 }
 
 fn blocked_reasons(facts: &ComparisonFacts) -> Vec<String> {
-    let mut reasons: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::with_capacity(MAX_REASONS);
     let roles: BTreeSet<&str> = facts.diagnostic.tool_roles.iter().map(String::as_str).collect();
     for required in required_tool_roles() {
-        if !roles.contains(required) {
+        if !roles.contains(required) && reasons.len() < MAX_REASONS {
             reasons.push(format!("missing tool role: {required}"));
         }
     }

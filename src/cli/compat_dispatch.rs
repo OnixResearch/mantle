@@ -834,11 +834,8 @@ pub(super) fn dispatch_compat_store_passthrough(
 
     store_cmd::cmd_store(
         action,
-        &ctx.store,
-        &ctx.resolved_state_dir,
-        ctx.store_backend,
-        effective_store_prefix,
-        &ctx.base_state_dirs,
+        (&ctx.store, &ctx.resolved_state_dir, &ctx.base_state_dirs),
+        (ctx.store_backend, effective_store_prefix),
         source_admission,
         ctx.json,
     )
@@ -898,11 +895,8 @@ pub(super) fn dispatch_compat_nix_copy(
 
     store_cmd::cmd_store(
         action,
-        &ctx.store,
-        &ctx.resolved_state_dir,
-        ctx.store_backend,
-        effective_store_prefix,
-        &ctx.base_state_dirs,
+        (&ctx.store, &ctx.resolved_state_dir, &ctx.base_state_dirs),
+        (ctx.store_backend, effective_store_prefix),
         source_admission,
         ctx.json,
     )

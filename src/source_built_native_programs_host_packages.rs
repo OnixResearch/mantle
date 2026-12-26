@@ -1,10 +1,10 @@
 //! Complete original selected host-package shell source expansions.
 use std::collections::BTreeMap;
 
+use super::OriginalNodeSpec;
 use super::archive;
 use super::archive_root;
-use super::original_node_prepared;
-use super::original_node_with;
+use super::original_node;
 use crate::errors::RunError;
 use crate::source_built_native_programs::NativeNodeProgram;
 use crate::source_built_native_programs::NativeNodeRequest;
@@ -21,14 +21,11 @@ fn capability(name: &str, path: &str) -> BTreeMap<String, (String, String)> {
 fn busybox(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
     let source = archive(request, "-busybox-1.37.0-full-source-src")?;
     archive_root(source, "busybox-1.37.0", "Makefile")?;
-    original_node_with(
-        request,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        members(&[("bin/busybox", ArtifactKind::Executable)]),
-        capability("busybox", "bin/busybox"),
-        &[],
-    )
+    original_node(request, OriginalNodeSpec {
+        installed_members: members(&[("bin/busybox", ArtifactKind::Executable)]),
+        phase_members: capability("busybox", "bin/busybox"),
+        ..OriginalNodeSpec::default()
+    })
 }
 fn cmake(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
     let source = archive(request, "-cmake-3.31.8-src")?;
@@ -53,11 +50,9 @@ fn cmake(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunEr
         source.artifact.clone(),
         &member,
     )?;
-    original_node_prepared(
-        request,
-        BTreeMap::from([(source.original_output.clone(), patched)]),
-        BTreeMap::new(),
-        members(&[
+    original_node(request, OriginalNodeSpec {
+        source_overrides: BTreeMap::from([(source.original_output.clone(), patched)]),
+        installed_members: members(&[
             ("bin/cmake", ArtifactKind::Executable),
             ("bin/ctest", ArtifactKind::Executable),
             ("bin/cpack", ArtifactKind::Executable),
@@ -67,30 +62,27 @@ fn cmake(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunEr
             ("include/zconf.h", ArtifactKind::Text),
             ("include/cm_zlib_mangle.h", ArtifactKind::Text),
         ]),
-        capability("cmake", "bin/cmake"),
-        &[],
-        preparation.steps,
-        preparation.timeout_groups,
-        crate::source_built_rust_programs::llvm::cmake_source_files(),
-    )
+        phase_members: capability("cmake", "bin/cmake"),
+        steps: preparation.steps,
+        timeout_groups: preparation.timeout_groups,
+        source_files: crate::source_built_rust_programs::llvm::cmake_source_files(),
+        ..OriginalNodeSpec::default()
+    })
 }
 fn python(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
     let source = archive(request, "-python-3.13.5-src")?;
     archive_root(source, "Python-3.13.5", "configure")?;
-    original_node_with(
-        request,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        members(&[
+    original_node(request, OriginalNodeSpec {
+        installed_members: members(&[
             ("bin/python3", ArtifactKind::Executable),
             ("bin/python3.13", ArtifactKind::Executable),
             ("lib/python3.13", ArtifactKind::Tree),
             ("include/python3.13", ArtifactKind::Tree),
             ("lib/libpython3.13.a", ArtifactKind::Archive),
         ]),
-        capability("python", "bin/python3"),
-        &[],
-    )
+        phase_members: capability("python", "bin/python3"),
+        ..OriginalNodeSpec::default()
+    })
 }
 fn perl(request: &NativeNodeRequest<'_, '_>, version: &str) -> Result<NativeNodeProgram, RunError> {
     let source = archive(request, &format!("-perl-{version}-src"))?;
@@ -111,20 +103,18 @@ fn perl(request: &NativeNodeRequest<'_, '_>, version: &str) -> Result<NativeNode
         &root,
         &transport,
     )?;
-    original_node_prepared(
-        request,
-        BTreeMap::from([(source.original_output.clone(), patched)]),
-        BTreeMap::new(),
-        members(&[
+    original_node(request, OriginalNodeSpec {
+        source_overrides: BTreeMap::from([(source.original_output.clone(), patched)]),
+        installed_members: members(&[
             ("bin/perl", ArtifactKind::Executable),
             (&format!("lib/{version}"), ArtifactKind::Tree),
         ]),
-        capability("perl", "bin/perl"),
-        &[],
-        preparation.steps,
-        preparation.timeout_groups,
-        preparation.files,
-    )
+        phase_members: capability("perl", "bin/perl"),
+        steps: preparation.steps,
+        timeout_groups: preparation.timeout_groups,
+        source_files: preparation.files,
+        ..OriginalNodeSpec::default()
+    })
 }
 pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<NativeNodeProgram>, RunError> {
     let path = request.node.drv_path.to_string();

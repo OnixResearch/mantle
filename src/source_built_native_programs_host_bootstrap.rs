@@ -42,20 +42,24 @@ fn flag(prefix: &str, name: &str, path: &str) -> RecipeWord {
         }],
     }
 }
-fn add(
-    recipe: &mut SourceRecipe,
+struct StepSpec<'a> {
     id: String,
     inputs: Files,
     kind: ArtifactKind,
     arguments: Vec<RecipeWord>,
-    executable: &str,
+    executable: &'a str,
     limit: u64,
-) -> ArtifactRef {
+}
+
+fn add(recipe: &mut SourceRecipe, spec: StepSpec<'_>) -> ArtifactRef {
     recipe.steps.push(RecipeStep {
-        id: id.clone(),
-        inputs,
+        id: spec.id.clone(),
+        inputs: spec.inputs,
         outputs: BTreeMap::from([
-            ("result".into(), RecipeOutput { kind, bytes_max: limit }),
+            ("result".into(), RecipeOutput {
+                kind: spec.kind,
+                bytes_max: spec.limit,
+            }),
             ("stdout".into(), RecipeOutput {
                 kind: ArtifactKind::Text,
                 bytes_max: 64 * 1024 * 1024,
@@ -66,8 +70,8 @@ fn add(
             }),
         ]),
         operation: RecipeOperation::Exec {
-            executable_input: executable.into(),
-            arguments,
+            executable_input: spec.executable.into(),
+            arguments: spec.arguments,
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
             cwd_input: None,
@@ -81,16 +85,17 @@ fn add(
             exit_policy: RecipeExitPolicy::Exact { code: 0 },
         },
     });
-    produced(&id, "result")
+    produced(&spec.id, "result")
 }
+
 fn tree(recipe: &mut SourceRecipe, id: String, entries: Files, limit: u64) -> ArtifactRef {
-    let mut inputs = Files::new();
-    let mut paths = BTreeMap::new();
-    for (index, (path, reference)) in entries.into_iter().enumerate() {
-        let name = format!("entry-{index}");
-        inputs.insert(name.clone(), reference);
-        paths.insert(path, name);
-    }
+    let inputs: Files = entries
+        .values()
+        .enumerate()
+        .map(|(index, reference)| (format!("entry-{index}"), reference.clone()))
+        .collect();
+    let paths: BTreeMap<String, String> =
+        entries.keys().enumerate().map(|(index, path)| (path.clone(), format!("entry-{index}"))).collect();
     recipe.steps.push(RecipeStep {
         id: id.clone(),
         inputs,
@@ -105,13 +110,18 @@ fn tree(recipe: &mut SourceRecipe, id: String, entries: Files, limit: u64) -> Ar
     });
     produced(&id, "result")
 }
+
+struct TccSpec<'a> {
+    id: String,
+    unit: Option<(ArtifactRef, &'a str)>,
+    objects: &'a [ArtifactRef],
+    includes: &'a [&'a str],
+}
+
 fn tcc(
     request: &NativeNodeRequest<'_, '_>,
     recipe: &mut SourceRecipe,
-    id: String,
-    unit: Option<(ArtifactRef, &str)>,
-    objects: &[ArtifactRef],
-    includes: &[&str],
+    spec: TccSpec<'_>,
 ) -> Result<ArtifactRef, RunError> {
     let mut inputs = Files::from([
         ("compiler".into(), predecessor(request, "stagex-provider-publication:tcc")?),
@@ -129,10 +139,10 @@ fn tcc(
         lit("-include"),
         lit("stddef.h"),
     ];
-    let compile = unit.is_some();
-    if let Some((reference, path)) = unit {
+    let is_compile = spec.unit.is_some();
+    if let Some((reference, path)) = spec.unit {
         inputs.insert("source".into(), reference);
-        for directory in includes {
+        for directory in spec.includes {
             args.push(flag("-I", "source", directory));
         }
         args.extend([lit("-c"), input("source", path)]);
@@ -143,7 +153,7 @@ fn tcc(
             input("libraries", "crt1.o"),
             input("libraries", "crti.o"),
         ]);
-        for (index, reference) in objects.iter().enumerate() {
+        for (index, reference) in spec.objects.iter().enumerate() {
             let name = format!("object-{index}");
             inputs.insert(name.clone(), reference.clone());
             args.push(input(&name, ""));
@@ -155,28 +165,21 @@ fn tcc(
         ]);
     }
     args.extend([lit("-o"), output("result")]);
-    Ok(add(
-        recipe,
-        id,
+    Ok(add(recipe, StepSpec {
+        id: spec.id,
         inputs,
-        if compile {
+        kind: if is_compile {
             ArtifactKind::Object
         } else {
             ArtifactKind::Executable
         },
-        args,
-        "compiler",
-        request.request.proof.resource_bounds.disk_bytes_max.min(64 * 1024 * 1024),
-    ))
+        arguments: args,
+        executable: "compiler",
+        limit: request.request.proof.resource_bounds.disk_bytes_max.min(64 * 1024 * 1024),
+    }))
 }
-fn append_make(
-    request: &NativeNodeRequest<'_, '_>,
-    recipe: &mut SourceRecipe,
-    projector: &ArtifactRef,
-    files: &mut BTreeMap<String, String>,
-) -> Result<ArtifactRef, RunError> {
-    let archive = archive(request, "-make-4.4.1-full-source-src")?;
-    let (_, root) = archive_root(archive, "make-4.4.1", "src/main.c")?;
+
+fn register_make_sources(files: &mut BTreeMap<String, String>) -> Result<(), RunError> {
     files.insert(MAKE_RECIPE_MEMBER.into(), include_str!("../bootstrap/make-4.4.1-gcc10.ncl").into());
     files.insert(
         MAKE_CONTROL_HEADER_MEMBER.into(),
@@ -188,72 +191,109 @@ fn append_make(
         include_str!("source_built_native_programs_host_make_control.h"),
     ));
     files.insert(MAKE_CONTROL_MEMBER.into(), control);
-    let base = format!("{}.host.bootstrap-make", request.id);
-    let limit = request.request.proof.resource_bounds.disk_bytes_max;
-    let configured = add(
-        recipe,
-        format!("{base}.source"),
-        Files::from([
+    Ok(())
+}
+
+fn append_make_configured_source(
+    recipe: &mut SourceRecipe,
+    base: &str,
+    projector: &ArtifactRef,
+    archive: (&ArtifactRef, &str),
+    limit: u64,
+) -> ArtifactRef {
+    let (archive_artifact, root) = archive;
+    add(recipe, StepSpec {
+        id: format!("{base}.source"),
+        inputs: Files::from([
             ("tool".into(), projector.clone()),
-            ("archive".into(), archive.artifact.clone()),
+            ("archive".into(), archive_artifact.clone()),
             ("recipe".into(), source(MAKE_RECIPE_MEMBER)),
             ("control".into(), source(MAKE_CONTROL_HEADER_MEMBER)),
             ("unit".into(), source(MAKE_CONTROL_MEMBER)),
         ]),
-        ArtifactKind::Tree,
-        vec![
+        kind: ArtifactKind::Tree,
+        arguments: vec![
             lit("make-source"),
-            input("archive", &root),
+            input("archive", root),
             input("recipe", ""),
             input("control", ""),
             input("unit", ""),
             output("result"),
         ],
-        "tool",
+        executable: "tool",
         limit,
-    );
-    let mut sources = original_block(include_str!("../bootstrap/make-4.4.1-gcc10.ncl"), "SRCS=\"", "\"\n")?
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    sources.sort();
-    let mut objects = Vec::new();
-    for (index, path) in sources.iter().enumerate() {
-        objects.push(tcc(request, recipe, format!("{base}.unit-{index}"), Some((configured.clone(), path)), &[], &[
-            "src", "lib", "",
-        ])?);
-    }
-    let stubs = add(
-        recipe,
-        format!("{base}.stubs"),
-        Files::from([
+    })
+}
+
+fn append_make_stubs(recipe: &mut SourceRecipe, base: &str, projector: &ArtifactRef, limit: u64) -> ArtifactRef {
+    add(recipe, StepSpec {
+        id: format!("{base}.stubs"),
+        inputs: Files::from([
             ("tool".into(), projector.clone()),
             ("recipe".into(), source(MAKE_RECIPE_MEMBER)),
         ]),
-        ArtifactKind::Text,
-        vec![
+        kind: ArtifactKind::Text,
+        arguments: vec![
             lit("block"),
             input("recipe", ""),
             lit("<<'STUBEOF'\n"),
             lit("\nSTUBEOF"),
             output("result"),
         ],
-        "tool",
+        executable: "tool",
         limit,
-    );
+    })
+}
+
+fn append_make(
+    request: &NativeNodeRequest<'_, '_>,
+    recipe: &mut SourceRecipe,
+    projector: &ArtifactRef,
+    files: &mut BTreeMap<String, String>,
+) -> Result<ArtifactRef, RunError> {
+    let archive = archive(request, "-make-4.4.1-full-source-src")?;
+    let (_, root) = archive_root(archive, "make-4.4.1", "src/main.c")?;
+    register_make_sources(files)?;
+    let base = format!("{}.host.bootstrap-make", request.id);
+    let limit = request.request.proof.resource_bounds.disk_bytes_max;
+    let configured = append_make_configured_source(recipe, &base, projector, (&archive.artifact, &root), limit);
+    let mut sources = original_block(include_str!("../bootstrap/make-4.4.1-gcc10.ncl"), "SRCS=\"", "\"\n")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    sources.sort();
+    let mut objects = Vec::with_capacity(sources.len().saturating_add(2));
+    for (index, path) in sources.iter().enumerate() {
+        objects.push(tcc(request, recipe, TccSpec {
+            id: format!("{base}.unit-{index}"),
+            unit: Some((configured.clone(), path)),
+            objects: &[],
+            includes: &["src", "lib", ""],
+        })?);
+    }
+    let stubs = append_make_stubs(recipe, &base, projector, limit);
     // These two units do not include config.h; their flags retain the original
     // stub/control semantics rather than inventing a configured source tree.
-    objects.push(tcc(request, recipe, format!("{base}.stub-object"), Some((stubs, "")), &[], &[])?);
-    objects.push(tcc(
-        request,
-        recipe,
-        format!("{base}.control-object"),
-        Some((source(MAKE_CONTROL_MEMBER), "")),
-        &[],
-        &[],
-    )?);
-    tcc(request, recipe, format!("{base}.link"), None, &objects, &[])
+    objects.push(tcc(request, recipe, TccSpec {
+        id: format!("{base}.stub-object"),
+        unit: Some((stubs, "")),
+        objects: &[],
+        includes: &[],
+    })?);
+    objects.push(tcc(request, recipe, TccSpec {
+        id: format!("{base}.control-object"),
+        unit: Some((source(MAKE_CONTROL_MEMBER), "")),
+        objects: &[],
+        includes: &[],
+    })?);
+    tcc(request, recipe, TccSpec {
+        id: format!("{base}.link"),
+        unit: None,
+        objects: &objects,
+        includes: &[],
+    })
 }
+
 fn append_usage_compressor(
     request: &NativeNodeRequest<'_, '_>,
     recipe: &mut SourceRecipe,
@@ -281,24 +321,35 @@ fn append_usage_compressor(
     } else {
         format!("busybox/{member}")
     };
-    let object = tcc(request, recipe, format!("{base}.compile"), Some((combined, "driver.c")), &[], &["", &root])?;
-    tcc(request, recipe, format!("{base}.link"), None, &[object], &[])
+    let object = tcc(request, recipe, TccSpec {
+        id: format!("{base}.compile"),
+        unit: Some((combined, "driver.c")),
+        objects: &[],
+        includes: &["", &root],
+    })?;
+    tcc(request, recipe, TccSpec {
+        id: format!("{base}.link"),
+        unit: None,
+        objects: &[object],
+        includes: &[],
+    })
 }
+
 const COMPRESSION_PROFILE: &str = "CONFIG_BZIP2=y\nCONFIG_BZIP2_SMALL=8\nCONFIG_BUNZIP2=y\nCONFIG_BZCAT=y\nCONFIG_FEATURE_BZIP2_DECOMPRESS=y\nCONFIG_GZIP=y\nCONFIG_GUNZIP=y\nCONFIG_ZCAT=y\n";
 const PROFILE: &str = "CONFIG_STATIC=y\nCONFIG_DESKTOP=y\nCONFIG_LONG_OPTS=y\nCONFIG_FEATURE_VERBOSE_USAGE=y\nCONFIG_FEATURE_PREFER_APPLETS=y\nCONFIG_ASH=y\nCONFIG_SH_IS_ASH=y\nCONFIG_ASH_BASH_COMPAT=y\nCONFIG_ASH_JOB_CONTROL=y\nCONFIG_ASH_ALIAS=y\nCONFIG_ASH_MATH_SUPPORT=y\nCONFIG_ASH_MATH_SUPPORT_64=y\nCONFIG_ASH_ECHO=y\nCONFIG_ASH_PRINTF=y\nCONFIG_ASH_TEST=y\nCONFIG_ASH_GETOPTS=y\nCONFIG_ASH_CMDCMD=y\nCONFIG_AWK=y\nCONFIG_FEATURE_AWK_LIBM=y\nCONFIG_FEATURE_AWK_GNU_EXTENSIONS=y\nCONFIG_SED=y\nCONFIG_GREP=y\nCONFIG_EGREP=y\nCONFIG_FGREP=y\nCONFIG_FEATURE_GREP_CONTEXT=y\nCONFIG_FIND=y\nCONFIG_FEATURE_FIND_PRINT0=y\nCONFIG_FEATURE_FIND_TYPE=y\nCONFIG_FEATURE_FIND_NAME=y\nCONFIG_FEATURE_FIND_PATH=y\nCONFIG_FEATURE_FIND_REGEX=y\nCONFIG_FEATURE_FIND_PAREN=y\nCONFIG_FEATURE_FIND_NOT=y\nCONFIG_FEATURE_FIND_PRUNE=y\nCONFIG_FEATURE_FIND_EXEC=y\nCONFIG_XARGS=y\nCONFIG_FEATURE_XARGS_SUPPORT_QUOTES=y\nCONFIG_FEATURE_XARGS_SUPPORT_ZERO_TERM=y\nCONFIG_FEATURE_XARGS_SUPPORT_REPL_STR=y\nCONFIG_BASENAME=y\nCONFIG_CAT=y\nCONFIG_CHMOD=y\nCONFIG_CMP=y\nCONFIG_COMM=y\nCONFIG_CP=y\nCONFIG_FEATURE_CP_LONG_OPTIONS=y\nCONFIG_CUT=y\nCONFIG_DATE=y\nCONFIG_DD=y\nCONFIG_DIRNAME=y\nCONFIG_ECHO=y\nCONFIG_ENV=y\nCONFIG_EXPR=y\nCONFIG_EXPR_MATH_SUPPORT_64=y\nCONFIG_FALSE=y\nCONFIG_HEAD=y\nCONFIG_FEATURE_FANCY_HEAD=y\nCONFIG_HOSTNAME=y\nCONFIG_ID=y\nCONFIG_INSTALL=y\nCONFIG_LN=y\nCONFIG_LS=y\nCONFIG_FEATURE_LS_FILETYPES=y\nCONFIG_FEATURE_LS_SORTFILES=y\nCONFIG_FEATURE_LS_TIMESTAMPS=y\nCONFIG_MKDIR=y\nCONFIG_MKTEMP=y\nCONFIG_MV=y\nCONFIG_OD=y\nCONFIG_PASTE=y\nCONFIG_PRINTENV=y\nCONFIG_PRINTF=y\nCONFIG_PWD=y\nCONFIG_READLINK=y\nCONFIG_FEATURE_READLINK_FOLLOW=y\nCONFIG_REALPATH=y\nCONFIG_RM=y\nCONFIG_RMDIR=y\nCONFIG_SLEEP=y\nCONFIG_FEATURE_FANCY_SLEEP=y\nCONFIG_SORT=y\nCONFIG_FEATURE_SORT_BIG=y\nCONFIG_SPLIT=y\nCONFIG_TAIL=y\nCONFIG_FEATURE_FANCY_TAIL=y\nCONFIG_TEE=y\nCONFIG_TEST=y\nCONFIG_TEST1=y\nCONFIG_TEST2=y\nCONFIG_TOUCH=y\nCONFIG_FEATURE_TOUCH_NODEREF=y\nCONFIG_TR=y\nCONFIG_FEATURE_TR_CLASSES=y\nCONFIG_FEATURE_TR_EQUIV=y\nCONFIG_TRUE=y\nCONFIG_UNAME=y\nCONFIG_UNIQ=y\nCONFIG_WC=y\nCONFIG_WHICH=y\nCONFIG_WHOAMI=y\nCONFIG_TIMEOUT=y\nCONFIG_FEATURE_INSTALLER=y\n";
-/// Attach a real source build, returning its exact original consumer prerequisites.
-pub(crate) fn append(
+
+pub(crate) struct BootstrapTools<'a> {
+    pub controller: &'a ArtifactRef,
+    pub projector: &'a ArtifactRef,
+    pub tools: &'a [(String, ArtifactRef)],
+}
+
+fn build_tools_tree(
     request: &NativeNodeRequest<'_, '_>,
     preparation: &mut SourceRecipe,
-    controller: &ArtifactRef,
-    projector: &ArtifactRef,
-    tools: &[(String, ArtifactRef)],
-    files: &mut BTreeMap<String, String>,
-) -> Result<(ArtifactRef, ArtifactRef), RunError> {
-    let source_archive = archive(request, "-busybox-1.37.0-full-source-src")?;
-    let (_, member) = archive_root(source_archive, "busybox-1.37.0", "Makefile")?;
-    let make = append_make(request, preparation, projector, files)?;
-    let compressor = append_usage_compressor(request, preparation, files)?;
+    base: &str,
+    extras: [(&str, ArtifactRef); 3],
+) -> ArtifactRef {
     let mut entries = Files::new();
     for (key, reference) in request.request.predecessor_exports {
         if let Some(path) = key.strip_prefix("stagex-transition:member:")
@@ -308,28 +359,28 @@ pub(crate) fn append(
             entries.entry(name.into()).or_insert_with(|| reference.clone());
         }
     }
-    for (name, reference) in [
-        ("make", make.clone()),
-        ("bzip2", compressor.clone()),
-        ("tcc", predecessor(request, "stagex-transition:phase-tool:tcc-musl-v2")?),
-    ] {
-        entries.insert(name.into(), reference);
-    }
-    let base = format!("{}.host.bootstrap-busybox", request.id);
+    entries.extend(extras.into_iter().map(|(name, reference)| (name.into(), reference)));
     let limit = request.request.proof.resource_bounds.disk_bytes_max;
-    let tools_tree = tree(preparation, format!("{base}.tools"), entries, limit);
+    tree(preparation, format!("{base}.tools"), entries, limit)
+}
+
+fn build_mounts(
+    request: &NativeNodeRequest<'_, '_>,
+    source_archive: &crate::source_built_native_programs::NativeSource,
+    tools_tree: ArtifactRef,
+) -> Result<(Files, BTreeMap<String, String>), RunError> {
     let mut command_inputs = Files::from([
         ("bootstrap-tools".into(), tools_tree),
         ("bootstrap-source".into(), source_archive.artifact.clone()),
     ]);
     let mut runtime_mounts = BTreeMap::from([("/__mantle_native_bootstrap_tools".into(), "bootstrap-tools".into())]);
-    let source_is_direct = request.dependencies.iter().any(|(path, program)| {
+    let is_direct_source = request.dependencies.iter().any(|(path, program)| {
         program
             .outputs
             .keys()
             .any(|name| request.logical_outputs.get(&format!("{path}:{name}")) == Some(&source_archive.original_output))
     });
-    if !source_is_direct {
+    if !is_direct_source {
         runtime_mounts.insert(source_archive.original_output.clone(), "bootstrap-source".into());
     } else {
         command_inputs.remove("bootstrap-source");
@@ -342,11 +393,10 @@ pub(crate) fn append(
         command_inputs.insert(key.into(), predecessor(request, &format!("stagex-provider-publication:{role}"))?);
         runtime_mounts.insert(format!("/__mantle_native_{key}"), key.into());
     }
-    let root = if member.is_empty() {
-        source_archive.original_output.clone()
-    } else {
-        format!("{}/{member}", source_archive.original_output)
-    };
+    Ok((command_inputs, runtime_mounts))
+}
+
+fn busybox_script(root: &str) -> String {
     let mut script = format!(
         r#"set -eu
 export PATH=/__mantle_native_bootstrap_tools
@@ -382,35 +432,14 @@ chmod 755 "$out/busybox"
     // Source scripts, not guessed configured headers, choose and generate the
     // exact selected object graph. Original conf handles profile dependencies.
     script.push_str("\"$out/busybox\" --list >\"$WORK/applets\"\n");
-    let mut inventory = tools.to_vec();
-    inventory.push(("make".into(), make));
-    inventory.push(("bzip2".into(), compressor));
-    inventory.push(("tcc".into(), predecessor(request, "stagex-transition:phase-tool:tcc-musl-v2")?));
-    let remaining = crate::source_built_recipe::STEP_COUNT_MAX
-        .checked_sub(preparation.steps.len())
-        .ok_or_else(|| fail("bootstrap preparation exceeds admitted declaration capacity"))?;
-    let commands_max = crate::source_built_recipe::controller::reserve_native_commands(
-        request.reservations,
-        &format!("{}.host.original.bootstrap-busybox.controller", request.id),
-        source_archive.native_source_files,
-        remaining,
-    )?;
-    let mut program = lower_original_shell_node(request, OriginalShellNode {
-        namespace: ".bootstrap-busybox".into(),
-        script: Some(script),
-        controller: controller.clone(),
-        projector: projector.clone(),
-        tools: inventory,
-        command_inputs,
-        runtime_mounts,
-        source_overrides: BTreeMap::new(),
-        members: BTreeMap::from([("out".into(), BTreeMap::from([("busybox".into(), ArtifactKind::Executable)]))]),
-        phase_members: BTreeMap::new(),
-        steps: std::mem::take(&mut preparation.steps),
-        timeout_groups: std::mem::take(&mut preparation.timeout_groups),
-        files: std::mem::take(files),
-        commands_max,
-    })?;
+    script
+}
+
+fn extract_busybox_outputs(
+    mut program: crate::source_built_native_programs::NativeNodeProgram,
+    preparation: &mut SourceRecipe,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
     let image = program
         .members
         .get("out")
@@ -426,4 +455,62 @@ chmod 755 "$out/busybox"
     preparation.timeout_groups.append(&mut program.timeout_groups);
     files.append(&mut program.files);
     Ok((image, root))
+}
+
+/// Attach a real source build, returning its exact original consumer prerequisites.
+pub(crate) fn append(
+    request: &NativeNodeRequest<'_, '_>,
+    preparation: &mut SourceRecipe,
+    bootstrap: BootstrapTools<'_>,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let source_archive = archive(request, "-busybox-1.37.0-full-source-src")?;
+    let (_, member) = archive_root(source_archive, "busybox-1.37.0", "Makefile")?;
+    let make = append_make(request, preparation, bootstrap.projector, files)?;
+    let compressor = append_usage_compressor(request, preparation, files)?;
+    let tcc_tool = predecessor(request, "stagex-transition:phase-tool:tcc-musl-v2")?;
+    let base = format!("{}.host.bootstrap-busybox", request.id);
+    let tools_tree = build_tools_tree(request, preparation, &base, [
+        ("make", make.clone()),
+        ("bzip2", compressor.clone()),
+        ("tcc", tcc_tool.clone()),
+    ]);
+    let (command_inputs, runtime_mounts) = build_mounts(request, source_archive, tools_tree)?;
+    let root = if member.is_empty() {
+        source_archive.original_output.clone()
+    } else {
+        format!("{}/{member}", source_archive.original_output)
+    };
+    let mut inventory = bootstrap.tools.to_vec();
+    inventory.extend([
+        ("make".into(), make),
+        ("bzip2".into(), compressor),
+        ("tcc".into(), tcc_tool),
+    ]);
+    let remaining = crate::source_built_recipe::STEP_COUNT_MAX
+        .checked_sub(preparation.steps.len())
+        .ok_or_else(|| fail("bootstrap preparation exceeds admitted declaration capacity"))?;
+    let commands_max = crate::source_built_recipe::controller::reserve_native_commands(
+        request.reservations,
+        &format!("{}.host.original.bootstrap-busybox.controller", request.id),
+        source_archive.native_source_files,
+        remaining,
+    )?;
+    let program = lower_original_shell_node(request, OriginalShellNode {
+        namespace: ".bootstrap-busybox".into(),
+        script: Some(busybox_script(&root)),
+        controller: bootstrap.controller.clone(),
+        projector: bootstrap.projector.clone(),
+        tools: inventory,
+        command_inputs,
+        runtime_mounts,
+        source_overrides: BTreeMap::new(),
+        members: BTreeMap::from([("out".into(), BTreeMap::from([("busybox".into(), ArtifactKind::Executable)]))]),
+        phase_members: BTreeMap::new(),
+        steps: std::mem::take(&mut preparation.steps),
+        timeout_groups: std::mem::take(&mut preparation.timeout_groups),
+        files: std::mem::take(files),
+        commands_max,
+    })?;
+    extract_busybox_outputs(program, preparation, files)
 }

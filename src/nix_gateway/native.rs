@@ -12,7 +12,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::time::Instant;
 
 use crunch_nix_gateway::ParsedRequest;
 use crunch_nix_gateway_core::Reject;
@@ -88,6 +87,7 @@ impl NarBinding {
         Ok(value)
     }
     fn validate(&self) -> Result<(), Reject> {
+        let max_store_paths = usize::try_from(core::MAX_STORE_PATHS).map_err(|_| Reject::Bound)?;
         if self.version != 1
             || self.endpoint_generation == 0
             || !core::valid_store_path(&self.logical_store_path, false)
@@ -96,7 +96,7 @@ impl NarBinding {
             || self.nar_size == 0
             || self.nar_size > self.max_bytes
             || self.max_bytes > core::MAX_TRANSFER_BYTES
-            || self.references.len() > core::MAX_STORE_PATHS as usize
+            || self.references.len() > max_store_paths
             || self.references.iter().any(|path| !core::valid_store_path(path, false))
             || (!self.deriver.is_empty() && !core::valid_store_path(&self.deriver, true))
             || self.content_address.len() > 128
@@ -219,45 +219,23 @@ fn peer(stream: &UnixStream) -> Result<(), Reject> {
         )
     };
     let uid = std::fs::metadata("/proc/self").map_err(|_| Reject::Authority)?.uid();
-    if status != 0 || size as usize != std::mem::size_of::<libc::ucred>() || credentials.uid != uid {
+    let observed_size = usize::try_from(size).map_err(|_| Reject::Authority)?;
+    if status != 0 || observed_size != std::mem::size_of::<libc::ucred>() || credentials.uid != uid {
         return Err(Reject::Authority);
     }
     Ok(())
 }
 
-pub(crate) fn serve_import_once(
-    ctx: &RunContext,
-    authority_config: &Path,
-    socket: &Path,
-    envelope: &Path,
-    staging_directory: &Path,
-) -> Result<GatewayOperationEvidence, RunError> {
-    let config: NativeImportConfig =
-        serde_json::from_slice(&bytes(authority_config, MAX_CONFIG_BYTES)?).map_err(|_| failure(Reject::Identity))?;
-    if config.schema != "mantle-native-import-config-v1" || config.endpoint_state_directory.as_os_str().is_empty() {
-        return Err(failure(Reject::Identity));
-    }
-    let verifier = GatewayVerifier::open(config.authority).map_err(|_| failure(Reject::Authority))?;
-    let mut envelope: UploadEnvelope =
-        serde_json::from_slice(&bytes(envelope, MAX_ENVELOPE_BYTES)?).map_err(|_| failure(Reject::Identity))?;
-    if envelope.version != 1
-        || envelope.authority.operation != Operation::InputUpload
-        || envelope.max_bytes == 0
-        || envelope.max_bytes > core::MAX_TRANSFER_BYTES
-    {
-        return Err(failure(Reject::Authority));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| failure(Reject::Authority))?;
-    let mut store = runtime.block_on(super::open_read_authority_async(ctx))?;
-    let (listener, _socket_guard) = bind(socket)?;
-    let deadline = Instant::now() + Duration::from_secs(core::MAX_NEGOTIATION_SECS);
+fn accept_native_client(socket: &Path) -> Result<(UnixStream, SocketGuard), RunError> {
+    let (listener, socket_guard) = bind(socket)?;
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(core::MAX_NEGOTIATION_SECS);
     let (mut stream, _) = loop {
         match listener.accept() {
             Ok(value) => break value,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && crate::host_environment::monotonic_now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(10))
             }
             Err(_) => return Err(failure(Reject::Bound)),
@@ -271,39 +249,92 @@ pub(crate) fn serve_import_once(
         .set_write_timeout(Some(Duration::from_secs(core::MAX_IDLE_SECS)))
         .map_err(|_| failure(Reject::Bound))?;
     crunch_nix_gateway::handshake(&mut stream).map_err(|_| failure(Reject::Version))?;
+    Ok((stream, socket_guard))
+}
+
+fn write_rejection_logged(stream: &mut UnixStream, reason: Reject) {
+    if let Err(error) = crunch_nix_gateway::write_rejection(stream, reason) {
+        tracing::debug!(%error, reason = reason.code(), "failed to write native gateway rejection");
+    }
+}
+
+fn load_import_inputs(
+    authority_config: &Path,
+    envelope: &Path,
+) -> Result<(NativeImportConfig, GatewayVerifier, UploadEnvelope), RunError> {
+    let config: NativeImportConfig =
+        serde_json::from_slice(&bytes(authority_config, MAX_CONFIG_BYTES)?).map_err(|_| failure(Reject::Identity))?;
+    if config.schema != "mantle-native-import-config-v1" || config.endpoint_state_directory.as_os_str().is_empty() {
+        return Err(failure(Reject::Identity));
+    }
+    let verifier = GatewayVerifier::open(GatewayAuthorityConfig {
+        authority_file: config.authority.authority_file.clone(),
+        replay_directory: config.authority.replay_directory.clone(),
+    })
+    .map_err(|_| failure(Reject::Authority))?;
+    let envelope: UploadEnvelope =
+        serde_json::from_slice(&bytes(envelope, MAX_ENVELOPE_BYTES)?).map_err(|_| failure(Reject::Identity))?;
+    if envelope.version != 1
+        || envelope.authority.operation != Operation::InputUpload
+        || envelope.max_bytes == 0
+        || envelope.max_bytes > core::MAX_TRANSFER_BYTES
+    {
+        return Err(failure(Reject::Authority));
+    }
+    Ok((config, verifier, envelope))
+}
+
+fn admit_transfer_endpoint(
+    config: &NativeImportConfig,
+    store_prefix: &str,
+) -> Result<crate::remote_build::endpoint::EndpointAdmissionGuard, RunError> {
+    use crunch_remote_core::endpoint::EndpointKind;
+    use crunch_remote_core::endpoint::EndpointReceiverRequirements;
+    let endpoint_store = crate::remote_build::endpoint::EndpointBindingStore::open(&config.endpoint_state_directory)?;
+    endpoint_store.admit_received(
+        &config.endpoint_binding,
+        EndpointReceiverRequirements {
+            kind: EndpointKind::Transfer,
+            scope: &config.transfer_scope,
+            trust_requirement: &config.transfer_trust_requirement,
+            store_prefix,
+        },
+        now().map_err(failure)?,
+    )
+}
+
+pub(crate) fn serve_import_once(
+    ctx: &RunContext,
+    authority_config: &Path,
+    socket: &Path,
+    envelope: &Path,
+    staging_directory: &Path,
+) -> Result<GatewayOperationEvidence, RunError> {
+    let (config, verifier, mut envelope) = load_import_inputs(authority_config, envelope)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| failure(Reject::Authority))?;
+    let mut store = runtime.block_on(super::open_read_authority_async(ctx))?;
+    let (mut stream, _socket_guard) = accept_native_client(socket)?;
     for _ in 0..MAX_NATIVE_OPERATIONS {
         let request = crunch_nix_gateway::read_request(&mut stream).map_err(|_| failure(Reject::Operation))?;
         if let ParsedRequest::AddToStoreNar { path, nar_size, .. } = &request {
             let import_path = path.clone();
             let declared_bytes = *nar_size;
-            use crunch_remote_core::endpoint::EndpointKind;
-            use crunch_remote_core::endpoint::EndpointReceiverRequirements;
-            let endpoint_store =
-                crate::remote_build::endpoint::EndpointBindingStore::open(&config.endpoint_state_directory)?;
-            let _endpoint_guard = endpoint_store.admit_received(
-                &config.endpoint_binding,
-                EndpointReceiverRequirements {
-                    kind: EndpointKind::Transfer,
-                    scope: &config.transfer_scope,
-                    trust_requirement: &config.transfer_trust_requirement,
-                    store_prefix: &ctx.store_prefix,
-                },
-                now().map_err(failure)?,
-            )?;
-            let result = import(
-                &mut stream,
-                &mut store,
-                request,
-                &mut envelope,
-                &verifier,
-                &config.endpoint_binding,
-                staging_directory,
-                &runtime,
-            );
+            let _endpoint_guard = admit_transfer_endpoint(&config, &ctx.store_prefix)?;
+            let result = import(&mut stream, request, ImportContext {
+                store: &mut store,
+                envelope: &mut envelope,
+                verifier: &verifier,
+                endpoint: &config.endpoint_binding,
+                staging: staging_directory,
+                runtime: &runtime,
+            });
             let verified_bytes = match result {
                 Ok(bytes) => bytes,
                 Err(reason) => {
-                    let _ = crunch_nix_gateway::write_rejection(&mut stream, reason);
+                    write_rejection_logged(&mut stream, reason);
                     return Err(failure(reason));
                 }
             };
@@ -325,25 +356,16 @@ pub(crate) fn serve_import_once(
     Err(failure(Reject::Bound))
 }
 
-fn import(
-    stream: &mut UnixStream,
-    store: &mut crunch_nix_gateway::store::VerifiedStore,
-    request: ParsedRequest,
-    envelope: &mut UploadEnvelope,
-    verifier: &GatewayVerifier,
-    endpoint: &crunch_remote_core::endpoint::EndpointBinding,
-    staging: &Path,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<u64, Reject> {
-    let binding = NarBinding::from_request(&request, envelope.max_bytes, endpoint.generation)?;
-    let digest = binding.digest()?;
-    if envelope.authority.target != binding.logical_store_path
-        || envelope.authority.request_digest != digest
-        || envelope.authority.endpoint != endpoint.spec.name
-        || envelope.authority.project != endpoint.spec.scope
-    {
-        return Err(Reject::Authority);
-    }
+struct ImportContext<'a> {
+    store: &'a mut crunch_nix_gateway::store::VerifiedStore,
+    envelope: &'a mut UploadEnvelope,
+    verifier: &'a GatewayVerifier,
+    endpoint: &'a crunch_remote_core::endpoint::EndpointBinding,
+    staging: &'a Path,
+    runtime: &'a tokio::runtime::Runtime,
+}
+
+fn verify_upload_session(verifier: &GatewayVerifier, envelope: &mut UploadEnvelope) -> Result<GatewaySession, Reject> {
     let signature =
         basalt::ucan::SignerSignature::try_from_slice(&envelope.holder_signature).map_err(|_| Reject::Authority)?;
     let nonce = basalt::ucan::HolderInvocationNonce::from_bytes(envelope.nonce);
@@ -358,7 +380,7 @@ fn import(
         request_digest: [0; 32],
         target: String::new(),
     });
-    let session = verifier
+    verifier
         .verify(
             authority,
             Invocation {
@@ -368,7 +390,28 @@ fn import(
             },
             now()?,
         )
-        .map_err(|_| Reject::Authority)?;
+        .map_err(|_| Reject::Authority)
+}
+
+fn import(stream: &mut UnixStream, request: ParsedRequest, context: ImportContext<'_>) -> Result<u64, Reject> {
+    let ImportContext {
+        store,
+        envelope,
+        verifier,
+        endpoint,
+        staging,
+        runtime,
+    } = context;
+    let binding = NarBinding::from_request(&request, envelope.max_bytes, endpoint.generation)?;
+    let digest = binding.digest()?;
+    if envelope.authority.target != binding.logical_store_path
+        || envelope.authority.request_digest != digest
+        || envelope.authority.endpoint != endpoint.spec.name
+        || envelope.authority.project != endpoint.spec.scope
+    {
+        return Err(Reject::Authority);
+    }
+    let session = verify_upload_session(verifier, envelope)?;
     let reauthorize = || {
         if now()? >= endpoint.spec.expires_unix_s {
             return Err(Reject::Expired);
@@ -455,24 +498,21 @@ impl Drop for StoreReadEnvelope {
     }
 }
 
-/// Nothing returns this store or its OutputLookup authority. The only accepted
-/// request names one exact signed path and operation; even response writes are
-/// revalidated after asynchronous signed PathInfo/CAS verification completes.
-pub(crate) fn serve_store_read_once(
-    ctx: &RunContext,
+fn load_store_read_inputs(
     authority_config: &Path,
-    socket: &Path,
     envelope: &Path,
-) -> Result<GatewayOperationEvidence, RunError> {
-    use crunch_remote_core::endpoint::EndpointKind;
-    use crunch_remote_core::endpoint::EndpointReceiverRequirements;
+) -> Result<(StoreReadConfig, GatewayVerifier, StoreReadEnvelope), RunError> {
     let config: StoreReadConfig =
         serde_json::from_slice(&bytes(authority_config, MAX_CONFIG_BYTES)?).map_err(|_| failure(Reject::Identity))?;
     if config.schema != "mantle-native-store-read-config-v1" || config.endpoint_state_directory.as_os_str().is_empty() {
         return Err(failure(Reject::Identity));
     }
-    let verifier = GatewayVerifier::open(config.authority).map_err(|_| failure(Reject::Authority))?;
-    let mut envelope: StoreReadEnvelope =
+    let verifier = GatewayVerifier::open(GatewayAuthorityConfig {
+        authority_file: config.authority.authority_file.clone(),
+        replay_directory: config.authority.replay_directory.clone(),
+    })
+    .map_err(|_| failure(Reject::Authority))?;
+    let envelope: StoreReadEnvelope =
         serde_json::from_slice(&bytes(envelope, MAX_ENVELOPE_BYTES)?).map_err(|_| failure(Reject::Identity))?;
     if envelope.version != 1
         || envelope.authority.operation != Operation::StoreRead
@@ -481,55 +521,13 @@ pub(crate) fn serve_store_read_once(
     {
         return Err(failure(Reject::Authority));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| failure(Reject::Authority))?;
-    let store = runtime.block_on(super::open_read_authority_async(ctx))?;
-    let (listener, _socket_guard) = bind(socket)?;
-    let deadline = Instant::now() + Duration::from_secs(core::MAX_NEGOTIATION_SECS);
-    let (mut stream, _) = loop {
-        match listener.accept() {
-            Ok(value) => break value,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Err(_) => return Err(failure(Reject::Bound)),
-        }
-    };
-    peer(&stream).map_err(failure)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(core::MAX_IDLE_SECS)))
-        .map_err(|_| failure(Reject::Bound))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(core::MAX_IDLE_SECS)))
-        .map_err(|_| failure(Reject::Bound))?;
-    crunch_nix_gateway::handshake(&mut stream).map_err(|_| failure(Reject::Version))?;
-    let request = crunch_nix_gateway::read_request(&mut stream).map_err(|_| failure(Reject::Operation))?;
-    let (operation, path) = match &request {
-        ParsedRequest::IsValidPath { path } => (StoreReadOperation::IsValidPath, path.as_str()),
-        ParsedRequest::QueryPathInfo { path } => (StoreReadOperation::QueryPathInfo, path.as_str()),
-        _ => {
-            let _ = crunch_nix_gateway::write_rejection(&mut stream, Reject::Operation);
-            return Err(failure(Reject::Operation));
-        }
-    };
-    let digest = store_read_digest(path, operation, config.endpoint_binding.generation).map_err(failure)?;
-    if envelope.authority.target != path || envelope.authority.request_digest != digest {
-        let _ = crunch_nix_gateway::write_rejection(&mut stream, Reject::Authority);
-        return Err(failure(Reject::Authority));
-    }
-    let endpoint_store = crate::remote_build::endpoint::EndpointBindingStore::open(&config.endpoint_state_directory)?;
-    let _endpoint_guard = endpoint_store.admit_received(
-        &config.endpoint_binding,
-        EndpointReceiverRequirements {
-            kind: EndpointKind::Substituter,
-            scope: &config.read_scope,
-            trust_requirement: &config.read_trust_requirement,
-            store_prefix: &ctx.store_prefix,
-        },
-        now().map_err(failure)?,
-    )?;
+    Ok((config, verifier, envelope))
+}
+
+fn verify_store_read_session(
+    verifier: &GatewayVerifier,
+    envelope: &mut StoreReadEnvelope,
+) -> Result<GatewaySession, RunError> {
     let signature = basalt::ucan::SignerSignature::try_from_slice(&envelope.holder_signature)
         .map_err(|_| failure(Reject::Authority))?;
     let nonce = basalt::ucan::HolderInvocationNonce::from_bytes(envelope.nonce);
@@ -544,7 +542,7 @@ pub(crate) fn serve_store_read_once(
         request_digest: [0; 32],
         target: String::new(),
     });
-    let session = verifier
+    verifier
         .verify(
             authority,
             Invocation {
@@ -554,7 +552,53 @@ pub(crate) fn serve_store_read_once(
             },
             now().map_err(failure)?,
         )
+        .map_err(|_| failure(Reject::Authority))
+}
+
+/// Nothing returns this store or its OutputLookup authority. The only accepted
+/// request names one exact signed path and operation; even response writes are
+/// revalidated after asynchronous signed PathInfo/CAS verification completes.
+pub(crate) fn serve_store_read_once(
+    ctx: &RunContext,
+    authority_config: &Path,
+    socket: &Path,
+    envelope: &Path,
+) -> Result<GatewayOperationEvidence, RunError> {
+    use crunch_remote_core::endpoint::EndpointKind;
+    use crunch_remote_core::endpoint::EndpointReceiverRequirements;
+    let (config, verifier, mut envelope) = load_store_read_inputs(authority_config, envelope)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|_| failure(Reject::Authority))?;
+    let store = runtime.block_on(super::open_read_authority_async(ctx))?;
+    let (mut stream, _socket_guard) = accept_native_client(socket)?;
+    let request = crunch_nix_gateway::read_request(&mut stream).map_err(|_| failure(Reject::Operation))?;
+    let (operation, path) = match &request {
+        ParsedRequest::IsValidPath { path } => (StoreReadOperation::IsValidPath, path.as_str()),
+        ParsedRequest::QueryPathInfo { path } => (StoreReadOperation::QueryPathInfo, path.as_str()),
+        _ => {
+            write_rejection_logged(&mut stream, Reject::Operation);
+            return Err(failure(Reject::Operation));
+        }
+    };
+    let digest = store_read_digest(path, operation, config.endpoint_binding.generation).map_err(failure)?;
+    if envelope.authority.target != path || envelope.authority.request_digest != digest {
+        write_rejection_logged(&mut stream, Reject::Authority);
+        return Err(failure(Reject::Authority));
+    }
+    let endpoint_store = crate::remote_build::endpoint::EndpointBindingStore::open(&config.endpoint_state_directory)?;
+    let _endpoint_guard = endpoint_store.admit_received(
+        &config.endpoint_binding,
+        EndpointReceiverRequirements {
+            kind: EndpointKind::Substituter,
+            scope: &config.read_scope,
+            trust_requirement: &config.read_trust_requirement,
+            store_prefix: &ctx.store_prefix,
+        },
+        now().map_err(failure)?,
+    )?;
+    let session = verify_store_read_session(&verifier, &mut envelope)?;
     let mut output = StoreReadWriter {
         stream: &mut stream,
         verifier: &verifier,

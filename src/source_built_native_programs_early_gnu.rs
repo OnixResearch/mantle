@@ -71,27 +71,29 @@ fn predecessor(request: &NativeNodeRequest<'_, '_>, key: &str) -> Result<Artifac
         None => Err(error(format!("missing exact predecessor export {key}"))),
     }
 }
-fn exec(
-    program: &mut NativeNodeProgram,
-    id: String,
-    executable: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
-    arguments: Vec<RecipeWord>,
-    kind: ArtifactKind,
-) -> ArtifactRef {
-    inputs.insert("executable".into(), executable);
-    let result = produced(&id, "result");
+pub(super) struct ExecSpec {
+    pub(super) id: String,
+    pub(super) executable: ArtifactRef,
+    pub(super) inputs: BTreeMap<String, ArtifactRef>,
+    pub(super) arguments: Vec<RecipeWord>,
+    pub(super) kind: ArtifactKind,
+}
+
+fn exec(program: &mut NativeNodeProgram, spec: ExecSpec) -> ArtifactRef {
+    let mut inputs = spec.inputs;
+    inputs.insert("executable".into(), spec.executable);
+    let result = produced(&spec.id, "result");
     program.steps.push(RecipeStep {
-        id,
+        id: spec.id,
         inputs,
         outputs: BTreeMap::from([
-            ("result".into(), bounded(kind, FILE_MAX)),
+            ("result".into(), bounded(spec.kind, FILE_MAX)),
             ("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX)),
             ("stderr".into(), bounded(ArtifactKind::Text, FILE_MAX)),
         ]),
         operation: RecipeOperation::Exec {
             executable_input: "executable".into(),
-            arguments,
+            arguments: spec.arguments,
             environment: BTreeMap::new(),
             invocation_input: None,
             runtime_mounts: BTreeMap::new(),
@@ -142,14 +144,13 @@ fn c_helper(
         literal("-o"),
         output("result"),
     ];
-    Ok(exec(
-        program,
-        format!("{}.{suffix}", request.id),
-        predecessor(request, "stagex-provider-publication:tcc")?,
+    Ok(exec(program, ExecSpec {
+        id: format!("{}.{suffix}", request.id),
+        executable: predecessor(request, "stagex-provider-publication:tcc")?,
         inputs,
-        args,
-        ArtifactKind::Executable,
-    ))
+        arguments: args,
+        kind: ArtifactKind::Executable,
+    }))
 }
 
 /// Transform the authenticated original collect2 source. This is only source
@@ -192,17 +193,16 @@ pub(crate) fn append_collect2_phase_source(
         program.phase_tools.insert(KEY.into(), helper.clone());
         helper
     };
-    Ok(exec(
-        program,
-        format!("{}.gcc4-{phase}-collect2-source", request.id),
-        helper,
-        BTreeMap::from([
+    Ok(exec(program, ExecSpec {
+        id: format!("{}.gcc4-{phase}-collect2-source", request.id),
+        executable: helper,
+        inputs: BTreeMap::from([
             ("original".into(), original),
             ("phase-source".into(), manifest(HEADER_MEMBER)),
         ]),
-        vec![input("original", member), input("phase-source", ""), output("result")],
-        ArtifactKind::Text,
-    ))
+        arguments: vec![input("original", member), input("phase-source", ""), output("result")],
+        kind: ArtifactKind::Text,
+    }))
 }
 
 /// GCC4 does not print its derived child environment under -###. Observe the
@@ -236,14 +236,13 @@ pub(crate) fn append_gcc4_query_source(
         program.phase_tools.insert(KEY.into(), helper.clone());
         helper
     };
-    Ok(exec(
-        program,
-        format!("{}.gcc4-{phase}-query-source", request.id),
-        helper,
-        BTreeMap::from([("original".into(), original)]),
-        vec![input("original", member), output("result")],
-        ArtifactKind::Text,
-    ))
+    Ok(exec(program, ExecSpec {
+        id: format!("{}.gcc4-{phase}-query-source", request.id),
+        executable: helper,
+        inputs: BTreeMap::from([("original".into(), original)]),
+        arguments: vec![input("original", member), output("result")],
+        kind: ArtifactKind::Text,
+    }))
 }
 
 /// Retain the complete authenticated original source tree while installing
@@ -305,51 +304,10 @@ pub(crate) fn append_gcc4_phase_ready_source(
     Ok(state)
 }
 
-/// Author the normalized full-source seed provider from its original shell
-/// recipe. Consumers require the raw compiler, assembler, linker and runtime
-/// members; the recipe itself copies and normalizes them under `$out`.
-fn provider(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
-    let callbacks = crate::source_built_native_programs::final_gnu::controller_source(request)?;
-    let mut installed = BTreeMap::new();
-    for path in [
-        "bin/gcc.real",
-        "bin/g++.real",
-        "bin/as",
-        "bin/ld",
-        "bin/ar",
-        "bin/nm",
-        "bin/ranlib",
-        "bin/objcopy",
-        "bin/strip",
-        "bin/readelf",
-        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/cc1",
-        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/cc1plus",
-        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/collect2",
-        "x86_64-linux-musl/lib/ld-musl-x86_64.so.1",
-        "x86_64-linux-musl/lib/libgcc_s.so.1",
-    ] {
-        installed.insert(path.to_string(), ArtifactKind::Executable);
-    }
-    for path in [
-        "x86_64-linux-musl/lib/libc.a",
-        "x86_64-linux-musl/lib/libgcc.a",
-        "x86_64-linux-musl/lib/libgcc_eh.a",
-        "x86_64-linux-musl/lib/libstdc++.a",
-    ] {
-        installed.insert(path.to_string(), ArtifactKind::Archive);
-    }
-    installed.insert("x86_64-linux-musl/lib/libc.so".to_string(), ArtifactKind::Text);
-    let members = BTreeMap::from([("out".to_string(), installed)]);
-    let mut program = crate::source_built_native_programs::host::original_node_with(
-        request,
-        BTreeMap::new(),
-        BTreeMap::new(),
-        members,
-        BTreeMap::new(),
-        &[crate::source_built_native_programs::final_gnu::controller_hooks(
-            &callbacks,
-        )],
-    )?;
+fn append_canonical_provider_copy(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+) -> Result<(), RunError> {
     // The shell-stage contract names the normalized provider tree
     // `full-source-native-provider`, not the derivation's generic `out`.
     let out = program.outputs.get("out").cloned().ok_or_else(|| error("provider out is absent"))?;
@@ -380,27 +338,60 @@ fn provider(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, Ru
         },
     });
     program.outputs.insert("out".into(), produced(&id, STAGE));
+    Ok(())
+}
+
+/// Author the normalized full-source seed provider from its original shell
+/// recipe. Consumers require the raw compiler, assembler, linker and runtime
+/// members; the recipe itself copies and normalizes them under `$out`.
+fn provider(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
+    const EXECUTABLES: &[&str] = &[
+        "bin/gcc.real",
+        "bin/g++.real",
+        "bin/as",
+        "bin/ld",
+        "bin/ar",
+        "bin/nm",
+        "bin/ranlib",
+        "bin/objcopy",
+        "bin/strip",
+        "bin/readelf",
+        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/cc1",
+        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/cc1plus",
+        "libexec/gcc/x86_64-unknown-linux-musl/10.5.0/collect2",
+        "x86_64-linux-musl/lib/ld-musl-x86_64.so.1",
+        "x86_64-linux-musl/lib/libgcc_s.so.1",
+    ];
+    const ARCHIVES: &[&str] = &[
+        "x86_64-linux-musl/lib/libc.a",
+        "x86_64-linux-musl/lib/libgcc.a",
+        "x86_64-linux-musl/lib/libgcc_eh.a",
+        "x86_64-linux-musl/lib/libstdc++.a",
+    ];
+    let callbacks = crate::source_built_native_programs::final_gnu::controller_source(request)?;
+    let mut installed: BTreeMap<String, ArtifactKind> = EXECUTABLES
+        .iter()
+        .map(|path| ((*path).to_string(), ArtifactKind::Executable))
+        .chain(ARCHIVES.iter().map(|path| ((*path).to_string(), ArtifactKind::Archive)))
+        .collect();
+    installed.insert("x86_64-linux-musl/lib/libc.so".to_string(), ArtifactKind::Text);
+    let members = BTreeMap::from([("out".to_string(), installed)]);
+    let hooks = [crate::source_built_native_programs::final_gnu::controller_hooks(
+        &callbacks,
+    )];
+    let mut program = crate::source_built_native_programs::host::original_node(
+        request,
+        crate::source_built_native_programs::host::OriginalNodeSpec {
+            installed_members: members,
+            extensions: &hooks,
+            ..crate::source_built_native_programs::host::OriginalNodeSpec::default()
+        },
+    )?;
+    append_canonical_provider_copy(request, &mut program)?;
     Ok(program)
 }
 
-/// Expand original early GNU configure/build nodes, the generator bundle and
-/// POSIX/Make adapters. Selection uses the evaluated original derivation name.
-pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<NativeNodeProgram>, RunError> {
-    if let Some(program) = originals::lower(request)? {
-        return Ok(Some(program));
-    }
-    let name: Option<&[u8]> = request.node.derivation.environment.get("name").map(|value| value.as_ref());
-    if name == Some(b"gcc-generator-base-v4".as_slice()) {
-        return generator_base::lower(request).map(Some);
-    }
-    if name == Some(b"full-source-seed-toolchain".as_slice()) {
-        return provider(request).map(Some);
-    }
-    let stage0 = match name {
-        Some(b"stage0-posix") => true,
-        Some(b"make-3.82-tcc") => false,
-        _ => return Ok(None),
-    };
+fn verify_transition_adapter_edge(request: &NativeNodeRequest<'_, '_>) -> Result<(), RunError> {
     // A literal StorePath imports an Input::Source, not a native derivation.
     // Bind the freshly executed transition export only after matching that
     // original source edge; the logical path itself authorizes no bytes.
@@ -431,32 +422,19 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
     {
         return Err(error("StageX compatibility adapter must retain exactly its original transition source edge"));
     }
-    let transition = predecessor(request, "stagex-transition:stagex-transition")?;
-    let mut program = NativeNodeProgram {
-        steps: Vec::new(),
-        timeout_groups: Vec::new(),
-        outputs: BTreeMap::new(),
-        members: BTreeMap::new(),
-        phase_tools: BTreeMap::new(),
-        files: BTreeMap::new(),
-    };
-    if !stage0 {
-        program
-            .phase_tools
-            .insert("make".into(), predecessor(request, "stagex-transition:phase-tool:make-3.82")?);
-    }
-    let helper = c_helper(
-        request,
-        &mut program,
-        ADAPTER_MEMBER,
-        include_str!("source_built_native_programs_early_gnu_adapter.c"),
-        "adapter-build",
-    )?;
-    let runtime_prefix = if stage0 {
+    Ok(())
+}
+
+fn select_adapter_members(
+    request: &NativeNodeRequest<'_, '_>,
+    is_stage0: bool,
+) -> Result<BTreeMap<String, (String, ArtifactRef)>, RunError> {
+    let runtime_prefix = if is_stage0 {
         "coreutils-stage/runtime/output/bin/"
     } else {
         "make-stage/runtime/output/"
     };
+    let max_selected = request.request.predecessor_exports.len();
     let mut selected = BTreeMap::<String, (String, ArtifactRef)>::new();
     for (key, reference) in request.request.predecessor_exports {
         let Some(path) = key.strip_prefix(MEMBER_PREFIX) else {
@@ -466,33 +444,48 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
             continue;
         };
         crate::source_built_recipe::relative(relative, false)?;
-        if stage0 && relative.contains('/') {
+        if is_stage0 && relative.contains('/') {
             return Err(error("unexpected nested executable in original coreutils bin"));
         }
         if !matches!(reference, ArtifactRef::Produced { .. }) {
             return Err(error(format!("non-Produced installed transition member {path}")));
         }
-        let installed = if stage0 {
+        let installed = if is_stage0 {
             format!("bin/{relative}")
         } else {
             relative.into()
         };
+        if selected.len() >= max_selected {
+            return Err(error("selected adapter members exceeded predecessor export bound"));
+        }
         selected.insert(installed, (path.into(), reference.clone()));
     }
-    if stage0 {
+    if is_stage0 {
         let path = "bash-full-stage/runtime/output/bin/bash-full";
         let bash = predecessor(request, &format!("{MEMBER_PREFIX}{path}"))?;
         selected.insert("bin/sh".into(), (path.into(), bash.clone()));
         selected.insert("bin/bash".into(), (path.into(), bash));
     }
-    let required = if stage0 { "bin/cp" } else { "bin/make" };
+    let required = if is_stage0 { "bin/cp" } else { "bin/make" };
     if !selected.contains_key(required) {
         return Err(error(format!("missing original installed member {required}")));
     }
+    Ok(selected)
+}
+
+fn install_adapter_members(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    helper: &ArtifactRef,
+    selected: BTreeMap<String, (String, ArtifactRef)>,
+    is_stage0: bool,
+) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    let transition = predecessor(request, "stagex-transition:stagex-transition")?;
+    let max_installed = selected.len();
     let mut installed = BTreeMap::new();
     for (ordinal, (destination, (source_path, reference))) in selected.into_iter().enumerate() {
-        let executable = stage0 || destination.starts_with("bin/");
-        let (inputs, args) = if !stage0 && destination == "bin/make" {
+        let is_executable = is_stage0 || destination.starts_with("bin/");
+        let (inputs, args) = if !is_stage0 && destination == "bin/make" {
             let inputs = BTreeMap::from([
                 ("member".into(), program.phase_tools["make"].clone()),
                 ("phase-runtime".into(), predecessor(request, "stagex-provider-publication:phase-runtime")?),
@@ -513,31 +506,44 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
                 input("member", ""),
                 input("transition", &source_path),
                 output("result"),
-                literal(if executable { "executable" } else { "data" }),
+                literal(if is_executable { "executable" } else { "data" }),
             ])
         };
-        let result = exec(
-            &mut program,
-            format!("{}.install-{ordinal}", request.id),
-            helper.clone(),
+        let result = exec(program, ExecSpec {
+            id: format!("{}.install-{ordinal}", request.id),
+            executable: helper.clone(),
             inputs,
-            args,
-            if executable {
+            arguments: args,
+            kind: if is_executable {
                 ArtifactKind::Executable
             } else {
                 ArtifactKind::Object
             },
-        );
+        });
+        if installed.len() >= max_installed {
+            return Err(error("installed adapter members exceeded selection bound"));
+        }
         installed.insert(destination, result);
     }
+    Ok(installed)
+}
+
+fn assemble_adapter_tree(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    installed: BTreeMap<String, ArtifactRef>,
+) {
     let id = format!("{}.installed", request.id);
-    let mut inputs = BTreeMap::new();
-    let mut entries = BTreeMap::new();
-    for (ordinal, (path, reference)) in installed.iter().enumerate() {
-        let key = format!("member-{ordinal}");
-        inputs.insert(key.clone(), reference.clone());
-        entries.insert(path.clone(), key);
-    }
+    let inputs: BTreeMap<String, ArtifactRef> = installed
+        .values()
+        .enumerate()
+        .map(|(ordinal, reference)| (format!("member-{ordinal}"), reference.clone()))
+        .collect();
+    let entries: BTreeMap<String, String> = installed
+        .keys()
+        .enumerate()
+        .map(|(ordinal, path)| (path.clone(), format!("member-{ordinal}")))
+        .collect();
     program.steps.push(RecipeStep {
         id: id.clone(),
         inputs,
@@ -552,5 +558,49 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
     });
     program.outputs.insert("out".into(), produced(&id, "out"));
     program.members.insert("out".into(), installed);
+}
+
+/// Expand original early GNU configure/build nodes, the generator bundle and
+/// POSIX/Make adapters. Selection uses the evaluated original derivation name.
+pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<NativeNodeProgram>, RunError> {
+    if let Some(program) = originals::lower(request)? {
+        return Ok(Some(program));
+    }
+    let name: Option<&[u8]> = request.node.derivation.environment.get("name").map(|value| value.as_ref());
+    if name == Some(b"gcc-generator-base-v4".as_slice()) {
+        return generator_base::lower(request).map(Some);
+    }
+    if name == Some(b"full-source-seed-toolchain".as_slice()) {
+        return provider(request).map(Some);
+    }
+    let is_stage0 = match name {
+        Some(b"stage0-posix") => true,
+        Some(b"make-3.82-tcc") => false,
+        _ => return Ok(None),
+    };
+    verify_transition_adapter_edge(request)?;
+    let mut program = NativeNodeProgram {
+        steps: Vec::new(),
+        timeout_groups: Vec::new(),
+        outputs: BTreeMap::new(),
+        members: BTreeMap::new(),
+        phase_tools: BTreeMap::new(),
+        files: BTreeMap::new(),
+    };
+    if !is_stage0 {
+        program
+            .phase_tools
+            .insert("make".into(), predecessor(request, "stagex-transition:phase-tool:make-3.82")?);
+    }
+    let helper = c_helper(
+        request,
+        &mut program,
+        ADAPTER_MEMBER,
+        include_str!("source_built_native_programs_early_gnu_adapter.c"),
+        "adapter-build",
+    )?;
+    let selected = select_adapter_members(request, is_stage0)?;
+    let installed = install_adapter_members(request, &mut program, &helper, selected, is_stage0)?;
+    assemble_adapter_tree(request, &mut program, installed);
     Ok(Some(program))
 }

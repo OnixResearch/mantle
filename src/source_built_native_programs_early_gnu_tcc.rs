@@ -23,19 +23,20 @@ use crate::source_built_recipe::ArtifactRef;
 pub(super) fn literal_overrides(
     request: &NativeNodeRequest<'_, '_>,
     program: &mut NativeNodeProgram,
-    native_tcc: bool,
+    is_native_tcc: bool,
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    const MAX_LITERAL_ROOTS: usize = 1;
     let mut roots = BTreeMap::new();
     for logical in &request.node.derivation.input_sources {
         let logical = logical.to_absolute_path_with_prefix(&request.request.proof.logical_store_prefix);
         if !logical.ends_with("-mantle-stagex-intermediate-provider") {
             continue;
         }
-        if !roots.is_empty() {
+        if roots.len() >= MAX_LITERAL_ROOTS {
             return Err(error("ambiguous original literal StageX provider root"));
         }
         let mut tree = predecessor(request, "stagex-provider-publication:phase-runtime")?;
-        if native_tcc {
+        if is_native_tcc {
             const PATCH: &str = "source-built/native/early-gnu-tcc-source-patch.c";
             const PUBLISHER: &str = "source-built/native/early-gnu-tcc-generated-writer.c";
             program
@@ -54,20 +55,27 @@ pub(super) fn literal_overrides(
                 member: PUBLISHER.into(),
             };
             let path = "share/mantle-stagex/tcc-source-patched/tccelf.c";
-            let data = exec(
-                program,
-                format!("{}.early-tcc-writer-source", request.id),
-                helper,
-                BTreeMap::from([("original".into(), tree.clone()), ("publisher".into(), publisher)]),
-                vec![
+            let data = exec(program, super::ExecSpec {
+                id: format!("{}.early-tcc-writer-source", request.id),
+                executable: helper,
+                inputs: BTreeMap::from([("original".into(), tree.clone()), ("publisher".into(), publisher)]),
+                arguments: vec![
                     literal("writer"),
                     input("original", path),
                     input("publisher", ""),
                     output("result"),
                 ],
-                ArtifactKind::Object,
-            );
-            tree = super::originals::install_source(request, program, tree, data, path, "tcc-writer")?;
+                kind: ArtifactKind::Object,
+            });
+            tree = super::originals::install_source(request, program, super::originals::SourceInstall {
+                original: tree,
+                data,
+                path,
+                suffix: "tcc-writer",
+            })?;
+        }
+        if roots.len() >= MAX_LITERAL_ROOTS {
+            return Err(error("ambiguous original literal StageX provider root"));
         }
         roots.insert(logical, tree);
     }

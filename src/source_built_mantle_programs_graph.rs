@@ -53,6 +53,7 @@ fn mounted_directory(mount: &str, path: &str) -> crate::source_built_recipe::Rec
 type RuntimeAuthority = (BTreeMap<String, ArtifactRef>, BTreeMap<String, String>);
 
 fn runtime(request: &AuthoringRequest<'_>) -> Result<RuntimeAuthority, RunError> {
+    const MAX_RUNTIME_MOUNTS: usize = 32;
     let prefixes = crate::source_built_native_programs::logical_prefixes(request)?;
     let mut inputs = BTreeMap::new();
     let mut mounts = BTreeMap::new();
@@ -63,6 +64,9 @@ fn runtime(request: &AuthoringRequest<'_>) -> Result<RuntimeAuthority, RunError>
         ("full-source-native-provider", "native.binutils-tree", "native-binutils-runtime", prefixes.binutils),
         ("full-source-rust-provider", "rust-runtime", "rust-runtime", "/mantle-rust-runtime".into()),
     ] {
+        if inputs.len() >= MAX_RUNTIME_MOUNTS || mounts.len() >= MAX_RUNTIME_MOUNTS {
+            return Err(error("runtime mount table bound exceeded"));
+        }
         let reference = request
             .predecessor_exports
             .get(&format!("{stage}:{export}"))
@@ -179,19 +183,19 @@ impl Stage<'_> {
         }
     }
 
-    fn native_tools(
+    fn native_tool_inputs(
         &self,
-        helper: ArtifactRef,
-        phase_helper: ArtifactRef,
-        package: ArtifactRef,
         script_inputs: &BTreeMap<String, ArtifactRef>,
         script_environment: &BTreeMap<String, crate::source_built_recipe::RecipeWord>,
         metadata_bindings: &BTreeMap<String, ArtifactRef>,
-    ) -> Result<native::NativeRequestTools, RunError> {
-        let prefixes = crate::source_built_native_programs::logical_prefixes(self.request)?;
+    ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+        const MAX_NATIVE_TOOL_INPUTS: usize = 2_048;
         let native = |name| self.predecessor("full-source-native-provider", name);
         let mut inputs = self.runtime_bindings.clone();
         for (name, export) in [("native-gcc", "native.gcc"), ("native-ar", "native.ar")] {
+            if inputs.len() >= MAX_NATIVE_TOOL_INPUTS {
+                return Err(error("native tool input bound exceeded"));
+            }
             inputs.insert(name.into(), native(export)?);
         }
         for (key, word) in script_environment {
@@ -209,6 +213,9 @@ impl Stage<'_> {
                     continue;
                 }
                 if let Some(reference) = script_inputs.get(name) {
+                    if inputs.len() >= MAX_NATIVE_TOOL_INPUTS {
+                        return Err(error("native tool input bound exceeded"));
+                    }
                     inputs.insert(name.clone(), reference.clone());
                 } else if !inputs.contains_key(name) {
                     return Err(error(format!("native inherited environment lacks exact input {name}")));
@@ -220,32 +227,49 @@ impl Stage<'_> {
             "rust-provider".into(),
             self.predecessor("full-source-rust-provider", "full-source-rust-provider")?,
         );
-        let provider_lib = "x86_64-linux-musl/lib";
+        Ok(inputs)
+    }
+
+    fn native_tool_environment(
+        &self,
+        provider_prefix: &str,
+        provider_lib: &str,
+    ) -> Result<BTreeMap<String, crate::source_built_recipe::RecipeWord>, RunError> {
         let mut environment = BTreeMap::from([
-            ("MANTLE_GCC_ASSEMBLER".into(), mounted(&prefixes.provider, "bin/as")),
-            ("MANTLE_GCC_LINKER".into(), mounted(&prefixes.provider, "bin/ld")),
-            ("MANTLE_GCC_LINK_LIBC".into(), mounted(&prefixes.provider, format!("{provider_lib}/libc.so"))),
-            ("MANTLE_GCC_LINK_LIBM".into(), mounted(&prefixes.provider, format!("{provider_lib}/libc.so"))),
-            ("MANTLE_GCC_LINK_LIBGCC".into(), mounted(&prefixes.provider, format!("{provider_lib}/libgcc.a"))),
-            (
-                "MANTLE_GCC_LINK_LIBGCC_EH".into(),
-                mounted(&prefixes.provider, format!("{provider_lib}/libgcc_eh.a")),
-            ),
-            (
-                "MANTLE_GCC_LINK_LIBGCC_S".into(),
-                mounted(&prefixes.provider, format!("{provider_lib}/libgcc_s.so.1")),
-            ),
-            ("MANTLE_GCC_LINK_CRT".into(), mounted(&prefixes.provider, provider_lib)),
+            ("MANTLE_GCC_ASSEMBLER".into(), mounted(provider_prefix, "bin/as")),
+            ("MANTLE_GCC_LINKER".into(), mounted(provider_prefix, "bin/ld")),
+            ("MANTLE_GCC_LINK_LIBC".into(), mounted(provider_prefix, format!("{provider_lib}/libc.so"))),
+            ("MANTLE_GCC_LINK_LIBM".into(), mounted(provider_prefix, format!("{provider_lib}/libc.so"))),
+            ("MANTLE_GCC_LINK_LIBGCC".into(), mounted(provider_prefix, format!("{provider_lib}/libgcc.a"))),
+            ("MANTLE_GCC_LINK_LIBGCC_EH".into(), mounted(provider_prefix, format!("{provider_lib}/libgcc_eh.a"))),
+            ("MANTLE_GCC_LINK_LIBGCC_S".into(), mounted(provider_prefix, format!("{provider_lib}/libgcc_s.so.1"))),
+            ("MANTLE_GCC_LINK_CRT".into(), mounted(provider_prefix, provider_lib)),
         ]);
         let mut library_path = mounted("/mantle-rust-runtime", "");
         library_path.parts.push(crate::source_built_recipe::WordPart::Literal { text: ":".into() });
-        library_path.parts.extend(mounted(&prefixes.provider, provider_lib).parts);
+        library_path.parts.extend(mounted(provider_prefix, provider_lib).parts);
         let host = crate::source_built_rust_programs::source_route(self.request.source_roots)?.host_triple;
         for member in ["lib".to_owned(), format!("lib/rustlib/{host}/lib")] {
             library_path.parts.push(crate::source_built_recipe::WordPart::Literal { text: ":".into() });
             library_path.parts.extend(input("rust-provider", &member).parts);
         }
         environment.insert("LD_LIBRARY_PATH".into(), library_path);
+        Ok(environment)
+    }
+
+    fn native_tools(
+        &self,
+        helpers: (ArtifactRef, ArtifactRef, ArtifactRef),
+        script_inputs: &BTreeMap<String, ArtifactRef>,
+        script_environment: &BTreeMap<String, crate::source_built_recipe::RecipeWord>,
+        metadata_bindings: &BTreeMap<String, ArtifactRef>,
+    ) -> Result<native::NativeRequestTools, RunError> {
+        let (helper, phase_helper, package) = helpers;
+        let prefixes = crate::source_built_native_programs::logical_prefixes(self.request)?;
+        let native = |name| self.predecessor("full-source-native-provider", name);
+        let inputs = self.native_tool_inputs(script_inputs, script_environment, metadata_bindings)?;
+        let provider_lib = "x86_64-linux-musl/lib";
+        let environment = self.native_tool_environment(&prefixes.provider, provider_lib)?;
         Ok(native::NativeRequestTools {
             native: native::NativeToolchain {
                 driver: inputs["native-gcc"].clone(),
@@ -290,7 +314,9 @@ impl Stage<'_> {
         unit: &RustUnitDerivationSummary,
         generators: &BTreeMap<String, Generator>,
     ) -> Result<(Vec<metadata::MetadataInput>, BTreeMap<String, ArtifactRef>), RunError> {
-        let mut result = Vec::new();
+        const MAX_METADATA_INPUTS: usize = 4_096;
+        let capacity = unit.consumed_host_artifacts.len().saturating_add(unit.metadata_dependencies.len());
+        let mut result = Vec::with_capacity(capacity.min(MAX_METADATA_INPUTS));
         let mut resolvers = BTreeMap::new();
         let mut selected = BTreeSet::new();
         for host in &unit.consumed_host_artifacts {
@@ -302,6 +328,9 @@ impl Stage<'_> {
             if !selected.insert((id.clone(), None)) {
                 continue;
             }
+            if result.len() >= MAX_METADATA_INPUTS || resolvers.len() >= MAX_METADATA_INPUTS {
+                return Err(error("metadata input table bound exceeded"));
+            }
             let generated =
                 generators.get(id).ok_or_else(|| error(format!("metadata precedes original generator {id}")))?;
             resolvers.insert(format!("generated-{}", generated.alias), generated.out_dir.clone());
@@ -312,6 +341,9 @@ impl Stage<'_> {
                 dependency.producer_unit_id.as_ref().ok_or_else(|| error("linked metadata has no exact producer"))?;
             if !selected.insert((id.clone(), Some(dependency.links.clone()))) {
                 continue;
+            }
+            if result.len() >= MAX_METADATA_INPUTS || resolvers.len() >= MAX_METADATA_INPUTS {
+                return Err(error("linked metadata input table bound exceeded"));
             }
             let generated = generators
                 .get(id)
@@ -371,6 +403,7 @@ struct SourceUnitPlan<'a> {
 }
 
 pub(super) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms, RunError> {
+    const MAX_AUTHORED_FILES: usize = 64;
     let mut files = BTreeMap::new();
     let mut exports = BTreeMap::new();
     let source_root = request
@@ -405,13 +438,25 @@ pub(super) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
             unit_graph: &topology.graph,
             non_claim: "inert source-only planner facts; no recipe execution, compiler correctness, fixed-point proof or release eligibility",
         };
+        if files.len() >= MAX_AUTHORED_FILES {
+            return Err(error("authored file table bound exceeded"));
+        }
         files.insert(
             format!("bootstrap/source-built/{id}.unit-plan.json"),
             serde_json::to_string_pretty(&unit_plan).map_err(|e| error(e.to_string()))?,
         );
         lower(&mut stage, &topology)?;
+        const MAX_AUTHORED_EXPORTS: usize = 256;
         let recipe = stage.finish(&topology)?;
-        exports.extend(recipe.exports.iter().map(|(name, reference)| (format!("{id}:{name}"), reference.clone())));
+        for (name, reference) in &recipe.exports {
+            if exports.len() >= MAX_AUTHORED_EXPORTS {
+                return Err(error("authored export table bound exceeded"));
+            }
+            exports.insert(format!("{id}:{name}"), reference.clone());
+        }
+        if files.len() >= MAX_AUTHORED_FILES {
+            return Err(error("authored file table bound exceeded"));
+        }
         files.insert(
             format!("bootstrap/source-built/{id}.json"),
             serde_json::to_string_pretty(&recipe).map_err(|e| error(e.to_string()))?,
@@ -420,12 +465,468 @@ pub(super) fn author(request: &AuthoringRequest<'_>) -> Result<AuthoredPrograms,
     Ok(AuthoredPrograms { files, exports })
 }
 
+struct LowerHelpers {
+    metadata: ArtifactRef,
+    phase: ArtifactRef,
+    aws: ArtifactRef,
+    original_aws: Option<ArtifactRef>,
+}
+
+struct UnitSchedules {
+    probe: Option<rust_probes::ProbeSchedule>,
+    native: Option<native::NativeSchedule>,
+    compression: Option<compression::CompressionSchedule>,
+    aws: Option<aws::AwsSchedule>,
+}
+
+struct UnitFrameState {
+    compiler_inputs: BTreeMap<String, ArtifactRef>,
+    compiler_arguments: Vec<crate::source_built_recipe::RecipeWord>,
+    compiler_environment: BTreeMap<String, crate::source_built_recipe::RecipeWord>,
+    script_inputs: BTreeMap<String, ArtifactRef>,
+    script_environment: BTreeMap<String, crate::source_built_recipe::RecipeWord>,
+    metadata_bindings: BTreeMap<String, ArtifactRef>,
+}
+
+fn package_key_for_source(source: &UnitSource) -> &str {
+    match &source.package {
+        ArtifactRef::Source { path, .. } => std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&source.package_name),
+        _ => &source.package_name,
+    }
+}
+
+fn extract_unit_features(unit: &RustUnitDerivationSummary) -> BTreeSet<String> {
+    unit.derivation
+        .args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, argument)| {
+            let cfg = if argument == "--cfg" {
+                unit.derivation.args.get(i + 1).map(String::as_str)
+            } else {
+                argument.strip_prefix("--cfg=")
+            }?;
+            serde_json::from_str::<String>(cfg.strip_prefix("feature=")?).ok()
+        })
+        .collect()
+}
+
+fn prepare_unit_frame(
+    stage: &mut Stage<'_>,
+    index: usize,
+    unit: &RustUnitDerivationSummary,
+    source: &UnitSource,
+    metadata_args: (&ArtifactRef, &BTreeMap<String, Generator>),
+) -> Result<UnitFrameState, RunError> {
+    let (helper, generators) = metadata_args;
+    let (metadata_inputs, metadata_bindings) = stage.metadata_inputs(unit, generators)?;
+    let mut compiler_inputs = BTreeMap::new();
+    if unit.target_kind == "custom-build" {
+        compiler_inputs.insert("source-package".into(), source.package.clone());
+    }
+    let mut compiler_arguments = Vec::new();
+    let mut compiler_environment = BTreeMap::new();
+    let mut script_inputs = stage.compiler_inputs()?;
+    let host = crate::source_built_rust_programs::source_route(stage.request.source_roots)?.host_triple;
+    let mut script_environment = metadata::build_script_environment(unit, &host, input("rustc", ""))?;
+    if !metadata_inputs.is_empty() {
+        let produced = metadata::metadata_response(
+            &stage.id,
+            &format!("unit-{index:05}-metadata"),
+            helper.clone(),
+            &metadata_inputs,
+            (stage.runtime_bindings.clone(), stage.runtime_mounts()?),
+        )?;
+        stage.metadata_resolvers.insert(produced.metadata.clone(), metadata_bindings.clone());
+        compiler_inputs.extend(produced.generated_inputs.clone());
+        script_inputs.extend(produced.generated_inputs);
+        compiler_inputs.insert("metadata".into(), produced.metadata.clone());
+        script_inputs.insert("metadata".into(), produced.metadata);
+        compiler_arguments.push(prefixed("@", input("metadata", "compiler.rsp")));
+        compiler_environment.insert(metadata::COMPILE_ENVIRONMENT_VARIABLE.into(), input("metadata", "compiler.env"));
+        script_environment.insert(metadata::SCRIPT_ENVIRONMENT_VARIABLE.into(), input("metadata", "compiler.env"));
+        stage.steps.push(produced.step);
+    }
+    Ok(UnitFrameState {
+        compiler_inputs,
+        compiler_arguments,
+        compiler_environment,
+        script_inputs,
+        script_environment,
+        metadata_bindings,
+    })
+}
+
+fn select_unit_schedules(
+    stage: &Stage<'_>,
+    unit: &RustUnitDerivationSummary,
+    source: &UnitSource,
+    package_key: &str,
+    script_environment: &BTreeMap<String, crate::source_built_recipe::RecipeWord>,
+) -> Result<UnitSchedules, RunError> {
+    if unit.target_kind != "custom-build" {
+        return Ok(UnitSchedules {
+            probe: None,
+            native: None,
+            compression: None,
+            aws: None,
+        });
+    }
+    let probe = rust_probes::selected_schedule(package_key, unit, script_environment)?;
+    let target = unit.derivation.env.get("TARGET").map(String::as_str).unwrap_or(&unit.selected_triple);
+    let features = extract_unit_features(unit);
+    let native = native::selected_schedule(package_key, &features, target)?;
+    let compression = if native.is_none() {
+        compression::selected_schedule(package_key, &features, target)?
+    } else {
+        None
+    };
+    let aws = aws::selected_schedule(package_key, &features, target, &stage.source_path(&source.package)?)?;
+    Ok(UnitSchedules {
+        probe,
+        native,
+        compression,
+        aws,
+    })
+}
+
+type UnitOverlaySet = (Vec<metadata::LibraryOverlaySource>, BTreeMap<String, Vec<metadata::ScriptProcessBoundary>>);
+
+fn build_unit_overlays(
+    unit: &RustUnitDerivationSummary,
+    source: &UnitSource,
+    package_key: &str,
+    schedules: &UnitSchedules,
+) -> Result<UnitOverlaySet, RunError> {
+    let mut overlays =
+        rust_probes::library_sources(package_key, &source.package, &source.package_compiler_path)?.unwrap_or_default();
+    if package_key == "pkg-config" {
+        overlays.push(metadata::pkg_config_library_overlay(&source.package, &source.package_compiler_path)?);
+    }
+    overlays.extend(native::library_overlays(package_key, &source.package, &source.package_compiler_path)?);
+    let mut boundaries = BTreeMap::new();
+    if unit.target_kind == "custom-build" {
+        let mut original = source_overlay(source);
+        if let Some(schedule) = &schedules.probe {
+            original.replacements.extend(schedule.script_replacements.clone());
+            original.append.extend(schedule.script_append.clone());
+            boundaries.insert(source.compiler_path.clone(), schedule.boundaries.clone());
+            for (member, module_boundaries) in &schedule.module_boundaries {
+                let compiler_path = format!("{}/{member}", source.package_compiler_path);
+                let module_source = match &source.package {
+                    ArtifactRef::Source { role, path } => ArtifactRef::Source {
+                        role: *role,
+                        path: format!("{path}/{member}"),
+                    },
+                    _ => return Err(error("original script module is not admitted source")),
+                };
+                overlays.push(metadata::LibraryOverlaySource {
+                    original: module_source,
+                    compiler_path: compiler_path.clone(),
+                    replacements: Vec::new(),
+                    append: Vec::new(),
+                });
+                boundaries.insert(compiler_path, module_boundaries.clone());
+            }
+        } else {
+            let script_boundaries = if schedules.aws.is_some() {
+                aws::script_boundaries()
+            } else if package_key == "cranelift-codegen" {
+                vec![metadata::ScriptProcessBoundary {
+                    receiver: "cmd".into(),
+                    kind: metadata::ScriptProcessKind::AbsentSpawn,
+                }]
+            } else {
+                native::script_boundaries(package_key)
+            };
+            boundaries.insert(source.compiler_path.clone(), script_boundaries);
+        }
+        overlays.push(original);
+    }
+    Ok((overlays, boundaries))
+}
+
+fn apply_generation_overlay(
+    stage: &mut Stage<'_>,
+    unit_info: (usize, usize, &RustUnitDerivationSummary, &mantle_rust_plan_core::ExistingUnitEffect),
+    source: (&UnitSource, &str, bool),
+    overlay_ctx: (&ArtifactRef, &BTreeMap<String, Vec<metadata::ScriptProcessBoundary>>),
+    frame: &mut UnitFrameState,
+) -> Result<(), RunError> {
+    let (index, effects_len, unit, effect) = unit_info;
+    let (unit_source, package_key, is_aws) = source;
+    let (helper, boundaries) = overlay_ctx;
+    let generation = if is_aws {
+        Some(aws::bootstrap_overlay(unit_source.original.clone(), &unit_source.compiler_path))
+    } else if unit.target_kind == "custom-build" {
+        native::generation_overlay(package_key, &unit_source.package, &unit_source.package_compiler_path)?
+    } else {
+        None
+    };
+    let Some(generation) = generation else {
+        return Ok(());
+    };
+    let generator_overlay = metadata::script_and_library_overlays(
+        &stage.id,
+        &format!("unit-{index:05}-generation-overlay"),
+        metadata::ScriptOverlaySpec {
+            executable: helper.clone(),
+            sources: &[generation],
+            entry_path: Some(&unit_source.compiler_path),
+            boundaries,
+            runtime_inputs: stage.runtime_bindings.clone(),
+            runtime_mounts: stage.runtime_mounts()?,
+        },
+    )?;
+    let mut generator_inputs = frame.compiler_inputs.clone();
+    generator_inputs.insert("source-overlay".into(), generator_overlay.tree);
+    let mut generator_environment = frame.compiler_environment.clone();
+    generator_environment.insert(metadata::SOURCE_OVERLAY_VARIABLE.into(), input("source-overlay", "overlay.frame"));
+    stage.steps.extend(generator_overlay.preparation);
+    stage.steps.push(generator_overlay.step);
+    let generator = stage.compile_unit(effects_len + index, unit, effect, super::CompileUnitExtras {
+        tree_inputs: generator_inputs,
+        arguments: frame.compiler_arguments.clone(),
+        environment: generator_environment,
+    })?;
+    let generator_key = if is_aws {
+        "aws-symbol-bootstrap"
+    } else {
+        "ring-generator"
+    };
+    frame.script_inputs.insert(generator_key.into(), generator.reference);
+    frame
+        .script_inputs
+        .insert("native-perl".into(), stage.predecessor("full-source-native-provider", "host.perl")?);
+    Ok(())
+}
+
+fn prepare_script_package(
+    stage: &Stage<'_>,
+    program: &mut SourceRecipe,
+    id: &str,
+    package_key: &str,
+    assets: (&ArtifactRef, &ArtifactRef),
+) -> Result<ArtifactRef, RunError> {
+    let (helper, source_package) = assets;
+    if package_key != "nickel-lang-parser" {
+        return Ok(source_package.clone());
+    }
+    let prepare = format!("{id}-original-package");
+    program.steps.push(RecipeStep {
+        id: prepare.clone(),
+        inputs: BTreeMap::from([
+            ("metadata-helper".into(), helper.clone()),
+            ("original-package".into(), source_package.clone()),
+        ]),
+        outputs: BTreeMap::from([
+            ("package".into(), stage.bound(ArtifactKind::Tree)),
+            ("stdout".into(), stage.bound(ArtifactKind::Text)),
+            ("stderr".into(), stage.bound(ArtifactKind::Text)),
+        ]),
+        operation: RecipeOperation::Exec {
+            command_state: None,
+            executable_input: "metadata-helper".into(),
+            arguments: vec![
+                literal("--source-package"),
+                input("original-package", ""),
+                output("package", ""),
+                input("original-package", "src/grammar.rs"),
+            ],
+            environment: BTreeMap::new(),
+            runtime_mounts: stage.runtime_mounts()?,
+            cwd_input: None,
+            cwd_output: None,
+            output_seeds: BTreeMap::new(),
+            guard: None,
+            stdin_input: None,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+            merge_stderr: false,
+            invocation_input: None,
+        },
+    });
+    Ok(stage.produced(&prepare, "package"))
+}
+
+fn lower_native_script_run(
+    stage: &Stage<'_>,
+    program: &mut SourceRecipe,
+    helpers: &mut LowerHelpers,
+    script: (&str, ArtifactRef, ArtifactRef),
+    payload: (UnitSchedules, UnitFrameState),
+) -> Result<metadata::ScriptRun, RunError> {
+    let (id, compiled_ref, script_package) = script;
+    let (schedules, mut frame) = payload;
+    frame.script_environment.insert("CC".into(), input("native-gcc", ""));
+    frame.script_environment.insert("AR".into(), input("native-ar", ""));
+    let tools = stage.native_tools(
+        (helpers.metadata.clone(), helpers.phase.clone(), script_package),
+        &frame.script_inputs,
+        &frame.script_environment,
+        &frame.metadata_bindings,
+    )?;
+    for (key, value) in &tools.native.environment {
+        frame.script_environment.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    let invocation = compression::ScheduleInvocation {
+        id,
+        script: compiled_ref,
+        environment: frame.script_environment,
+        extra_inputs: frame.script_inputs,
+        runtime_mounts: stage.runtime_mounts()?,
+    };
+    if let Some(schedule) = schedules.aws {
+        let original = match helpers.original_aws.clone() {
+            Some(original) => original,
+            None => {
+                let original = aws::append_original_source(program, stage, helpers.aws.clone())?;
+                helpers.original_aws = Some(original.clone());
+                original
+            }
+        };
+        aws::append_schedule(program, &tools, &schedule, invocation, &aws::AwsTools {
+            helper: helpers.aws.clone(),
+            original_aws: original,
+            perl: stage.predecessor("full-source-native-provider", "host.perl")?,
+            nm: stage.predecessor("full-source-native-provider", "native.nm")?,
+        })
+    } else if let Some(schedule) = schedules.native {
+        native::append_schedule(program, &tools, &schedule, invocation)
+    } else if let Some(schedule) = schedules.compression {
+        compression::append_schedule(program, &tools, &schedule, invocation)
+    } else {
+        Err(error("missing selected compression schedule"))
+    }
+}
+
+fn lower_build_script(
+    stage: &mut Stage<'_>,
+    helpers: &mut LowerHelpers,
+    unit_ctx: (usize, &RustUnitDerivationSummary, UnitSource, ArtifactRef),
+    payload: (UnitSchedules, UnitFrameState),
+    generators: &mut BTreeMap<String, Generator>,
+) -> Result<(), RunError> {
+    const MAX_GENERATORS: usize = 4_096;
+    let (index, unit, source, compiled_ref) = unit_ctx;
+    let (schedules, mut frame) = payload;
+    let id = format!("unit-{index:05}-script");
+    let package_key = package_key_for_source(&source).to_owned();
+    let mut program = stage.take_program();
+    let script_package =
+        prepare_script_package(stage, &mut program, &id, &package_key, (&helpers.metadata, &source.package))?;
+    let run = if let Some(schedule) = &schedules.probe {
+        rust_probes::append_probe_script(
+            &mut program,
+            rust_probes::ProbeScript {
+                id: &id,
+                helper: helpers.metadata.clone(),
+                compiler: stage.predecessor("full-source-rust-provider", "rustc")?,
+                script: compiled_ref,
+                package: script_package,
+                environment: frame.script_environment,
+                runtime_inputs: frame.script_inputs,
+                runtime_mounts: stage.runtime_mounts()?,
+                generated_inputs: frame.metadata_bindings,
+            },
+            schedule,
+        )?
+    } else if schedules.native.is_some() || schedules.compression.is_some() || schedules.aws.is_some() {
+        lower_native_script_run(stage, &mut program, helpers, (&id, compiled_ref, script_package), (schedules, frame))?
+    } else {
+        // The metadata leaf binds the unit's own package tree as `package`;
+        // the compiler's provider package entry is not part of that frame.
+        frame.script_inputs.remove("package");
+        metadata::original_script_run(&stage.id, &id, compiled_ref, script_package, metadata::ScriptFrame {
+            environment: frame.script_environment,
+            extra_inputs: frame.script_inputs,
+            runtime_mounts: stage.runtime_mounts()?,
+        })?
+    };
+    let generator = Generator {
+        stdout: run.stdout.clone(),
+        out_dir: run.out_dir.clone(),
+        package: source.package,
+        package_name: source.package_name,
+        alias: format!("{index:05}"),
+    };
+    program.steps.push(run.step);
+    stage.steps = program.steps;
+    stage.timeout_groups = program.timeout_groups;
+    stage
+        .semantic_roots
+        .insert(format!("build-script:{}", unit.unit_id), vec![generator.stdout.clone(), generator.out_dir.clone()]);
+    if generators.len() >= MAX_GENERATORS {
+        return Err(error("build-script generator table bound exceeded"));
+    }
+    generators.insert(unit.unit_id.clone(), generator);
+    Ok(())
+}
+
+fn lower_unit(
+    stage: &mut Stage<'_>,
+    helpers: &mut LowerHelpers,
+    unit_ctx: (usize, usize, &RustUnitDerivationSummary, &mantle_rust_plan_core::ExistingUnitEffect),
+    generators: &mut BTreeMap<String, Generator>,
+) -> Result<(), RunError> {
+    let (index, effects_len, unit, effect) = unit_ctx;
+    let source = stage.unit_source(unit)?;
+    let package_key = package_key_for_source(&source).to_owned();
+    if unit.target_kind == "lib" && !unit.unit_id.ends_with(crate::rust_plan::HOST_DEPENDENCY_UNIT_ID_SUFFIX) {
+        stage.lib_producers.entry(unit.package_id.clone()).or_insert_with(|| unit.unit_id.clone());
+    }
+    let mut frame = prepare_unit_frame(stage, index, unit, &source, (&helpers.metadata, generators))?;
+    let schedules = select_unit_schedules(stage, unit, &source, &package_key, &frame.script_environment)?;
+    let (overlays, boundaries) = build_unit_overlays(unit, &source, &package_key, &schedules)?;
+    apply_generation_overlay(
+        stage,
+        (index, effects_len, unit, effect),
+        (&source, &package_key, schedules.aws.is_some()),
+        (&helpers.metadata, &boundaries),
+        &mut frame,
+    )?;
+    if !overlays.is_empty() {
+        let overlay = metadata::script_and_library_overlays(
+            &stage.id,
+            &format!("unit-{index:05}-source-overlay"),
+            metadata::ScriptOverlaySpec {
+                executable: helpers.metadata.clone(),
+                sources: &overlays,
+                entry_path: (unit.target_kind == "custom-build").then_some(source.compiler_path.as_str()),
+                boundaries: &boundaries,
+                runtime_inputs: stage.runtime_bindings.clone(),
+                runtime_mounts: stage.runtime_mounts()?,
+            },
+        )?;
+        frame.compiler_inputs.insert("source-overlay".into(), overlay.tree);
+        frame
+            .compiler_environment
+            .insert(metadata::SOURCE_OVERLAY_VARIABLE.into(), input("source-overlay", "overlay.frame"));
+        stage.steps.extend(overlay.preparation);
+        stage.steps.push(overlay.step);
+    }
+    let compiled = stage.compile_unit(index, unit, effect, super::CompileUnitExtras {
+        tree_inputs: std::mem::take(&mut frame.compiler_inputs),
+        arguments: std::mem::take(&mut frame.compiler_arguments),
+        environment: std::mem::take(&mut frame.compiler_environment),
+    })?;
+    if unit.target_kind == "custom-build" {
+        lower_build_script(stage, helpers, (index, unit, source, compiled.reference), (schedules, frame), generators)?;
+    }
+    Ok(())
+}
+
 fn lower(stage: &mut Stage<'_>, topology: &CargoFreeUnitTopology) -> Result<(), RunError> {
     let helper = stage.compile_helper("metadata", metadata::METADATA_HELPER_PATH)?;
     stage.metadata_helper = Some(helper.clone());
-    let phase_helper = stage.compile_helper("native-phase", "source_built_mantle_native_helper.rs")?;
-    let aws_helper = stage.compile_helper("aws-source", "aws-source-helper.rs")?;
-    let mut original_aws = None;
+    let mut helpers = LowerHelpers {
+        metadata: helper,
+        phase: stage.compile_helper("native-phase", "source_built_mantle_native_helper.rs")?,
+        aws: stage.compile_helper("aws-source", "aws-source-helper.rs")?,
+        original_aws: None,
+    };
     let mut generators = BTreeMap::new();
     let units = topology
         .graph
@@ -433,349 +934,12 @@ fn lower(stage: &mut Stage<'_>, topology: &CargoFreeUnitTopology) -> Result<(), 
         .iter()
         .map(|unit| (unit.unit_id.as_str(), unit))
         .collect::<BTreeMap<_, _>>();
+    let effects_len = topology.effects.len();
     for (index, effect) in topology.effects.iter().enumerate() {
         let unit = units
             .get(effect.unit_id.0.as_str())
             .ok_or_else(|| error("original effect has no exact derivation"))?;
-        let source = stage.unit_source(unit)?;
-        let package_key = match &source.package {
-            ArtifactRef::Source { path, .. } => std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&source.package_name),
-            _ => &source.package_name,
-        };
-        if unit.target_kind == "lib" && !unit.unit_id.ends_with(crate::rust_plan::HOST_DEPENDENCY_UNIT_ID_SUFFIX) {
-            stage.lib_producers.entry(unit.package_id.clone()).or_insert_with(|| unit.unit_id.clone());
-        }
-        let (metadata_inputs, metadata_bindings) = stage.metadata_inputs(unit, &generators)?;
-        let mut compiler_inputs = BTreeMap::new();
-        if unit.target_kind == "custom-build" {
-            compiler_inputs.insert("source-package".into(), source.package.clone());
-        }
-        let mut compiler_arguments = Vec::new();
-        let mut compiler_environment = BTreeMap::new();
-        let mut script_inputs = stage.compiler_inputs()?;
-        let host = crate::source_built_rust_programs::source_route(stage.request.source_roots)?.host_triple;
-        let mut script_environment = metadata::build_script_environment(unit, &host, input("rustc", ""))?;
-        if !metadata_inputs.is_empty() {
-            let produced = metadata::metadata_response(
-                &stage.id,
-                &format!("unit-{index:05}-metadata"),
-                helper.clone(),
-                &metadata_inputs,
-                stage.runtime_bindings.clone(),
-                stage.runtime_mounts()?,
-            )?;
-            stage.metadata_resolvers.insert(produced.metadata.clone(), metadata_bindings.clone());
-            compiler_inputs.extend(produced.generated_inputs.clone());
-            script_inputs.extend(produced.generated_inputs);
-            compiler_inputs.insert("metadata".into(), produced.metadata.clone());
-            script_inputs.insert("metadata".into(), produced.metadata);
-            compiler_arguments.push(prefixed("@", input("metadata", "compiler.rsp")));
-            compiler_environment
-                .insert(metadata::COMPILE_ENVIRONMENT_VARIABLE.into(), input("metadata", "compiler.env"));
-            script_environment.insert(metadata::SCRIPT_ENVIRONMENT_VARIABLE.into(), input("metadata", "compiler.env"));
-            stage.steps.push(produced.step);
-        }
-        let probe_schedule = if unit.target_kind == "custom-build" {
-            rust_probes::selected_schedule(package_key, unit, &script_environment)?
-        } else {
-            None
-        };
-        let target = unit.derivation.env.get("TARGET").map(String::as_str).unwrap_or(&unit.selected_triple);
-        let features = unit
-            .derivation
-            .args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, argument)| {
-                let cfg = if argument == "--cfg" {
-                    unit.derivation.args.get(i + 1).map(String::as_str)
-                } else {
-                    argument.strip_prefix("--cfg=")
-                }?;
-                serde_json::from_str::<String>(cfg.strip_prefix("feature=")?).ok()
-            })
-            .collect::<BTreeSet<_>>();
-        let native_schedule = if unit.target_kind == "custom-build" {
-            native::selected_schedule(package_key, &features, target)?
-        } else {
-            None
-        };
-        let compression_schedule = if unit.target_kind == "custom-build" && native_schedule.is_none() {
-            compression::selected_schedule(package_key, &features, target)?
-        } else {
-            None
-        };
-        let aws_schedule = if unit.target_kind == "custom-build" {
-            aws::selected_schedule(package_key, &features, target, &stage.source_path(&source.package)?)?
-        } else {
-            None
-        };
-        let mut overlays = rust_probes::library_sources(package_key, &source.package, &source.package_compiler_path)?
-            .unwrap_or_default();
-        if package_key == "pkg-config" {
-            overlays.push(metadata::pkg_config_library_overlay(&source.package, &source.package_compiler_path)?);
-        }
-        overlays.extend(native::library_overlays(package_key, &source.package, &source.package_compiler_path)?);
-        let mut boundaries = BTreeMap::new();
-        if unit.target_kind == "custom-build" {
-            let mut original = source_overlay(&source);
-            if let Some(schedule) = &probe_schedule {
-                original.replacements.extend(schedule.script_replacements.clone());
-                original.append.extend(schedule.script_append.clone());
-                boundaries.insert(source.compiler_path.clone(), schedule.boundaries.clone());
-                for (member, module_boundaries) in &schedule.module_boundaries {
-                    let compiler_path = format!("{}/{member}", source.package_compiler_path);
-                    let original = match &source.package {
-                        ArtifactRef::Source { role, path } => ArtifactRef::Source {
-                            role: *role,
-                            path: format!("{path}/{member}"),
-                        },
-                        _ => return Err(error("original script module is not admitted source")),
-                    };
-                    overlays.push(metadata::LibraryOverlaySource {
-                        original,
-                        compiler_path: compiler_path.clone(),
-                        replacements: Vec::new(),
-                        append: Vec::new(),
-                    });
-                    boundaries.insert(compiler_path, module_boundaries.clone());
-                }
-            } else {
-                boundaries.insert(
-                    source.compiler_path.clone(),
-                    if aws_schedule.is_some() {
-                        aws::script_boundaries()
-                    } else if package_key == "cranelift-codegen" {
-                        vec![metadata::ScriptProcessBoundary {
-                            receiver: "cmd".into(),
-                            kind: metadata::ScriptProcessKind::AbsentSpawn,
-                        }]
-                    } else {
-                        native::script_boundaries(package_key)
-                    },
-                );
-            }
-            overlays.push(original);
-        }
-        let generation = if unit.target_kind == "custom-build" {
-            native::generation_overlay(package_key, &source.package, &source.package_compiler_path)?
-        } else {
-            None
-        };
-        let generation = if aws_schedule.is_some() {
-            Some(aws::bootstrap_overlay(source.original.clone(), &source.compiler_path))
-        } else {
-            generation
-        };
-        if let Some(generation) = generation {
-            let generator_overlay = metadata::script_and_library_overlays(
-                &stage.id,
-                &format!("unit-{index:05}-generation-overlay"),
-                helper.clone(),
-                &[generation],
-                Some(&source.compiler_path),
-                &boundaries,
-                stage.runtime_bindings.clone(),
-                stage.runtime_mounts()?,
-            )?;
-            let mut generator_inputs = compiler_inputs.clone();
-            generator_inputs.insert("source-overlay".into(), generator_overlay.tree);
-            let mut generator_environment = compiler_environment.clone();
-            generator_environment
-                .insert(metadata::SOURCE_OVERLAY_VARIABLE.into(), input("source-overlay", "overlay.frame"));
-            stage.steps.extend(generator_overlay.preparation);
-            stage.steps.push(generator_overlay.step);
-            let generator = stage.compile_unit(
-                topology.effects.len() + index,
-                unit,
-                effect,
-                generator_inputs,
-                compiler_arguments.clone(),
-                generator_environment,
-            )?;
-            script_inputs.insert(
-                if aws_schedule.is_some() {
-                    "aws-symbol-bootstrap"
-                } else {
-                    "ring-generator"
-                }
-                .into(),
-                generator.reference,
-            );
-            script_inputs.insert("native-perl".into(), stage.predecessor("full-source-native-provider", "host.perl")?);
-        }
-        if !overlays.is_empty() {
-            let overlay = metadata::script_and_library_overlays(
-                &stage.id,
-                &format!("unit-{index:05}-source-overlay"),
-                helper.clone(),
-                &overlays,
-                (unit.target_kind == "custom-build").then_some(source.compiler_path.as_str()),
-                &boundaries,
-                stage.runtime_bindings.clone(),
-                stage.runtime_mounts()?,
-            )?;
-            compiler_inputs.insert("source-overlay".into(), overlay.tree);
-            compiler_environment
-                .insert(metadata::SOURCE_OVERLAY_VARIABLE.into(), input("source-overlay", "overlay.frame"));
-            stage.steps.extend(overlay.preparation);
-            stage.steps.push(overlay.step);
-        }
-        let compiled =
-            stage.compile_unit(index, unit, effect, compiler_inputs, compiler_arguments, compiler_environment)?;
-        if unit.target_kind != "custom-build" {
-            continue;
-        }
-        let id = format!("unit-{index:05}-script");
-        let mut program = stage.take_program();
-        let script_package = if package_key == "nickel-lang-parser" {
-            let prepare = format!("{id}-original-package");
-            program.steps.push(RecipeStep {
-                id: prepare.clone(),
-                inputs: BTreeMap::from([
-                    ("metadata-helper".into(), helper.clone()),
-                    ("original-package".into(), source.package.clone()),
-                ]),
-                outputs: BTreeMap::from([
-                    ("package".into(), stage.bound(ArtifactKind::Tree)),
-                    ("stdout".into(), stage.bound(ArtifactKind::Text)),
-                    ("stderr".into(), stage.bound(ArtifactKind::Text)),
-                ]),
-                operation: RecipeOperation::Exec {
-                    command_state: None,
-                    executable_input: "metadata-helper".into(),
-                    arguments: vec![
-                        literal("--source-package"),
-                        input("original-package", ""),
-                        output("package", ""),
-                        input("original-package", "src/grammar.rs"),
-                    ],
-                    environment: BTreeMap::new(),
-                    runtime_mounts: stage.runtime_mounts()?,
-                    cwd_input: None,
-                    cwd_output: None,
-                    output_seeds: BTreeMap::new(),
-                    guard: None,
-                    stdin_input: None,
-                    exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                    merge_stderr: false,
-                    invocation_input: None,
-                },
-            });
-            stage.produced(&prepare, "package")
-        } else {
-            source.package.clone()
-        };
-        let run = if let Some(schedule) = &probe_schedule {
-            rust_probes::append_probe_script(
-                &mut program,
-                rust_probes::ProbeScript {
-                    id: &id,
-                    helper: helper.clone(),
-                    compiler: stage.predecessor("full-source-rust-provider", "rustc")?,
-                    script: compiled.reference,
-                    package: script_package.clone(),
-                    environment: script_environment,
-                    runtime_inputs: script_inputs,
-                    runtime_mounts: stage.runtime_mounts()?,
-                    generated_inputs: metadata_bindings.clone(),
-                },
-                schedule,
-            )?
-        } else if native_schedule.is_some() || compression_schedule.is_some() || aws_schedule.is_some() {
-            script_environment.insert("CC".into(), input("native-gcc", ""));
-            script_environment.insert("AR".into(), input("native-ar", ""));
-            let tools = stage.native_tools(
-                helper.clone(),
-                phase_helper.clone(),
-                script_package.clone(),
-                &script_inputs,
-                &script_environment,
-                &metadata_bindings,
-            )?;
-            for (key, value) in &tools.native.environment {
-                script_environment.entry(key.clone()).or_insert_with(|| value.clone());
-            }
-            if let Some(schedule) = aws_schedule {
-                let original = match original_aws.clone() {
-                    Some(original) => original,
-                    None => {
-                        let original = aws::append_original_source(&mut program, stage, aws_helper.clone())?;
-                        original_aws = Some(original.clone());
-                        original
-                    }
-                };
-                aws::append_schedule(
-                    &mut program,
-                    &tools,
-                    &schedule,
-                    &id,
-                    compiled.reference,
-                    script_environment,
-                    script_inputs,
-                    stage.runtime_mounts()?,
-                    &aws::AwsTools {
-                        helper: aws_helper.clone(),
-                        original_aws: original,
-                        perl: stage.predecessor("full-source-native-provider", "host.perl")?,
-                        nm: stage.predecessor("full-source-native-provider", "native.nm")?,
-                    },
-                )?
-            } else if let Some(schedule) = native_schedule {
-                native::append_schedule(
-                    &mut program,
-                    &tools,
-                    &schedule,
-                    &id,
-                    compiled.reference,
-                    script_environment,
-                    script_inputs,
-                    stage.runtime_mounts()?,
-                )?
-            } else {
-                compression::append_schedule(
-                    &mut program,
-                    &tools,
-                    compression_schedule.as_ref().expect("selected compression schedule"),
-                    &id,
-                    compiled.reference,
-                    script_environment,
-                    script_inputs,
-                    stage.runtime_mounts()?,
-                )?
-            }
-        } else {
-            // The metadata leaf binds the unit's own package tree as `package`;
-            // the compiler's provider package entry is not part of that frame.
-            script_inputs.remove("package");
-            metadata::original_script_run(
-                &stage.id,
-                &id,
-                compiled.reference,
-                script_package,
-                script_environment,
-                script_inputs,
-                stage.runtime_mounts()?,
-            )?
-        };
-        let generator = Generator {
-            stdout: run.stdout.clone(),
-            out_dir: run.out_dir.clone(),
-            package: source.package,
-            package_name: source.package_name,
-            alias: format!("{index:05}"),
-        };
-        program.steps.push(run.step);
-        stage.steps = program.steps;
-        stage.timeout_groups = program.timeout_groups;
-        stage.semantic_roots.insert(format!("build-script:{}", unit.unit_id), vec![
-            generator.stdout.clone(),
-            generator.out_dir.clone(),
-        ]);
-        generators.insert(unit.unit_id.clone(), generator);
+        lower_unit(stage, &mut helpers, (index, effects_len, unit, effect), &mut generators)?;
     }
     Ok(())
 }

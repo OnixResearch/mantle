@@ -85,8 +85,7 @@ pub(crate) fn validate(step: &RecipeStep, s: &ControllerSpec) -> Result<(), RunE
     if step.id != s.id
         || step.inputs != expected_inputs
         || step.outputs != outputs(s)
-        || s.commands_max == 0
-        || s.commands_max > CONTROLLER_COMMANDS_MAX as usize
+        || !matches!(u32::try_from(s.commands_max), Ok(1..=CONTROLLER_COMMANDS_MAX))
     {
         return Err(error("invalid compact immutable source controller declaration"));
     }
@@ -142,6 +141,7 @@ pub(crate) fn step_templates(stage: &str, s: &ControllerSpec) -> Result<Vec<Step
     let template_id = format!("@controller-{}", s.id);
     let recipe = template_recipe(stage, s, Some(&template_id))?;
     let root = action_id(stage, &template_id);
+    const MAX_CONTROLLER_ROLES: usize = 4_096;
     let mut roles = BTreeMap::new();
     roles.insert(format!("{root}-start"), (Start, None));
     roles.insert(format!("{root}-000000-resume"), (Resume, None));
@@ -153,6 +153,9 @@ pub(crate) fn step_templates(stage: &str, s: &ControllerSpec) -> Result<Vec<Step
             ("command", Command),
             ("observation", Observation),
         ] {
+            if roles.len() >= MAX_CONTROLLER_ROLES {
+                return Err(error("source controller role table limit exceeded"));
+            }
             roles.insert(format!("{root}-000000-{}-{suffix}", slot.id), (role, Some(slot.id.clone())));
         }
     }
@@ -164,6 +167,9 @@ pub(crate) fn step_templates(stage: &str, s: &ControllerSpec) -> Result<Vec<Step
             .ok_or_else(|| error("unknown source controller template role"))?;
         let mut references = BTreeMap::new();
         for (token, (target_role, target_slot)) in &roles {
+            if references.len() >= MAX_CONTROLLER_ROLES {
+                return Err(error("source controller reference map limit exceeded"));
+            }
             let target = if *target_role == Start {
                 ActionControllerRef::PreviousOrEntry
             } else {
@@ -241,12 +247,13 @@ pub(super) fn lower(
         base: bindings,
         dynamic: BTreeMap::new(),
     };
-    let mut actions = Vec::new();
+    const MAX_CONTROLLER_ACTIONS: usize = 8_192;
+    let mut actions = Vec::with_capacity(templates.len().saturating_mul(2));
     for template in &templates {
         let lowered = lower_step(ctx, &template.step, &mut local)?;
         for mut action in lowered {
-            let sandbox = action.id.ends_with(".sandbox");
-            if sandbox {
+            let is_sandbox = action.id.ends_with(".sandbox");
+            if is_sandbox {
                 action.output_ids = vec!["sandbox-stderr".into(), "sandbox-stdout".into()];
             }
             if template.position.role == ActionControllerRole::Finish {
@@ -263,10 +270,13 @@ pub(super) fn lower(
                     .entry(id.clone())
                     .or_insert_with(|| ActionControllerRef::Static { action_id: id.clone() });
             }
+            if actions.len() >= MAX_CONTROLLER_ACTIONS {
+                return Err(error("source controller lowered action limit exceeded"));
+            }
             actions.push(ActionControllerTemplate {
                 role: template.position.role,
                 slot: template.position.slot.clone(),
-                sandbox,
+                sandbox: is_sandbox,
                 action,
                 references,
             });
@@ -276,8 +286,9 @@ pub(super) fn lower(
     // are allocated individually at their actual resolved positions by runtime.
     let producers = templates.iter().map(|template| action_id(stage, &template.step.id)).collect::<BTreeSet<_>>();
     for (reference, binding) in local.dynamic {
-        let template_output = matches!(&reference,ArtifactRef::Produced{action_id,..} if producers.contains(action_id));
-        if !template_output && bindings.insert(reference, binding).is_some() {
+        let is_template_output =
+            matches!(&reference, ArtifactRef::Produced { action_id, .. } if producers.contains(action_id));
+        if !is_template_output && bindings.insert(reference, binding).is_some() {
             return Err(error("controller source hydration overwrote an immutable binding"));
         }
     }

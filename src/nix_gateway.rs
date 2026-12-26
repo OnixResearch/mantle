@@ -83,6 +83,34 @@ pub(crate) async fn prepare_build_paths(
         .collect())
 }
 
+#[cfg(target_os = "linux")]
+fn run_private_listener_loop(
+    listener: std::os::unix::net::UnixListener,
+    socket_guard: api_host::SocketGuard,
+    worker_stop: Arc<AtomicBool>,
+    store: crunch_nix_gateway::store::VerifiedStore,
+    store_runtime: tokio::runtime::Runtime,
+) -> std::io::Result<()> {
+    let _socket_guard = socket_guard;
+    while !worker_stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Connection rejection is not a listener failure. Keep
+                // the existing bounded owner-authenticated read server.
+                if let Err(error) = crunch_nix_gateway::server::serve_connection(stream, &store, &store_runtime) {
+                    tracing::debug!(%error, "private nix gateway connection rejected");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// A caller's OS peer UID is checked by the socket transport. `nix` clients
 /// cannot carry Mantle UCAN/ticket authority on this wire, so this command is
 /// deliberately limited to verified store reads. It never acknowledges a
@@ -120,29 +148,14 @@ pub(crate) fn serve_private(
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|_| RunError::Internal("gateway-signal-unavailable".into()))?;
         let mut worker = tokio::task::spawn_blocking(move || {
-            let _socket_guard = socket_guard;
-            while !worker_stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        // Connection rejection is not a listener failure. Keep
-                        // the existing bounded owner-authenticated read server.
-                        let _ = crunch_nix_gateway::server::serve_connection(stream, &store, &store_runtime);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(())
+            run_private_listener_loop(listener, socket_guard, worker_stop, store, store_runtime)
         });
         let ended = tokio::select! {
             outcome = &mut worker => Some(outcome),
             _ = tokio::signal::ctrl_c() => None,
             _ = term.recv() => None,
         };
-        let shutdown_requested = ended.is_none();
+        let is_shutdown_requested = ended.is_none();
         stop.store(true, Ordering::Release);
         let outcome = match ended {
             Some(outcome) => outcome,
@@ -152,7 +165,7 @@ pub(crate) fn serve_private(
         outcome.map_err(|_| RunError::Internal("gateway-private-socket-unavailable".into()))?;
         Ok(mantle_application_contract::gateway_operations::GatewayOperationEvidence::Service {
             socket_inode,
-            shutdown_requested,
+            shutdown_requested: is_shutdown_requested,
             workers_started: 1,
             workers_joined: 1,
         })

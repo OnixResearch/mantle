@@ -232,16 +232,16 @@ pub(crate) fn validate_facts(facts: &AssessmentFacts) -> Result<(), String> {
 }
 
 fn inventory_blocked_reasons(facts: &AssessmentFacts) -> Vec<String> {
-    let mut reasons: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::with_capacity(MAX_REASONS);
     let seams: BTreeSet<&str> = facts.inventory.seams.iter().map(String::as_str).collect();
     for required in required_seam_names() {
-        if !seams.contains(required) {
+        if !seams.contains(required) && reasons.len() < MAX_REASONS {
             reasons.push(format!("missing inventory seam: {required}"));
         }
     }
     for seam in &facts.inventory.seams {
-        let bound = facts.inventory.bindings.iter().any(|binding| binding.starts_with(&format!("{seam}=")));
-        if !bound {
+        let is_bound = facts.inventory.bindings.iter().any(|binding| binding.starts_with(&format!("{seam}=")));
+        if !is_bound && reasons.len() < MAX_REASONS {
             reasons.push(format!("inventory seam is not bound to an identity: {seam}"));
         }
     }

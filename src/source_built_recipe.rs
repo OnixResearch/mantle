@@ -187,26 +187,46 @@ pub(crate) struct RecipeWorkspaceMount {
     pub path: String,
 }
 
+fn default_none<T>() -> Option<T> {
+    None
+}
+
+fn default_empty_vec<T>() -> Vec<T> {
+    Vec::new()
+}
+
+fn default_empty_btree_map<K, V>() -> BTreeMap<K, V> {
+    BTreeMap::new()
+}
+
+fn default_empty_string() -> String {
+    String::new()
+}
+
+fn default_false() -> bool {
+    false
+}
+
 /// A generated request selects only declared typed roots, never executable or dependency authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecipeInvocation {
     pub arguments: Vec<RecipeWord>,
     pub environment: BTreeMap<String, RecipeWord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub cwd: Option<RecipeWord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub argv0: Option<RecipeWord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub executable_path: Option<RecipeWord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default = "default_empty_btree_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub workspace_mounts: BTreeMap<String, RecipeWorkspaceMount>,
     /// Measured readonly implicit-I/O closure, not claims of individual file reads.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "default_empty_vec", skip_serializing_if = "Vec::is_empty")]
     pub readonly_input_roots: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub process_attributes: Option<RecipeProcessAttributes>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub descriptors: Option<RecipeDescriptorTable>,
 }
 
@@ -215,17 +235,17 @@ pub(crate) struct RecipeInvocation {
 pub(crate) struct RecipeTimeoutScope {
     pub id: String,
     pub seconds_max: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub monotonic_deadline_ns: Option<u64>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecipeProcessAttributes {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub file_size_bytes_max: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub umask: Option<u16>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "default_empty_vec", skip_serializing_if = "Vec::is_empty")]
     pub timeout_scopes: Vec<RecipeTimeoutScope>,
 }
 
@@ -332,7 +352,7 @@ pub(crate) struct RecipeGuard {
 pub(crate) struct RecipePhaseState {
     pub output: String,
     pub skipped_input: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default = "default_empty_string", skip_serializing_if = "String::is_empty")]
     pub skipped_path: String,
 }
 /// Executor-owned observations for an unmodified original command and workspace.
@@ -340,11 +360,11 @@ pub(crate) struct RecipePhaseState {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecipeCommandState {
     pub workspace_output: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub prior_times_input: Option<String>,
     pub times_output: String,
     pub descriptors_output: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
     pub descriptor_files_output: Option<String>,
 }
 
@@ -353,7 +373,7 @@ pub(crate) struct RecipeCommandState {
 pub(crate) enum RecipeOperation {
     Controller {
         specification: crate::source_built_stagex_programs::controller::ControllerSpec,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
         guard: Option<RecipeGuard>,
     },
     Exec {
@@ -363,19 +383,19 @@ pub(crate) enum RecipeOperation {
         #[serde(deserialize_with = "deserialize_runtime_mounts")]
         runtime_mounts: BTreeMap<String, String>,
         cwd_input: Option<String>,
-        #[serde(default)]
+        #[serde(default = "default_none")]
         cwd_output: Option<String>,
         stdin_input: Option<String>,
         /// Share stdout's open-file description with stderr, preserving actual write order.
-        #[serde(default)]
+        #[serde(default = "default_false")]
         merge_stderr: bool,
-        #[serde(default)]
+        #[serde(default = "default_none")]
         invocation_input: Option<String>,
         exit_policy: RecipeExitPolicy,
         guard: Option<RecipeGuard>,
-        #[serde(default)]
+        #[serde(default = "default_empty_btree_map")]
         output_seeds: BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
         command_state: Option<RecipeCommandState>,
     },
     WriteText {
@@ -437,7 +457,7 @@ pub(crate) struct SourceRecipe {
     pub stage_id: String,
     pub preparation: RecipePreparation,
     pub steps: Vec<RecipeStep>,
-    #[serde(default)]
+    #[serde(default = "default_empty_vec")]
     pub timeout_groups: Vec<RecipeTimeoutGroup>,
     pub roots: Vec<ArtifactRef>,
     pub exports: BTreeMap<String, ArtifactRef>,
@@ -476,7 +496,11 @@ impl ArtifactBindings for BindingOverlay<'_> {
 impl std::ops::Index<&ArtifactRef> for BindingOverlay<'_> {
     type Output = ArtifactBinding;
     fn index(&self, reference: &ArtifactRef) -> &Self::Output {
-        self.get(reference).expect("admitted artifact binding")
+        if let Some(binding) = self.dynamic.and_then(|bindings| bindings.get(reference)) {
+            binding
+        } else {
+            &self.base[reference]
+        }
     }
 }
 
@@ -503,7 +527,11 @@ impl ArtifactBindings for MutableBindingOverlay<'_> {
 impl std::ops::Index<&ArtifactRef> for MutableBindingOverlay<'_> {
     type Output = ArtifactBinding;
     fn index(&self, reference: &ArtifactRef) -> &Self::Output {
-        self.get(reference).expect("admitted template binding")
+        if let Some(binding) = self.dynamic.get(reference) {
+            binding
+        } else {
+            &self.base[reference]
+        }
     }
 }
 impl MutableArtifactBindings for MutableBindingOverlay<'_> {
@@ -623,7 +651,7 @@ pub(super) fn timeout_spans(recipe: &SourceRecipe) -> Result<Vec<(usize, usize, 
         spans.push((first, last, group.seconds_max));
     }
     spans.sort_unstable_by_key(|&(first, last, seconds)| (first, std::cmp::Reverse(last), seconds));
-    let mut enclosing = Vec::<usize>::new();
+    let mut enclosing = Vec::<usize>::with_capacity(spans.len());
     for &(first, last, _) in &spans {
         while enclosing.last().is_some_and(|end| *end < first) {
             enclosing.pop();
@@ -636,21 +664,7 @@ pub(super) fn timeout_spans(recipe: &SourceRecipe) -> Result<Vec<(usize, usize, 
     Ok(spans)
 }
 
-/// Validate the SOURCE program, without granting executable/output authority.
-/// A producer-first order is required; reachability is independently computed
-/// backwards from requested products, not copied from the resulting action list.
-pub(crate) fn validate_source_recipe(recipe: &SourceRecipe) -> Result<(), RunError> {
-    if recipe.schema != SCHEMA
-        || recipe.steps.is_empty()
-        || recipe.steps.len() > STEP_COUNT_MAX
-        || recipe.roots.is_empty()
-        || recipe.preparation.tool.trim().is_empty()
-        || recipe.preparation.provenance.trim().is_empty()
-    {
-        return Err(error("invalid schema, preparation provenance, or recipe bounds"));
-    }
-    label(&recipe.stage_id)?;
-    timeout_spans(recipe)?;
+fn validate_recipe_steps(recipe: &SourceRecipe) -> Result<BTreeMap<String, &RecipeStep>, RunError> {
     let mut producers = BTreeMap::<String, &RecipeStep>::new();
     for step in &recipe.steps {
         label(&step.id)?;
@@ -688,16 +702,16 @@ pub(crate) fn validate_source_recipe(recipe: &SourceRecipe) -> Result<(), RunErr
             return Err(error("duplicate recipe step"));
         }
     }
-    for reference in recipe.roots.iter().chain(recipe.exports.values()).chain(recipe.semantic_roots.values().flatten())
-    {
-        if let ArtifactRef::Produced { action_id, .. } = reference
-            && producers.get(action_id).is_some_and(|step| operation_guard(&step.operation).is_some())
-        {
-            return Err(error("guarded command outputs require explicit phase observation, not roots or exports"));
-        }
-    }
+    Ok(producers)
+}
+
+fn compute_reachable_steps(
+    recipe: &SourceRecipe,
+    producers: &BTreeMap<String, &RecipeStep>,
+) -> Result<BTreeSet<String>, RunError> {
     let mut reachable = BTreeSet::<String>::new();
-    let mut queue = Vec::new();
+    let mut queued = BTreeSet::<&str>::new();
+    let mut queue = Vec::with_capacity(recipe.steps.len());
     for reference in &recipe.roots {
         validate_ref(reference)?;
         let ArtifactRef::Produced { action_id, output_id } = reference else {
@@ -709,31 +723,40 @@ pub(crate) fn validate_source_recipe(recipe: &SourceRecipe) -> Result<(), RunErr
         if !producer.outputs.contains_key(output_id) {
             return Err(error("unknown root output"));
         }
-        queue.push(action_id.as_str());
+        if queued.insert(action_id.as_str()) {
+            queue.push(action_id.as_str());
+        }
     }
-    while let Some(id) = queue.pop() {
-        if reachable.insert(id.to_owned()) {
-            let producer = producers[id];
-            queue.extend(
-                producer.inputs.values().filter_map(reference_dependencies).filter(|id| producers.contains_key(*id)),
-            );
-            if let RecipeOperation::ObservePhase { phase, .. } = &producer.operation {
-                let phase_id = action_id(&recipe.stage_id, phase);
-                let (id, _) = producers.get_key_value(&phase_id).ok_or_else(|| error("unknown observed phase"))?;
-                queue.push(id.as_str());
+    for _ in 0..recipe.steps.len() {
+        let Some(id) = queue.pop() else {
+            break;
+        };
+        if !reachable.insert(id.to_owned()) {
+            continue;
+        }
+        let producer = producers[id];
+        for dep in producer.inputs.values().filter_map(reference_dependencies).filter(|id| producers.contains_key(*id))
+        {
+            if queued.insert(dep) {
+                queue.push(dep);
+            }
+        }
+        if let RecipeOperation::ObservePhase { phase, .. } = &producer.operation {
+            let phase_id = action_id(&recipe.stage_id, phase);
+            let (phase_key, _) = producers.get_key_value(&phase_id).ok_or_else(|| error("unknown observed phase"))?;
+            if queued.insert(phase_key.as_str()) {
+                queue.push(phase_key.as_str());
             }
         }
     }
-    if reachable.len() != recipe.steps.len() {
-        let mut omitted = recipe
-            .steps
-            .iter()
-            .filter(|step| !reachable.contains(&action_id(&recipe.stage_id, &step.id)))
-            .map(|step| step.id.as_str())
-            .collect::<Vec<_>>();
-        omitted.sort_unstable();
-        return Err(error(format!("unreachable or omitted command topology: {}", omitted.join(","))));
-    }
+    Ok(reachable)
+}
+
+fn validate_recipe_exports_and_semantic_roots(
+    recipe: &SourceRecipe,
+    producers: &BTreeMap<String, &RecipeStep>,
+    reachable: &BTreeSet<String>,
+) -> Result<(), RunError> {
     for refs in recipe
         .exports
         .values()
@@ -755,6 +778,44 @@ pub(crate) fn validate_source_recipe(recipe: &SourceRecipe) -> Result<(), RunErr
         }
     }
     Ok(())
+}
+
+/// Validate the SOURCE program, without granting executable/output authority.
+/// A producer-first order is required; reachability is independently computed
+/// backwards from requested products, not copied from the resulting action list.
+pub(crate) fn validate_source_recipe(recipe: &SourceRecipe) -> Result<(), RunError> {
+    if recipe.schema != SCHEMA
+        || recipe.steps.is_empty()
+        || recipe.steps.len() > STEP_COUNT_MAX
+        || recipe.roots.is_empty()
+        || recipe.preparation.tool.trim().is_empty()
+        || recipe.preparation.provenance.trim().is_empty()
+    {
+        return Err(error("invalid schema, preparation provenance, or recipe bounds"));
+    }
+    label(&recipe.stage_id)?;
+    timeout_spans(recipe)?;
+    let producers = validate_recipe_steps(recipe)?;
+    for reference in recipe.roots.iter().chain(recipe.exports.values()).chain(recipe.semantic_roots.values().flatten())
+    {
+        if let ArtifactRef::Produced { action_id, .. } = reference
+            && producers.get(action_id).is_some_and(|step| operation_guard(&step.operation).is_some())
+        {
+            return Err(error("guarded command outputs require explicit phase observation, not roots or exports"));
+        }
+    }
+    let reachable = compute_reachable_steps(recipe, &producers)?;
+    if reachable.len() != recipe.steps.len() {
+        let mut omitted = recipe
+            .steps
+            .iter()
+            .filter(|step| !reachable.contains(&action_id(&recipe.stage_id, &step.id)))
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>();
+        omitted.sort_unstable();
+        return Err(error(format!("unreachable or omitted command topology: {}", omitted.join(","))));
+    }
+    validate_recipe_exports_and_semantic_roots(recipe, &producers, &reachable)
 }
 fn input_exists(step: &RecipeStep, name: &str) -> Result<(), RunError> {
     if step.inputs.contains_key(name) {
@@ -823,15 +884,15 @@ fn validate_guarded_reference(
     let ArtifactRef::Produced { action_id, output_id } = reference else {
         return Ok(());
     };
-    let ordinary_output = !["stdout", "stderr", "exit-status"].contains(&output_id.as_str());
+    let is_ordinary_output = !["stdout", "stderr", "exit-status"].contains(&output_id.as_str());
     let producer_guard = lower_guard(producer)?;
-    let optional_failure = ordinary_output
+    let has_optional_failure = is_ordinary_output
         && matches!(&producer.operation, RecipeOperation::Exec {
             exit_policy: RecipeExitPolicy::OneOf { .. } | RecipeExitPolicy::Normal,
             ..
         })
         && producer.outputs.contains_key("exit-status");
-    if producer_guard.is_none() && !optional_failure {
+    if producer_guard.is_none() && !has_optional_failure {
         return Ok(());
     }
     let Some(guard) = lower_guard(step)? else {
@@ -883,148 +944,211 @@ fn validate_control_edges(
     }
     Ok(())
 }
-fn validate_operation(step: &RecipeStep) -> Result<(), RunError> {
+fn validate_exec_command_state(
+    step: &RecipeStep,
+    output_seeds: &BTreeMap<String, String>,
+    state: &RecipeCommandState,
+) -> Result<(), RunError> {
+    output_kind(step, &state.workspace_output, ArtifactKind::Tree)?;
+    for output in [&state.times_output, &state.descriptors_output] {
+        output_kind(step, output, ArtifactKind::Text)?;
+        if ["stdout", "stderr", "exit-status"].contains(&output.as_str()) || output_seeds.contains_key(output) {
+            return Err(error("command observations require fresh nonreserved Text outputs"));
+        }
+    }
+    if state.times_output == state.descriptors_output {
+        return Err(error("command time and descriptor observations require distinct outputs"));
+    }
+    if let Some(output) = &state.descriptor_files_output {
+        output_kind(step, output, ArtifactKind::Tree)?;
+        let is_distinct =
+            output != &state.workspace_output && output != &state.times_output && output != &state.descriptors_output;
+        if !is_distinct {
+            return Err(error("retained descriptor snapshots require their own declared Tree output"));
+        }
+    }
+    if let Some(name) = &state.prior_times_input {
+        input_exists(step, name)?;
+        if is_guard_input(step, name) || !matches!(step.inputs[name], ArtifactRef::Produced { .. }) {
+            return Err(error("prior command times require an actual Produced Text input"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_exec_runtime_mounts(step: &RecipeStep, runtime_mounts: &BTreeMap<String, String>) -> Result<(), RunError> {
+    for (destination, input) in runtime_mounts {
+        let path = destination.strip_prefix('/').ok_or_else(|| error("runtime mount is not absolute"))?;
+        relative(path, false)?;
+        input_exists(step, input)?;
+        if ["inputs", "outputs", "work", "proc", "dev", "tmp"]
+            .iter()
+            .any(|reserved| path == *reserved || path.strip_prefix(*reserved).is_some_and(|tail| tail.starts_with('/')))
+        {
+            return Err(error("runtime mount shadows a reserved sandbox namespace"));
+        }
+        if !matches!(step.inputs[input], ArtifactRef::Produced { .. }) {
+            return Err(error("runtime loader/library must have a real producer"));
+        }
+        if Path::new(destination)
+            .ancestors()
+            .skip(1)
+            .filter_map(Path::to_str)
+            .any(|parent| runtime_mounts.contains_key(parent))
+        {
+            return Err(error("runtime mount destinations duplicate or overlap an ancestor"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_exec_inputs_and_seeds(step: &RecipeStep) -> Result<(), RunError> {
+    let RecipeOperation::Exec {
+        executable_input,
+        arguments,
+        environment,
+        runtime_mounts,
+        cwd_input,
+        stdin_input,
+        invocation_input,
+        output_seeds,
+        command_state,
+        ..
+    } = &step.operation
+    else {
+        return Ok(());
+    };
+    input_exists(step, executable_input)?;
+    lower_guard(step)?;
+    if let Some(name) = invocation_input {
+        input_exists(step, name)?;
+        if !arguments.is_empty()
+            || !environment.is_empty()
+            || is_guard_input(step, name)
+            || !matches!(&step.inputs[name], ArtifactRef::Produced { output_id, .. } if output_id != "exit-status")
+            || !matches!(step.inputs[executable_input], ArtifactRef::Produced { .. })
+        {
+            return Err(error(
+                "dynamic invocation requires a genuine ordinary Produced request and empty static arguments/environment",
+            ));
+        }
+    }
+    for name in cwd_input
+        .iter()
+        .chain(stdin_input.iter())
+        .chain(runtime_mounts.values())
+        .chain(std::iter::once(executable_input))
+    {
+        if is_guard_input(step, name) {
+            return Err(error("guard status is control authority, not a command mount"));
+        }
+    }
+    for (output, name) in output_seeds {
+        input_exists(step, name)?;
+        if !step.outputs.contains_key(output)
+            || ["stdout", "stderr", "exit-status"].contains(&output.as_str())
+            || !matches!(step.inputs[name], ArtifactRef::Produced { .. })
+            || is_guard_input(step, name)
+        {
+            return Err(error("output seed must map an ordinary output to genuine Produced input"));
+        }
+    }
+    if let Some(state) = command_state {
+        validate_exec_command_state(step, output_seeds, state)?;
+    }
+    Ok(())
+}
+
+fn validate_exec_operation(step: &RecipeStep) -> Result<(), RunError> {
+    let RecipeOperation::Exec {
+        executable_input,
+        arguments,
+        environment,
+        runtime_mounts,
+        cwd_input,
+        cwd_output,
+        stdin_input,
+        exit_policy,
+        ..
+    } = &step.operation
+    else {
+        return Ok(());
+    };
+    validate_exec_inputs_and_seeds(step)?;
+    let is_seed = matches!(step.inputs.get(executable_input), Some(ArtifactRef::Source { role: SourceAuthorityRole::StagexSeed, path }) if path.is_empty());
+    if !is_seed && !matches!(step.inputs.get(executable_input), Some(ArtifactRef::Produced { .. })) {
+        return Err(error("source executable is not the exact StageX seed"));
+    }
+    exit_policy.validate()?;
+    if let Some(status) = step.outputs.get("exit-status")
+        && (status.kind != ArtifactKind::Text || status.bytes_max < 4)
+    {
+        return Err(error("actual exit-status output must be Text with at least four bytes"));
+    }
+    if matches!(exit_policy, RecipeExitPolicy::Normal) && !step.outputs.contains_key("exit-status") {
+        return Err(error("normal probe observation requires its actual exit-status output"));
+    }
+    if cwd_input.is_some() && cwd_output.is_some() {
+        return Err(error("command cwd cannot name both an input and an output"));
+    }
+    if let Some(name) = cwd_output {
+        output_kind(step, name, ArtifactKind::Tree)?;
+    }
+    for name in cwd_input.iter().chain(stdin_input.iter()) {
+        input_exists(step, name)?;
+    }
+    validate_exec_runtime_mounts(step, runtime_mounts)?;
+    let stdout = step
+        .outputs
+        .get("stdout")
+        .ok_or_else(|| error(format!("command {} must publish actual bounded stdout", step.id)))?;
+    if !matches!(stdout.kind, ArtifactKind::Text | ArtifactKind::Object | ArtifactKind::Archive) {
+        return Err(error("stdout must be a regular text/binary artifact, not a tree or executable"));
+    }
+    output_kind(step, "stderr", ArtifactKind::Text)?;
+    for word in arguments.iter().chain(environment.values()) {
+        validate_word(step, word)?;
+    }
+    for name in environment.keys() {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(error("invalid environment name"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_phase_or_tree_operation(step: &RecipeStep) -> Result<(), RunError> {
     match &step.operation {
-        RecipeOperation::Controller { specification, .. } => controller::validate(step, specification)?,
-        RecipeOperation::Exec {
-            executable_input,
-            arguments,
-            environment,
-            runtime_mounts,
-            cwd_input,
-            cwd_output,
-            stdin_input,
-            merge_stderr: _,
-            invocation_input,
-            exit_policy,
-            guard: _,
-            output_seeds,
-            command_state,
-        } => {
-            input_exists(step, executable_input)?;
-            lower_guard(step)?;
-            if let Some(name) = invocation_input {
-                input_exists(step, name)?;
-                if !arguments.is_empty()
-                    || !environment.is_empty()
-                    || is_guard_input(step, name)
-                    || !matches!(&step.inputs[name], ArtifactRef::Produced { output_id, .. } if output_id != "exit-status")
-                    || !matches!(step.inputs[executable_input], ArtifactRef::Produced { .. })
-                {
-                    return Err(error(
-                        "dynamic invocation requires a genuine ordinary Produced request and empty static arguments/environment",
-                    ));
-                }
-            }
-            for name in cwd_input
-                .iter()
-                .chain(stdin_input.iter())
-                .chain(runtime_mounts.values())
-                .chain(std::iter::once(executable_input))
-            {
-                if is_guard_input(step, name) {
-                    return Err(error("guard status is control authority, not a command mount"));
-                }
-            }
-            for (output, name) in output_seeds {
-                input_exists(step, name)?;
-                if !step.outputs.contains_key(output)
-                    || ["stdout", "stderr", "exit-status"].contains(&output.as_str())
-                    || !matches!(step.inputs[name], ArtifactRef::Produced { .. })
-                    || is_guard_input(step, name)
-                {
-                    return Err(error("output seed must map an ordinary output to genuine Produced input"));
-                }
-            }
-            if let Some(state) = command_state {
-                output_kind(step, &state.workspace_output, ArtifactKind::Tree)?;
-                for output in [&state.times_output, &state.descriptors_output] {
-                    output_kind(step, output, ArtifactKind::Text)?;
-                    if ["stdout", "stderr", "exit-status"].contains(&output.as_str())
-                        || output_seeds.contains_key(output)
-                    {
-                        return Err(error("command observations require fresh nonreserved Text outputs"));
-                    }
-                }
-                if state.times_output == state.descriptors_output {
-                    return Err(error("command time and descriptor observations require distinct outputs"));
-                }
-                if let Some(output) = &state.descriptor_files_output {
-                    output_kind(step, output, ArtifactKind::Tree)?;
-                    if output == &state.workspace_output
-                        || output == &state.times_output
-                        || output == &state.descriptors_output
-                    {
-                        return Err(error("retained descriptor snapshots require their own declared Tree output"));
-                    }
-                }
-                if let Some(name) = &state.prior_times_input {
-                    input_exists(step, name)?;
-                    if is_guard_input(step, name) || !matches!(step.inputs[name], ArtifactRef::Produced { .. }) {
-                        return Err(error("prior command times require an actual Produced Text input"));
-                    }
-                }
-            }
-            let is_seed = matches!(step.inputs.get(executable_input),Some(ArtifactRef::Source{role:SourceAuthorityRole::StagexSeed,path}) if path.is_empty());
-            if !is_seed && !matches!(step.inputs.get(executable_input), Some(ArtifactRef::Produced { .. })) {
-                return Err(error("source executable is not the exact StageX seed"));
-            }
-            exit_policy.validate()?;
-            if let Some(status) = step.outputs.get("exit-status")
-                && (status.kind != ArtifactKind::Text || status.bytes_max < 4)
-            {
-                return Err(error("actual exit-status output must be Text with at least four bytes"));
-            }
-            if matches!(exit_policy, RecipeExitPolicy::Normal) && !step.outputs.contains_key("exit-status") {
-                return Err(error("normal probe observation requires its actual exit-status output"));
-            }
-            if cwd_input.is_some() && cwd_output.is_some() {
-                return Err(error("command cwd cannot name both an input and an output"));
-            }
-            if let Some(name) = cwd_output {
-                output_kind(step, name, ArtifactKind::Tree)?;
-            }
-            for name in cwd_input.iter().chain(stdin_input.iter()) {
-                input_exists(step, name)?;
-            }
-            for (destination, input) in runtime_mounts {
-                let path = destination.strip_prefix('/').ok_or_else(|| error("runtime mount is not absolute"))?;
-                relative(path, false)?;
-                input_exists(step, input)?;
-                if ["inputs", "outputs", "work", "proc", "dev", "tmp"].iter().any(|reserved| {
-                    path == *reserved || path.strip_prefix(*reserved).is_some_and(|tail| tail.starts_with('/'))
-                }) {
-                    return Err(error("runtime mount shadows a reserved sandbox namespace"));
-                }
-                if !matches!(step.inputs[input], ArtifactRef::Produced { .. }) {
-                    return Err(error("runtime loader/library must have a real producer"));
-                }
-                if Path::new(destination)
-                    .ancestors()
-                    .skip(1)
-                    .filter_map(Path::to_str)
-                    .any(|parent| runtime_mounts.contains_key(parent))
-                {
-                    return Err(error("runtime mount destinations duplicate or overlap an ancestor"));
-                }
-            }
-            let stdout = step
-                .outputs
-                .get("stdout")
-                .ok_or_else(|| error(format!("command {} must publish actual bounded stdout", step.id)))?;
-            if !matches!(stdout.kind, ArtifactKind::Text | ArtifactKind::Object | ArtifactKind::Archive) {
-                return Err(error("stdout must be a regular text/binary artifact, not a tree or executable"));
-            }
-            output_kind(step, "stderr", ArtifactKind::Text)?;
-            for word in arguments.iter().chain(environment.values()) {
-                validate_word(step, word)?;
-            }
-            for name in environment.keys() {
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(error("invalid environment name"));
+        RecipeOperation::ObservePhase { phase, output, state } => {
+            label(phase)?;
+            output_kind(step, output, ArtifactKind::Tree)?;
+            if let Some(state) = state {
+                label(&state.output)?;
+                relative(&state.skipped_path, true)?;
+                input_exists(step, &state.skipped_input)?;
+                if !matches!(step.inputs[&state.skipped_input], ArtifactRef::Produced { .. }) {
+                    return Err(error("skipped prior state requires a genuine Produced Tree input"));
                 }
             }
         }
+        RecipeOperation::AssembleTree { output, entries } => {
+            output_kind(step, output, ArtifactKind::Tree)?;
+            // An intentionally empty tree is a real artifact: the original
+            // shell interpreter seeds `/tmp` and output roots as empty trees.
+            for (path, name) in entries {
+                relative(path, false)?;
+                input_exists(step, name)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_operation(step: &RecipeStep) -> Result<(), RunError> {
+    match &step.operation {
+        RecipeOperation::Controller { specification, .. } => controller::validate(step, specification)?,
+        RecipeOperation::Exec { .. } => validate_exec_operation(step)?,
         RecipeOperation::WriteText { output, text } => {
             output_kind(step, output, ArtifactKind::Text)?;
             validate_text(text)?;
@@ -1058,26 +1182,8 @@ fn validate_operation(step: &RecipeStep) -> Result<(), RunError> {
                 return Err(error("fetcher source output must be a tree or text artifact"));
             }
         }
-        RecipeOperation::ObservePhase { phase, output, state } => {
-            label(phase)?;
-            output_kind(step, output, ArtifactKind::Tree)?;
-            if let Some(state) = state {
-                label(&state.output)?;
-                relative(&state.skipped_path, true)?;
-                input_exists(step, &state.skipped_input)?;
-                if !matches!(step.inputs[&state.skipped_input], ArtifactRef::Produced { .. }) {
-                    return Err(error("skipped prior state requires a genuine Produced Tree input"));
-                }
-            }
-        }
-        RecipeOperation::AssembleTree { output, entries } => {
-            output_kind(step, output, ArtifactKind::Tree)?;
-            // An intentionally empty tree is a real artifact: the original
-            // shell interpreter seeds `/tmp` and output roots as empty trees.
-            for (path, name) in entries {
-                relative(path, false)?;
-                input_exists(step, name)?;
-            }
+        RecipeOperation::ObservePhase { .. } | RecipeOperation::AssembleTree { .. } => {
+            validate_phase_or_tree_operation(step)?;
         }
     }
     if !matches!(step.operation, RecipeOperation::Exec { .. } | RecipeOperation::Controller { .. })
@@ -1092,6 +1198,126 @@ fn validate_operation(step: &RecipeStep) -> Result<(), RunError> {
     }
     Ok(())
 }
+
+fn validate_word_output_or_path_part(
+    step: &RecipeStep,
+    word: &RecipeWord,
+    index: usize,
+    workspaces: Option<&BTreeMap<String, RecipeWorkspaceMount>>,
+    bytes: &mut usize,
+) -> Result<(), RunError> {
+    match &word.parts[index] {
+        WordPart::Output { name, path } => {
+            if name == "exit-status" {
+                return Err(error("actual exit-status is executor-owned, not a command output path"));
+            }
+            if let RecipeOperation::Exec {
+                command_state: Some(state),
+                ..
+            } = &step.operation
+                && (name == &state.times_output || name == &state.descriptors_output)
+            {
+                return Err(error("command state observations are executor-owned, not command output paths"));
+            }
+            if !step.outputs.contains_key(name) {
+                return Err(error("unknown word output"));
+            }
+            relative(path, true)?;
+        }
+        WordPart::Runtime { mount, path } => {
+            let RecipeOperation::Exec { runtime_mounts, .. } = &step.operation else {
+                return Err(error("runtime word requires a command"));
+            };
+            if !runtime_mounts.contains_key(mount) {
+                return Err(error("runtime word must name an exact declared mount"));
+            }
+            relative(path, true)?;
+        }
+        WordPart::Workspace { mount, path } => {
+            if !workspaces.is_some_and(|mounts| mounts.contains_key(mount)) {
+                return Err(error("workspace word must name an exact invocation workspace mount"));
+            }
+            relative(path, true)?;
+        }
+        WordPart::CwdRelative { path } => {
+            let member = path.strip_prefix("./").unwrap_or(path);
+            relative(member, false)?;
+            if word.parts.len() != 1 || workspaces.is_none() {
+                return Err(error("cwd-relative filename requires one whole operand in an authenticated invocation"));
+            }
+        }
+        WordPart::DirectorySeparator {} => {
+            let is_boundary = index + 1 == word.parts.len()
+                || matches!(word.parts.get(index + 1), Some(WordPart::Literal { text }) if text == ":" || text == ",");
+            if !is_boundary
+                || index == 0
+                || !matches!(
+                    word.parts[index - 1],
+                    WordPart::Input { .. }
+                        | WordPart::Output { .. }
+                        | WordPart::Runtime { .. }
+                        | WordPart::Workspace { .. }
+                )
+            {
+                return Err(error(
+                    "directory separator must follow a typed path and end a directory or precede exact ':' or ','",
+                ));
+            }
+            *bytes = bytes.saturating_add(1);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_word_part(
+    step: &RecipeStep,
+    word: &RecipeWord,
+    index: usize,
+    workspaces: Option<&BTreeMap<String, RecipeWorkspaceMount>>,
+    bytes: &mut usize,
+) -> Result<(), RunError> {
+    match &word.parts[index] {
+        WordPart::Literal { text } => {
+            *bytes = bytes.saturating_add(text.len());
+            // All filesystem paths are typed. This also rejects response-file
+            // paths and embedded -I/host or --sysroot=/host spellings.
+            if text.contains('/') || text.contains('\\') || text.contains('\0') {
+                return Err(error(format!("untyped filesystem path in literal command word for step {}", step.id)));
+            }
+        }
+        WordPart::LiteralData { text } => {
+            *bytes = bytes.saturating_add(text.len());
+            if text.contains('\0') {
+                return Err(error("literal data must not contain NUL"));
+            }
+        }
+        WordPart::Input { name, path } => {
+            input_exists(step, name)?;
+            if is_guard_input(step, name) {
+                return Err(error("guard status cannot be used as an ordinary command argument"));
+            }
+            relative(path, true)?;
+        }
+        WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => {
+            input_exists(step, name)?;
+            if is_guard_input(step, name)
+                || !matches!(&step.inputs[name], ArtifactRef::Produced { output_id, .. } if output_id != "exit-status")
+            {
+                return Err(error("text operand requires ordinary Produced Text, never exit-status or guard control"));
+            }
+        }
+        WordPart::Output { .. }
+        | WordPart::Runtime { .. }
+        | WordPart::Workspace { .. }
+        | WordPart::CwdRelative { .. }
+        | WordPart::DirectorySeparator {} => {
+            validate_word_output_or_path_part(step, word, index, workspaces, bytes)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_word(step: &RecipeStep, word: &RecipeWord) -> Result<(), RunError> {
     validate_word_scoped(step, word, None)
 }
@@ -1105,99 +1331,7 @@ fn validate_word_scoped(
     }
     let mut bytes = 0usize;
     for (index, part) in word.parts.iter().enumerate() {
-        match part {
-            WordPart::Literal { text } => {
-                bytes = bytes.saturating_add(text.len());
-                // All filesystem paths are typed. This also rejects response-file
-                // paths and embedded -I/host or --sysroot=/host spellings.
-                if text.contains('/') || text.contains('\\') || text.contains('\0') {
-                    return Err(error(format!("untyped filesystem path in literal command word for step {}", step.id)));
-                }
-            }
-            WordPart::LiteralData { text } => {
-                bytes = bytes.saturating_add(text.len());
-                if text.contains('\0') {
-                    return Err(error("literal data must not contain NUL"));
-                }
-            }
-            WordPart::Input { name, path } => {
-                input_exists(step, name)?;
-                if is_guard_input(step, name) {
-                    return Err(error("guard status cannot be used as an ordinary command argument"));
-                }
-                relative(path, true)?;
-            }
-            WordPart::Output { name, path } => {
-                if name == "exit-status" {
-                    return Err(error("actual exit-status is executor-owned, not a command output path"));
-                }
-                if let RecipeOperation::Exec {
-                    command_state: Some(state),
-                    ..
-                } = &step.operation
-                    && (name == &state.times_output || name == &state.descriptors_output)
-                {
-                    return Err(error("command state observations are executor-owned, not command output paths"));
-                }
-                if !step.outputs.contains_key(name) {
-                    return Err(error("unknown word output"));
-                }
-                relative(path, true)?;
-            }
-            WordPart::Runtime { mount, path } => {
-                let RecipeOperation::Exec { runtime_mounts, .. } = &step.operation else {
-                    return Err(error("runtime word requires a command"));
-                };
-                if !runtime_mounts.contains_key(mount) {
-                    return Err(error("runtime word must name an exact declared mount"));
-                }
-                relative(path, true)?;
-            }
-            WordPart::Workspace { mount, path } => {
-                if !workspaces.is_some_and(|mounts| mounts.contains_key(mount)) {
-                    return Err(error("workspace word must name an exact invocation workspace mount"));
-                }
-                relative(path, true)?;
-            }
-            WordPart::CwdRelative { path } => {
-                let member = path.strip_prefix("./").unwrap_or(path);
-                relative(member, false)?;
-                if word.parts.len() != 1 || workspaces.is_none() {
-                    return Err(error(
-                        "cwd-relative filename requires one whole operand in an authenticated invocation",
-                    ));
-                }
-            }
-            WordPart::DirectorySeparator {} => {
-                let boundary = index + 1 == word.parts.len()
-                    || matches!(word.parts.get(index + 1), Some(WordPart::Literal { text }) if text == ":" || text == ",");
-                if !boundary
-                    || index == 0
-                    || !matches!(
-                        word.parts[index - 1],
-                        WordPart::Input { .. }
-                            | WordPart::Output { .. }
-                            | WordPart::Runtime { .. }
-                            | WordPart::Workspace { .. }
-                    )
-                {
-                    return Err(error(
-                        "directory separator must follow a typed path and end a directory or precede exact ':' or ','",
-                    ));
-                }
-                bytes = bytes.saturating_add(1);
-            }
-            WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => {
-                input_exists(step, name)?;
-                if is_guard_input(step, name)
-                    || !matches!(&step.inputs[name], ArtifactRef::Produced { output_id, .. } if output_id != "exit-status")
-                {
-                    return Err(error(
-                        "text operand requires ordinary Produced Text, never exit-status or guard control",
-                    ));
-                }
-            }
-        }
+        validate_word_part(step, word, index, workspaces, &mut bytes)?;
         if let WordPart::TextSlice {
             offset_bytes,
             length_bytes,
@@ -1327,38 +1461,26 @@ pub(super) fn validate_workspace_mounts(
             return Err(error("workspace mount shadows a protected namespace"));
         }
         if let Some(prefix) = store_prefix {
-            let original_store =
+            let is_original_store =
                 destination.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/') && tail.len() > 1);
-            if destination != "/tmp" && destination != "/build" && !original_store {
+            if destination != "/tmp" && destination != "/build" && !is_original_store {
                 return Err(error("workspace destination lies outside original writable namespaces"));
             }
         }
         relative(&mapping.path, true)?;
         output_kind(step, &mapping.output, ArtifactKind::Tree)?;
-        let overlapping_workspace = destination
+        let has_overlapping_workspace = destination
             .match_indices('/')
             .skip(1)
             .any(|(index, _)| invocation.workspace_mounts.contains_key(&destination[..index]));
-        if overlapping_workspace || runtime_mounts.keys().any(|other| path_overlap(destination, other)) {
+        if has_overlapping_workspace || runtime_mounts.keys().any(|other| path_overlap(destination, other)) {
             return Err(error("workspace mounts overlap each other or a read-only runtime mount"));
         }
     }
     Ok(())
 }
 
-/// Dynamic dependency declarations are conditional promises, discharged before
-/// each active leaf: every input needs an explicit typed use or readonly catalog.
-/// Skipped leaves never decode a request or claim to consume absent inputs.
-pub(super) fn decode_invocation(
-    step: &RecipeStep,
-    bytes: &[u8],
-    bindings: &impl ArtifactBindings,
-) -> Result<RecipeInvocation, RunError> {
-    if bytes.len() as u64 > RECIPE_BYTES_MAX {
-        return Err(error("invocation request exceeds source byte bound"));
-    }
-    let invocation: RecipeInvocation =
-        serde_json::from_slice(bytes).map_err(|e| error(format!("invocation syntax: {e}")))?;
+fn verify_canonical_invocation_json(bytes: &[u8], invocation: &RecipeInvocation) -> Result<(), RunError> {
     struct Canonical<'a> {
         bytes: &'a [u8],
         position: usize,
@@ -1380,51 +1502,48 @@ pub(super) fn decode_invocation(
         }
     }
     let mut canonical = Canonical { bytes, position: 0 };
-    serde_json::to_writer(&mut canonical, &invocation).map_err(|e| error(format!("noncanonical invocation: {e}")))?;
+    serde_json::to_writer(&mut canonical, invocation).map_err(|e| error(format!("noncanonical invocation: {e}")))?;
     if canonical.position != bytes.len() {
         return Err(error("noncanonical invocation trailing bytes"));
     }
+    Ok(())
+}
+
+fn validate_invocation_process_attributes(invocation: &RecipeInvocation) -> Result<(), RunError> {
+    let Some(attributes) = &invocation.process_attributes else {
+        return Ok(());
+    };
+    if attributes.file_size_bytes_max == Some(0)
+        || attributes.umask.is_some_and(|mask| mask > 0o777)
+        || attributes.timeout_scopes.len() > 64
+    {
+        return Err(error("invalid source process attributes"));
+    }
+    let mut scopes = BTreeSet::new();
+    for scope in &attributes.timeout_scopes {
+        relative(&scope.id, false)?;
+        if scope.seconds_max == 0 || scope.monotonic_deadline_ns.is_none() || !scopes.insert(&scope.id) {
+            return Err(error("invalid, unanchored or duplicate original timeout scope"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_invocation_cwd_and_image(
+    step: &RecipeStep,
+    invocation: &RecipeInvocation,
+    bindings: &impl ArtifactBindings,
+) -> Result<(), RunError> {
     let RecipeOperation::Exec {
         executable_input,
         runtime_mounts,
         cwd_input,
         cwd_output,
-        stdin_input,
-        invocation_input: Some(request),
-        output_seeds,
-        command_state,
-        guard,
         ..
     } = &step.operation
     else {
         return Err(error("invocation decoder requires a dynamic command"));
     };
-    validate_workspace_mounts(step, &invocation, None)?;
-    if invocation
-        .arguments
-        .iter()
-        .chain(invocation.environment.values())
-        .chain(invocation.argv0.iter())
-        .any(|word| word.parts.iter().any(|part| matches!(part, WordPart::CwdRelative { .. })))
-        && invocation.cwd.is_none()
-    {
-        return Err(error("cwd-relative operand lacks an authenticated typed cwd"));
-    }
-    if let Some(attributes) = &invocation.process_attributes {
-        if attributes.file_size_bytes_max == Some(0)
-            || attributes.umask.is_some_and(|mask| mask > 0o777)
-            || attributes.timeout_scopes.len() > 64
-        {
-            return Err(error("invalid source process attributes"));
-        }
-        let mut scopes = BTreeSet::new();
-        for scope in &attributes.timeout_scopes {
-            relative(&scope.id, false)?;
-            if scope.seconds_max == 0 || scope.monotonic_deadline_ns.is_none() || !scopes.insert(&scope.id) {
-                return Err(error("invalid, unanchored or duplicate original timeout scope"));
-            }
-        }
-    }
     if let Some(cwd) = &invocation.cwd {
         if cwd_input.is_some() || cwd_output.is_some() {
             return Err(error("invocation cwd conflicts with a static cwd anchor"));
@@ -1466,6 +1585,71 @@ pub(super) fn decode_invocation(
             return Err(error("installed image root must be a readonly Produced Tree"));
         }
     }
+    Ok(())
+}
+
+fn validate_invocation_descriptors(invocation: &RecipeInvocation, has_command_state: bool) -> Result<(), RunError> {
+    let Some(table) = &invocation.descriptors else {
+        return Ok(());
+    };
+    if !has_command_state {
+        return Err(error("actual descriptor inheritance requires executor-owned descriptor observations"));
+    }
+    if table.slots.len() != 64 {
+        return Err(error("actual descriptor table must declare all 64 open or closed slots"));
+    }
+    for (index, entry) in table.slots.iter().enumerate() {
+        let Some(descriptor) = entry else {
+            continue;
+        };
+        let alias_index = usize::from(descriptor.alias);
+        if alias_index > index
+            || descriptor.offset > i64::MAX as u64
+            || descriptor.flags & !((libc::O_APPEND | libc::O_NONBLOCK) as u32) != 0
+        {
+            return Err(error("invalid actual descriptor path, flags, offset or alias"));
+        }
+        if let RecipeDescriptorTarget::File { path } = &descriptor.target {
+            if path.parts.len() != 1 {
+                return Err(error("descriptor file requires one exact typed path"));
+            }
+            match &path.parts[0] {
+                WordPart::Input { .. } | WordPart::Runtime { .. }
+                    if descriptor.access == RecipeDescriptorAccess::Read => {}
+                WordPart::Output { .. } | WordPart::Workspace { .. } => {}
+                _ => {
+                    return Err(error(
+                        "descriptor inheritance requires exact typed file authority, writable only in outputs",
+                    ));
+                }
+            }
+        }
+        if alias_index != index && table.slots[alias_index].as_ref() != Some(descriptor) {
+            return Err(error("descriptor aliases must retain an identical prior primary OFD"));
+        }
+    }
+    Ok(())
+}
+
+fn seed_invocation_used_inputs<'a>(
+    step: &'a RecipeStep,
+    invocation: &'a RecipeInvocation,
+    bindings: &impl ArtifactBindings,
+) -> Result<(BTreeSet<&'a str>, &'a BTreeMap<String, String>), RunError> {
+    let RecipeOperation::Exec {
+        executable_input,
+        runtime_mounts,
+        cwd_input,
+        stdin_input,
+        invocation_input: Some(request),
+        output_seeds,
+        command_state,
+        guard,
+        ..
+    } = &step.operation
+    else {
+        return Err(error("invocation decoder requires a dynamic command"));
+    };
     let mut used = BTreeSet::new();
     used.insert(executable_input.as_str());
     used.insert(request.as_str());
@@ -1493,50 +1677,21 @@ pub(super) fn decode_invocation(
         }
         used.insert(name.as_str());
     }
+    Ok((used, runtime_mounts))
+}
+
+fn collect_and_validate_invocation_inputs<'a>(
+    step: &'a RecipeStep,
+    invocation: &'a RecipeInvocation,
+    bindings: &impl ArtifactBindings,
+) -> Result<(), RunError> {
+    let (mut used, runtime_mounts) = seed_invocation_used_inputs(step, invocation, bindings)?;
     let descriptor_words = invocation.descriptors.iter().flat_map(|table| {
         table.slots.iter().flatten().filter_map(|descriptor| match &descriptor.target {
             RecipeDescriptorTarget::File { path } => Some(path),
             RecipeDescriptorTarget::NullDevice => None,
         })
     });
-    if let Some(table) = &invocation.descriptors {
-        if command_state.is_none() {
-            return Err(error("actual descriptor inheritance requires executor-owned descriptor observations"));
-        }
-        if table.slots.len() != 64 {
-            return Err(error("actual descriptor table must declare all 64 open or closed slots"));
-        }
-        for (index, entry) in table.slots.iter().enumerate() {
-            let Some(descriptor) = entry else {
-                continue;
-            };
-            if descriptor.alias as usize > index
-                || descriptor.offset > i64::MAX as u64
-                || descriptor.flags & !((libc::O_APPEND | libc::O_NONBLOCK) as u32) != 0
-            {
-                return Err(error("invalid actual descriptor path, flags, offset or alias"));
-            }
-            if let RecipeDescriptorTarget::File { path } = &descriptor.target {
-                if path.parts.len() != 1 {
-                    return Err(error("descriptor file requires one exact typed path"));
-                }
-                match &path.parts[0] {
-                    WordPart::Input { .. } | WordPart::Runtime { .. }
-                        if descriptor.access == RecipeDescriptorAccess::Read => {}
-                    WordPart::Output { .. } | WordPart::Workspace { .. } => {}
-                    _ => {
-                        return Err(error(
-                            "descriptor inheritance requires exact typed file authority, writable only in outputs",
-                        ));
-                    }
-                }
-            }
-            if descriptor.alias as usize != index && table.slots[descriptor.alias as usize].as_ref() != Some(descriptor)
-            {
-                return Err(error("descriptor aliases must retain an identical prior primary OFD"));
-            }
-        }
-    }
     for word in invocation
         .arguments
         .iter()
@@ -1568,7 +1723,46 @@ pub(super) fn decode_invocation(
     if step.inputs.keys().any(|name| !used.contains(name.as_str())) {
         return Err(error("dynamic invocation has an unused declared input name"));
     }
-    drop(used);
+    Ok(())
+}
+
+/// Dynamic dependency declarations are conditional promises, discharged before
+/// each active leaf: every input needs an explicit typed use or readonly catalog.
+/// Skipped leaves never decode a request or claim to consume absent inputs.
+pub(super) fn decode_invocation(
+    step: &RecipeStep,
+    bytes: &[u8],
+    bindings: &impl ArtifactBindings,
+) -> Result<RecipeInvocation, RunError> {
+    if bytes.len() as u64 > RECIPE_BYTES_MAX {
+        return Err(error("invocation request exceeds source byte bound"));
+    }
+    let invocation: RecipeInvocation =
+        serde_json::from_slice(bytes).map_err(|e| error(format!("invocation syntax: {e}")))?;
+    verify_canonical_invocation_json(bytes, &invocation)?;
+    let RecipeOperation::Exec {
+        invocation_input: Some(_),
+        command_state,
+        ..
+    } = &step.operation
+    else {
+        return Err(error("invocation decoder requires a dynamic command"));
+    };
+    validate_workspace_mounts(step, &invocation, None)?;
+    if invocation
+        .arguments
+        .iter()
+        .chain(invocation.environment.values())
+        .chain(invocation.argv0.iter())
+        .any(|word| word.parts.iter().any(|part| matches!(part, WordPart::CwdRelative { .. })))
+        && invocation.cwd.is_none()
+    {
+        return Err(error("cwd-relative operand lacks an authenticated typed cwd"));
+    }
+    validate_invocation_process_attributes(&invocation)?;
+    validate_invocation_cwd_and_image(step, &invocation, bindings)?;
+    validate_invocation_descriptors(&invocation, command_state.is_some())?;
+    collect_and_validate_invocation_inputs(step, &invocation, bindings)?;
     Ok(invocation)
 }
 
@@ -1607,25 +1801,34 @@ pub(crate) fn digest(path: &Path) -> Result<(u64, String), RunError> {
     };
     let (_, hash) =
         crate::release_tree_copy::hash_directory_tree_with_limits(path, limits).map_err(|e| error(e.to_string()))?;
-    fn size(path: &Path, count: &mut usize) -> Result<u64, RunError> {
-        let mut total = 0u64;
-        for entry in fs::read_dir(path).map_err(|e| error(e.to_string()))? {
-            *count += 1;
-            if *count > 1_000_000 {
+    const TREE_SIZE_ENTRIES_MAX: usize = 1_000_000;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(path.to_path_buf());
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for _ in 0..=(TREE_SIZE_ENTRIES_MAX + 1) {
+        let Some(current) = stack.pop() else {
+            return Ok((total, hash));
+        };
+        for entry in fs::read_dir(&current).map_err(|e| error(e.to_string()))? {
+            count += 1;
+            if count > TREE_SIZE_ENTRIES_MAX {
                 return Err(error("tree entry bound"));
             }
             let entry = entry.map_err(|e| error(e.to_string()))?;
-            let m = entry.path().symlink_metadata().map_err(|e| error(e.to_string()))?;
-            let n = if m.is_dir() {
-                size(&entry.path(), count)?
+            let entry_path = entry.path();
+            let m = entry_path.symlink_metadata().map_err(|e| error(e.to_string()))?;
+            if m.is_dir() {
+                if stack.len() >= TREE_SIZE_ENTRIES_MAX {
+                    return Err(error("tree entry bound"));
+                }
+                stack.push(entry_path);
             } else {
-                m.len()
-            };
-            total = total.checked_add(n).ok_or_else(|| error("tree size overflow"))?;
+                total = total.checked_add(m.len()).ok_or_else(|| error("tree size overflow"))?;
+            }
         }
-        Ok(total)
     }
-    Ok((size(path, &mut 0)?, hash))
+    Err(error("tree entry bound"))
 }
 fn source_digest(proof: &SourceBuiltFixedPointPlan, role: SourceAuthorityRole) -> Result<&str, RunError> {
     proof
@@ -1792,31 +1995,24 @@ pub(super) struct LowerStageContext<'a> {
     pub(super) stage_outputs: &'a [ArtifactRef],
 }
 
-fn lower_step(
+fn collect_step_action_inputs(
     ctx: &LowerStageContext<'_>,
     step: &RecipeStep,
     bindings: &mut impl MutableArtifactBindings,
-) -> Result<Vec<ActionSpec>, RunError> {
-    let LowerStageContext {
-        proof,
-        stage_id,
-        stage_inputs,
-        prior,
-        paths,
-        cache,
-        host_mantle_digest,
-        sandbox_digest,
-        source_inputs,
-        stage_outputs,
-    } = *ctx;
-    let mut adapters = Vec::new();
-    let id = action_id(stage_id, &step.id);
-    let mut inputs = source_inputs.to_vec();
-    for reference in step.inputs.values().chain(stage_outputs.iter()) {
+) -> Result<Vec<ActionInput>, RunError> {
+    let mut inputs = Vec::with_capacity(
+        ctx.source_inputs
+            .len()
+            .saturating_add(step.inputs.len())
+            .saturating_add(ctx.stage_outputs.len())
+            .saturating_add(1),
+    );
+    inputs.extend(ctx.source_inputs.iter().cloned());
+    for reference in step.inputs.values().chain(ctx.stage_outputs.iter()) {
         validate_ref(reference)?;
         let input = match reference {
             ArtifactRef::Produced { action_id, output_id } => {
-                for previous in prior {
+                for previous in ctx.prior {
                     if let Some(local) =
                         action_id.strip_prefix(&previous.recipe.stage_id).and_then(|suffix| suffix.strip_prefix('/'))
                         && previous
@@ -1838,11 +2034,11 @@ fn lower_step(
             }
             ArtifactRef::Source { role, .. } | ArtifactRef::ManifestSource { role, .. } => {
                 let authority = StageAuthorityInput::Source { role: *role };
-                if !stage_inputs.contains(&authority) {
+                if !ctx.stage_inputs.contains(&authority) {
                     return Err(error("undeclared source role in recipe"));
                 }
                 if !bindings.contains_key(reference) {
-                    let path = hydrate_reference(proof, paths.source_roots, cache, reference)?;
+                    let path = hydrate_reference(ctx.proof, ctx.paths.source_roots, ctx.cache, reference)?;
                     let kind = if path.is_dir() {
                         ArtifactKind::Tree
                     } else {
@@ -1852,7 +2048,7 @@ fn lower_step(
                         reference: reference.clone(),
                         path,
                         kind,
-                        bytes_max: proof.resource_bounds.disk_bytes_max,
+                        bytes_max: ctx.proof.resource_bounds.disk_bytes_max,
                     });
                 }
                 ActionInput::Stage { authority }
@@ -1862,9 +2058,44 @@ fn lower_step(
             inputs.push(input);
         }
     }
+    Ok(inputs)
+}
+
+fn validate_exec_runtime_mount_namespaces(
+    logical_store_prefix: &str,
+    runtime_mounts: &BTreeMap<String, String>,
+) -> Result<(), RunError> {
+    for destination in runtime_mounts.keys() {
+        let is_library = ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"]
+            .iter()
+            .any(|prefix| destination.starts_with(*prefix));
+        let is_original_store = destination
+            .strip_prefix(logical_store_prefix)
+            .is_some_and(|tail| tail.starts_with('/') && tail.len() > 1);
+        // The native bootstrap provider intentionally presents its own
+        // private tool, runtime, header, library, and busybox root
+        // namespaces; they are named here so every other destination stays
+        // rejected.
+        let is_native_bootstrap = destination == "/bin"
+            || destination.starts_with("/bin/")
+            || destination.starts_with("/__mantle_native_bootstrap");
+        if !is_library && !is_original_store && !is_native_bootstrap && destination != "/mantle-rust-runtime" {
+            return Err(error(format!(
+                "runtime mount {destination:?} lies outside library/admitted logical-store runtime namespaces"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_step_operation_bindings(
+    ctx: &LowerStageContext<'_>,
+    step: &RecipeStep,
+    bindings: &impl MutableArtifactBindings,
+) -> Result<(), RunError> {
     if let RecipeOperation::MaterializeRecord { role, .. } | RecipeOperation::MaterializeFetcher { role, .. } =
         &step.operation
-        && !stage_inputs.contains(&StageAuthorityInput::Source { role: *role })
+        && !ctx.stage_inputs.contains(&StageAuthorityInput::Source { role: *role })
     {
         return Err(error("source record materialization uses undeclared role"));
     }
@@ -1874,7 +2105,7 @@ fn lower_step(
         output,
     } = &step.operation
     {
-        let record = authenticated_fetcher_record(proof, paths.source_roots, *role, record_identity)?;
+        let record = authenticated_fetcher_record(ctx.proof, ctx.paths.source_roots, *role, record_identity)?;
         output_kind(step, output, fetcher_output_kind(&record)?)?;
     }
     if let RecipeOperation::Exec {
@@ -1882,30 +2113,12 @@ fn lower_step(
         environment,
         invocation_input,
         runtime_mounts,
+        output_seeds,
         command_state,
         ..
     } = &step.operation
     {
-        for destination in runtime_mounts.keys() {
-            let library = ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"]
-                .iter()
-                .any(|prefix| destination.starts_with(*prefix));
-            let original_store = destination
-                .strip_prefix(proof.logical_store_prefix.as_str())
-                .is_some_and(|tail| tail.starts_with('/') && tail.len() > 1);
-            // The native bootstrap provider intentionally presents its own
-            // private tool, runtime, header, library, and busybox root
-            // namespaces; they are named here so every other destination stays
-            // rejected.
-            let native_bootstrap = destination == "/bin"
-                || destination.starts_with("/bin/")
-                || destination.starts_with("/__mantle_native_bootstrap");
-            if !library && !original_store && !native_bootstrap && destination != "/mantle-rust-runtime" {
-                return Err(error(format!(
-                    "runtime mount {destination:?} lies outside library/admitted logical-store runtime namespaces"
-                )));
-            }
-        }
+        validate_exec_runtime_mount_namespaces(ctx.proof.logical_store_prefix.as_str(), runtime_mounts)?;
         if let Some(name) = invocation_input
             && bindings[&step.inputs[name]].kind != ArtifactKind::Text
         {
@@ -1919,31 +2132,6 @@ fn lower_step(
         for word in arguments.iter().chain(environment.values()) {
             validate_word_binding(step, word, bindings)?;
         }
-    }
-    let executable = match &step.operation {
-        RecipeOperation::Exec { executable_input, .. } => match &step.inputs[executable_input] {
-            ArtifactRef::Produced { action_id, output_id } => {
-                if bindings[&step.inputs[executable_input]].kind != ArtifactKind::Executable {
-                    return Err(error("executable must be an exact individually produced executable artifact"));
-                }
-                ActionExecutable::Produced {
-                    action_id: action_id.clone(),
-                    output_id: output_id.clone(),
-                }
-            }
-            ArtifactRef::Source {
-                role: SourceAuthorityRole::StagexSeed,
-                path,
-            } if path.is_empty() && stage_id == "stagex-transition" => ActionExecutable::Fixed {
-                digest_blake3: source_digest(proof, SourceAuthorityRole::StagexSeed)?.to_string(),
-            },
-            _ => return Err(error("imported executable authority")),
-        },
-        _ => ActionExecutable::Fixed {
-            digest_blake3: host_mantle_digest.to_string(),
-        },
-    };
-    if let RecipeOperation::Exec { output_seeds, .. } = &step.operation {
         for (output, input) in output_seeds {
             if bindings[&step.inputs[input]].kind != step.outputs[output].kind
                 || bindings[&step.inputs[input]].bytes_max > step.outputs[output].bytes_max
@@ -1952,16 +2140,75 @@ fn lower_step(
             }
         }
     }
-    if let RecipeOperation::ObservePhase { phase, state, .. } = &step.operation {
-        if let Some(state) = state
-            && bindings[&step.inputs[&state.skipped_input]].kind != ArtifactKind::Tree
-        {
-            return Err(error("phase prior state must be an exact Produced Tree"));
-        }
-        inputs.push(ActionInput::PhaseOutcome {
-            action_id: action_id(stage_id, phase),
-        });
+    Ok(())
+}
+
+fn resolve_step_executable(
+    ctx: &LowerStageContext<'_>,
+    step: &RecipeStep,
+    bindings: &impl MutableArtifactBindings,
+) -> Result<ActionExecutable, RunError> {
+    match &step.operation {
+        RecipeOperation::Exec { executable_input, .. } => match &step.inputs[executable_input] {
+            ArtifactRef::Produced { action_id, output_id } => {
+                if bindings[&step.inputs[executable_input]].kind != ArtifactKind::Executable {
+                    return Err(error("executable must be an exact individually produced executable artifact"));
+                }
+                Ok(ActionExecutable::Produced {
+                    action_id: action_id.clone(),
+                    output_id: output_id.clone(),
+                })
+            }
+            ArtifactRef::Source {
+                role: SourceAuthorityRole::StagexSeed,
+                path,
+            } if path.is_empty() && ctx.stage_id == "stagex-transition" => Ok(ActionExecutable::Fixed {
+                digest_blake3: source_digest(ctx.proof, SourceAuthorityRole::StagexSeed)?.to_string(),
+            }),
+            _ => Err(error("imported executable authority")),
+        },
+        _ => Ok(ActionExecutable::Fixed {
+            digest_blake3: ctx.host_mantle_digest.to_string(),
+        }),
     }
+}
+
+fn build_sandbox_action_spec(
+    action: &ActionSpec,
+    inputs: &[ActionInput],
+    step_id: &str,
+    sandbox_digest: &str,
+) -> ActionSpec {
+    let mut sandbox = action.clone();
+    sandbox.id = format!("{}.sandbox", action.id);
+    sandbox.accepted_exit_codes.clear();
+    sandbox.executable = ActionExecutable::Fixed {
+        digest_blake3: sandbox_digest.to_string(),
+    };
+    sandbox.producer_actions = inputs
+        .iter()
+        .filter_map(|i| {
+            if let ActionInput::Produced { action_id, .. } = i {
+                Some(action_id.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    sandbox.output_ids = vec![format!("sandbox-{step_id}-stderr"), format!("sandbox-{step_id}-stdout")];
+    sandbox.output_ids.sort();
+    sandbox
+}
+
+fn build_step_actions(
+    ctx: &LowerStageContext<'_>,
+    step: &RecipeStep,
+    inputs: Vec<ActionInput>,
+    executable: ActionExecutable,
+) -> Result<Vec<ActionSpec>, RunError> {
+    let id = action_id(ctx.stage_id, &step.id);
     let mut producers = BTreeSet::new();
     for input in &inputs {
         if let ActionInput::Produced { action_id, .. } | ActionInput::PhaseOutcome { action_id } = input {
@@ -1973,8 +2220,8 @@ fn lower_step(
     }
     let outputs = step.outputs.keys().cloned().collect::<Vec<_>>();
     let action = ActionSpec {
-        id: id.clone(),
-        stage_id: stage_id.to_string(),
+        id,
+        stage_id: ctx.stage_id.to_string(),
         producer_actions: producers.into_iter().collect(),
         executable,
         guard: lower_guard(step)?,
@@ -1999,38 +2246,38 @@ fn lower_step(
         protected_events_max: u32::from(matches!(step.operation, RecipeOperation::Exec { .. })),
         build_events_min: 1,
         build_events_max: 1,
-        elapsed_seconds_max: proof.resource_bounds.elapsed_seconds_max,
-        disk_bytes_max: proof.resource_bounds.disk_bytes_max,
+        elapsed_seconds_max: ctx.proof.resource_bounds.elapsed_seconds_max,
+        disk_bytes_max: ctx.proof.resource_bounds.disk_bytes_max,
         local_only: true,
     };
+    let mut adapters = Vec::with_capacity(2);
     if matches!(step.operation, RecipeOperation::Exec { .. }) {
-        let sandbox_id = format!("{id}.sandbox");
-        let mut sandbox = action.clone();
-        sandbox.id = sandbox_id.clone();
-        sandbox.accepted_exit_codes.clear();
-        sandbox.executable = ActionExecutable::Fixed {
-            digest_blake3: sandbox_digest.to_string(),
-        };
-        sandbox.producer_actions = inputs
-            .iter()
-            .filter_map(|i| {
-                if let ActionInput::Produced { action_id, .. } = i {
-                    Some(action_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        sandbox.output_ids = vec![
-            format!("sandbox-{}-stderr", step.id),
-            format!("sandbox-{}-stdout", step.id),
-        ];
-        sandbox.output_ids.sort();
-        adapters.push(sandbox);
+        adapters.push(build_sandbox_action_spec(&action, &inputs, &step.id, ctx.sandbox_digest));
     }
     adapters.push(action);
+    Ok(adapters)
+}
+
+fn lower_step(
+    ctx: &LowerStageContext<'_>,
+    step: &RecipeStep,
+    bindings: &mut impl MutableArtifactBindings,
+) -> Result<Vec<ActionSpec>, RunError> {
+    let mut inputs = collect_step_action_inputs(ctx, step, bindings)?;
+    validate_step_operation_bindings(ctx, step, bindings)?;
+    let executable = resolve_step_executable(ctx, step, bindings)?;
+    if let RecipeOperation::ObservePhase { phase, state, .. } = &step.operation {
+        if let Some(state) = state
+            && bindings[&step.inputs[&state.skipped_input]].kind != ArtifactKind::Tree
+        {
+            return Err(error("phase prior state must be an exact Produced Tree"));
+        }
+        inputs.push(ActionInput::PhaseOutcome {
+            action_id: action_id(ctx.stage_id, phase),
+        });
+    }
+    let adapters = build_step_actions(ctx, step, inputs, executable)?;
+    let id = action_id(ctx.stage_id, &step.id);
     for (output_id, output) in &step.outputs {
         let reference = ArtifactRef::Produced {
             action_id: id.clone(),
@@ -2038,7 +2285,7 @@ fn lower_step(
         };
         let binding = ArtifactBinding {
             reference: reference.clone(),
-            path: paths.runtime_root.join(&step.id).join("outputs").join(output_id),
+            path: ctx.paths.runtime_root.join(&step.id).join("outputs").join(output_id),
             kind: output.kind,
             bytes_max: output.bytes_max,
         };
@@ -2049,25 +2296,14 @@ fn lower_step(
     Ok(adapters)
 }
 
-pub(crate) fn prepare_from_reference(
+fn load_and_validate_stage_recipe(
     proof: &SourceBuiltFixedPointPlan,
     stage_id: &str,
     recipe_source: &ArtifactRef,
     paths: &RecipePaths<'_>,
-    prior: &[&PreparedRecipe],
-    host_mantle_digest: &str,
-) -> Result<PreparedRecipe, RunError> {
-    crate::source_built_fixed_point::validate_source_built_fixed_point_plan(proof).map_err(|e| error(e.to_string()))?;
-    let stage = proof.stages.iter().find(|s| s.stage_id == stage_id).ok_or_else(|| error("unknown recipe stage"))?;
-    let recipe_role = match recipe_source {
-        ArtifactRef::Source { role, .. } | ArtifactRef::ManifestSource { role, .. } => *role,
-        _ => return Err(error("recipe program cannot be a generated or externally supplied plan")),
-    };
-    if !stage.inputs.contains(&StageAuthorityInput::Source { role: recipe_role }) {
-        return Err(error(format!("recipe source role {recipe_role:?} is not admitted to stage {stage_id}")));
-    }
-    let cache = tempfile::tempdir().map_err(|e| error(e.to_string()))?;
-    let path = hydrate_reference(proof, paths.source_roots, cache.path(), recipe_source)?;
+    cache_dir: &Path,
+) -> Result<SourceRecipe, RunError> {
+    let path = hydrate_reference(proof, paths.source_roots, cache_dir, recipe_source)?;
     let metadata = fs::symlink_metadata(&path).map_err(|e| error(e.to_string()))?;
     if !metadata.is_file() || metadata.len() > RECIPE_SOURCE_BYTES_MAX {
         let kind = if metadata.file_type().is_dir() {
@@ -2098,15 +2334,14 @@ pub(crate) fn prepare_from_reference(
     if recipe.stage_id != stage_id {
         return Err(error("cross-stage source recipe"));
     }
-    if host_mantle_digest.len() != 64
-        || !host_mantle_digest.bytes().all(|b| b.is_ascii_digit() || b"abcdef".contains(&b))
-    {
-        return Err(error("invalid host Mantle identity"));
-    }
-    if !paths.runtime_root.is_absolute() || !paths.sandbox_binary.is_absolute() {
-        return Err(error("runtime and reviewed sandbox paths must be absolute"));
-    }
-    let sandbox_digest = digest(paths.sandbox_binary)?.1;
+    Ok(recipe)
+}
+
+fn collect_prior_bindings(
+    proof: &SourceBuiltFixedPointPlan,
+    prior: &[&PreparedRecipe],
+) -> Result<BTreeMap<ArtifactRef, ArtifactBinding>, RunError> {
+    let binding_limit: usize = prior.iter().map(|previous| previous.bindings.len()).sum();
     let mut bindings = BTreeMap::<ArtifactRef, ArtifactBinding>::new();
     for previous in prior {
         if previous.proof.plan_digest_blake3 != proof.plan_digest_blake3 {
@@ -2119,52 +2354,37 @@ pub(crate) fn prepare_from_reference(
                         return Err(error("conflicting prior producer output binding"));
                     }
                 } else {
+                    if bindings.len() >= binding_limit {
+                        return Err(error("prior producer output bindings exceed capacity"));
+                    }
                     bindings.insert(reference.clone(), binding.clone());
                 }
             }
         }
     }
-    let mut adapters = Vec::new();
-    let mut source_inputs = Vec::new();
-    for authority in &stage.inputs {
-        if !matches!(authority, StageAuthorityInput::Output { .. }) {
-            source_inputs.push(ActionInput::Stage { authority: *authority });
-        }
-    }
-    // Every declared prior stage-output edge is consumed as a real produced
-    // identity, in addition to exact executable/data producer identities.
-    let mut stage_outputs = Vec::new();
-    for authority in &stage.inputs {
-        if let StageAuthorityInput::Output { role } = authority {
-            stage_outputs.push(prior_stage_output(proof, prior, *role)?);
-        }
-    }
+    Ok(bindings)
+}
+
+fn lower_stage_recipe_steps(
+    stage_ctx: &LowerStageContext<'_>,
+    recipe: &SourceRecipe,
+    bindings: &mut BTreeMap<ArtifactRef, ArtifactBinding>,
+) -> Result<StageActionAdapter, RunError> {
+    let mut adapters = Vec::with_capacity(recipe.steps.len().saturating_mul(2));
+    let mut controllers = Vec::with_capacity(recipe.steps.len());
     let mut reachable_ids = BTreeSet::new();
-    let stage_ctx = LowerStageContext {
-        proof,
-        stage_id,
-        stage_inputs: &stage.inputs,
-        prior,
-        paths,
-        cache: cache.path(),
-        host_mantle_digest,
-        sandbox_digest: &sandbox_digest,
-        source_inputs: &source_inputs,
-        stage_outputs: &stage_outputs,
-    };
-    let mut controllers = Vec::new();
     for step in &recipe.steps {
         if let RecipeOperation::Controller { specification, .. } = &step.operation {
-            let mut controller = controller::lower(&stage_ctx, specification, &mut bindings)?;
+            let mut controller = controller::lower(stage_ctx, specification, bindings)?;
             controller.guard = lower_guard(step)?;
             for (output_id, output) in &step.outputs {
                 let reference = ArtifactRef::Produced {
-                    action_id: action_id(stage_id, &step.id),
+                    action_id: action_id(stage_ctx.stage_id, &step.id),
                     output_id: output_id.clone(),
                 };
                 let binding = ArtifactBinding {
                     reference: reference.clone(),
-                    path: paths.runtime_root.join(&step.id).join("outputs").join(output_id),
+                    path: stage_ctx.paths.runtime_root.join(&step.id).join("outputs").join(output_id),
                     kind: output.kind,
                     bytes_max: output.bytes_max,
                 };
@@ -2175,7 +2395,7 @@ pub(crate) fn prepare_from_reference(
             controllers.push(controller);
             continue;
         }
-        let lowered = lower_step(&stage_ctx, step, &mut bindings)?;
+        let lowered = lower_step(stage_ctx, step, bindings)?;
         reachable_ids.extend(lowered.iter().map(|action| action.id.clone()));
         adapters.extend(lowered);
     }
@@ -2190,20 +2410,80 @@ pub(crate) fn prepare_from_reference(
     // Validate checked potential arithmetic without charging conditional turns
     // against the actual event ceiling. The shared recorder caps emitted events.
     for controller in &controllers {
-        crate::source_built_fixed_point_action_trust::validate_controller_shape(controller, stage_id).map_err(error)?;
+        crate::source_built_fixed_point_action_trust::validate_controller_shape(controller, stage_ctx.stage_id)
+            .map_err(error)?;
     }
-    if count > proof.resource_bounds.protected_exec_events_max {
+    if count > stage_ctx.proof.resource_bounds.protected_exec_events_max {
         return Err(error("recipe exceeds proof event bound"));
     }
+    Ok(StageActionAdapter {
+        stage_id: stage_ctx.stage_id.to_string(),
+        reachable_action_ids: reachable_ids.into_iter().collect(),
+        actions: adapters,
+        controllers,
+    })
+}
+
+pub(crate) fn prepare_from_reference(
+    proof: &SourceBuiltFixedPointPlan,
+    stage_ref: (&str, &ArtifactRef),
+    paths: &RecipePaths<'_>,
+    prior: &[&PreparedRecipe],
+    host_mantle_digest: &str,
+) -> Result<PreparedRecipe, RunError> {
+    let (stage_id, recipe_source) = stage_ref;
+    crate::source_built_fixed_point::validate_source_built_fixed_point_plan(proof).map_err(|e| error(e.to_string()))?;
+    let stage = proof.stages.iter().find(|s| s.stage_id == stage_id).ok_or_else(|| error("unknown recipe stage"))?;
+    let recipe_role = match recipe_source {
+        ArtifactRef::Source { role, .. } | ArtifactRef::ManifestSource { role, .. } => *role,
+        _ => return Err(error("recipe program cannot be a generated or externally supplied plan")),
+    };
+    if !stage.inputs.contains(&StageAuthorityInput::Source { role: recipe_role }) {
+        return Err(error(format!("recipe source role {recipe_role:?} is not admitted to stage {stage_id}")));
+    }
+    let cache = tempfile::tempdir().map_err(|e| error(e.to_string()))?;
+    let recipe = load_and_validate_stage_recipe(proof, stage_id, recipe_source, paths, cache.path())?;
+    if host_mantle_digest.len() != 64
+        || !host_mantle_digest.bytes().all(|b| b.is_ascii_digit() || b"abcdef".contains(&b))
+    {
+        return Err(error("invalid host Mantle identity"));
+    }
+    if !paths.runtime_root.is_absolute() || !paths.sandbox_binary.is_absolute() {
+        return Err(error("runtime and reviewed sandbox paths must be absolute"));
+    }
+    let sandbox_digest = digest(paths.sandbox_binary)?.1;
+    let mut bindings = collect_prior_bindings(proof, prior)?;
+    let mut source_inputs = Vec::with_capacity(stage.inputs.len());
+    for authority in &stage.inputs {
+        if !matches!(authority, StageAuthorityInput::Output { .. }) {
+            source_inputs.push(ActionInput::Stage { authority: *authority });
+        }
+    }
+    // Every declared prior stage-output edge is consumed as a real produced
+    // identity, in addition to exact executable/data producer identities.
+    let mut stage_outputs = Vec::with_capacity(stage.inputs.len());
+    for authority in &stage.inputs {
+        if let StageAuthorityInput::Output { role } = authority {
+            stage_outputs.push(prior_stage_output(proof, prior, *role)?);
+        }
+    }
+    let stage_ctx = LowerStageContext {
+        proof,
+        stage_id,
+        stage_inputs: &stage.inputs,
+        prior,
+        paths,
+        cache: cache.path(),
+        host_mantle_digest,
+        sandbox_digest: &sandbox_digest,
+        source_inputs: &source_inputs,
+        stage_outputs: &stage_outputs,
+    };
+    let adapter = lower_stage_recipe_steps(&stage_ctx, &recipe, &mut bindings)?;
     Ok(PreparedRecipe {
         proof: proof.clone(),
         recipe,
-        adapter: StageActionAdapter {
-            stage_id: stage_id.to_string(),
-            reachable_action_ids: reachable_ids.into_iter().collect(),
-            actions: adapters,
-            controllers,
-        },
+        adapter,
         sources: paths.source_roots.clone(),
         bindings,
         runtime_root: paths.runtime_root.to_path_buf(),
@@ -2421,11 +2701,10 @@ mod tests {
         let sandbox = fs::canonicalize(env!("SNIX_BUILD_SANDBOX_SHELL")).unwrap();
         prepare_from_reference(
             proof,
-            stage,
-            &ArtifactRef::Source {
+            (stage, &ArtifactRef::Source {
                 role,
                 path: String::new(),
-            },
+            }),
             &RecipePaths {
                 source_roots: sources,
                 runtime_root: runtime,

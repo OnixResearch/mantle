@@ -16,6 +16,138 @@ fn data(text: &str) -> RecipeWord {
         parts: vec![WordPart::LiteralData { text: text.into() }],
     }
 }
+#[derive(Clone, Copy)]
+enum GroupKind {
+    Standard,
+    Compiler,
+    Tools,
+}
+
+impl GroupKind {
+    fn from_group(group: &str) -> Self {
+        if group.starts_with("std-") {
+            Self::Standard
+        } else if group == "compiler" {
+            Self::Compiler
+        } else {
+            Self::Tools
+        }
+    }
+}
+
+fn load_rust_profile(sources: &resolve::Sources) -> Result<toml::Value, RunError> {
+    let mut selected = sources
+        .policy
+        .iter()
+        .filter(|(path, _)| path.starts_with("src/bootstrap/defaults/") && path.ends_with(".compiler.toml"));
+    let (path, text) = selected.next().ok_or_else(|| error("authenticated archive lacks original compiler profile"))?;
+    if selected.next().is_some() {
+        return Err(error("ambiguous original compiler profile"));
+    }
+    let profile = text
+        .parse::<toml::Value>()
+        .map_err(|reason| error(format!("original compiler profile {path}: {reason}")))?;
+    profile.get("rust").cloned().ok_or_else(|| error("original compiler profile lacks rust table"))
+}
+
+fn profile_bool(rust: &toml::Value, key: &str) -> Result<Option<bool>, RunError> {
+    match rust.get(key) {
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| error(format!("non-boolean original compiler option {key}"))),
+        None => Ok(None),
+    }
+}
+
+fn debug_profile_arguments(rust: &toml::Value, kind: GroupKind) -> Result<(Vec<RecipeWord>, String), RunError> {
+    let is_debug_global = profile_bool(rust, "debug")?.unwrap_or(false);
+    let assertions_key = match kind {
+        GroupKind::Standard => "debug-assertions-std",
+        GroupKind::Compiler => "debug-assertions",
+        GroupKind::Tools => "debug-assertions-tools",
+    };
+    let has_assertions_fallback = profile_bool(rust, "debug-assertions")?.unwrap_or(is_debug_global);
+    let has_debug_assertions = profile_bool(rust, assertions_key)?.unwrap_or(has_assertions_fallback);
+    let overflow_key = match kind {
+        GroupKind::Standard => "overflow-checks-std",
+        GroupKind::Compiler | GroupKind::Tools => "overflow-checks",
+    };
+    let has_overflow_fallback = profile_bool(rust, "overflow-checks")?.unwrap_or(is_debug_global);
+    let has_overflow_checks = profile_bool(rust, overflow_key)?.unwrap_or(has_overflow_fallback);
+    let debuginfo_key = match kind {
+        GroupKind::Standard => "debuginfo-level-std",
+        GroupKind::Compiler => "debuginfo-level-rustc",
+        GroupKind::Tools => "debuginfo-level-tools",
+    };
+    let debug_level = match rust.get(debuginfo_key).or_else(|| rust.get("debuginfo-level")) {
+        Some(toml::Value::String(value)) => value.clone(),
+        Some(toml::Value::Integer(value)) if (0..=2).contains(value) => value.to_string(),
+        None => (if is_debug_global { "1" } else { "0" }).into(),
+        _ => return Err(error("unclassified original debuginfo profile")),
+    };
+    let arguments = vec![
+        lit(format!("-Cdebug-assertions={}", if has_debug_assertions { "on" } else { "off" })),
+        lit(format!("-Coverflow-checks={}", if has_overflow_checks { "on" } else { "off" })),
+        lit(format!("-Cdebuginfo={debug_level}")),
+    ];
+    Ok((arguments, debug_level))
+}
+
+fn append_profile_options(
+    sources: &resolve::Sources,
+    rust: &toml::Value,
+    kind: GroupKind,
+    arguments: &mut Vec<RecipeWord>,
+) -> Result<(), RunError> {
+    if profile_bool(rust, "frame-pointers")?.unwrap_or(false) {
+        arguments.push(lit("-Cforce-frame-pointers=true"));
+    }
+    if profile_bool(rust, "rpath")?.unwrap_or(true) {
+        arguments.extend([
+            lit("-Clink-args=-Wl,-z,origin"),
+            data("-Clink-args=-Wl,-rpath,$ORIGIN/../lib"),
+        ]);
+    }
+    match kind {
+        GroupKind::Standard => {
+            arguments.push(lit("-Cprefer-dynamic"));
+            arguments.push(lit("-Zinline-mir"));
+        }
+        GroupKind::Compiler => {
+            let algorithm = sources
+                .policy
+                .values()
+                .find(|text| text.contains("fn link_std_into_rustc_driver("))
+                .ok_or_else(|| error("original bootstrap lacks std-into-driver decision"))?;
+            if !algorithm.contains("!target.triple.ends_with(\"-windows-gnu\")") {
+                return Err(error("unclassified original std-into-driver algorithm"));
+            }
+            // The authenticated musl host does not end in -windows-gnu: std is
+            // linked into the driver, so bootstrap does not prefer dynamic here.
+        }
+        GroupKind::Tools => {}
+    }
+    let codegen_key = match kind {
+        GroupKind::Standard => "codegen-units-std",
+        GroupKind::Compiler | GroupKind::Tools => "codegen-units",
+    };
+    if let Some(units) = rust.get(codegen_key).or_else(|| rust.get("codegen-units")) {
+        let units = units
+            .as_integer()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| error("original codegen unit option is not a positive integer"))?;
+        arguments.push(lit(format!("-Ccodegen-units={units}")));
+    }
+    if let Some(lto) = rust.get("lto") {
+        match lto.as_str() {
+            Some("off") => arguments.push(lit("-Clto=off")),
+            _ => return Err(error("selected original compiler profile changed LTO policy")),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn select(
     sources: &resolve::Sources,
     version: &str,
@@ -34,108 +166,14 @@ pub(super) fn select(
             debug: false,
         });
     }
-    let mut selected = sources
-        .policy
-        .iter()
-        .filter(|(path, _)| path.starts_with("src/bootstrap/defaults/") && path.ends_with(".compiler.toml"));
-    let (path, text) = selected.next().ok_or_else(|| error("authenticated archive lacks original compiler profile"))?;
-    if selected.next().is_some() {
-        return Err(error("ambiguous original compiler profile"));
-    }
-    let profile = text
-        .parse::<toml::Value>()
-        .map_err(|reason| error(format!("original compiler profile {path}: {reason}")))?;
-    let rust = profile.get("rust").ok_or_else(|| error("original compiler profile lacks rust table"))?;
-    let boolean = |key: &str, fallback: bool| -> Result<bool, RunError> {
-        match rust.get(key) {
-            Some(value) => value.as_bool().ok_or_else(|| error(format!("non-boolean original compiler option {key}"))),
-            None => Ok(fallback),
-        }
-    };
-    let standard = group.starts_with("std-");
-    let compiler = group == "compiler";
-    let debug_global = boolean("debug", false)?;
-    let debug_assertions = boolean(
-        if standard {
-            "debug-assertions-std"
-        } else if compiler {
-            "debug-assertions"
-        } else {
-            "debug-assertions-tools"
-        },
-        boolean("debug-assertions", debug_global)?,
-    )?;
-    let overflow = boolean(
-        if standard {
-            "overflow-checks-std"
-        } else {
-            "overflow-checks"
-        },
-        boolean("overflow-checks", debug_global)?,
-    )?;
-    let key = if standard {
-        "debuginfo-level-std"
-    } else if compiler {
-        "debuginfo-level-rustc"
-    } else {
-        "debuginfo-level-tools"
-    };
-    let debug = rust.get(key).or_else(|| rust.get("debuginfo-level"));
-    let debug = match debug {
-        Some(toml::Value::String(value)) => value.clone(),
-        Some(toml::Value::Integer(value)) if (0..=2).contains(value) => value.to_string(),
-        None => (if debug_global { "1" } else { "0" }).into(),
-        _ => return Err(error("unclassified original debuginfo profile")),
-    };
-    let mut arguments = vec![
-        lit(format!("-Cdebug-assertions={}", if debug_assertions { "on" } else { "off" })),
-        lit(format!("-Coverflow-checks={}", if overflow { "on" } else { "off" })),
-        lit(format!("-Cdebuginfo={debug}")),
-    ];
-    if boolean("frame-pointers", false)? {
-        arguments.push(lit("-Cforce-frame-pointers=true"));
-    }
-    if boolean("rpath", true)? {
-        arguments.extend([
-            lit("-Clink-args=-Wl,-z,origin"),
-            data("-Clink-args=-Wl,-rpath,$ORIGIN/../lib"),
-        ]);
-    }
-    if standard {
-        arguments.push(lit("-Cprefer-dynamic"));
-        arguments.push(lit("-Zinline-mir"));
-    } else if compiler {
-        let algorithm = sources
-            .policy
-            .values()
-            .find(|text| text.contains("fn link_std_into_rustc_driver("))
-            .ok_or_else(|| error("original bootstrap lacks std-into-driver decision"))?;
-        if !algorithm.contains("!target.triple.ends_with(\"-windows-gnu\")") {
-            return Err(error("unclassified original std-into-driver algorithm"));
-        }
-        // The authenticated musl host does not end in -windows-gnu: std is
-        // linked into the driver, so bootstrap does not prefer dynamic here.
-    }
-    if let Some(units) = rust
-        .get(if standard { "codegen-units-std" } else { "codegen-units" })
-        .or_else(|| rust.get("codegen-units"))
-    {
-        let units = units
-            .as_integer()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| error("original codegen unit option is not a positive integer"))?;
-        arguments.push(lit(format!("-Ccodegen-units={units}")));
-    }
-    if let Some(lto) = rust.get("lto") {
-        match lto.as_str() {
-            Some("off") => arguments.push(lit("-Clto=off")),
-            _ => return Err(error("selected original compiler profile changed LTO policy")),
-        }
-    }
+    let rust = load_rust_profile(sources)?;
+    let kind = GroupKind::from_group(group);
+    let (mut arguments, debug_level) = debug_profile_arguments(&rust, kind)?;
+    append_profile_options(sources, &rust, kind, &mut arguments)?;
     Ok(Profile {
         arguments,
-        incremental: stage_zero && boolean("incremental", false)?,
-        debug: debug != "0" && debug != "none",
+        incremental: stage_zero && profile_bool(&rust, "incremental")?.unwrap_or(false),
+        debug: debug_level != "0" && debug_level != "none",
     })
 }
 

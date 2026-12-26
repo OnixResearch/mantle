@@ -64,15 +64,19 @@ fn member(root: &str, path: &str) -> String {
         format!("{root}/{path}")
     }
 }
+pub(super) struct SourceInstall<'a> {
+    pub(super) original: ArtifactRef,
+    pub(super) data: ArtifactRef,
+    pub(super) path: &'a str,
+    pub(super) suffix: &'a str,
+}
+
 pub(super) fn install_source(
     request: &NativeNodeRequest<'_, '_>,
     program: &mut NativeNodeProgram,
-    original: ArtifactRef,
-    data: ArtifactRef,
-    path: &str,
-    suffix: &str,
+    install: SourceInstall<'_>,
 ) -> Result<ArtifactRef, RunError> {
-    let id = format!("{}.early-{suffix}-source-tree", request.id);
+    let id = format!("{}.early-{}-source-tree", request.id, install.suffix);
     program.steps.push(RecipeStep {
         id: id.clone(),
         inputs: Files::from([
@@ -80,8 +84,8 @@ pub(super) fn install_source(
                 "copy".into(),
                 predecessor(request, "stagex-transition:member:coreutils-stage/runtime/output/bin/cp")?,
             ),
-            ("prior".into(), original),
-            ("source".into(), data),
+            ("prior".into(), install.original),
+            ("source".into(), install.data),
         ]),
         outputs: BTreeMap::from([
             ("result".into(), bounded(ArtifactKind::Tree, request.request.proof.resource_bounds.disk_bytes_max)),
@@ -90,7 +94,7 @@ pub(super) fn install_source(
         ]),
         operation: RecipeOperation::Exec {
             executable_input: "copy".into(),
-            arguments: vec![input("source", ""), output_member("result", path)],
+            arguments: vec![input("source", ""), output_member("result", install.path)],
             environment: BTreeMap::new(),
             runtime_mounts: BTreeMap::new(),
             cwd_input: None,
@@ -132,16 +136,73 @@ fn bison_source(
         "bison23-source-helper",
     )?;
     let path = member(root, "src/output.c");
-    let transformed = exec(
-        program,
-        format!("{}.early-bison23-source", request.id),
-        helper,
-        Files::from([("original".into(), original.clone()), ("phase".into(), manifest(PHASE))]),
-        vec![input("original", &path), input("phase", ""), super::output("result")],
-        ArtifactKind::Text,
-    );
-    install_source(request, program, original, transformed, &path, "bison23")
+    let transformed = exec(program, super::ExecSpec {
+        id: format!("{}.early-bison23-source", request.id),
+        executable: helper,
+        inputs: Files::from([("original".into(), original.clone()), ("phase".into(), manifest(PHASE))]),
+        arguments: vec![input("original", &path), input("phase", ""), super::output("result")],
+        kind: ArtifactKind::Text,
+    });
+    install_source(request, program, SourceInstall {
+        original,
+        data: transformed,
+        path: &path,
+        suffix: "bison23",
+    })
 }
+fn m4_entry_source() -> Result<String, RunError> {
+    let entry = include_str!("source_built_native_programs_argv_main.c");
+    let declaration = "extern int mantle_phase_original_main(int, char **);";
+    let invocation = "return mantle_phase_original_main((int)count, arguments);";
+    if entry.matches(declaration).count() != 1 || entry.matches(invocation).count() != 1 {
+        return Err(error("shared response entry source ABI changed"));
+    }
+    Ok(entry
+        .replace(
+            declaration,
+            "extern char **environ;\nextern int mantle_m4_original_main(int, char *const *, char *const *);",
+        )
+        .replace(invocation, "return mantle_m4_original_main((int)count, arguments, environ);"))
+}
+
+struct M4PatchStep<'a> {
+    mode: &'a str,
+    entry_member: &'a str,
+    path: &'a str,
+    step_suffix: &'a str,
+    install_suffix: &'a str,
+}
+
+fn apply_m4_patch(
+    request: &NativeNodeRequest<'_, '_>,
+    program: &mut NativeNodeProgram,
+    helper: ArtifactRef,
+    state: ArtifactRef,
+    patch: M4PatchStep<'_>,
+) -> Result<ArtifactRef, RunError> {
+    let transformed = exec(program, super::ExecSpec {
+        id: format!("{}.{}", request.id, patch.step_suffix),
+        executable: helper,
+        inputs: Files::from([
+            ("original".into(), state.clone()),
+            ("entry".into(), manifest(patch.entry_member)),
+        ]),
+        arguments: vec![
+            super::literal(patch.mode),
+            input("original", patch.path),
+            input("entry", ""),
+            super::output("result"),
+        ],
+        kind: ArtifactKind::Object,
+    });
+    install_source(request, program, SourceInstall {
+        original: state,
+        data: transformed,
+        path: patch.path,
+        suffix: patch.install_suffix,
+    })
+}
+
 fn m4_source(
     request: &NativeNodeRequest<'_, '_>,
     program: &mut NativeNodeProgram,
@@ -151,19 +212,7 @@ fn m4_source(
     const PATCH: &str = "source-built/native/early-gnu-m4-patch.c";
     const ENTRY: &str = "source-built/native/early-gnu-m4-response-entry.c";
     const CHILD: &str = "source-built/native/early-gnu-m4-child.c";
-    let entry = include_str!("source_built_native_programs_argv_main.c");
-    let declaration = "extern int mantle_phase_original_main(int, char **);";
-    let invocation = "return mantle_phase_original_main((int)count, arguments);";
-    if entry.matches(declaration).count() != 1 || entry.matches(invocation).count() != 1 {
-        return Err(error("shared response entry source ABI changed"));
-    }
-    let entry = entry
-        .replace(
-            declaration,
-            "extern char **environ;\nextern int mantle_m4_original_main(int, char *const *, char *const *);",
-        )
-        .replace(invocation, "return mantle_m4_original_main((int)count, arguments, environ);");
-    program.files.insert(ENTRY.into(), entry);
+    program.files.insert(ENTRY.into(), m4_entry_source()?);
     program.files.insert(
         CHILD.into(),
         format!(
@@ -179,36 +228,276 @@ fn m4_source(
         include_str!("source_built_native_programs_early_gnu_m4_patch.c"),
         "m4-source-helper",
     )?;
-    let path = member(root, "src/m4.c");
-    let transformed = exec(
-        program,
-        format!("{}.early-m4-source", request.id),
-        helper.clone(),
-        Files::from([("original".into(), original.clone()), ("entry".into(), manifest(ENTRY))]),
-        vec![
-            super::literal("main"),
-            input("original", &path),
-            input("entry", ""),
-            super::output("result"),
-        ],
-        ArtifactKind::Object,
+    let main_path = member(root, "src/m4.c");
+    let state = apply_m4_patch(request, program, helper.clone(), original, M4PatchStep {
+        mode: "main",
+        entry_member: ENTRY,
+        path: &main_path,
+        step_suffix: "early-m4-source",
+        install_suffix: "m4",
+    })?;
+    let child_path = member(root, "src/builtin.c");
+    apply_m4_patch(request, program, helper, state, M4PatchStep {
+        mode: "builtin",
+        entry_member: CHILD,
+        path: &child_path,
+        step_suffix: "early-m4-child-source",
+        install_suffix: "m4-child",
+    })
+}
+
+enum PackageKind {
+    Gcc47,
+    Gcc40,
+    Musl,
+    Perl,
+    M4,
+    Bison,
+    Gawk,
+    Grep,
+    HeirloomDevtools,
+    Tcc,
+    BinutilsGas,
+    BinutilsTcc,
+}
+
+fn classify_package(name: &str) -> Option<PackageKind> {
+    match name {
+        "gcc-4.7.4-musl-gcc40-v1" => Some(PackageKind::Gcc47),
+        "gcc-4.0.4-native-gas-v45"
+        | "gcc-4.0.4-musl-pass3-v23"
+        | "gcc-4.0.4-musl-pass4-v7"
+        | "gcc-4.0.4-musl-pass5-v2"
+        | "gcc-4.0.4-musl-pass6-v1"
+        | "gcc-4.0.4-musl-cxx-v8" => Some(PackageKind::Gcc40),
+        "musl-1.1.24-native-candidate"
+        | "musl-1.1.24-gcc-pass3-v5"
+        | "musl-1.1.24-gcc-pass4-v2"
+        | "musl-1.1.24-gcc-pass5-v1" => Some(PackageKind::Musl),
+        "perl-5.000-gcc-v7"
+        | "perl-5.003-gcc-v6"
+        | "perl-5.004_05-gcc-v5"
+        | "perl-5.005_03-gcc-v7"
+        | "perl-5.6.2-gcc-v19"
+        | "perl-5.6.2-configured-gcc-v16" => Some(PackageKind::Perl),
+        "m4-1.4.7-gcc-v5" => Some(PackageKind::M4),
+        "bison-2.3-gcc-v9" => Some(PackageKind::Bison),
+        "gawk-3.0.4-gcc-v4" => Some(PackageKind::Gawk),
+        "grep-2.4-gcc-v10" => Some(PackageKind::Grep),
+        "heirloom-devtools-070527-gcc-v6" => Some(PackageKind::HeirloomDevtools),
+        "tcc-0.9.27-musl-native-runtime" => Some(PackageKind::Tcc),
+        "binutils-2.30-gas-source-v41" => Some(PackageKind::BinutilsGas),
+        "binutils-2.30-tcc-source-v1" => Some(PackageKind::BinutilsTcc),
+        _ => None,
+    }
+}
+
+fn prepare_gcc47(
+    request: &NativeNodeRequest<'_, '_>,
+    plan: &mut EarlyOriginal,
+    installed: &mut BTreeMap<String, ArtifactKind>,
+) -> Result<(), RunError> {
+    let (original, root) = source(request, "-gcc-4.7.4-src", "gcc-4.7.4", "gcc/gcc.c")?;
+    let ready = super::append_gcc4_phase_ready_source(
+        request,
+        &mut plan.preparation,
+        "original",
+        original.artifact.clone(),
+        &root,
+    )?;
+    plan.source_overrides.insert(original.original_output.clone(), ready);
+    for (capability, path) in [
+        ("gcc", "bin/gcc"),
+        ("cc1", "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/cc1"),
+        ("collect2", "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/collect2"),
+    ] {
+        installed.insert(path.into(), ArtifactKind::Executable);
+        plan.phase_members.insert(capability.into(), ("out".into(), path.into()));
+    }
+    installed.extend(
+        [
+            "bin/g++",
+            "bin/cc",
+            "bin/c++",
+            "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/cc1plus",
+        ]
+        .into_iter()
+        .map(|path| (path.into(), ArtifactKind::Executable)),
     );
-    let state = install_source(request, program, original, transformed, &path, "m4")?;
-    let path = member(root, "src/builtin.c");
-    let transformed = exec(
-        program,
-        format!("{}.early-m4-child-source", request.id),
-        helper,
-        Files::from([("original".into(), state.clone()), ("entry".into(), manifest(CHILD))]),
-        vec![
-            super::literal("builtin"),
-            input("original", &path),
-            input("entry", ""),
+    installed.insert("lib/gcc/x86_64-unknown-linux-musl/4.7.4/libgcc.a".into(), ArtifactKind::Archive);
+    Ok(())
+}
+
+fn prepare_gcc40(
+    request: &NativeNodeRequest<'_, '_>,
+    name: &str,
+    plan: &mut EarlyOriginal,
+    installed: &mut BTreeMap<String, ArtifactKind>,
+) -> Result<(), RunError> {
+    let (original, root) = source(request, "-gcc-4.0.4-native-src", "gcc-4.0.4", "gcc/gcc.c")?;
+    let ready = super::append_gcc4_phase_ready_source(
+        request,
+        &mut plan.preparation,
+        "original",
+        original.artifact.clone(),
+        &root,
+    )?;
+    plan.source_overrides.insert(original.original_output.clone(), ready);
+    if name == "gcc-4.0.4-native-gas-v45" {
+        return Ok(());
+    }
+    for (capability, path) in [
+        ("gcc", "bin/gcc"),
+        ("cc1", "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1"),
+        ("collect2", "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/collect2"),
+    ] {
+        installed.insert(path.into(), ArtifactKind::Executable);
+        plan.phase_members.insert(capability.into(), ("out".into(), path.into()));
+    }
+    installed.insert("lib/gcc/x86_64-unknown-linux-musl/4.0.4/libgcc.a".into(), ArtifactKind::Archive);
+    if name == "gcc-4.0.4-musl-cxx-v8" {
+        installed.extend(
+            [
+                "bin/g++",
+                "bin/c++",
+                "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1plus",
+            ]
+            .into_iter()
+            .map(|path| (path.into(), ArtifactKind::Executable)),
+        );
+    }
+    Ok(())
+}
+
+fn prepare_perl(
+    request: &NativeNodeRequest<'_, '_>,
+    name: &str,
+    plan: &mut EarlyOriginal,
+    installed: &mut BTreeMap<String, ArtifactKind>,
+) -> Result<(), RunError> {
+    installed.insert("bin/perl".into(), ArtifactKind::Executable);
+    if name != "perl-5.6.2-configured-gcc-v16" {
+        installed.insert("bin/miniperl".into(), ArtifactKind::Executable);
+    }
+    installed.insert("lib".into(), ArtifactKind::Tree);
+    if matches!(name, "perl-5.6.2-gcc-v19" | "perl-5.6.2-configured-gcc-v16") {
+        let (original, root) = source(request, "-perl-5.6.2-src", "perl-5.6.2", "util.c")?;
+        let transport = crate::source_built_native_programs::final_gnu::perl_transport_source();
+        let ready = super::append_perl_process_source(
+            request,
+            &mut plan.preparation,
+            original.artifact.clone(),
+            &root,
+            &transport,
+        )?;
+        plan.source_overrides.insert(original.original_output.clone(), ready);
+        plan.phase_members.insert("perl".into(), ("out".into(), "bin/perl".into()));
+    }
+    Ok(())
+}
+
+fn prepare_binutils_tcc(
+    request: &NativeNodeRequest<'_, '_>,
+    plan: &mut EarlyOriginal,
+    installed: &mut BTreeMap<String, ArtifactKind>,
+) -> Result<(), RunError> {
+    let (original, root) = source(request, "-binutils-2.30-src", "binutils-2.30", "ld/ldmain.c")?;
+    let editor = crate::source_built_native_programs::final_gnu::generators::append_source_projector(
+        request,
+        &mut plan.preparation,
+    )?;
+    const PUBLISHER: &str = "source-built/native/generated.c";
+    plan.preparation
+        .files
+        .insert(PUBLISHER.into(), include_str!("source_built_native_programs_generated.c").into());
+    let ready = exec(&mut plan.preparation, super::ExecSpec {
+        id: format!("{}.early-ld-writer-source", request.id),
+        executable: editor,
+        inputs: Files::from([
+            ("original".into(), original.artifact.clone()),
+            ("publisher".into(), manifest(PUBLISHER)),
+        ]),
+        arguments: vec![
+            super::literal("ld-source"),
+            input("original", ""),
             super::output("result"),
+            input("publisher", ""),
+            super::literal(&root),
         ],
-        ArtifactKind::Object,
+        kind: ArtifactKind::Tree,
+    });
+    plan.source_overrides.insert(original.original_output.clone(), ready);
+    installed.extend(
+        [
+            "as", "ld", "ar", "ranlib", "nm", "objcopy", "objdump", "readelf", "size", "strings", "strip",
+        ]
+        .into_iter()
+        .map(|tool| (format!("bin/{tool}"), ArtifactKind::Executable)),
     );
-    install_source(request, program, state, transformed, &path, "m4-child")
+    plan.phase_members.insert("ld".into(), ("out".into(), "bin/ld".into()));
+    Ok(())
+}
+
+fn populate_package(
+    request: &NativeNodeRequest<'_, '_>,
+    name: &str,
+    kind: PackageKind,
+    plan: &mut EarlyOriginal,
+    installed: &mut BTreeMap<String, ArtifactKind>,
+) -> Result<(), RunError> {
+    match kind {
+        PackageKind::Gcc47 => prepare_gcc47(request, plan, installed)?,
+        PackageKind::Gcc40 => prepare_gcc40(request, name, plan, installed)?,
+        PackageKind::Musl => {
+            installed.extend(["lib/libc.a", "lib/libm.a"].into_iter().map(|path| (path.into(), ArtifactKind::Archive)));
+            installed.extend(
+                ["lib/crt1.o", "lib/crti.o", "lib/crtn.o"]
+                    .into_iter()
+                    .map(|path| (path.into(), ArtifactKind::Object)),
+            );
+            installed.insert("include".into(), ArtifactKind::Tree);
+        }
+        PackageKind::Perl => prepare_perl(request, name, plan, installed)?,
+        PackageKind::M4 => {
+            let (original, root) = source(request, "-m4-1.4.7-src", "m4-1.4.7", "src/m4.c")?;
+            let ready = m4_source(request, &mut plan.preparation, original.artifact.clone(), &root)?;
+            plan.source_overrides.insert(original.original_output.clone(), ready);
+            installed.insert("bin/m4".into(), ArtifactKind::Executable);
+            plan.phase_members.insert("m4".into(), ("out".into(), "bin/m4".into()));
+        }
+        PackageKind::Bison => {
+            let (original, root) = source(request, "-bison-2.3-src", "bison-2.3", "src/output.c")?;
+            let ready = bison_source(request, &mut plan.preparation, original.artifact.clone(), &root)?;
+            plan.source_overrides.insert(original.original_output.clone(), ready);
+            installed.insert("bin/bison".into(), ArtifactKind::Executable);
+            installed.insert("share/bison".into(), ArtifactKind::Tree);
+            plan.phase_members.insert("bison".into(), ("out".into(), "bin/bison".into()));
+        }
+        PackageKind::Gawk => {
+            installed.extend(["bin/gawk", "bin/awk"].into_iter().map(|path| (path.into(), ArtifactKind::Executable)));
+        }
+        PackageKind::Grep => {
+            installed.insert("bin/grep".into(), ArtifactKind::Executable);
+        }
+        PackageKind::HeirloomDevtools => {
+            installed.extend(["bin/yacc", "bin/lex"].into_iter().map(|path| (path.into(), ArtifactKind::Executable)));
+            installed.extend(
+                ["lib/yaccpar", "lib/lex/ncform", "lib/lex/nceucform", "lib/lex/nrform"]
+                    .into_iter()
+                    .map(|path| (path.into(), ArtifactKind::Text)),
+            );
+        }
+        PackageKind::Tcc => {
+            installed.insert("bin/tcc".into(), ArtifactKind::Executable);
+            installed.insert("lib/tcc".into(), ArtifactKind::Tree);
+            plan.phase_members.insert("tcc".into(), ("out".into(), "bin/tcc".into()));
+        }
+        PackageKind::BinutilsGas => {
+            installed.insert("bin/as".into(), ArtifactKind::Executable);
+        }
+        PackageKind::BinutilsTcc => prepare_binutils_tcc(request, plan, installed)?,
+    }
+    Ok(())
 }
 
 /// Complete member contracts are required only where the original node itself
@@ -224,46 +513,9 @@ pub(crate) fn prepare(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Earl
         .transpose()
         .map_err(|_| error("non-UTF8 original early GNU node name"))?
         .unwrap_or("");
-    let gcc = matches!(
-        name,
-        "gcc-4.0.4-native-gas-v45"
-            | "gcc-4.0.4-musl-pass3-v23"
-            | "gcc-4.0.4-musl-pass4-v7"
-            | "gcc-4.0.4-musl-pass5-v2"
-            | "gcc-4.0.4-musl-pass6-v1"
-            | "gcc-4.0.4-musl-cxx-v8"
-    );
-    let gcc47 = name == "gcc-4.7.4-musl-gcc40-v1";
-    let musl = matches!(
-        name,
-        "musl-1.1.24-native-candidate"
-            | "musl-1.1.24-gcc-pass3-v5"
-            | "musl-1.1.24-gcc-pass4-v2"
-            | "musl-1.1.24-gcc-pass5-v1"
-    );
-    let perl = matches!(
-        name,
-        "perl-5.000-gcc-v7"
-            | "perl-5.003-gcc-v6"
-            | "perl-5.004_05-gcc-v5"
-            | "perl-5.005_03-gcc-v7"
-            | "perl-5.6.2-gcc-v19"
-            | "perl-5.6.2-configured-gcc-v16"
-    );
-    let other = matches!(
-        name,
-        "tcc-0.9.27-musl-native-runtime"
-            | "binutils-2.30-gas-source-v41"
-            | "binutils-2.30-tcc-source-v1"
-            | "m4-1.4.7-gcc-v5"
-            | "gawk-3.0.4-gcc-v4"
-            | "grep-2.4-gcc-v10"
-            | "heirloom-devtools-070527-gcc-v6"
-            | "bison-2.3-gcc-v9"
-    );
-    if !gcc && !gcc47 && !musl && !perl && !other {
+    let Some(kind) = classify_package(name) else {
         return Ok(None);
-    }
+    };
     let mut plan = EarlyOriginal {
         preparation: NativeNodeProgram {
             steps: Vec::new(),
@@ -279,171 +531,9 @@ pub(crate) fn prepare(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Earl
         phase_members: BTreeMap::new(),
     };
     plan.literal_overrides =
-        super::tcc::literal_overrides(request, &mut plan.preparation, name == "tcc-0.9.27-musl-native-runtime")?;
+        super::tcc::literal_overrides(request, &mut plan.preparation, matches!(kind, PackageKind::Tcc))?;
     let mut installed = BTreeMap::new();
-    if gcc47 {
-        let (original, root) = source(request, "-gcc-4.7.4-src", "gcc-4.7.4", "gcc/gcc.c")?;
-        let ready = super::append_gcc4_phase_ready_source(
-            request,
-            &mut plan.preparation,
-            "original",
-            original.artifact.clone(),
-            &root,
-        )?;
-        plan.source_overrides.insert(original.original_output.clone(), ready);
-        for (capability, path) in [
-            ("gcc", "bin/gcc"),
-            ("cc1", "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/cc1"),
-            ("collect2", "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/collect2"),
-        ] {
-            installed.insert(path.into(), ArtifactKind::Executable);
-            plan.phase_members.insert(capability.into(), ("out".into(), path.into()));
-        }
-        for path in [
-            "bin/g++",
-            "bin/cc",
-            "bin/c++",
-            "libexec/gcc/x86_64-unknown-linux-musl/4.7.4/cc1plus",
-        ] {
-            installed.insert(path.into(), ArtifactKind::Executable);
-        }
-        installed.insert("lib/gcc/x86_64-unknown-linux-musl/4.7.4/libgcc.a".into(), ArtifactKind::Archive);
-    } else if gcc {
-        let (original, root) = source(request, "-gcc-4.0.4-native-src", "gcc-4.0.4", "gcc/gcc.c")?;
-        let ready = super::append_gcc4_phase_ready_source(
-            request,
-            &mut plan.preparation,
-            "original",
-            original.artifact.clone(),
-            &root,
-        )?;
-        plan.source_overrides.insert(original.original_output.clone(), ready);
-        if name != "gcc-4.0.4-native-gas-v45" {
-            for (capability, path) in [
-                ("gcc", "bin/gcc"),
-                ("cc1", "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1"),
-                ("collect2", "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/collect2"),
-            ] {
-                installed.insert(path.into(), ArtifactKind::Executable);
-                plan.phase_members.insert(capability.into(), ("out".into(), path.into()));
-            }
-            installed.insert("lib/gcc/x86_64-unknown-linux-musl/4.0.4/libgcc.a".into(), ArtifactKind::Archive);
-            if name == "gcc-4.0.4-musl-cxx-v8" {
-                for path in [
-                    "bin/g++",
-                    "bin/c++",
-                    "libexec/gcc/x86_64-unknown-linux-musl/4.0.4/cc1plus",
-                ] {
-                    installed.insert(path.into(), ArtifactKind::Executable);
-                }
-            }
-        }
-    } else if musl {
-        for path in ["lib/libc.a", "lib/libm.a"] {
-            installed.insert(path.into(), ArtifactKind::Archive);
-        }
-        for path in ["lib/crt1.o", "lib/crti.o", "lib/crtn.o"] {
-            installed.insert(path.into(), ArtifactKind::Object);
-        }
-        installed.insert("include".into(), ArtifactKind::Tree);
-    } else if perl {
-        installed.insert("bin/perl".into(), ArtifactKind::Executable);
-        if name != "perl-5.6.2-configured-gcc-v16" {
-            installed.insert("bin/miniperl".into(), ArtifactKind::Executable);
-        }
-        installed.insert("lib".into(), ArtifactKind::Tree);
-        if matches!(name, "perl-5.6.2-gcc-v19" | "perl-5.6.2-configured-gcc-v16") {
-            let (original, root) = source(request, "-perl-5.6.2-src", "perl-5.6.2", "util.c")?;
-            let transport = crate::source_built_native_programs::final_gnu::perl_transport_source();
-            let ready = super::append_perl_process_source(
-                request,
-                &mut plan.preparation,
-                original.artifact.clone(),
-                &root,
-                &transport,
-            )?;
-            plan.source_overrides.insert(original.original_output.clone(), ready);
-            plan.phase_members.insert("perl".into(), ("out".into(), "bin/perl".into()));
-        }
-    } else {
-        match name {
-            "m4-1.4.7-gcc-v5" => {
-                let (original, root) = source(request, "-m4-1.4.7-src", "m4-1.4.7", "src/m4.c")?;
-                let ready = m4_source(request, &mut plan.preparation, original.artifact.clone(), &root)?;
-                plan.source_overrides.insert(original.original_output.clone(), ready);
-                installed.insert("bin/m4".into(), ArtifactKind::Executable);
-                plan.phase_members.insert("m4".into(), ("out".into(), "bin/m4".into()));
-            }
-            "bison-2.3-gcc-v9" => {
-                let (original, root) = source(request, "-bison-2.3-src", "bison-2.3", "src/output.c")?;
-                let ready = bison_source(request, &mut plan.preparation, original.artifact.clone(), &root)?;
-                plan.source_overrides.insert(original.original_output.clone(), ready);
-                installed.insert("bin/bison".into(), ArtifactKind::Executable);
-                installed.insert("share/bison".into(), ArtifactKind::Tree);
-                plan.phase_members.insert("bison".into(), ("out".into(), "bin/bison".into()));
-            }
-            "gawk-3.0.4-gcc-v4" => {
-                for path in ["bin/gawk", "bin/awk"] {
-                    installed.insert(path.into(), ArtifactKind::Executable);
-                }
-            }
-            "grep-2.4-gcc-v10" => {
-                installed.insert("bin/grep".into(), ArtifactKind::Executable);
-            }
-            "heirloom-devtools-070527-gcc-v6" => {
-                for path in ["bin/yacc", "bin/lex"] {
-                    installed.insert(path.into(), ArtifactKind::Executable);
-                }
-                for path in ["lib/yaccpar", "lib/lex/ncform", "lib/lex/nceucform", "lib/lex/nrform"] {
-                    installed.insert(path.into(), ArtifactKind::Text);
-                }
-            }
-            "tcc-0.9.27-musl-native-runtime" => {
-                installed.insert("bin/tcc".into(), ArtifactKind::Executable);
-                installed.insert("lib/tcc".into(), ArtifactKind::Tree);
-                plan.phase_members.insert("tcc".into(), ("out".into(), "bin/tcc".into()));
-            }
-            "binutils-2.30-gas-source-v41" => {
-                installed.insert("bin/as".into(), ArtifactKind::Executable);
-            }
-            "binutils-2.30-tcc-source-v1" => {
-                let (original, root) = source(request, "-binutils-2.30-src", "binutils-2.30", "ld/ldmain.c")?;
-                let editor = crate::source_built_native_programs::final_gnu::generators::append_source_projector(
-                    request,
-                    &mut plan.preparation,
-                )?;
-                const PUBLISHER: &str = "source-built/native/generated.c";
-                plan.preparation
-                    .files
-                    .insert(PUBLISHER.into(), include_str!("source_built_native_programs_generated.c").into());
-                let ready = exec(
-                    &mut plan.preparation,
-                    format!("{}.early-ld-writer-source", request.id),
-                    editor,
-                    Files::from([
-                        ("original".into(), original.artifact.clone()),
-                        ("publisher".into(), manifest(PUBLISHER)),
-                    ]),
-                    vec![
-                        super::literal("ld-source"),
-                        input("original", ""),
-                        super::output("result"),
-                        input("publisher", ""),
-                        super::literal(&root),
-                    ],
-                    ArtifactKind::Tree,
-                );
-                plan.source_overrides.insert(original.original_output.clone(), ready);
-                for tool in [
-                    "as", "ld", "ar", "ranlib", "nm", "objcopy", "objdump", "readelf", "size", "strings", "strip",
-                ] {
-                    installed.insert(format!("bin/{tool}"), ArtifactKind::Executable);
-                }
-                plan.phase_members.insert("ld".into(), ("out".into(), "bin/ld".into()));
-            }
-            _ => unreachable!("known original early GNU package"),
-        }
-    }
+    populate_package(request, name, kind, &mut plan, &mut installed)?;
     plan.members.insert("out".into(), installed);
     Ok(Some(plan))
 }
@@ -467,18 +557,22 @@ pub(crate) fn lower(request: &NativeNodeRequest<'_, '_>) -> Result<Option<Native
         }
     }
     let callbacks = crate::source_built_native_programs::final_gnu::controller_source(request)?;
-    let program = crate::source_built_native_programs::host::original_node_prepared(
+    let hooks = [crate::source_built_native_programs::final_gnu::controller_hooks(
+        &callbacks,
+    )];
+    let program = crate::source_built_native_programs::host::original_node(
         request,
-        plan.source_overrides,
-        additional,
-        plan.members,
-        plan.phase_members,
-        &[crate::source_built_native_programs::final_gnu::controller_hooks(
-            &callbacks,
-        )],
-        plan.preparation.steps,
-        plan.preparation.timeout_groups,
-        plan.preparation.files,
+        crate::source_built_native_programs::host::OriginalNodeSpec {
+            source_overrides: plan.source_overrides,
+            additional_tools: additional,
+            installed_members: plan.members,
+            phase_members: plan.phase_members,
+            extensions: &hooks,
+            steps: plan.preparation.steps,
+            timeout_groups: plan.preparation.timeout_groups,
+            source_files: plan.preparation.files,
+            script: None,
+        },
     )?;
     Ok(Some(program))
 }

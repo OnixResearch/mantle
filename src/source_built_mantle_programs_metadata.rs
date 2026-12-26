@@ -140,15 +140,22 @@ pub(crate) struct ScriptRun {
 /// Compile the original script with the combined source overlay before execution.
 /// Its entry hook creates Cargo-equivalent OUT_DIR; dynamic environment values
 /// are supplied by append_metadata_invocation, never by a hidden frame loader.
+pub(crate) struct ScriptFrame {
+    pub(crate) environment: BTreeMap<String, RecipeWord>,
+    pub(crate) extra_inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) runtime_mounts: BTreeMap<String, String>,
+}
+
 pub(crate) fn original_script_run(
     stage: &str,
     id: &str,
     executable: ArtifactRef,
     package_tree: ArtifactRef,
-    mut environment: BTreeMap<String, RecipeWord>,
-    mut extra_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    frame: ScriptFrame,
 ) -> Result<ScriptRun, RunError> {
+    let mut environment = frame.environment;
+    let mut extra_inputs = frame.extra_inputs;
+    let runtime_mounts = frame.runtime_mounts;
     require_produced(&executable, "original build-script executable")?;
     bind_frame_input(&mut extra_inputs, "script", executable);
     // `CARGO_MANIFEST_DIR` must name this unit's own package. A compiler
@@ -196,13 +203,20 @@ pub(crate) fn build_script_environment(
     host: &str,
     rustc: RecipeWord,
 ) -> Result<BTreeMap<String, RecipeWord>, RunError> {
+    const MAX_SCRIPT_ENV_VARS: usize = 4_096;
     let mut environment = BTreeMap::new();
     for (key, value) in &unit.derivation.env {
         if key.starts_with("DEP_") || key.starts_with("CARGO_PKG_") || key == "CARGO_MANIFEST_LINKS" {
+            if environment.len() >= MAX_SCRIPT_ENV_VARS {
+                return Err(error("build-script environment variable bound exceeded"));
+            }
             environment.insert(key.clone(), literal(value));
         }
     }
     for (key, value) in crate::rust_plan::build_script_feature_environment(unit) {
+        if environment.len() >= MAX_SCRIPT_ENV_VARS {
+            return Err(error("build-script environment variable bound exceeded"));
+        }
         environment.insert(key, literal(value));
     }
     environment
@@ -225,6 +239,9 @@ pub(crate) fn build_script_environment(
         ("TARGET_POINTER_WIDTH", target_cfg.pointer_width),
         ("TARGET_VENDOR", target_cfg.vendor),
     ] {
+        if environment.len() >= MAX_SCRIPT_ENV_VARS {
+            return Err(error("build-script environment variable bound exceeded"));
+        }
         environment.insert(format!("CARGO_CFG_{key}"), literal(value));
     }
     if target_cfg.is_unix {
@@ -245,6 +262,9 @@ pub(crate) fn build_script_environment(
             .map_err(|e| error(format!("build-script profile for {}: {e:?}", unit.unit_id)))?,
     };
     for (key, value) in profile.environment {
+        if environment.len() >= MAX_SCRIPT_ENV_VARS {
+            return Err(error("build-script environment variable bound exceeded"));
+        }
         environment.insert(key, literal(value));
     }
     Ok(environment)
@@ -279,11 +299,10 @@ pub(crate) fn metadata_response(
     id: &str,
     executable: ArtifactRef,
     metadata_inputs: &[MetadataInput],
-    runtime_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    runtime: (BTreeMap<String, ArtifactRef>, BTreeMap<String, String>),
 ) -> Result<MetadataProducts, RunError> {
+    let (mut inputs, runtime_mounts) = runtime;
     require_produced(&executable, "metadata phase helper")?;
-    let mut inputs = runtime_inputs;
     bind_frame_input(&mut inputs, METADATA_HELPER_INPUT, executable);
     let mut generated_inputs = BTreeMap::new();
     let mut arguments = vec![output("metadata")];
@@ -377,22 +396,32 @@ pub(crate) struct RustcRequest {
     pub(crate) metadata: ArtifactRef,
 }
 
+pub(crate) struct RustcRequestSpec<'a> {
+    pub(crate) helper_executable: ArtifactRef,
+    pub(crate) original_request: ArtifactRef,
+    pub(crate) compiler: ArtifactRef,
+    pub(crate) expected_cwd: RecipeWord,
+    pub(crate) expected_arguments: &'a [RecipeWord],
+    pub(crate) path_mappings: &'a [(RecipeWord, RecipeWord)],
+    pub(crate) runtime_inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) runtime_mounts: BTreeMap<String, String>,
+}
+
 /// Convert an actual original script request into compiler.rsp/compiler.env.
 /// Executable, cwd and every argv word must equal the immutable source-selected
 /// schedule. Only explicitly admitted prefix mappings may relocate paths;
 /// neither this phase nor its compiler consumer selects or launches a tool.
-pub(crate) fn rustc_request(
-    stage: &str,
-    id: &str,
-    helper_executable: ArtifactRef,
-    original_request: ArtifactRef,
-    compiler: ArtifactRef,
-    expected_cwd: RecipeWord,
-    expected_arguments: &[RecipeWord],
-    path_mappings: &[(RecipeWord, RecipeWord)],
-    mut runtime_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
-) -> Result<RustcRequest, RunError> {
+pub(crate) fn rustc_request(stage: &str, id: &str, spec_input: RustcRequestSpec<'_>) -> Result<RustcRequest, RunError> {
+    let RustcRequestSpec {
+        helper_executable,
+        original_request,
+        compiler,
+        expected_cwd,
+        expected_arguments,
+        path_mappings,
+        mut runtime_inputs,
+        runtime_mounts,
+    } = spec_input;
     require_produced(&helper_executable, "compiler request helper")?;
     require_produced(&original_request, "original script compiler request")?;
     require_produced(&compiler, "source compiler query executable")?;
@@ -502,9 +531,9 @@ fn unprepared_library_overlays(
     id: &str,
     executable: ArtifactRef,
     sources: &[LibraryOverlaySource],
-    mut runtime_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    runtime: (BTreeMap<String, ArtifactRef>, BTreeMap<String, String>),
 ) -> Result<ScriptOverlay, RunError> {
+    let (mut runtime_inputs, runtime_mounts) = runtime;
     require_produced(&executable, "library overlay helper")?;
     if sources.is_empty() {
         return Err(error("library overlay requires original sources"));
@@ -570,7 +599,8 @@ pub(super) fn lower_source_data(
     inputs: &mut BTreeMap<String, ArtifactRef>,
     arguments: &mut [RecipeWord],
 ) -> Result<Vec<RecipeStep>, RunError> {
-    let mut preparation = Vec::new();
+    const MAX_SOURCE_DATA_STEPS: usize = 8_192;
+    let mut preparation = Vec::with_capacity(arguments.len());
     for word in arguments {
         for part in &mut word.parts {
             let WordPart::Literal { text } = part else {
@@ -578,6 +608,9 @@ pub(super) fn lower_source_data(
             };
             if !text.contains(['/', '\\']) {
                 continue;
+            }
+            if preparation.len() >= MAX_SOURCE_DATA_STEPS {
+                return Err(error("metadata source data step bound exceeded"));
             }
             let name = format!("{id}-source-data-{:05}", preparation.len());
             let text = std::mem::take(text);
@@ -600,10 +633,19 @@ pub(super) fn lower_source_data(
 
 fn prepare_overlay(stage: &str, id: &str, overlay: &mut ScriptOverlay) -> Result<(), RunError> {
     let RecipeOperation::Exec { arguments, .. } = &mut overlay.step.operation else {
-        unreachable!()
+        return Err(error("overlay preparation requires an exec step"));
     };
     overlay.preparation = lower_source_data(stage, id, &mut overlay.step.inputs, arguments)?;
     Ok(())
+}
+
+pub(crate) struct ScriptOverlaySpec<'a> {
+    pub(crate) executable: ArtifactRef,
+    pub(crate) sources: &'a [LibraryOverlaySource],
+    pub(crate) entry_path: Option<&'a str>,
+    pub(crate) boundaries: &'a BTreeMap<String, Vec<ScriptProcessBoundary>>,
+    pub(crate) runtime_inputs: BTreeMap<String, ArtifactRef>,
+    pub(crate) runtime_mounts: BTreeMap<String, String>,
 }
 
 /// Compose source-exact module repairs and the original script entry hook in a
@@ -612,16 +654,19 @@ fn prepare_overlay(stage: &str, id: &str, overlay: &mut ScriptOverlay) -> Result
 pub(crate) fn script_and_library_overlays(
     stage: &str,
     id: &str,
-    executable: ArtifactRef,
-    sources: &[LibraryOverlaySource],
-    entry_path: Option<&str>,
-    boundaries: &BTreeMap<String, Vec<ScriptProcessBoundary>>,
-    runtime_inputs: BTreeMap<String, ArtifactRef>,
-    runtime_mounts: BTreeMap<String, String>,
+    spec_input: ScriptOverlaySpec<'_>,
 ) -> Result<ScriptOverlay, RunError> {
-    let mut overlay = unprepared_library_overlays(stage, id, executable, sources, runtime_inputs, runtime_mounts)?;
+    let ScriptOverlaySpec {
+        executable,
+        sources,
+        entry_path,
+        boundaries,
+        runtime_inputs,
+        runtime_mounts,
+    } = spec_input;
+    let mut overlay = unprepared_library_overlays(stage, id, executable, sources, (runtime_inputs, runtime_mounts))?;
     let RecipeOperation::Exec { arguments, .. } = &mut overlay.step.operation else {
-        unreachable!()
+        return Err(error("script overlay requires an exec step"));
     };
     let mut combined = Vec::with_capacity(arguments.len());
     let mut original = std::mem::take(arguments).into_iter();
@@ -667,7 +712,7 @@ pub(crate) fn add_autocfg_name(
     crate::source_built_recipe::relative(member, true)?;
     insert(&mut request.step.inputs, "autocfg-uuid", uuid)?;
     let RecipeOperation::Exec { arguments, .. } = &mut request.step.operation else {
-        unreachable!()
+        return Err(error("autocfg request requires an exec step"));
     };
     arguments.splice(5..5, [
         literal("--autocfg-name"),
@@ -691,15 +736,116 @@ pub(crate) fn append_metadata_invocation(
 ) -> Result<(), RunError> {
     require_produced(&executable, "invocation metadata helper")?;
     require_produced(&metadata, "actual original metadata environment")?;
+    merge_generated_metadata_inputs(&mut step.inputs, generated_inputs)?;
+    let (ids, template_step, invocation_step) =
+        build_metadata_invocation_steps(&program.stage_id, step, executable, metadata, generated_inputs)?;
+    program.steps.push(template_step);
+    program.steps.push(invocation_step);
+    insert(
+        &mut step.inputs,
+        &ids.data,
+        produced(&program.stage_id, &ids.invocation, COMPILER_INVOCATION_DATA_OUTPUT),
+    )?;
+    insert(
+        &mut step.inputs,
+        &ids.invocation,
+        produced(&program.stage_id, &ids.invocation, COMPILER_INVOCATION_OUTPUT),
+    )?;
+    let RecipeOperation::Exec { invocation_input, .. } = &mut step.operation else {
+        return Err(error("metadata invocation requires a command"));
+    };
+    *invocation_input = Some(ids.invocation);
+    Ok(())
+}
+
+fn merge_generated_metadata_inputs(
+    step_inputs: &mut BTreeMap<String, ArtifactRef>,
+    generated_inputs: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     for (name, reference) in generated_inputs {
-        match step.inputs.get(name) {
+        match step_inputs.get(name) {
             Some(previous) if previous != reference => return Err(error("metadata invocation input alias collision")),
             Some(_) => (),
             None => {
-                step.inputs.insert(name.clone(), reference.clone());
+                step_inputs.insert(name.clone(), reference.clone());
             }
         }
     }
+    Ok(())
+}
+
+fn build_metadata_invocation_steps(
+    stage_id: &str,
+    step: &mut RecipeStep,
+    executable: ArtifactRef,
+    metadata: ArtifactRef,
+    generated_inputs: &BTreeMap<String, ArtifactRef>,
+) -> Result<(CompilerInvocationIds, RecipeStep, RecipeStep), RunError> {
+    let (invocation, runtime_mounts) = extract_and_prune_step_invocation(step, generated_inputs)?;
+    let ids = compiler_invocation_ids(&step.id);
+    let template = serde_json::to_string(&CompilerInvocationTemplate {
+        invocation,
+        inputs: step.inputs.keys().cloned().collect(),
+        outputs: step.outputs.keys().cloned().collect(),
+        runtime: runtime_mounts.keys().cloned().collect(),
+        data_name: ids.data.clone(),
+    })
+    .map_err(|failure| error(format!("serializing source invocation template: {failure}")))?;
+    let template_step = RecipeStep {
+        id: ids.template.clone(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::from([(COMPILER_TEMPLATE_OUTPUT.into(), spec(ArtifactKind::Text, template.len() as u64))]),
+        operation: RecipeOperation::WriteText {
+            output: COMPILER_TEMPLATE_OUTPUT.into(),
+            text: template,
+        },
+    };
+    let mut inputs = BTreeMap::from([
+        (METADATA_HELPER_INPUT.into(), executable),
+        ("actual-metadata".into(), metadata),
+        (COMPILER_TEMPLATE_OUTPUT.into(), produced(stage_id, &ids.template, COMPILER_TEMPLATE_OUTPUT)),
+    ]);
+    for name in runtime_mounts.values() {
+        let reference = step.inputs.get(name).ok_or_else(|| error("metadata invocation runtime input absent"))?;
+        if let Some(previous) = inputs.insert(name.clone(), reference.clone())
+            && previous != *reference
+        {
+            return Err(error("invocation helper runtime alias collision"));
+        }
+    }
+    let invocation_step = RecipeStep {
+        id: ids.invocation.clone(),
+        inputs,
+        outputs: BTreeMap::from([
+            (COMPILER_INVOCATION_OUTPUT.into(), spec(ArtifactKind::Text, 32 * 1024 * 1024)),
+            (COMPILER_INVOCATION_DATA_OUTPUT.into(), spec(ArtifactKind::Text, 32 * 1024 * 1024)),
+            ("stdout".into(), spec(ArtifactKind::Text, 1024 * 1024)),
+            ("stderr".into(), spec(ArtifactKind::Text, 1024 * 1024)),
+            ("exit-status".into(), spec(ArtifactKind::Text, 4)),
+        ]),
+        operation: RecipeOperation::Exec {
+            command_state: None,
+            executable_input: METADATA_HELPER_INPUT.into(),
+            arguments: compiler_invocation_arguments(),
+            environment: BTreeMap::new(),
+            runtime_mounts,
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+            guard: None,
+            output_seeds: BTreeMap::new(),
+            merge_stderr: false,
+            invocation_input: None,
+        },
+    };
+    Ok((ids, template_step, invocation_step))
+}
+
+fn extract_and_prune_step_invocation(
+    step: &mut RecipeStep,
+    generated_inputs: &BTreeMap<String, ArtifactRef>,
+) -> Result<(RecipeInvocation, BTreeMap<String, String>), RunError> {
     let RecipeOperation::Exec {
         arguments,
         environment,
@@ -757,78 +903,7 @@ pub(crate) fn append_metadata_invocation(
     }
     used.extend(generated_inputs.keys().map(String::as_str));
     step.inputs.retain(|name, _| used.contains(name.as_str()));
-    let ids = compiler_invocation_ids(&step.id);
-    let template = serde_json::to_string(&CompilerInvocationTemplate {
-        invocation,
-        inputs: step.inputs.keys().cloned().collect(),
-        outputs: step.outputs.keys().cloned().collect(),
-        runtime: runtime_mounts.keys().cloned().collect(),
-        data_name: ids.data.clone(),
-    })
-    .map_err(|failure| error(format!("serializing source invocation template: {failure}")))?;
-    program.steps.push(RecipeStep {
-        id: ids.template.clone(),
-        inputs: BTreeMap::new(),
-        outputs: BTreeMap::from([(COMPILER_TEMPLATE_OUTPUT.into(), spec(ArtifactKind::Text, template.len() as u64))]),
-        operation: RecipeOperation::WriteText {
-            output: COMPILER_TEMPLATE_OUTPUT.into(),
-            text: template,
-        },
-    });
-    let mut inputs = BTreeMap::from([
-        (METADATA_HELPER_INPUT.into(), executable),
-        ("actual-metadata".into(), metadata),
-        (
-            COMPILER_TEMPLATE_OUTPUT.into(),
-            produced(&program.stage_id, &ids.template, COMPILER_TEMPLATE_OUTPUT),
-        ),
-    ]);
-    for name in runtime_mounts.values() {
-        let reference = step.inputs.get(name).ok_or_else(|| error("metadata invocation runtime input absent"))?;
-        if let Some(previous) = inputs.insert(name.clone(), reference.clone())
-            && previous != *reference
-        {
-            return Err(error("invocation helper runtime alias collision"));
-        }
-    }
-    program.steps.push(RecipeStep {
-        id: ids.invocation.clone(),
-        inputs,
-        outputs: BTreeMap::from([
-            (COMPILER_INVOCATION_OUTPUT.into(), spec(ArtifactKind::Text, 32 * 1024 * 1024)),
-            (COMPILER_INVOCATION_DATA_OUTPUT.into(), spec(ArtifactKind::Text, 32 * 1024 * 1024)),
-            ("stdout".into(), spec(ArtifactKind::Text, 1024 * 1024)),
-            ("stderr".into(), spec(ArtifactKind::Text, 1024 * 1024)),
-            ("exit-status".into(), spec(ArtifactKind::Text, 4)),
-        ]),
-        operation: RecipeOperation::Exec {
-            command_state: None,
-            executable_input: METADATA_HELPER_INPUT.into(),
-            arguments: compiler_invocation_arguments(),
-            environment: BTreeMap::new(),
-            runtime_mounts: runtime_mounts.clone(),
-            cwd_input: None,
-            cwd_output: None,
-            stdin_input: None,
-            exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            guard: None,
-            output_seeds: BTreeMap::new(),
-            merge_stderr: false,
-            invocation_input: None,
-        },
-    });
-    insert(
-        &mut step.inputs,
-        &ids.data,
-        produced(&program.stage_id, &ids.invocation, COMPILER_INVOCATION_DATA_OUTPUT),
-    )?;
-    insert(
-        &mut step.inputs,
-        &ids.invocation,
-        produced(&program.stage_id, &ids.invocation, COMPILER_INVOCATION_OUTPUT),
-    )?;
-    *invocation_input = Some(ids.invocation);
-    Ok(())
+    Ok((invocation, runtime_mounts.clone()))
 }
 
 #[cfg(test)]

@@ -92,35 +92,52 @@ fn empty_program() -> NativeNodeProgram {
     }
 }
 
-/// The catalog binds source-phase behavior to the exact installed compiled
-/// members. Executable authority remains with the common protected leaf matcher.
-pub(crate) fn controller_source(request: &NativeNodeRequest<'_, '_>) -> Result<String, RunError> {
+fn collect_dependency_capabilities(request: &NativeNodeRequest<'_, '_>) -> Result<BTreeMap<String, i32>, RunError> {
+    let max_images = request
+        .dependencies
+        .values()
+        .flat_map(|program| program.members.values())
+        .map(BTreeMap::len)
+        .sum::<usize>()
+        .saturating_mul(3)
+        .saturating_add(1);
     let mut images = BTreeMap::<String, i32>::new();
     for (drv, program) in request.dependencies {
         for (capability, kind) in [("bison", 1), ("flex", 2), ("m4", 3)] {
-            if let Some(image) = program.phase_tools.get(capability) {
-                require_produced(image)?;
-                let mut found = false;
-                for (out, members) in &program.members {
-                    let prefix = request
-                        .logical_outputs
-                        .get(&format!("{drv}:{out}"))
-                        .ok_or_else(|| error("missing exact original generator output path"))?;
-                    for (path, member) in members {
-                        if member == image {
-                            images.insert(format!("{prefix}/{path}"), kind);
-                            found = true;
+            let Some(image) = program.phase_tools.get(capability) else {
+                continue;
+            };
+            require_produced(image)?;
+            let mut is_found = false;
+            for (out, members) in &program.members {
+                let prefix = request
+                    .logical_outputs
+                    .get(&format!("{drv}:{out}"))
+                    .ok_or_else(|| error("missing exact original generator output path"))?;
+                for (path, member) in members {
+                    if member == image {
+                        if images.len() >= max_images {
+                            return Err(error("generator capability map exceeded installed member bound"));
                         }
+                        images.insert(format!("{prefix}/{path}"), kind);
+                        is_found = true;
                     }
                 }
-                if !found {
-                    return Err(error(format!(
-                        "original {capability} phase is not an authentic installed compiled member"
-                    )));
-                }
+            }
+            if !is_found {
+                return Err(error(format!(
+                    "original {capability} phase is not an authentic installed compiled member"
+                )));
             }
         }
     }
+    Ok(images)
+}
+
+/// The catalog binds source-phase behavior to the exact installed compiled
+/// members. Executable authority remains with the common protected leaf matcher.
+pub(crate) fn controller_source(request: &NativeNodeRequest<'_, '_>) -> Result<String, RunError> {
+    let mut images = collect_dependency_capabilities(request)?;
     let name = request
         .node
         .derivation

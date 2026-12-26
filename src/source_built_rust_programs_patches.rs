@@ -68,18 +68,18 @@ fn require_produced(reference: &ArtifactRef, label: &str) -> Result<(), RunError
     }
 }
 
-/// Materialize the original selected source transformations before compiling a
-/// stage. Runtime/library/configuration producers remain separate from source
-/// repair; the compiler link/env/overlay source-mode repairs are parent-owned.
-pub(crate) fn author(
-    _request: &AuthoringRequest<'_>,
-    source_tree: ArtifactRef,
-    transformer: ArtifactRef,
-    selection: PatchSelection<'_>,
-) -> Result<Fragment, RunError> {
-    require_produced(&source_tree, "original extracted source tree")?;
-    require_produced(&transformer, "processless source transformer")?;
-    let mut inputs = BTreeMap::from([("original".into(), source_tree), ("transformer".into(), transformer)]);
+struct ResolvedSelection<'a> {
+    mode: &'static str,
+    version: &'a str,
+    policy: RecipeWord,
+    extra_arguments: Vec<RecipeWord>,
+    runtime_mounts: BTreeMap<String, String>,
+}
+
+fn resolve_selection<'a>(
+    selection: PatchSelection<'a>,
+    inputs: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<ResolvedSelection<'a>, RunError> {
     let mut extra_arguments = Vec::new();
     let mut runtime_mounts = BTreeMap::new();
     let (mode, version, policy) = match selection {
@@ -109,15 +109,19 @@ pub(crate) fn author(
             ("successor", version, literal("-"))
         }
     };
-    let id = format!("patches-{mode}-{version}");
-    let patched = ArtifactRef::Produced {
-        action_id: format!("{STAGE}/{id}"),
-        output_id: "patched".into(),
-    };
-    let helper = super::helper_source_ref(HELPER_PATH);
+    Ok(ResolvedSelection {
+        mode,
+        version,
+        policy,
+        extra_arguments,
+        runtime_mounts,
+    })
+}
+
+fn build_patch_step(id: String, inputs: BTreeMap<String, ArtifactRef>, resolved: ResolvedSelection<'_>) -> RecipeStep {
     let mut arguments = vec![
-        literal(mode),
-        literal(version),
+        literal(resolved.mode),
+        literal(resolved.version),
         input("original"),
         RecipeWord {
             parts: vec![WordPart::Output {
@@ -125,43 +129,66 @@ pub(crate) fn author(
                 path: String::new(),
             }],
         },
-        policy,
+        resolved.policy,
     ];
-    arguments.extend(extra_arguments);
+    arguments.extend(resolved.extra_arguments);
+    RecipeStep {
+        id,
+        inputs,
+        outputs: BTreeMap::from([
+            ("patched".into(), RecipeOutput {
+                kind: ArtifactKind::Tree,
+                bytes_max: 32 * 1024 * 1024 * 1024,
+            }),
+            ("stdout".into(), RecipeOutput {
+                kind: ArtifactKind::Text,
+                bytes_max: 16 * 1024 * 1024,
+            }),
+            ("stderr".into(), RecipeOutput {
+                kind: ArtifactKind::Text,
+                bytes_max: 16 * 1024 * 1024,
+            }),
+        ]),
+        operation: RecipeOperation::Exec {
+            invocation_input: None,
+            merge_stderr: false,
+            executable_input: "transformer".into(),
+            arguments,
+            environment: BTreeMap::new(),
+            runtime_mounts: resolved.runtime_mounts,
+            guard: None,
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    }
+}
+
+/// Materialize the original selected source transformations before compiling a
+/// stage. Runtime/library/configuration producers remain separate from source
+/// repair; the compiler link/env/overlay source-mode repairs are parent-owned.
+pub(crate) fn author(
+    _request: &AuthoringRequest<'_>,
+    source_tree: ArtifactRef,
+    transformer: ArtifactRef,
+    selection: PatchSelection<'_>,
+) -> Result<Fragment, RunError> {
+    require_produced(&source_tree, "original extracted source tree")?;
+    require_produced(&transformer, "processless source transformer")?;
+    let mut inputs = BTreeMap::from([("original".into(), source_tree), ("transformer".into(), transformer)]);
+    let resolved = resolve_selection(selection, &mut inputs)?;
+    let id = format!("patches-{}-{}", resolved.mode, resolved.version);
+    let patched = ArtifactRef::Produced {
+        action_id: format!("{STAGE}/{id}"),
+        output_id: "patched".into(),
+    };
+    let helper = super::helper_source_ref(HELPER_PATH);
+    let step = build_patch_step(id, inputs, resolved);
     Ok(Fragment {
-        steps: vec![RecipeStep {
-            id,
-            inputs,
-            outputs: BTreeMap::from([
-                ("patched".into(), RecipeOutput {
-                    kind: ArtifactKind::Tree,
-                    bytes_max: 32 * 1024 * 1024 * 1024,
-                }),
-                ("stdout".into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: 16 * 1024 * 1024,
-                }),
-                ("stderr".into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: 16 * 1024 * 1024,
-                }),
-            ]),
-            operation: RecipeOperation::Exec {
-                invocation_input: None,
-                merge_stderr: false,
-                executable_input: "transformer".into(),
-                arguments,
-                environment: BTreeMap::new(),
-                runtime_mounts,
-                guard: None,
-                cwd_input: None,
-                cwd_output: None,
-                stdin_input: None,
-                output_seeds: BTreeMap::new(),
-                command_state: None,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            },
-        }],
+        steps: vec![step],
         files: BTreeMap::from([
             (HELPER_PATH.into(), HELPER_SOURCE.into()),
             (METADATA_PATH.into(), METADATA_SOURCE.into()),

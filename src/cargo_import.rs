@@ -317,12 +317,9 @@ pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunE
     let targets = [options.project_file, options.inputs_file];
     let target_identity = import_targets_identity(&targets);
     let effects = import_effect_plan(
-        CARGO_IMPORT_READ_EFFECT,
-        CARGO_IMPORT_WRITE_EFFECT,
-        CARGO_IMPORT_READBACK_EFFECT,
+        (CARGO_IMPORT_READ_EFFECT, CARGO_IMPORT_WRITE_EFFECT, CARGO_IMPORT_READBACK_EFFECT),
         &target_identity,
-        2,
-        GENERATED_FILE_OPERATION_COUNT as u32,
+        (2, GENERATED_FILE_OPERATION_COUNT as u32),
         options.apply,
     )?;
     let output = ImportOutputPort::open(options.root)?;

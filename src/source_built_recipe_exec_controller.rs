@@ -113,35 +113,8 @@ pub(super) fn run(
         .iter()
         .find(|controller| controller.id == root)
         .ok_or_else(|| error("missing admitted compact source controller"))?;
-    let bindings = BindingOverlay {
-        base: &prepared.bindings,
-        dynamic: Some(&execution.dynamic_bindings),
-    };
-    if let Some((outcome, codes, inputs, hashes)) = guard_decision(&bindings, step, &execution.outputs)? {
-        let action =
-            crate::source_built_fixed_point_action_trust::controller_guard_action(controller).map_err(error)?;
-        let mut decision = event(
-            &action,
-            ExecutionEventKind::GuardDecision {
-                outcome,
-                exit_codes: codes.clone(),
-            },
-            String::new(),
-            hashes,
-            Vec::new(),
-            false,
-            false,
-            0,
-            0,
-        );
-        decision.executable_producer = None;
-        decision.inputs = inputs;
-        journal(&mut execution.raw, &decision)?;
-        emit(decision)?;
-        if outcome == GuardOutcome::Skipped {
-            execution.phase_outcomes.insert(root, PhaseOutcome::Skipped { guard_codes: codes });
-            return Ok(());
-        }
+    if check_controller_guard(execution, step, controller, &root, emit)? {
+        return Ok(());
     }
     let templates = step_templates(stage, s)?;
     let start = templates
@@ -149,10 +122,64 @@ pub(super) fn run(
         .find(|template| template.position.role == Start)
         .ok_or_else(|| error("missing controller entry template"))?;
     let started = execute(execution, controller, start, 0, emit)?;
-    let mut done = status(execution, &started)? == 1;
+    let (producer, turns) = run_controller_turns(execution, controller, &templates, started, emit)?;
+    outcome(execution, controller, producer, turns)?;
+    let finish = templates
+        .iter()
+        .find(|template| template.position.role == Finish)
+        .ok_or_else(|| error("missing controller finish template"))?;
+    execute(execution, controller, finish, turns, emit)?;
+    Ok(())
+}
+
+fn check_controller_guard(
+    execution: &mut RecipeExecution<'_>,
+    step: &RecipeStep,
+    controller: &ActionControllerSpec,
+    root: &str,
+    emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+) -> Result<bool, RunError> {
+    let bindings = BindingOverlay {
+        base: &execution.prepared.bindings,
+        dynamic: Some(&execution.dynamic_bindings),
+    };
+    let Some((outcome, codes, inputs, hashes)) = guard_decision(&bindings, step, &execution.outputs)? else {
+        return Ok(false);
+    };
+    let action = crate::source_built_fixed_point_action_trust::controller_guard_action(controller).map_err(error)?;
+    let mut decision = event(
+        &action,
+        ExecutionEventKind::GuardDecision {
+            outcome,
+            exit_codes: codes.clone(),
+        },
+        (String::new(), hashes, Vec::new()),
+        (false, false),
+        (0, 0),
+    );
+    decision.executable_producer = None;
+    decision.inputs = inputs;
+    journal(&mut execution.raw, &decision)?;
+    emit(decision)?;
+    if outcome == GuardOutcome::Skipped {
+        execution.phase_outcomes.insert(root.to_string(), PhaseOutcome::Skipped { guard_codes: codes });
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn run_controller_turns(
+    execution: &mut RecipeExecution<'_>,
+    controller: &ActionControllerSpec,
+    templates: &[StepTemplate],
+    started: String,
+    emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+) -> Result<(String, u32), RunError> {
+    use ActionControllerRole::*;
+    let mut is_done = status(execution, &started)? == 1;
     let mut turns = 0u32;
     let mut producer = started;
-    while !done {
+    while !is_done {
         if turns >= controller.commands_max {
             return Err(error("original source controller command bound exhausted before done"));
         }
@@ -169,17 +196,11 @@ pub(super) fn run(
                 }
             }
             if template.position.role == Resume {
-                done = status(execution, &id)? == 1;
+                is_done = status(execution, &id)? == 1;
                 producer = id;
             }
         }
         turns = turns.checked_add(1).ok_or_else(|| error("source controller ordinal overflow"))?;
     }
-    outcome(execution, controller, producer, turns)?;
-    let finish = templates
-        .iter()
-        .find(|template| template.position.role == Finish)
-        .ok_or_else(|| error("missing controller finish template"))?;
-    execute(execution, controller, finish, turns, emit)?;
-    Ok(())
+    Ok((producer, turns))
 }

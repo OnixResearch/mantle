@@ -18,8 +18,6 @@ mod bootstrap_source_root;
 mod bootstrap_validate;
 mod build_application;
 mod build_cmd;
-// Compatibility correctness primitives currently exercised by `build_correctness::tests`.
-#[allow(dead_code)]
 pub mod build_correctness;
 mod build_failure;
 mod build_interchange;
@@ -50,12 +48,7 @@ mod content_bound_requirement_evidence;
 pub mod devenv_bridge;
 pub mod devshell_realise;
 pub mod direnv_fast;
-// Core tests for the distributed-evaluation feasibility assessment; the probe
-// shell (`distributed_eval_assess`) is the only other consumer.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(dead_code, tigerstyle::bool_naming, tigerstyle::unbounded_collection_growth)]
+#[cfg(test)]
 mod distributed_eval_assessment;
 mod early_native_row_receipt;
 mod early_native_row_receipt_shell;
@@ -69,8 +62,6 @@ mod evaluation_cmd;
 mod evaluation_stream_output;
 mod evaluator_budget;
 mod expression_scratch;
-// Retains compatibility-only batch dispatch surfaces pending full caller wiring.
-#[allow(dead_code)]
 mod external_batch_dispatch;
 mod filegen_cmd;
 mod final_native_row_receipt_shell;
@@ -80,22 +71,6 @@ mod fleet_exec_cmd;
 mod foreign_derivation_import;
 mod foreign_executable_plan;
 mod foreign_graph_compiler;
-// Foreign-import adapters mirror external receipt fields and preserve their typed error payloads at
-// the CLI boundary.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    clippy::result_large_err,
-    clippy::too_many_arguments,
-    tigerstyle::bool_naming,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod foreign_import_cmd;
 mod foreign_provenance_audit;
 mod foreign_realization;
@@ -113,9 +88,6 @@ mod generated_file_check;
 mod generated_file_write;
 mod global_reproducibility_cmd;
 mod global_reproducibility_release;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ambient_clock, tigerstyle::bool_naming)]
 mod host_environment;
 pub mod iets_bridge;
 mod linux_rename;
@@ -123,21 +95,7 @@ mod log_cmd;
 #[cfg(test)]
 mod machine_contract_producer_tests;
 mod mantlepkgs_adapter;
-// Mantlepkgs command enum preserves unboxed CLI payloads and existing dispatch adapter arguments.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
 mod fast_daemon_cmd;
-#[allow(
-    clippy::large_enum_variant,
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod mantlepkgs_cmd;
 mod mantlepkgs_minify_cmd;
 mod mantlepkgs_version_cmd;
@@ -150,25 +108,9 @@ mod nix_derivation_adapter;
 #[cfg(test)]
 mod nix_evidence_core;
 mod nix_index_midx;
-// Retains compatibility-only demo bundle fields exercised by unit tests.
-#[allow(dead_code)]
 mod nix_free_demo_bundle;
 mod nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::catch_all_on_enum,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod nix_gateway;
 mod nix_onramp_cmd;
 mod nix_producer;
@@ -182,21 +124,8 @@ mod offline_cargo;
 pub mod operator_contract;
 mod operator_diagnostics;
 pub mod p2p_pool_offload;
-// The comparison report shell lands in task I5 of
-// `evaluate-picolibc-stagex-runtime`; until then only core tests consume it.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(dead_code, tigerstyle::unbounded_collection_growth)]
+#[cfg(test)]
 mod picolibc_comparison;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::too_many_parameters
-)]
 mod pin_import;
 mod portable_receipt;
 mod presentation;
@@ -264,9 +193,6 @@ mod remote_service_secrets;
 mod remote_telemetry_export;
 mod remote_test_interruption;
 mod remote_trace_context;
-// Transfer variants preserve complete resumable protocol records, including compatibility-only
-// states.
-#[allow(dead_code, clippy::large_enum_variant)]
 mod remote_transfer;
 mod run_binary_selection;
 mod rust_bootstrap_patch_plan;
@@ -327,105 +253,17 @@ mod source_built_fixed_point_receipt;
 mod source_built_fixed_point_resume;
 mod source_built_fixed_point_resume_bundle;
 mod source_built_fixed_point_rust_actions;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::no_recursion,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_fixed_point_shell;
 mod source_built_fixed_point_stagex_actions;
 pub mod source_built_fixed_point_stagex_adoption;
 pub mod source_built_fixed_point_trust_report;
 pub mod source_built_fixed_point_verifier_self_test;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::negated_predicate,
-    tigerstyle::no_panic,
-    tigerstyle::no_unwrap,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_mantle_programs;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::nested_conditionals,
-    tigerstyle::no_panic,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_native_programs;
 mod source_built_program_authoring;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::nested_conditionals,
-    tigerstyle::no_recursion,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_recipe;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::nested_conditionals,
-    tigerstyle::no_recursion,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth,
-    tigerstyle::unbounded_loop,
-    tigerstyle::unchecked_narrowing
-)]
 mod source_built_recipe_exec;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::catch_all_on_enum,
-    tigerstyle::function_length,
-    tigerstyle::nested_conditionals,
-    tigerstyle::no_recursion,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_rust_programs;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::catch_all_on_enum,
-    tigerstyle::function_length,
-    tigerstyle::no_recursion,
-    tigerstyle::no_unwrap,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_built_stagex_programs;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -484,17 +322,6 @@ mod stagex_tinycc;
 mod stagex_tinycc27;
 mod stagex_transition;
 pub mod stale_fuse_reaper;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::catch_all_on_enum,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::no_panic,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters
-)]
 mod store_cmd;
 pub mod store_delta_cmd;
 mod structured_refactor;
@@ -504,9 +331,7 @@ mod transcript_cmd;
 mod trusted_keys;
 mod ucan_cmd;
 pub mod user_profile_cmd;
-// Vendor manifests preserve heterogeneous source identities and compatibility-only validation
-// branches.
-#[allow(dead_code)]
+#[cfg(test)]
 mod vendor_source_manifest;
 mod verification_gauntlet_cmd;
 mod wasm_component_cmd;

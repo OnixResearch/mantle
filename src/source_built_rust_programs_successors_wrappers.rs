@@ -108,50 +108,29 @@ pub(crate) struct TargetWrappersRequest<'a> {
     pub(crate) initial_workspace: ArtifactRef,
 }
 
-pub(crate) fn append_target_wrappers(
-    recipe: &mut SourceRecipe,
-    params: TargetWrappersRequest<'_>,
-) -> Result<ArtifactRef, RunError> {
-    let TargetWrappersRequest {
-        request,
-        id,
-        package,
-        controller,
-        runtime_tree,
-        first,
-        cc_path,
-        cxx_path,
-        initial_workspace,
-    } = params;
-    for path in [cc_path, cxx_path] {
+fn build_target_wrappers_script(params: &TargetWrappersRequest<'_>, shell: &str) -> Result<String, RunError> {
+    for path in [params.cc_path, params.cxx_path] {
         crate::source_built_recipe::relative(path, false)?;
     }
-    let generator = original_target_cc_generator(request, first)?;
+    let generator = original_target_cc_generator(params.request, params.first)?;
     // Original companion algorithm: select CXX through MANTLE_TARGET_CC_PATH,
     // export it, then exec the same CC wrapper with the untouched argument list.
     // Its existing source body and constants must be exactly the admitted ones.
     validate(
-        request,
-        if first {
+        params.request,
+        if params.first {
             "push_first_stage_target_companion_wrappers"
         } else {
             "push_rustc_source_target_companion_wrappers"
         },
     )?;
-    let world = super::super::llvm::native_command_world(request)?;
-    let shell = world
-        .runtime_mounts
-        .iter()
-        .find(|(_, name)| name.as_str() == "native-command-host-busybox")
-        .map(|(root, _)| format!("{root}/bin/sh"))
-        .ok_or_else(|| error("original full-source shell root missing"))?;
     let mut script = format!(
         "set -eu\nSHELL_PROGRAM={}\ntarget_alias_dir=/tmp/target-wrappers\ntarget_runtime_dir=/mantle-rust-runtime\ntarget_cc_path=/inputs/package/target-wrappers/sdk-cc\nmkdir -p \"$target_alias_dir\"\n",
-        shell_quote(&shell)
+        shell_quote(shell)
     );
     for (name, path, response) in [
-        ("sdk-cc", cc_path, "native-sdk-cc"),
-        ("sdk-cxx", cxx_path, "native-sdk-cxx"),
+        ("sdk-cc", params.cc_path, "native-sdk-cc"),
+        ("sdk-cxx", params.cxx_path, "native-sdk-cxx"),
     ] {
         let body = format!("#!/bin/sh\nexec \"/inputs/package/{path}\" @\"/inputs/package/{response}\" \"$@\"\n");
         write_script(&mut script, &format!("/tmp/target-wrappers/{name}"), &body);
@@ -162,12 +141,36 @@ pub(crate) fn append_target_wrappers(
         "/tmp/target-wrappers/c++",
         "#!/bin/sh\nset -eu\nMANTLE_TARGET_CC_PATH=\"/inputs/package/target-wrappers/sdk-cxx\"\nexport MANTLE_TARGET_CC_PATH\nexec \"/inputs/package/target-wrappers/cc\" \"$@\"\n",
     );
-    validate(request, "provider_local_mrustc_rustc_wrapper")?;
+    validate(params.request, "provider_local_mrustc_rustc_wrapper")?;
     write_script(
         &mut script,
         "/tmp/target-wrappers/rustc",
         "#!/bin/sh\nset -eu\nhas_sysroot=false\nfor arg in \"$@\"; do\n  case \"$arg\" in --sysroot|--sysroot=*) has_sysroot=true ;; esac\ndone\nif [ \"$has_sysroot\" = false ]; then set -- --sysroot \"$MANTLE_CAIRN_SYSROOT\" \"$@\"; fi\nexec \"/inputs/package/rustc\" \"$@\"\n",
     );
+    Ok(script)
+}
+
+pub(crate) fn append_target_wrappers(
+    recipe: &mut SourceRecipe,
+    params: TargetWrappersRequest<'_>,
+) -> Result<ArtifactRef, RunError> {
+    let world = super::super::llvm::native_command_world(params.request)?;
+    let shell = world
+        .runtime_mounts
+        .iter()
+        .find(|(_, name)| name.as_str() == "native-command-host-busybox")
+        .map(|(root, _)| format!("{root}/bin/sh"))
+        .ok_or_else(|| error("original full-source shell root missing"))?;
+    let script = build_target_wrappers_script(&params, &shell)?;
+    let TargetWrappersRequest {
+        request,
+        id,
+        package,
+        controller,
+        runtime_tree,
+        initial_workspace,
+        ..
+    } = params;
     let mut inputs = world.inputs;
     inputs.insert("package".into(), package);
     inputs.insert("rust-runtime".into(), runtime_tree);

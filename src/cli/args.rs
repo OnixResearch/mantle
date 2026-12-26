@@ -5415,9 +5415,83 @@ pub enum SourceAction {
     },
 }
 
-// Keep Clap's owned source-bundle DTO unboxed; boxing the largest variant adds
-// an allocation to every parsed command without changing its admitted fields.
-#[allow(clippy::large_enum_variant)]
+#[derive(clap::Args, Debug, Clone)]
+pub struct SourceBundleBootstrapProfileArgs {
+    /// Profile mode: legacy-seed, source-root, self-build-proof, fresh-clone-inputs,
+    /// fresh-clone-fixed-point, fresh-clone-lock-vendor-inputs,
+    /// fresh-clone-lock-vendor-fixed-point, or source-built-fixed-point
+    #[arg(long, default_value = "legacy-seed")]
+    pub mode: String,
+
+    /// Provider archive payload path
+    #[arg(long = "provider-archive")]
+    pub provider_archive: std::path::PathBuf,
+
+    /// Provider manifest JSON path
+    #[arg(long = "provider-manifest")]
+    pub provider_manifest: std::path::PathBuf,
+
+    /// Bootstrap source archive/root payload; repeat for multiple inputs
+    #[arg(long = "bootstrap-source")]
+    pub bootstrap_sources: Vec<std::path::PathBuf>,
+
+    /// Exact authenticated StageX source-bundle manifest for source-built fixed-point mode
+    #[arg(long = "stagex-source-bundle")]
+    pub stagex_source_bundle: Option<std::path::PathBuf>,
+
+    /// Mantle source tree for self-build and lock-vendor source profiles
+    #[arg(long = "mantle-source")]
+    pub mantle_source: Option<std::path::PathBuf>,
+
+    /// Vendored Cargo input directory for self-build proof mode
+    #[arg(long = "vendor-deps")]
+    pub vendor_deps: Option<std::path::PathBuf>,
+
+    /// Realized lock-vendor producer executable for the separately acquired vendor tree
+    #[arg(long = "lock-vendor-producer")]
+    pub lock_vendor_producer: Option<std::path::PathBuf>,
+
+    /// Canonical selected lock-vendor hash table (not the mutable full table)
+    #[arg(long = "lock-vendor-selected-table")]
+    pub lock_vendor_selected_table: Option<std::path::PathBuf>,
+
+    /// Producer output store path; verify its signature and bytes independently
+    #[arg(long = "lock-vendor-output")]
+    pub lock_vendor_output: Option<std::path::PathBuf>,
+
+    /// Admitted native dynamic-plan producer derivation path from the build report
+    #[arg(long = "lock-vendor-parent-drv-path")]
+    pub lock_vendor_parent_drv_path: Option<String>,
+
+    /// Accepted native dynamic-plan canonical BLAKE3 digest from the build report
+    #[arg(long = "lock-vendor-plan-digest")]
+    pub lock_vendor_plan_digest: Option<String>,
+    /// Previously verified vendor tree omitted from the new source archive
+    #[arg(long = "excluded-vendor-deps")]
+    pub excluded_vendor_deps: Option<std::path::PathBuf>,
+
+    /// Toolchain/source-root record for source-root or proof modes
+    #[arg(long = "toolchain-source-root")]
+    pub toolchain_source_root: Option<std::path::PathBuf>,
+
+    /// Proof input payload; repeat for multiple proof inputs
+    #[arg(long = "proof-input")]
+    pub proof_inputs: Vec<std::path::PathBuf>,
+
+    /// Materialized source bundle whose records are merged into the profile; repeat for
+    /// multiple bundles
+    #[arg(long = "include-bundle")]
+    pub include_bundles: Vec<std::path::PathBuf>,
+
+    /// Bundle output path. If omitted, print the profile plan report.
+    #[arg(long)]
+    pub to: Option<std::path::PathBuf>,
+
+    /// Compare the generated profile with imported/pinned source state
+    #[arg(long)]
+    pub preflight: bool,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum SourceBundleAction {
     /// Plan source records without mutating source state
@@ -5468,81 +5542,7 @@ pub enum SourceBundleAction {
         fetch_missing: bool,
     },
     /// Build a named bootstrap source-bundle profile from local inputs
-    BootstrapProfile {
-        /// Profile mode: legacy-seed, source-root, self-build-proof, fresh-clone-inputs,
-        /// fresh-clone-fixed-point, fresh-clone-lock-vendor-inputs,
-        /// fresh-clone-lock-vendor-fixed-point, or source-built-fixed-point
-        #[arg(long, default_value = "legacy-seed")]
-        mode: String,
-
-        /// Provider archive payload path
-        #[arg(long = "provider-archive")]
-        provider_archive: std::path::PathBuf,
-
-        /// Provider manifest JSON path
-        #[arg(long = "provider-manifest")]
-        provider_manifest: std::path::PathBuf,
-
-        /// Bootstrap source archive/root payload; repeat for multiple inputs
-        #[arg(long = "bootstrap-source")]
-        bootstrap_sources: Vec<std::path::PathBuf>,
-
-        /// Exact authenticated StageX source-bundle manifest for source-built fixed-point mode
-        #[arg(long = "stagex-source-bundle")]
-        stagex_source_bundle: Option<std::path::PathBuf>,
-
-        /// Mantle source tree for self-build and lock-vendor source profiles
-        #[arg(long = "mantle-source")]
-        mantle_source: Option<std::path::PathBuf>,
-
-        /// Vendored Cargo input directory for self-build proof mode
-        #[arg(long = "vendor-deps")]
-        vendor_deps: Option<std::path::PathBuf>,
-
-        /// Realized lock-vendor producer executable for the separately acquired vendor tree
-        #[arg(long = "lock-vendor-producer")]
-        lock_vendor_producer: Option<std::path::PathBuf>,
-
-        /// Canonical selected lock-vendor hash table (not the mutable full table)
-        #[arg(long = "lock-vendor-selected-table")]
-        lock_vendor_selected_table: Option<std::path::PathBuf>,
-
-        /// Producer output store path; verify its signature and bytes independently
-        #[arg(long = "lock-vendor-output")]
-        lock_vendor_output: Option<std::path::PathBuf>,
-
-        /// Admitted native dynamic-plan producer derivation path from the build report
-        #[arg(long = "lock-vendor-parent-drv-path")]
-        lock_vendor_parent_drv_path: Option<String>,
-
-        /// Accepted native dynamic-plan canonical BLAKE3 digest from the build report
-        #[arg(long = "lock-vendor-plan-digest")]
-        lock_vendor_plan_digest: Option<String>,
-        /// Previously verified vendor tree omitted from the new source archive
-        #[arg(long = "excluded-vendor-deps")]
-        excluded_vendor_deps: Option<std::path::PathBuf>,
-
-        /// Toolchain/source-root record for source-root or proof modes
-        #[arg(long = "toolchain-source-root")]
-        toolchain_source_root: Option<std::path::PathBuf>,
-
-        /// Proof input payload; repeat for multiple proof inputs
-        #[arg(long = "proof-input")]
-        proof_inputs: Vec<std::path::PathBuf>,
-
-        /// Materialized source bundle whose records are merged into the profile; repeat for
-        /// multiple bundles
-        #[arg(long = "include-bundle")]
-        include_bundles: Vec<std::path::PathBuf>,
-
-        /// Bundle output path. If omitted, print the profile plan report.
-        #[arg(long)]
-        to: Option<std::path::PathBuf>,
-
-        /// Compare the generated profile with imported/pinned source state
-        #[arg(long)]
-        preflight: bool,
-    },
+    BootstrapProfile(Box<SourceBundleBootstrapProfileArgs>),
     /// Replace only the Mantle source record in a verified source-built profile
     RefreshMantleSource {
         /// Existing source-built fixed-point profile

@@ -38,17 +38,59 @@ fn bounded(kind: ArtifactKind) -> RecipeOutput {
     }
 }
 
+pub(super) struct CommandSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) executable: ArtifactRef,
+    pub(super) inputs: BTreeMap<String, ArtifactRef>,
+    pub(super) arguments: Vec<RecipeWord>,
+    pub(super) outputs: &'a [(&'a str, ArtifactKind)],
+    pub(super) stdin: Option<&'a str>,
+    pub(super) exit_code: i32,
+}
+
+pub(super) struct CompileSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) source: ArtifactRef,
+    pub(super) path: &'a str,
+    pub(super) includes: &'a [&'a str],
+    pub(super) flags: &'a [&'a str],
+}
+
+pub(super) struct TransformSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) source: ArtifactRef,
+    pub(super) path: &'a str,
+    pub(super) operation: &'a str,
+    pub(super) parameters: &'a [&'a str],
+}
+
+pub(super) struct ObservationSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) executable: ArtifactRef,
+    pub(super) args: &'a [&'a str],
+    pub(super) stdin_text: &'a str,
+    pub(super) code: i32,
+    pub(super) published: Option<&'a str>,
+}
+
 pub(super) fn command(
     builder: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    executable: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
-    arguments: Vec<RecipeWord>,
-    outputs: &[(&str, ArtifactKind)],
-    stdin: Option<&str>,
-    exit_code: i32,
+    spec: CommandSpec<'_>,
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    let CommandSpec {
+        tool,
+        id,
+        executable,
+        mut inputs,
+        arguments,
+        outputs,
+        stdin,
+        exit_code,
+    } = spec;
     inputs.insert("executable".into(), executable);
     let mut outputs: BTreeMap<String, RecipeOutput> =
         outputs.iter().map(|(id, kind)| ((*id).into(), bounded(*kind))).collect();
@@ -89,18 +131,48 @@ pub(super) fn prefixed(prefix: &str, mut word: RecipeWord) -> RecipeWord {
     word
 }
 
-pub(super) fn compile(
+fn set_last_cwd_input(builder: &mut TransitionBuilder, name: &str) {
+    if let Some(RecipeStep {
+        operation: RecipeOperation::Exec { cwd_input, .. },
+        ..
+    }) = builder.recipe.steps.last_mut()
+    {
+        *cwd_input = Some(name.into());
+    }
+}
+
+fn set_last_cwd_output_seed(
     builder: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    source: ArtifactRef,
-    path: &str,
-    includes: &[&str],
-    flags: &[&str],
-) -> Result<ArtifactRef, RunError> {
+    output_name: &str,
+    seed_name: &str,
+    missing_message: &str,
+) -> Result<(), RunError> {
+    let step = builder.recipe.steps.last_mut().ok_or_else(|| crate::source_built_recipe::error(missing_message))?;
+    if let RecipeOperation::Exec {
+        cwd_output,
+        output_seeds,
+        ..
+    } = &mut step.operation
+    {
+        *cwd_output = Some(output_name.into());
+        output_seeds.insert(output_name.into(), seed_name.into());
+    }
+    Ok(())
+}
+
+pub(super) fn compile(builder: &mut TransitionBuilder, spec: CompileSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let CompileSpec {
+        tool,
+        id,
+        source,
+        path,
+        includes,
+        flags,
+    } = spec;
     let compiler = builder.artifact("tcc-musl-v2")?;
     let headers = builder.artifact("musl-native-headers")?;
-    let mut args = vec![literal("-c")];
+    let mut args = Vec::with_capacity(includes.len() + flags.len() + 7);
+    args.push(literal("-c"));
     if path.is_empty() {
         args.extend([literal("-x"), literal("c")]);
     }
@@ -122,24 +194,18 @@ pub(super) fn compile(
         literal("-o"),
         output("object", ""),
     ]);
-    let outputs = command(
-        builder,
+    let outputs = command(builder, CommandSpec {
         tool,
         id,
-        compiler,
-        BTreeMap::from([("source".into(), source), ("headers".into(), headers)]),
-        args,
-        &[("object", ArtifactKind::Object)],
-        None,
-        0,
-    )?;
-    if !path.is_empty()
-        && let Some(RecipeStep {
-            operation: RecipeOperation::Exec { cwd_input, .. },
-            ..
-        }) = builder.recipe.steps.last_mut()
-    {
-        *cwd_input = Some("source".into());
+        executable: compiler,
+        inputs: BTreeMap::from([("source".into(), source), ("headers".into(), headers)]),
+        arguments: args,
+        outputs: &[("object", ArtifactKind::Object)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    if !path.is_empty() {
+        set_last_cwd_input(builder, "source");
     }
     Ok(outputs["object"].clone())
 }
@@ -155,21 +221,30 @@ pub(super) fn link(
         ("crt1".into(), builder.artifact("musl-native-crt1")?),
         ("libc".into(), builder.artifact("musl-native-libc")?),
     ]);
-    let mut args = vec![
+    let mut args = Vec::with_capacity(objects.len() + 6);
+    args.extend([
         literal("-nostdlib"),
         literal("-static"),
         literal("-o"),
         output("program", ""),
         input("crt1", ""),
-    ];
+    ]);
     for (index, object) in objects.into_iter().enumerate() {
         let name = format!("object-{index:03}");
         args.push(input(&name, ""));
         inputs.insert(name, object);
     }
     args.push(input("libc", ""));
-    let outputs =
-        command(builder, tool, id, compiler, inputs, args, &[("program", ArtifactKind::Executable)], None, 0)?;
+    let outputs = command(builder, CommandSpec {
+        tool,
+        id,
+        executable: compiler,
+        inputs,
+        arguments: args,
+        outputs: &[("program", ArtifactKind::Executable)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(outputs["program"].clone())
 }
 
@@ -178,51 +253,49 @@ pub(super) fn helper(builder: &mut TransitionBuilder, tool: &str) -> Result<Arti
         return Ok(reference.clone());
     }
     let source = builder.authored("helpers/stagex-late-source-transform.c", TRANSFORM_C.to_string())?;
-    let object = compile(builder, tool, "late-transform-compile", source, "", &[], &[])?;
+    let object = compile(builder, CompileSpec {
+        tool,
+        id: "late-transform-compile",
+        source,
+        path: "",
+        includes: &[],
+        flags: &[],
+    })?;
     let program = link(builder, tool, "late-transform-link", vec![object])?;
     builder.artifacts.insert("late-source-transform".into(), program.clone());
     Ok(program)
 }
 
-pub(super) fn transform(
-    builder: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    source: ArtifactRef,
-    path: &str,
-    operation: &str,
-    parameters: &[&str],
-) -> Result<ArtifactRef, RunError> {
-    let executable = helper(builder, tool)?;
-    let mut arguments = vec![literal(operation), input("source", path), output("text", "")];
-    arguments.extend(parameters.iter().map(|value| literal(value)));
-    let outputs = command(
-        builder,
-        tool,
-        id,
+pub(super) fn transform(builder: &mut TransitionBuilder, spec: TransformSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let executable = helper(builder, spec.tool)?;
+    let mut arguments = Vec::with_capacity(spec.parameters.len() + 3);
+    arguments.extend([literal(spec.operation), input("source", spec.path), output("text", "")]);
+    arguments.extend(spec.parameters.iter().map(|value| literal(value)));
+    let outputs = command(builder, CommandSpec {
+        tool: spec.tool,
+        id: spec.id,
         executable,
-        BTreeMap::from([("source".into(), source)]),
+        inputs: BTreeMap::from([("source".into(), spec.source)]),
         arguments,
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(outputs["text"].clone())
 }
 
 pub(super) fn emit(builder: &mut TransitionBuilder, tool: &str, id: &str, text: &str) -> Result<ArtifactRef, RunError> {
     let executable = helper(builder, tool)?;
-    let result = command(
-        builder,
+    let result = command(builder, CommandSpec {
         tool,
         id,
         executable,
-        BTreeMap::new(),
-        vec![literal("emit"), output("text", ""), literal(text)],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        inputs: BTreeMap::new(),
+        arguments: vec![literal("emit"), output("text", ""), literal(text)],
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(result["text"].clone())
 }
 
@@ -235,55 +308,93 @@ pub(super) fn overlay(
 ) -> Result<ArtifactRef, RunError> {
     let executable = helper(builder, tool)?;
     let mut inputs = BTreeMap::from([("source".into(), source)]);
-    let mut arguments = vec![literal("overlay"), input("source", ""), output("tree", "")];
+    let mut arguments = Vec::with_capacity(entries.len() * 2 + 3);
+    arguments.extend([literal("overlay"), input("source", ""), output("tree", "")]);
     for (index, (path, reference)) in entries.into_iter().enumerate() {
         let name = format!("entry-{index:03}");
         arguments.extend([literal(&path), input(&name, "")]);
         inputs.insert(name, reference);
     }
-    let result = command(builder, tool, id, executable, inputs, arguments, &[("tree", ArtifactKind::Tree)], None, 0)?;
-    Ok(result["tree"].clone())
-}
-
-pub(super) fn observation(
-    builder: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    executable: ArtifactRef,
-    args: &[&str],
-    stdin_text: &str,
-    code: i32,
-    published: Option<&str>,
-) -> Result<ArtifactRef, RunError> {
-    let stdin = emit(builder, tool, &format!("{id}-input"), stdin_text)?;
-    let result = command(
-        builder,
+    let result = command(builder, CommandSpec {
         tool,
         id,
         executable,
-        BTreeMap::from([("stdin".into(), stdin)]),
-        args.iter().map(|arg| literal(arg)).collect(),
-        &[("stdout", ArtifactKind::Text), ("stderr", ArtifactKind::Text)],
-        Some("stdin"),
+        inputs,
+        arguments,
+        outputs: &[("tree", ArtifactKind::Tree)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    Ok(result["tree"].clone())
+}
+
+pub(super) fn observation(builder: &mut TransitionBuilder, spec: ObservationSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let ObservationSpec {
+        tool,
+        id,
+        executable,
+        args,
+        stdin_text,
         code,
-    )?;
+        published,
+    } = spec;
+    let stdin = emit(builder, tool, &format!("{id}-input"), stdin_text)?;
+    let result = command(builder, CommandSpec {
+        tool,
+        id,
+        executable,
+        inputs: BTreeMap::from([("stdin".into(), stdin)]),
+        arguments: args.iter().map(|arg| literal(arg)).collect(),
+        outputs: &[("stdout", ArtifactKind::Text), ("stderr", ArtifactKind::Text)],
+        stdin: Some("stdin"),
+        exit_code: code,
+    })?;
     if let Some(name) = published {
         let observed = verify_observation(builder, tool, name, result["stdout"].clone())?;
         builder.publish(tool, name, observed)?;
     }
-    if id == "m4-prefix-negative" {
-        transform(builder, tool, "m4-prefix-negative-assert", result["stdout"].clone(), "", "not-equal", &[
-            "must-not-expand\n",
-        ])?;
-    }
-    if id == "diffutils-malformed" {
-        transform(builder, tool, "diffutils-malformed-stdout-assert", result["stdout"].clone(), "", "equal", &[""])?;
-    }
+    verify_negative_observation_stdout(builder, tool, id, result["stdout"].clone())?;
     if code == 0 {
         Ok(result["stderr"].clone())
     } else {
-        transform(builder, tool, &format!("{id}-diagnostic-assert"), result["stderr"].clone(), "", "nonempty", &[])
+        transform(builder, TransformSpec {
+            tool,
+            id: &format!("{id}-diagnostic-assert"),
+            source: result["stderr"].clone(),
+            path: "",
+            operation: "nonempty",
+            parameters: &[],
+        })
     }
+}
+
+fn verify_negative_observation_stdout(
+    builder: &mut TransitionBuilder,
+    tool: &str,
+    id: &str,
+    stdout: ArtifactRef,
+) -> Result<(), RunError> {
+    if id == "m4-prefix-negative" {
+        transform(builder, TransformSpec {
+            tool,
+            id: "m4-prefix-negative-assert",
+            source: stdout.clone(),
+            path: "",
+            operation: "not-equal",
+            parameters: &["must-not-expand\n"],
+        })?;
+    }
+    if id == "diffutils-malformed" {
+        transform(builder, TransformSpec {
+            tool,
+            id: "diffutils-malformed-stdout-assert",
+            source: stdout,
+            path: "",
+            operation: "equal",
+            parameters: &[""],
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) fn observation_checks(name: &str) -> &'static [(&'static str, &'static str)] {
@@ -323,8 +434,14 @@ pub(super) fn verify_observation(
     mut reference: ArtifactRef,
 ) -> Result<ArtifactRef, RunError> {
     for (index, (operation, expected)) in observation_checks(name).iter().enumerate() {
-        reference =
-            transform(builder, tool, &format!("{name}-assert-{index}"), reference, "", operation, &[*expected])?;
+        reference = transform(builder, TransformSpec {
+            tool,
+            id: &format!("{name}-assert-{index}"),
+            source: reference,
+            path: "",
+            operation,
+            parameters: &[*expected],
+        })?;
     }
     Ok(reference)
 }
@@ -361,40 +478,61 @@ fn rejection_receipt(
     text: &str,
 ) -> Result<(), RunError> {
     let executable = helper(builder, tool)?;
-    let result = command(
-        builder,
+    let result = command(builder, CommandSpec {
         tool,
-        &format!("{id}-receipt"),
+        id: &format!("{id}-receipt"),
         executable,
-        BTreeMap::from([("diagnostic".into(), diagnostic)]),
-        vec![
+        inputs: BTreeMap::from([("diagnostic".into(), diagnostic)]),
+        arguments: vec![
             literal("receipt"),
             input("diagnostic", ""),
             output("text", ""),
             literal(text),
         ],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     builder.publish(tool, id, result["text"].clone())
 }
 
 fn m4(builder: &mut TransitionBuilder) -> Result<(), RunError> {
+    let program = m4_build(builder)?;
+    m4_smoke(builder, program)
+}
+
+fn m4_build(builder: &mut TransitionBuilder) -> Result<ArtifactRef, RunError> {
     let tool = "m4-build-exec";
     let source = builder.fetcher(tool, "m4-1.4.7-source")?;
     let recipe = builder.source("m4-1.4.7-recipe-source")?;
-    let config = transform(builder, tool, "m4-extract-config", recipe, "", "extract", &[
-        "      $BB cat > lib/config.h <<'EOF'\n",
-        "\nEOF",
-    ])?;
-    let config = transform(builder, tool, "m4-disable-shell-path", config, "", "replace", &[
-        "#define SYSCMD_SHELL \"/bin/sh\"",
-        "#define SYSCMD_SHELL \"/__mantle_stagex_ambient_shell_disabled__\"",
-        "1",
-    ])?;
-    let builtin =
-        transform(builder, tool, "m4-disable-ambient-builtins", source.clone(), "src/builtin.c", "m4-disable", &[])?;
+    let config = transform(builder, TransformSpec {
+        tool,
+        id: "m4-extract-config",
+        source: recipe,
+        path: "",
+        operation: "extract",
+        parameters: &["      $BB cat > lib/config.h <<'EOF'\n", "\nEOF"],
+    })?;
+    let config = transform(builder, TransformSpec {
+        tool,
+        id: "m4-disable-shell-path",
+        source: config,
+        path: "",
+        operation: "replace",
+        parameters: &[
+            "#define SYSCMD_SHELL \"/bin/sh\"",
+            "#define SYSCMD_SHELL \"/__mantle_stagex_ambient_shell_disabled__\"",
+            "1",
+        ],
+    })?;
+    let builtin = transform(builder, TransformSpec {
+        tool,
+        id: "m4-disable-ambient-builtins",
+        source: source.clone(),
+        path: "src/builtin.c",
+        operation: "m4-disable",
+        parameters: &[],
+    })?;
     let tree = overlay(
         builder,
         tool,
@@ -403,7 +541,15 @@ fn m4(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         BTreeMap::from([("lib/config.h".into(), config), ("src/builtin.c".into(), builtin)]),
     )?;
     builder.publish(tool, "m4-configured-source", tree.clone())?;
-    let mut objects = Vec::new();
+    m4_compile_and_link(builder, tool, tree)
+}
+
+fn m4_compile_and_link(
+    builder: &mut TransitionBuilder,
+    tool: &str,
+    tree: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let mut objects = Vec::with_capacity(32);
     for (directory, names) in [
         (
             "lib",
@@ -412,15 +558,14 @@ fn m4(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         ("src", "m4 builtin debug eval format freeze input macro output path symtab"),
     ] {
         for name in names.split_whitespace() {
-            let object = compile(
-                builder,
+            let object = compile(builder, CompileSpec {
                 tool,
-                &format!("m4-{directory}-{name}-compile"),
-                tree.clone(),
-                &format!("{directory}/{name}.c"),
-                &["lib", "src"],
-                &["-DHAVE_CONFIG_H=1", "-DSIZE_MAX=~(size_t)0"],
-            )?;
+                id: &format!("m4-{directory}-{name}-compile"),
+                source: tree.clone(),
+                path: &format!("{directory}/{name}.c"),
+                includes: &["lib", "src"],
+                flags: &["-DHAVE_CONFIG_H=1", "-DSIZE_MAX=~(size_t)0"],
+            })?;
             objects.push(object);
         }
     }
@@ -430,40 +575,51 @@ fn m4(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         .artifacts
         .insert("member:m4-stage/runtime/output/bin/m4".into(), builder.artifact("m4-1.4.7")?);
     builder.artifacts.insert("phase-tool:m4-1.4.7".into(), program.clone());
+    Ok(program)
+}
+
+fn m4_smoke(builder: &mut TransitionBuilder, program: ArtifactRef) -> Result<(), RunError> {
     let smoke = "m4-smoke-exec";
-    observation(builder, smoke, "m4-version", program.clone(), &["--version"], "", 0, Some("m4-version-observation"))?;
-    observation(
-        builder,
-        smoke,
-        "m4-macro",
-        program.clone(),
-        &[],
-        "define(`mantle_value', `42')mantle_value\nifdef(`syscmd',`ambient-enabled',`ambient-disabled')\n",
-        0,
-        Some("m4-macro-observation"),
-    )?;
-    observation(
-        builder,
-        smoke,
-        "m4-prefix",
-        program.clone(),
-        &["-P"],
-        "m4_define(`mantle_prefixed_value', `prefixed-ok')mantle_prefixed_value\n",
-        0,
-        Some("m4-prefix-observation"),
-    )?;
-    observation(
-        builder,
-        smoke,
-        "m4-prefix-negative",
-        program.clone(),
-        &["-P"],
-        "define(`mantle_unprefixed_value', `must-not-expand')mantle_unprefixed_value\n",
-        0,
-        None,
-    )?;
-    let diagnostic =
-        observation(builder, smoke, "m4-malformed", program, &[], "define(`unterminated, `value')\n", 1, None)?;
+    for (id, args, stdin_text, published) in [
+        ("m4-version", &["--version"][..], "", Some("m4-version-observation")),
+        (
+            "m4-macro",
+            &[][..],
+            "define(`mantle_value', `42')mantle_value\nifdef(`syscmd',`ambient-enabled',`ambient-disabled')\n",
+            Some("m4-macro-observation"),
+        ),
+        (
+            "m4-prefix",
+            &["-P"][..],
+            "m4_define(`mantle_prefixed_value', `prefixed-ok')mantle_prefixed_value\n",
+            Some("m4-prefix-observation"),
+        ),
+        (
+            "m4-prefix-negative",
+            &["-P"][..],
+            "define(`mantle_unprefixed_value', `must-not-expand')mantle_unprefixed_value\n",
+            None,
+        ),
+    ] {
+        observation(builder, ObservationSpec {
+            tool: smoke,
+            id,
+            executable: program.clone(),
+            args,
+            stdin_text,
+            code: 0,
+            published,
+        })?;
+    }
+    let diagnostic = observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "m4-malformed",
+        executable: program,
+        args: &[],
+        stdin_text: "define(`unterminated, `value')\n",
+        code: 1,
+        published: None,
+    })?;
     rejection_receipt(
         builder,
         smoke,
@@ -474,11 +630,22 @@ fn m4(builder: &mut TransitionBuilder) -> Result<(), RunError> {
 }
 
 fn diffutils(builder: &mut TransitionBuilder) -> Result<(), RunError> {
+    diffutils_build(builder)?;
+    diffutils_smoke(builder)
+}
+
+fn diffutils_build(builder: &mut TransitionBuilder) -> Result<(), RunError> {
     let tool = "diffutils-build-exec";
     let source = builder.fetcher(tool, "diffutils-2.7-source")?;
     let recipe = builder.source("diffutils-2.7-recipe-source")?;
-    let config =
-        transform(builder, tool, "diffutils-extract-config", recipe, "", "extract", &["      : > config.h\n", ""])?;
+    let config = transform(builder, TransformSpec {
+        tool,
+        id: "diffutils-extract-config",
+        source: recipe,
+        path: "",
+        operation: "extract",
+        parameters: &["      : > config.h\n", ""],
+    })?;
     let tree = overlay(builder, tool, "diffutils-configure", source, BTreeMap::from([("config.h".into(), config)]))?;
     builder.publish(tool, "diffutils-configured-source", tree.clone())?;
     let flags = [
@@ -499,17 +666,17 @@ fn diffutils(builder: &mut TransitionBuilder) -> Result<(), RunError> {
             "diff alloca analyze cmpbuf dir io util context ed ifdef normal side fnmatch getopt getopt1 regex version",
         ),
     ] {
-        let mut objects = Vec::new();
-        for name in names.split_whitespace() {
-            let object = compile(
-                builder,
+        let unit_names: Vec<&str> = names.split_whitespace().collect();
+        let mut objects = Vec::with_capacity(unit_names.len());
+        for name in unit_names {
+            let object = compile(builder, CompileSpec {
                 tool,
-                &format!("diffutils-{target}-{name}-compile"),
-                tree.clone(),
-                &format!("{name}.c"),
-                &[""],
-                &flags,
-            )?;
+                id: &format!("diffutils-{target}-{name}-compile"),
+                source: tree.clone(),
+                path: &format!("{name}.c"),
+                includes: &[""],
+                flags: &flags,
+            })?;
             objects.push(object);
         }
         let program = link(builder, tool, &format!("diffutils-{target}-link"), objects)?;
@@ -518,6 +685,10 @@ fn diffutils(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         builder.artifacts.insert(format!("member:diffutils-stage/runtime/output/bin/{target}"), installed);
         builder.artifacts.insert(format!("phase-tool:diffutils-{target}-2.7"), program);
     }
+    Ok(())
+}
+
+fn diffutils_smoke(builder: &mut TransitionBuilder) -> Result<(), RunError> {
     let smoke = "diffutils-smoke-exec";
     let first = emit(builder, smoke, "diffutils-first-input", "same\n")?;
     let second = emit(builder, smoke, "diffutils-changed-input", "changed\n")?;
@@ -537,58 +708,27 @@ fn diffutils(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         BTreeMap::from([("first.txt".into(), first), ("second.txt".into(), second)]),
     )?;
     for target in ["diff", "cmp"] {
-        let program = builder.artifact(&format!("diffutils-{target}-2.7"))?;
-        command(
-            builder,
-            smoke,
-            &format!("diffutils-{target}-equal"),
-            program.clone(),
-            BTreeMap::from([("files".into(), equal.clone())]),
-            vec![literal("first.txt"), literal("second.txt")],
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            0,
-        )?;
-        if let Some(RecipeStep {
-            operation: RecipeOperation::Exec { cwd_input, .. },
-            ..
-        }) = builder.recipe.steps.last_mut()
-        {
-            *cwd_input = Some("files".into());
-        }
-        let result = command(
-            builder,
-            smoke,
-            &format!("diffutils-{target}-changed"),
-            program,
-            BTreeMap::from([("files".into(), changed.clone())]),
-            vec![literal("first.txt"), literal("second.txt")],
-            &[("stdout", ArtifactKind::Text)],
-            None,
-            1,
-        )?;
-        if let Some(RecipeStep {
-            operation: RecipeOperation::Exec { cwd_input, .. },
-            ..
-        }) = builder.recipe.steps.last_mut()
-        {
-            *cwd_input = Some("files".into());
-        }
-        builder.publish(smoke, &format!("diffutils-{target}-observation"), result["stdout"].clone())?;
+        diffutils_smoke_target(builder, smoke, target, equal.clone(), changed.clone())?;
     }
     let diff = builder.artifact("diffutils-diff-2.7")?;
-    observation(
-        builder,
-        smoke,
-        "diffutils-version",
-        diff.clone(),
-        &["--version"],
-        "",
-        0,
-        Some("diffutils-version-observation"),
-    )?;
-    let diagnostic =
-        observation(builder, smoke, "diffutils-malformed", diff, &["--mantle-invalid-option"], "", 2, None)?;
+    observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "diffutils-version",
+        executable: diff.clone(),
+        args: &["--version"],
+        stdin_text: "",
+        code: 0,
+        published: Some("diffutils-version-observation"),
+    })?;
+    let diagnostic = observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "diffutils-malformed",
+        executable: diff,
+        args: &["--mantle-invalid-option"],
+        stdin_text: "",
+        code: 2,
+        published: None,
+    })?;
     rejection_receipt(
         builder,
         smoke,
@@ -596,6 +736,39 @@ fn diffutils(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         diagnostic,
         "{\"format\":\"mantle-stagex-diffutils-rejection-v1\",\"malformed_input_rejected\":true}\n",
     )
+}
+
+fn diffutils_smoke_target(
+    builder: &mut TransitionBuilder,
+    smoke: &str,
+    target: &str,
+    equal: ArtifactRef,
+    changed: ArtifactRef,
+) -> Result<(), RunError> {
+    let program = builder.artifact(&format!("diffutils-{target}-2.7"))?;
+    command(builder, CommandSpec {
+        tool: smoke,
+        id: &format!("diffutils-{target}-equal"),
+        executable: program.clone(),
+        inputs: BTreeMap::from([("files".into(), equal)]),
+        arguments: vec![literal("first.txt"), literal("second.txt")],
+        outputs: &[("stdout", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    set_last_cwd_input(builder, "files");
+    let result = command(builder, CommandSpec {
+        tool: smoke,
+        id: &format!("diffutils-{target}-changed"),
+        executable: program,
+        inputs: BTreeMap::from([("files".into(), changed)]),
+        arguments: vec![literal("first.txt"), literal("second.txt")],
+        outputs: &[("stdout", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 1,
+    })?;
+    set_last_cwd_input(builder, "files");
+    builder.publish(smoke, &format!("diffutils-{target}-observation"), result["stdout"].clone())
 }
 
 fn grep(builder: &mut TransitionBuilder) -> Result<(), RunError> {
@@ -611,7 +784,14 @@ fn grep(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         BTreeMap::from([("stagex-grep-bridge-runner.c".into(), runner_source)]),
     )?;
     builder.publish(tool, "grep-configured-source", tree.clone())?;
-    let object = compile(builder, tool, "grep-runner-compile", tree.clone(), "stagex-grep-bridge-runner.c", &[], &[])?;
+    let object = compile(builder, CompileSpec {
+        tool,
+        id: "grep-runner-compile",
+        source: tree,
+        path: "stagex-grep-bridge-runner.c",
+        includes: &[],
+        flags: &[],
+    })?;
     let program = link(builder, tool, "grep-runner-link", vec![object])?;
     for id in ["grep-2.4-runner", "egrep-2.4-runner", "fgrep-2.4-runner"] {
         builder.publish(tool, id, program.clone())?;
@@ -622,32 +802,46 @@ fn grep(builder: &mut TransitionBuilder) -> Result<(), RunError> {
     for id in ["grep-2.4-runner", "egrep-2.4-runner", "fgrep-2.4-runner"] {
         builder.artifacts.insert(format!("phase-tool:{id}"), program.clone());
     }
-    let bridge = transform(builder, tool, "grep-bridge-extract", recipe, "", "extract", &[
-        "      $BB cat > grep <<'EOF'\n",
-        "\nEOF\n",
-    ])?;
+    let bridge = transform(builder, TransformSpec {
+        tool,
+        id: "grep-bridge-extract",
+        source: recipe,
+        path: "",
+        operation: "extract",
+        parameters: &["      $BB cat > grep <<'EOF'\n", "\nEOF\n"],
+    })?;
     builder.publish(tool, "grep-2.4-bridge-script", bridge)?;
+    grep_smoke(builder, program)
+}
+
+fn grep_smoke(builder: &mut TransitionBuilder, program: ArtifactRef) -> Result<(), RunError> {
     let smoke = "grep-smoke-exec";
     for (name, args, text) in [
         ("literal", vec!["hello"], "hello\n"),
         ("quiet", vec!["-q", "HELLO"], "HELLO\n"),
         ("anchored", vec!["-E", "^ab"], "abc\n"),
     ] {
-        observation(
-            builder,
-            smoke,
-            &format!("grep-{name}"),
-            program.clone(),
-            &args,
-            text,
-            0,
-            Some(&format!("grep-{name}-observation")),
-        )?;
+        observation(builder, ObservationSpec {
+            tool: smoke,
+            id: &format!("grep-{name}"),
+            executable: program.clone(),
+            args: &args,
+            stdin_text: text,
+            code: 0,
+            published: Some(&format!("grep-{name}-observation")),
+        })?;
     }
     Ok(())
 }
 
 fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
+    let tree = gawk_configure(builder)?;
+    let program = gawk_build(builder, tree)?;
+    gawk_smoke(builder, program)
+}
+
+fn gawk_configure(builder: &mut TransitionBuilder) -> Result<ArtifactRef, RunError> {
+    const MAX_GAWK_OVERLAY_ENTRIES: usize = 64;
     let tool = "gawk-build-exec";
     let source = builder.fetcher(tool, "gawk-3.0.4-source")?;
     let recipe = builder.source("gawk-3.0.4-recipe-source")?;
@@ -656,44 +850,52 @@ fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         ("config.h", "      $BB cat > config.h << 'CONFIG'\n", "\nCONFIG\n"),
         ("mantle_decimal.c", "      $BB cat > mantle_decimal.c <<'DECIMAL_EOF'\n", "\nDECIMAL_EOF\n"),
     ] {
-        let reference = transform(
-            builder,
+        if entries.len() >= MAX_GAWK_OVERLAY_ENTRIES {
+            return Err(crate::source_built_recipe::error("gawk overlay entry limit exceeded"));
+        }
+        let reference = transform(builder, TransformSpec {
             tool,
-            &format!("gawk-extract-{}", name.replace('.', "-")),
-            recipe.clone(),
-            "",
-            "extract",
-            &[start, end],
-        )?;
+            id: &format!("gawk-extract-{}", name.replace('.', "-")),
+            source: recipe.clone(),
+            path: "",
+            operation: "extract",
+            parameters: &[start, end],
+        })?;
         entries.insert(name.into(), reference);
     }
     for (path, rules) in gawk_rules() {
+        if entries.len() >= MAX_GAWK_OVERLAY_ENTRIES {
+            return Err(crate::source_built_recipe::error("gawk overlay entry limit exceeded"));
+        }
         let mut reference = source.clone();
         let mut relative = path;
         for (index, (old, new, count)) in rules.into_iter().enumerate() {
-            reference = transform(
-                builder,
+            reference = transform(builder, TransformSpec {
                 tool,
-                &format!("gawk-{}-rewrite-{index:02}", path.replace('.', "-")),
-                reference,
-                relative,
-                "replace",
-                &[old, new, &count.to_string()],
-            )?;
+                id: &format!("gawk-{}-rewrite-{index:02}", path.replace('.', "-")),
+                source: reference,
+                path: relative,
+                operation: "replace",
+                parameters: &[old, new, &count.to_string()],
+            })?;
             relative = "";
         }
         entries.insert(path.into(), reference);
     }
     let tree = overlay(builder, tool, "gawk-configure", source, entries)?;
     builder.publish(tool, "gawk-configured-source", tree.clone())?;
-    let mut objects = Vec::new();
+    Ok(tree)
+}
+
+fn gawk_build(builder: &mut TransitionBuilder, tree: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    let tool = "gawk-build-exec";
     let members = builder.members("gawk-3.0.4-source")?;
     let parser = if members.iter().any(|path| path == "awkgram.c") {
         "awkgram"
     } else {
         "awktab"
     };
-    for name in [
+    let units = [
         "mantle_decimal",
         "array",
         "builtin",
@@ -709,16 +911,22 @@ fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         "regex",
         "version",
         "gawkmisc",
-    ]
-    .into_iter()
-    .chain(std::iter::once(parser))
-    {
+        parser,
+    ];
+    let mut objects = Vec::with_capacity(units.len());
+    for name in units {
         let mut flags = vec!["-DHAVE_CONFIG_H", "-Dstrtod=mantle_strtod", "-Datof=mantle_atof"];
         if name == "awktab" {
             flags.push("-Dalloca=malloc");
         }
-        let object =
-            compile(builder, tool, &format!("gawk-{name}-compile"), tree.clone(), &format!("{name}.c"), &[""], &flags)?;
+        let object = compile(builder, CompileSpec {
+            tool,
+            id: &format!("gawk-{name}-compile"),
+            source: tree.clone(),
+            path: &format!("{name}.c"),
+            includes: &[""],
+            flags: &flags,
+        })?;
         objects.push(object);
     }
     let program = link(builder, tool, "gawk-link", objects)?;
@@ -726,6 +934,10 @@ fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
     builder.publish(tool, "awk-3.0.4-alias", program.clone())?;
     builder.artifacts.insert("phase-tool:gawk-3.0.4".into(), program.clone());
     builder.artifacts.insert("phase-tool:awk-3.0.4-alias".into(), program.clone());
+    Ok(program)
+}
+
+fn gawk_smoke(builder: &mut TransitionBuilder, program: ArtifactRef) -> Result<(), RunError> {
     let smoke = "gawk-smoke-exec";
     for (name, args, text, status) in [
         (
@@ -755,20 +967,19 @@ fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         ("installed", vec!["{print \"awk-ok\"}"], "test\n", 0),
     ] {
         let published = format!("gawk-{name}-observation");
-        let diagnostic = observation(
-            builder,
-            smoke,
-            &format!("gawk-{name}"),
-            program.clone(),
-            &args,
-            text,
-            status,
-            if name == "negative" {
+        let diagnostic = observation(builder, ObservationSpec {
+            tool: smoke,
+            id: &format!("gawk-{name}"),
+            executable: program.clone(),
+            args: &args,
+            stdin_text: text,
+            code: status,
+            published: if name == "negative" {
                 None
             } else {
                 Some(published.as_str())
             },
-        )?;
+        })?;
         if name == "negative" {
             builder.publish(smoke, "gawk-negative-observation", diagnostic)?;
         }
@@ -781,34 +992,49 @@ fn gawk(builder: &mut TransitionBuilder) -> Result<(), RunError> {
 // SIGPIPE when that reader closes. A nonblocking pipe observes the same full
 // boundary without a child or a timer. Do not add the EAGAIN attempt to nw.
 fn bash_pipe_probe(builder: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
-    let probe =
-        transform(builder, tool, "bash-full-psize-reader-state", source.clone(), "builtins/psize.c", "replace", &[
-            "int nw;",
-            "int nw;\nstatic int mantle_pipe_reader;",
+    let probe = transform(builder, TransformSpec {
+        tool,
+        id: "bash-full-psize-reader-state",
+        source: source.clone(),
+        path: "builtins/psize.c",
+        operation: "replace",
+        parameters: &["int nw;", "int nw;\nstatic int mantle_pipe_reader;", "1"],
+    })?;
+    let probe = transform(builder, TransformSpec {
+        tool,
+        id: "bash-full-psize-backpressure",
+        source: probe,
+        path: "",
+        operation: "replace",
+        parameters: &[
+            "n = write (1, buf, 128);",
+            "n = write (1, buf, 128);\n      if (n < 0 && errno == EAGAIN)\n        { close (mantle_pipe_reader); continue; }\n      if (n != 128) exit (1);",
             "1",
-        ])?;
-    let probe = transform(builder, tool, "bash-full-psize-backpressure", probe, "", "replace", &[
-        "n = write (1, buf, 128);",
-        "n = write (1, buf, 128);\n      if (n < 0 && errno == EAGAIN)\n        { close (mantle_pipe_reader); continue; }\n      if (n != 128) exit (1);",
-        "1",
-    ])?;
-    let probe = transform(builder, tool, "bash-full-psize-transport", probe, "", "append", &[PIPE_SIZE_TRANSPORT_C])?;
+        ],
+    })?;
+    let probe = transform(builder, TransformSpec {
+        tool,
+        id: "bash-full-psize-transport",
+        source: probe,
+        path: "",
+        operation: "append",
+        parameters: &[PIPE_SIZE_TRANSPORT_C],
+    })?;
     let configured = overlay(
         builder,
         tool,
         "bash-full-psize-source",
-        source.clone(),
+        source,
         BTreeMap::from([("builtins/psize.c".into(), probe)]),
     )?;
-    let object = compile(
-        builder,
+    let object = compile(builder, CompileSpec {
         tool,
-        "bash-full-psize-compile",
-        configured,
-        "builtins/psize.c",
-        &["", "include", "lib", "builtins"],
-        &["-DHAVE_CONFIG_H", "-Dmain=mantle_pipe_original_main"],
-    )?;
+        id: "bash-full-psize-compile",
+        source: configured,
+        path: "builtins/psize.c",
+        includes: &["", "include", "lib", "builtins"],
+        flags: &["-DHAVE_CONFIG_H", "-Dmain=mantle_pipe_original_main"],
+    })?;
     link(builder, tool, "bash-full-psize-link", vec![object])
 }
 
@@ -818,41 +1044,62 @@ fn bash_pipe_size(
     source: ArtifactRef,
     probe: ArtifactRef,
 ) -> Result<ArtifactRef, RunError> {
-    let measured = command(builder, tool, "bash-full-psize-measure", probe, BTreeMap::new(), vec![], &[], None, 0)?;
-    transform(builder, tool, "bash-full-psize-stdout-assert", measured["stdout"].clone(), "", "equal", &[""])?;
-    let executable = helper(builder, tool)?;
-    let script = command(
-        builder,
+    let measured = command(builder, CommandSpec {
         tool,
-        "bash-full-psize-script",
+        id: "bash-full-psize-measure",
+        executable: probe,
+        inputs: BTreeMap::new(),
+        arguments: vec![],
+        outputs: &[],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    transform(builder, TransformSpec {
+        tool,
+        id: "bash-full-psize-stdout-assert",
+        source: measured["stdout"].clone(),
+        path: "",
+        operation: "equal",
+        parameters: &[""],
+    })?;
+    let script = bash_pipe_script(builder, tool, source, measured["stderr"].clone())?;
+    let shell = builder.artifact("bash-2.05b")?;
+    let generated = command(builder, CommandSpec {
+        tool,
+        id: "bash-full-psize-generate-header",
+        executable: shell,
+        inputs: BTreeMap::from([("script".into(), script)]),
+        arguments: vec![],
+        outputs: &[],
+        stdin: Some("script"),
+        exit_code: 0,
+    })?;
+    Ok(generated["stdout"].clone())
+}
+
+fn bash_pipe_script(
+    builder: &mut TransitionBuilder,
+    tool: &str,
+    source: ArtifactRef,
+    measurement: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let executable = helper(builder, tool)?;
+    let script = command(builder, CommandSpec {
+        tool,
+        id: "bash-full-psize-script",
         executable,
-        BTreeMap::from([
-            ("source".into(), source),
-            ("measurement".into(), measured["stderr"].clone()),
-        ]),
-        vec![
+        inputs: BTreeMap::from([("source".into(), source), ("measurement".into(), measurement)]),
+        arguments: vec![
             literal("pipe-header-script"),
             input("source", "builtins/psize.sh"),
             output("text", ""),
             input("measurement", ""),
         ],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
-    let shell = builder.artifact("bash-2.05b")?;
-    let generated = command(
-        builder,
-        tool,
-        "bash-full-psize-generate-header",
-        shell,
-        BTreeMap::from([("script".into(), script["text"].clone())]),
-        vec![],
-        &[],
-        Some("script"),
-        0,
-    )?;
-    Ok(generated["stdout"].clone())
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    Ok(script["text"].clone())
 }
 
 const PIPE_SIZE_TRANSPORT_C: &str = r#"
@@ -871,12 +1118,27 @@ int main(int argc, char **argv)
 "#;
 
 fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
-    let build_generator = "bash-full-generator-build-exec";
     let source = builder.artifact("bash-configured-source")?;
-    let config =
-        transform(builder, build_generator, "bash-full-config-normalize", source.clone(), "config.h", "append", &[
-            "#define HAVE_SYS_TIMES_H 1\n#undef HAVE_SYS_SOCKET_H\n",
-        ])?;
+    let (config, generator, pipe_probe) = bash_full_build_generator(builder, source.clone())?;
+    let generated_builtins = bash_full_generate_builtins(builder, source.clone(), generator, pipe_probe)?;
+    let bash = bash_full_build_shell(builder, source, config, generated_builtins)?;
+    bash_full_smoke_basic(builder, bash.clone())?;
+    bash_full_smoke_external(builder, bash)
+}
+
+fn bash_full_build_generator(
+    builder: &mut TransitionBuilder,
+    source: ArtifactRef,
+) -> Result<(ArtifactRef, ArtifactRef, ArtifactRef), RunError> {
+    let build_generator = "bash-full-generator-build-exec";
+    let config = transform(builder, TransformSpec {
+        tool: build_generator,
+        id: "bash-full-config-normalize",
+        source: source.clone(),
+        path: "config.h",
+        operation: "append",
+        parameters: &["#define HAVE_SYS_TIMES_H 1\n#undef HAVE_SYS_SOCKET_H\n"],
+    })?;
     let generator_source = overlay(
         builder,
         build_generator,
@@ -884,79 +1146,87 @@ fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         source.clone(),
         BTreeMap::from([("config.h".into(), config.clone())]),
     )?;
-    let object = compile(
-        builder,
-        build_generator,
-        "bash-full-mkbuiltins-compile",
-        generator_source.clone(),
-        "builtins/mkbuiltins.c",
-        &["", "include", "lib", "builtins"],
-        &["-DHAVE_CONFIG_H"],
-    )?;
+    let object = compile(builder, CompileSpec {
+        tool: build_generator,
+        id: "bash-full-mkbuiltins-compile",
+        source: generator_source,
+        path: "builtins/mkbuiltins.c",
+        includes: &["", "include", "lib", "builtins"],
+        flags: &["-DHAVE_CONFIG_H"],
+    })?;
     let generator = link(builder, build_generator, "bash-full-mkbuiltins-link", vec![object])?;
     builder.publish(build_generator, "bash-full-mkbuiltins", generator.clone())?;
     builder.artifacts.insert("phase-tool:bash-full-mkbuiltins".into(), generator.clone());
-    let pipe_probe = bash_pipe_probe(builder, build_generator, source.clone())?;
+    let pipe_probe = bash_pipe_probe(builder, build_generator, source)?;
+    Ok((config, generator, pipe_probe))
+}
 
+fn bash_full_generate_builtins(
+    builder: &mut TransitionBuilder,
+    source: ArtifactRef,
+    generator: ArtifactRef,
+    pipe_probe: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    const MAX_BASH_GENERATED_ENTRIES: usize = 256;
     let run_generator = "bash-full-generator-run-exec";
     let mut generated = BTreeMap::new();
     let pipesize = bash_pipe_size(builder, run_generator, source.clone(), pipe_probe)?;
     generated.insert("builtins/pipesize.h".into(), pipesize);
     let executable = helper(builder, run_generator)?;
-    let builtins = command(
-        builder,
-        run_generator,
-        "bash-full-builtin-definition-tree",
+    let builtins = command(builder, CommandSpec {
+        tool: run_generator,
+        id: "bash-full-builtin-definition-tree",
         executable,
-        BTreeMap::from([("source".into(), source.clone())]),
-        vec![literal("overlay"), input("source", "builtins"), output("tree", "")],
-        &[("tree", ArtifactKind::Tree)],
-        None,
-        0,
-    )?;
-    let builtins = builtins["tree"].clone();
+        inputs: BTreeMap::from([("source".into(), source)]),
+        arguments: vec![literal("overlay"), input("source", "builtins"), output("tree", "")],
+        outputs: &[("tree", ArtifactKind::Tree)],
+        stdin: None,
+        exit_code: 0,
+    })?["tree"]
+        .clone();
     let definitions = crate::stagex_bash_full::BASH_FULL_BUILTIN_DEFINITIONS;
     for name in definitions
         .iter()
         .filter(|name| !matches!(**name, "common" | "evalstring" | "evalfile" | "reserved"))
     {
-        let result = command(
-            builder,
-            run_generator,
-            &format!("bash-full-generate-{name}"),
-            generator.clone(),
-            BTreeMap::from([("definitions".into(), builtins.clone())]),
-            vec![literal("-D"), literal("."), literal(&format!("{name}.def"))],
-            &[("generated", ArtifactKind::Tree)],
-            None,
-            0,
-        )?;
-        let step = builder
-            .recipe
-            .steps
-            .last_mut()
-            .ok_or_else(|| crate::source_built_recipe::error("missing generator leaf"))?;
-        if let RecipeOperation::Exec {
-            cwd_output,
-            output_seeds,
-            ..
-        } = &mut step.operation
-        {
-            *cwd_output = Some("generated".into());
-            output_seeds.insert("generated".into(), "definitions".into());
+        if generated.len() >= MAX_BASH_GENERATED_ENTRIES {
+            return Err(crate::source_built_recipe::error("bash generated builtins limit exceeded"));
         }
-        let text = transform(
-            builder,
-            run_generator,
-            &format!("bash-full-project-{name}"),
-            result["generated"].clone(),
-            &format!("{name}.c"),
-            "copy",
-            &[],
-        )?;
+        let result = command(builder, CommandSpec {
+            tool: run_generator,
+            id: &format!("bash-full-generate-{name}"),
+            executable: generator.clone(),
+            inputs: BTreeMap::from([("definitions".into(), builtins.clone())]),
+            arguments: vec![literal("-D"), literal("."), literal(&format!("{name}.def"))],
+            outputs: &[("generated", ArtifactKind::Tree)],
+            stdin: None,
+            exit_code: 0,
+        })?;
+        set_last_cwd_output_seed(builder, "generated", "definitions", "missing generator leaf")?;
+        let text = transform(builder, TransformSpec {
+            tool: run_generator,
+            id: &format!("bash-full-project-{name}"),
+            source: result["generated"].clone(),
+            path: &format!("{name}.c"),
+            operation: "copy",
+            parameters: &[],
+        })?;
         generated.insert(format!("builtins/{name}.c"), text);
     }
-    let mut args = vec![
+    bash_full_generate_builtin_tables(builder, run_generator, generator, builtins, generated)
+}
+
+fn bash_full_generate_builtin_tables(
+    builder: &mut TransitionBuilder,
+    run_generator: &str,
+    generator: ArtifactRef,
+    builtins: ArtifactRef,
+    mut generated: BTreeMap<String, ArtifactRef>,
+) -> Result<ArtifactRef, RunError> {
+    const MAX_BASH_GENERATED_ENTRIES: usize = 256;
+    let definitions = crate::stagex_bash_full::BASH_FULL_BUILTIN_DEFINITIONS;
+    let mut args = Vec::with_capacity(definitions.len() + 7);
+    args.extend([
         literal("-externfile"),
         literal("builtext.h"),
         literal("-structfile"),
@@ -964,50 +1234,46 @@ fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         literal("-noproduction"),
         literal("-D"),
         literal("."),
-    ];
+    ]);
     args.extend(
         definitions
             .iter()
             .filter(|name| !matches!(**name, "common" | "evalstring" | "evalfile"))
             .map(|name| literal(&format!("{name}.def"))),
     );
-    let table = command(
-        builder,
-        run_generator,
-        "bash-full-generate-table",
-        generator,
-        BTreeMap::from([("definitions".into(), builtins)]),
-        args,
-        &[("generated", ArtifactKind::Tree)],
-        None,
-        0,
-    )?;
-    let step = builder
-        .recipe
-        .steps
-        .last_mut()
-        .ok_or_else(|| crate::source_built_recipe::error("missing generator table leaf"))?;
-    if let RecipeOperation::Exec {
-        cwd_output,
-        output_seeds,
-        ..
-    } = &mut step.operation
-    {
-        *cwd_output = Some("generated".into());
-        output_seeds.insert("generated".into(), "definitions".into());
-    }
+    let table = command(builder, CommandSpec {
+        tool: run_generator,
+        id: "bash-full-generate-table",
+        executable: generator,
+        inputs: BTreeMap::from([("definitions".into(), builtins)]),
+        arguments: args,
+        outputs: &[("generated", ArtifactKind::Tree)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    set_last_cwd_output_seed(builder, "generated", "definitions", "missing generator table leaf")?;
     for name in ["builtext.h", "builtins.c"] {
-        let text = transform(
-            builder,
-            run_generator,
-            &format!("bash-full-project-{}", name.replace('.', "-")),
-            table["generated"].clone(),
-            name,
-            "copy",
-            &[],
-        )?;
+        if generated.len() >= MAX_BASH_GENERATED_ENTRIES {
+            return Err(crate::source_built_recipe::error("bash generated builtins limit exceeded"));
+        }
+        let text = transform(builder, TransformSpec {
+            tool: run_generator,
+            id: &format!("bash-full-project-{}", name.replace('.', "-")),
+            source: table["generated"].clone(),
+            path: name,
+            operation: "copy",
+            parameters: &[],
+        })?;
         generated.insert(format!("builtins/{name}"), text);
     }
+    bash_full_assemble_builtins(builder, run_generator, generated)
+}
+
+fn bash_full_assemble_builtins(
+    builder: &mut TransitionBuilder,
+    run_generator: &str,
+    generated: BTreeMap<String, ArtifactRef>,
+) -> Result<ArtifactRef, RunError> {
     let inputs = generated
         .iter()
         .enumerate()
@@ -1024,61 +1290,63 @@ fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         },
     })?;
     builder.publish(run_generator, "bash-full-generated-builtins", outputs["generated"].clone())?;
+    Ok(outputs["generated"].clone())
+}
 
+fn bash_full_build_shell(
+    builder: &mut TransitionBuilder,
+    source: ArtifactRef,
+    config: ArtifactRef,
+    generated_builtins: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
     let build = "bash-full-build-exec";
-    let executable = helper(builder, build)?;
-    let merged = command(
-        builder,
-        build,
-        "bash-full-merge-generated-builtins",
-        executable,
-        BTreeMap::from([
-            ("source".into(), source),
-            ("generated".into(), outputs["generated"].clone()),
-        ]),
-        vec![
-            literal("merge"),
-            input("source", ""),
-            input("generated", ""),
-            output("tree", ""),
-        ],
-        &[("tree", ArtifactKind::Tree)],
-        None,
-        0,
-    )?;
-    let merged = merged["tree"].clone();
-    let executable = helper(builder, build)?;
-    let inlined = command(
-        builder,
-        build,
-        "bash-full-fmtumax-inline",
-        executable,
-        BTreeMap::from([("source".into(), merged.clone())]),
-        vec![
-            literal("inline"),
-            input("source", "lib/sh/fmtumax.c"),
-            output("text", ""),
-            literal("#include \"fmtulong.c\"\n"),
-            input("source", "lib/sh/fmtulong.c"),
-        ],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
-    let fmtumax = transform(builder, build, "bash-full-fmtumax-types", inlined["text"].clone(), "", "replace", &[
-        "#define LONG\tintmax_t",
-        "#include <stdint.h>\n#define LONG\tintmax_t",
-        "1",
-    ])?;
+    let tree = bash_full_configure_shell_tree(builder, build, source, config, generated_builtins)?;
+    let sources = crate::stagex_bash_full::full_shell_sources();
+    let mut objects = Vec::with_capacity(sources.len());
+    for (index, path) in sources.into_iter().enumerate() {
+        let object = compile(builder, CompileSpec {
+            tool: build,
+            id: &format!("bash-full-compile-{index:03}"),
+            source: tree.clone(),
+            path: &path,
+            includes: &["", "include", "lib", "builtins"],
+            flags: &["-DHAVE_CONFIG_H"],
+        })?;
+        objects.push(object);
+    }
+    let bash = link(builder, build, "bash-full-link", objects)?;
+    builder.publish(build, "bash-2.05b-full", bash.clone())?;
+    // Musl's startup supplies envp directly to Bash's original three-argument main.
+    builder.artifacts.insert("phase-tool:bash-2.05b-full".into(), bash.clone());
+    builder.artifacts.insert("member:bash-full-stage/runtime/output/bin/bash-full".into(), bash.clone());
+    builder.artifacts.insert("member:bash-full-stage/runtime/output/bin/sh".into(), bash.clone());
+    Ok(bash)
+}
+
+fn bash_full_configure_shell_tree(
+    builder: &mut TransitionBuilder,
+    build: &str,
+    source: ArtifactRef,
+    config: ArtifactRef,
+    generated_builtins: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let merged = bash_full_merge_builtins(builder, build, source, generated_builtins)?;
+    let fmtumax = bash_full_fmtumax_source(builder, build, merged.clone())?;
     let runtime = emit(builder, build, "bash-full-runtime-source", crate::stagex_bash_full::RUNTIME_COMPAT_SOURCE)?;
     let boundary =
         format!("{BASH_EXTERNAL_PHASE}  /* We have to make the child before we check for the non-existence\n");
-    let execute =
-        transform(builder, build, "bash-full-external-transport", merged.clone(), "execute_cmd.c", "replace", &[
+    let execute = transform(builder, TransformSpec {
+        tool: build,
+        id: "bash-full-external-transport",
+        source: merged.clone(),
+        path: "execute_cmd.c",
+        operation: "replace",
+        parameters: &[
             "  /* We have to make the child before we check for the non-existence\n",
             &boundary,
             "1",
-        ])?;
+        ],
+    })?;
     let tree = overlay(
         builder,
         build,
@@ -1092,101 +1360,170 @@ fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
         ]),
     )?;
     builder.publish(build, "bash-full-configured-source", tree.clone())?;
-    let mut objects = Vec::new();
-    for (index, path) in crate::stagex_bash_full::full_shell_sources().into_iter().enumerate() {
-        let object = compile(
-            builder,
-            build,
-            &format!("bash-full-compile-{index:03}"),
-            tree.clone(),
-            &path,
-            &["", "include", "lib", "builtins"],
-            &["-DHAVE_CONFIG_H"],
-        )?;
-        objects.push(object);
-    }
-    let bash = link(builder, build, "bash-full-link", objects)?;
-    builder.publish(build, "bash-2.05b-full", bash.clone())?;
-    // Musl's startup supplies envp directly to Bash's original three-argument main.
-    builder.artifacts.insert("phase-tool:bash-2.05b-full".into(), bash.clone());
-    builder.artifacts.insert("member:bash-full-stage/runtime/output/bin/bash-full".into(), bash.clone());
-    builder.artifacts.insert("member:bash-full-stage/runtime/output/bin/sh".into(), bash.clone());
+    Ok(tree)
+}
 
+fn bash_full_merge_builtins(
+    builder: &mut TransitionBuilder,
+    build: &str,
+    source: ArtifactRef,
+    generated_builtins: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let executable = helper(builder, build)?;
+    let merged = command(builder, CommandSpec {
+        tool: build,
+        id: "bash-full-merge-generated-builtins",
+        executable,
+        inputs: BTreeMap::from([("source".into(), source), ("generated".into(), generated_builtins)]),
+        arguments: vec![
+            literal("merge"),
+            input("source", ""),
+            input("generated", ""),
+            output("tree", ""),
+        ],
+        outputs: &[("tree", ArtifactKind::Tree)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    Ok(merged["tree"].clone())
+}
+
+fn bash_full_fmtumax_source(
+    builder: &mut TransitionBuilder,
+    build: &str,
+    merged: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let executable = helper(builder, build)?;
+    let inlined = command(builder, CommandSpec {
+        tool: build,
+        id: "bash-full-fmtumax-inline",
+        executable,
+        inputs: BTreeMap::from([("source".into(), merged)]),
+        arguments: vec![
+            literal("inline"),
+            input("source", "lib/sh/fmtumax.c"),
+            output("text", ""),
+            literal("#include \"fmtulong.c\"\n"),
+            input("source", "lib/sh/fmtulong.c"),
+        ],
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    transform(builder, TransformSpec {
+        tool: build,
+        id: "bash-full-fmtumax-types",
+        source: inlined["text"].clone(),
+        path: "",
+        operation: "replace",
+        parameters: &[
+            "#define LONG\tintmax_t",
+            "#include <stdint.h>\n#define LONG\tintmax_t",
+            "1",
+        ],
+    })
+}
+
+fn bash_full_smoke_basic(builder: &mut TransitionBuilder, bash: ArtifactRef) -> Result<(), RunError> {
     let smoke = "bash-full-smoke-exec";
-    observation(
-        builder,
-        smoke,
-        "bash-full-version",
-        bash.clone(),
-        &["--version"],
-        "",
-        0,
-        Some("bash-full-version-observation"),
-    )?;
-    observation(
-        builder,
-        smoke,
-        "bash-full-functional",
-        bash.clone(),
-        &[
+    observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "bash-full-version",
+        executable: bash.clone(),
+        args: &["--version"],
+        stdin_text: "",
+        code: 0,
+        published: Some("bash-full-version-observation"),
+    })?;
+    observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "bash-full-functional",
+        executable: bash.clone(),
+        args: &[
             "-c",
             "set -eu\nvalue=mantle\nfor item in one two; do case \"$item\" in one) printf '%s\\n' first ;; two) printf '%s\\n' second ;; esac; done\nprintf '%s\\n' \"$value\"\nread line\ntest \"$line\" = input\neval 'printf \"%s\\n\" eval-ok'\n",
         ],
-        "input\n",
-        0,
-        Some("bash-full-functional-observation"),
-    )?;
-    let negative = observation(builder, smoke, "bash-full-negative", bash.clone(), &["-c", "if then"], "", 2, None)?;
-    let normalized = transform(builder, smoke, "bash-full-negative-normalize", negative, "", "replace", &[
-        "/inputs/executable",
-        "bash-full",
-        "2",
-    ])?;
-    builder.publish(smoke, "bash-full-negative-observation", normalized)?;
+        stdin_text: "input\n",
+        code: 0,
+        published: Some("bash-full-functional-observation"),
+    })?;
+    let negative = observation(builder, ObservationSpec {
+        tool: smoke,
+        id: "bash-full-negative",
+        executable: bash,
+        args: &["-c", "if then"],
+        stdin_text: "",
+        code: 2,
+        published: None,
+    })?;
+    let normalized = transform(builder, TransformSpec {
+        tool: smoke,
+        id: "bash-full-negative-normalize",
+        source: negative,
+        path: "",
+        operation: "replace",
+        parameters: &["/inputs/executable", "bash-full", "2"],
+    })?;
+    builder.publish(smoke, "bash-full-negative-observation", normalized)
+}
 
+fn bash_full_smoke_external(builder: &mut TransitionBuilder, bash: ArtifactRef) -> Result<(), RunError> {
+    let smoke = "bash-full-smoke-exec";
     // Capture the original shell's expanded disk-command operands before its
     // fork boundary, then launch the admitted child as its own actual Exec.
     let make = builder.artifact("make-3.82")?;
-    let planned = command(
+    bash_full_smoke_external_child(builder, smoke, bash.clone(), make.clone())?;
+    let makefile = emit(
         builder,
         smoke,
-        "bash-full-external-command",
-        bash.clone(),
-        BTreeMap::from([("child".into(), make.clone())]),
-        vec![
-            literal("-c"),
-            literal("\"$1\" --version"),
-            literal("bash-full"),
-            input("child", ""),
+        "bash-full-makefile-source",
+        "SHELL := /inputs/shell\n.SHELLFLAGS := -c\nall:\n\t@printf '%s\\n' make-shell-ok\n",
+    )?;
+    let commands = command(builder, CommandSpec {
+        tool: smoke,
+        id: "bash-full-make-command-generation",
+        executable: make,
+        inputs: BTreeMap::from([("makefile".into(), makefile), ("shell".into(), bash.clone())]),
+        arguments: vec![
+            literal("-n"),
+            literal("-f"),
+            input("makefile", ""),
+            prefixed("SHELL=", input("shell", "")),
+            literal("all"),
         ],
-        &[("plan", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
-    if let Some(RecipeStep {
-        operation: RecipeOperation::Exec { environment, .. },
-        ..
-    }) = builder.recipe.steps.last_mut()
-    {
-        environment.insert("MANTLE_BASH_COMMAND_PLAN".into(), output("plan", ""));
-    }
-    transform(
-        builder,
-        smoke,
-        "bash-full-external-command-stdout-assert",
-        planned["stdout"].clone(),
-        "",
-        "equal",
-        &[""],
-    )?;
+        outputs: &[("stdout", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    let make_shell = command(builder, CommandSpec {
+        tool: smoke,
+        id: "bash-full-make-shell",
+        executable: bash,
+        inputs: BTreeMap::from([("script".into(), commands["stdout"].clone())]),
+        arguments: vec![],
+        outputs: &[("stdout", ArtifactKind::Text)],
+        stdin: Some("script"),
+        exit_code: 0,
+    })?;
+    let make_shell =
+        verify_observation(builder, smoke, "bash-full-make-shell-observation", make_shell["stdout"].clone())?;
+    builder.publish(smoke, "bash-full-make-shell-observation", make_shell)
+}
+
+fn bash_full_smoke_external_child(
+    builder: &mut TransitionBuilder,
+    smoke: &str,
+    bash: ArtifactRef,
+    make: ArtifactRef,
+) -> Result<(), RunError> {
+    let plan = bash_full_plan_external_command(builder, smoke, bash, make.clone())?;
     let executable = helper(builder, smoke)?;
-    let admitted = command(
-        builder,
-        smoke,
-        "bash-full-external-command-gate",
+    let admitted = command(builder, CommandSpec {
+        tool: smoke,
+        id: "bash-full-external-command-gate",
         executable,
-        BTreeMap::from([("child".into(), make.clone()), ("plan".into(), planned["plan"].clone())]),
-        vec![
+        inputs: BTreeMap::from([("child".into(), make), ("plan".into(), plan)]),
+        arguments: vec![
             literal("external-gate"),
             input("child", ""),
             output("program", ""),
@@ -1194,61 +1531,62 @@ fn bash_full(builder: &mut TransitionBuilder) -> Result<(), RunError> {
             input("child", ""),
             literal("--version"),
         ],
-        &[("program", ArtifactKind::Executable)],
-        None,
-        0,
-    )?;
-    let external = command(
-        builder,
-        smoke,
-        "bash-full-external-make-version",
-        admitted["program"].clone(),
-        BTreeMap::new(),
-        vec![literal("--version")],
-        &[("stdout", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        outputs: &[("program", ArtifactKind::Executable)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    let external = command(builder, CommandSpec {
+        tool: smoke,
+        id: "bash-full-external-make-version",
+        executable: admitted["program"].clone(),
+        inputs: BTreeMap::new(),
+        arguments: vec![literal("--version")],
+        outputs: &[("stdout", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     let external =
         verify_observation(builder, smoke, "bash-full-external-child-observation", external["stdout"].clone())?;
-    builder.publish(smoke, "bash-full-external-child-observation", external)?;
-    let makefile = emit(
-        builder,
-        smoke,
-        "bash-full-makefile-source",
-        "SHELL := /inputs/shell\n.SHELLFLAGS := -c\nall:\n\t@printf '%s\\n' make-shell-ok\n",
-    )?;
-    let commands = command(
-        builder,
-        smoke,
-        "bash-full-make-command-generation",
-        make,
-        BTreeMap::from([("makefile".into(), makefile), ("shell".into(), bash.clone())]),
-        vec![
-            literal("-n"),
-            literal("-f"),
-            input("makefile", ""),
-            prefixed("SHELL=", input("shell", "")),
-            literal("all"),
+    builder.publish(smoke, "bash-full-external-child-observation", external)
+}
+
+fn bash_full_plan_external_command(
+    builder: &mut TransitionBuilder,
+    smoke: &str,
+    bash: ArtifactRef,
+    make: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let planned = command(builder, CommandSpec {
+        tool: smoke,
+        id: "bash-full-external-command",
+        executable: bash,
+        inputs: BTreeMap::from([("child".into(), make)]),
+        arguments: vec![
+            literal("-c"),
+            literal("\"$1\" --version"),
+            literal("bash-full"),
+            input("child", ""),
         ],
-        &[("stdout", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
-    let make_shell = command(
-        builder,
-        smoke,
-        "bash-full-make-shell",
-        bash,
-        BTreeMap::from([("script".into(), commands["stdout"].clone())]),
-        vec![],
-        &[("stdout", ArtifactKind::Text)],
-        Some("script"),
-        0,
-    )?;
-    let make_shell =
-        verify_observation(builder, smoke, "bash-full-make-shell-observation", make_shell["stdout"].clone())?;
-    builder.publish(smoke, "bash-full-make-shell-observation", make_shell)
+        outputs: &[("plan", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    if let Some(RecipeStep {
+        operation: RecipeOperation::Exec { environment, .. },
+        ..
+    }) = builder.recipe.steps.last_mut()
+    {
+        environment.insert("MANTLE_BASH_COMMAND_PLAN".into(), output("plan", ""));
+    }
+    transform(builder, TransformSpec {
+        tool: smoke,
+        id: "bash-full-external-command-stdout-assert",
+        source: planned["stdout"].clone(),
+        path: "",
+        operation: "equal",
+        parameters: &[""],
+    })?;
+    Ok(planned["plan"].clone())
 }
 
 const BASH_EXTERNAL_PHASE: &str = r#"  {

@@ -765,6 +765,7 @@ impl RemoteBuildFarmConfig {
     }
 }
 
+#[cfg(test)]
 pub(crate) const fn remote_batch_command_arg_limit() -> usize {
     MAX_REMOTE_BATCH_COMMAND_ARGS
 }

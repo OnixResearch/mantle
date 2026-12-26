@@ -6,6 +6,14 @@ const FILE_MAX: u64 = 64 * 1024 * 1024;
 struct Publication {
     recipe: SourceRecipe,
 }
+struct ExecSpec<'a> {
+    id: &'a str,
+    executable: ArtifactRef,
+    inputs: BTreeMap<String, ArtifactRef>,
+    arguments: Vec<RecipeWord>,
+    outputs: BTreeMap<String, RecipeOutput>,
+    status: i32,
+}
 impl Publication {
     fn push(&mut self, step: RecipeStep) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
         if self.recipe.steps.iter().any(|s| s.id == step.id) {
@@ -24,35 +32,27 @@ impl Publication {
         self.recipe.steps.push(step);
         Ok(refs)
     }
-    fn exec(
-        &mut self,
-        id: &str,
-        executable: ArtifactRef,
-        mut inputs: BTreeMap<String, ArtifactRef>,
-        arguments: Vec<RecipeWord>,
-        mut outputs: BTreeMap<String, RecipeOutput>,
-        status: i32,
-    ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
-        inputs.insert("executable".into(), executable);
-        outputs.insert("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX));
-        outputs.insert("stderr".into(), bounded(ArtifactKind::Text, FILE_MAX));
-        outputs.insert("exit-status".into(), bounded(ArtifactKind::Text, 4));
+    fn exec(&mut self, mut spec: ExecSpec<'_>) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+        spec.inputs.insert("executable".into(), spec.executable);
+        spec.outputs.insert("stdout".into(), bounded(ArtifactKind::Text, FILE_MAX));
+        spec.outputs.insert("stderr".into(), bounded(ArtifactKind::Text, FILE_MAX));
+        spec.outputs.insert("exit-status".into(), bounded(ArtifactKind::Text, 4));
         self.push(RecipeStep {
-            id: id.into(),
-            inputs,
-            outputs,
+            id: spec.id.into(),
+            inputs: spec.inputs,
+            outputs: spec.outputs,
             operation: RecipeOperation::Exec {
                 invocation_input: None,
                 command_state: None,
                 merge_stderr: false,
                 executable_input: "executable".into(),
-                arguments,
+                arguments: spec.arguments,
                 environment: BTreeMap::new(),
                 runtime_mounts: BTreeMap::new(),
                 cwd_input: None,
                 cwd_output: None,
                 stdin_input: None,
-                exit_policy: RecipeExitPolicy::Exact { code: status },
+                exit_policy: RecipeExitPolicy::Exact { code: spec.status },
                 output_seeds: BTreeMap::new(),
                 guard: None,
             },
@@ -95,39 +95,54 @@ fn compiler_inputs(b: &TransitionBuilder) -> Result<BTreeMap<String, ArtifactRef
         ("libraries".into(), b.artifact("publication-musl-libraries")?),
     ]))
 }
-pub(super) fn extend(
-    b: &mut TransitionBuilder,
-    request: &AuthoringRequest<'_>,
-    exports: &mut BTreeMap<String, ArtifactRef>,
-    binutils_admitted: bool,
-) -> Result<(), RunError> {
-    let mut p = Publication { recipe: program(STAGE) };
+struct PublicationContext {
+    helper: ArtifactRef,
+    transition: ArtifactRef,
+    disk_bytes_max: u64,
+    is_binutils_admitted: bool,
+}
+struct PublishedPayload {
+    payload: BTreeMap<String, ArtifactRef>,
+    tool_exports: BTreeMap<String, ArtifactRef>,
+    local_trees: BTreeMap<String, ArtifactRef>,
+}
+struct AssembledTreeSpec<'a> {
+    step_id: &'a str,
+    output_name: &'a str,
+    input_prefix: &'a str,
+    disk_bytes_max: u64,
+}
+fn build_normalization_helper(b: &mut TransitionBuilder, p: &mut Publication) -> Result<ArtifactRef, RunError> {
     let tcc = b.artifact("tcc-musl-v2")?;
     let mut inputs = compiler_inputs(b)?;
     inputs.insert("source.c".into(), b.helper_source());
-    let helper = p.exec(
-        "build-normalization-helper",
-        tcc.clone(),
+    let refs = p.exec(ExecSpec {
+        id: "build-normalization-helper",
+        executable: tcc,
         inputs,
-        compile_args("source.c", "helper"),
-        BTreeMap::from([("helper".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-        0,
-    )?["helper"]
-        .clone();
-    let transition = b
-        .recipe
-        .exports
-        .get(TRANSITION)
-        .cloned()
-        .ok_or_else(|| error("missing canonical transition export"))?;
+        arguments: compile_args("source.c", "helper"),
+        outputs: BTreeMap::from([("helper".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+        status: 0,
+    })?;
+    Ok(refs["helper"].clone())
+}
+type PublishedToolMaps = (BTreeMap<String, ArtifactRef>, BTreeMap<String, ArtifactRef>);
+
+fn publish_tools(
+    b: &mut TransitionBuilder,
+    p: &mut Publication,
+    ctx: &PublicationContext,
+) -> Result<PublishedToolMaps, RunError> {
+    const MAX_PUBLICATION_TOOLS: usize = 256;
     let mut payload = BTreeMap::<String, ArtifactRef>::new();
     let mut tool_exports = BTreeMap::new();
-    let mut tools = vec![
+    let mut tools = Vec::with_capacity(3 + crate::stagex_binutils::BINUTILS_REQUIRED_TOOLS.len());
+    tools.extend([
         ("tcc".to_string(), "tcc-musl-v2".to_string()),
         ("tcc-selfhost".into(), "tcc-musl-selfhost".into()),
         ("tcc-0.9.26".into(), "tinycc-0.9.26".into()),
-    ];
-    if binutils_admitted {
+    ]);
+    if ctx.is_binutils_admitted {
         tools.extend(
             crate::stagex_binutils::BINUTILS_REQUIRED_TOOLS
                 .iter()
@@ -135,34 +150,50 @@ pub(super) fn extend(
         );
     }
     for (role, original) in tools {
+        if tool_exports.len() >= MAX_PUBLICATION_TOOLS {
+            return Err(error("publication tool export count exceeds bound"));
+        }
+        if payload.len() >= MAX_PUBLICATION_TOOLS {
+            return Err(error("publication payload count exceeds bound"));
+        }
         let source = b.artifact(&original)?;
         // Compare against the actual canonical transition member before copying:
         // tree ancestry is consumed, not merely declared as an unused label.
-        let refs = p.exec(
-            &format!("publish-{role}"),
-            helper.clone(),
-            BTreeMap::from([("source".into(), source), ("transition".into(), transition.clone())]),
-            vec![
+        let refs = p.exec(ExecSpec {
+            id: &format!("publish-{role}"),
+            executable: ctx.helper.clone(),
+            inputs: BTreeMap::from([("source".into(), source), ("transition".into(), ctx.transition.clone())]),
+            arguments: vec![
                 literal("copy-checked"),
                 input("source", ""),
                 output("tool", ""),
                 input("transition", &format!("original/{original}")),
             ],
-            BTreeMap::from([("tool".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-            0,
-        )?;
+            outputs: BTreeMap::from([("tool".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+            status: 0,
+        })?;
         p.export(&role, refs["tool"].clone());
         tool_exports.insert(role.clone(), refs["tool"].clone());
         let suffix = if role == "tcc-0.9.26" { "tcc-0.9.26" } else { &role };
         payload.insert(format!("bin/x86_64-linux-musl-{suffix}"), refs["tool"].clone());
     }
-    let mut trees = vec![
+    Ok((payload, tool_exports))
+}
+fn publish_trees(
+    b: &mut TransitionBuilder,
+    p: &mut Publication,
+    ctx: &PublicationContext,
+    payload: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    const MAX_PUBLICATION_TREES: usize = 256;
+    let mut trees = Vec::with_capacity(6);
+    trees.extend([
         ("musl.headers", "publication-musl-headers", "x86_64-linux-musl/include"),
         ("musl.libraries", "publication-musl-libraries", "x86_64-linux-musl/lib"),
         ("tcc.runtime", "publication-tcc-runtime", "lib/tcc"),
         ("tcc.source", "publication-tcc-source", "share/mantle-stagex/tcc-source-patched"),
-    ];
-    if binutils_admitted {
+    ]);
+    if ctx.is_binutils_admitted {
         trees.extend([
             ("binutils.headers", "publication-binutils-headers", "x86_64-linux-musl/include-binutils"),
             ("binutils.ldscripts", "publication-binutils-ldscripts", "x86_64-linux-musl/lib/ldscripts"),
@@ -170,33 +201,43 @@ pub(super) fn extend(
     }
     let mut local_trees = BTreeMap::new();
     for (role, original, path) in trees {
-        let refs = p.exec(
-            &format!("publish-{}", role.replace('.', "-")),
-            helper.clone(),
-            BTreeMap::from([("source".into(), b.artifact(original)?)]),
-            vec![literal("tree"), input("source", ""), output("tree", "")],
-            BTreeMap::from([(
-                "tree".into(),
-                bounded(ArtifactKind::Tree, request.proof.resource_bounds.disk_bytes_max),
-            )]),
-            0,
-        )?;
+        if payload.len() >= MAX_PUBLICATION_TREES {
+            return Err(error("publication payload count exceeds bound"));
+        }
+        if local_trees.len() >= MAX_PUBLICATION_TREES {
+            return Err(error("publication tree count exceeds bound"));
+        }
+        let refs = p.exec(ExecSpec {
+            id: &format!("publish-{}", role.replace('.', "-")),
+            executable: ctx.helper.clone(),
+            inputs: BTreeMap::from([("source".into(), b.artifact(original)?)]),
+            arguments: vec![literal("tree"), input("source", ""), output("tree", "")],
+            outputs: BTreeMap::from([("tree".into(), bounded(ArtifactKind::Tree, ctx.disk_bytes_max))]),
+            status: 0,
+        })?;
         p.export(role, refs["tree"].clone());
         payload.insert(path.into(), refs["tree"].clone());
         local_trees.insert(role.to_string(), refs["tree"].clone());
     }
+    Ok(local_trees)
+}
+fn transform_runtime_source(
+    b: &mut TransitionBuilder,
+    p: &mut Publication,
+    ctx: &PublicationContext,
+) -> Result<ArtifactRef, RunError> {
     let (upstream, bounded_source) = crate::stagex_provider::publication_runtime_source_replacement();
     let original_definition = b.authored("helpers/provider-runtime-upstream.txt", upstream.into())?;
     let replacement_definition = b.authored("helpers/provider-runtime-bounded.txt", bounded_source.into())?;
-    let transformed = p.exec(
-        "transform-runtime-source",
-        helper.clone(),
-        BTreeMap::from([
+    let refs = p.exec(ExecSpec {
+        id: "transform-runtime-source",
+        executable: ctx.helper.clone(),
+        inputs: BTreeMap::from([
             ("source".into(), b.artifact("publication-tcc-runtime-source")?),
             ("upstream".into(), original_definition),
             ("bounded".into(), replacement_definition),
         ]),
-        vec![
+        arguments: vec![
             literal("replace-files-absent"),
             input("source", ""),
             output("source", ""),
@@ -204,195 +245,272 @@ pub(super) fn extend(
             input("bounded", ""),
             literal("1"),
         ],
-        BTreeMap::from([("source".into(), bounded(ArtifactKind::Text, FILE_MAX))]),
-        0,
-    )?["source"]
-        .clone();
+        outputs: BTreeMap::from([("source".into(), bounded(ArtifactKind::Text, FILE_MAX))]),
+        status: 0,
+    })?;
+    Ok(refs["source"].clone())
+}
+fn build_runtime_supplement(
+    b: &mut TransitionBuilder,
+    p: &mut Publication,
+    ctx: &PublicationContext,
+    tcc: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let transformed = transform_runtime_source(b, p, ctx)?;
     // The original runtime supplement compile remains an independently executed
     // tool command; its object is not a literal or a source bundle member.
-    let runtime_object = p.exec(
-        "runtime-supplement",
-        tool_exports["tcc"].clone(),
-        BTreeMap::from([("source.c".into(), transformed)]),
-        vec![
+    let runtime_object = p.exec(ExecSpec {
+        id: "runtime-supplement",
+        executable: tcc,
+        inputs: BTreeMap::from([("source.c".into(), transformed)]),
+        arguments: vec![
             literal("-c"),
             input("source.c", ""),
             literal("-o"),
             output("object", ""),
         ],
-        BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
-        0,
-    )?["object"]
+        outputs: BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
+        status: 0,
+    })?["object"]
         .clone();
     // The canonicalizer source belongs to the binutils bundle. A StageX-only
     // publication without binutils keeps the deterministic raw supplement; the
     // object identity is still bound by its producing action.
-    let canonical = if binutils_admitted {
-        p.exec(
-            "canonicalize-runtime-supplement",
-            b.artifact("elf-local-symbol-canonicalizer-copy")?,
-            BTreeMap::from([("object".into(), runtime_object)]),
-            vec![input("object", ""), output("object", "")],
-            BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
-            0,
-        )?["object"]
-            .clone()
+    if ctx.is_binutils_admitted {
+        Ok(p.exec(ExecSpec {
+            id: "canonicalize-runtime-supplement",
+            executable: b.artifact("elf-local-symbol-canonicalizer-copy")?,
+            inputs: BTreeMap::from([("object".into(), runtime_object)]),
+            arguments: vec![input("object", ""), output("object", "")],
+            outputs: BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
+            status: 0,
+        })?["object"]
+            .clone())
     } else {
-        runtime_object
-    };
-    let runtime = p.exec(
-        "assemble-complete-tcc-runtime",
-        helper.clone(),
-        BTreeMap::from([
-            ("tree".into(), local_trees["tcc.runtime"].clone()),
+        Ok(runtime_object)
+    }
+}
+fn overlay_tcc_runtime(
+    p: &mut Publication,
+    ctx: &PublicationContext,
+    canonical: ArtifactRef,
+    published: &mut PublishedPayload,
+) -> Result<(), RunError> {
+    let runtime = p.exec(ExecSpec {
+        id: "assemble-complete-tcc-runtime",
+        executable: ctx.helper.clone(),
+        inputs: BTreeMap::from([
+            ("tree".into(), published.local_trees["tcc.runtime"].clone()),
             ("supplement".into(), canonical.clone()),
         ]),
-        vec![
+        arguments: vec![
             literal("overlay"),
             input("tree", ""),
             output("tree", ""),
             literal("libtcc1-stagex-provider.o"),
             input("supplement", ""),
         ],
-        BTreeMap::from([("tree".into(), bounded(ArtifactKind::Tree, request.proof.resource_bounds.disk_bytes_max))]),
-        0,
-    )?["tree"]
+        outputs: BTreeMap::from([("tree".into(), bounded(ArtifactKind::Tree, ctx.disk_bytes_max))]),
+        status: 0,
+    })?["tree"]
         .clone();
-    payload.insert("lib/tcc".into(), runtime.clone());
-    local_trees.insert("tcc.runtime".into(), runtime.clone());
+    published.payload.insert("lib/tcc".into(), runtime.clone());
+    published.local_trees.insert("tcc.runtime".into(), runtime.clone());
     p.export("tcc.runtime", runtime);
     p.export("tcc.runtime-supplement", canonical);
+    Ok(())
+}
+fn load_smoke_sources(b: &mut TransitionBuilder) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    const MAX_SMOKE_SOURCES: usize = 64;
     let mut smoke_sources = BTreeMap::new();
     for (name, bytes) in crate::stagex_provider::publication_validation_sources() {
+        if smoke_sources.len() >= MAX_SMOKE_SOURCES {
+            return Err(error("publication smoke source count exceeds bound"));
+        }
         let text = std::str::from_utf8(bytes).map_err(|e| error(e.to_string()))?.to_string();
         smoke_sources.insert(name.to_string(), b.authored(&format!("validation/{name}"), text)?);
     }
+    Ok(smoke_sources)
+}
+fn run_tcc_validation(
+    p: &mut Publication,
+    published: &PublishedPayload,
+    smoke_sources: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     let inputs = BTreeMap::from([
-        ("runtime".into(), local_trees["tcc.runtime"].clone()),
-        ("headers".into(), local_trees["musl.headers"].clone()),
-        ("libraries".into(), local_trees["musl.libraries"].clone()),
+        ("runtime".into(), published.local_trees["tcc.runtime"].clone()),
+        ("headers".into(), published.local_trees["musl.headers"].clone()),
+        ("libraries".into(), published.local_trees["musl.libraries"].clone()),
         ("source.c".into(), smoke_sources["positive.c"].clone()),
     ]);
-    let positive = p.exec(
-        "tcc-positive",
-        tool_exports["tcc"].clone(),
+    let positive = p.exec(ExecSpec {
+        id: "tcc-positive",
+        executable: published.tool_exports["tcc"].clone(),
         inputs,
-        compile_args("source.c", "positive"),
-        BTreeMap::from([("positive".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-        0,
-    )?["positive"]
+        arguments: compile_args("source.c", "positive"),
+        outputs: BTreeMap::from([("positive".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+        status: 0,
+    })?["positive"]
         .clone();
-    p.exec("tcc-execution", positive, BTreeMap::new(), Vec::new(), BTreeMap::new(), 42)?;
+    p.exec(ExecSpec {
+        id: "tcc-execution",
+        executable: positive,
+        inputs: BTreeMap::new(),
+        arguments: Vec::new(),
+        outputs: BTreeMap::new(),
+        status: 42,
+    })?;
     // Keep the original missing-file negative case, not a substitute malformed
     // source. /work is fresh and contains no missing-source.c or negative.o.
-    p.exec(
-        "tcc-negative",
-        tool_exports["tcc"].clone(),
-        BTreeMap::new(),
-        vec![
+    p.exec(ExecSpec {
+        id: "tcc-negative",
+        executable: published.tool_exports["tcc"].clone(),
+        inputs: BTreeMap::new(),
+        arguments: vec![
             literal("-c"),
             literal("missing-source.c"),
             literal("-o"),
             literal("negative.o"),
         ],
-        BTreeMap::new(),
-        1,
-    )?;
-    if binutils_admitted {
-        let object = p.exec(
-            "as-positive",
-            tool_exports["as"].clone(),
-            BTreeMap::from([("source".into(), smoke_sources["positive.s"].clone())]),
-            vec![input("source", ""), literal("-o"), output("object", "")],
-            BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
-            0,
-        )?["object"]
-            .clone();
-        let binary = p.exec(
-            "ld-positive",
-            tool_exports["ld"].clone(),
-            BTreeMap::from([("object".into(), object)]),
-            vec![input("object", ""), literal("-o"), output("positive", "")],
-            BTreeMap::from([("positive".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-            0,
-        )?["positive"]
-            .clone();
-        p.exec(
-            "as-negative",
-            tool_exports["as"].clone(),
-            BTreeMap::from([("source".into(), smoke_sources["negative.s"].clone())]),
-            vec![input("source", ""), literal("-o"), literal("negative-as.o")],
-            BTreeMap::new(),
-            1,
-        )?;
-        p.exec("positive-execution", binary, BTreeMap::new(), Vec::new(), BTreeMap::new(), 42)?;
-    }
-    // Source-controller consumers need the genuine writer/Make variants, while
-    // the normalized provider above remains the unchanged raw tool authority.
-    let mut phase_payload = payload.clone();
-    let entries = payload.keys().enumerate().map(|(i, path)| (path.clone(), format!("payload-{i}"))).collect();
+        outputs: BTreeMap::new(),
+        status: 1,
+    })?;
+    Ok(())
+}
+fn run_binutils_validation(
+    p: &mut Publication,
+    tool_exports: &BTreeMap<String, ArtifactRef>,
+    smoke_sources: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let object = p.exec(ExecSpec {
+        id: "as-positive",
+        executable: tool_exports["as"].clone(),
+        inputs: BTreeMap::from([("source".into(), smoke_sources["positive.s"].clone())]),
+        arguments: vec![input("source", ""), literal("-o"), output("object", "")],
+        outputs: BTreeMap::from([("object".into(), bounded(ArtifactKind::Object, FILE_MAX))]),
+        status: 0,
+    })?["object"]
+        .clone();
+    let binary = p.exec(ExecSpec {
+        id: "ld-positive",
+        executable: tool_exports["ld"].clone(),
+        inputs: BTreeMap::from([("object".into(), object)]),
+        arguments: vec![input("object", ""), literal("-o"), output("positive", "")],
+        outputs: BTreeMap::from([("positive".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+        status: 0,
+    })?["positive"]
+        .clone();
+    p.exec(ExecSpec {
+        id: "as-negative",
+        executable: tool_exports["as"].clone(),
+        inputs: BTreeMap::from([("source".into(), smoke_sources["negative.s"].clone())]),
+        arguments: vec![input("source", ""), literal("-o"), literal("negative-as.o")],
+        outputs: BTreeMap::new(),
+        status: 1,
+    })?;
+    p.exec(ExecSpec {
+        id: "positive-execution",
+        executable: binary,
+        inputs: BTreeMap::new(),
+        arguments: Vec::new(),
+        outputs: BTreeMap::new(),
+        status: 42,
+    })?;
+    Ok(())
+}
+fn push_assembled_tree(
+    p: &mut Publication,
+    spec: AssembledTreeSpec<'_>,
+    payload: BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let entries = payload
+        .keys()
+        .enumerate()
+        .map(|(i, path)| (path.clone(), format!("{}-{i}", spec.input_prefix)))
+        .collect();
     let inputs = payload
         .into_values()
         .enumerate()
-        .map(|(i, reference)| (format!("payload-{i}"), reference))
+        .map(|(i, reference)| (format!("{}-{i}", spec.input_prefix), reference))
         .collect();
     let refs = p.push(RecipeStep {
-        id: "canonical-provider".into(),
+        id: spec.step_id.into(),
         inputs,
-        outputs: BTreeMap::from([(
-            "stagex-provider".into(),
-            bounded(ArtifactKind::Tree, request.proof.resource_bounds.disk_bytes_max),
-        )]),
+        outputs: BTreeMap::from([(spec.output_name.into(), bounded(ArtifactKind::Tree, spec.disk_bytes_max))]),
         operation: RecipeOperation::AssembleTree {
-            output: "stagex-provider".into(),
+            output: spec.output_name.into(),
             entries,
         },
     })?;
-    p.export("stagex-provider", refs["stagex-provider"].clone());
-    let mut phase_tools = vec![("tcc", "phase-tool:tcc-musl-v2", "bin/x86_64-linux-musl-tcc")];
-    if binutils_admitted {
+    p.export(spec.output_name, refs[spec.output_name].clone());
+    Ok(())
+}
+fn assemble_provider_trees(
+    b: &mut TransitionBuilder,
+    p: &mut Publication,
+    ctx: &PublicationContext,
+    payload: BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    const MAX_PHASE_PAYLOAD: usize = 512;
+    // Source-controller consumers need the genuine writer/Make variants, while
+    // the normalized provider above remains the unchanged raw tool authority.
+    let mut phase_payload = payload.clone();
+    push_assembled_tree(
+        p,
+        AssembledTreeSpec {
+            step_id: "canonical-provider",
+            output_name: "stagex-provider",
+            input_prefix: "payload",
+            disk_bytes_max: ctx.disk_bytes_max,
+        },
+        payload,
+    )?;
+    let mut phase_tools = Vec::with_capacity(3);
+    phase_tools.push(("tcc", "phase-tool:tcc-musl-v2", "bin/x86_64-linux-musl-tcc"));
+    if ctx.is_binutils_admitted {
         phase_tools.push(("ld", "phase-tool:binutils-ld", "bin/x86_64-linux-musl-ld"));
     }
     phase_tools.push(("make", "phase-tool:make-3.82", "make-stage/runtime/output/bin/make"));
     for (role, original, path) in phase_tools {
-        let value = p.exec(
-            &format!("publish-phase-{role}"),
-            helper.clone(),
-            BTreeMap::from([
+        if phase_payload.len() >= MAX_PHASE_PAYLOAD {
+            return Err(error("phase payload count exceeds bound"));
+        }
+        let value = p.exec(ExecSpec {
+            id: &format!("publish-phase-{role}"),
+            executable: ctx.helper.clone(),
+            inputs: BTreeMap::from([
                 ("source".into(), b.artifact(original)?),
-                ("transition".into(), transition.clone()),
+                ("transition".into(), ctx.transition.clone()),
             ]),
-            vec![
+            arguments: vec![
                 literal("copy-checked"),
                 input("source", ""),
                 output("tool", ""),
                 input("transition", &format!("original/{original}")),
             ],
-            BTreeMap::from([("tool".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
-            0,
-        )?["tool"]
+            outputs: BTreeMap::from([("tool".into(), bounded(ArtifactKind::Executable, FILE_MAX))]),
+            status: 0,
+        })?["tool"]
             .clone();
         phase_payload.insert(path.into(), value);
     }
-    let entries = phase_payload.keys().enumerate().map(|(i, path)| (path.clone(), format!("phase-{i}"))).collect();
-    let inputs = phase_payload
-        .into_values()
-        .enumerate()
-        .map(|(i, reference)| (format!("phase-{i}"), reference))
-        .collect();
-    let phase = p.push(RecipeStep {
-        id: "canonical-phase-runtime".into(),
-        inputs,
-        outputs: BTreeMap::from([(
-            "phase-runtime".into(),
-            bounded(ArtifactKind::Tree, request.proof.resource_bounds.disk_bytes_max),
-        )]),
-        operation: RecipeOperation::AssembleTree {
-            output: "phase-runtime".into(),
-            entries,
+    push_assembled_tree(
+        p,
+        AssembledTreeSpec {
+            step_id: "canonical-phase-runtime",
+            output_name: "phase-runtime",
+            input_prefix: "phase",
+            disk_bytes_max: ctx.disk_bytes_max,
         },
-    })?;
-    p.export("phase-runtime", phase["phase-runtime"].clone());
+        phase_payload,
+    )
+}
+fn finalize_publication(
+    b: &mut TransitionBuilder,
+    mut p: Publication,
+    is_binutils_admitted: bool,
+    exports: &mut BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
     // All eight launches and their actual status/stream artifacts remain roots,
     // including negative commands whose expected behavior creates no object.
     p.recipe.roots = p
@@ -415,7 +533,12 @@ pub(super) fn extend(
         .filter(|(id, _)| p.recipe.steps.iter().any(|step| step.id == *id))
         .map(|(id, _)| (id, id))
         .collect::<BTreeMap<_, _>>();
-    let index = serde_json::json!({"schema":INDEX_SCHEMA,"recipe_member":MEMBER,"binutils_admitted":binutils_admitted,"validation_commands":validation_commands});
+    let index = serde_json::json!({
+        "schema": INDEX_SCHEMA,
+        "recipe_member": MEMBER,
+        "binutils_admitted": is_binutils_admitted,
+        "validation_commands": validation_commands,
+    });
     b.files.insert(
         format!("{MEMBER}.expansion.json"),
         serde_json::to_string_pretty(&index).map_err(|e| error(e.to_string()))?,
@@ -424,4 +547,41 @@ pub(super) fn extend(
         .insert(MEMBER.into(), serde_json::to_string_pretty(&p.recipe).map_err(|e| error(e.to_string()))?);
     exports.extend(p.recipe.exports.into_iter().map(|(name, reference)| (format!("{STAGE}:{name}"), reference)));
     Ok(())
+}
+pub(super) fn extend(
+    b: &mut TransitionBuilder,
+    request: &AuthoringRequest<'_>,
+    exports: &mut BTreeMap<String, ArtifactRef>,
+    binutils_admitted: bool,
+) -> Result<(), RunError> {
+    let mut p = Publication { recipe: program(STAGE) };
+    let helper = build_normalization_helper(b, &mut p)?;
+    let transition = b
+        .recipe
+        .exports
+        .get(TRANSITION)
+        .cloned()
+        .ok_or_else(|| error("missing canonical transition export"))?;
+    let ctx = PublicationContext {
+        helper,
+        transition,
+        disk_bytes_max: request.proof.resource_bounds.disk_bytes_max,
+        is_binutils_admitted: binutils_admitted,
+    };
+    let (mut payload, tool_exports) = publish_tools(b, &mut p, &ctx)?;
+    let local_trees = publish_trees(b, &mut p, &ctx, &mut payload)?;
+    let mut published = PublishedPayload {
+        payload,
+        tool_exports,
+        local_trees,
+    };
+    let canonical = build_runtime_supplement(b, &mut p, &ctx, published.tool_exports["tcc"].clone())?;
+    overlay_tcc_runtime(&mut p, &ctx, canonical, &mut published)?;
+    let smoke_sources = load_smoke_sources(b)?;
+    run_tcc_validation(&mut p, &published, &smoke_sources)?;
+    if ctx.is_binutils_admitted {
+        run_binutils_validation(&mut p, &published.tool_exports, &smoke_sources)?;
+    }
+    assemble_provider_trees(b, &mut p, &ctx, published.payload)?;
+    finalize_publication(b, p, ctx.is_binutils_admitted, exports)
 }

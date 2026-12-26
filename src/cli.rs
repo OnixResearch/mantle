@@ -1401,7 +1401,7 @@ fn source_bundle_command_label(action: &SourceBundleAction) -> &'static str {
     match action {
         SourceBundleAction::Plan { .. } => "source.bundle.plan",
         SourceBundleAction::Export { .. } => "source.bundle.export",
-        SourceBundleAction::BootstrapProfile { .. } => "source.bundle.bootstrap-profile",
+        SourceBundleAction::BootstrapProfile(_) => "source.bundle.bootstrap-profile",
         SourceBundleAction::RefreshMantleSource { .. } => "source.bundle.refresh-mantle-source",
         SourceBundleAction::RefreshVendorInputs { .. } => "source.bundle.refresh-vendor-inputs",
         SourceBundleAction::List { .. } => "source.bundle.list",
@@ -2016,11 +2016,8 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
             }),
             _ => store_cmd::cmd_store(
                 action.clone(),
-                &ctx.store,
-                &ctx.resolved_state_dir,
-                ctx.store_backend,
-                &ctx.store_prefix,
-                &ctx.base_state_dirs,
+                (&ctx.store, &ctx.resolved_state_dir, &ctx.base_state_dirs),
+                (ctx.store_backend, &ctx.store_prefix),
                 ctx.store_source_admission().as_ref(),
                 ctx.json,
             ),
@@ -4471,9 +4468,7 @@ fn run_bootstrap_action(ctx: &RunContext, action: &BootstrapAction) -> Result<()
             proof_root,
             stage_id,
             *capture_fd,
-            expected_proof_digest,
-            expected_action_plan_digest,
-            host_mantle_digest,
+            [expected_proof_digest, expected_action_plan_digest, host_mantle_digest],
             bwrap,
         ),
         BootstrapAction::ParityReport { require } => {

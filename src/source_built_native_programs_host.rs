@@ -38,8 +38,8 @@ pub(crate) use controller::ControllerHooks;
 pub(crate) use controller::controller_source;
 #[path = "source_built_native_programs_host_original.rs"]
 mod original;
-pub(crate) use original::original_node_prepared;
-pub(crate) use original::original_node_with;
+pub(crate) use original::OriginalNodeSpec;
+pub(crate) use original::original_node;
 #[path = "source_built_native_programs_host_bootstrap.rs"]
 mod bootstrap;
 #[path = "source_built_native_programs_host_packages.rs"]
@@ -115,6 +115,24 @@ fn exact() -> RecipeExitPolicy {
     RecipeExitPolicy::Exact { code: 0 }
 }
 
+struct HostExecSpec<'a> {
+    suffix: &'a str,
+    executable: ArtifactRef,
+    inputs: Files,
+    arguments: Vec<RecipeWord>,
+    kind: ArtifactKind,
+    exit_policy: RecipeExitPolicy,
+}
+
+struct CompileSpec<'a> {
+    suffix: &'a str,
+    unit: ArtifactRef,
+    path: &'a str,
+    flags: &'a [&'a str],
+    includes: &'a [&'a str],
+    extra: &'a [(&'a str, ArtifactRef)],
+}
+
 struct Host<'a, 'b, 'c> {
     request: &'a NativeNodeRequest<'b, 'c>,
     recipe: SourceRecipe,
@@ -136,9 +154,13 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             "provider".into(),
             provider.outputs.get("out").cloned().ok_or_else(|| fail("provider out is absent"))?,
         )]);
+        let max_trees: usize = request.dependencies.values().map(|program| program.outputs.len()).sum();
         let mut dependency_trees = Files::new();
         for (index, program) in request.dependencies.values().enumerate() {
             for (name, reference) in &program.outputs {
+                if dependency_trees.len() >= max_trees {
+                    return Err(fail("dependency trees exceeded declared output bound"));
+                }
                 dependency_trees.insert(format!("dependency-{index}-{name}"), reference.clone());
             }
         }
@@ -203,19 +225,12 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
         });
         produced(&id, "result")
     }
-    fn exec(
-        &mut self,
-        suffix: &str,
-        executable: ArtifactRef,
-        mut inputs: Files,
-        arguments: Vec<RecipeWord>,
-        kind: ArtifactKind,
-        exit_policy: RecipeExitPolicy,
-    ) -> ArtifactRef {
-        inputs.insert("tool".into(), executable);
-        self.add(suffix, inputs, kind, RecipeOperation::Exec {
+    fn exec(&mut self, spec: HostExecSpec<'_>) -> ArtifactRef {
+        let mut inputs = spec.inputs;
+        inputs.insert("tool".into(), spec.executable);
+        self.add(spec.suffix, inputs, spec.kind, RecipeOperation::Exec {
             executable_input: "tool".into(),
-            arguments,
+            arguments: spec.arguments,
             environment: BTreeMap::from([("LC_ALL".into(), lit("C")), ("SOURCE_DATE_EPOCH".into(), lit("1"))]),
             runtime_mounts: BTreeMap::new(),
             cwd_input: None,
@@ -226,11 +241,18 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             stdin_input: None,
             merge_stderr: false,
             invocation_input: None,
-            exit_policy,
+            exit_policy: spec.exit_policy,
         })
     }
     fn helper(&mut self) -> Result<ArtifactRef, RunError> {
-        let object = self.compile("transform-helper", source(HELPER_MEMBER), "", &[], &[], &[])?;
+        let object = self.compile(CompileSpec {
+            suffix: "transform-helper",
+            unit: source(HELPER_MEMBER),
+            path: "",
+            flags: &[],
+            includes: &[],
+            extra: &[],
+        })?;
         self.link("transform-helper", &[object])
     }
     fn compiler_environment(&self) -> BTreeMap<String, RecipeWord> {
@@ -260,10 +282,8 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
         ]
     }
     fn maps(&self, inputs: &Files) -> BTreeMap<String, String> {
-        let mut maps = BTreeMap::new();
-        for key in inputs.keys() {
-            maps.insert(format!("/inputs/{key}"), format!("/inputs/{key}"));
-        }
+        let mut maps: BTreeMap<String, String> =
+            inputs.keys().map(|key| (format!("/inputs/{key}"), format!("/inputs/{key}"))).collect();
         maps.insert(self.prefixes.provider.clone(), "/inputs/provider".into());
         maps.insert(self.prefixes.gcc.clone(), "/inputs/provider".into());
         maps.insert(self.prefixes.musl.clone(), "/inputs/provider/x86_64-linux-musl".into());
@@ -293,42 +313,11 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             exit_policy: exact(),
         }
     }
-    fn compile(
-        &mut self,
-        suffix: &str,
-        unit: ArtifactRef,
-        path: &str,
-        flags: &[&str],
-        includes: &[&str],
-        extra: &[(&str, ArtifactRef)],
-    ) -> Result<ArtifactRef, RunError> {
-        let id = self.id(&format!("{suffix}.compile"));
-        let mut inputs = self.tool_inputs.clone();
-        inputs.insert("unit.c".into(), unit);
-        let target = self.add(
-            &format!("{suffix}.compile-target"),
-            Files::new(),
-            ArtifactKind::Text,
-            RecipeOperation::WriteText {
-                output: "result".into(),
-                text: "Inert specs-query output target; actual output belongs to its selected phase.\n".into(),
-            },
-        );
-        inputs.insert("phase-target".into(), target);
-        for (key, reference) in extra {
-            inputs.insert((*key).into(), reference.clone());
-        }
-        let mut args = self.driver_arguments();
-        args.extend(flags.iter().map(|flag| lit(*flag)));
-        for include in includes {
-            args.push(lit("-I"));
-            args.push(input("unit.c", include));
-        }
-        args.extend([lit("-c"), input("unit.c", path), lit("-o"), input("phase-target", "")]);
-        let mut compiler_map = self.maps(&inputs);
+    fn compile_phases(&self, id: &str, inputs: &Files) -> Result<Vec<GccPhase>, RunError> {
+        let mut compiler_map = self.maps(inputs);
         compiler_map.insert("/tmp".into(), "/outputs/temps".into());
-        let assembly = gcc_phase_output(STAGE, &id, 0, "temps");
-        let mut assembler_map = self.maps(&inputs);
+        let assembly = gcc_phase_output(STAGE, id, 0, "temps");
+        let mut assembler_map = self.maps(inputs);
         assembler_map.insert("/tmp".into(), "/inputs/assembly".into());
         assembler_map.insert("/inputs/phase-target".into(), "/outputs/result".into());
         let mut compiler = self.phase(
@@ -339,7 +328,7 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             compiler_map,
         );
         compiler.cwd_output = Some("temps".into());
-        let phases = vec![
+        Ok(vec![
             compiler,
             self.phase(
                 self.member("bin/as")?,
@@ -348,7 +337,38 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
                 BTreeMap::from([("result".into(), spec(ArtifactKind::Object))]),
                 assembler_map,
             ),
-        ];
+        ])
+    }
+    fn compile(&mut self, compile: CompileSpec<'_>) -> Result<ArtifactRef, RunError> {
+        let id = self.id(&format!("{}.compile", compile.suffix));
+        let mut inputs = self.tool_inputs.clone();
+        inputs.insert("unit.c".into(), compile.unit);
+        let target = self.add(
+            &format!("{}.compile-target", compile.suffix),
+            Files::new(),
+            ArtifactKind::Text,
+            RecipeOperation::WriteText {
+                output: "result".into(),
+                text: "Inert specs-query output target; actual output belongs to its selected phase.\n".into(),
+            },
+        );
+        inputs.insert("phase-target".into(), target);
+        for (key, reference) in compile.extra {
+            inputs.insert((*key).into(), reference.clone());
+        }
+        let mut args = self.driver_arguments();
+        args.extend(compile.flags.iter().map(|flag| lit(*flag)));
+        for include in compile.includes {
+            args.push(lit("-I"));
+            args.push(input("unit.c", include));
+        }
+        args.extend([
+            lit("-c"),
+            input("unit.c", compile.path),
+            lit("-o"),
+            input("phase-target", ""),
+        ]);
+        let phases = self.compile_phases(&id, &inputs)?;
         let driver = self.member("bin/gcc.real")?;
         let environment = self.compiler_environment();
         let expansion = append_gcc_invocation(&mut self.recipe, GccInvocation {
@@ -369,6 +389,20 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             .cloned()
             .ok_or_else(|| fail("compiler phases omitted object"))
     }
+    fn collect_phase(&self, inputs: &Files) -> Result<GccPhase, RunError> {
+        let mut collect = self.phase(
+            self.member(&format!("{GCC_EXEC}/collect2"))?,
+            runtime(&self.prefixes.gcc, &format!("{GCC_EXEC}/collect2")),
+            Files::new(),
+            BTreeMap::from([("stdout".into(), spec(ArtifactKind::Text))]),
+            self.maps(inputs),
+        );
+        collect.environment = BTreeMap::from([
+            ("MANTLE_COLLECT2_PHASE_QUERY".into(), lit("1")),
+            ("MANTLE_COLLECT2_PHASE_LINKER".into(), runtime(&self.prefixes.provider, "bin/ld")),
+        ]);
+        Ok(collect)
+    }
     fn link(&mut self, suffix: &str, objects: &[ArtifactRef]) -> Result<ArtifactRef, RunError> {
         let id = self.id(&format!("{suffix}.link"));
         let mut inputs = self.tool_inputs.clone();
@@ -385,18 +419,7 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
             inputs.insert(key.clone(), reference.clone());
             args.push(input(&key, ""));
         }
-        let map = self.maps(&inputs);
-        let mut collect = self.phase(
-            self.member(&format!("{GCC_EXEC}/collect2"))?,
-            runtime(&self.prefixes.gcc, &format!("{GCC_EXEC}/collect2")),
-            Files::new(),
-            BTreeMap::from([("stdout".into(), spec(ArtifactKind::Text))]),
-            map,
-        );
-        collect.environment = BTreeMap::from([
-            ("MANTLE_COLLECT2_PHASE_QUERY".into(), lit("1")),
-            ("MANTLE_COLLECT2_PHASE_LINKER".into(), runtime(&self.prefixes.provider, "bin/ld")),
-        ]);
+        let collect = self.collect_phase(&inputs)?;
         let driver = self.member("bin/gcc.real")?;
         let environment = self.compiler_environment();
         let query = append_gcc_invocation(&mut self.recipe, GccInvocation {
@@ -432,13 +455,16 @@ impl<'a, 'b, 'c> Host<'a, 'b, 'c> {
         Ok(expansion.phase_outputs[0]["result"].clone())
     }
     fn finish(self, members: Files, files: BTreeMap<String, String>) -> Result<NativeNodeProgram, RunError> {
-        let mut inputs = Files::new();
-        let mut entries = BTreeMap::new();
-        for (index, (path, reference)) in members.iter().enumerate() {
-            let key = format!("installed-{index}");
-            inputs.insert(key.clone(), reference.clone());
-            entries.insert(path.clone(), key);
-        }
+        let inputs: Files = members
+            .values()
+            .enumerate()
+            .map(|(index, reference)| (format!("installed-{index}"), reference.clone()))
+            .collect();
+        let entries: BTreeMap<String, String> = members
+            .keys()
+            .enumerate()
+            .map(|(index, path)| (path.clone(), format!("installed-{index}")))
+            .collect();
         let id = self.id("install");
         let tree = produced(&id, "result");
         let mut steps = self.recipe.steps;
@@ -506,16 +532,16 @@ fn make(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunErr
     let recipe = include_str!("../bootstrap/make-4.4.1-gcc10.ncl");
     let mut h = Host::new(request)?;
     let helper = h.helper()?;
-    let transformed = h.exec(
-        "make-source",
-        helper,
-        Files::from([
+    let transformed = h.exec(HostExecSpec {
+        suffix: "make-source",
+        executable: helper,
+        inputs: Files::from([
             ("archive".into(), src.artifact.clone()),
             ("recipe".into(), source(MAKE_RECIPE_MEMBER)),
             ("control".into(), source(MAKE_CONTROL_HEADER_MEMBER)),
             ("unit".into(), source(MAKE_CONTROL_MEMBER)),
         ]),
-        vec![
+        arguments: vec![
             lit("make-source"),
             input("archive", &nested),
             input("recipe", ""),
@@ -523,9 +549,9 @@ fn make(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunErr
             input("unit", ""),
             output("result"),
         ],
-        ArtifactKind::Tree,
-        exact(),
-    );
+        kind: ArtifactKind::Tree,
+        exit_policy: exact(),
+    });
     let mut control_source = crate::source_built_stagex_programs::shellvm::library_source()?;
     control_source.push_str(&include_str!("source_built_native_programs_host_make_control.c").replace(
         "#include \"mantle_make_control.h\"",
@@ -544,18 +570,19 @@ fn make(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunErr
         return Err(fail("original Make compilation-list seam changed"));
     }
     let script = script.replacen(anchor, "src/guile.c src/mantle_make_control.c\"", 1);
-    original::original_node_prepared_script(
-        request,
-        Files::from([(src.original_output.clone(), transformed)]),
-        Files::new(),
-        BTreeMap::from([("out".into(), BTreeMap::from([("bin/make".into(), ArtifactKind::Executable)]))]),
-        BTreeMap::from([("make".into(), ("out".into(), "bin/make".into()))]),
-        &[],
-        h.recipe.steps,
-        h.recipe.timeout_groups,
-        files,
-        Some(script),
-    )
+    original::original_node(request, OriginalNodeSpec {
+        source_overrides: Files::from([(src.original_output.clone(), transformed)]),
+        installed_members: BTreeMap::from([(
+            "out".into(),
+            BTreeMap::from([("bin/make".into(), ArtifactKind::Executable)]),
+        )]),
+        phase_members: BTreeMap::from([("make".into(), ("out".into(), "bin/make".into()))]),
+        steps: h.recipe.steps,
+        timeout_groups: h.recipe.timeout_groups,
+        source_files: files,
+        script: Some(script),
+        ..OriginalNodeSpec::default()
+    })
 }
 
 fn relative_source(nested: &str, path: &str) -> String {
@@ -569,8 +596,10 @@ fn read_source(path: &Path) -> Result<String, RunError> {
     std::fs::read_to_string(path).map_err(|e| fail(format!("reading original source {}: {e}", path.display())))
 }
 fn kbuild_list(text: &str, variable: &str) -> Result<Vec<String>, RunError> {
-    let mut result = Vec::new();
-    for line in text.replace("\\\n", " ").lines() {
+    let joined = text.replace("\\\n", " ");
+    let max_members = joined.split_whitespace().count();
+    let mut result = Vec::with_capacity(max_members);
+    for line in joined.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if let Some(tail) = line.strip_prefix(variable) {
             let tail = tail.trim_start();
@@ -580,6 +609,9 @@ fn kbuild_list(text: &str, variable: &str) -> Result<Vec<String>, RunError> {
                 for word in values.split_whitespace() {
                     if word.contains('$') || word.contains('/') || !word.ends_with(".h") {
                         return Err(fail("unexpanded original UAPI Kbuild member"));
+                    }
+                    if result.len() >= max_members {
+                        return Err(fail("original UAPI Kbuild list exceeded token bound"));
                     }
                     result.push(word.into());
                 }
@@ -594,8 +626,10 @@ fn kbuild_list(text: &str, variable: &str) -> Result<Vec<String>, RunError> {
 // the headers generated earlier in that same target.
 fn excluded_uapi_headers(root: &Path, generated: &std::collections::BTreeSet<String>) -> Result<Vec<String>, RunError> {
     let text = read_source(&root.join("include/uapi/Kbuild"))?;
-    let mut conditions = Vec::new();
-    let mut excluded = Vec::new();
+    let max_conditions = text.lines().count();
+    let max_excluded = text.split_whitespace().count();
+    let mut conditions = Vec::with_capacity(max_conditions.min(64));
+    let mut excluded = Vec::with_capacity(max_excluded.min(256));
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -603,14 +637,17 @@ fn excluded_uapi_headers(root: &Path, generated: &std::collections::BTreeSet<Str
         }
         if let Some(test) = line.strip_prefix("ifeq ($(wildcard ").and_then(|s| s.strip_suffix("),)")) {
             let path = test.replace("$(SRCARCH)", "x86");
-            let absent = if let Some(path) = path.strip_prefix("$(srctree)/") {
+            let is_absent = if let Some(path) = path.strip_prefix("$(srctree)/") {
                 !root.join(path).is_file()
             } else if let Some(path) = path.strip_prefix("$(objtree)/") {
                 !generated.contains(path)
             } else {
                 return Err(fail("unsupported original UAPI wildcard root"));
             };
-            conditions.push(absent);
+            if conditions.len() >= max_conditions {
+                return Err(fail("original UAPI export condition depth exceeded line bound"));
+            }
+            conditions.push(is_absent);
         } else if line == "endif" {
             conditions.pop().ok_or_else(|| fail("unbalanced original UAPI export condition"))?;
         } else if let Some(values) = line.strip_prefix("no-export-headers +=") {
@@ -621,6 +658,9 @@ fn excluded_uapi_headers(root: &Path, generated: &std::collections::BTreeSet<Str
                     return Err(fail("unexpanded original UAPI exclusion"));
                 }
                 if conditions.iter().all(|active| *active) {
+                    if excluded.len() >= max_excluded {
+                        return Err(fail("original UAPI exclusion list exceeded token bound"));
+                    }
                     excluded.push(path.into());
                 }
             }
@@ -643,16 +683,21 @@ struct SyscallHeader {
 }
 
 fn syscall_headers(root: &Path, generated: &[String]) -> Result<Vec<SyscallHeader>, RunError> {
+    const MAX_SYSCALL_FIELDS: usize = 3;
     let text = read_source(&root.join("arch/x86/entry/syscalls/Makefile"))?.replace("\\\n", " ");
+    let max_variables = text.lines().count();
     let mut variables = BTreeMap::new();
     for line in text.lines() {
         if let Some((name, value)) = line.split_once(":=")
             && let Some(path) = value.trim().strip_prefix("$(src)/")
         {
+            if variables.len() >= max_variables {
+                return Err(fail("original syscall Makefile variable table exceeded line bound"));
+            }
             variables.insert(name.trim().to_string(), path.to_string());
         }
     }
-    let mut headers = Vec::new();
+    let mut headers = Vec::with_capacity(generated.len());
     for name in generated {
         let target = format!("$(uapi)/{name}:");
         let mut fields = BTreeMap::new();
@@ -660,10 +705,14 @@ fn syscall_headers(root: &Path, generated: &[String]) -> Result<Vec<SyscallHeade
         for line in text.lines().filter_map(|line| line.trim().strip_prefix(&target)) {
             let line = line.trim();
             if let Some((key, value)) = line.split_once(":=") {
-                if !matches!(key.trim(), "abis" | "offset" | "prefix") {
+                let key = key.trim();
+                if !matches!(key, "abis" | "offset" | "prefix") {
                     return Err(fail("unknown original syscall target variable"));
                 }
-                fields.insert(key.trim(), value.trim());
+                if fields.len() >= MAX_SYSCALL_FIELDS {
+                    return Err(fail("original syscall target fields exceeded bound"));
+                }
+                fields.insert(key, value.trim());
             } else {
                 let source =
                     line.split_whitespace().next().ok_or_else(|| fail("empty original syscall prerequisite"))?;
@@ -699,9 +748,11 @@ fn syscall_headers(root: &Path, generated: &[String]) -> Result<Vec<SyscallHeade
     }
     Ok(headers)
 }
+
 fn source_headers(root: &Path, directory: &str) -> Result<Vec<String>, RunError> {
+    const MAX_SOURCE_HEADERS: usize = 65_536;
     let mut pending = vec![root.join(directory)];
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(1024);
     while let Some(path) = pending.pop() {
         for entry in std::fs::read_dir(&path).map_err(|e| fail(format!("reading original header directory: {e}")))? {
             let entry = entry.map_err(|e| fail(e.to_string()))?;
@@ -715,6 +766,9 @@ fn source_headers(root: &Path, directory: &str) -> Result<Vec<String>, RunError>
                     .map_err(|e| fail(e.to_string()))?
                     .to_str()
                     .ok_or_else(|| fail("non-UTF8 original UAPI member"))?;
+                if result.len() >= MAX_SOURCE_HEADERS {
+                    return Err(fail("original UAPI header count exceeded bound"));
+                }
                 result.push(relative.into());
             }
         }
@@ -722,107 +776,120 @@ fn source_headers(root: &Path, directory: &str) -> Result<Vec<String>, RunError>
     result.sort();
     Ok(result)
 }
-fn kernel_member(
-    h: &mut Host<'_, '_, '_>,
-    helper: &ArtifactRef,
-    source: &NativeSource,
-    nested: &str,
-    path: &str,
-    suffix: &str,
-) -> ArtifactRef {
-    h.exec(
-        suffix,
-        helper.clone(),
-        Files::from([("archive".into(), source.artifact.clone())]),
-        vec![
+
+struct KernelMemberSpec<'a> {
+    helper: &'a ArtifactRef,
+    source: &'a NativeSource,
+    nested: &'a str,
+    path: &'a str,
+    suffix: &'a str,
+}
+
+fn kernel_member(h: &mut Host<'_, '_, '_>, spec: KernelMemberSpec<'_>) -> ArtifactRef {
+    h.exec(HostExecSpec {
+        suffix: spec.suffix,
+        executable: spec.helper.clone(),
+        inputs: Files::from([("archive".into(), spec.source.artifact.clone())]),
+        arguments: vec![
             lit("copy"),
-            input("archive", &relative_source(nested, path)),
+            input("archive", &relative_source(spec.nested, spec.path)),
             output("result"),
         ],
-        ArtifactKind::Text,
-        exact(),
-    )
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    })
 }
-fn install_header(
-    h: &mut Host<'_, '_, '_>,
-    helper: &ArtifactRef,
-    unifdef: &ArtifactRef,
-    script: &ArtifactRef,
-    original: &str,
+
+struct HeaderInstallTools<'a> {
+    helper: &'a ArtifactRef,
+    unifdef: &'a ArtifactRef,
+    script: &'a ArtifactRef,
+}
+
+struct HeaderInstallItem<'a> {
+    original: &'a str,
     header: ArtifactRef,
     index: usize,
+}
+
+fn install_header(
+    h: &mut Host<'_, '_, '_>,
+    tools: &HeaderInstallTools<'_>,
+    item: HeaderInstallItem<'_>,
 ) -> ArtifactRef {
-    let edited = h.exec(
-        &format!("header-{index}.sed"),
-        helper.clone(),
-        Files::from([("header".into(), header), ("script".into(), script.clone())]),
-        vec![
+    let edited = h.exec(HostExecSpec {
+        suffix: &format!("header-{}.sed", item.index),
+        executable: tools.helper.clone(),
+        inputs: Files::from([("header".into(), item.header), ("script".into(), tools.script.clone())]),
+        arguments: vec![
             lit("header-prepare"),
             input("header", ""),
             input("script", ""),
             output("result"),
         ],
-        ArtifactKind::Text,
-        exact(),
-    );
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    });
     let mut inputs = h.tool_inputs.clone();
     inputs.insert("header".into(), edited);
-    inputs.insert("tool".into(), unifdef.clone());
-    let selected = h.add(&format!("header-{index}.unifdef"), inputs, ArtifactKind::Text, RecipeOperation::Exec {
-        executable_input: "tool".into(),
+    inputs.insert("tool".into(), tools.unifdef.clone());
+    let selected =
+        h.add(&format!("header-{}.unifdef", item.index), inputs, ArtifactKind::Text, RecipeOperation::Exec {
+            executable_input: "tool".into(),
+            arguments: vec![
+                lit("-U__KERNEL__"),
+                lit("-D__EXPORTED_HEADERS__"),
+                lit("-o"),
+                output("result"),
+                input("header", ""),
+            ],
+            environment: BTreeMap::from([("LC_ALL".into(), lit("C"))]),
+            runtime_mounts: h.mounts.clone(),
+            cwd_input: None,
+            cwd_output: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            stdin_input: None,
+            merge_stderr: false,
+            invocation_input: None,
+            exit_policy: RecipeExitPolicy::OneOf { codes: vec![0, 1] },
+        });
+    h.exec(HostExecSpec {
+        suffix: &format!("header-{}.leaks", item.index),
+        executable: tools.helper.clone(),
+        inputs: Files::from([("header".into(), selected), ("script".into(), tools.script.clone())]),
         arguments: vec![
-            lit("-U__KERNEL__"),
-            lit("-D__EXPORTED_HEADERS__"),
-            lit("-o"),
-            output("result"),
-            input("header", ""),
-        ],
-        environment: BTreeMap::from([("LC_ALL".into(), lit("C"))]),
-        runtime_mounts: h.mounts.clone(),
-        cwd_input: None,
-        cwd_output: None,
-        output_seeds: BTreeMap::new(),
-        command_state: None,
-        guard: None,
-        stdin_input: None,
-        merge_stderr: false,
-        invocation_input: None,
-        exit_policy: RecipeExitPolicy::OneOf { codes: vec![0, 1] },
-    });
-    h.exec(
-        &format!("header-{index}.leaks"),
-        helper.clone(),
-        Files::from([("header".into(), selected), ("script".into(), script.clone())]),
-        vec![
             lit("header-check"),
             input("header", ""),
             input("script", ""),
-            lit(original),
+            lit(item.original),
             output("result"),
         ],
-        ArtifactKind::Text,
-        exact(),
-    )
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    })
 }
-fn linux_headers(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
-    let src = archive(request, "-linux-6.6-src")?;
-    let (root, nested) = archive_root(src, "linux-6.6", "Makefile")?;
-    let mut h = Host::new(request)?;
-    let helper = h.helper()?;
+
+fn capture_make_version(
+    request: &NativeNodeRequest<'_, '_>,
+    h: &mut Host<'_, '_, '_>,
+    helper: &ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
     let make = dependency(request, "-make-4.4.1-full-source-gcc10-v1.drv")?
         .members
         .get("out")
         .and_then(|files| files.get("bin/make"))
         .cloned()
         .ok_or_else(|| fail("original GNU Make executable member is missing"))?;
-    let initial = h.exec(
-        "make-version-request",
-        make.clone(),
-        Files::new(),
-        vec![lit("--mantle-source-version-request"), output("result")],
-        ArtifactKind::Tree,
-        exact(),
-    );
+    let initial = h.exec(HostExecSpec {
+        suffix: "make-version-request",
+        executable: make.clone(),
+        inputs: Files::new(),
+        arguments: vec![lit("--mantle-source-version-request"), output("result")],
+        kind: ArtifactKind::Tree,
+        exit_policy: exact(),
+    });
     let version_checkpoint = h.add(
         "original-make-version",
         Files::from([("tool".into(), make), ("initial".into(), initial)]),
@@ -855,115 +922,121 @@ fn linux_headers(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgra
             exit_policy: RecipeExitPolicy::Exact { code: 1 },
         },
     );
-    let make_version = h.exec(
-        "original-make-version-stdout",
-        helper.clone(),
-        Files::from([("checkpoint".into(), version_checkpoint)]),
-        vec![lit("make-version-output"), input("checkpoint", ""), output("result")],
-        ArtifactKind::Text,
-        exact(),
-    );
-    let unit_path = relative_source(&nested, "scripts/unifdef.c");
-    let object = h.compile(
-        "unifdef",
-        src.artifact.clone(),
-        &unit_path,
-        &[
-            "-Wall",
-            "-Wmissing-prototypes",
-            "-Wstrict-prototypes",
-            "-O2",
-            "-fomit-frame-pointer",
-            "-std=gnu11",
-        ],
-        &[],
-        &[],
-    )?;
-    let unifdef = h.link("unifdef", &[object])?;
-    let script = kernel_member(&mut h, &helper, src, &nested, "scripts/headers_install.sh", "original-headers-install");
-    let makefile = kernel_member(&mut h, &helper, src, &nested, "Makefile", "original-kernel-makefile");
-    let version = h.exec(
-        "version-header",
-        helper.clone(),
-        Files::from([("makefile".into(), makefile), ("version".into(), make_version)]),
-        vec![
-            lit("version"),
-            input("makefile", ""),
-            input("version", ""),
-            output("result"),
-        ],
-        ArtifactKind::Text,
-        exact(),
-    );
-    let mut pending =
-        BTreeMap::from([("linux/version.h".into(), ("include/generated/uapi/linux/version.h".into(), version))]);
-    let common = "include/uapi";
-    let arch = "arch/x86/include/uapi";
-    let arch_kbuild = read_source(&root.join(arch).join("asm/Kbuild"))?;
-    let generic_kbuild = read_source(&root.join("include/uapi/asm-generic/Kbuild"))?;
+    Ok(h.exec(HostExecSpec {
+        suffix: "original-make-version-stdout",
+        executable: helper.clone(),
+        inputs: Files::from([("checkpoint".into(), version_checkpoint)]),
+        arguments: vec![lit("make-version-output"), input("checkpoint", ""), output("result")],
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    }))
+}
+
+struct KernelSourceContext<'a> {
+    helper: &'a ArtifactRef,
+    source: &'a NativeSource,
+    root: &'a Path,
+    nested: &'a str,
+}
+
+fn collect_uapi_headers(
+    h: &mut Host<'_, '_, '_>,
+    ctx: &KernelSourceContext<'_>,
+    pending: &mut BTreeMap<String, (String, ArtifactRef)>,
+) -> Result<Vec<String>, RunError> {
+    const COMMON: &str = "include/uapi";
+    const ARCH: &str = "arch/x86/include/uapi";
+    let arch_kbuild = read_source(&ctx.root.join(ARCH).join("asm/Kbuild"))?;
+    let generic_kbuild = read_source(&ctx.root.join("include/uapi/asm-generic/Kbuild"))?;
     let generated = kbuild_list(&arch_kbuild, "generated-y")?;
     let mut generic = kbuild_list(&arch_kbuild, "generic-y")?;
     for name in kbuild_list(&generic_kbuild, "mandatory-y")? {
-        if !generated.contains(&name) && !root.join(arch).join("asm").join(&name).is_file() {
+        if !generated.contains(&name) && !ctx.root.join(ARCH).join("asm").join(&name).is_file() {
             generic.push(name);
         }
     }
     generic.sort();
     generic.dedup();
-    let wrapper_rule =
-        kernel_member(&mut h, &helper, src, &nested, "scripts/Makefile.asm-generic", "original-wrapper-rule");
+    let wrapper_rule = kernel_member(h, KernelMemberSpec {
+        helper: ctx.helper,
+        source: ctx.source,
+        nested: ctx.nested,
+        path: "scripts/Makefile.asm-generic",
+        suffix: "original-wrapper-rule",
+    });
     let generated_paths = generic
         .iter()
         .chain(generated.iter())
         .map(|name| format!("arch/x86/include/generated/uapi/asm/{name}"))
         .collect();
-    let excluded = excluded_uapi_headers(&root, &generated_paths)?;
-    for directory in [common, arch] {
-        for path in source_headers(&root, directory)? {
+    let excluded = excluded_uapi_headers(ctx.root, &generated_paths)?;
+    for directory in [COMMON, ARCH] {
+        for path in source_headers(ctx.root, directory)? {
             let installed = path
                 .strip_prefix(&format!("{directory}/"))
                 .ok_or_else(|| fail("original header prefix"))?
                 .to_string();
-            if directory == common && excluded.contains(&installed) {
+            if directory == COMMON && excluded.contains(&installed) {
                 continue;
             }
             let index = pending.len();
-            let reference = kernel_member(&mut h, &helper, src, &nested, &path, &format!("header-{index}.source"));
+            let reference = kernel_member(h, KernelMemberSpec {
+                helper: ctx.helper,
+                source: ctx.source,
+                nested: ctx.nested,
+                path: &path,
+                suffix: &format!("header-{index}.source"),
+            });
             pending.insert(installed, (path, reference));
         }
     }
     for name in generic {
         let index = pending.len();
-        let reference = h.exec(
-            &format!("header-{index}.wrapper"),
-            helper.clone(),
-            Files::from([("rule".into(), wrapper_rule.clone())]),
-            vec![lit("wrapper"), input("rule", ""), lit(&name), output("result")],
-            ArtifactKind::Text,
-            exact(),
-        );
+        let reference = h.exec(HostExecSpec {
+            suffix: &format!("header-{index}.wrapper"),
+            executable: ctx.helper.clone(),
+            inputs: Files::from([("rule".into(), wrapper_rule.clone())]),
+            arguments: vec![lit("wrapper"), input("rule", ""), lit(&name), output("result")],
+            kind: ArtifactKind::Text,
+            exit_policy: exact(),
+        });
         pending.insert(format!("asm/{name}"), (format!("arch/x86/include/generated/uapi/asm/{name}"), reference));
     }
-    let syscall_rule = kernel_member(&mut h, &helper, src, &nested, "scripts/syscallhdr.sh", "original-syscall-rule");
+    Ok(generated)
+}
+
+fn append_syscall_headers(
+    h: &mut Host<'_, '_, '_>,
+    ctx: &KernelSourceContext<'_>,
+    generated: &[String],
+    pending: &mut BTreeMap<String, (String, ArtifactRef)>,
+) -> Result<(), RunError> {
+    let syscall_rule = kernel_member(h, KernelMemberSpec {
+        helper: ctx.helper,
+        source: ctx.source,
+        nested: ctx.nested,
+        path: "scripts/syscallhdr.sh",
+        suffix: "original-syscall-rule",
+    });
     for SyscallHeader {
         name,
         table,
         abis,
         offset,
         prefix,
-    } in syscall_headers(&root, &generated)?
+    } in syscall_headers(ctx.root, generated)?
     {
         let index = pending.len();
-        let reference = h.exec(
-            &format!("header-{index}.syscall"),
-            helper.clone(),
-            Files::from([
-                ("archive".into(), src.artifact.clone()),
+        let reference = h.exec(HostExecSpec {
+            suffix: &format!("header-{index}.syscall"),
+            executable: ctx.helper.clone(),
+            inputs: Files::from([
+                ("archive".into(), ctx.source.artifact.clone()),
                 ("script".into(), syscall_rule.clone()),
             ]),
-            vec![
+            arguments: vec![
                 lit("syscall"),
-                input("archive", &relative_source(&nested, &format!("arch/x86/entry/syscalls/{table}"))),
+                input("archive", &relative_source(ctx.nested, &format!("arch/x86/entry/syscalls/{table}"))),
                 input("script", ""),
                 lit(abis),
                 lit(offset),
@@ -971,33 +1044,127 @@ fn linux_headers(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgra
                 lit(&name),
                 output("result"),
             ],
-            ArtifactKind::Text,
-            exact(),
-        );
+            kind: ArtifactKind::Text,
+            exit_policy: exact(),
+        });
         pending
             .entry(format!("asm/{name}"))
             .or_insert((format!("arch/x86/include/generated/uapi/asm/{name}"), reference));
     }
+    Ok(())
+}
+
+fn build_unifdef_and_version(
+    h: &mut Host<'_, '_, '_>,
+    ctx: &KernelSourceContext<'_>,
+    make_version: ArtifactRef,
+) -> Result<(ArtifactRef, ArtifactRef, ArtifactRef), RunError> {
+    let unit_path = relative_source(ctx.nested, "scripts/unifdef.c");
+    let object = h.compile(CompileSpec {
+        suffix: "unifdef",
+        unit: ctx.source.artifact.clone(),
+        path: &unit_path,
+        flags: &[
+            "-Wall",
+            "-Wmissing-prototypes",
+            "-Wstrict-prototypes",
+            "-O2",
+            "-fomit-frame-pointer",
+            "-std=gnu11",
+        ],
+        includes: &[],
+        extra: &[],
+    })?;
+    let unifdef = h.link("unifdef", &[object])?;
+    let script = kernel_member(h, KernelMemberSpec {
+        helper: ctx.helper,
+        source: ctx.source,
+        nested: ctx.nested,
+        path: "scripts/headers_install.sh",
+        suffix: "original-headers-install",
+    });
+    let makefile = kernel_member(h, KernelMemberSpec {
+        helper: ctx.helper,
+        source: ctx.source,
+        nested: ctx.nested,
+        path: "Makefile",
+        suffix: "original-kernel-makefile",
+    });
+    let version = h.exec(HostExecSpec {
+        suffix: "version-header",
+        executable: ctx.helper.clone(),
+        inputs: Files::from([("makefile".into(), makefile), ("version".into(), make_version)]),
+        arguments: vec![
+            lit("version"),
+            input("makefile", ""),
+            input("version", ""),
+            output("result"),
+        ],
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    });
+    Ok((unifdef, script, version))
+}
+
+fn install_pending_headers(
+    h: &mut Host<'_, '_, '_>,
+    tools: &HeaderInstallTools<'_>,
+    pending: BTreeMap<String, (String, ArtifactRef)>,
+) -> Result<Files, RunError> {
+    let max_members = pending.len().saturating_add(1);
     let mut members = Files::new();
     for (index, (path, (original, reference))) in pending.into_iter().enumerate() {
-        let header = install_header(&mut h, &helper, &unifdef, &script, &original, reference, index);
+        let header = install_header(h, tools, HeaderInstallItem {
+            original: &original,
+            header: reference,
+            index,
+        });
+        if members.len() >= max_members {
+            return Err(fail("installed Linux headers exceeded pending header bound"));
+        }
         members.insert(format!("include/{path}"), header);
     }
-    let evidence = h.exec(
-        "linux-header-metadata",
-        helper.clone(),
-        Files::from([("recipe".into(), source(LINUX_RECIPE_MEMBER))]),
-        vec![
+    let evidence = h.exec(HostExecSpec {
+        suffix: "linux-header-metadata",
+        executable: tools.helper.clone(),
+        inputs: Files::from([("recipe".into(), source(LINUX_RECIPE_MEMBER))]),
+        arguments: vec![
             lit("block"),
             input("recipe", ""),
             lit("full-source-rust-host-linux-headers.txt\" <<'EOF'\n"),
             lit("\nEOF"),
             output("result"),
         ],
-        ArtifactKind::Text,
-        exact(),
-    );
+        kind: ArtifactKind::Text,
+        exit_policy: exact(),
+    });
     members.insert("share/mantle-bootstrap/full-source-rust-host-linux-headers.txt".into(), evidence);
+    Ok(members)
+}
+
+fn linux_headers(request: &NativeNodeRequest<'_, '_>) -> Result<NativeNodeProgram, RunError> {
+    let src = archive(request, "-linux-6.6-src")?;
+    let (root, nested) = archive_root(src, "linux-6.6", "Makefile")?;
+    let mut h = Host::new(request)?;
+    let helper = h.helper()?;
+    let make_version = capture_make_version(request, &mut h, &helper)?;
+    let ctx = KernelSourceContext {
+        helper: &helper,
+        source: src,
+        root: &root,
+        nested: &nested,
+    };
+    let (unifdef, script, version) = build_unifdef_and_version(&mut h, &ctx, make_version)?;
+    let mut pending =
+        BTreeMap::from([("linux/version.h".into(), ("include/generated/uapi/linux/version.h".into(), version))]);
+    let generated = collect_uapi_headers(&mut h, &ctx, &mut pending)?;
+    append_syscall_headers(&mut h, &ctx, &generated, &mut pending)?;
+    let tools = HeaderInstallTools {
+        helper: &helper,
+        unifdef: &unifdef,
+        script: &script,
+    };
+    let members = install_pending_headers(&mut h, &tools, pending)?;
     let mut files = helper_files();
     files.insert(LINUX_RECIPE_MEMBER.into(), include_str!("../bootstrap/linux-headers-6.6-gcc10.ncl").into());
     h.finish(members, files)

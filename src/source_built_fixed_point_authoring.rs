@@ -43,7 +43,7 @@ pub(crate) fn cmd_prepare_source_programs(options: SourceBuiltFixedPointOptions<
     let mut port = BootstrapPort::new(&[(ReadInput, 2), (ReadClock, 1), (WriteOutput, 3), (VerifyOutput, 2)])?;
     let result = (|| {
         port.call(ReadInput, || validate_options(&options))?;
-        let started_at = port.call(ReadClock, || Ok::<_, RunError>(Instant::now()))?;
+        let started_at = port.call(ReadClock, || Ok::<_, RunError>(crate::host_environment::monotonic_now()))?;
         let profile = port.call(ReadInput, || crate::source_bundle::read_source_bundle(options.source_profile))?;
         let prepared = port.call(WriteOutput, || prepare_profile_attempt(&options, started_at, &profile, true))?;
         let roots = port.call(VerifyOutput, || cold::cold_source_roots(&prepared.staging_dir, &prepared.plan))?;
@@ -73,6 +73,7 @@ fn prepare_source_profile(
 ) -> Result<PreparationReport, RunError> {
     let selected = source_built_fixed_point_profile_records(&profile)?;
     let native_identity = selected.native_source_manifest.identity.clone();
+    let rust_identity = selected.rust_source_archive_set.identity.clone();
     let programs = author_programs(prepared, roots, options.disk_bytes_max)?;
     verify_original_mantle_source(&prepared.source_root, &prepared.plan)?;
     let program_records =
@@ -80,44 +81,19 @@ fn prepare_source_profile(
     let shared_records_dir = super::shared_source_records_dir(&prepared.final_dir);
     let mut storage_metrics = prepared.storage_metrics.clone();
     let native_path = &roots[&SourceAuthorityRole::NativeSourceBundle];
-    let native = crate::source_bundle::read_source_bundle(native_path)?;
-    let mut native_records = native.records;
-    append_program_records(&mut native_records, &programs, options.source_records_max)?;
-    let native = assemble_source_bundle(native_records, &profile.store_prefix)?;
-    let native_stats =
-        crate::source_bundle::write_referenced_source_bundle(native_path, &shared_records_dir, &native, true)?;
-    storage_metrics.record_stage("source-program-authoring", native_stats);
+    write_authored_native_bundle(
+        (native_path, &shared_records_dir),
+        &programs,
+        options.source_records_max,
+        &profile.store_prefix,
+        &mut storage_metrics,
+    )?;
     // The Rust actions read the authored program from the Rust source-archive
     // root; its record is captured below so the proof's role digest stays exact.
     // The StageX closure keeps its canonical manifest identity: it is pinned by
     // the lineage, so authored programs never rewrite it.
     let rust_root = &roots[&SourceAuthorityRole::RustSourceArchiveSet];
-    let rust_identity = selected.rust_source_archive_set.identity.clone();
-    let rust_program = programs
-        .iter()
-        .find(|record| record.identity == crate::source_built_rust_programs::RECORD_IDENTITY)
-        .ok_or_else(|| proof_error("authored Rust program record is missing".into()))?;
-    // The archive-set root already holds the Rust source archives, so the
-    // authored program is materialized beside them rather than over them.
-    let rust_program_staging = tempfile::tempdir().map_err(|error| proof_error(error.to_string()))?;
-    crate::source_bundle::materialize_source_record_payload(rust_program, rust_program_staging.path())?;
-    let mut rust_copied_bytes = 0u64;
-    for file in &rust_program.files {
-        let source = rust_program_staging.path().join(&file.path);
-        let destination = rust_root.join(&file.path);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| proof_error(error.to_string()))?;
-        }
-        if destination.exists() {
-            fs::remove_file(&destination).map_err(|error| proof_error(error.to_string()))?;
-        }
-        let copied = fs::copy(&source, &destination).map_err(|error| proof_error(error.to_string()))?;
-        rust_copied_bytes = rust_copied_bytes.saturating_add(copied);
-    }
-    storage_metrics.record_stage("source-program-authoring", crate::source_bundle::SharedStoreWriteStats {
-        bytes_written: rust_copied_bytes,
-        bytes_shared: 0,
-    });
+    stage_authored_rust_program(rust_root, &programs, &mut storage_metrics)?;
     for record in &mut profile.records {
         if record.identity == native_identity {
             crate::source_bundle::recapture_source_record_payload(record, native_path)?;
@@ -151,6 +127,57 @@ fn prepare_source_profile(
     assert!(!report.program_records.is_empty());
     assert_ne!(report.input_profile_blake3, report.output_profile_blake3);
     Ok(report)
+}
+
+fn write_authored_native_bundle(
+    paths: (&Path, &Path),
+    programs: &[SourceRecord],
+    source_records_max: u32,
+    store_prefix: &str,
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<(), RunError> {
+    let (native_path, shared_records_dir) = paths;
+    let native = crate::source_bundle::read_source_bundle(native_path)?;
+    let mut native_records = native.records;
+    append_program_records(&mut native_records, programs, source_records_max)?;
+    let native = assemble_source_bundle(native_records, store_prefix)?;
+    let native_stats =
+        crate::source_bundle::write_referenced_source_bundle(native_path, shared_records_dir, &native, true)?;
+    storage_metrics.record_stage("source-program-authoring", native_stats);
+    Ok(())
+}
+
+fn stage_authored_rust_program(
+    rust_root: &Path,
+    programs: &[SourceRecord],
+    storage_metrics: &mut AttemptStorageMetrics,
+) -> Result<(), RunError> {
+    let rust_program = programs
+        .iter()
+        .find(|record| record.identity == crate::source_built_rust_programs::RECORD_IDENTITY)
+        .ok_or_else(|| proof_error("authored Rust program record is missing".into()))?;
+    // The archive-set root already holds the Rust source archives, so the
+    // authored program is materialized beside them rather than over them.
+    let rust_program_staging = tempfile::tempdir().map_err(|error| proof_error(error.to_string()))?;
+    crate::source_bundle::materialize_source_record_payload(rust_program, rust_program_staging.path())?;
+    let mut rust_copied_bytes = 0u64;
+    for file in &rust_program.files {
+        let source = rust_program_staging.path().join(&file.path);
+        let destination = rust_root.join(&file.path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| proof_error(error.to_string()))?;
+        }
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(|error| proof_error(error.to_string()))?;
+        }
+        let copied = fs::copy(&source, &destination).map_err(|error| proof_error(error.to_string()))?;
+        rust_copied_bytes = rust_copied_bytes.saturating_add(copied);
+    }
+    storage_metrics.record_stage("source-program-authoring", crate::source_bundle::SharedStoreWriteStats {
+        bytes_written: rust_copied_bytes,
+        bytes_shared: 0,
+    });
+    Ok(())
 }
 
 fn verify_original_mantle_source(source_root: &Path, proof: &SourceBuiltFixedPointPlan) -> Result<(), RunError> {
@@ -193,8 +220,7 @@ fn author_programs(
         prepared,
         crate::source_built_stagex_programs::PROGRAM_RECORD,
         stagex,
-        &mut records,
-        &mut exports,
+        (&mut records, &mut exports),
         bytes_max,
     )?;
     let native = crate::source_built_native_programs::author(&authoring_request(prepared, roots, &exports, &targets))?;
@@ -202,8 +228,7 @@ fn author_programs(
         prepared,
         crate::source_built_native_programs::RECORD_IDENTITY,
         native,
-        &mut records,
-        &mut exports,
+        (&mut records, &mut exports),
         bytes_max,
     )?;
     let reservations = crate::source_built_program_authoring::read_continuation_policy(&prepared.source_root)?;
@@ -215,8 +240,7 @@ fn author_programs(
         prepared,
         crate::source_built_rust_programs::RECORD_IDENTITY,
         rust,
-        &mut records,
-        &mut exports,
+        (&mut records, &mut exports),
         bytes_max,
     )?;
     let mantle = crate::source_built_mantle_programs::author(&authoring_request(prepared, roots, &exports, &targets))?;
@@ -258,10 +282,10 @@ fn retain_authored(
     prepared: &PreparedAttempt,
     identity: &str,
     authored: AuthoredPrograms,
-    records: &mut Vec<SourceRecord>,
-    exports: &mut BTreeMap<String, ArtifactRef>,
+    state: (&mut Vec<SourceRecord>, &mut BTreeMap<String, ArtifactRef>),
     bytes_max: u64,
 ) -> Result<(), RunError> {
+    let (records, exports) = state;
     for key in authored.exports.keys() {
         if exports.contains_key(key) {
             return Err(proof_error(format!("duplicate authored predecessor export {key}")));
@@ -280,11 +304,13 @@ fn append_program_records(
     programs: &[SourceRecord],
     records_max: u32,
 ) -> Result<(), RunError> {
+    let records_max_usize =
+        usize::try_from(records_max).map_err(|_| proof_error("source record bound overflow".into()))?;
     let count = records
         .len()
         .checked_add(programs.len())
         .ok_or_else(|| proof_error("source record count overflow".into()))?;
-    if count > records_max as usize || count > crate::source_bundle::MAX_SOURCE_RECORDS {
+    if count > records_max_usize || count > crate::source_bundle::MAX_SOURCE_RECORDS {
         return Err(proof_error("authored source records exceed the admitted record bound".into()));
     }
     for program in programs {
@@ -294,7 +320,7 @@ fn append_program_records(
     }
     records.extend_from_slice(programs);
     assert_eq!(records.len(), count);
-    assert!(records.len() <= records_max as usize);
+    assert!(records.len() <= records_max_usize);
     Ok(())
 }
 
@@ -354,10 +380,11 @@ fn package_programs(
     })
 }
 
-fn authored_source_entry(path: String, content: &[u8], chunk: Option<(u32, u32)>) -> SourceFileEntry {
-    let size = u64::try_from(content.len()).expect("authored source chunk length fits in u64");
+fn authored_source_entry(path: String, content: &[u8], chunk: Option<(u32, u32)>) -> Result<SourceFileEntry, RunError> {
+    let size = u64::try_from(content.len())
+        .map_err(|_| proof_error("authored source chunk length does not fit in u64".into()))?;
     let (chunk_index, chunk_count) = chunk.map_or((None, None), |(index, count)| (Some(index), Some(count)));
-    SourceFileEntry {
+    Ok(SourceFileEntry {
         path,
         file_type: SourceFileType::Regular,
         executable: false,
@@ -367,7 +394,7 @@ fn authored_source_entry(path: String, content: &[u8], chunk: Option<(u32, u32)>
         chunk_index,
         chunk_count,
         blake3: blake3::hash(content).to_hex().to_string(),
-    }
+    })
 }
 
 /// Authored members keep the bundle's canonical regular-file layout. A member
@@ -387,11 +414,15 @@ fn authored_source_entries_with_ceiling(
     if chunk_bytes == 0 {
         return Err(proof_error("authored source chunk size is zero".into()));
     }
-    let mut entries = Vec::new();
+    const MAX_AUTHORED_SOURCE_ENTRIES: usize = 65_536;
+    let mut entries = Vec::with_capacity(files.len());
     for (path, text) in files {
         let content = text.as_bytes();
         if content.len() <= chunk_bytes {
-            entries.push(authored_source_entry(path, content, None));
+            if entries.len() >= MAX_AUTHORED_SOURCE_ENTRIES {
+                return Err(proof_error("authored source entry count exceeded".into()));
+            }
+            entries.push(authored_source_entry(path, content, None)?);
             continue;
         }
         let chunk_count = u32::try_from(content.len().div_ceil(chunk_bytes))
@@ -402,7 +433,10 @@ fn authored_source_entries_with_ceiling(
         for (index, chunk) in content.chunks(chunk_bytes).enumerate() {
             let index = u32::try_from(index)
                 .map_err(|_| proof_error(format!("authored source chunk index overflow: {path}")))?;
-            entries.push(authored_source_entry(path.clone(), chunk, Some((index, chunk_count))));
+            if entries.len() >= MAX_AUTHORED_SOURCE_ENTRIES {
+                return Err(proof_error("authored source entry count exceeded".into()));
+            }
+            entries.push(authored_source_entry(path.clone(), chunk, Some((index, chunk_count)))?);
         }
         if entries.last().map(|entry| entry.path.as_str()) != Some(path.as_str()) {
             return Err(proof_error(format!("authored source chunk sequence is incomplete: {path}")));
@@ -447,7 +481,9 @@ fn write_source_files(root: &Path, files: &BTreeMap<String, String>, bytes_max: 
 fn source_destination(root: &Path, relative: &str) -> Result<PathBuf, RunError> {
     recipe::relative(relative, false)?;
     let mut path = root.to_path_buf();
-    let parent = Path::new(relative).parent().expect("relative source path has a parent");
+    let parent = Path::new(relative)
+        .parent()
+        .ok_or_else(|| proof_error("relative source path lacks a parent".into()))?;
     for component in std::iter::once(Path::new("")).chain(parent.iter().map(Path::new)) {
         path.push(component);
         match fs::create_dir(&path) {
@@ -459,7 +495,9 @@ fn source_destination(root: &Path, relative: &str) -> Result<PathBuf, RunError> 
             return Err(proof_error(format!("source parent is not a real directory: {}", path.display())));
         }
     }
-    let name = Path::new(relative).file_name().expect("validated source path has a leaf");
+    let name = Path::new(relative)
+        .file_name()
+        .ok_or_else(|| proof_error("validated source path lacks a leaf".into()))?;
     path.push(name);
     assert!(path.starts_with(root));
     assert_ne!(path, root);
@@ -534,7 +572,10 @@ fn write_selector(files: &mut BTreeMap<String, String>) -> Result<(), RunError> 
 fn publish_preparation(prepared: &PreparedAttempt) -> Result<(), RunError> {
     crate::linux_rename::rename_path_no_replace(&prepared.staging_dir, &prepared.final_dir)
         .map_err(|error| proof_error(format!("publishing source preparation: {error}")))?;
-    let parent = prepared.final_dir.parent().expect("validated preparation root has a parent");
+    let parent = prepared
+        .final_dir
+        .parent()
+        .ok_or_else(|| proof_error("validated preparation root lacks a parent".into()))?;
     fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| proof_error(format!("syncing source preparation publication: {error}")))?;

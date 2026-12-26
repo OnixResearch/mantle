@@ -85,6 +85,22 @@ pub(crate) struct ResourceSharingScope {
     pub consumers: BTreeSet<String>,
 }
 
+fn empty_sharing_scopes() -> Vec<ResourceSharingScope> {
+    Vec::new()
+}
+
+fn empty_usage_reason_counts() -> UsageReasonCounts {
+    UsageReasonCounts {
+        reserved: 0,
+        settled: 0,
+        cancelled_without_final_usage: 0,
+        worker_lost: 0,
+        partial_observation: 0,
+        untrusted_observation: 0,
+        usage_exceeds_reservation: 0,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResourcePolicyConfig {
@@ -99,7 +115,7 @@ pub(crate) struct ResourcePolicyConfig {
     pub projects: BTreeMap<String, ProjectQuotaConfig>,
     pub schedule: quota::UnitSchedule,
     pub classes: Vec<ResourceClassConfig>,
-    #[serde(default)]
+    #[serde(default = "empty_sharing_scopes")]
     pub sharing_scopes: Vec<ResourceSharingScope>,
 }
 
@@ -261,6 +277,15 @@ pub(crate) struct RetryResources {
     pub replay_json: serde_json::Value,
 }
 
+pub(crate) struct OomRetryPlanRequest<'a> {
+    pub prior: &'a SelectedResources,
+    pub binding: &'a AttemptBinding,
+    pub usage: &'a RemoteAuthenticatedUsage,
+    pub context: policy::RetryContext<'a>,
+    pub now_unix_s: u64,
+    pub live_leases: &'a [RemoteResourceLease],
+}
+
 pub(crate) struct ResourcePolicyHost {
     config: ResourcePolicyConfig,
     host_identity: String,
@@ -282,28 +307,8 @@ impl ResourcePolicyHost {
         })
     }
 
-    fn validate_config(config: &ResourcePolicyConfig) -> Result<(), ResourceHostError> {
+    fn validate_projects_and_scopes(config: &ResourcePolicyConfig) -> Result<(), ResourceHostError> {
         let invalid = || ResourceHostError::InvalidConfiguration;
-        let schedule = &config.schedule;
-        if config.classes.is_empty()
-            || config.classes.len() > policy::MAX_CLASSES
-            || config.projects.is_empty()
-            || config.projects.len() > quota::MAX_RESERVATIONS
-            || config.opted_in_projects.iter().any(|id| !config.projects.contains_key(id))
-            || config.sharing_scopes.len() > policy::MAX_CLASSES
-            || schedule.version == 0
-            || !policy::valid_id(&schedule.unit)
-            || !policy::valid_id(&schedule.window_id)
-            || schedule.window_start_s >= schedule.window_end_s
-            || schedule.cpu_ms_per_unit == 0
-            || schedule.memory_byte_ms_per_unit == 0
-            || schedule.executor_output_bytes_per_unit == 0
-            || config.retry.version == 0
-            || config.retry.max_wall_ms == 0
-            || config.retry.max_cumulative_units == 0
-        {
-            return Err(invalid());
-        }
         let mut account_limits = BTreeMap::new();
         for (project, limits) in &config.projects {
             if !policy::valid_id(project)
@@ -330,6 +335,11 @@ impl ResourcePolicyHost {
                 return Err(invalid());
             }
         }
+        Ok(())
+    }
+
+    fn validate_classes(config: &ResourcePolicyConfig) -> Result<(), ResourceHostError> {
+        let invalid = || ResourceHostError::InvalidConfiguration;
         let mut ids = BTreeSet::new();
         for class in &config.classes {
             if !ids.insert(&class.id)
@@ -353,6 +363,33 @@ impl ResourcePolicyHost {
                 return Err(invalid());
             }
         }
+        Ok(())
+    }
+
+    fn validate_config(config: &ResourcePolicyConfig) -> Result<(), ResourceHostError> {
+        let invalid = || ResourceHostError::InvalidConfiguration;
+        let schedule = &config.schedule;
+        if config.classes.is_empty()
+            || config.classes.len() > policy::MAX_CLASSES
+            || config.projects.is_empty()
+            || config.projects.len() > quota::MAX_RESERVATIONS
+            || config.opted_in_projects.iter().any(|id| !config.projects.contains_key(id))
+            || config.sharing_scopes.len() > policy::MAX_CLASSES
+            || schedule.version == 0
+            || !policy::valid_id(&schedule.unit)
+            || !policy::valid_id(&schedule.window_id)
+            || schedule.window_start_s >= schedule.window_end_s
+            || schedule.cpu_ms_per_unit == 0
+            || schedule.memory_byte_ms_per_unit == 0
+            || schedule.executor_output_bytes_per_unit == 0
+            || config.retry.version == 0
+            || config.retry.max_wall_ms == 0
+            || config.retry.max_cumulative_units == 0
+        {
+            return Err(invalid());
+        }
+        Self::validate_projects_and_scopes(config)?;
+        Self::validate_classes(config)?;
         // Exercise the pure validator without conferring any runtime availability.
         let first = &config.classes[0];
         policy::select(policy::SelectionRequest {
@@ -412,9 +449,14 @@ impl ResourcePolicyHost {
     pub(crate) fn summary(&self, project: &str, account: &str) -> Result<ResourceUsageSummary, ResourceHostError> {
         let limits = self.project(project, account)?;
         let ledger = self.store.snapshot()?;
-        let mut totals = quota::Summary::default();
-        let mut project_reason_counts = UsageReasonCounts::default();
-        let mut account_reason_counts = UsageReasonCounts::default();
+        let mut totals = quota::Summary {
+            project_reserved: 0,
+            project_charged: 0,
+            account_reserved: 0,
+            account_charged: 0,
+        };
+        let mut project_reason_counts = empty_usage_reason_counts();
+        let mut account_reason_counts = empty_usage_reason_counts();
         for entry in ledger.entries.values() {
             let r = &entry.reservation;
             if r.schedule.window_id != self.config.schedule.window_id {
@@ -888,6 +930,70 @@ impl ResourcePolicyHost {
         })?)
     }
 
+    fn build_usage_observation(
+        binding: &AttemptBinding,
+        context: &quota::ResourceContext,
+        usage: &RemoteAuthenticatedUsage,
+        terminal_unix_s: u64,
+    ) -> policy::Observation {
+        let is_dedicated = usage.measurement_completeness() == RemoteUsageCompleteness::DedicatedCgroup;
+        let oom = match usage.oom_evidence() {
+            RemoteUsageOomEvidence::Unavailable => policy::OomCategory::Unknown,
+            RemoteUsageOomEvidence::DedicatedCgroupNoOom => policy::OomCategory::None,
+            RemoteUsageOomEvidence::DedicatedCgroupOom { .. } => policy::OomCategory::LinuxCgroupV2Kill,
+        };
+        let production_binding = crate::remote_build::RemoteProductionAttemptBinding {
+            job_id: binding.job.clone(),
+            attempt_id: binding.attempt.clone(),
+            fence_generation: binding.fence,
+        };
+        let is_failed = usage.result_digest_blake3()
+            == crate::remote_build::usage::failure_result_digest(&production_binding, &binding.request_id);
+        policy::Observation {
+            schema: policy::OBSERVATION_SCHEMA.into(),
+            attempt_id: binding.attempt.clone(),
+            action_family: context.action_family.clone(),
+            features: context.features.clone(),
+            policy_version: context.policy_version,
+            machine_class: context.machine_class.clone(),
+            declared: context.declared,
+            selected: context.selected,
+            measured: policy::Measurements {
+                cpu_units: None,
+                memory_bytes: if is_dedicated {
+                    usage.cgroup_peak_memory_bytes()
+                } else {
+                    None
+                },
+                scratch_bytes: None,
+            },
+            scratch_sampled_peak_bytes: usage.scratch_observation().sampled_peak_bytes,
+            queue_ms: None,
+            execution_ms: Some(usage.wall_time_millis()),
+            terminal_unix_s,
+            cpu_ms: Some(usage.cpu_time_millis()),
+            io_bytes: None,
+            transfer_bytes: None,
+            executor_output_bytes: Some(usage.output_bytes()),
+            process_peak_rss_bytes: Some(usage.peak_rss_bytes()),
+            oom,
+            outcome: if is_failed {
+                policy::Outcome::Failed
+            } else {
+                policy::Outcome::Success
+            },
+            predecessor: context.predecessor.clone(),
+            collector_version: if is_dedicated {
+                "mantle-worker-dedicated-cgroup-v2"
+            } else {
+                "mantle-worker-process-only-v2"
+            }
+            .into(),
+            // Opaque RemoteAuthenticatedUsage, not a caller-provided flag.
+            trusted_collector: true,
+        }
+    }
+
     fn record_usage_observation(
         &self,
         binding: &AttemptBinding,
@@ -907,62 +1013,7 @@ impl ResourcePolicyHost {
                 return Err(quota::QuotaError::Conflict.into());
             }
         }
-        let dedicated = usage.measurement_completeness() == RemoteUsageCompleteness::DedicatedCgroup;
-        let oom = match usage.oom_evidence() {
-            RemoteUsageOomEvidence::Unavailable => policy::OomCategory::Unknown,
-            RemoteUsageOomEvidence::DedicatedCgroupNoOom => policy::OomCategory::None,
-            RemoteUsageOomEvidence::DedicatedCgroupOom { .. } => policy::OomCategory::LinuxCgroupV2Kill,
-        };
-        let production_binding = crate::remote_build::RemoteProductionAttemptBinding {
-            job_id: binding.job.clone(),
-            attempt_id: binding.attempt.clone(),
-            fence_generation: binding.fence,
-        };
-        let failed = usage.result_digest_blake3()
-            == crate::remote_build::usage::failure_result_digest(&production_binding, &binding.request_id);
-        let observation = policy::Observation {
-            schema: policy::OBSERVATION_SCHEMA.into(),
-            attempt_id: binding.attempt.clone(),
-            action_family: context.action_family.clone(),
-            features: context.features.clone(),
-            policy_version: context.policy_version,
-            machine_class: context.machine_class.clone(),
-            declared: context.declared,
-            selected: context.selected,
-            measured: policy::Measurements {
-                cpu_units: None,
-                memory_bytes: if dedicated {
-                    usage.cgroup_peak_memory_bytes()
-                } else {
-                    None
-                },
-                scratch_bytes: None,
-            },
-            scratch_sampled_peak_bytes: usage.scratch_observation().sampled_peak_bytes,
-            queue_ms: None,
-            execution_ms: Some(usage.wall_time_millis()),
-            terminal_unix_s,
-            cpu_ms: Some(usage.cpu_time_millis()),
-            io_bytes: None,
-            transfer_bytes: None,
-            executor_output_bytes: Some(usage.output_bytes()),
-            process_peak_rss_bytes: Some(usage.peak_rss_bytes()),
-            oom,
-            outcome: if failed {
-                policy::Outcome::Failed
-            } else {
-                policy::Outcome::Success
-            },
-            predecessor: context.predecessor.clone(),
-            collector_version: if dedicated {
-                "mantle-worker-dedicated-cgroup-v2"
-            } else {
-                "mantle-worker-process-only-v2"
-            }
-            .into(),
-            // Opaque RemoteAuthenticatedUsage, not a caller-provided flag.
-            trusted_collector: true,
-        };
+        let observation = Self::build_usage_observation(binding, context, usage, terminal_unix_s);
         Ok(self.store.record_observation(reservation, quota::ObservationRecord {
             observation,
             usage_event_digest,
@@ -1009,25 +1060,8 @@ impl ResourcePolicyHost {
         })?)
     }
 
-    /// Plans only: the coordinator must durably create the linked new fenced
-    /// attempt, reserve it, acquire its lease and dispatch through normal admission.
-    pub(crate) fn plan_oom_retry(
-        &self,
-        prior: &SelectedResources,
-        binding: &AttemptBinding,
-        usage: &RemoteAuthenticatedUsage,
-        context: policy::RetryContext<'_>,
-        now_unix_s: u64,
-        live_leases: &[RemoteResourceLease],
-    ) -> Result<RetryResources, ResourceHostError> {
-        self.check_selected(prior, binding)?;
-        self.check_usage(binding, usage)?;
-        self.existing_entry(binding)?;
-        self.check_window(now_unix_s)?;
-        if context.job != &binding.job || context.attempt != &binding.attempt || context.fence != binding.fence {
-            return Err(policy::Reason::FenceInvalid.into());
-        }
-        let (category, trusted_positive_platform_evidence) = match usage.oom_evidence() {
+    fn classify_oom_evidence(usage: &RemoteAuthenticatedUsage) -> (policy::OomCategory, bool) {
+        match usage.oom_evidence() {
             // Only the collector's fresh dedicated per-attempt cgroup may prove
             // positive OOM. Exit 137 and aggregate host counters never do.
             RemoteUsageOomEvidence::Unavailable => (policy::OomCategory::Unknown, false),
@@ -1036,79 +1070,57 @@ impl ResourcePolicyHost {
                 policy::OomCategory::LinuxCgroupV2Kill,
                 oom_kill_delta > 0 && usage.measurement_completeness() == RemoteUsageCompleteness::DedicatedCgroup,
             ),
-        };
-        let request = SelectionRequest {
-            project: &binding.project,
-            account: &binding.account,
-            request_id: &binding.request_id,
-            request_digest: &binding.request_digest,
-            requirements: &prior.requirements,
-            features: &prior.machine_class.features,
-            public_action_kind: "resource-retry",
-            now_unix_s,
-            live_leases,
-        };
-        let evaluation = self.evaluate(&request, &prior.action_family)?;
-        let controls = self.controls(&binding.project);
-        let quota = if controls.quota_active() {
-            self.quota_facts(&binding.project, &binding.account)?
-        } else {
-            policy::QuotaFacts {
-                project_remaining_units: u64::MAX,
-                account_remaining_units: u64::MAX,
-            }
-        };
-        let evidence = policy::OomEvidence {
-            job: &binding.job,
-            attempt: &binding.attempt,
-            fence: binding.fence,
-            platform: &prior.machine_class.features.platform,
-            category,
-            trusted_positive_platform_evidence,
-        };
-        let plan = policy::plan_escalation(policy::EscalationRequest {
-            controls,
-            context: context.clone(),
-            evidence: evidence.clone(),
-            prior: &prior.machine_class,
-            classes: &evaluation.classes,
-            quota,
-            policy: self.config.retry.into(),
-        })?;
+        }
+    }
+
+    fn build_escalation_replay_json(
+        &self,
+        request: &policy::EscalationRequest<'_>,
+        plan: &policy::EscalationPlan,
+    ) -> serde_json::Value {
         // These are the exact pure planner inputs, not a token granting replayed
         // evidence authority. The live opaque report remains independently bound.
-        let replay_json = serde_json::json!({
+        serde_json::json!({
             "schema": "mantle-resource-escalation-replay-v1",
-            "controls": controls,
+            "controls": request.controls,
             "context": {
-                "job": context.job,
-                "attempt": context.attempt,
-                "fence": context.fence,
-                "next_attempt": context.next_attempt,
-                "next_fence": context.next_fence,
-                "failed": context.failed,
-                "retries": context.retries,
-                "cumulative_units": context.cumulative_units,
-                "elapsed_ms": context.elapsed_ms,
-                "next_wall_budget_ms": context.next_wall_budget_ms,
+                "job": request.context.job,
+                "attempt": request.context.attempt,
+                "fence": request.context.fence,
+                "next_attempt": request.context.next_attempt,
+                "next_fence": request.context.next_fence,
+                "failed": request.context.failed,
+                "retries": request.context.retries,
+                "cumulative_units": request.context.cumulative_units,
+                "elapsed_ms": request.context.elapsed_ms,
+                "next_wall_budget_ms": request.context.next_wall_budget_ms,
             },
             "evidence": {
-                "job": evidence.job,
-                "attempt": evidence.attempt,
-                "fence": evidence.fence,
-                "platform": evidence.platform,
-                "category": evidence.category,
-                "trusted_positive_platform_evidence": evidence.trusted_positive_platform_evidence,
+                "job": request.evidence.job,
+                "attempt": request.evidence.attempt,
+                "fence": request.evidence.fence,
+                "platform": request.evidence.platform,
+                "category": request.evidence.category,
+                "trusted_positive_platform_evidence": request.evidence.trusted_positive_platform_evidence,
             },
-            "prior": &prior.machine_class,
-            "classes": &evaluation.classes,
+            "prior": request.prior,
+            "classes": request.classes,
             "quota": {
-                "project_remaining_units": quota.project_remaining_units,
-                "account_remaining_units": quota.account_remaining_units,
+                "project_remaining_units": request.quota.project_remaining_units,
+                "account_remaining_units": request.quota.account_remaining_units,
             },
             "policy": self.config.retry,
-            "plan": &plan,
-        });
+            "plan": plan,
+        })
+    }
+
+    fn apply_retry_class_selection(
+        &self,
+        prior: &SelectedResources,
+        binding: &AttemptBinding,
+        evaluation: PolicyEvaluation,
+        plan: &policy::EscalationPlan,
+    ) -> Result<SelectedResources, ResourceHostError> {
         let class = evaluation.classes.get(plan.class_index).ok_or(policy::Reason::InvalidInput)?.clone();
         let configured = self
             .config
@@ -1125,6 +1137,84 @@ impl ResourcePolicyHost {
         selected.retry_binding = Some((binding.job.clone(), plan.next_attempt.clone(), plan.next_fence));
         selected.predecessor = Some(binding.attempt.clone());
         selected.evaluation = evaluation;
+        Ok(selected)
+    }
+
+    fn evaluate_retry_escalation(
+        &self,
+        request: &OomRetryPlanRequest<'_>,
+        evaluation: &PolicyEvaluation,
+    ) -> Result<(policy::EscalationPlan, serde_json::Value), ResourceHostError> {
+        let binding = request.binding;
+        let (category, has_trusted_positive_oom) = Self::classify_oom_evidence(request.usage);
+        let controls = self.controls(&binding.project);
+        let quota = if controls.quota_active() {
+            self.quota_facts(&binding.project, &binding.account)?
+        } else {
+            policy::QuotaFacts {
+                project_remaining_units: u64::MAX,
+                account_remaining_units: u64::MAX,
+            }
+        };
+        let evidence = policy::OomEvidence {
+            job: &binding.job,
+            attempt: &binding.attempt,
+            fence: binding.fence,
+            platform: &request.prior.machine_class.features.platform,
+            category,
+            trusted_positive_platform_evidence: has_trusted_positive_oom,
+        };
+        let plan = policy::plan_escalation(policy::EscalationRequest {
+            controls,
+            context: request.context.clone(),
+            evidence: evidence.clone(),
+            prior: &request.prior.machine_class,
+            classes: &evaluation.classes,
+            quota,
+            policy: self.config.retry.into(),
+        })?;
+        let replay_json = self.build_escalation_replay_json(
+            &policy::EscalationRequest {
+                controls,
+                context: request.context.clone(),
+                evidence,
+                prior: &request.prior.machine_class,
+                classes: &evaluation.classes,
+                quota,
+                policy: self.config.retry.into(),
+            },
+            &plan,
+        );
+        Ok((plan, replay_json))
+    }
+
+    /// Plans only: the coordinator must durably create the linked new fenced
+    /// attempt, reserve it, acquire its lease and dispatch through normal admission.
+    pub(crate) fn plan_oom_retry(&self, request: OomRetryPlanRequest<'_>) -> Result<RetryResources, ResourceHostError> {
+        self.check_selected(request.prior, request.binding)?;
+        self.check_usage(request.binding, request.usage)?;
+        self.existing_entry(request.binding)?;
+        self.check_window(request.now_unix_s)?;
+        if request.context.job != &request.binding.job
+            || request.context.attempt != &request.binding.attempt
+            || request.context.fence != request.binding.fence
+        {
+            return Err(policy::Reason::FenceInvalid.into());
+        }
+        let selection_request = SelectionRequest {
+            project: &request.binding.project,
+            account: &request.binding.account,
+            request_id: &request.binding.request_id,
+            request_digest: &request.binding.request_digest,
+            requirements: &request.prior.requirements,
+            features: &request.prior.machine_class.features,
+            public_action_kind: "resource-retry",
+            now_unix_s: request.now_unix_s,
+            live_leases: request.live_leases,
+        };
+        let evaluation = self.evaluate(&selection_request, &request.prior.action_family)?;
+        let (plan, replay_json) = self.evaluate_retry_escalation(&request, &evaluation)?;
+        let selected = self.apply_retry_class_selection(request.prior, request.binding, evaluation, &plan)?;
         Ok(RetryResources {
             plan,
             selected,

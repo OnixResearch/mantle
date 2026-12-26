@@ -147,65 +147,95 @@ pub(crate) fn source_archive(
     found.ok_or_else(|| error(format!("original archive authority lacks {id} SHA256 {}", expected.sha256_hex)))
 }
 
-/// Expand the complete selected route into immutable source-owned leaf recipes.
-/// Reservations are authenticated policy, not predicted successful outcomes.
-pub(crate) fn author(
-    request: &crate::source_built_program_authoring::AuthoringRequest<'_>,
-    reservations: &crate::source_built_program_authoring::ContinuationReservationPolicy,
-) -> Result<crate::source_built_program_authoring::AuthoredPrograms, RunError> {
-    use crate::source_built_recipe::ArtifactKind;
-    use crate::source_built_recipe::ArtifactRef;
-    use crate::source_built_recipe::RecipeArchiveFormat;
-    use crate::source_built_recipe::RecipeExitPolicy;
-    use crate::source_built_recipe::RecipeOperation;
-    use crate::source_built_recipe::RecipeOutput;
-    use crate::source_built_recipe::RecipePreparation;
-    use crate::source_built_recipe::RecipeStep;
-    use crate::source_built_recipe::RecipeWord;
-    use crate::source_built_recipe::SourceRecipe;
-    use crate::source_built_recipe::WordPart;
-    use crate::source_toolchain_closure::RustProviderRole;
-    let route = source_route(request.source_roots)?;
-    let raw_root = request
-        .source_roots
-        .get(&SourceAuthorityRole::RustSourceArchiveSet)
-        .ok_or_else(|| error("missing original raw Rust archive authority"))?;
-    let mut files = source_files(request)?;
-    let mut program = SourceRecipe {
-        schema: crate::source_built_recipe::SCHEMA.into(),
-        stage_id: STAGE.into(),
-        preparation: RecipePreparation {
-            tool: "original-rust-provider-source-author".into(),
-            provenance: ROUTE_SOURCE_PATH.into(),
-        },
-        steps: Vec::new(),
-        roots: Vec::new(),
-        exports: BTreeMap::new(),
-        semantic_roots: BTreeMap::new(),
-        timeout_groups: Vec::new(),
-    };
-    let produced = |id: &str, output: &str| ArtifactRef::Produced {
+use crate::source_built_recipe::ArtifactKind;
+use crate::source_built_recipe::ArtifactRef;
+use crate::source_built_recipe::RecipeArchiveFormat;
+use crate::source_built_recipe::RecipeExitPolicy;
+use crate::source_built_recipe::RecipeOperation;
+use crate::source_built_recipe::RecipeOutput;
+use crate::source_built_recipe::RecipePreparation;
+use crate::source_built_recipe::RecipeStep;
+use crate::source_built_recipe::RecipeWord;
+use crate::source_built_recipe::SourceRecipe;
+use crate::source_built_recipe::WordPart;
+use crate::source_toolchain_closure::RustProviderRole;
+use crate::source_toolchain_closure::RustSourceProviderBootstrapStage;
+
+const MAX_ROUTE_ARCHIVES: usize = 256;
+const MAX_STAGE_PRODUCTS: usize = 256;
+const MAX_ROUTE_STAGES: usize = 64;
+
+fn produced_ref(id: &str, output: &str) -> ArtifactRef {
+    ArtifactRef::Produced {
         action_id: format!("{STAGE}/{id}"),
         output_id: output.into(),
-    };
-    let spec = |kind| RecipeOutput {
-        kind,
-        bytes_max: request.proof.resource_bounds.disk_bytes_max,
-    };
-    let input = |name: &str, path: &str| RecipeWord {
+    }
+}
+
+fn tree_spec(disk_bytes_max: u64) -> RecipeOutput {
+    RecipeOutput {
+        kind: ArtifactKind::Tree,
+        bytes_max: disk_bytes_max,
+    }
+}
+
+fn input_word(name: &str, path: &str) -> RecipeWord {
+    RecipeWord {
         parts: vec![WordPart::Input {
             name: name.into(),
             path: path.into(),
         }],
-    };
-    let output = |name: &str| RecipeWord {
+    }
+}
+
+fn output_word(name: &str) -> RecipeWord {
+    RecipeWord {
         parts: vec![WordPart::Output {
             name: name.into(),
             path: String::new(),
         }],
-    };
+    }
+}
+
+struct StageZeroTools {
+    original_mrustc: ArtifactRef,
+    first_compilers: BTreeMap<String, ArtifactRef>,
+    runtime_members: BTreeMap<String, ArtifactRef>,
+    source_utility: ArtifactRef,
+    patcher: ArtifactRef,
+    phase_helper: ArtifactRef,
+    translation_helper: ArtifactRef,
+}
+
+struct AuthorState<'a> {
+    request: &'a crate::source_built_program_authoring::AuthoringRequest<'a>,
+    reservations: &'a crate::source_built_program_authoring::ContinuationReservationPolicy,
+    route: RustSourceProviderBootstrapPlan,
+    program: SourceRecipe,
+    files: BTreeMap<String, String>,
+    stages: BTreeMap<String, serde_json::Value>,
+    tools: Option<StageZeroTools>,
+    native_helper: Option<ArtifactRef>,
+    previous: BTreeMap<String, ArtifactRef>,
+    previous_provider: Option<ArtifactRef>,
+    native_context: BTreeMap<String, ArtifactRef>,
+    cmake_phase: ArtifactRef,
+    cmake_phase_root: ArtifactRef,
+}
+
+fn resolve_route_archives(
+    request: &crate::source_built_program_authoring::AuthoringRequest<'_>,
+    route: &RustSourceProviderBootstrapPlan,
+) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    let raw_root = request
+        .source_roots
+        .get(&SourceAuthorityRole::RustSourceArchiveSet)
+        .ok_or_else(|| error("missing original raw Rust archive authority"))?;
     let mut archives = BTreeMap::new();
     for source in &route.sources {
+        if archives.len() >= MAX_ROUTE_ARCHIVES {
+            return Err(error("original route archive count exceeds limit"));
+        }
         let path = source_archive(request.source_roots, &source.id)?;
         let path = path.strip_prefix(raw_root).map_err(|_| error("original archive escaped raw authority"))?;
         let path = path.to_str().ok_or_else(|| error("original archive path is not UTF-8"))?.to_string();
@@ -215,370 +245,485 @@ pub(crate) fn author(
             path,
         });
     }
-    let mut stages = BTreeMap::new();
-    let mut original_mrustc = None;
-    let mut first_compilers = None;
-    let mut runtime_members = BTreeMap::new();
-    let mut native_helper = None;
-    let mut source_utility = None;
-    let mut patcher = None;
-    let mut phase_helper = None;
-    let mut translation_helper = None;
-    let mut previous: BTreeMap<String, ArtifactRef> = BTreeMap::new();
-    let mut previous_provider = None;
-    let mut native_context = BTreeMap::new();
-    let cmake_phase = request
-        .predecessor_exports
-        .get("full-source-native-provider:host.cmake-phase")
-        .ok_or_else(|| error("missing original source-built CMake phase executable"))?
-        .clone();
-    let cmake_phase_root = request
-        .predecessor_exports
-        .get("full-source-native-provider:host.cmake-phase-root")
-        .ok_or_else(|| error("missing original source-built CMake installed context"))?
-        .clone();
-    for (stage_index, stage) in route.stages.iter().enumerate() {
-        let first_step = program.steps.len();
-        let mut extracted = BTreeMap::new();
-        for source_id in &stage.source_ids {
-            let source = route
-                .sources
-                .iter()
-                .find(|source| &source.id == source_id)
-                .ok_or_else(|| error("original stage names an absent archive"))?;
-            let format = if source.url.ends_with(".tar.gz") || source.url.ends_with(".tgz") {
-                RecipeArchiveFormat::TarGz
-            } else if source.url.ends_with(".tar.xz") {
-                RecipeArchiveFormat::TarXz
-            } else if source.url.ends_with(".tar.bz2") {
-                RecipeArchiveFormat::TarBz2
-            } else if source.url.ends_with(".tar.zst") {
-                RecipeArchiveFormat::TarZst
-            } else if source.url.ends_with(".tar.lzma") {
-                RecipeArchiveFormat::TarLzma
-            } else if source.url.ends_with(".tar") {
-                RecipeArchiveFormat::Tar
-            } else {
-                return Err(error(format!("unsupported original archive format: {}", source.url)));
-            };
-            let id = format!("archive-{source_id}");
-            program.steps.push(RecipeStep {
-                id: id.clone(),
-                inputs: BTreeMap::from([("archive".into(), archives[source_id].clone())]),
-                outputs: BTreeMap::from([("source".into(), spec(ArtifactKind::Tree))]),
-                operation: RecipeOperation::ExtractArchive {
-                    input: "archive".into(),
-                    output: "source".into(),
-                    format,
-                },
-            });
-            extracted.insert(source_id.clone(), produced(&id, "source"));
+    Ok(archives)
+}
+
+fn archive_format_for_url(url: &str) -> Result<RecipeArchiveFormat, RunError> {
+    if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
+        Ok(RecipeArchiveFormat::TarGz)
+    } else if url.ends_with(".tar.xz") {
+        Ok(RecipeArchiveFormat::TarXz)
+    } else if url.ends_with(".tar.bz2") {
+        Ok(RecipeArchiveFormat::TarBz2)
+    } else if url.ends_with(".tar.zst") {
+        Ok(RecipeArchiveFormat::TarZst)
+    } else if url.ends_with(".tar.lzma") {
+        Ok(RecipeArchiveFormat::TarLzma)
+    } else if url.ends_with(".tar") {
+        Ok(RecipeArchiveFormat::Tar)
+    } else {
+        Err(error(format!("unsupported original archive format: {url}")))
+    }
+}
+
+fn extract_stage_archives(
+    state: &mut AuthorState<'_>,
+    stage: &RustSourceProviderBootstrapStage,
+    archives: &BTreeMap<String, ArtifactRef>,
+) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
+    let disk = state.request.proof.resource_bounds.disk_bytes_max;
+    let mut extracted = BTreeMap::new();
+    for source_id in &stage.source_ids {
+        if extracted.len() >= MAX_ROUTE_ARCHIVES {
+            return Err(error("stage extracted archive count exceeds limit"));
         }
-        if stage_index == 0 {
-            let selector = translation::append_c_helper(
-                request,
-                &mut program,
-                "rust-source-phase-helper",
-                helper_source_ref(phase::TRANSFORMER_PATH),
-                BTreeMap::new(),
-            )?;
-            runtime_members = runtime::append(request, &mut program, selector.clone())?;
-            let source_patcher = translation::append_c_helper(
-                request,
-                &mut program,
-                "rust-source-patch-helper",
-                helper_source_ref(patches::HELPER_PATH),
-                BTreeMap::new(),
-            )?;
-            let translator = translation::append_c_helper(
-                request,
-                &mut program,
-                "rust-native-translation-helper",
-                helper_source_ref(TRANSLATION_SOURCE_PATH),
-                BTreeMap::new(),
-            )?;
-            let graph_helper = translation::append_c_helper(
-                request,
-                &mut program,
-                "rust-minicargo-graph-helper",
-                helper_source_ref(minicargo::HELPER_PATH),
-                BTreeMap::new(),
-            )?;
-            let original = extracted
-                .get("mrustc-0.12.0")
-                .ok_or_else(|| error("original first stage omits mrustc source"))?
-                .clone();
-            original_mrustc = Some(original.clone());
-            let patched =
-                patches::author(request, original, source_patcher.clone(), patches::PatchSelection::Mrustc012 {
-                    runtime: runtime_members["tree"].clone(),
-                })?;
-            let source = patched.exports["patched.source"].clone();
-            program.steps.extend(patched.steps);
-            files.extend(patched.files);
-            let compilers = mrustc::author(request, source)?;
-            program.steps.extend(compilers.steps);
-            files.extend(compilers.files);
-            first_compilers = Some(compilers.exports);
-            source_utility = Some(graph_helper);
-            patcher = Some(source_patcher);
-            phase_helper = Some(selector);
-            translation_helper = Some(translator);
+        let source = state
+            .route
+            .sources
+            .iter()
+            .find(|source| &source.id == source_id)
+            .ok_or_else(|| error("original stage names an absent archive"))?;
+        let format = archive_format_for_url(&source.url)?;
+        let id = format!("archive-{source_id}");
+        state.program.steps.push(RecipeStep {
+            id: id.clone(),
+            inputs: BTreeMap::from([("archive".into(), archives[source_id].clone())]),
+            outputs: BTreeMap::from([("source".into(), tree_spec(disk))]),
+            operation: RecipeOperation::ExtractArchive {
+                input: "archive".into(),
+                output: "source".into(),
+                format,
+            },
+        });
+        extracted.insert(source_id.clone(), produced_ref(&id, "source"));
+    }
+    Ok(extracted)
+}
+
+fn init_stage_zero_tools(
+    state: &mut AuthorState<'_>,
+    extracted: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let selector = translation::append_c_helper(
+        state.request,
+        &mut state.program,
+        "rust-source-phase-helper",
+        helper_source_ref(phase::TRANSFORMER_PATH),
+        BTreeMap::new(),
+    )?;
+    let runtime_members = runtime::append(state.request, &mut state.program, selector.clone())?;
+    let source_patcher = translation::append_c_helper(
+        state.request,
+        &mut state.program,
+        "rust-source-patch-helper",
+        helper_source_ref(patches::HELPER_PATH),
+        BTreeMap::new(),
+    )?;
+    let translator = translation::append_c_helper(
+        state.request,
+        &mut state.program,
+        "rust-native-translation-helper",
+        helper_source_ref(TRANSLATION_SOURCE_PATH),
+        BTreeMap::new(),
+    )?;
+    let graph_helper = translation::append_c_helper(
+        state.request,
+        &mut state.program,
+        "rust-minicargo-graph-helper",
+        helper_source_ref(minicargo::HELPER_PATH),
+        BTreeMap::new(),
+    )?;
+    let original = extracted
+        .get("mrustc-0.12.0")
+        .ok_or_else(|| error("original first stage omits mrustc source"))?
+        .clone();
+    let patched =
+        patches::author(state.request, original.clone(), source_patcher.clone(), patches::PatchSelection::Mrustc012 {
+            runtime: runtime_members["tree"].clone(),
+        })?;
+    let source = patched.exports["patched.source"].clone();
+    state.program.steps.extend(patched.steps);
+    state.files.extend(patched.files);
+    let compilers = mrustc::author(state.request, source)?;
+    state.program.steps.extend(compilers.steps);
+    state.files.extend(compilers.files);
+    state.tools = Some(StageZeroTools {
+        original_mrustc: original,
+        first_compilers: compilers.exports,
+        runtime_members,
+        source_utility: graph_helper,
+        patcher: source_patcher,
+        phase_helper: selector,
+        translation_helper: translator,
+    });
+    Ok(())
+}
+
+fn apply_stage_patches(
+    state: &mut AuthorState<'_>,
+    stage_index: usize,
+    stage: &RustSourceProviderBootstrapStage,
+    extracted: &BTreeMap<String, ArtifactRef>,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let tools = state.tools.as_ref().ok_or_else(|| error("stage tools were not initialized in stage 0"))?;
+    let rust_id = format!("rust-{}", stage.rust_version);
+    let original = extracted
+        .get(&rust_id)
+        .ok_or_else(|| error(format!("original stage {} omits {rust_id}", stage.id)))?
+        .clone();
+    let selection = if stage_index == 0 {
+        patches::PatchSelection::FirstRust190 {
+            mrustc_source: tools.original_mrustc.clone(),
         }
-        let rust_id = format!("rust-{}", stage.rust_version);
-        let original = extracted
-            .get(&rust_id)
-            .ok_or_else(|| error(format!("original stage {} omits {rust_id}", stage.id)))?
-            .clone();
-        let selection = if stage_index == 0 {
-            patches::PatchSelection::FirstRust190 {
-                mrustc_source: original_mrustc.clone().unwrap(),
+    } else {
+        patches::PatchSelection::Successor {
+            version: &stage.rust_version,
+        }
+    };
+    let patched = patches::author(state.request, original, tools.patcher.clone(), selection)?;
+    let patched_source = patched.exports["patched.source"].clone();
+    let phase_helper = tools.phase_helper.clone();
+    state.program.steps.extend(patched.steps);
+    state.files.extend(patched.files);
+    Ok((patched_source, phase_helper))
+}
+
+fn append_stage_source_phase(
+    state: &mut AuthorState<'_>,
+    stage_index: usize,
+    stage: &RustSourceProviderBootstrapStage,
+    extracted: &BTreeMap<String, ArtifactRef>,
+) -> Result<ArtifactRef, RunError> {
+    let (patched_source, phase_helper) = apply_stage_patches(state, stage_index, stage, extracted)?;
+    let disk = state.request.proof.resource_bounds.disk_bytes_max;
+    let top = format!("rustc-{}-src", stage.rust_version);
+    let phase_id = format!("compiler-source-phase-{}", stage.rust_version);
+    let declared = BTreeMap::from([
+        ("source".into(), tree_spec(disk)),
+        ("stdout".into(), RecipeOutput {
+            kind: ArtifactKind::Text,
+            bytes_max: 64 * 1024 * 1024,
+        }),
+        ("stderr".into(), RecipeOutput {
+            kind: ArtifactKind::Text,
+            bytes_max: 64 * 1024 * 1024,
+        }),
+    ]);
+    state.program.steps.push(RecipeStep {
+        id: phase_id.clone(),
+        inputs: BTreeMap::from([
+            ("executable".into(), phase_helper),
+            ("original".into(), patched_source),
+            ("link-module".into(), helper_source_ref(phase::LINK_MODULE_PATH)),
+            ("env-module".into(), helper_source_ref(phase::ENV_MODULE_PATH)),
+            ("overlay-module".into(), helper_source_ref(phase::OVERLAY_MODULE_PATH)),
+        ]),
+        outputs: declared,
+        operation: RecipeOperation::Exec {
+            executable_input: "executable".into(),
+            invocation_input: None,
+            arguments: vec![
+                input_word("original", &top),
+                input_word("link-module", ""),
+                input_word("env-module", ""),
+                output_word("source"),
+                input_word("overlay-module", ""),
+            ],
+            environment: BTreeMap::new(),
+            runtime_mounts: BTreeMap::new(),
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            merge_stderr: false,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    let wrapped = format!("{phase_id}.archive-root");
+    state.program.steps.push(RecipeStep {
+        id: wrapped.clone(),
+        inputs: BTreeMap::from([("source".into(), produced_ref(&phase_id, "source"))]),
+        outputs: BTreeMap::from([("tree".into(), tree_spec(disk))]),
+        operation: RecipeOperation::AssembleTree {
+            output: "tree".into(),
+            entries: BTreeMap::from([(top, "source".into())]),
+        },
+    });
+    Ok(produced_ref(&wrapped, "tree"))
+}
+
+fn author_stage_zero_bootstrap(
+    state: &mut AuthorState<'_>,
+    source_tree: &ArtifactRef,
+    llvm_exports: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let tools = state.tools.as_ref().ok_or_else(|| error("stage tools missing for bootstrap"))?;
+    let bootstrap = minicargo::author(minicargo::MinicargoAuthorRequest {
+        request: state.request,
+        source_tree: source_tree.clone(),
+        mrustc_source: tools.original_mrustc.clone(),
+        mrustc: tools.first_compilers["mrustc"].clone(),
+        minicargo: tools.first_compilers["minicargo"].clone(),
+        translation_helper: tools.translation_helper.clone(),
+        graph_helper: tools.source_utility.clone(),
+        llvm_exports,
+        runtime_members: &tools.runtime_members,
+        reservation_policy: state.reservations,
+    })?;
+    state.native_helper = Some(bootstrap.exports["minicargo.native-helper.artifact"].clone());
+    state.previous_provider = Some(bootstrap.exports["bootstrap.provider"].clone());
+    if state.previous.len() >= MAX_STAGE_PRODUCTS {
+        return Err(error("bootstrap stage product limit exceeded"));
+    }
+    state.previous.insert("rustc".into(), bootstrap.exports["bootstrap.rustc"].clone());
+    state.program.steps.extend(bootstrap.steps);
+    state.files.extend(bootstrap.files);
+    Ok(())
+}
+
+fn assemble_previous_bootstrap_tree(
+    state: &mut AuthorState<'_>,
+    bootstrap_id: &str,
+    disk: u64,
+) -> Result<(), RunError> {
+    let mut inputs = BTreeMap::new();
+    let mut entries = BTreeMap::new();
+    for (name, reference) in &state.previous {
+        let path = match name.as_str() {
+            "rustc" | "cargo" | "rustdoc" => format!("bin/{name}"),
+            "host-rustlib" => format!("lib/rustlib/{}/lib", state.route.host_triple),
+            "target-rustlib" if state.route.target_triple == state.route.host_triple => {
+                if state.previous.get("host-rustlib") != Some(reference) {
+                    return Err(error("identical original host/target triple must share its actual library product"));
+                }
+                continue;
             }
-        } else {
-            patches::PatchSelection::Successor {
-                version: &stage.rust_version,
-            }
+            "target-rustlib" => format!("lib/rustlib/{}/lib", state.route.target_triple),
+            other => return Err(error(format!("unexpected original bootstrap product {other}"))),
         };
-        let patched = patches::author(request, original, patcher.clone().unwrap(), selection)?;
-        let patched_source = patched.exports["patched.source"].clone();
-        program.steps.extend(patched.steps);
-        files.extend(patched.files);
-        let top = format!("rustc-{}-src", stage.rust_version);
-        let phase_id = format!("compiler-source-phase-{}", stage.rust_version);
-        let mut declared = BTreeMap::from([("source".into(), spec(ArtifactKind::Tree))]);
-        for name in ["stdout", "stderr"] {
-            declared.insert(name.into(), RecipeOutput {
-                kind: ArtifactKind::Text,
-                bytes_max: 64 * 1024 * 1024,
-            });
+        if inputs.len() >= MAX_STAGE_PRODUCTS || entries.len() >= MAX_STAGE_PRODUCTS {
+            return Err(error("bootstrap product entry limit exceeded"));
         }
-        program.steps.push(RecipeStep {
-            id: phase_id.clone(),
-            inputs: BTreeMap::from([
-                ("executable".into(), phase_helper.clone().unwrap()),
-                ("original".into(), patched_source),
-                ("link-module".into(), helper_source_ref(phase::LINK_MODULE_PATH)),
-                ("env-module".into(), helper_source_ref(phase::ENV_MODULE_PATH)),
-                ("overlay-module".into(), helper_source_ref(phase::OVERLAY_MODULE_PATH)),
-            ]),
-            outputs: declared,
-            operation: RecipeOperation::Exec {
-                executable_input: "executable".into(),
-                invocation_input: None,
-                arguments: vec![
-                    input("original", &top),
-                    input("link-module", ""),
-                    input("env-module", ""),
-                    output("source"),
-                    input("overlay-module", ""),
-                ],
-                environment: BTreeMap::new(),
-                runtime_mounts: BTreeMap::new(),
-                cwd_input: None,
-                cwd_output: None,
-                stdin_input: None,
-                output_seeds: BTreeMap::new(),
-                command_state: None,
-                guard: None,
-                merge_stderr: false,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            },
-        });
-        let wrapped = format!("{phase_id}.archive-root");
-        program.steps.push(RecipeStep {
-            id: wrapped.clone(),
-            inputs: BTreeMap::from([("source".into(), produced(&phase_id, "source"))]),
-            outputs: BTreeMap::from([("tree".into(), spec(ArtifactKind::Tree))]),
-            operation: RecipeOperation::AssembleTree {
-                output: "tree".into(),
-                entries: BTreeMap::from([(top, "source".into())]),
-            },
-        });
-        let source_tree = produced(&wrapped, "tree");
-        let llvm_capacity = crate::source_built_recipe::STEP_COUNT_MAX
-            .checked_sub(program.steps.len())
-            .ok_or_else(|| error("source recipe capacity exhausted before original LLVM graph"))?;
-        let llvm = llvm::author(llvm::LlvmAuthorRequest {
-            request,
+        inputs.insert(name.clone(), reference.clone());
+        entries.insert(path, name.clone());
+    }
+    state.program.steps.push(RecipeStep {
+        id: bootstrap_id.into(),
+        inputs,
+        outputs: BTreeMap::from([("tree".into(), tree_spec(disk))]),
+        operation: RecipeOperation::AssembleTree {
+            output: "tree".into(),
+            entries,
+        },
+    });
+    Ok(())
+}
+
+fn merge_previous_bootstrap_products(
+    state: &mut AuthorState<'_>,
+    stage: &RustSourceProviderBootstrapStage,
+) -> Result<(), RunError> {
+    let disk = state.request.proof.resource_bounds.disk_bytes_max;
+    let bootstrap_id = format!("bootstrap-products-{}", stage.rust_version);
+    assemble_previous_bootstrap_tree(state, &bootstrap_id, disk)?;
+    let native_helper = state.native_helper.clone().ok_or_else(|| error("missing stage-0 native helper"))?;
+    let previous_provider = state.previous_provider.clone().ok_or_else(|| error("missing previous stage provider"))?;
+    let runtime_tree =
+        state.tools.as_ref().ok_or_else(|| error("missing stage tools"))?.runtime_members["tree"].clone();
+    let merge = format!("{bootstrap_id}.merge");
+    let outputs = BTreeMap::from([
+        ("tree".into(), tree_spec(disk)),
+        ("stdout".into(), RecipeOutput {
+            kind: ArtifactKind::Text,
+            bytes_max: 64 * 1024 * 1024,
+        }),
+        ("stderr".into(), RecipeOutput {
+            kind: ArtifactKind::Text,
+            bytes_max: 64 * 1024 * 1024,
+        }),
+    ]);
+    state.program.steps.push(RecipeStep {
+        id: merge.clone(),
+        inputs: BTreeMap::from([
+            ("executable".into(), native_helper),
+            ("original".into(), previous_provider),
+            ("products".into(), produced_ref(&bootstrap_id, "tree")),
+            ("runtime".into(), runtime_tree),
+        ]),
+        outputs,
+        operation: RecipeOperation::Exec {
+            executable_input: "executable".into(),
+            invocation_input: None,
+            arguments: vec![
+                RecipeWord {
+                    parts: vec![WordPart::Literal {
+                        text: "--merge-trees".into(),
+                    }],
+                },
+                output_word("tree"),
+                input_word("original", ""),
+                input_word("products", ""),
+            ],
+            environment: BTreeMap::new(),
+            runtime_mounts: BTreeMap::from([("/mantle-rust-runtime".into(), "runtime".into())]),
+            cwd_input: None,
+            cwd_output: None,
+            stdin_input: None,
+            output_seeds: BTreeMap::new(),
+            command_state: None,
+            guard: None,
+            merge_stderr: false,
+            exit_policy: RecipeExitPolicy::Exact { code: 0 },
+        },
+    });
+    state.previous_provider = Some(produced_ref(&merge, "tree"));
+    Ok(())
+}
+
+fn author_single_stage(
+    state: &mut AuthorState<'_>,
+    stage_index: usize,
+    stage: &RustSourceProviderBootstrapStage,
+    archives: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    let first_step = state.program.steps.len();
+    let extracted = extract_stage_archives(state, stage, archives)?;
+    if stage_index == 0 {
+        init_stage_zero_tools(state, &extracted)?;
+    }
+    let source_tree = append_stage_source_phase(state, stage_index, stage, &extracted)?;
+    let llvm_capacity = crate::source_built_recipe::STEP_COUNT_MAX
+        .checked_sub(state.program.steps.len())
+        .ok_or_else(|| error("source recipe capacity exhausted before original LLVM graph"))?;
+    let llvm = {
+        let tools = state.tools.as_ref().ok_or_else(|| error("missing stage tools for LLVM authoring"))?;
+        llvm::author(llvm::LlvmAuthorRequest {
+            request: state.request,
             version: &stage.rust_version,
             source_tree: source_tree.clone(),
-            original_mrustc: original_mrustc
-                .clone()
-                .ok_or_else(|| error("missing original mrustc source for LLVM policy"))?,
-            runtime_members: &runtime_members,
-            reservations,
-            cmake_phase: cmake_phase.clone(),
-            cmake_phase_root: cmake_phase_root.clone(),
+            original_mrustc: tools.original_mrustc.clone(),
+            runtime_members: &tools.runtime_members,
+            reservations: state.reservations,
+            cmake_phase: state.cmake_phase.clone(),
+            cmake_phase_root: state.cmake_phase_root.clone(),
             remaining_steps: llvm_capacity,
-        })?;
-        program.steps.extend(llvm.steps);
-        files.extend(llvm.files);
-        if stage_index == 0 {
-            let first = first_compilers.as_ref().unwrap();
-            let bootstrap = minicargo::author(
-                request,
-                source_tree.clone(),
-                original_mrustc.clone().unwrap(),
-                first["mrustc"].clone(),
-                first["minicargo"].clone(),
-                translation_helper.clone().unwrap(),
-                source_utility.clone().unwrap(),
-                &llvm.exports,
-                &runtime_members,
-                reservations,
-            )?;
-            native_helper = Some(bootstrap.exports["minicargo.native-helper.artifact"].clone());
-            previous_provider = Some(bootstrap.exports["bootstrap.provider"].clone());
-            previous.insert("rustc".into(), bootstrap.exports["bootstrap.rustc"].clone());
-            program.steps.extend(bootstrap.steps);
-            files.extend(bootstrap.files);
-        } else {
-            // Reassemble actual original installed products, consumed by the
-            // next source compiler, without executing predecessor Cargo.
-            let bootstrap_id = format!("bootstrap-products-{}", stage.rust_version);
-            let mut inputs = BTreeMap::new();
-            let mut entries = BTreeMap::new();
-            for (name, reference) in &previous {
-                let path = match name.as_str() {
-                    "rustc" | "cargo" | "rustdoc" => format!("bin/{name}"),
-                    "host-rustlib" => format!("lib/rustlib/{}/lib", route.host_triple),
-                    "target-rustlib" if route.target_triple == route.host_triple => {
-                        if previous.get("host-rustlib") != Some(reference) {
-                            return Err(error(
-                                "identical original host/target triple must share its actual library product",
-                            ));
-                        }
-                        continue;
-                    }
-                    "target-rustlib" => format!("lib/rustlib/{}/lib", route.target_triple),
-                    other => return Err(error(format!("unexpected original bootstrap product {other}"))),
-                };
-                inputs.insert(name.clone(), reference.clone());
-                entries.insert(path, name.clone());
-            }
-            program.steps.push(RecipeStep {
-                id: bootstrap_id.clone(),
-                inputs,
-                outputs: BTreeMap::from([("tree".into(), spec(ArtifactKind::Tree))]),
-                operation: RecipeOperation::AssembleTree {
-                    output: "tree".into(),
-                    entries,
-                },
-            });
-            let merge = format!("{bootstrap_id}.merge");
-            let mut outputs = BTreeMap::from([("tree".into(), spec(ArtifactKind::Tree))]);
-            for name in ["stdout", "stderr"] {
-                outputs.insert(name.into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: 64 * 1024 * 1024,
-                });
-            }
-            program.steps.push(RecipeStep {
-                id: merge.clone(),
-                inputs: BTreeMap::from([
-                    ("executable".into(), native_helper.clone().unwrap()),
-                    ("original".into(), previous_provider.clone().unwrap()),
-                    ("products".into(), produced(&bootstrap_id, "tree")),
-                    ("runtime".into(), runtime_members["tree"].clone()),
-                ]),
-                outputs,
-                operation: RecipeOperation::Exec {
-                    executable_input: "executable".into(),
-                    invocation_input: None,
-                    arguments: vec![
-                        RecipeWord {
-                            parts: vec![WordPart::Literal {
-                                text: "--merge-trees".into(),
-                            }],
-                        },
-                        output("tree"),
-                        input("original", ""),
-                        input("products", ""),
-                    ],
-                    environment: BTreeMap::new(),
-                    runtime_mounts: BTreeMap::from([("/mantle-rust-runtime".into(), "runtime".into())]),
-                    cwd_input: None,
-                    cwd_output: None,
-                    stdin_input: None,
-                    output_seeds: BTreeMap::new(),
-                    command_state: None,
-                    guard: None,
-                    merge_stderr: false,
-                    exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                },
-            });
-            previous_provider = Some(produced(&merge, "tree"));
-        }
-        let built = successors::author_version(successors::AuthorVersionRequest {
-            request,
+        })?
+    };
+    state.program.steps.extend(llvm.steps);
+    state.files.extend(llvm.files);
+    if stage_index == 0 {
+        author_stage_zero_bootstrap(state, &source_tree, &llvm.exports)?;
+    } else {
+        // Reassemble actual original installed products, consumed by the
+        // next source compiler, without executing predecessor Cargo.
+        merge_previous_bootstrap_products(state, stage)?;
+    }
+    let built = {
+        let tools = state.tools.as_ref().ok_or_else(|| error("missing stage tools for successor authoring"))?;
+        let bootstrap_provider = state.previous_provider.clone().ok_or_else(|| error("missing bootstrap provider"))?;
+        let bootstrap_helper = state.native_helper.clone().ok_or_else(|| error("missing bootstrap native helper"))?;
+        successors::author_version(successors::AuthorVersionRequest {
+            request: state.request,
             version: &stage.rust_version,
             source_tree,
-            bootstrap_compiler: previous["rustc"].clone(),
-            bootstrap_provider: previous_provider.clone().unwrap(),
+            bootstrap_compiler: state.previous["rustc"].clone(),
+            bootstrap_provider,
             llvm_exports: &llvm.exports,
-            runtime_members: &runtime_members,
-            source_utility: source_utility.clone().unwrap(),
-            bootstrap_helper: native_helper.clone().unwrap(),
-            mrustc_source: original_mrustc.clone().unwrap(),
-            reservations,
-            translator: translation_helper.clone().unwrap(),
-        })?;
-        let outputs = stage
-            .outputs
-            .iter()
-            .map(|role| {
-                let name = match role {
-                    RustProviderRole::Rustc => "rustc",
-                    RustProviderRole::Cargo => "cargo",
-                    RustProviderRole::Rustdoc => "rustdoc",
-                    RustProviderRole::HostRustlib => "host-rustlib",
-                    RustProviderRole::TargetRustlib => "target-rustlib",
-                    RustProviderRole::ProviderReceipt => "provider-receipt",
-                };
-                built
-                    .exports
-                    .get(name)
-                    .cloned()
-                    .map(|reference| (name.to_string(), reference))
-                    .ok_or_else(|| error(format!("complete original stage {} omitted {name}", stage.id)))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        previous_provider = Some(built.exports["provider"].clone());
-        if let Some(helper) = built.exports.get("source-utility") {
-            source_utility = Some(helper.clone());
-        }
-        for name in [
-            "native-controller",
-            "native-source-boundary",
-            "native-target-wrappers",
-            "native-package",
-        ] {
-            native_context.insert(
-                name.to_string(),
-                built
-                    .exports
-                    .get(name)
-                    .ok_or_else(|| error(format!("original stage {} omitted its actual {name}", stage.id)))?
-                    .clone(),
-            );
-        }
-        program.steps.extend(built.steps);
-        files.extend(built.files);
-        stages.insert(stage.id.clone(), serde_json::json!({ "step_ids": program.steps[first_step..].iter().map(|step| &step.id).collect::<Vec<_>>(), "outputs": outputs }));
-        previous = outputs;
+            runtime_members: &tools.runtime_members,
+            source_utility: tools.source_utility.clone(),
+            bootstrap_helper,
+            mrustc_source: tools.original_mrustc.clone(),
+            reservations: state.reservations,
+            translator: tools.translation_helper.clone(),
+        })?
+    };
+    record_stage_outputs(state, stage, first_step, built)
+}
+
+fn record_stage_outputs(
+    state: &mut AuthorState<'_>,
+    stage: &RustSourceProviderBootstrapStage,
+    first_step: usize,
+    built: patches::Fragment,
+) -> Result<(), RunError> {
+    let outputs = stage
+        .outputs
+        .iter()
+        .map(|role| {
+            let name = match role {
+                RustProviderRole::Rustc => "rustc",
+                RustProviderRole::Cargo => "cargo",
+                RustProviderRole::Rustdoc => "rustdoc",
+                RustProviderRole::HostRustlib => "host-rustlib",
+                RustProviderRole::TargetRustlib => "target-rustlib",
+                RustProviderRole::ProviderReceipt => "provider-receipt",
+            };
+            built
+                .exports
+                .get(name)
+                .cloned()
+                .map(|reference| (name.to_string(), reference))
+                .ok_or_else(|| error(format!("complete original stage {} omitted {name}", stage.id)))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    state.previous_provider = Some(built.exports["provider"].clone());
+    if let Some(helper) = built.exports.get("source-utility")
+        && let Some(tools) = state.tools.as_mut()
+    {
+        tools.source_utility = helper.clone();
     }
-    let final_provider = previous_provider.ok_or_else(|| error("original route produced no provider"))?;
-    program.exports = previous;
-    program.exports.extend(native_context);
-    program.exports.insert(STAGE.into(), final_provider.clone());
-    let receipt = program
+    for name in [
+        "native-controller",
+        "native-source-boundary",
+        "native-target-wrappers",
+        "native-package",
+    ] {
+        if state.native_context.len() >= MAX_STAGE_PRODUCTS {
+            return Err(error("native context export limit exceeded"));
+        }
+        state.native_context.insert(
+            name.to_string(),
+            built
+                .exports
+                .get(name)
+                .ok_or_else(|| error(format!("original stage {} omitted its actual {name}", stage.id)))?
+                .clone(),
+        );
+    }
+    state.program.steps.extend(built.steps);
+    state.files.extend(built.files);
+    if state.stages.len() >= MAX_ROUTE_STAGES {
+        return Err(error("route stage index limit exceeded"));
+    }
+    let step_ids = state.program.steps[first_step..].iter().map(|step| &step.id).collect::<Vec<_>>();
+    state
+        .stages
+        .insert(stage.id.clone(), serde_json::json!({ "step_ids": step_ids, "outputs": outputs }));
+    state.previous = outputs;
+    Ok(())
+}
+
+fn finalize_authored_program(
+    mut state: AuthorState<'_>,
+    archives: BTreeMap<String, ArtifactRef>,
+) -> Result<crate::source_built_program_authoring::AuthoredPrograms, RunError> {
+    let final_provider = state.previous_provider.ok_or_else(|| error("original route produced no provider"))?;
+    let runtime_tree =
+        state.tools.as_ref().ok_or_else(|| error("missing stage tools"))?.runtime_members["tree"].clone();
+    state.program.exports = state.previous;
+    state.program.exports.extend(state.native_context);
+    state.program.exports.insert(STAGE.into(), final_provider.clone());
+    let receipt = state
+        .program
         .exports
         .get("provider-receipt")
         .ok_or_else(|| error("final original provider lacks its actual compiler receipt"))?
         .clone();
-    program.exports.insert("toolchain-closure".into(), receipt);
-    program.exports.insert("rust-runtime".into(), runtime_members["tree"].clone());
-    for step in &mut program.steps {
+    state.program.exports.insert("toolchain-closure".into(), receipt);
+    state.program.exports.insert("rust-runtime".into(), runtime_tree);
+    for step in &mut state.program.steps {
         if matches!(step.operation, RecipeOperation::Exec { .. }) {
             step.outputs.entry("exit-status".into()).or_insert(RecipeOutput {
                 kind: ArtifactKind::Text,
@@ -590,20 +735,89 @@ pub(crate) fn author(
     // StageX transition and native-provider authors. Crate directories, package
     // worlds, controller protocol leaves, and LLVM tool trees must not become
     // unreachable merely because no requested compiler product names them.
-    program.roots = program
+    state.program.roots = state
+        .program
         .steps
         .iter()
-        .flat_map(|step| step.outputs.keys().map(|output| produced(&step.id, output)))
+        .flat_map(|step| step.outputs.keys().map(|output| produced_ref(&step.id, output)))
         .collect();
-    program.semantic_roots.insert(STAGE.into(), vec![final_provider]);
-    crate::source_built_recipe::validate_source_recipe(&program)?;
-    let index = serde_json::json!({ "schema": "mantle-rust-source-expansion-v1", "recipe_path": RECIPE_MEMBER, "route_path": PACKAGED_ROUTE_PATH, "archives": archives, "stages": stages });
-    files.insert(RECIPE_MEMBER.into(), serde_json::to_string(&program).map_err(|failure| error(failure.to_string()))?);
-    files.insert(INDEX_MEMBER.into(), serde_json::to_string(&index).map_err(|failure| error(failure.to_string()))?);
-    let exports = program
+    state.program.semantic_roots.insert(STAGE.into(), vec![final_provider]);
+    crate::source_built_recipe::validate_source_recipe(&state.program)?;
+    let index = serde_json::json!({
+        "schema": "mantle-rust-source-expansion-v1",
+        "recipe_path": RECIPE_MEMBER,
+        "route_path": PACKAGED_ROUTE_PATH,
+        "archives": archives,
+        "stages": state.stages,
+    });
+    state.files.insert(
+        RECIPE_MEMBER.into(),
+        serde_json::to_string(&state.program).map_err(|failure| error(failure.to_string()))?,
+    );
+    state
+        .files
+        .insert(INDEX_MEMBER.into(), serde_json::to_string(&index).map_err(|failure| error(failure.to_string()))?);
+    let exports = state
+        .program
         .exports
         .into_iter()
         .map(|(name, reference)| (format!("{STAGE}:{name}"), reference))
         .collect();
-    Ok(crate::source_built_program_authoring::AuthoredPrograms { files, exports })
+    Ok(crate::source_built_program_authoring::AuthoredPrograms {
+        files: state.files,
+        exports,
+    })
+}
+
+/// Expand the complete selected route into immutable source-owned leaf recipes.
+/// Reservations are authenticated policy, not predicted successful outcomes.
+pub(crate) fn author(
+    request: &crate::source_built_program_authoring::AuthoringRequest<'_>,
+    reservations: &crate::source_built_program_authoring::ContinuationReservationPolicy,
+) -> Result<crate::source_built_program_authoring::AuthoredPrograms, RunError> {
+    let route = source_route(request.source_roots)?;
+    let files = source_files(request)?;
+    let archives = resolve_route_archives(request, &route)?;
+    let cmake_phase = request
+        .predecessor_exports
+        .get("full-source-native-provider:host.cmake-phase")
+        .ok_or_else(|| error("missing original source-built CMake phase executable"))?
+        .clone();
+    let cmake_phase_root = request
+        .predecessor_exports
+        .get("full-source-native-provider:host.cmake-phase-root")
+        .ok_or_else(|| error("missing original source-built CMake installed context"))?
+        .clone();
+    let stage_plans = route.stages.clone();
+    let mut state = AuthorState {
+        request,
+        reservations,
+        route,
+        program: SourceRecipe {
+            schema: crate::source_built_recipe::SCHEMA.into(),
+            stage_id: STAGE.into(),
+            preparation: RecipePreparation {
+                tool: "original-rust-provider-source-author".into(),
+                provenance: ROUTE_SOURCE_PATH.into(),
+            },
+            steps: Vec::new(),
+            roots: Vec::new(),
+            exports: BTreeMap::new(),
+            semantic_roots: BTreeMap::new(),
+            timeout_groups: Vec::new(),
+        },
+        files,
+        stages: BTreeMap::new(),
+        tools: None,
+        native_helper: None,
+        previous: BTreeMap::new(),
+        previous_provider: None,
+        native_context: BTreeMap::new(),
+        cmake_phase,
+        cmake_phase_root,
+    };
+    for (stage_index, stage) in stage_plans.iter().enumerate() {
+        author_single_stage(&mut state, stage_index, stage, &archives)?;
+    }
+    finalize_authored_program(state, archives)
 }

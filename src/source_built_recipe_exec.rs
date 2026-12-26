@@ -33,7 +33,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use std::time::Instant;
+use crate::host_environment::MonotonicInstant as Instant;
 
 use crate::errors::RunError;
 use crate::source_built_fixed_point::ProofPolicyRole;
@@ -168,14 +168,13 @@ fn input_digest(
 pub(crate) fn event(
     action: &ActionSpec,
     kind: ExecutionEventKind,
-    exe: String,
-    inputs: Vec<String>,
-    outputs: Vec<(String, String)>,
-    completed: bool,
-    violation: bool,
-    elapsed: u64,
-    disk: u64,
+    artifacts: (String, Vec<String>, Vec<(String, String)>),
+    status: (bool, bool),
+    metrics: (u64, u64),
 ) -> ActionExecutionEvent {
+    let (exe, inputs, outputs) = artifacts;
+    let (is_completed, is_violation) = status;
+    let (elapsed, disk) = metrics;
     ActionExecutionEvent {
         action_id: action.id.clone(),
         kind,
@@ -189,12 +188,12 @@ pub(crate) fn event(
         input_digests_blake3: inputs,
         produced_outputs: outputs,
         locality: "local".into(),
-        completed_locally: completed,
+        completed_locally: is_completed,
         cache_hit: false,
         live_fetch: false,
         cargo_invocation: false,
         fallback: false,
-        protected_exec_violation: violation,
+        protected_exec_violation: is_violation,
         elapsed_seconds: elapsed,
         disk_bytes: disk,
     }
@@ -208,12 +207,17 @@ struct CommandOperands<'a> {
     known_outputs: &'a BTreeMap<ArtifactRef, (PathBuf, String)>,
     texts: BTreeMap<ArtifactRef, String>,
 }
+fn elapsed_secs(started_at: Instant) -> u64 {
+    crate::host_environment::monotonic_now().saturating_duration_since(started_at).as_secs()
+}
+
 impl<'a> CommandOperands<'a> {
     fn binding(&self, reference: &ArtifactRef) -> &'a ArtifactBinding {
-        self.dynamic_bindings
-            .and_then(|bindings| bindings.get(reference))
-            .or_else(|| self.prepared.bindings.get(reference))
-            .expect("admitted command binding")
+        if let Some(binding) = self.dynamic_bindings.and_then(|bindings| bindings.get(reference)) {
+            binding
+        } else {
+            &self.prepared.bindings[reference]
+        }
     }
     fn bytes(&self, name: &str, maximum: u64, purpose: &str) -> Result<Vec<u8>, RunError> {
         let reference = &self.step.inputs[name];
@@ -238,7 +242,9 @@ impl<'a> CommandOperands<'a> {
         if !metadata.is_file() || metadata.len() > limit {
             return Err(error(format!("{purpose} exceeds bound or is not a regular file")));
         }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        let initial_capacity =
+            usize::try_from(metadata.len()).map_err(|_| error(format!("{purpose} size exceeds usize")))?;
+        let mut bytes = Vec::with_capacity(initial_capacity);
         File::open(&binding.path)
             .map_err(|e| error(e.to_string()))?
             .take(limit + 1)
@@ -361,52 +367,74 @@ impl<'a> CommandOperands<'a> {
         Ok(result)
     }
 }
-fn copy_tree(source: &Path, target: &Path, budget: &mut u64) -> Result<(), RunError> {
-    let metadata = fs::symlink_metadata(source).map_err(|e| error(e.to_string()))?;
-    if metadata.is_file() {
-        *budget = budget.checked_sub(metadata.len()).ok_or_else(|| error("copy exceeds output byte bound"))?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| error(e.to_string()))?;
-        }
-        let mut input = File::open(source).map_err(|e| error(e.to_string()))?;
-        let mut output = create(target)?;
-        std::io::copy(&mut input, &mut output).map_err(|e| error(e.to_string()))?;
-        output.sync_all().map_err(|e| error(e.to_string()))?;
-        fs::set_permissions(target, metadata.permissions()).map_err(|e| error(e.to_string()))?;
-        return Ok(());
+const COPY_TREE_NODES_MAX: usize = 1_000_000;
+
+fn copy_tree_file(source: &Path, target: &Path, metadata: &fs::Metadata, budget: &mut u64) -> Result<(), RunError> {
+    *budget = budget.checked_sub(metadata.len()).ok_or_else(|| error("copy exceeds output byte bound"))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| error(e.to_string()))?;
     }
-    if metadata.file_type().is_symlink() {
-        *budget = budget.checked_sub(metadata.len()).ok_or_else(|| error("copy exceeds output byte bound"))?;
-        let link = fs::read_link(source).map_err(|e| error(e.to_string()))?;
-        if link.is_absolute() || link.components().any(|p| matches!(p, std::path::Component::ParentDir)) {
-            return Err(error("assembled source tree symlink escapes its artifact"));
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| error(e.to_string()))?;
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(link, target).map_err(|e| error(e.to_string()))?;
-            return Ok(());
-        }
-        #[cfg(not(unix))]
-        {
-            return Err(error("tree symlinks require Unix"));
-        }
-    }
-    if !metadata.is_dir() {
-        return Err(error("unsupported tree entry"));
-    }
-    fs::create_dir_all(target).map_err(|e| error(e.to_string()))?;
-    let mut entries = fs::read_dir(source)
-        .map_err(|e| error(e.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| error(e.to_string()))?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        copy_tree(&entry.path(), &target.join(entry.file_name()), budget)?;
-    }
+    let mut input = File::open(source).map_err(|e| error(e.to_string()))?;
+    let mut output = create(target)?;
+    std::io::copy(&mut input, &mut output).map_err(|e| error(e.to_string()))?;
+    output.sync_all().map_err(|e| error(e.to_string()))?;
+    fs::set_permissions(target, metadata.permissions()).map_err(|e| error(e.to_string()))?;
     Ok(())
+}
+
+fn copy_tree_symlink(source: &Path, target: &Path, metadata: &fs::Metadata, budget: &mut u64) -> Result<(), RunError> {
+    *budget = budget.checked_sub(metadata.len()).ok_or_else(|| error("copy exceeds output byte bound"))?;
+    let link = fs::read_link(source).map_err(|e| error(e.to_string()))?;
+    if link.is_absolute() || link.components().any(|p| matches!(p, std::path::Component::ParentDir)) {
+        return Err(error("assembled source tree symlink escapes its artifact"));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| error(e.to_string()))?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(link, target).map_err(|e| error(e.to_string()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(error("tree symlinks require Unix"))
+    }
+}
+
+fn copy_tree(source: &Path, target: &Path, budget: &mut u64) -> Result<(), RunError> {
+    let mut stack = Vec::with_capacity(64);
+    stack.push((source.to_path_buf(), target.to_path_buf()));
+    for _ in 0..COPY_TREE_NODES_MAX {
+        let Some((current_source, current_target)) = stack.pop() else {
+            return Ok(());
+        };
+        let metadata = fs::symlink_metadata(&current_source).map_err(|e| error(e.to_string()))?;
+        if metadata.is_file() {
+            copy_tree_file(&current_source, &current_target, &metadata, budget)?;
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            copy_tree_symlink(&current_source, &current_target, &metadata, budget)?;
+            continue;
+        }
+        if !metadata.is_dir() {
+            return Err(error("unsupported tree entry"));
+        }
+        fs::create_dir_all(&current_target).map_err(|e| error(e.to_string()))?;
+        let mut entries = fs::read_dir(&current_source)
+            .map_err(|e| error(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| error(e.to_string()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries.into_iter().rev() {
+            if stack.len() >= COPY_TREE_NODES_MAX {
+                return Err(error("copy tree exceeded node bound"));
+            }
+            stack.push((entry.path(), current_target.join(entry.file_name())));
+        }
+    }
+    Err(error("copy tree exceeded traversal bound"))
 }
 fn installed_image_member(root: &Path, member: &str, expected_image: &str) -> Result<PathBuf, RunError> {
     relative(member, false)?;
@@ -442,6 +470,17 @@ fn rooted_directory(root: &Path, member: &str) -> Result<PathBuf, RunError> {
     Ok(selected)
 }
 
+struct ObservePhaseRequest<'a, B: ArtifactBindings> {
+    prepared: &'a PreparedRecipe,
+    bindings: &'a B,
+    step: &'a RecipeStep,
+    output_dir: &'a Path,
+    phases: &'a BTreeMap<String, PhaseOutcome>,
+    action: &'a ActionSpec,
+    measured_inputs: &'a [String],
+    known_outputs: &'a BTreeMap<ArtifactRef, (PathBuf, String)>,
+}
+
 // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point
 // I3).
 #[cfg(test)]
@@ -454,27 +493,29 @@ fn observe_phase(
     measured_inputs: &[String],
     known_outputs: &BTreeMap<ArtifactRef, (PathBuf, String)>,
 ) -> Result<(), RunError> {
-    observe_phase_bindings(
+    observe_phase_bindings(ObservePhaseRequest {
         prepared,
-        &prepared.bindings,
+        bindings: &prepared.bindings,
         step,
         output_dir,
         phases,
         action,
         measured_inputs,
         known_outputs,
-    )
+    })
 }
-fn observe_phase_bindings(
-    prepared: &PreparedRecipe,
-    bindings: &impl ArtifactBindings,
-    step: &RecipeStep,
-    output_dir: &Path,
-    phases: &BTreeMap<String, PhaseOutcome>,
-    action: &ActionSpec,
-    measured_inputs: &[String],
-    known_outputs: &BTreeMap<ArtifactRef, (PathBuf, String)>,
-) -> Result<(), RunError> {
+
+fn observe_phase_bindings<B: ArtifactBindings>(request: ObservePhaseRequest<'_, B>) -> Result<(), RunError> {
+    let ObservePhaseRequest {
+        prepared,
+        bindings,
+        step,
+        output_dir,
+        phases,
+        action,
+        measured_inputs,
+        known_outputs,
+    } = request;
     let RecipeOperation::ObservePhase { phase, output, state } = &step.operation else {
         return Err(error("non-observer passed to phase observer"));
     };
@@ -578,6 +619,76 @@ fn guard_decision(
     Ok(Some((GuardOutcome::Active, codes, inputs, hashes)))
 }
 
+fn builtin_extract_archive(
+    archive_path: &Path,
+    target: &Path,
+    bytes_max: u64,
+    format: RecipeArchiveFormat,
+) -> Result<(), RunError> {
+    let file = File::open(archive_path).map_err(|e| error(e.to_string()))?;
+    // Shared XZ/LZMA decoding currently materializes a Vec; archive
+    // member/output limits below do not claim bounded decoder memory.
+    let decoder = crunch_build::fetcher::decompress_reader(format.suffix(), file)
+        .map_err(|e| error(format!("source archive decompression: {e}")))?;
+    let mut archive = tar::Archive::new(decoder);
+    fs::create_dir(target).map_err(|e| error(e.to_string()))?;
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in archive.entries().map_err(|e| error(e.to_string()))? {
+        let mut entry = entry.map_err(|e| error(e.to_string()))?;
+        count += 1;
+        if count > 1_000_000 {
+            return Err(error("source archive entry bound"));
+        }
+        bytes = bytes.checked_add(entry.size()).ok_or_else(|| error("source archive byte overflow"))?;
+        if bytes > bytes_max {
+            return Err(error("source archive byte bound"));
+        }
+        let path = entry.path().map_err(|e| error(e.to_string()))?.into_owned();
+        if path
+            .components()
+            .any(|p| !matches!(p, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            return Err(error("source archive path escape"));
+        }
+        if !entry.header().entry_type().is_file() && !entry.header().entry_type().is_dir() {
+            return Err(error("source archive links/special files require explicit source operations"));
+        }
+        if !entry.unpack_in(target).map_err(|e| error(e.to_string()))? {
+            return Err(error("source archive unpack escape"));
+        }
+    }
+    Ok(())
+}
+
+fn builtin_materialize_fetcher(
+    prepared: &PreparedRecipe,
+    step: &RecipeStep,
+    output_dir: &Path,
+) -> Result<(), RunError> {
+    let RecipeOperation::MaterializeFetcher {
+        role,
+        record_identity,
+        output,
+    } = &step.operation
+    else {
+        return Err(error("non-fetcher passed to fetcher materialization"));
+    };
+    let record = authenticated_fetcher_record(&prepared.proof, &prepared.sources, *role, record_identity)?;
+    if step.outputs[output].kind != fetcher_output_kind(&record)? {
+        return Err(error("fetcher source output kind changed after planning"));
+    }
+    // The existing decoder may retain an archive sibling while
+    // checking its recursive pin. Keep that scratch out of published
+    // outputs. Normal output verification applies the declared bound
+    // and artifact kind before any result is promoted as evidence.
+    let scratch = tempfile::tempdir_in(output_dir).map_err(|e| error(e.to_string()))?;
+    let target = scratch.path().join("source");
+    crate::source_bundle::materialize_source_record_for_offline_use(&record, &target)?;
+    fs::rename(target, output_dir.join(output)).map_err(|e| error(e.to_string()))?;
+    Ok(())
+}
+
 fn builtin(prepared: &PreparedRecipe, step: &RecipeStep, output_dir: &Path) -> Result<(), RunError> {
     let input = |name: &str| -> Result<&ArtifactBinding, RunError> {
         prepared.bindings.get(&step.inputs[name]).ok_or_else(|| error("unbound builtin input"))
@@ -604,40 +715,12 @@ fn builtin(prepared: &PreparedRecipe, step: &RecipeStep, output_dir: &Path) -> R
             output,
             format,
         } => {
-            let file = File::open(&input(name)?.path).map_err(|e| error(e.to_string()))?;
-            // Shared XZ/LZMA decoding currently materializes a Vec; archive
-            // member/output limits below do not claim bounded decoder memory.
-            let decoder = crunch_build::fetcher::decompress_reader(format.suffix(), file)
-                .map_err(|e| error(format!("source archive decompression: {e}")))?;
-            let mut archive = tar::Archive::new(decoder);
-            let target = output_dir.join(output);
-            fs::create_dir(&target).map_err(|e| error(e.to_string()))?;
-            let mut count = 0usize;
-            let mut bytes = 0u64;
-            for entry in archive.entries().map_err(|e| error(e.to_string()))? {
-                let mut entry = entry.map_err(|e| error(e.to_string()))?;
-                count += 1;
-                if count > 1_000_000 {
-                    return Err(error("source archive entry bound"));
-                }
-                bytes = bytes.checked_add(entry.size()).ok_or_else(|| error("source archive byte overflow"))?;
-                if bytes > step.outputs[output].bytes_max {
-                    return Err(error("source archive byte bound"));
-                }
-                let path = entry.path().map_err(|e| error(e.to_string()))?.into_owned();
-                if path
-                    .components()
-                    .any(|p| !matches!(p, std::path::Component::Normal(_) | std::path::Component::CurDir))
-                {
-                    return Err(error("source archive path escape"));
-                }
-                if !entry.header().entry_type().is_file() && !entry.header().entry_type().is_dir() {
-                    return Err(error("source archive links/special files require explicit source operations"));
-                }
-                if !entry.unpack_in(&target).map_err(|e| error(e.to_string()))? {
-                    return Err(error("source archive unpack escape"));
-                }
-            }
+            builtin_extract_archive(
+                &input(name)?.path,
+                &output_dir.join(output),
+                step.outputs[output].bytes_max,
+                *format,
+            )?;
         }
         RecipeOperation::MaterializeRecord {
             role,
@@ -653,23 +736,8 @@ fn builtin(prepared: &PreparedRecipe, step: &RecipeStep, output_dir: &Path) -> R
             }
             crate::source_bundle::materialize_source_record_payload(record, &output_dir.join(output))?;
         }
-        RecipeOperation::MaterializeFetcher {
-            role,
-            record_identity,
-            output,
-        } => {
-            let record = authenticated_fetcher_record(&prepared.proof, &prepared.sources, *role, record_identity)?;
-            if step.outputs[output].kind != fetcher_output_kind(&record)? {
-                return Err(error("fetcher source output kind changed after planning"));
-            }
-            // The existing decoder may retain an archive sibling while
-            // checking its recursive pin. Keep that scratch out of published
-            // outputs. Normal output verification applies the declared bound
-            // and artifact kind before any result is promoted as evidence.
-            let scratch = tempfile::tempdir_in(output_dir).map_err(|e| error(e.to_string()))?;
-            let target = scratch.path().join("source");
-            crate::source_bundle::materialize_source_record_for_offline_use(&record, &target)?;
-            fs::rename(target, output_dir.join(output)).map_err(|e| error(e.to_string()))?;
+        RecipeOperation::MaterializeFetcher { .. } => {
+            builtin_materialize_fetcher(prepared, step, output_dir)?;
         }
         RecipeOperation::AssembleTree { output, entries } => {
             let target = output_dir.join(output);
@@ -778,265 +846,502 @@ struct RecipeExecution<'a> {
     deadlines: RecipeDeadlines,
     total_disk: u64,
 }
+struct StepRunContext<'a> {
+    step: &'a RecipeStep,
+    action_id: &'a str,
+    action: &'a ActionSpec,
+    actions: &'a BTreeMap<&'a str, &'a ActionSpec>,
+    output_dir: &'a Path,
+    inputs: &'a [String],
+    executable_digest: &'a str,
+    step_start: Instant,
+}
+
+struct StepOutcome {
+    actual_exit: Option<i32>,
+    has_observed_violation: bool,
+    result: Result<(), RunError>,
+}
+
+struct SandboxLaunchOutcome<'a> {
+    sandbox: &'a ActionSpec,
+    sandbox_inputs: Vec<String>,
+    launch_result: LaunchResult,
+}
+
 impl RecipeExecution<'_> {
+    fn evaluate_step_guard(
+        &mut self,
+        step: &RecipeStep,
+        actions: &BTreeMap<&str, &ActionSpec>,
+        step_start: Instant,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<bool, RunError> {
+        let action_id = format!("{}/{}", self.prepared.recipe.stage_id, step.id);
+        let bindings = BindingOverlay {
+            base: &self.prepared.bindings,
+            dynamic: Some(&self.dynamic_bindings),
+        };
+        let decision = match guard_decision(&bindings, step, &self.outputs) {
+            Ok(decision) => decision,
+            Err(failure) => {
+                journal(&mut self.raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
+                return Err(failure);
+            }
+        };
+        let Some((outcome, exit_codes, guard_inputs, hashes)) = decision else {
+            return Ok(false);
+        };
+        let action = actions.get(action_id.as_str()).copied().ok_or_else(|| error("missing lowered action"))?;
+        for planned in [
+            actions.get(format!("{action_id}.sandbox").as_str()).copied(),
+            Some(action),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut decision_event = event(
+                planned,
+                ExecutionEventKind::GuardDecision {
+                    outcome,
+                    exit_codes: exit_codes.clone(),
+                },
+                (String::new(), hashes.clone(), Vec::new()),
+                (false, false),
+                (elapsed_secs(step_start), 0),
+            );
+            decision_event.executable_producer = None;
+            decision_event.inputs = guard_inputs.clone();
+            journal(&mut self.raw, &decision_event)?;
+            emit(decision_event)?;
+        }
+        if outcome == GuardOutcome::Skipped {
+            self.phase_outcomes.insert(action_id, PhaseOutcome::Skipped {
+                guard_codes: exit_codes,
+            });
+            self.deadlines.check(crate::host_environment::monotonic_now())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn measure_action_inputs(&self, planned: &ActionSpec) -> Result<Vec<String>, RunError> {
+        let bindings = BindingOverlay {
+            base: &self.prepared.bindings,
+            dynamic: Some(&self.dynamic_bindings),
+        };
+        planned
+            .inputs
+            .iter()
+            .map(|input| {
+                input_digest(
+                    self.prepared,
+                    &bindings,
+                    input,
+                    Some(&self.phase_outcomes),
+                    Some(&self.controller_outcomes),
+                )
+            })
+            .collect()
+    }
+
+    fn resolve_step_executable_digest(&self, step: &RecipeStep, action: &ActionSpec) -> Result<String, RunError> {
+        if !matches!(step.operation, RecipeOperation::Exec { .. }) {
+            return Ok(digest(&std::env::current_exe().map_err(|e| error(e.to_string()))?)?.1);
+        }
+        let bindings = BindingOverlay {
+            base: &self.prepared.bindings,
+            dynamic: Some(&self.dynamic_bindings),
+        };
+        match &action.executable {
+            ActionExecutable::Fixed { digest_blake3 } => Ok(digest_blake3.clone()),
+            ActionExecutable::Produced { action_id, output_id } => Ok(digest(
+                &bindings[&ArtifactRef::Produced {
+                    action_id: action_id.clone(),
+                    output_id: output_id.clone(),
+                }]
+                    .path,
+            )?
+            .1),
+        }
+    }
+
+    fn finalize_exec_launch(
+        &mut self,
+        ctx: &StepRunContext<'_>,
+        outcome: SandboxLaunchOutcome<'_>,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<Result<(), RunError>, RunError> {
+        let RecipeOperation::Exec { exit_policy, .. } = &ctx.step.operation else {
+            return Err(error("non-command launch finalization"));
+        };
+        let SandboxLaunchOutcome {
+            sandbox,
+            sandbox_inputs,
+            launch_result,
+        } = outcome;
+        let is_normal_completion =
+            launch_result.failure.is_none() && launch_result.exec_count == 2 && !launch_result.violation;
+        let status_result = if let Some(code) = launch_result.status.filter(|_| is_normal_completion) {
+            journal(&mut self.raw, &serde_json::json!({"action":ctx.action_id,"normal_exit_code":code}))?;
+            if ctx.step.outputs.contains_key("exit-status") {
+                // Reserved producer fact: a leaf-written file cannot replace
+                // the executor's observed status (create_new rejects it).
+                create(&ctx.output_dir.join("exit-status")).and_then(|mut file| {
+                    writeln!(file, "{code}").and_then(|()| file.sync_all()).map_err(|e| error(e.to_string()))
+                })
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        let is_success = launch_result.status.is_some_and(|code| exit_policy.accepts(code))
+            && is_normal_completion
+            && status_result.is_ok();
+        let sandbox_outputs = vec![
+            (sandbox.output_ids[0].clone(), digest(&ctx.output_dir.join("stderr"))?.1),
+            (sandbox.output_ids[1].clone(), digest(&ctx.output_dir.join("stdout"))?.1),
+        ];
+        emit(event(
+            sandbox,
+            ExecutionEventKind::BuildExecution,
+            (self.prepared.sandbox_digest.clone(), sandbox_inputs, sandbox_outputs),
+            (is_success, launch_result.violation),
+            (elapsed_secs(ctx.step_start), digest(ctx.output_dir)?.0),
+        ))?;
+        Ok(status_result.and_then(|()| {
+            if is_success {
+                Ok(())
+            } else {
+                Err(error(format!(
+                    "protected leaf failed: exit {:?}, failure {:?}",
+                    launch_result.status, launch_result.failure
+                )))
+            }
+        }))
+    }
+}
+
+struct ProtectedObservationState<'a> {
+    raw: &'a mut File,
+    sandbox: &'a ActionSpec,
+    sandbox_inputs: &'a [String],
+    sandbox_digest: &'a str,
+    index: usize,
+    has_observed_violation: bool,
+}
+
+fn build_command_operands<'a>(
+    prepared: &'a PreparedRecipe,
+    dynamic_bindings: &'a BTreeMap<ArtifactRef, ArtifactBinding>,
+    outputs: &'a BTreeMap<ArtifactRef, (PathBuf, String)>,
+    ctx: &'a StepRunContext<'a>,
+) -> CommandOperands<'a> {
+    CommandOperands {
+        prepared,
+        dynamic_bindings: Some(dynamic_bindings),
+        step: ctx.step,
+        action: ctx.action,
+        measured_inputs: ctx.inputs,
+        known_outputs: outputs,
+        texts: BTreeMap::new(),
+    }
+}
+
+impl RecipeExecution<'_> {
+    fn record_protected_observation(
+        ctx: &StepRunContext<'_>,
+        state: &mut ProtectedObservationState<'_>,
+        observation: &RawExec,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
+        journal(state.raw, observation)?;
+        if !observation.is_exec && observation.allowed {
+            return Ok(());
+        }
+        let planned = if state.index == 0 { state.sandbox } else { ctx.action };
+        let expected = if state.index == 0 {
+            state.sandbox_digest
+        } else {
+            ctx.executable_digest
+        };
+        let is_violation =
+            !observation.allowed || state.index > 1 || !observation.is_exec || observation.digest_blake3 != expected;
+        state.has_observed_violation |= is_violation;
+        let result = emit(event(
+            planned,
+            ExecutionEventKind::ProtectedExec,
+            (
+                observation.digest_blake3.clone(),
+                if state.index == 0 {
+                    state.sandbox_inputs.to_vec()
+                } else {
+                    ctx.inputs.to_vec()
+                },
+                Vec::new(),
+            ),
+            (observation.allowed, is_violation),
+            (elapsed_secs(ctx.step_start), 0),
+        ));
+        if observation.is_exec {
+            state.index += 1;
+        }
+        result
+    }
+
+    fn execute_exec_step(
+        &mut self,
+        ctx: &StepRunContext<'_>,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<StepOutcome, RunError> {
+        let sandbox = ctx
+            .actions
+            .get(format!("{}.sandbox", ctx.action_id).as_str())
+            .copied()
+            .ok_or_else(|| error("missing sandbox action"))?;
+        let sandbox_inputs = self.measure_action_inputs(sandbox)?;
+        let mut operands = build_command_operands(self.prepared, &self.dynamic_bindings, &self.outputs, ctx);
+        let invocation = match operands.invocation() {
+            Ok(invocation) => invocation,
+            Err(failure) => {
+                journal(&mut self.raw, &serde_json::json!({"action":ctx.action_id,"failure":failure.to_string()}))?;
+                return Err(failure);
+            }
+        };
+        if let Some(request) = &invocation {
+            self.source_scopes.update(request.process_attributes.as_ref())?;
+        }
+        let launch_ctx = LaunchContext {
+            prepared: self.prepared,
+            step: ctx.step,
+            output_dir: ctx.output_dir,
+            invocation: invocation.as_ref(),
+            operands: &mut operands,
+            deadline: self.source_scopes.deadline(self.deadlines.deadline()),
+        };
+        let mut obs_state = ProtectedObservationState {
+            raw: &mut self.raw,
+            sandbox,
+            sandbox_inputs: &sandbox_inputs,
+            sandbox_digest: self.prepared.sandbox_digest.as_str(),
+            index: 0,
+            has_observed_violation: false,
+        };
+        let launch_result = match launch(launch_ctx, &mut |observation| {
+            Self::record_protected_observation(ctx, &mut obs_state, observation, emit)
+        }) {
+            Ok(launch_result) => launch_result,
+            Err(failure) => {
+                journal(&mut self.raw, &serde_json::json!({"action":ctx.action_id,"failure":failure.to_string()}))?;
+                return Err(failure);
+            }
+        };
+        let actual_exit = launch_result.status;
+        let has_observed_violation = obs_state.has_observed_violation || launch_result.violation;
+        let result = self.finalize_exec_launch(
+            ctx,
+            SandboxLaunchOutcome {
+                sandbox,
+                sandbox_inputs,
+                launch_result,
+            },
+            emit,
+        )?;
+        Ok(StepOutcome {
+            actual_exit,
+            has_observed_violation,
+            result,
+        })
+    }
+
+    fn execute_non_exec_step(&self, ctx: &StepRunContext<'_>) -> Result<StepOutcome, RunError> {
+        let bindings = BindingOverlay {
+            base: &self.prepared.bindings,
+            dynamic: Some(&self.dynamic_bindings),
+        };
+        let expected = match &ctx.action.executable {
+            ActionExecutable::Fixed { digest_blake3 } => digest_blake3.clone(),
+            ActionExecutable::Produced { action_id, output_id } => {
+                digest(
+                    &bindings[&ArtifactRef::Produced {
+                        action_id: action_id.clone(),
+                        output_id: output_id.clone(),
+                    }]
+                        .path,
+                )?
+                .1
+            }
+        };
+        if ctx.executable_digest != expected {
+            return Ok(StepOutcome {
+                actual_exit: None,
+                has_observed_violation: true,
+                result: Err(error("source operation executable differs from its measured producer authority")),
+            });
+        }
+        self.deadlines.check(crate::host_environment::monotonic_now())?;
+        let result = if matches!(ctx.step.operation, RecipeOperation::ObservePhase { .. }) {
+            observe_phase_bindings(ObservePhaseRequest {
+                prepared: self.prepared,
+                bindings: &bindings,
+                step: ctx.step,
+                output_dir: ctx.output_dir,
+                phases: &self.phase_outcomes,
+                action: ctx.action,
+                measured_inputs: ctx.inputs,
+                known_outputs: &self.outputs,
+            })
+        } else {
+            builtin(self.prepared, ctx.step, ctx.output_dir)
+        };
+        Ok(StepOutcome {
+            actual_exit: None,
+            has_observed_violation: false,
+            result,
+        })
+    }
+
+    fn verify_and_record_step_outputs(
+        &mut self,
+        ctx: &StepRunContext<'_>,
+        actual_exit: Option<i32>,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<(Vec<(String, String)>, u64), RunError> {
+        let mut measured = Vec::with_capacity(ctx.step.outputs.len());
+        let mut step_disk = 0u64;
+        for output_id in ctx.step.outputs.keys() {
+            let reference = ArtifactRef::Produced {
+                action_id: ctx.action_id.to_string(),
+                output_id: output_id.clone(),
+            };
+            let bindings = BindingOverlay {
+                base: &self.prepared.bindings,
+                dynamic: Some(&self.dynamic_bindings),
+            };
+            let binding = &bindings[&reference];
+            let is_optional_failure = actual_exit.is_some_and(|code| code != 0)
+                && matches!(&ctx.step.operation, RecipeOperation::Exec {
+                    exit_policy: RecipeExitPolicy::OneOf { .. } | RecipeExitPolicy::Normal,
+                    ..
+                })
+                && ctx.step.outputs.contains_key("exit-status")
+                && !["stdout", "stderr", "exit-status"].contains(&output_id.as_str());
+            if is_optional_failure
+                && fs::symlink_metadata(&binding.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            let (size, hash) = match verify_output(binding) {
+                Ok(o) => o,
+                Err(failure) => {
+                    journal(
+                        &mut self.raw,
+                        &serde_json::json!({"action":ctx.action_id,"output":output_id,"failure":failure.to_string()}),
+                    )?;
+                    emit(event(
+                        ctx.action,
+                        ExecutionEventKind::BuildExecution,
+                        (ctx.executable_digest.to_string(), ctx.inputs.to_vec(), Vec::new()),
+                        (false, false),
+                        (elapsed_secs(ctx.step_start), step_disk),
+                    ))?;
+                    return Err(failure);
+                }
+            };
+            step_disk = step_disk.checked_add(size).ok_or_else(|| error("disk accounting overflow"))?;
+            measured.push((output_id.clone(), hash.clone()));
+            self.outputs.insert(reference, (binding.path.clone(), hash));
+        }
+        Ok((measured, step_disk))
+    }
+
+    fn collect_and_emit_step_outputs(
+        &mut self,
+        ctx: &StepRunContext<'_>,
+        actual_exit: Option<i32>,
+        emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
+    ) -> Result<(), RunError> {
+        let (measured, step_disk) = self.verify_and_record_step_outputs(ctx, actual_exit, emit)?;
+        self.total_disk = self.total_disk.checked_add(step_disk).ok_or_else(|| error("disk accounting overflow"))?;
+        let is_bounded = self.total_disk <= self.prepared.proof.resource_bounds.disk_bytes_max
+            && self.deadlines.check(crate::host_environment::monotonic_now()).is_ok();
+        journal(
+            &mut self.raw,
+            &serde_json::json!({"action":ctx.action_id,"actual_outputs":measured,"disk_bytes":step_disk,"completed":is_bounded}),
+        )?;
+        let phase_outcome = PhaseOutcome::Executed {
+            output_digests: measured.iter().cloned().collect(),
+        };
+        let mut completion_event = event(
+            ctx.action,
+            ExecutionEventKind::BuildExecution,
+            (ctx.executable_digest.to_string(), ctx.inputs.to_vec(), measured),
+            (is_bounded, false),
+            (elapsed_secs(ctx.step_start), step_disk),
+        );
+        completion_event.normal_exit_code = actual_exit;
+        emit(completion_event)?;
+        self.phase_outcomes.insert(ctx.action_id.to_string(), phase_outcome);
+        if matches!(ctx.step.operation, RecipeOperation::Exec { .. }) {
+            self.completions.push(RecipeCompletion {
+                action_id: ctx.action_id.to_string(),
+                exit_code: actual_exit.ok_or_else(|| error("missing actual command completion"))?,
+                stdout_path: ctx.output_dir.join("stdout"),
+                stdout_digest_blake3: digest(&ctx.output_dir.join("stdout"))?.1,
+                stderr_path: ctx.output_dir.join("stderr"),
+                stderr_digest_blake3: digest(&ctx.output_dir.join("stderr"))?.1,
+            });
+        }
+        if !is_bounded {
+            return Err(error("actual recipe resource bound exceeded"));
+        }
+        self.deadlines.check(crate::host_environment::monotonic_now())?;
+        self.source_scopes.check()
+    }
+
     fn step(
         &mut self,
         step: &RecipeStep,
         actions: &BTreeMap<&str, &ActionSpec>,
         emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
     ) -> Result<(), RunError> {
-        let prepared = self.prepared;
-        let raw = &mut self.raw;
-        let outputs = &mut self.outputs;
-        let completions = &mut self.completions;
-        let phase_outcomes = &mut self.phase_outcomes;
-        let deadlines = &self.deadlines;
-        let total_disk = &mut self.total_disk;
-        let dynamic_bindings = &self.dynamic_bindings;
-        let bindings = BindingOverlay {
-            base: &prepared.bindings,
-            dynamic: Some(dynamic_bindings),
-        };
-        let controller_outcomes = &self.controller_outcomes;
-        let source_scopes = &mut self.source_scopes;
-        source_scopes.check()?;
-        let action_id = format!("{}/{}", prepared.recipe.stage_id, step.id);
+        self.source_scopes.check()?;
+        let action_id = format!("{}/{}", self.prepared.recipe.stage_id, step.id);
         let action = actions.get(action_id.as_str()).copied().ok_or_else(|| error("missing lowered action"))?;
-        let step_start = Instant::now();
-        let decision = match guard_decision(&bindings, step, outputs) {
-            Ok(decision) => decision,
-            Err(failure) => {
-                journal(raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
-                return Err(failure);
-            }
-        };
-        if let Some((outcome, exit_codes, guard_inputs, hashes)) = decision {
-            for planned in [
-                actions.get(format!("{action_id}.sandbox").as_str()).copied(),
-                Some(action),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let mut decision = event(
-                    planned,
-                    ExecutionEventKind::GuardDecision {
-                        outcome,
-                        exit_codes: exit_codes.clone(),
-                    },
-                    String::new(),
-                    hashes.clone(),
-                    Vec::new(),
-                    false,
-                    false,
-                    step_start.elapsed().as_secs(),
-                    0,
-                );
-                decision.executable_producer = None;
-                decision.inputs = guard_inputs.clone();
-                journal(raw, &decision)?;
-                emit(decision)?;
-            }
-            if outcome == GuardOutcome::Skipped {
-                phase_outcomes.insert(action_id.clone(), PhaseOutcome::Skipped {
-                    guard_codes: exit_codes,
-                });
-                deadlines.check(Instant::now())?;
-                return Ok(());
-            }
+        let step_start = crate::host_environment::monotonic_now();
+        if self.evaluate_step_guard(step, actions, step_start, emit)? {
+            return Ok(());
         }
-        let output_dir = prepared.runtime_root.join(&step.id).join("outputs");
+        let output_dir = self.prepared.runtime_root.join(&step.id).join("outputs");
         fs::create_dir_all(&output_dir).map_err(|e| error(e.to_string()))?;
-        let measure_inputs = |planned: &ActionSpec| -> Result<Vec<String>, RunError> {
-            planned
-                .inputs
-                .iter()
-                .map(|input| input_digest(prepared, &bindings, input, Some(phase_outcomes), Some(controller_outcomes)))
-                .collect()
-        };
-        let inputs = match measure_inputs(action) {
+        let inputs = match self.measure_action_inputs(action) {
             Ok(d) => d,
             Err(e) => {
-                journal(raw, &serde_json::json!({"action":action_id,"failure":e.to_string()}))?;
+                journal(&mut self.raw, &serde_json::json!({"action":action_id,"failure":e.to_string()}))?;
                 return Err(e);
             }
         };
-        let executable_digest = if matches!(step.operation, RecipeOperation::Exec { .. }) {
-            match &action.executable {
-                ActionExecutable::Fixed { digest_blake3 } => digest_blake3.clone(),
-                ActionExecutable::Produced { action_id, output_id } => {
-                    digest(
-                        &bindings[&ArtifactRef::Produced {
-                            action_id: action_id.clone(),
-                            output_id: output_id.clone(),
-                        }]
-                            .path,
-                    )?
-                    .1
-                }
-            }
-        } else {
-            digest(&std::env::current_exe().map_err(|e| error(e.to_string()))?)?.1
-        };
+        let executable_digest = self.resolve_step_executable_digest(step, action)?;
         // Guard decisions precede all filesystem output creation and executable reads.
-        let mut actual_exit = None;
-        let mut observed_violation = false;
-        deadlines.check(Instant::now())?;
-        let result = if let RecipeOperation::Exec { exit_policy, .. } = &step.operation {
-            let sandbox = actions
-                .get(format!("{action_id}.sandbox").as_str())
-                .copied()
-                .ok_or_else(|| error("missing sandbox action"))?;
-            let sandbox_inputs = measure_inputs(sandbox)?;
-            let mut index = 0usize;
-            let mut operands = CommandOperands {
-                prepared,
-                dynamic_bindings: Some(dynamic_bindings),
-                step,
-                action,
-                measured_inputs: &inputs,
-                known_outputs: outputs,
-                texts: BTreeMap::new(),
-            };
-            let invocation = match operands.invocation() {
-                Ok(invocation) => invocation,
-                Err(failure) => {
-                    journal(raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
-                    return Err(failure);
-                }
-            };
-            if let Some(request) = &invocation {
-                source_scopes.update(request.process_attributes.as_ref())?;
-            }
-            let launch = match launch(
-                prepared,
-                step,
-                &output_dir,
-                invocation.as_ref(),
-                &mut operands,
-                source_scopes.deadline(deadlines.deadline()),
-                &mut |observation| {
-                    journal(raw, observation)?;
-                    if !observation.is_exec && observation.allowed {
-                        return Ok(());
-                    }
-                    let planned = if index == 0 { sandbox } else { action };
-                    let expected = if index == 0 {
-                        &prepared.sandbox_digest
-                    } else {
-                        &executable_digest
-                    };
-                    let violation = !observation.allowed
-                        || index > 1
-                        || !observation.is_exec
-                        || &observation.digest_blake3 != expected;
-                    observed_violation |= violation;
-                    let result = emit(event(
-                        planned,
-                        ExecutionEventKind::ProtectedExec,
-                        observation.digest_blake3.clone(),
-                        if index == 0 {
-                            sandbox_inputs.clone()
-                        } else {
-                            inputs.clone()
-                        },
-                        Vec::new(),
-                        observation.allowed,
-                        violation,
-                        step_start.elapsed().as_secs(),
-                        0,
-                    ));
-                    if observation.is_exec {
-                        index += 1;
-                    }
-                    result
-                },
-            ) {
-                Ok(launch) => launch,
-                Err(failure) => {
-                    journal(raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
-                    return Err(failure);
-                }
-            };
-            actual_exit = launch.status;
-            observed_violation |= launch.violation;
-            let normal_completion = launch.failure.is_none() && launch.exec_count == 2 && !launch.violation;
-            let status_result = if let Some(code) = launch.status.filter(|_| normal_completion) {
-                journal(raw, &serde_json::json!({"action":action_id,"normal_exit_code":code}))?;
-                if step.outputs.contains_key("exit-status") {
-                    // Reserved producer fact: a leaf-written file cannot replace
-                    // the executor's observed status (create_new rejects it).
-                    create(&output_dir.join("exit-status")).and_then(|mut file| {
-                        writeln!(file, "{code}").and_then(|()| file.sync_all()).map_err(|e| error(e.to_string()))
-                    })
-                } else {
-                    Ok(())
-                }
-            } else {
-                Ok(())
-            };
-            let success = launch.status.is_some_and(|code| exit_policy.accepts(code))
-                && normal_completion
-                && status_result.is_ok();
-            let sandbox_outputs = vec![
-                (sandbox.output_ids[0].clone(), digest(&output_dir.join("stderr"))?.1),
-                (sandbox.output_ids[1].clone(), digest(&output_dir.join("stdout"))?.1),
-            ];
-            emit(event(
-                sandbox,
-                ExecutionEventKind::BuildExecution,
-                prepared.sandbox_digest.clone(),
-                sandbox_inputs,
-                sandbox_outputs,
-                success,
-                launch.violation,
-                step_start.elapsed().as_secs(),
-                digest(&output_dir)?.0,
-            ))?;
-            status_result.and_then(|()| {
-                if success {
-                    Ok(())
-                } else {
-                    Err(error(format!("protected leaf failed: exit {:?}, failure {:?}", launch.status, launch.failure)))
-                }
-            })
-        } else {
-            let expected = match &action.executable {
-                ActionExecutable::Fixed { digest_blake3 } => digest_blake3.clone(),
-                ActionExecutable::Produced { action_id, output_id } => {
-                    digest(
-                        &bindings[&ArtifactRef::Produced {
-                            action_id: action_id.clone(),
-                            output_id: output_id.clone(),
-                        }]
-                            .path,
-                    )?
-                    .1
-                }
-            };
-            if executable_digest != expected {
-                observed_violation = true;
-                Err(error("source operation executable differs from its measured producer authority"))
-            } else {
-                deadlines.check(Instant::now())?;
-                if matches!(step.operation, RecipeOperation::ObservePhase { .. }) {
-                    observe_phase_bindings(
-                        prepared,
-                        &bindings,
-                        step,
-                        &output_dir,
-                        phase_outcomes,
-                        action,
-                        &inputs,
-                        outputs,
-                    )
-                } else {
-                    builtin(prepared, step, &output_dir)
-                }
-            }
+        self.deadlines.check(crate::host_environment::monotonic_now())?;
+        let ctx = StepRunContext {
+            step,
+            action_id: &action_id,
+            action,
+            actions,
+            output_dir: &output_dir,
+            inputs: &inputs,
+            executable_digest: &executable_digest,
+            step_start,
         };
-        let result = result.and_then(|()| {
-            deadlines.check(Instant::now())?;
+        let outcome = if matches!(step.operation, RecipeOperation::Exec { .. }) {
+            self.execute_exec_step(&ctx, emit)?
+        } else {
+            self.execute_non_exec_step(&ctx)?
+        };
+        let result = outcome.result.and_then(|()| {
+            self.deadlines.check(crate::host_environment::monotonic_now())?;
             for entry in fs::read_dir(&output_dir).map_err(|e| error(e.to_string()))? {
                 let name = entry.map_err(|e| error(e.to_string()))?.file_name();
                 if !name.to_str().is_some_and(|name| step.outputs.contains_key(name)) {
@@ -1046,105 +1351,17 @@ impl RecipeExecution<'_> {
             Ok(())
         });
         if let Err(failure) = result {
-            journal(raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
+            journal(&mut self.raw, &serde_json::json!({"action":action_id,"failure":failure.to_string()}))?;
             emit(event(
                 action,
                 ExecutionEventKind::BuildExecution,
-                executable_digest,
-                inputs,
-                Vec::new(),
-                false,
-                observed_violation,
-                step_start.elapsed().as_secs(),
-                digest(&output_dir)?.0,
+                (ctx.executable_digest.to_string(), ctx.inputs.to_vec(), Vec::new()),
+                (false, outcome.has_observed_violation),
+                (elapsed_secs(step_start), digest(&output_dir)?.0),
             ))?;
             return Err(failure);
         }
-        let mut measured = Vec::new();
-        let mut step_disk = 0u64;
-        for output_id in step.outputs.keys() {
-            let reference = ArtifactRef::Produced {
-                action_id: action_id.clone(),
-                output_id: output_id.clone(),
-            };
-            let binding = &bindings[&reference];
-            let optional_failure = actual_exit.is_some_and(|code| code != 0)
-                && matches!(&step.operation, RecipeOperation::Exec {
-                    exit_policy: RecipeExitPolicy::OneOf { .. } | RecipeExitPolicy::Normal,
-                    ..
-                })
-                && step.outputs.contains_key("exit-status")
-                && !["stdout", "stderr", "exit-status"].contains(&output_id.as_str());
-            if optional_failure
-                && fs::symlink_metadata(&binding.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
-            let (size, hash) = match verify_output(binding) {
-                Ok(o) => o,
-                Err(failure) => {
-                    journal(
-                        raw,
-                        &serde_json::json!({"action":action_id,"output":output_id,"failure":failure.to_string()}),
-                    )?;
-                    emit(event(
-                        action,
-                        ExecutionEventKind::BuildExecution,
-                        executable_digest,
-                        inputs,
-                        Vec::new(),
-                        false,
-                        false,
-                        step_start.elapsed().as_secs(),
-                        step_disk,
-                    ))?;
-                    return Err(failure);
-                }
-            };
-            step_disk = step_disk.checked_add(size).ok_or_else(|| error("disk accounting overflow"))?;
-            measured.push((output_id.clone(), hash.clone()));
-            outputs.insert(reference, (binding.path.clone(), hash));
-        }
-        *total_disk = total_disk.checked_add(step_disk).ok_or_else(|| error("disk accounting overflow"))?;
-        let bounded =
-            *total_disk <= prepared.proof.resource_bounds.disk_bytes_max && deadlines.check(Instant::now()).is_ok();
-        journal(
-            raw,
-            &serde_json::json!({"action":action_id,"actual_outputs":measured,"disk_bytes":step_disk,"completed":bounded}),
-        )?;
-        let phase_outcome = PhaseOutcome::Executed {
-            output_digests: measured.iter().cloned().collect(),
-        };
-        let mut completion_event = event(
-            action,
-            ExecutionEventKind::BuildExecution,
-            executable_digest,
-            inputs,
-            measured,
-            bounded,
-            false,
-            step_start.elapsed().as_secs(),
-            step_disk,
-        );
-        completion_event.normal_exit_code = actual_exit;
-        emit(completion_event)?;
-        phase_outcomes.insert(action_id.clone(), phase_outcome);
-        if matches!(step.operation, RecipeOperation::Exec { .. }) {
-            completions.push(RecipeCompletion {
-                action_id: action_id.clone(),
-                exit_code: actual_exit.ok_or_else(|| error("missing actual command completion"))?,
-                stdout_path: output_dir.join("stdout"),
-                stdout_digest_blake3: digest(&output_dir.join("stdout"))?.1,
-                stderr_path: output_dir.join("stderr"),
-                stderr_digest_blake3: digest(&output_dir.join("stderr"))?.1,
-            });
-        }
-        if !bounded {
-            return Err(error("actual recipe resource bound exceeded"));
-        }
-        deadlines.check(Instant::now())?;
-        source_scopes.check()?;
-        Ok(())
+        self.collect_and_emit_step_outputs(&ctx, outcome.actual_exit, emit)
     }
 }
 
@@ -1172,7 +1389,7 @@ pub(crate) fn run(
         deadlines: RecipeDeadlines::new(
             &prepared.recipe,
             prepared.proof.resource_bounds.elapsed_seconds_max,
-            Instant::now(),
+            crate::host_environment::monotonic_now(),
         )?,
         total_disk: 0,
     };
@@ -1183,7 +1400,7 @@ pub(crate) fn run(
         .map(|action| (action.id.as_str(), action))
         .collect::<BTreeMap<_, _>>();
     for (step_index, step) in prepared.recipe.steps.iter().enumerate() {
-        execution.deadlines.begin(step_index, Instant::now())?;
+        execution.deadlines.begin(step_index, crate::host_environment::monotonic_now())?;
         if let RecipeOperation::Controller { specification, .. } = &step.operation {
             controller_runtime::run(&mut execution, step, specification, emit)?;
         } else {
@@ -1196,54 +1413,52 @@ pub(crate) fn run(
         completions: execution.completions,
     })
 }
-fn launch(
-    prepared: &PreparedRecipe,
-    step: &RecipeStep,
-    output_dir: &Path,
-    invocation: Option<&RecipeInvocation>,
-    operands: &mut CommandOperands<'_>,
+struct LaunchContext<'a, 'b, 'c> {
+    prepared: &'a PreparedRecipe,
+    step: &'a RecipeStep,
+    output_dir: &'a Path,
+    invocation: Option<&'c RecipeInvocation>,
+    operands: &'b mut CommandOperands<'a>,
     deadline: Instant,
-    observe: &mut dyn FnMut(&RawExec) -> Result<(), RunError>,
-) -> Result<LaunchResult, RunError> {
+}
+
+struct LaunchImage<'a> {
+    executable: &'a ArtifactBinding,
+    expected_image: String,
+    image_root: Option<(String, String)>,
+    image_target: String,
+}
+
+fn resolve_launch_image<'a>(ctx: &mut LaunchContext<'a, '_, '_>) -> Result<LaunchImage<'a>, RunError> {
     let RecipeOperation::Exec {
         executable_input,
-        arguments,
-        environment,
         runtime_mounts,
-        cwd_input,
-        cwd_output,
-        stdin_input,
-        merge_stderr,
-        command_state,
-        exit_policy,
         ..
-    } = &step.operation
+    } = &ctx.step.operation
     else {
         return Err(error("non-command launch"));
     };
-    let (arguments, environment) = invocation
-        .map(|request| (&request.arguments, &request.environment))
-        .unwrap_or((arguments, environment));
-    let executable = operands.binding(&step.inputs[executable_input]);
-    let expected_image = if invocation.is_some_and(|request| request.executable_path.is_some()) {
-        operands.authenticate_produced(executable_input, ArtifactKind::Executable, "fixed installed executable")?
+    let executable = ctx.operands.binding(&ctx.step.inputs[executable_input]);
+    let expected_image = if ctx.invocation.is_some_and(|request| request.executable_path.is_some()) {
+        ctx.operands
+            .authenticate_produced(executable_input, ArtifactKind::Executable, "fixed installed executable")?
     } else {
         digest(&executable.path)?.1
     };
-    let image_word = invocation.and_then(|request| request.executable_path.as_ref());
+    let image_word = ctx.invocation.and_then(|request| request.executable_path.as_ref());
     let image_root = match image_word.map(|word| &word.parts[0]) {
-        Some(WordPart::Input { name, path }) => Some((name, path)),
-        Some(WordPart::Runtime { mount, path }) => Some((&runtime_mounts[mount], path)),
+        Some(WordPart::Input { name, path }) => Some((name.clone(), path.clone())),
+        Some(WordPart::Runtime { mount, path }) => Some((runtime_mounts[mount].clone(), path.clone())),
         None => None,
         _ => return Err(error("installed image reached launch without readonly Tree authority")),
     };
     let image_target = if let Some(word) = image_word {
-        operands.word(word)?
+        ctx.operands.word(word)?
     } else {
         format!("/inputs/{executable_input}")
     };
     if image_root.is_some()
-        && (image_target.as_str() == prepared.sandbox_binary.to_string_lossy().as_ref()
+        && (image_target.as_str() == ctx.prepared.sandbox_binary.to_string_lossy().as_ref()
             || ["/outputs", "/work", "/proc", "/dev", "/tmp"].iter().any(|reserved| {
                 image_target == *reserved
                     || image_target.strip_prefix(*reserved).is_some_and(|tail| tail.starts_with('/'))
@@ -1251,33 +1466,144 @@ fn launch(
     {
         return Err(error("installed image path collides with a protected execution namespace"));
     }
-    if digest(&prepared.sandbox_binary)?.1 != prepared.sandbox_digest {
+    if digest(&ctx.prepared.sandbox_binary)?.1 != ctx.prepared.sandbox_digest {
         return Err(error("reviewed sandbox binary drift"));
     }
-    let RecipeOperation::Exec { output_seeds, .. } = &step.operation else {
-        unreachable!()
+    Ok(LaunchImage {
+        executable,
+        expected_image,
+        image_root,
+        image_target,
+    })
+}
+
+fn prepare_launch_outputs_and_stdio(ctx: &mut LaunchContext<'_, '_, '_>) -> Result<(File, File), RunError> {
+    let RecipeOperation::Exec {
+        merge_stderr,
+        command_state,
+        output_seeds,
+        ..
+    } = &ctx.step.operation
+    else {
+        return Err(error("non-command launch"));
     };
-    for (name, output) in &step.outputs {
+    for (name, output) in &ctx.step.outputs {
         if let Some(input) = output_seeds.get(name) {
-            let source = operands.binding(&step.inputs[input]);
+            let source = ctx.operands.binding(&ctx.step.inputs[input]);
             verify_output(source)?;
             let mut budget = output.bytes_max;
-            copy_tree(&source.path, &output_dir.join(name), &mut budget)?;
+            copy_tree(&source.path, &ctx.output_dir.join(name), &mut budget)?;
         } else if output.kind == ArtifactKind::Tree {
-            fs::create_dir(output_dir.join(name)).map_err(|e| error(format!("fresh command output tree: {e}")))?;
+            fs::create_dir(ctx.output_dir.join(name)).map_err(|e| error(format!("fresh command output tree: {e}")))?;
         }
     }
     if let Some(config) = command_state {
-        command_state::prepare(config, output_dir, operands)?;
+        command_state::prepare(config, ctx.output_dir, ctx.operands)?;
     }
-    let stdout = create(&output_dir.join("stdout"))?;
-    let stderr = create(&output_dir.join("stderr"))?;
+    let stdout = create(&ctx.output_dir.join("stdout"))?;
+    let stderr = create(&ctx.output_dir.join("stderr"))?;
     let stderr_capture = if *merge_stderr {
         stdout.try_clone().map_err(|e| error(e.to_string()))?
     } else {
         stderr
     };
-    let mut command = Command::new(&prepared.sandbox_binary);
+    Ok((stdout, stderr_capture))
+}
+
+fn resolve_launch_cwd(ctx: &mut LaunchContext<'_, '_, '_>) -> Result<String, RunError> {
+    let RecipeOperation::Exec {
+        runtime_mounts,
+        cwd_input,
+        cwd_output,
+        ..
+    } = &ctx.step.operation
+    else {
+        return Err(error("non-command launch"));
+    };
+    if let Some((request, word)) = ctx.invocation.and_then(|request| request.cwd.as_ref().map(|word| (request, word))) {
+        let selected = match &word.parts[0] {
+            WordPart::Input { name, path } => {
+                rooted_directory(&ctx.operands.binding(&ctx.step.inputs[name]).path, path)?
+            }
+            WordPart::Output { name, path } => rooted_directory(&ctx.output_dir.join(name), path)?,
+            WordPart::Runtime { mount, path } => {
+                rooted_directory(&ctx.operands.binding(&ctx.step.inputs[&runtime_mounts[mount]]).path, path)?
+            }
+            WordPart::Workspace { mount, path } => {
+                let mapping = &request.workspace_mounts[mount];
+                let root = rooted_directory(&ctx.output_dir.join(&mapping.output), &mapping.path)?;
+                rooted_directory(&root, path)?
+            }
+            _ => return Err(error("untyped invocation cwd reached launch")),
+        };
+        // Validate the real rooted member without replacing its authenticated
+        // logical namespace spelling (including original source absolute paths).
+        drop(selected);
+        ctx.operands.word(word)
+    } else if let Some(name) = cwd_output {
+        Ok(format!("/outputs/{name}"))
+    } else if let Some(name) = cwd_input {
+        Ok(format!("/inputs/{name}"))
+    } else {
+        Ok("/work".into())
+    }
+}
+
+fn append_sandbox_mounts(
+    command: &mut Command,
+    ctx: &mut LaunchContext<'_, '_, '_>,
+    image: &LaunchImage<'_>,
+) -> Result<(), RunError> {
+    let RecipeOperation::Exec { runtime_mounts, .. } = &ctx.step.operation else {
+        return Err(error("non-command launch"));
+    };
+    for (name, reference) in &ctx.step.inputs {
+        if is_guard_input(ctx.step, name) {
+            continue;
+        }
+        let input = ctx.operands.binding(reference);
+        if image.image_root.as_ref().is_some_and(|(root, _)| root == name)
+            || ctx.invocation.is_some_and(|request| request.readonly_input_roots.binary_search(name).is_ok())
+        {
+            ctx.operands.authenticate_produced(name, ArtifactKind::Tree, "readonly input Tree")?;
+        } else if digest(&input.path)?.0 > input.bytes_max {
+            return Err(error("bound command input oversized"));
+        }
+        command.arg("--ro-bind").arg(&input.path).arg(format!("/inputs/{name}"));
+    }
+    for (destination, name) in runtime_mounts {
+        let input = ctx.operands.binding(&ctx.step.inputs[name]);
+        command.arg("--ro-bind").arg(&input.path).arg(destination);
+    }
+    if let Some((name, member)) = &image.image_root {
+        installed_image_member(&ctx.operands.binding(&ctx.step.inputs[name]).path, member, &image.expected_image)?;
+        // Bind only the already fixed individually Produced image at the same
+        // authenticated installed path; no directory-prefix exec grant exists.
+        command.arg("--ro-bind").arg(&image.executable.path).arg(&image.image_target);
+    }
+    command.arg("--bind").arg(ctx.output_dir).arg("/outputs");
+    if let Some(request) = ctx.invocation {
+        for (destination, mapping) in &request.workspace_mounts {
+            let root = ctx.output_dir.join(&mapping.output);
+            let selected = rooted_directory(&root, &mapping.path)?;
+            command.arg("--bind").arg(selected).arg(destination);
+        }
+    }
+    Ok(())
+}
+
+fn build_sandbox_command(ctx: &mut LaunchContext<'_, '_, '_>, image: &LaunchImage<'_>) -> Result<Command, RunError> {
+    let RecipeOperation::Exec {
+        arguments, environment, ..
+    } = &ctx.step.operation
+    else {
+        return Err(error("non-command launch"));
+    };
+    let (arguments, environment) = ctx
+        .invocation
+        .map(|request| (&request.arguments, &request.environment))
+        .unwrap_or((arguments, environment));
+    let mut command = Command::new(&ctx.prepared.sandbox_binary);
     command.env_clear();
     command.args([
         "--unshare-all",
@@ -1299,108 +1625,92 @@ fn launch(
         "--tmpfs",
         "/tmp",
     ]);
-    for (name, reference) in &step.inputs {
-        if is_guard_input(step, name) {
-            continue;
-        }
-        let input = operands.binding(reference);
-        if image_root.is_some_and(|(root, _)| root == name)
-            || invocation.is_some_and(|request| request.readonly_input_roots.binary_search(name).is_ok())
-        {
-            operands.authenticate_produced(name, ArtifactKind::Tree, "readonly input Tree")?;
-        } else if digest(&input.path)?.0 > input.bytes_max {
-            return Err(error("bound command input oversized"));
-        }
-        command.arg("--ro-bind").arg(&input.path).arg(format!("/inputs/{name}"));
-    }
-    for (destination, name) in runtime_mounts {
-        let input = operands.binding(&step.inputs[name]);
-        command.arg("--ro-bind").arg(&input.path).arg(destination);
-    }
-    if let Some((name, member)) = image_root {
-        installed_image_member(&operands.binding(&step.inputs[name]).path, member, &expected_image)?;
-        // Bind only the already fixed individually Produced image at the same
-        // authenticated installed path; no directory-prefix exec grant exists.
-        command.arg("--ro-bind").arg(&executable.path).arg(&image_target);
-    }
-    command.arg("--bind").arg(output_dir).arg("/outputs");
-    if let Some(request) = invocation {
-        for (destination, mapping) in &request.workspace_mounts {
-            let root = output_dir.join(&mapping.output);
-            let selected = rooted_directory(&root, &mapping.path)?;
-            command.arg("--bind").arg(selected).arg(destination);
-        }
-    }
+    append_sandbox_mounts(&mut command, ctx, image)?;
     for (key, value) in environment {
-        command.arg("--setenv").arg(key).arg(operands.word(value)?);
+        command.arg("--setenv").arg(key).arg(ctx.operands.word(value)?);
     }
-    let cwd = if let Some(word) = invocation.and_then(|request| request.cwd.as_ref()) {
-        let selected = match &word.parts[0] {
-            WordPart::Input { name, path } => rooted_directory(&operands.binding(&step.inputs[name]).path, path)?,
-            WordPart::Output { name, path } => rooted_directory(&output_dir.join(name), path)?,
-            WordPart::Runtime { mount, path } => {
-                rooted_directory(&operands.binding(&step.inputs[&runtime_mounts[mount]]).path, path)?
-            }
-            WordPart::Workspace { mount, path } => {
-                let mapping = &invocation.unwrap().workspace_mounts[mount];
-                let root = rooted_directory(&output_dir.join(&mapping.output), &mapping.path)?;
-                rooted_directory(&root, path)?
-            }
-            _ => return Err(error("untyped invocation cwd reached launch")),
-        };
-        // Validate the real rooted member without replacing its authenticated
-        // logical namespace spelling (including original source absolute paths).
-        drop(selected);
-        operands.word(word)?
-    } else if let Some(name) = cwd_output {
-        format!("/outputs/{name}")
-    } else if let Some(name) = cwd_input {
-        format!("/inputs/{name}")
-    } else {
-        "/work".into()
-    };
+    let cwd = resolve_launch_cwd(ctx)?;
     command.arg("--chdir").arg(cwd);
-    if let Some(argv0) = invocation.and_then(|request| request.argv0.as_ref()) {
-        command.arg("--argv0").arg(operands.word(argv0)?);
+    if let Some(argv0) = ctx.invocation.and_then(|request| request.argv0.as_ref()) {
+        command.arg("--argv0").arg(ctx.operands.word(argv0)?);
     }
-    command.arg("--").arg(&image_target);
+    command.arg("--").arg(&image.image_target);
     for argument in arguments {
-        command.arg(operands.word(argument)?);
+        command.arg(ctx.operands.word(argument)?);
     }
+    Ok(command)
+}
+
+fn drive_launch_observations(
+    receive: std::sync::mpsc::Receiver<PendingObservation>,
+    worker: std::thread::JoinHandle<Result<LaunchResult, RunError>>,
+    observe: &mut dyn FnMut(&RawExec) -> Result<(), RunError>,
+) -> Result<LaunchResult, RunError> {
+    let mut capture_failure = None;
+    loop {
+        match receive.recv_timeout(Duration::from_millis(20)) {
+            Ok(pending) => {
+                let is_admitted = match observe(&pending.row) {
+                    Ok(()) => capture_failure.is_none(),
+                    Err(error) => {
+                        if capture_failure.is_none() {
+                            capture_failure = Some(error);
+                        }
+                        false
+                    }
+                };
+                if pending.decision.send(is_admitted).is_err() {
+                    // Worker only drops its receiver on shutdown or deadline expiry;
+                    // worker.join() below reports the authoritative termination reason.
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !worker.is_finished() => continue,
+            Err(_) => break,
+        }
+    }
+    let result = worker.join().map_err(|_| error("protected leaf worker panicked"))?;
+    if let Some(error) = capture_failure {
+        return Err(error);
+    }
+    result
+}
+
+fn prepare_launch_descriptors_and_umask(
+    ctx: &mut LaunchContext<'_, '_, '_>,
+    command: &mut Command,
+    stdout: File,
+    stderr_capture: File,
+) -> Result<(Option<command_state::Descriptors>, Option<command_state::Descriptors>), RunError> {
+    let RecipeOperation::Exec {
+        stdin_input,
+        command_state,
+        ..
+    } = &ctx.step.operation
+    else {
+        return Err(error("non-command launch"));
+    };
     let input = if let Some(name) = stdin_input {
-        File::open(&operands.binding(&step.inputs[name]).path).map_err(|failure| error(failure.to_string()))?
+        File::open(&ctx.operands.binding(&ctx.step.inputs[name]).path).map_err(|failure| error(failure.to_string()))?
     } else {
         File::open("/dev/null").map_err(|failure| error(failure.to_string()))?
     };
-    let descriptors = if let Some(request) = invocation.filter(|request| request.descriptors.is_some()) {
-        Some(command_state::Descriptors::prepare(request, output_dir, operands)?)
+    let descriptors = if let Some(request) = ctx.invocation.filter(|request| request.descriptors.is_some()) {
+        Some(command_state::Descriptors::prepare(request, ctx.output_dir, ctx.operands)?)
     } else {
         command_state
             .as_ref()
             .map(|_| command_state::Descriptors::retain(&input, &stdout, &stderr_capture))
             .transpose()?
     };
-    let injected_descriptors = if invocation.is_some_and(|request| request.descriptors.is_some()) {
+    let injected_descriptors = if ctx.invocation.is_some_and(|request| request.descriptors.is_some()) {
         descriptors.clone()
     } else {
         None
     };
     command.stdin(input).stdout(stdout).stderr(stderr_capture);
-    let expected = vec![
-        (prepared.sandbox_binary.clone(), prepared.sandbox_digest.clone()),
-        (PathBuf::from(image_target), expected_image),
-    ];
-    let timeout = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| error("source deadline exceeded before protected launch"))?;
-    let file_limit = step.outputs.values().map(|o| o.bytes_max).max().unwrap_or(1);
-    let file_limit = invocation
-        .and_then(|request| request.process_attributes.as_ref())
-        .and_then(|attributes| attributes.file_size_bytes_max)
-        .map_or(file_limit, |source_limit| file_limit.min(source_limit));
     #[cfg(target_os = "linux")]
-    if let Some(mask) = invocation
+    if let Some(mask) = ctx
+        .invocation
         .and_then(|request| request.process_attributes.as_ref())
         .and_then(|attributes| attributes.umask)
     {
@@ -1413,35 +1723,47 @@ fn launch(
             });
         }
     }
+    Ok((descriptors, injected_descriptors))
+}
+
+fn launch(
+    mut ctx: LaunchContext<'_, '_, '_>,
+    observe: &mut dyn FnMut(&RawExec) -> Result<(), RunError>,
+) -> Result<LaunchResult, RunError> {
+    let RecipeOperation::Exec {
+        command_state,
+        exit_policy,
+        ..
+    } = &ctx.step.operation
+    else {
+        return Err(error("non-command launch"));
+    };
+    let image = resolve_launch_image(&mut ctx)?;
+    let (stdout, stderr_capture) = prepare_launch_outputs_and_stdio(&mut ctx)?;
+    let mut command = build_sandbox_command(&mut ctx, &image)?;
+    let (descriptors, injected_descriptors) =
+        prepare_launch_descriptors_and_umask(&mut ctx, &mut command, stdout, stderr_capture)?;
+    let expected = vec![
+        (ctx.prepared.sandbox_binary.clone(), ctx.prepared.sandbox_digest.clone()),
+        (PathBuf::from(image.image_target), image.expected_image),
+    ];
+    let deadline = ctx.deadline;
+    let timeout = deadline
+        .checked_duration_since(crate::host_environment::monotonic_now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| error("source deadline exceeded before protected launch"))?;
+    let file_limit = ctx.step.outputs.values().map(|o| o.bytes_max).max().unwrap_or(1);
+    let file_limit = ctx
+        .invocation
+        .and_then(|request| request.process_attributes.as_ref())
+        .and_then(|attributes| attributes.file_size_bytes_max)
+        .map_or(file_limit, |source_limit| file_limit.min(source_limit));
     let (send, receive) = std::sync::mpsc::sync_channel::<PendingObservation>(1);
     let worker = std::thread::spawn(move || {
-        let remaining = deadline.saturating_duration_since(Instant::now()).min(timeout);
-        protected_launch(command, expected, remaining, file_limit, send, injected_descriptors)
+        let remaining = deadline.saturating_duration_since(crate::host_environment::monotonic_now()).min(timeout);
+        protected_launch(command, expected, (remaining, file_limit), send, injected_descriptors)
     });
-    let mut capture_failure = None;
-    loop {
-        match receive.recv_timeout(Duration::from_millis(20)) {
-            Ok(pending) => {
-                let admitted = match observe(&pending.row) {
-                    Ok(()) => capture_failure.is_none(),
-                    Err(error) => {
-                        if capture_failure.is_none() {
-                            capture_failure = Some(error);
-                        }
-                        false
-                    }
-                };
-                let _ = pending.decision.send(admitted);
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !worker.is_finished() => continue,
-            Err(_) => break,
-        }
-    }
-    let result = worker.join().map_err(|_| error("protected leaf worker panicked"))?;
-    if let Some(error) = capture_failure {
-        return Err(error);
-    }
-    let result = result?;
+    let result = drive_launch_observations(receive, worker, observe)?;
     if let Some(config) = command_state
         && result.failure.is_none()
         && result.exec_count == 2
@@ -1450,8 +1772,8 @@ fn launch(
     {
         command_state::capture(
             config,
-            step,
-            output_dir,
+            ctx.step,
+            ctx.output_dir,
             descriptors.as_ref().ok_or_else(|| error("missing retained command descriptors"))?,
         )?;
     }
@@ -1461,147 +1783,197 @@ fn launch(
 fn protected_launch(
     _command: Command,
     _expected: Vec<(PathBuf, String)>,
-    _timeout: Duration,
-    _file_limit: u64,
+    _limits: (Duration, u64),
     _observations: std::sync::mpsc::SyncSender<PendingObservation>,
     _descriptors: Option<command_state::Descriptors>,
 ) -> Result<LaunchResult, RunError> {
     Err(error("source proof protected replay requires Linux"))
 }
 #[cfg(target_os = "linux")]
-fn protected_launch(
-    mut command: Command,
+struct ProtectedObserverConfig {
     expected: Vec<(PathBuf, String)>,
-    timeout: Duration,
-    file_limit: u64,
+    deadline: Instant,
+    continue_flags: u32,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     observations: std::sync::mpsc::SyncSender<PendingObservation>,
     descriptors: Option<command_state::Descriptors>,
-) -> Result<LaunchResult, RunError> {
-    use std::os::unix::process::CommandExt;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-    let continue_flags = u32::try_from(libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE)
-        .map_err(|_| error("seccomp continue flag does not fit response flags"))?;
-    use std::os::fd::AsRawFd;
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| error("protected deadline overflow"))?;
-    if timeout.is_zero() {
-        return Err(error("protected deadline already expired"));
+}
+
+#[cfg(target_os = "linux")]
+fn evaluate_protected_notification(
+    notification: &libc::seccomp_notif,
+    expected: &[(PathBuf, String)],
+    next: usize,
+    count: u32,
+) -> (RawExec, bool) {
+    let is_exec = notification.data.nr as i64 == libc::SYS_execve || notification.data.nr as i64 == libc::SYS_execveat;
+    let mut row = if is_exec {
+        observe_exec(notification, expected.get(next).map(|(path, _)| path.as_path()))
+    } else {
+        RawExec {
+            pid: notification.pid,
+            syscall: notification.data.nr,
+            tracee_path: PathBuf::new(),
+            resolved_path: PathBuf::new(),
+            digest_blake3: String::new(),
+            allowed: false,
+            reason: String::new(),
+            is_exec: false,
+        }
+    };
+    row.allowed = if is_exec {
+        expected
+            .get(next)
+            .is_some_and(|(path, hash)| row.tracee_path == *path && row.digest_blake3 == *hash)
+    } else {
+        next < 2 || thread_clone(notification)
+    };
+    row.reason = if row.allowed {
+        "exact source-planned transition"
+    } else {
+        "unknown execution or unplanned child process"
     }
-    // RLIMIT_CPU is whole-second CPU accounting only. The monotonic wall
-    // deadline retains the exact remaining Duration, including subsecond caps.
-    let cpu_seconds = timeout.as_secs().saturating_add(u64::from(timeout.subsec_nanos() != 0));
-    // libc fork holds allocator locks until clone returns. Intercepting that
-    // clone would deadlock an observer that allocates its notification record.
-    // Prepare the filter here, then install it in the child before its exec.
-    let instructions = filter_instructions()?;
-    // NOTIF_RECV can sleep after poll readiness is cancelled. It must never run
-    // in a thread we join: a syscall-only child owns that interruptible sleep.
-    let pump = NotificationPump::start()?;
-    let socket = Arc::clone(&pump.socket);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopping = Arc::clone(&stop);
-    let observer = std::thread::spawn(move || -> Result<(usize, bool), String> {
-        let mut pump = pump;
-        let result = (|| {
-            let mut next = 0usize;
-            let mut violation = false;
-            let mut count = 0u32;
-            while !stopping.load(Ordering::Acquire) {
-                if Instant::now() >= deadline {
-                    return Err("protected observation deadline exceeded".into());
-                }
-                let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-                if !pump.receive(&mut notification)? {
-                    continue;
-                }
-                let is_exec = notification.data.nr as i64 == libc::SYS_execve
-                    || notification.data.nr as i64 == libc::SYS_execveat;
-                let mut row = if is_exec {
-                    observe_exec(&notification, expected.get(next).map(|(path, _)| path.as_path()))
-                } else {
-                    RawExec {
-                        pid: notification.pid,
-                        syscall: notification.data.nr,
-                        tracee_path: PathBuf::new(),
-                        resolved_path: PathBuf::new(),
-                        digest_blake3: String::new(),
-                        allowed: false,
-                        reason: String::new(),
-                        is_exec: false,
-                    }
-                };
-                row.allowed = if is_exec {
-                    expected
-                        .get(next)
-                        .is_some_and(|(path, hash)| row.tracee_path == *path && row.digest_blake3 == *hash)
-                } else {
-                    next < 2 || thread_clone(&notification)
-                };
-                row.reason = if row.allowed {
-                    "exact source-planned transition"
-                } else {
-                    "unknown execution or unplanned child process"
-                }
-                .into();
-                count = count.saturating_add(1);
-                if count > 524_288 {
-                    row.allowed = false;
-                    row.reason = "protected notification bound exceeded".into();
-                }
-                let (reply, decision) = std::sync::mpsc::sync_channel(1);
-                let mut pending = PendingObservation {
-                    row: row.clone(),
-                    decision: reply,
-                };
-                loop {
-                    match observations.try_send(pending) {
-                        Ok(()) => break,
-                        Err(std::sync::mpsc::TrySendError::Full(value))
-                            if !stopping.load(Ordering::Acquire) && Instant::now() < deadline =>
-                        {
-                            pending = value;
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(_) => return Err("protected observation capture unavailable".into()),
-                    }
-                }
-                loop {
-                    match decision.recv_timeout(Duration::from_millis(20)) {
-                        Ok(true) => break,
-                        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            row.allowed = false;
-                            break;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                            if !stopping.load(Ordering::Acquire) && Instant::now() < deadline => {}
-                        Err(_) => return Err("protected observation decision deadline exceeded".into()),
-                    }
-                }
-                violation |= !row.allowed;
-                if is_exec && row.allowed {
-                    next += 1;
-                }
-                let response = libc::seccomp_notif_resp {
-                    id: notification.id,
-                    val: 0,
-                    error: if row.allowed { 0 } else { -libc::EPERM },
-                    flags: if row.allowed { continue_flags } else { 0 },
-                };
-                // The pump owns the sole listener, including when the tracee is
-                // blocked in its first exec before CLOEXEC can take effect.
-                let injections = if is_exec && row.allowed && next == 2 {
-                    descriptors.as_ref().map(command_state::Descriptors::injections)
-                } else {
-                    None
-                };
-                pump.respond(&response, deadline, injections.as_ref())?;
+    .into();
+    if count > 524_288 {
+        row.allowed = false;
+        row.reason = "protected notification bound exceeded".into();
+    }
+    (row, is_exec)
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_protected_observation(row: &mut RawExec, config: &ProtectedObserverConfig) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let (reply, decision) = std::sync::mpsc::sync_channel(1);
+    let mut pending = PendingObservation {
+        row: row.clone(),
+        decision: reply,
+    };
+    loop {
+        match config.observations.try_send(pending) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::TrySendError::Full(value))
+                if !config.stopping.load(Ordering::Acquire)
+                    && crate::host_environment::monotonic_now() < config.deadline =>
+            {
+                pending = value;
+                std::thread::sleep(Duration::from_millis(2));
             }
-            Ok((next, violation))
-        })();
-        pump.finish()?;
-        result
-    });
+            Err(_) => return Err("protected observation capture unavailable".into()),
+        }
+    }
+    loop {
+        match decision.recv_timeout(Duration::from_millis(20)) {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                row.allowed = false;
+                return Ok(());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if !config.stopping.load(Ordering::Acquire)
+                    && crate::host_environment::monotonic_now() < config.deadline => {}
+            Err(_) => return Err("protected observation decision deadline exceeded".into()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_protected_observer(
+    mut pump: NotificationPump,
+    config: ProtectedObserverConfig,
+) -> Result<(usize, bool), String> {
+    use std::sync::atomic::Ordering;
+    let result = (|| {
+        let mut next = 0usize;
+        let mut has_violation = false;
+        let mut count = 0u32;
+        while !config.stopping.load(Ordering::Acquire) {
+            if crate::host_environment::monotonic_now() >= config.deadline {
+                return Err("protected observation deadline exceeded".into());
+            }
+            let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            if !pump.receive(&mut notification)? {
+                continue;
+            }
+            count = count.saturating_add(1);
+            let (mut row, is_exec) = evaluate_protected_notification(&notification, &config.expected, next, count);
+            dispatch_protected_observation(&mut row, &config)?;
+            has_violation |= !row.allowed;
+            if is_exec && row.allowed {
+                next += 1;
+            }
+            let response = libc::seccomp_notif_resp {
+                id: notification.id,
+                val: 0,
+                error: if row.allowed { 0 } else { -libc::EPERM },
+                flags: if row.allowed { config.continue_flags } else { 0 },
+            };
+            // The pump owns the sole listener, including when the tracee is
+            // blocked in its first exec before CLOEXEC can take effect.
+            let injections = if is_exec && row.allowed && next == 2 {
+                config.descriptors.as_ref().map(command_state::Descriptors::injections)
+            } else {
+                None
+            };
+            pump.respond(&response, config.deadline, injections.as_ref())?;
+        }
+        Ok((next, has_violation))
+    })();
+    pump.finish()?;
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn kill_and_reap_protected_child(child: &mut std::process::Child, reason: &str) -> String {
+    let kill_error = child.kill().err().filter(|err| err.kind() != std::io::ErrorKind::InvalidInput);
+    match reap_killed_child(child) {
+        Ok(()) => match kill_error {
+            Some(err) => format!("{reason} (kill error: {err})"),
+            None => reason.to_string(),
+        },
+        Err(error) => error.to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_protected_child(mut command: Command, deadline: Instant) -> (Option<i32>, Option<String>) {
+    let mut failure = None;
+    let mut status = None;
+    match command.spawn() {
+        Err(e) => failure = Some(format!("launch failed: {e}")),
+        Ok(mut child) => loop {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    status = exit.code();
+                    break;
+                }
+                Ok(None) if crate::host_environment::monotonic_now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    failure = Some(kill_and_reap_protected_child(&mut child, "wall-clock bound exceeded"));
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(kill_and_reap_protected_child(&mut child, &format!("wait failed: {e}")));
+                    break;
+                }
+            }
+        },
+    }
+    (status, failure)
+}
+
+#[cfg(target_os = "linux")]
+fn configure_protected_child_pre_exec(
+    command: &mut Command,
+    file_limit: u64,
+    cpu_seconds: u64,
+    instructions: Vec<libc::sock_filter>,
+    socket: std::sync::Arc<std::os::fd::OwnedFd>,
+) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     // Only allocation-free resource-limit and filter syscalls run after fork.
     unsafe {
         command.pre_exec(move || {
@@ -1626,37 +1998,51 @@ fn protected_launch(
             Ok(())
         });
     }
-    let mut failure = None;
-    let mut status = None;
-    let spawned = command.spawn();
-    match spawned {
-        Err(e) => failure = Some(format!("launch failed: {e}")),
-        Ok(mut child) => loop {
-            match child.try_wait() {
-                Ok(Some(exit)) => {
-                    status = exit.code();
-                    break;
-                }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    failure = Some(match reap_killed_child(&mut child) {
-                        Ok(()) => "wall-clock bound exceeded".into(),
-                        Err(error) => error.to_string(),
-                    });
-                    break;
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    failure = Some(match reap_killed_child(&mut child) {
-                        Ok(()) => format!("wait failed: {e}"),
-                        Err(error) => error.to_string(),
-                    });
-                    break;
-                }
-            }
-        },
+}
+
+#[cfg(target_os = "linux")]
+fn protected_launch(
+    mut command: Command,
+    expected: Vec<(PathBuf, String)>,
+    limits: (Duration, u64),
+    observations: std::sync::mpsc::SyncSender<PendingObservation>,
+    descriptors: Option<command_state::Descriptors>,
+) -> Result<LaunchResult, RunError> {
+    let (timeout, file_limit) = limits;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let continue_flags = u32::try_from(libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+        .map_err(|_| error("seccomp continue flag does not fit response flags"))?;
+    let deadline = crate::host_environment::monotonic_now()
+        .checked_add(timeout)
+        .ok_or_else(|| error("protected deadline overflow"))?;
+    if timeout.is_zero() {
+        return Err(error("protected deadline already expired"));
     }
+    // RLIMIT_CPU is whole-second CPU accounting only. The monotonic wall
+    // deadline retains the exact remaining Duration, including subsecond caps.
+    let cpu_seconds = timeout.as_secs().saturating_add(u64::from(timeout.subsec_nanos() != 0));
+    // libc fork holds allocator locks until clone returns. Intercepting that
+    // clone would deadlock an observer that allocates its notification record.
+    // Prepare the filter here, then install it in the child before its exec.
+    let instructions = filter_instructions()?;
+    // NOTIF_RECV can sleep after poll readiness is cancelled. It must never run
+    // in a thread we join: a syscall-only child owns that interruptible sleep.
+    let pump = NotificationPump::start()?;
+    let socket = Arc::clone(&pump.socket);
+    let stop = Arc::new(AtomicBool::new(false));
+    let observer_config = ProtectedObserverConfig {
+        expected,
+        deadline,
+        continue_flags,
+        stopping: Arc::clone(&stop),
+        observations,
+        descriptors,
+    };
+    let observer = std::thread::spawn(move || run_protected_observer(pump, observer_config));
+    configure_protected_child_pre_exec(&mut command, file_limit, cpu_seconds, instructions, socket);
+    let (status, failure) = wait_for_protected_child(command, deadline);
     stop.store(true, Ordering::Release);
     let observed = observer.join().map_err(|_| error("protected observer panicked"));
     let (exec_count, violation) = observed?.map_err(error)?;
@@ -1703,8 +2089,10 @@ impl NotificationPump {
             return Err(error(format!("starting protected notification pump: {}", std::io::Error::last_os_error())));
         }
         drop(child);
+        let child_pid =
+            libc::pid_t::try_from(pid).map_err(|_| error("protected notification pump pid exceeds pid_t"))?;
         Ok(Self {
-            pid: pid as libc::pid_t,
+            pid: child_pid,
             socket: std::sync::Arc::new(parent),
         })
     }
@@ -1762,7 +2150,7 @@ impl NotificationPump {
         loop {
             // Normal leaf exit may precede the pump's acknowledgment. Drain the
             // outstanding response; only the common deadline can end this wait.
-            if Instant::now() >= deadline {
+            if crate::host_environment::monotonic_now() >= deadline {
                 return Err("protected response deadline exceeded".into());
             }
             let mut poll = libc::pollfd {
@@ -1812,7 +2200,7 @@ impl NotificationPump {
         unsafe {
             libc::kill(self.pid, libc::SIGKILL);
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(2);
         loop {
             let result = unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), libc::WNOHANG) };
             if result == self.pid
@@ -1821,7 +2209,7 @@ impl NotificationPump {
                 self.pid = 0;
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            if crate::host_environment::monotonic_now() >= deadline {
                 return Err("protected notification pump did not exit before teardown deadline".into());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1845,24 +2233,65 @@ fn send_listener(socket: i32, listener: i32) -> std::io::Result<()> {
         iov_base: (&mut byte as *mut u8).cast(),
         iov_len: 1,
     };
+    let fd_size =
+        u32::try_from(std::mem::size_of::<i32>()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(fd_size) })
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let cmsg_len = usize::try_from(unsafe { libc::CMSG_LEN(fd_size) })
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     // usize storage supplies cmsghdr alignment on both supported architectures.
     let mut control = [0usize; 8];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut iovec;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+    message.msg_controllen = cmsg_space;
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize;
+        (*header).cmsg_len = cmsg_len;
         std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<i32>(), listener);
     }
     if unsafe { libc::sendmsg(socket, &message, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) } != 1 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn pump_receive_listener(socket: i32) -> i32 {
+    unsafe {
+        let mut byte = 0u8;
+        let mut iovec = libc::iovec {
+            iov_base: (&mut byte as *mut u8).cast(),
+            iov_len: 1,
+        };
+        let mut control = [0usize; 8];
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut iovec;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control);
+        if libc::syscall(libc::SYS_recvmsg, socket, &mut message, libc::MSG_CMSG_CLOEXEC) != 1 {
+            libc::_exit(121);
+        }
+        let Ok(fd_size) = u32::try_from(std::mem::size_of::<i32>()) else {
+            libc::_exit(122);
+        };
+        let Ok(expected_cmsg_len) = usize::try_from(libc::CMSG_LEN(fd_size)) else {
+            libc::_exit(122);
+        };
+        let header = libc::CMSG_FIRSTHDR(&message);
+        if header.is_null()
+            || (*header).cmsg_level != libc::SOL_SOCKET
+            || (*header).cmsg_type != libc::SCM_RIGHTS
+            || (*header).cmsg_len != expected_cmsg_len
+        {
+            libc::_exit(122);
+        }
+        std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<i32>())
+    }
 }
 
 /// Post-fork child. Never return into Rust runtime state inherited from the
@@ -1884,30 +2313,9 @@ unsafe fn notification_pump_child(parent: i32, socket: i32, parent_pid: libc::pi
         if libc::syscall(libc::SYS_close_range, socket as u32 + 1, u32::MAX, 0u32) != 0 {
             libc::_exit(127);
         }
-        let mut byte = 0u8;
-        let mut iovec = libc::iovec {
-            iov_base: (&mut byte as *mut u8).cast(),
-            iov_len: 1,
-        };
-        let mut control = [0usize; 8];
-        let mut message: libc::msghdr = std::mem::zeroed();
-        message.msg_iov = &mut iovec;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = std::mem::size_of_val(&control);
-        if libc::syscall(libc::SYS_recvmsg, socket, &mut message, libc::MSG_CMSG_CLOEXEC) != 1 {
-            libc::_exit(121);
-        }
-        let header = libc::CMSG_FIRSTHDR(&message);
-        if header.is_null()
-            || (*header).cmsg_level != libc::SOL_SOCKET
-            || (*header).cmsg_type != libc::SCM_RIGHTS
-            || (*header).cmsg_len != libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize
-        {
-            libc::_exit(122);
-        }
-        let listener = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<i32>());
-        loop {
+        let listener = pump_receive_listener(socket);
+        const PUMP_NOTIFICATIONS_MAX: u32 = 1_048_576;
+        for _ in 0..PUMP_NOTIFICATIONS_MAX {
             let mut notification: libc::seccomp_notif = std::mem::zeroed();
             if libc::syscall(libc::SYS_ioctl, listener, 0xC050_2100u64, &mut notification) != 0 {
                 let errno = *libc::__errno_location();
@@ -1935,16 +2343,19 @@ unsafe fn notification_pump_child(parent: i32, socket: i32, parent_pid: libc::pi
                 libc::_exit(126);
             }
         }
+        libc::_exit(125);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn reap_killed_child(child: &mut std::process::Child) -> Result<(), RunError> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(2);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return Ok(()),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) if crate::host_environment::monotonic_now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             Ok(None) => return Err(error("killed protected leaf did not exit before teardown deadline")),
             Err(failure) => return Err(error(format!("reaping protected leaf: {failure}"))),
         }
@@ -1960,41 +2371,50 @@ fn filter_instructions() -> Result<Vec<libc::sock_filter>, RunError> {
     } else {
         return Err(error("unsupported proof audit architecture"));
     };
+    let bpf_op = |op: u32| -> Result<u16, RunError> { u16::try_from(op).map_err(|_| error("BPF opcode exceeds u16")) };
+    let syscall_k = |nr: libc::c_long| -> Result<u32, RunError> {
+        u32::try_from(nr).map_err(|_| error("syscall number exceeds u32"))
+    };
+    let enosys = u32::try_from(libc::ENOSYS).map_err(|_| error("ENOSYS exceeds u32"))?;
+    let op_ld_w_abs = bpf_op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS)?;
+    let op_jmp_jeq_k = bpf_op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K)?;
+    let op_ret_k = bpf_op(libc::BPF_RET | libc::BPF_K)?;
     let statement = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
     let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter {
-        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+        code: op_jmp_jeq_k,
         jt,
         jf,
         k,
     };
     let mut instructions = vec![
-        statement((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 4),
+        statement(op_ld_w_abs, 4),
         jump(architecture, 1, 0),
-        statement((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_KILL_PROCESS),
-        statement((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
+        statement(op_ret_k, libc::SECCOMP_RET_KILL_PROCESS),
+        statement(op_ld_w_abs, 0),
     ];
     #[cfg(target_arch = "x86_64")]
     {
+        let op_jmp_jset_k = bpf_op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K)?;
         instructions.push(libc::sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+            code: op_jmp_jset_k,
             jt: 0,
             jf: 1,
             k: 0x4000_0000,
         });
-        instructions.push(statement((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_KILL_PROCESS));
+        instructions.push(statement(op_ret_k, libc::SECCOMP_RET_KILL_PROCESS));
     }
     // clone3 flags live in mutable tracee memory. CONTINUE cannot safely
     // authorize them; ENOSYS preserves libc's scalar-clone thread fallback.
-    instructions.push(jump(libc::SYS_clone3 as u32, 0, 1));
-    instructions.push(statement((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    instructions.push(jump(syscall_k(libc::SYS_clone3)?, 0, 1));
+    instructions.push(statement(op_ret_k, libc::SECCOMP_RET_ERRNO | enosys));
     let mut syscalls = vec![libc::SYS_execve, libc::SYS_execveat, libc::SYS_clone];
     #[cfg(target_arch = "x86_64")]
     syscalls.extend([libc::SYS_fork, libc::SYS_vfork]);
     for syscall in syscalls {
-        instructions.push(jump(syscall as u32, 0, 1));
-        instructions.push(statement((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_USER_NOTIF));
+        instructions.push(jump(syscall_k(syscall)?, 0, 1));
+        instructions.push(statement(op_ret_k, libc::SECCOMP_RET_USER_NOTIF));
     }
-    instructions.push(statement((libc::BPF_RET | libc::BPF_K) as u16, libc::SECCOMP_RET_ALLOW));
+    instructions.push(statement(op_ret_k, libc::SECCOMP_RET_ALLOW));
     Ok(instructions)
 }
 
@@ -2019,7 +2439,7 @@ fn install_filter(instructions: &[libc::sock_filter]) -> std::io::Result<i32> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(fd as i32)
+    i32::try_from(fd).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 #[cfg(target_os = "linux")]
 fn observe_exec(notification: &libc::seccomp_notif, expected_path: Option<&Path>) -> RawExec {
@@ -2028,7 +2448,7 @@ fn observe_exec(notification: &libc::seccomp_notif, expected_path: Option<&Path>
     } else {
         notification.data.args[1]
     };
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(4096);
     let mut failure = None;
     for offset in 0..4096u64 {
         let mut byte = 0u8;

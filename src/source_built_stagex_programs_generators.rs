@@ -4,6 +4,10 @@ use super::TransitionBuilder;
 use super::bounded;
 use super::error;
 use super::input;
+use super::late::CommandSpec;
+use super::late::CompileSpec;
+use super::late::ObservationSpec;
+use super::late::TransformSpec;
 use super::late::command;
 use super::late::compile;
 use super::late::emit;
@@ -12,6 +16,7 @@ use super::late::observation;
 use super::late::overlay;
 use super::late::transform;
 use super::literal;
+use super::middle::ReplaceSpec;
 use super::output;
 use crate::errors::RunError;
 use crate::source_built_program_authoring::AuthoringRequest;
@@ -31,68 +36,94 @@ pub(super) fn extend(b: &mut TransitionBuilder, _: &AuthoringRequest<'_>) -> Res
     flex(b)
 }
 
+pub(super) struct GeneratorSpec<'a> {
+    pub(super) tool: &'a str,
+    pub(super) id: &'a str,
+    pub(super) grammar: ArtifactRef,
+    pub(super) grammar_path: &'a str,
+    pub(super) args: &'a [&'a str],
+}
+
+struct FreshCommandSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    executable: ArtifactRef,
+    inputs: BTreeMap<String, ArtifactRef>,
+    arguments: Vec<RecipeWord>,
+    environment: BTreeMap<String, RecipeWord>,
+    stdin: Option<&'a str>,
+    code: i32,
+}
+
+struct RejectionSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    result: &'a BTreeMap<String, ArtifactRef>,
+    name: &'a str,
+    is_absent: bool,
+}
+
 fn editor(b: &mut TransitionBuilder, tool: &str) -> Result<ArtifactRef, RunError> {
     if let Some(program) = b.artifacts.get("parser-source-editor") {
         return Ok(program.clone());
     }
     let source = b.authored("helpers/stagex-parser-source-editor.c", EDITOR_C.into())?;
-    let object = compile(b, tool, "parser-source-editor-compile", source, "", &[], &[])?;
+    let object = compile(b, CompileSpec {
+        tool,
+        id: "parser-source-editor-compile",
+        source,
+        path: "",
+        includes: &[],
+        flags: &[],
+    })?;
     let program = link(b, tool, "parser-source-editor-link", vec![object])?;
     b.artifacts.insert("parser-source-editor".into(), program.clone());
     Ok(program)
 }
 
-fn edit_source(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    source: ArtifactRef,
-    path: &str,
-    operation: &str,
-    parameters: &[&str],
-) -> Result<ArtifactRef, RunError> {
-    let executable = editor(b, tool)?;
-    let mut args = vec![literal(operation), input("source", path), output("text", "")];
-    args.extend(parameters.iter().map(|p| literal(p)));
-    let result = command(
-        b,
-        tool,
-        id,
+fn edit_source(b: &mut TransitionBuilder, spec: TransformSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let executable = editor(b, spec.tool)?;
+    let mut args = Vec::with_capacity(spec.parameters.len() + 3);
+    args.extend([literal(spec.operation), input("source", spec.path), output("text", "")]);
+    args.extend(spec.parameters.iter().map(|p| literal(p)));
+    let result = command(b, CommandSpec {
+        tool: spec.tool,
+        id: spec.id,
         executable,
-        BTreeMap::from([("source".into(), source)]),
-        args,
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        inputs: BTreeMap::from([("source".into(), spec.source)]),
+        arguments: args,
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(result["text"].clone())
 }
 
-fn replace(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    source: ArtifactRef,
-    path: &str,
-    old: &str,
-    new: &str,
-) -> Result<ArtifactRef, RunError> {
-    transform(b, tool, id, source, path, "replace", &[old, new, "1"])
+fn replace(b: &mut TransitionBuilder, spec: ReplaceSpec<'_>) -> Result<ArtifactRef, RunError> {
+    transform(b, TransformSpec {
+        tool: spec.tool,
+        id: spec.id,
+        source: spec.source,
+        path: spec.path,
+        operation: "replace",
+        parameters: &[spec.old, spec.new, "1"],
+    })
 }
 
 fn fresh_command(
     b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    executable: ArtifactRef,
-    inputs: BTreeMap<String, ArtifactRef>,
-    arguments: Vec<RecipeWord>,
-    environment: BTreeMap<String, RecipeWord>,
-    stdin: Option<&str>,
-    code: i32,
+    spec: FreshCommandSpec<'_>,
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
-    let result =
-        command(b, tool, id, executable, inputs, arguments, &[("generated", ArtifactKind::Tree)], stdin, code)?;
+    let result = command(b, CommandSpec {
+        tool: spec.tool,
+        id: spec.id,
+        executable: spec.executable,
+        inputs: spec.inputs,
+        arguments: spec.arguments,
+        outputs: &[("generated", ArtifactKind::Tree)],
+        stdin: spec.stdin,
+        exit_code: spec.code,
+    })?;
     let step = b.recipe.steps.last_mut().ok_or_else(|| error("missing parser phase"))?;
     if let RecipeOperation::Exec {
         cwd_output,
@@ -101,7 +132,7 @@ fn fresh_command(
     } = &mut step.operation
     {
         *cwd_output = Some("generated".into());
-        env.extend(environment);
+        env.extend(spec.environment);
     }
     Ok(result)
 }
@@ -151,36 +182,61 @@ fn m4_ready_config(
     config: ArtifactRef,
 ) -> Result<ArtifactRef, RunError> {
     let m4 = b.artifact("m4-1.4.7")?;
-    let ready = command(
-        b,
+    let ready = command(b, CommandSpec {
         tool,
-        &format!("{id}-m4-readiness"),
-        m4,
-        BTreeMap::new(),
-        vec![literal("--version")],
-        &[],
-        None,
-        0,
-    )?;
+        id: &format!("{id}-m4-readiness"),
+        executable: m4,
+        inputs: BTreeMap::new(),
+        arguments: vec![literal("--version")],
+        outputs: &[],
+        stdin: None,
+        exit_code: 0,
+    })?;
     let helper = editor(b, tool)?;
-    let gated = command(
-        b,
+    let gated = command(b, CommandSpec {
         tool,
-        &format!("{id}-m4-config-gate"),
-        helper,
-        BTreeMap::from([("config".into(), config), ("version".into(), ready["stdout"].clone())]),
-        vec![
+        id: &format!("{id}-m4-config-gate"),
+        executable: helper,
+        inputs: BTreeMap::from([("config".into(), config), ("version".into(), ready["stdout"].clone())]),
+        arguments: vec![
             literal("readiness"),
             input("config", ""),
             output("text", ""),
             input("version", ""),
             literal("GNU M4 1.4.7"),
         ],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(gated["text"].clone())
+}
+
+fn readiness_artifact_kind(b: &TransitionBuilder, reference: &ArtifactRef) -> Option<ArtifactKind> {
+    match reference {
+        ArtifactRef::Produced { action_id, output_id } => b
+            .recipe
+            .steps
+            .iter()
+            .find(|step| action_id == &format!("{}/{}", b.recipe.stage_id, step.id))
+            .and_then(|step| step.outputs.get(output_id))
+            .map(|output| output.kind),
+        ArtifactRef::Source { .. } | ArtifactRef::ManifestSource { .. } => None,
+    }
+}
+
+fn readiness_format(name: &str, kind: Option<ArtifactKind>) -> &'static str {
+    match kind {
+        Some(ArtifactKind::Executable) => "elf",
+        Some(ArtifactKind::Object) => "object",
+        Some(ArtifactKind::Archive) => "archive",
+        Some(ArtifactKind::Tree) => "tree",
+        Some(ArtifactKind::Text) if matches!(name, "tcc-musl-v2-positive-execution" | "grep-quiet-observation") => {
+            "empty"
+        }
+        Some(ArtifactKind::Text) => "text",
+        None => "source",
+    }
 }
 
 /// Validate concrete original inventory/graph prerequisites before releasing
@@ -196,103 +252,119 @@ pub(super) fn readiness(
     let mut predecessors = b.original_inputs(tool)?;
     predecessors.extend(b.predecessors(tool)?);
     let mut inputs = BTreeMap::from([("source".into(), source)]);
-    let mut arguments = vec![literal("gate"), input("source", path), output("text", "")];
+    let mut arguments = Vec::with_capacity(predecessors.len() * 2 + 3);
+    arguments.extend([literal("gate"), input("source", path), output("text", "")]);
     for (index, (name, mut reference)) in predecessors.into_iter().enumerate() {
-        let kind = match &reference {
-            ArtifactRef::Produced { action_id, output_id } => b
-                .recipe
-                .steps
-                .iter()
-                .find(|step| action_id == &format!("{}/{}", b.recipe.stage_id, step.id))
-                .and_then(|step| step.outputs.get(output_id))
-                .map(|output| output.kind),
-            _ => None,
-        };
+        let kind = readiness_artifact_kind(b, &reference);
         if kind == Some(ArtifactKind::Text) {
             for (check, (operation, expected)) in super::late::observation_checks(&name).iter().enumerate() {
-                reference =
-                    transform(b, tool, &format!("{id}-ready-{index:03}-{check:02}"), reference, "", operation, &[
-                        *expected,
-                    ])?;
+                reference = transform(b, TransformSpec {
+                    tool,
+                    id: &format!("{id}-ready-{index:03}-{check:02}"),
+                    source: reference,
+                    path: "",
+                    operation,
+                    parameters: &[*expected],
+                })?;
             }
         }
-        let format = match kind {
-            Some(ArtifactKind::Executable) => "elf",
-            Some(ArtifactKind::Object) => "object",
-            Some(ArtifactKind::Archive) => "archive",
-            Some(ArtifactKind::Tree) => "tree",
-            Some(ArtifactKind::Text)
-                if matches!(name.as_str(), "tcc-musl-v2-positive-execution" | "grep-quiet-observation") =>
-            {
-                "empty"
-            }
-            Some(ArtifactKind::Text) => "text",
-            None => "source",
-        };
+        let format = readiness_format(&name, kind);
         let label = format!("predecessor-{index:03}");
         arguments.extend([literal(format), input(&label, "")]);
         inputs.insert(label, reference);
     }
     let helper = editor(b, tool)?;
-    let result = command(b, tool, id, helper, inputs, arguments, &[("text", ArtifactKind::Text)], None, 0)?;
+    let result = command(b, CommandSpec {
+        tool,
+        id,
+        executable: helper,
+        inputs,
+        arguments,
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(result["text"].clone())
 }
 
-fn rejection(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    result: &BTreeMap<String, ArtifactRef>,
-    name: &str,
-    absent: bool,
-) -> Result<ArtifactRef, RunError> {
-    let helper = editor(b, tool)?;
-    let checked = command(
-        b,
-        tool,
-        &format!("{id}-rejection-assert"),
-        helper,
-        BTreeMap::from([
-            ("diagnostic".into(), result["stderr"].clone()),
-            ("stdout".into(), result["stdout"].clone()),
-            ("generated".into(), result["generated"].clone()),
+fn rejection(b: &mut TransitionBuilder, spec: RejectionSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let helper = editor(b, spec.tool)?;
+    let checked = command(b, CommandSpec {
+        tool: spec.tool,
+        id: &format!("{}-rejection-assert", spec.id),
+        executable: helper,
+        inputs: BTreeMap::from([
+            ("diagnostic".into(), spec.result["stderr"].clone()),
+            ("stdout".into(), spec.result["stdout"].clone()),
+            ("generated".into(), spec.result["generated"].clone()),
         ]),
-        vec![
+        arguments: vec![
             literal("rejection"),
             input("diagnostic", ""),
             output("text", ""),
             input("stdout", ""),
-            input("generated", name),
-            literal(if absent { "absent" } else { "empty" }),
+            input("generated", spec.name),
+            literal(if spec.is_absent { "absent" } else { "empty" }),
         ],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     Ok(checked["text"].clone())
 }
 
 fn bison(b: &mut TransitionBuilder) -> Result<(), RunError> {
-    use crate::stagex_bison as policy;
     let tool = "bison-build-exec";
     let source = b.fetcher(tool, "bison-2.3-source")?;
+    let configured = bison_configure(b, tool, source.clone())?;
+    let adapted = bison_adapt_phases(b, tool, configured)?;
+    let program = bison_compile_and_link(b, tool, source, adapted)?;
+    bison_smoke(b, program)
+}
+
+fn bison_configure(b: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_bison as policy;
     let recipe = b.source("bison-2.3-recipe-source")?;
     let config = emit(b, tool, "bison-config-header", &policy::bison_config_header())?;
     let config = readiness(b, tool, "bison-original-readiness", config, "")?;
     let config = m4_ready_config(b, tool, "bison", config)?;
-    let runtime = transform(b, tool, "bison-runtime-source", recipe, "", "extract", &[
-        "      $BB cat > mantle_runtime_compat.c <<'RUNTIME_EOF'\n",
-        "\nRUNTIME_EOF\n",
-    ])?;
-    let mut hash = replace(
+    let runtime = transform(b, TransformSpec {
+        tool,
+        id: "bison-runtime-source",
+        source: recipe,
+        path: "",
+        operation: "extract",
+        parameters: &[
+            "      $BB cat > mantle_runtime_compat.c <<'RUNTIME_EOF'\n",
+            "\nRUNTIME_EOF\n",
+        ],
+    })?;
+    let hash = bison_patch_hash(b, tool, source.clone())?;
+    let configured = overlay(
         b,
         tool,
-        "bison-hash-growth-constants",
-        source.clone(),
-        "lib/hash.c",
-        "#define DEFAULT_GROWTH_THRESHOLD 0.8\n#define DEFAULT_GROWTH_FACTOR 1.414",
-        "#define MANTLE_HASH_RATIO_DENOMINATOR 1000\n#define MANTLE_HASH_GROWTH_THRESHOLD_NUMERATOR 800\n#define MANTLE_HASH_GROWTH_FACTOR_NUMERATOR 1414\n#define MANTLE_HASH_COMBINED_GROWTH_NUMERATOR 11312\n#define MANTLE_HASH_COMBINED_GROWTH_DENOMINATOR 10000\n#define DEFAULT_GROWTH_THRESHOLD ((float) 8 / (float) 10)\n#define DEFAULT_GROWTH_FACTOR ((float) 1414 / (float) 1000)",
+        "bison-configure",
+        source,
+        BTreeMap::from([
+            ("config.h".into(), config),
+            ("mantle_runtime_compat.c".into(), runtime),
+            ("lib/hash.c".into(), hash),
+        ]),
     )?;
+    b.publish(tool, "bison-configured-source", configured.clone())?;
+    Ok(configured)
+}
+
+fn bison_patch_hash(b: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_bison as policy;
+    let mut hash = replace(b, ReplaceSpec {
+        tool,
+        id: "bison-hash-growth-constants",
+        source,
+        path: "lib/hash.c",
+        old: "#define DEFAULT_GROWTH_THRESHOLD 0.8\n#define DEFAULT_GROWTH_FACTOR 1.414",
+        new: "#define MANTLE_HASH_RATIO_DENOMINATOR 1000\n#define MANTLE_HASH_GROWTH_THRESHOLD_NUMERATOR 800\n#define MANTLE_HASH_GROWTH_FACTOR_NUMERATOR 1414\n#define MANTLE_HASH_COMBINED_GROWTH_NUMERATOR 11312\n#define MANTLE_HASH_COMBINED_GROWTH_DENOMINATOR 10000\n#define DEFAULT_GROWTH_THRESHOLD ((float) 8 / (float) 10)\n#define DEFAULT_GROWTH_FACTOR ((float) 1414 / (float) 1000)",
+    })?;
     for (id, old, new) in [
         (
             "shrink",
@@ -303,50 +375,78 @@ fn bison(b: &mut TransitionBuilder) -> Result<(), RunError> {
         ("candidate", policy::INITIAL_CANDIDATE_OLD, policy::INITIAL_CANDIDATE_NEW),
         ("rehash", policy::GROWTH_REHASH_OLD, policy::GROWTH_REHASH_NEW),
     ] {
-        hash = replace(b, tool, &format!("bison-hash-{id}"), hash, "", old, new)?;
+        hash = replace(b, ReplaceSpec {
+            tool,
+            id: &format!("bison-hash-{id}"),
+            source: hash,
+            path: "",
+            old,
+            new,
+        })?;
     }
-    let configured = overlay(
-        b,
+    Ok(hash)
+}
+
+fn bison_adapt_phases(b: &mut TransitionBuilder, tool: &str, configured: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    let phase = replace(b, ReplaceSpec {
         tool,
-        "bison-configure",
-        source.clone(),
-        BTreeMap::from([
-            ("config.h".into(), config),
-            ("mantle_runtime_compat.c".into(), runtime),
-            ("lib/hash.c".into(), hash),
-        ]),
-    )?;
-    b.publish(tool, "bison-configured-source", configured.clone())?;
-    let phase = replace(
-        b,
+        id: "bison-output-transport-state",
+        source: configured.clone(),
+        path: "src/output.c",
+        old: "  FILE *in;\n  FILE *out;\n  int filter_fd[2];\n  char const *argv[6];\n  pid_t pid;",
+        new: "  FILE *out;\n  FILE *state;\n  const char *state_path = getenv (\"MANTLE_BISON_STATE\");",
+    })?;
+    let phase = edit_source(b, TransformSpec {
         tool,
-        "bison-output-transport-state",
-        configured.clone(),
-        "src/output.c",
-        "  FILE *in;\n  FILE *out;\n  int filter_fd[2];\n  char const *argv[6];\n  pid_t pid;",
-        "  FILE *out;\n  FILE *state;\n  const char *state_path = getenv (\"MANTLE_BISON_STATE\");",
-    )?;
-    let phase = edit_source(b, tool, "bison-split-output-pipe", phase, "", "region", &[
-        "  argv[0] = m4;\n",
-        "  /* Output the definitions of all the muscles.  */\n",
-        BISON_PIPE_OPEN,
-    ])?;
-    let phase = edit_source(b, tool, "bison-split-skeleton-pipe", phase, "", "region", &[
-        "  xfclose (out);\n\n  /* Read and process m4's output.  */\n",
-        "  timevar_pop (TV_M4);\n",
-        BISON_PIPE_CLOSE,
-    ])?;
+        id: "bison-split-output-pipe",
+        source: phase,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "  argv[0] = m4;\n",
+            "  /* Output the definitions of all the muscles.  */\n",
+            BISON_PIPE_OPEN,
+        ],
+    })?;
+    let phase = edit_source(b, TransformSpec {
+        tool,
+        id: "bison-split-skeleton-pipe",
+        source: phase,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "  xfclose (out);\n\n  /* Read and process m4's output.  */\n",
+            "  timevar_pop (TV_M4);\n",
+            BISON_PIPE_CLOSE,
+        ],
+    })?;
     let main_phase = format!("{GRAMMAR_TRANSPORT_C}{BISON_MAIN_PHASE}");
-    let main =
-        transform(b, tool, "bison-append-continuation", configured.clone(), "src/main.c", "append", &[&main_phase])?;
-    let adapted = overlay(
+    let main = transform(b, TransformSpec {
+        tool,
+        id: "bison-append-continuation",
+        source: configured.clone(),
+        path: "src/main.c",
+        operation: "append",
+        parameters: &[&main_phase],
+    })?;
+    overlay(
         b,
         tool,
         "bison-phase-source",
         configured,
         BTreeMap::from([("src/output.c".into(), phase), ("src/main.c".into(), main)]),
-    )?;
-    let mut objects = Vec::new();
+    )
+}
+
+fn bison_compile_and_link(
+    b: &mut TransitionBuilder,
+    tool: &str,
+    source: ArtifactRef,
+    adapted: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_bison as policy;
+    let capacity = policy::BISON_LIBRARY_SOURCES.len() + policy::BISON_PROGRAM_SOURCES.len() + 1;
+    let mut objects = Vec::with_capacity(capacity);
     for (directory, names) in [
         ("lib", policy::BISON_LIBRARY_SOURCES),
         ("src", policy::BISON_PROGRAM_SOURCES),
@@ -357,95 +457,136 @@ fn bison(b: &mut TransitionBuilder) -> Result<(), RunError> {
             } else {
                 &["-DHAVE_CONFIG_H"]
             };
-            let object = compile(
-                b,
+            let object = compile(b, CompileSpec {
                 tool,
-                &format!("bison-{directory}-{name}-compile"),
-                adapted.clone(),
-                &format!("{directory}/{name}.c"),
-                &["", "lib", "src"],
+                id: &format!("bison-{directory}-{name}-compile"),
+                source: adapted.clone(),
+                path: &format!("{directory}/{name}.c"),
+                includes: &["", "lib", "src"],
                 flags,
-            )?;
+            })?;
             objects.push(object);
         }
     }
-    let runtime = compile(b, tool, "bison-runtime-compile", adapted, "mantle_runtime_compat.c", &["", "lib"], &[])?;
+    let runtime = compile(b, CompileSpec {
+        tool,
+        id: "bison-runtime-compile",
+        source: adapted,
+        path: "mantle_runtime_compat.c",
+        includes: &["", "lib"],
+        flags: &[],
+    })?;
     objects.push(runtime);
     let program = link(b, tool, "bison-link", objects)?;
     b.publish(tool, "bison-2.3", program.clone())?;
     b.artifacts.insert("phase-tool:bison-2.3".into(), program.clone());
     let helper = super::late::helper(b, tool)?;
-    let data = command(
-        b,
+    let data = command(b, CommandSpec {
         tool,
-        "bison-install-runtime-data",
-        helper,
-        BTreeMap::from([("source".into(), source)]),
-        vec![literal("overlay"), input("source", "data"), output("tree", "")],
-        &[("tree", ArtifactKind::Tree)],
-        None,
-        0,
-    )?;
-    let data = data["tree"].clone();
-    b.publish(tool, "bison-2.3-runtime-data", data)?;
+        id: "bison-install-runtime-data",
+        executable: helper,
+        inputs: BTreeMap::from([("source".into(), source)]),
+        arguments: vec![literal("overlay"), input("source", "data"), output("tree", "")],
+        outputs: &[("tree", ArtifactKind::Tree)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    b.publish(tool, "bison-2.3-runtime-data", data["tree"].clone())?;
+    Ok(program)
+}
+
+fn bison_smoke(b: &mut TransitionBuilder, program: ArtifactRef) -> Result<(), RunError> {
     let smoke = "bison-smoke-exec";
-    observation(b, smoke, "bison-version", program.clone(), &["--version"], "", 0, Some("bison-version-observation"))?;
+    observation(b, ObservationSpec {
+        tool: smoke,
+        id: "bison-version",
+        executable: program,
+        args: &["--version"],
+        stdin_text: "",
+        code: 0,
+        published: Some("bison-version-observation"),
+    })?;
+    bison_smoke_positive(b, smoke)?;
+    let negative = emit(b, smoke, "bison-negative-grammar", "%token WORD\n%%\ninput WORD ;\n%%\n")?;
+    let result = bison_prepare(
+        b,
+        GeneratorSpec {
+            tool: smoke,
+            id: "bison-negative",
+            grammar: negative,
+            grammar_path: "",
+            args: &["-o", "negative.c"],
+        },
+        1,
+    )?;
+    let diagnostic = rejection(b, RejectionSpec {
+        tool: smoke,
+        id: "bison-negative",
+        result: &result,
+        name: "negative.c",
+        is_absent: true,
+    })?;
+    b.publish(smoke, "bison-negative-observation", diagnostic)
+}
+
+fn bison_smoke_positive(b: &mut TransitionBuilder, smoke: &str) -> Result<(), RunError> {
     let positive = emit(b, smoke, "bison-positive-grammar", "%token WORD\n%%\ninput: WORD ;\n%%\n")?;
     let positive = readiness(b, smoke, "bison-smoke-original-readiness", positive, "")?;
-    let generated = bison_generate(b, smoke, "bison-positive", positive, "", &["-d", "-o", "positive.c"])?;
+    let generated = bison_generate(b, GeneratorSpec {
+        tool: smoke,
+        id: "bison-positive",
+        grammar: positive,
+        grammar_path: "",
+        args: &["-d", "-o", "positive.c"],
+    })?;
     for (name, published) in [
         ("positive.c", "bison-positive-parser-source"),
         ("positive.h", "bison-positive-parser-header"),
     ] {
-        let text = transform(
-            b,
-            smoke,
-            &format!("bison-positive-project-{}", name.replace('.', "-")),
-            generated.clone(),
-            name,
-            "nonempty",
-            &[],
-        )?;
+        let text = transform(b, TransformSpec {
+            tool: smoke,
+            id: &format!("bison-positive-project-{}", name.replace('.', "-")),
+            source: generated.clone(),
+            path: name,
+            operation: "nonempty",
+            parameters: &[],
+        })?;
         b.publish(smoke, published, text)?;
     }
-    let negative = emit(b, smoke, "bison-negative-grammar", "%token WORD\n%%\ninput WORD ;\n%%\n")?;
-    let result = bison_prepare(b, smoke, "bison-negative", negative, "", &["-o", "negative.c"], 1)?;
-    let diagnostic = rejection(b, smoke, "bison-negative", &result, "negative.c", true)?;
-    b.publish(smoke, "bison-negative-observation", diagnostic)
+    Ok(())
 }
 
 fn bison_prepare(
     b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    grammar: ArtifactRef,
-    path: &str,
-    args: &[&str],
+    spec: GeneratorSpec<'_>,
     code: i32,
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
     let program = b.artifact("bison-2.3")?;
     let data = b.artifact("bison-2.3-runtime-data")?;
     let m4 = b.artifact("m4-1.4.7")?;
-    let mut arguments: Vec<_> = args.iter().map(|s| literal(s)).collect();
-    arguments.push(input("grammar", path));
-    let name = grammar_filename(path, args, "y");
+    let mut arguments: Vec<_> = spec.args.iter().map(|s| literal(s)).collect();
+    arguments.push(input("grammar", spec.grammar_path));
+    let name = grammar_filename(spec.grammar_path, spec.args, "y");
     let bison_data = format!("{}/stagex-bison-2.3-runtime-data", b.logical_store_prefix);
-    let result = fresh_command(
-        b,
-        tool,
-        &format!("{id}-prepare"),
-        program,
-        BTreeMap::from([("grammar".into(), grammar), ("data".into(), data), ("m4".into(), m4)]),
+    let result = fresh_command(b, FreshCommandSpec {
+        tool: spec.tool,
+        id: &format!("{}-prepare", spec.id),
+        executable: program,
+        inputs: BTreeMap::from([
+            ("grammar".into(), spec.grammar),
+            ("data".into(), data),
+            ("m4".into(), m4),
+        ]),
         arguments,
-        BTreeMap::from([
+        environment: BTreeMap::from([
             ("BISON_PKGDATADIR".into(), literal(bison_data.as_str())),
             ("M4".into(), input("m4", "")),
             ("MANTLE_GRAMMAR_NAME".into(), literal(&name)),
             ("MANTLE_BISON_STATE".into(), output("generated", "state")),
         ]),
-        None,
+        stdin: None,
         code,
-    )?;
+    })?;
     if let Some(step) = b.recipe.steps.last_mut()
         && let RecipeOperation::Exec { runtime_mounts, .. } = &mut step.operation
     {
@@ -457,168 +598,92 @@ fn bison_prepare(
 /// Serialize original muscles, expand the selected original skeleton with the
 /// immutable M4 producer, then run the original skeleton scanner in a fresh tree.
 /// `args` excludes the grammar operand and names outputs relative to that tree.
-pub(super) fn bison_generate(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    grammar: ArtifactRef,
-    grammar_path: &str,
-    args: &[&str],
-) -> Result<ArtifactRef, RunError> {
-    let prepared = bison_prepare(b, tool, id, grammar, grammar_path, args, 0)?;
+pub(super) fn bison_generate(b: &mut TransitionBuilder, spec: GeneratorSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let tool = spec.tool;
+    let id = spec.id;
+    let prepared = bison_prepare(b, spec, 0)?;
     let bison_data = format!("{}/stagex-bison-2.3-runtime-data", b.logical_store_prefix);
     let m4 = b.artifact("m4-1.4.7")?;
     let data = b.artifact("bison-2.3-runtime-data")?;
-    let expanded = command(
-        b,
+    let expanded = command(b, CommandSpec {
         tool,
-        &format!("{id}-m4"),
-        m4,
-        BTreeMap::from([("data".into(), data), ("muscles".into(), prepared["stdout"].clone())]),
-        vec![input("data", "m4sugar/m4sugar.m4"), literal("-")],
-        &[],
-        Some("muscles"),
-        0,
-    )?;
+        id: &format!("{id}-m4"),
+        executable: m4,
+        inputs: BTreeMap::from([("data".into(), data), ("muscles".into(), prepared["stdout"].clone())]),
+        arguments: vec![input("data", "m4sugar/m4sugar.m4"), literal("-")],
+        outputs: &[],
+        stdin: Some("muscles"),
+        exit_code: 0,
+    })?;
     if let Some(step) = b.recipe.steps.last_mut()
         && let RecipeOperation::Exec { runtime_mounts, .. } = &mut step.operation
     {
         runtime_mounts.insert(bison_data, "data".into());
     }
     let program = b.artifact("bison-2.3")?;
-    let resumed = fresh_command(
-        b,
+    let resumed = fresh_command(b, FreshCommandSpec {
         tool,
-        &format!("{id}-resume"),
-        program,
-        BTreeMap::from([
+        id: &format!("{id}-resume"),
+        executable: program,
+        inputs: BTreeMap::from([
             ("prepared".into(), prepared["generated"].clone()),
             ("expanded".into(), expanded["stdout"].clone()),
         ]),
-        vec![literal("--mantle-resume"), input("prepared", "state")],
-        BTreeMap::new(),
-        Some("expanded"),
-        0,
-    )?;
-    transform(b, tool, &format!("{id}-terminal-stdout-assert"), resumed["stdout"].clone(), "", "equal", &[""])?;
+        arguments: vec![literal("--mantle-resume"), input("prepared", "state")],
+        environment: BTreeMap::new(),
+        stdin: Some("expanded"),
+        code: 0,
+    })?;
+    transform(b, TransformSpec {
+        tool,
+        id: &format!("{id}-terminal-stdout-assert"),
+        source: resumed["stdout"].clone(),
+        path: "",
+        operation: "equal",
+        parameters: &[""],
+    })?;
     Ok(resumed["generated"].clone())
 }
 
 fn flex(b: &mut TransitionBuilder) -> Result<(), RunError> {
-    use crate::stagex_flex as policy;
     let tool = "flex-build-exec";
     let source = b.fetcher(tool, "flex-2.6.4-source")?;
+    let (configured, filter, main) = flex_configure(b, tool, source)?;
+    let adapted = flex_adapt_phases(b, tool, configured, filter, main)?;
+    let program = flex_compile_and_link(b, tool, adapted.clone())?;
+    let consumer = flex_build_libfl(b, tool, adapted)?;
+    flex_smoke(b, program, consumer)
+}
+
+fn flex_configure(
+    b: &mut TransitionBuilder,
+    tool: &str,
+    source: ArtifactRef,
+) -> Result<(ArtifactRef, ArtifactRef, ArtifactRef), RunError> {
+    use crate::stagex_flex as policy;
     let recipe = b.source("flex-2.6.4-recipe-source")?;
     let config = emit(b, tool, "flex-config-header", &policy::flex_config_header())?;
     let config = readiness(b, tool, "flex-original-readiness", config, "")?;
     let config = m4_ready_config(b, tool, "flex", config)?;
-    let runtime = transform(b, tool, "flex-runtime-source", recipe, "", "extract", &[
-        "      $BB cat > /tmp/flex-compat.c <<'COMPAT'\n",
-        "\nCOMPAT\n",
-    ])?;
-    let filter = edit_source(b, tool, "flex-external-filter-policy", source.clone(), "src/filter.c", "function", &[
-        "struct filter *filter_create_ext (struct filter *chain, const char *cmd,",
-        policy::FILTER_CREATE_EXT_NEW,
-    ])?;
-    let filter = edit_source(b, tool, "flex-linedir-policy", filter, "", "region", &[
-        "int filter_fix_linedirs (struct filter *chain)\n",
-        "/* vim:set expandtab cindent tabstop=4 softtabstop=4 shiftwidth=4 textwidth=0: */\n",
-        policy::FILTER_FIX_LINEDIRS_NEW,
-    ])?;
-    let mut filter = replace(
-        b,
+    let runtime = transform(b, TransformSpec {
         tool,
-        "flex-header-fopen-policy",
-        filter,
-        "",
-        "if (freopen ((char *) chain->extra, \"w\", stdout) == NULL)",
-        "fclose(stdout); if ((stdout = fopen ((char *) chain->extra, \"w\")) == NULL)",
-    )?;
-    filter = replace(
-        b,
+        id: "flex-runtime-source",
+        source: recipe,
+        path: "",
+        operation: "extract",
+        parameters: &["      $BB cat > /tmp/flex-compat.c <<'COMPAT'\n", "\nCOMPAT\n"],
+    })?;
+    let filter = flex_patch_filter(b, tool, source.clone())?;
+    let misc = flex_patch_misc(b, tool, source.clone())?;
+    let main = flex_patch_main(b, tool, source.clone())?;
+    let buf = replace(b, ReplaceSpec {
         tool,
-        "flex-header-diagnostic-policy",
-        filter,
-        "",
-        "flexfatal (_(\"freopen(headerfilename) failed\"));",
-        "flexfatal (_(\"fopen(headerfilename) failed\"));",
-    )?;
-    filter = replace(
-        b,
-        tool,
-        "flex-declared-exec-policy",
-        filter,
-        "",
-        "execvp (chain->argv[0],",
-        "flex_exec_declared (chain->argv[0],",
-    )?;
-    let mut misc = edit_source(b, tool, "flex-error-policy", source.clone(), "src/misc.c", "function", &[
-        "void lerr (const char *msg, ...)",
-        policy::LERR_NEW,
-    ])?;
-    for (id, signature, replacement) in [
-        ("fatal", "void lerr_fatal (const char *msg, ...)", policy::LERR_FATAL_NEW),
-        ("allocate", "void   *allocate_array (int size, size_t element_size)", policy::ALLOCATE_ARRAY_NEW),
-        (
-            "reallocate",
-            "void   *reallocate_array (void *array, int size, size_t element_size)",
-            policy::REALLOCATE_ARRAY_NEW,
-        ),
-    ] {
-        misc = edit_source(b, tool, &format!("flex-{id}-policy"), misc, "", "function", &[signature, replacement])?;
-    }
-    misc = replace(
-        b,
-        tool,
-        "flex-decimal-policy",
-        misc,
-        "",
-        "(void) sscanf (array, \"%d\", &val);",
-        "val = flex_parse_decimal(array);",
-    )?;
-    let mut main = replace(
-        b,
-        tool,
-        "flex-main-wrapper-policy",
-        source.clone(),
-        "src/main.c",
-        "int main (int argc, char *argv[])\n{",
-        policy::FLEX_MAIN_WRAPPER_NEW,
-    )?;
-    for (id, old, new) in [
-        ("decimal", "(size_t)(1 + ceil (log10(i))) + 2", "FLEX_DECIMAL_RENDER_CAPACITY"),
-        (
-            "stdout",
-            "prev_stdout = freopen (outfilename, \"w+\", stdout);",
-            "fclose(stdout); prev_stdout = stdout = fopen (outfilename, \"w+\");",
-        ),
-        (
-            "allocation",
-            "action_array = allocate_character_array (action_size);",
-            "action_array = (char *)malloc((size_t)action_size); if (action_array == NULL) flexfatal(\"action allocation failed\");",
-        ),
-    ] {
-        main = replace(b, tool, &format!("flex-main-{id}-policy"), main, "", old, new)?;
-    }
-    main = edit_source(b, tool, "flex-initialization-policy", main, "", "region", &[
-        "\tprintstats = syntaxerror = trace = spprdflt = false;\n",
-        "\ttablesfilename = tablesname = NULL;\n",
-        policy::FLEX_GLOBAL_INITIALIZATION_NEW,
-    ])?;
-    main = edit_source(b, tool, "flex-version-policy", main, "", "region", &[
-        "\t\tcase OPT_VERSION:\n",
-        "\t\t\tFLEX_EXIT (0);\n",
-        policy::FLEX_VERSION_CASE_NEW,
-    ])?;
-    let buf = replace(
-        b,
-        tool,
-        "flex-buffer-decimal-policy",
-        source.clone(),
-        "src/buf.c",
-        "(size_t) (1 + ceil (log10 (abs (lineno))))",
-        "FLEX_DECIMAL_RENDER_CAPACITY",
-    )?;
+        id: "flex-buffer-decimal-policy",
+        source: source.clone(),
+        path: "src/buf.c",
+        old: "(size_t) (1 + ceil (log10 (abs (lineno))))",
+        new: "FLEX_DECIMAL_RENDER_CAPACITY",
+    })?;
     let configured = overlay(
         b,
         tool,
@@ -634,108 +699,334 @@ fn flex(b: &mut TransitionBuilder) -> Result<(), RunError> {
         ]),
     )?;
     b.publish(tool, "flex-configured-source", configured.clone())?;
-    filter = edit_source(b, tool, "flex-split-filter-pipe", filter, "", "function", &[
-        "bool filter_apply_chain (struct filter * chain)",
-        &flex_prepare_phase_source(),
-    ])?;
-    filter = edit_source(b, tool, "flex-sequential-tee-streams", filter, "", "region", &[
-        "\t/* Store a copy of the stdout pipe,",
-        "\t/* Now to_c is a pipe to the C branch, and to_h is a pipe to the H branch.\n\t */",
-        FLEX_TEE_STREAMS,
-    ])?;
-    filter = replace(
-        b,
+    Ok((configured, filter, main))
+}
+
+fn flex_patch_filter(b: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_flex as policy;
+    let filter = edit_source(b, TransformSpec {
         tool,
-        "flex-sequential-tee-return",
-        filter,
-        "",
-        "\twhile (wait (0) > 0) ;\n\n\tFLEX_EXIT (0);\n\treturn 0;",
-        "\treturn 0;",
-    )?;
-    filter = replace(b, tool, "flex-remove-pipe-descriptor", filter, "", "\tint     to_cfd = -1;\n", "")?;
-    main = replace(
-        b,
+        id: "flex-external-filter-policy",
+        source,
+        path: "src/filter.c",
+        operation: "function",
+        parameters: &[
+            "struct filter *filter_create_ext (struct filter *chain, const char *cmd,",
+            policy::FILTER_CREATE_EXT_NEW,
+        ],
+    })?;
+    let mut filter = edit_source(b, TransformSpec {
         tool,
-        "flex-remove-child-status",
-        main,
-        "",
-        "int     i, exit_status, child_status;",
-        "int     i, exit_status;",
-    )?;
-    main = edit_source(b, tool, "flex-remove-child-reaping", main, "", "region", &[
-        "        while (wait(&child_status) > 0){\n",
-        "        return exit_status - 1;\n",
-        "        return exit_status - 1;\n",
-    ])?;
+        id: "flex-linedir-policy",
+        source: filter,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "int filter_fix_linedirs (struct filter *chain)\n",
+            "/* vim:set expandtab cindent tabstop=4 softtabstop=4 shiftwidth=4 textwidth=0: */\n",
+            policy::FILTER_FIX_LINEDIRS_NEW,
+        ],
+    })?;
+    for (id, old, new) in [
+        (
+            "flex-header-fopen-policy",
+            "if (freopen ((char *) chain->extra, \"w\", stdout) == NULL)",
+            "fclose(stdout); if ((stdout = fopen ((char *) chain->extra, \"w\")) == NULL)",
+        ),
+        (
+            "flex-header-diagnostic-policy",
+            "flexfatal (_(\"freopen(headerfilename) failed\"));",
+            "flexfatal (_(\"fopen(headerfilename) failed\"));",
+        ),
+        ("flex-declared-exec-policy", "execvp (chain->argv[0],", "flex_exec_declared (chain->argv[0],"),
+    ] {
+        filter = replace(b, ReplaceSpec {
+            tool,
+            id,
+            source: filter,
+            path: "",
+            old,
+            new,
+        })?;
+    }
+    Ok(filter)
+}
+
+fn flex_patch_misc(b: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_flex as policy;
+    let mut misc = edit_source(b, TransformSpec {
+        tool,
+        id: "flex-error-policy",
+        source,
+        path: "src/misc.c",
+        operation: "function",
+        parameters: &["void lerr (const char *msg, ...)", policy::LERR_NEW],
+    })?;
+    for (id, signature, replacement) in [
+        ("fatal", "void lerr_fatal (const char *msg, ...)", policy::LERR_FATAL_NEW),
+        ("allocate", "void   *allocate_array (int size, size_t element_size)", policy::ALLOCATE_ARRAY_NEW),
+        (
+            "reallocate",
+            "void   *reallocate_array (void *array, int size, size_t element_size)",
+            policy::REALLOCATE_ARRAY_NEW,
+        ),
+    ] {
+        misc = edit_source(b, TransformSpec {
+            tool,
+            id: &format!("flex-{id}-policy"),
+            source: misc,
+            path: "",
+            operation: "function",
+            parameters: &[signature, replacement],
+        })?;
+    }
+    replace(b, ReplaceSpec {
+        tool,
+        id: "flex-decimal-policy",
+        source: misc,
+        path: "",
+        old: "(void) sscanf (array, \"%d\", &val);",
+        new: "val = flex_parse_decimal(array);",
+    })
+}
+
+fn flex_patch_main(b: &mut TransitionBuilder, tool: &str, source: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_flex as policy;
+    let mut main = replace(b, ReplaceSpec {
+        tool,
+        id: "flex-main-wrapper-policy",
+        source,
+        path: "src/main.c",
+        old: "int main (int argc, char *argv[])\n{",
+        new: policy::FLEX_MAIN_WRAPPER_NEW,
+    })?;
+    for (id, old, new) in [
+        ("decimal", "(size_t)(1 + ceil (log10(i))) + 2", "FLEX_DECIMAL_RENDER_CAPACITY"),
+        (
+            "stdout",
+            "prev_stdout = freopen (outfilename, \"w+\", stdout);",
+            "fclose(stdout); prev_stdout = stdout = fopen (outfilename, \"w+\");",
+        ),
+        (
+            "allocation",
+            "action_array = allocate_character_array (action_size);",
+            "action_array = (char *)malloc((size_t)action_size); if (action_array == NULL) flexfatal(\"action allocation failed\");",
+        ),
+    ] {
+        main = replace(b, ReplaceSpec {
+            tool,
+            id: &format!("flex-main-{id}-policy"),
+            source: main,
+            path: "",
+            old,
+            new,
+        })?;
+    }
+    flex_patch_main_regions(b, tool, main)
+}
+
+fn flex_patch_main_regions(b: &mut TransitionBuilder, tool: &str, main: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_flex as policy;
+    let main = edit_source(b, TransformSpec {
+        tool,
+        id: "flex-initialization-policy",
+        source: main,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "\tprintstats = syntaxerror = trace = spprdflt = false;\n",
+            "\ttablesfilename = tablesname = NULL;\n",
+            policy::FLEX_GLOBAL_INITIALIZATION_NEW,
+        ],
+    })?;
+    edit_source(b, TransformSpec {
+        tool,
+        id: "flex-version-policy",
+        source: main,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "\t\tcase OPT_VERSION:\n",
+            "\t\t\tFLEX_EXIT (0);\n",
+            policy::FLEX_VERSION_CASE_NEW,
+        ],
+    })
+}
+
+fn flex_adapt_phases(
+    b: &mut TransitionBuilder,
+    tool: &str,
+    configured: ArtifactRef,
+    filter: ArtifactRef,
+    main: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let filter = flex_adapt_filter_phase(b, tool, filter)?;
+    let main = replace(b, ReplaceSpec {
+        tool,
+        id: "flex-remove-child-status",
+        source: main,
+        path: "",
+        old: "int     i, exit_status, child_status;",
+        new: "int     i, exit_status;",
+    })?;
+    let main = edit_source(b, TransformSpec {
+        tool,
+        id: "flex-remove-child-reaping",
+        source: main,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "        while (wait(&child_status) > 0){\n",
+            "        return exit_status - 1;\n",
+            "        return exit_status - 1;\n",
+        ],
+    })?;
     let main_phase = flex_native_main_source();
-    main = transform(b, tool, "flex-append-continuation", main, "", "append", &[&main_phase])?;
-    let adapted = overlay(
+    let main = transform(b, TransformSpec {
+        tool,
+        id: "flex-append-continuation",
+        source: main,
+        path: "",
+        operation: "append",
+        parameters: &[&main_phase],
+    })?;
+    overlay(
         b,
         tool,
         "flex-phase-source",
         configured,
         BTreeMap::from([("src/filter.c".into(), filter), ("src/main.c".into(), main)]),
-    )?;
-    let mut objects = Vec::new();
+    )
+}
+
+fn flex_adapt_filter_phase(
+    b: &mut TransitionBuilder,
+    tool: &str,
+    filter: ArtifactRef,
+) -> Result<ArtifactRef, RunError> {
+    let filter = edit_source(b, TransformSpec {
+        tool,
+        id: "flex-split-filter-pipe",
+        source: filter,
+        path: "",
+        operation: "function",
+        parameters: &[
+            "bool filter_apply_chain (struct filter * chain)",
+            &flex_prepare_phase_source(),
+        ],
+    })?;
+    let filter = edit_source(b, TransformSpec {
+        tool,
+        id: "flex-sequential-tee-streams",
+        source: filter,
+        path: "",
+        operation: "region",
+        parameters: &[
+            "\t/* Store a copy of the stdout pipe,",
+            "\t/* Now to_c is a pipe to the C branch, and to_h is a pipe to the H branch.\n\t */",
+            FLEX_TEE_STREAMS,
+        ],
+    })?;
+    let filter = replace(b, ReplaceSpec {
+        tool,
+        id: "flex-sequential-tee-return",
+        source: filter,
+        path: "",
+        old: "\twhile (wait (0) > 0) ;\n\n\tFLEX_EXIT (0);\n\treturn 0;",
+        new: "\treturn 0;",
+    })?;
+    replace(b, ReplaceSpec {
+        tool,
+        id: "flex-remove-pipe-descriptor",
+        source: filter,
+        path: "",
+        old: "\tint     to_cfd = -1;\n",
+        new: "",
+    })
+}
+
+fn flex_compile_and_link(b: &mut TransitionBuilder, tool: &str, adapted: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    use crate::stagex_flex as policy;
+    let mut objects = Vec::with_capacity(policy::FLEX_PROGRAM_SOURCES.len() + 1);
     for name in policy::FLEX_PROGRAM_SOURCES {
         let flags: &[&str] = if *name == "main" {
             &["-DHAVE_CONFIG_H", "-Dmain=mantle_flex_original_main"]
         } else {
             &["-DHAVE_CONFIG_H"]
         };
-        let object = compile(
-            b,
+        let object = compile(b, CompileSpec {
             tool,
-            &format!("flex-{name}-compile"),
-            adapted.clone(),
-            &format!("src/{name}.c"),
-            &["", "src"],
+            id: &format!("flex-{name}-compile"),
+            source: adapted.clone(),
+            path: &format!("src/{name}.c"),
+            includes: &["", "src"],
             flags,
-        )?;
+        })?;
         objects.push(object);
     }
-    let runtime = compile(b, tool, "flex-runtime-compile", adapted.clone(), "mantle_flex_compat.c", &["", "src"], &[
-        "-DHAVE_CONFIG_H",
-    ])?;
+    let runtime = compile(b, CompileSpec {
+        tool,
+        id: "flex-runtime-compile",
+        source: adapted,
+        path: "mantle_flex_compat.c",
+        includes: &["", "src"],
+        flags: &["-DHAVE_CONFIG_H"],
+    })?;
     objects.push(runtime);
     let program = link(b, tool, "flex-link", objects)?;
     let helper = editor(b, tool)?;
     let runtime_bytes: String = policy::FLEX_RUNTIME_SECTION_BYTES.iter().map(|byte| format!("{byte:02x}")).collect();
-    let canonical = command(
-        b,
+    let canonical = command(b, CommandSpec {
         tool,
-        "flex-canonical-runtime-section",
-        helper,
-        BTreeMap::from([("program".into(), program)]),
-        vec![
+        id: "flex-canonical-runtime-section",
+        executable: helper,
+        inputs: BTreeMap::from([("program".into(), program)]),
+        arguments: vec![
             literal("flex-elf"),
             input("program", ""),
             output("program", ""),
             literal(&runtime_bytes),
         ],
-        &[("program", ArtifactKind::Executable)],
-        None,
-        0,
-    )?;
+        outputs: &[("program", ArtifactKind::Executable)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     let program = canonical["program"].clone();
     b.publish(tool, "flex-2.6.4", program.clone())?;
     b.artifacts.insert("phase-tool:flex-2.6.4".into(), program.clone());
-    let header = transform(b, tool, "flex-install-header", adapted, "src/FlexLexer.h", "copy", &[])?;
+    Ok(program)
+}
+
+fn flex_build_libfl(b: &mut TransitionBuilder, tool: &str, adapted: ArtifactRef) -> Result<ArtifactRef, RunError> {
+    let header = transform(b, TransformSpec {
+        tool,
+        id: "flex-install-header",
+        source: adapted,
+        path: "src/FlexLexer.h",
+        operation: "copy",
+        parameters: &[],
+    })?;
     b.publish(tool, "flex-cxx-header", header)?;
     let lib_source = emit(b, tool, "flex-libfl-source", "int yywrap(void) { return 1; }\n")?;
-    let lib_object = compile(b, tool, "flex-libfl-compile", lib_source, "", &[], &[])?;
-    let helper = editor(b, tool)?;
-    let archive = command(
-        b,
+    let lib_object = compile(b, CompileSpec {
         tool,
-        "flex-libfl-archive",
-        helper,
-        BTreeMap::from([("object".into(), lib_object)]),
-        vec![literal("archive"), input("object", ""), output("archive", "")],
-        &[("archive", ArtifactKind::Archive)],
-        None,
-        0,
-    )?;
+        id: "flex-libfl-compile",
+        source: lib_source,
+        path: "",
+        includes: &[],
+        flags: &[],
+    })?;
+    let helper = editor(b, tool)?;
+    let archive = command(b, CommandSpec {
+        tool,
+        id: "flex-libfl-archive",
+        executable: helper,
+        inputs: BTreeMap::from([("object".into(), lib_object)]),
+        arguments: vec![literal("archive"), input("object", ""), output("archive", "")],
+        outputs: &[("archive", ArtifactKind::Archive)],
+        stdin: None,
+        exit_code: 0,
+    })?;
     b.publish(tool, "flex-libfl", archive["archive"].clone())?;
     let consumer_source = emit(
         b,
@@ -743,78 +1034,129 @@ fn flex(b: &mut TransitionBuilder) -> Result<(), RunError> {
         "flex-libfl-consumer-source",
         "int yywrap(void);\nint main(void) { return yywrap() == 1 ? 0 : 1; }\n",
     )?;
-    let consumer_object = compile(b, tool, "flex-libfl-consumer-compile", consumer_source, "", &[], &[])?;
+    let consumer_object = compile(b, CompileSpec {
+        tool,
+        id: "flex-libfl-consumer-compile",
+        source: consumer_source,
+        path: "",
+        includes: &[],
+        flags: &[],
+    })?;
     let consumer = link(b, tool, "flex-libfl-consumer-link", vec![consumer_object, archive["archive"].clone()])?;
     b.publish(tool, "flex-libfl-consumer", consumer.clone())?;
+    Ok(consumer)
+}
+
+fn flex_smoke(b: &mut TransitionBuilder, program: ArtifactRef, consumer: ArtifactRef) -> Result<(), RunError> {
     let smoke = "flex-smoke-exec";
-    let empty = emit(b, smoke, "flex-libfl-consumer-smoke-input", "")?;
-    let consumer_result = command(
-        b,
-        smoke,
-        "flex-libfl-consumer-smoke",
-        consumer,
-        BTreeMap::from([("stdin".into(), empty)]),
-        vec![],
-        &[],
-        Some("stdin"),
-        0,
-    )?;
-    transform(b, smoke, "flex-libfl-consumer-stdout-assert", consumer_result["stdout"].clone(), "", "equal", &[""])?;
-    observation(b, smoke, "flex-version", program.clone(), &["--version"], "", 0, Some("flex-version-observation"))?;
+    flex_smoke_consumer(b, smoke, consumer)?;
+    observation(b, ObservationSpec {
+        tool: smoke,
+        id: "flex-version",
+        executable: program,
+        args: &["--version"],
+        stdin_text: "",
+        code: 0,
+        published: Some("flex-version-observation"),
+    })?;
     let positive = emit(b, smoke, "flex-positive-scanner", "%%\nhello  ECHO;\n%%\nint yywrap(void) { return 1; }\n")?;
     let positive = readiness(b, smoke, "flex-smoke-original-readiness", positive, "")?;
-    let generated = flex_generate(b, smoke, "flex-positive", positive, "", &["-o", "positive.c"])?;
-    let scanner = transform(b, smoke, "flex-positive-project-source", generated, "positive.c", "nonempty", &[])?;
+    let generated = flex_generate(b, GeneratorSpec {
+        tool: smoke,
+        id: "flex-positive",
+        grammar: positive,
+        grammar_path: "",
+        args: &["-o", "positive.c"],
+    })?;
+    let scanner = transform(b, TransformSpec {
+        tool: smoke,
+        id: "flex-positive-project-source",
+        source: generated,
+        path: "positive.c",
+        operation: "nonempty",
+        parameters: &[],
+    })?;
     b.publish(smoke, "flex-positive-scanner-source", scanner)?;
     let negative = emit(b, smoke, "flex-negative-scanner", "%%\n[unterminated  ECHO;\n%%\n")?;
-    let result = flex_prepare(b, smoke, "flex-negative", negative, "", &["-o", "negative.c"], 1)?;
-    let diagnostic = rejection(b, smoke, "flex-negative", &result, "negative.c", false)?;
+    let result = flex_prepare(
+        b,
+        GeneratorSpec {
+            tool: smoke,
+            id: "flex-negative",
+            grammar: negative,
+            grammar_path: "",
+            args: &["-o", "negative.c"],
+        },
+        1,
+    )?;
+    let diagnostic = rejection(b, RejectionSpec {
+        tool: smoke,
+        id: "flex-negative",
+        result: &result,
+        name: "negative.c",
+        is_absent: false,
+    })?;
     b.publish(smoke, "flex-negative-observation", diagnostic)
+}
+
+fn flex_smoke_consumer(b: &mut TransitionBuilder, smoke: &str, consumer: ArtifactRef) -> Result<(), RunError> {
+    let empty = emit(b, smoke, "flex-libfl-consumer-smoke-input", "")?;
+    let consumer_result = command(b, CommandSpec {
+        tool: smoke,
+        id: "flex-libfl-consumer-smoke",
+        executable: consumer,
+        inputs: BTreeMap::from([("stdin".into(), empty)]),
+        arguments: vec![],
+        outputs: &[],
+        stdin: Some("stdin"),
+        exit_code: 0,
+    })?;
+    transform(b, TransformSpec {
+        tool: smoke,
+        id: "flex-libfl-consumer-stdout-assert",
+        source: consumer_result["stdout"].clone(),
+        path: "",
+        operation: "equal",
+        parameters: &[""],
+    })?;
+    Ok(())
 }
 
 fn flex_prepare(
     b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    grammar: ArtifactRef,
-    path: &str,
-    args: &[&str],
+    spec: GeneratorSpec<'_>,
     code: i32,
 ) -> Result<BTreeMap<String, ArtifactRef>, RunError> {
     let program = b.artifact("flex-2.6.4")?;
     let m4 = b.artifact("m4-1.4.7")?;
-    let mut arguments: Vec<_> = args.iter().map(|s| literal(s)).collect();
-    arguments.push(input("grammar", path));
-    let result = fresh_command(
-        b,
-        tool,
-        &format!("{id}-prepare"),
-        program,
-        BTreeMap::from([("grammar".into(), grammar), ("m4".into(), m4)]),
+    let mut arguments: Vec<_> = spec.args.iter().map(|s| literal(s)).collect();
+    arguments.push(input("grammar", spec.grammar_path));
+    let result = fresh_command(b, FreshCommandSpec {
+        tool: spec.tool,
+        id: &format!("{}-prepare", spec.id),
+        executable: program,
+        inputs: BTreeMap::from([("grammar".into(), spec.grammar), ("m4".into(), m4)]),
         arguments,
-        BTreeMap::from([
+        environment: BTreeMap::from([
             ("M4".into(), input("m4", "")),
-            ("MANTLE_GRAMMAR_NAME".into(), literal(&grammar_filename(path, args, "l"))),
+            ("MANTLE_GRAMMAR_NAME".into(), literal(&grammar_filename(spec.grammar_path, spec.args, "l"))),
             ("MANTLE_FLEX_STATE".into(), output("generated", "state")),
         ]),
-        None,
+        stdin: None,
         code,
-    )?;
-    transform(b, tool, &format!("{id}-stdout-assert"), result["stdout"].clone(), "", "equal", &[""])?;
+    })?;
+    transform(b, TransformSpec {
+        tool: spec.tool,
+        id: &format!("{}-stdout-assert", spec.id),
+        source: result["stdout"].clone(),
+        path: "",
+        operation: "equal",
+        parameters: &[""],
+    })?;
     Ok(result)
 }
 
-/// Run original scanner generation and the source-derived sequential tee before
-/// standalone M4 expansion. `args` excludes the grammar operand and names the
-/// scanner (and optional header) relative to the returned product tree.
-pub(super) fn flex_generate(
-    b: &mut TransitionBuilder,
-    tool: &str,
-    id: &str,
-    grammar: ArtifactRef,
-    grammar_path: &str,
-    args: &[&str],
-) -> Result<ArtifactRef, RunError> {
+fn parse_flex_outputs<'a>(args: &'a [&'a str]) -> Result<(&'a str, Option<&'a str>), RunError> {
     let mut outname = "lex.yy.c";
     let mut header = None;
     for (i, arg) in args.iter().enumerate() {
@@ -832,64 +1174,94 @@ pub(super) fn flex_generate(
     if let Some(name) = header {
         crate::source_built_recipe::relative(name, false)?;
     }
-    let prepared = flex_prepare(b, tool, id, grammar, grammar_path, args, 0)?;
+    Ok((outname, header))
+}
+
+struct FlexExpandSpec<'a> {
+    tool: &'a str,
+    id: &'a str,
+    tee: BTreeMap<String, ArtifactRef>,
+    outname: &'a str,
+    header: Option<&'a str>,
+}
+
+fn flex_expand_products(b: &mut TransitionBuilder, spec: FlexExpandSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let m4 = b.artifact("m4-1.4.7")?;
+    let expanded = command(b, CommandSpec {
+        tool: spec.tool,
+        id: &format!("{}-m4", spec.id),
+        executable: m4.clone(),
+        inputs: BTreeMap::from([("script".into(), spec.tee["stdout"].clone())]),
+        arguments: vec![literal("-P")],
+        outputs: &[],
+        stdin: Some("script"),
+        exit_code: 0,
+    })?;
+    let mut products = BTreeMap::from([(spec.outname.to_string(), expanded["stdout"].clone())]);
+    if let Some(name) = spec.header {
+        let script = transform(b, TransformSpec {
+            tool: spec.tool,
+            id: &format!("{}-header-script", spec.id),
+            source: spec.tee["generated"].clone(),
+            path: "header.m4",
+            operation: "copy",
+            parameters: &[],
+        })?;
+        let expanded = command(b, CommandSpec {
+            tool: spec.tool,
+            id: &format!("{}-header-m4", spec.id),
+            executable: m4,
+            inputs: BTreeMap::from([("script".into(), script)]),
+            arguments: vec![literal("-P")],
+            outputs: &[],
+            stdin: Some("script"),
+            exit_code: 0,
+        })?;
+        products.insert(name.into(), expanded["stdout"].clone());
+    }
+    assemble(b, spec.tool, &format!("{}-products", spec.id), products)
+}
+
+/// Run original scanner generation and the source-derived sequential tee before
+/// standalone M4 expansion. `args` excludes the grammar operand and names the
+/// scanner (and optional header) relative to the returned product tree.
+pub(super) fn flex_generate(b: &mut TransitionBuilder, spec: GeneratorSpec<'_>) -> Result<ArtifactRef, RunError> {
+    let (outname, header) = parse_flex_outputs(spec.args)?;
+    let tool = spec.tool;
+    let id = spec.id;
+    let prepared = flex_prepare(b, spec, 0)?;
     let program = b.artifact("flex-2.6.4")?;
     let helper = super::late::helper(b, tool)?;
-    let raw = command(
-        b,
+    let raw = command(b, CommandSpec {
         tool,
-        &format!("{id}-raw-stream"),
-        helper,
-        BTreeMap::from([("prepared".into(), prepared["generated"].clone())]),
-        vec![literal("copy"), input("prepared", outname), output("text", "")],
-        &[("text", ArtifactKind::Text)],
-        None,
-        0,
-    )?;
-    let tee = fresh_command(
-        b,
+        id: &format!("{id}-raw-stream"),
+        executable: helper,
+        inputs: BTreeMap::from([("prepared".into(), prepared["generated"].clone())]),
+        arguments: vec![literal("copy"), input("prepared", outname), output("text", "")],
+        outputs: &[("text", ArtifactKind::Text)],
+        stdin: None,
+        exit_code: 0,
+    })?;
+    let tee = fresh_command(b, FreshCommandSpec {
         tool,
-        &format!("{id}-tee"),
-        program,
-        BTreeMap::from([
+        id: &format!("{id}-tee"),
+        executable: program,
+        inputs: BTreeMap::from([
             ("prepared".into(), prepared["generated"].clone()),
             ("raw".into(), raw["text"].clone()),
         ]),
-        vec![literal("--mantle-tee"), input("prepared", "state")],
-        BTreeMap::from([("MANTLE_FLEX_HEADER".into(), output("generated", "header.m4"))]),
-        Some("raw"),
-        0,
-    )?;
-    let m4 = b.artifact("m4-1.4.7")?;
-    let expanded = command(
-        b,
+        arguments: vec![literal("--mantle-tee"), input("prepared", "state")],
+        environment: BTreeMap::from([("MANTLE_FLEX_HEADER".into(), output("generated", "header.m4"))]),
+        stdin: Some("raw"),
+        code: 0,
+    })?;
+    flex_expand_products(b, FlexExpandSpec {
         tool,
-        &format!("{id}-m4"),
-        m4.clone(),
-        BTreeMap::from([("script".into(), tee["stdout"].clone())]),
-        vec![literal("-P")],
-        &[],
-        Some("script"),
-        0,
-    )?;
-    let mut products = BTreeMap::from([(outname.to_string(), expanded["stdout"].clone())]);
-    if let Some(name) = header {
-        let script =
-            transform(b, tool, &format!("{id}-header-script"), tee["generated"].clone(), "header.m4", "copy", &[])?;
-        let expanded = command(
-            b,
-            tool,
-            &format!("{id}-header-m4"),
-            m4,
-            BTreeMap::from([("script".into(), script)]),
-            vec![literal("-P")],
-            &[],
-            Some("script"),
-            0,
-        )?;
-        products.insert(name.into(), expanded["stdout"].clone());
-    }
-    assemble(b, tool, &format!("{id}-products"), products)
+        id,
+        tee,
+        outname,
+        header,
+    })
 }
 
 /// Source-only Flex 2.6.4 transport hooks. Native successor builds apply these

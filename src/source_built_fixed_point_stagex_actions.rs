@@ -155,15 +155,15 @@ pub(crate) fn prepare_actions(request: StagexPrepareRequest<'_>) -> Result<Prepa
         return Err(error("source expansion index selects another schema/program"));
     }
     let lineage = read_lineage(proof, &paths[0])?;
-    let transition = recipe::prepare_from_reference(proof, TRANSITION, transition_ref, &paths[0], prior, host_digest)?;
+    let transition =
+        recipe::prepare_from_reference(proof, (TRANSITION, transition_ref), &paths[0], prior, host_digest)?;
     validate_transition(&lineage, &transition_index, &transition)?;
     require_export(&transition, TRANSITION, ArtifactKind::Tree, Some(TRANSITION))?;
     let mut publication_prior = prior.to_vec();
     publication_prior.push(&transition);
     let publication = recipe::prepare_from_reference(
         proof,
-        PUBLICATION,
-        publication_ref,
+        (PUBLICATION, publication_ref),
         &paths[1],
         &publication_prior,
         host_digest,

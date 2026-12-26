@@ -770,7 +770,7 @@ pub(crate) fn admit_source_action(action: &SourceAction) -> SourceCommandAdmissi
                 None,
             )),
             SourceBundleAction::Plan { .. }
-            | SourceBundleAction::BootstrapProfile { .. }
+            | SourceBundleAction::BootstrapProfile(_)
             | SourceBundleAction::RefreshMantleSource { .. }
             | SourceBundleAction::RefreshVendorInputs { .. }
             | SourceBundleAction::List { .. }

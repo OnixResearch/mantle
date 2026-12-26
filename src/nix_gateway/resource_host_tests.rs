@@ -452,7 +452,16 @@ fn delegated_oom_signed_successor_and_sigkill_negative() {
         elapsed_ms: 1000,
         next_wall_budget_ms: 10_000,
     };
-    let retry = host.plan_oom_retry(&prior, &binding, &usage, context.clone(), 101, &[]).unwrap();
+    let retry = host
+        .plan_oom_retry(OomRetryPlanRequest {
+            prior: &prior,
+            binding: &binding,
+            usage: &usage,
+            context: context.clone(),
+            now_unix_s: 101,
+            live_leases: &[],
+        })
+        .unwrap();
     assert_eq!(retry.plan.predecessor, binding.attempt);
     assert_eq!(retry.plan.next_fence, next_fence);
     let successor = AttemptBinding {
@@ -470,7 +479,14 @@ fn delegated_oom_signed_successor_and_sigkill_negative() {
     let killed = delegated_usage(Path::new(&root), &binding, 64 << 20, true);
     assert_eq!(killed.oom_evidence(), RemoteUsageOomEvidence::DedicatedCgroupNoOom);
     assert!(matches!(
-        host.plan_oom_retry(&prior, &binding, &killed, context, 102, &[]),
+        host.plan_oom_retry(OomRetryPlanRequest {
+            prior: &prior,
+            binding: &binding,
+            usage: &killed,
+            context,
+            now_unix_s: 102,
+            live_leases: &[],
+        }),
         Err(ResourceHostError::Policy(policy::Reason::NotPositiveOom))
     ));
 }

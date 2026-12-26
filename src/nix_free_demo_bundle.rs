@@ -229,6 +229,7 @@ fn render_generated_nix_free_demo_readme(
     readme
 }
 
+#[cfg(test)]
 pub(crate) fn nix_free_demo_claim(summary: &NixFreeDemoMachineSummary) -> Option<String> {
     let validation = validate_nix_free_demo_bundle(summary);
     if !validation.demo_claimable {

@@ -15,7 +15,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use crunch_eval_budget_core::ABSOLUTE_PROTOCOL_BYTES_MAX;
 use crunch_eval_budget_core::EvaluationBudgetPolicy;
@@ -51,6 +50,7 @@ use crunch_eval_budget_core::validate_worker_response;
 
 use crate::build_cmd::build_import_paths;
 use crate::errors::RunError;
+use crate::host_environment::MonotonicInstant as Instant;
 
 const POLICY_FILE_BYTES_MAX: u64 = 1_048_576;
 const WORKER_STATUS_POLL_INTERVAL_MS: u64 = 5;

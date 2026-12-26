@@ -140,8 +140,7 @@ pub(crate) fn plan_actions(
     }
     let first = source_built_recipe::prepare_from_reference(
         proof,
-        "mantle-stage1",
-        paths.recipe_sources[0],
+        ("mantle-stage1", paths.recipe_sources[0]),
         &paths.stage_paths[0],
         prior,
         host_mantle_digest,
@@ -150,8 +149,7 @@ pub(crate) fn plan_actions(
     second_prior.push(&first);
     let mut second = source_built_recipe::prepare_from_reference(
         proof,
-        "mantle-stage2",
-        paths.recipe_sources[1],
+        ("mantle-stage2", paths.recipe_sources[1]),
         &paths.stage_paths[1],
         &second_prior,
         host_mantle_digest,
@@ -949,7 +947,7 @@ fn drive_replay_stream(
 
 fn wait_for_replay_child(
     child: &mut Child,
-    started: std::time::Instant,
+    started: crate::host_environment::MonotonicInstant,
     timeout: std::time::Duration,
 ) -> Result<std::process::ExitStatus, RunError> {
     let status = loop {
@@ -974,7 +972,7 @@ struct StageReplayLaunch {
     inputs: Vec<String>,
     parent: std::os::unix::net::UnixStream,
     timeout: std::time::Duration,
-    started: std::time::Instant,
+    started: crate::host_environment::MonotonicInstant,
     child: Child,
 }
 
@@ -1031,13 +1029,9 @@ fn launch_stage_replay(
         emit(crate::source_built_recipe_exec::event(
             orchestrator,
             ExecutionEventKind::ProtectedExec,
-            digest.into(),
-            inputs.clone(),
-            Vec::new(),
-            digest == expected,
-            digest != expected,
-            crate::host_environment::monotonic_now().saturating_duration_since(started).as_secs(),
-            0,
+            (digest.into(), inputs.clone(), Vec::new()),
+            (digest == expected, digest != expected),
+            (crate::host_environment::monotonic_now().saturating_duration_since(started).as_secs(), 0),
         ))
     })?;
     drop(child_stream);
@@ -1073,16 +1067,16 @@ fn run_stage(
         emit(crate::source_built_recipe_exec::event(
             orchestrator,
             ExecutionEventKind::BuildExecution,
-            launch.expected.clone(),
-            launch.inputs.clone(),
-            vec![
+            (launch.expected.clone(), launch.inputs.clone(), vec![
                 ("stdout".into(), stdout_digest.clone()),
                 ("stderr".into(), stderr_digest.clone()),
-            ],
-            true,
-            false,
-            crate::host_environment::monotonic_now().saturating_duration_since(launch.started).as_secs(),
-            source_built_recipe::digest(&launch.stdout_path)?.0 + source_built_recipe::digest(&launch.stderr_path)?.0,
+            ]),
+            (true, false),
+            (
+                crate::host_environment::monotonic_now().saturating_duration_since(launch.started).as_secs(),
+                source_built_recipe::digest(&launch.stdout_path)?.0
+                    + source_built_recipe::digest(&launch.stderr_path)?.0,
+            ),
         ))?;
         outcome.completions.push(crate::source_built_recipe_exec::RecipeCompletion {
             action_id: orchestrator.id.clone(),

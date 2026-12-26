@@ -465,11 +465,10 @@ fn exercise(root: &Path, seed: &Path, sandbox: &Path, case: Case) {
     let host = digest(&std::env::current_exe().unwrap()).unwrap().1;
     let stage = crate::source_built_recipe::prepare_from_reference(
         &proof,
-        "stagex-transition",
-        &crate::source_built_recipe::ArtifactRef::Source {
+        ("stagex-transition", &crate::source_built_recipe::ArtifactRef::Source {
             role: SourceAuthorityRole::StagexLineage,
             path: ("").to_string(),
-        },
+        }),
         &RecipePaths {
             source_roots: &roots,
             runtime_root: &root.join("runtime"),

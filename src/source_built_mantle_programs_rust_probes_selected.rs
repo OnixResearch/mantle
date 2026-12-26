@@ -73,10 +73,9 @@ pub(super) fn populate(
     schedule: &mut ProbeSchedule,
     package: &str,
     unit: &RustUnitDerivationSummary,
-    environment: &BTreeMap<String, RecipeWord>,
-    target: &str,
-    flags: &[RecipeWord],
+    context: (&BTreeMap<String, RecipeWord>, &str, &[RecipeWord]),
 ) -> Result<(), RunError> {
+    let (environment, target, flags) = context;
     match package {
         // These original scripts have no child processes. They must still run:
         // linkme writes private.rs, and rayon-core publishes its Cargo directives.
@@ -92,8 +91,6 @@ pub(super) fn populate(
         "httparse" => version(schedule, "Command::new(rustc)\n        .arg(\"--version\")"),
         "zerocopy" => version(schedule, "Command::new(rustc_cmd_name).arg(\"--version\")"),
         "getrandom-0.3.4" => {
-            // The sole version call is inside the original Windows-only branch.
-            // Both admitted GNU and musl targets are Linux.
             boundary(schedule, "cmd.arg(\"-vV\")", metadata::ScriptProcessKind::Output);
         }
         "portable-atomic" => {
@@ -103,30 +100,8 @@ pub(super) fn populate(
             }]);
             probe(schedule, vec![literal("-vV")], false);
         }
-        "heapless" => {
-            boundary(schedule, "cmd", metadata::ScriptProcessKind::Status);
-            let mut arguments = [
-                "--edition=2018",
-                "--crate-name=probe",
-                "--crate-type=lib",
-                "--out-dir",
-                "/outputs/out-dir",
-                "/outputs/out-dir/probe.rs",
-                "--target",
-            ]
-            .into_iter()
-            .map(literal)
-            .collect::<Vec<_>>();
-            arguments.push(literal(target));
-            arguments.extend_from_slice(flags);
-            probe(schedule, arguments, false);
-            let probe = schedule.probes.last_mut().unwrap();
-            probe.seed_out_dir = true;
-            probe.exit_policy = RecipeExitPolicy::OneOf { codes: vec![0, 1] };
-        }
+        "heapless" => populate_heapless(schedule, target, flags)?,
         "portable-atomic-util" => {
-            // The process is in an inline submodule, so name the root replay
-            // module explicitly rather than adding a new version implementation.
             schedule.script_replacements.push((
                 "cmd.arg(\"-vV\").output()".into(),
                 "crate::mantle_cairn_script_process::output(cmd.arg(\"-vV\"))".into(),
@@ -135,85 +110,128 @@ pub(super) fn populate(
             probe(schedule, vec![literal("-vV")], false);
         }
         "anyhow" | "thiserror" | "thiserror-1.0.69" => {
-            boundary(schedule, "cmd", metadata::ScriptProcessKind::Status);
-            let compile = package != "anyhow" || has_feature(unit, "std");
-            if compile {
-                let crate_name = if package == "anyhow" { "anyhow" } else { "thiserror" };
-                let mut arguments = Vec::new();
-                if package == "anyhow" {
-                    arguments.push(literal("--cfg=anyhow_build_probe"));
-                }
-                arguments.extend([
-                    literal("--edition=2018"),
-                    literal(format!("--crate-name={crate_name}")),
-                    literal("--crate-type=lib"),
-                    literal("--cap-lints=allow"),
-                    literal("--emit=dep-info,metadata"),
-                    literal("--out-dir"),
-                    literal("/outputs/out-dir/probe"),
-                    literal(if package == "anyhow" {
-                        "src/nightly.rs"
-                    } else {
-                        "build/probe.rs"
-                    }),
-                    literal("--target"),
-                    literal(target),
-                ]);
-                arguments.extend_from_slice(flags);
-                probe(schedule, arguments, false);
-                schedule.probes.last_mut().unwrap().exit_policy = RecipeExitPolicy::OneOf { codes: vec![0, 1] };
-            }
-            if package != "thiserror-1.0.69" {
-                version(schedule, "Command::new(rustc).arg(\"--version\")");
-            }
+            populate_anyhow_thiserror(schedule, package, unit, target, flags)?
         }
         "rustix" | "rustix-0.38.44" | "cap-primitives" | "cap-std" | "cap-fs-ext" | "io-extras" | "io-lifetimes"
-        | "io-lifetimes-2.0.4" => {
-            let count = match package {
-                "cap-primitives" => 5,
-                "cap-std" => 3,
-                "cap-fs-ext" => 1,
-                "io-extras" => 2,
-                "io-lifetimes" | "io-lifetimes-2.0.4" => 0, // original WASI-only probe
-                _ => {
-                    let experimental = environment.contains_key("CARGO_CFG_RUSTIX_USE_EXPERIMENTAL_FEATURES")
-                        && !environment.contains_key("CARGO_FEATURE_RUSTC_DEP_OF_STD");
-                    let no_std = !has_feature(unit, "std");
-                    usize::from(experimental) * 2
-                        + usize::from(no_std) * if package == "rustix" { 5 } else { 4 }
-                        + if package == "rustix" { 3 } else { 1 }
-                }
-            };
-            schedule.script_replacements.push((STDIN_BEFORE.into(), STDIN_AFTER.into()));
-            schedule.script_append.push(process_module(STDIN_SOURCE));
-            schedule.autocfg_state = count != 0;
-            for _ in 0..count {
-                let mut arguments = vec![
-                    literal("--crate-type=rlib"),
-                    literal("--emit=metadata"),
-                    literal("--target"),
-                    literal(target),
-                ];
-                if matches!(package, "io-extras" | "io-lifetimes" | "io-lifetimes-2.0.4") {
-                    arguments.extend([literal("--out-dir"), literal("/outputs/out-dir")]);
-                } else {
-                    arguments.extend([
-                        literal("-o"),
-                        literal(if package == "rustix" {
-                            "/outputs/out-dir/rustix_test_can_compile"
-                        } else {
-                            "-"
-                        }),
-                    ]);
-                }
-                arguments.extend_from_slice(flags);
-                arguments.push(literal("-"));
-                probe(schedule, arguments, true);
-            }
-        }
+        | "io-lifetimes-2.0.4" => populate_rustix_family(schedule, package, unit, context),
         _ => version(schedule, "Command::new(rustc).arg(\"--version\")"),
     }
     Ok(())
+}
+
+fn populate_heapless(schedule: &mut ProbeSchedule, target: &str, flags: &[RecipeWord]) -> Result<(), RunError> {
+    boundary(schedule, "cmd", metadata::ScriptProcessKind::Status);
+    let mut arguments = [
+        "--edition=2018",
+        "--crate-name=probe",
+        "--crate-type=lib",
+        "--out-dir",
+        "/outputs/out-dir",
+        "/outputs/out-dir/probe.rs",
+        "--target",
+    ]
+    .into_iter()
+    .map(literal)
+    .collect::<Vec<_>>();
+    arguments.push(literal(target));
+    arguments.extend_from_slice(flags);
+    probe(schedule, arguments, false);
+    let probe = schedule.probes.last_mut().ok_or_else(|| error("missing heapless probe entry"))?;
+    probe.seed_out_dir = true;
+    probe.exit_policy = RecipeExitPolicy::OneOf { codes: vec![0, 1] };
+    Ok(())
+}
+
+fn populate_anyhow_thiserror(
+    schedule: &mut ProbeSchedule,
+    package: &str,
+    unit: &RustUnitDerivationSummary,
+    target: &str,
+    flags: &[RecipeWord],
+) -> Result<(), RunError> {
+    boundary(schedule, "cmd", metadata::ScriptProcessKind::Status);
+    let should_compile = package != "anyhow" || has_feature(unit, "std");
+    if should_compile {
+        let crate_name = if package == "anyhow" { "anyhow" } else { "thiserror" };
+        let mut arguments = Vec::new();
+        if package == "anyhow" {
+            arguments.push(literal("--cfg=anyhow_build_probe"));
+        }
+        arguments.extend([
+            literal("--edition=2018"),
+            literal(format!("--crate-name={crate_name}")),
+            literal("--crate-type=lib"),
+            literal("--cap-lints=allow"),
+            literal("--emit=dep-info,metadata"),
+            literal("--out-dir"),
+            literal("/outputs/out-dir/probe"),
+            literal(if package == "anyhow" {
+                "src/nightly.rs"
+            } else {
+                "build/probe.rs"
+            }),
+            literal("--target"),
+            literal(target),
+        ]);
+        arguments.extend_from_slice(flags);
+        probe(schedule, arguments, false);
+        let probe = schedule.probes.last_mut().ok_or_else(|| error("missing anyhow/thiserror probe entry"))?;
+        probe.exit_policy = RecipeExitPolicy::OneOf { codes: vec![0, 1] };
+    }
+    if package != "thiserror-1.0.69" {
+        version(schedule, "Command::new(rustc).arg(\"--version\")");
+    }
+    Ok(())
+}
+
+fn populate_rustix_family(
+    schedule: &mut ProbeSchedule,
+    package: &str,
+    unit: &RustUnitDerivationSummary,
+    context: (&BTreeMap<String, RecipeWord>, &str, &[RecipeWord]),
+) {
+    let (environment, target, flags) = context;
+    let count = match package {
+        "cap-primitives" => 5,
+        "cap-std" => 3,
+        "cap-fs-ext" => 1,
+        "io-extras" => 2,
+        "io-lifetimes" | "io-lifetimes-2.0.4" => 0,
+        _ => {
+            let is_experimental = environment.contains_key("CARGO_CFG_RUSTIX_USE_EXPERIMENTAL_FEATURES")
+                && !environment.contains_key("CARGO_FEATURE_RUSTC_DEP_OF_STD");
+            let has_std = has_feature(unit, "std");
+            usize::from(is_experimental) * 2
+                + usize::from(!has_std) * if package == "rustix" { 5 } else { 4 }
+                + if package == "rustix" { 3 } else { 1 }
+        }
+    };
+    schedule.script_replacements.push((STDIN_BEFORE.into(), STDIN_AFTER.into()));
+    schedule.script_append.push(process_module(STDIN_SOURCE));
+    schedule.autocfg_state = count != 0;
+    for _ in 0..count {
+        let mut arguments = vec![
+            literal("--crate-type=rlib"),
+            literal("--emit=metadata"),
+            literal("--target"),
+            literal(target),
+        ];
+        if matches!(package, "io-extras" | "io-lifetimes" | "io-lifetimes-2.0.4") {
+            arguments.extend([literal("--out-dir"), literal("/outputs/out-dir")]);
+        } else {
+            arguments.extend([
+                literal("-o"),
+                literal(if package == "rustix" {
+                    "/outputs/out-dir/rustix_test_can_compile"
+                } else {
+                    "-"
+                }),
+            ]);
+        }
+        arguments.extend_from_slice(flags);
+        arguments.push(literal("-"));
+        probe(schedule, arguments, true);
+    }
 }
 
 fn process_module(extra: &str) -> String {

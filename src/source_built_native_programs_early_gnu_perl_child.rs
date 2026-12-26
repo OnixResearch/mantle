@@ -58,32 +58,30 @@ pub(crate) fn append_perl_process_source(
         } else {
             format!("{root}/{file}")
         };
-        let transformed = exec(
-            program,
-            format!("{}.early-perl-process-{mode}", request.id),
-            helper.clone(),
-            BTreeMap::from([
+        let transformed = exec(program, super::ExecSpec {
+            id: format!("{}.early-perl-process-{mode}", request.id),
+            executable: helper.clone(),
+            inputs: BTreeMap::from([
                 ("original".into(), state.clone()),
                 ("header".into(), manifest(HEADER)),
                 ("bridge".into(), manifest(BRIDGE)),
             ]),
-            vec![
+            arguments: vec![
                 super::literal(mode),
                 input("original", &path),
                 input("header", ""),
                 input("bridge", ""),
                 output("result"),
             ],
-            ArtifactKind::Object,
-        );
-        state = super::originals::install_source(
-            request,
-            program,
-            state,
-            transformed,
-            &path,
-            &format!("perl-process-{mode}"),
-        )?;
+            kind: ArtifactKind::Object,
+        });
+        let suffix = format!("perl-process-{mode}");
+        state = super::originals::install_source(request, program, super::originals::SourceInstall {
+            original: state,
+            data: transformed,
+            path: &path,
+            suffix: &suffix,
+        })?;
     }
     Ok(state)
 }

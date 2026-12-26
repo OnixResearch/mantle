@@ -111,9 +111,14 @@ impl Descriptors {
     #[cfg(unix)]
     pub(super) fn injections(&self) -> [DescriptorInjection; DESCRIPTOR_COUNT] {
         use std::os::fd::AsRawFd;
+        const TARGET_FDS: [u32; DESCRIPTOR_COUNT] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+            56, 57, 58, 59, 60, 61, 62, 63,
+        ];
         std::array::from_fn(|index| DescriptorInjection {
             source_fd: self.0.slots[index].as_ref().unwrap_or(&self.0.closed).as_raw_fd(),
-            target_fd: index as u32,
+            target_fd: TARGET_FDS[index],
             close_on_exec: self.0.slots[index].is_none(),
         })
     }
@@ -125,10 +130,10 @@ fn descriptor_path(
     output_dir: &Path,
     operands: &CommandOperands<'_>,
 ) -> Result<PathBuf, RunError> {
-    let writing = access != RecipeDescriptorAccess::Read;
+    let is_writing = access != RecipeDescriptorAccess::Read;
     let (root, member) = match word.parts.as_slice() {
         [WordPart::Input { name, path }] => {
-            if writing {
+            if is_writing {
                 return Err(error("original descriptor cannot write a readonly input"));
             }
             let binding = operands.binding(&operands.step.inputs[name]);
@@ -136,7 +141,7 @@ fn descriptor_path(
             (binding.path.clone(), path.as_str())
         }
         [WordPart::Runtime { mount, path }] => {
-            if writing {
+            if is_writing {
                 return Err(error("original descriptor cannot write a readonly runtime"));
             }
             let crate::source_built_recipe::RecipeOperation::Exec { runtime_mounts, .. } = &operands.step.operation
@@ -251,8 +256,9 @@ fn take<'a>(input: &mut &'a [u8]) -> Result<&'a str, RunError> {
     if u64::from(length) > RECIPE_BYTES_MAX {
         return Err(error("command state record bound"));
     }
+    let length_usize = usize::try_from(length).map_err(|_| error("command state record length overflow"))?;
     let (value, tail) = bytes[delimiter + 1..]
-        .split_at_checked(length as usize)
+        .split_at_checked(length_usize)
         .ok_or_else(|| error("truncated command state record"))?;
     if tail.first() != Some(&b',') || value.contains(&0) {
         return Err(error("invalid command state record bytes"));
@@ -274,42 +280,62 @@ fn integer(input: &mut &[u8]) -> Result<i64, RunError> {
 }
 fn walk(
     root: &Path,
-    node: &mut PathBuf,
+    start: &Path,
     count: &mut u32,
     visit: &mut impl FnMut(&Path, &str, &Metadata) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
-    debug_assert!(node.starts_with(root));
+    debug_assert!(start.starts_with(root));
     debug_assert!(*count <= ENTRY_COUNT_MAX);
-    *count = count
-        .checked_add(1)
-        .filter(|value| *value <= ENTRY_COUNT_MAX)
-        .ok_or_else(|| error("command workspace node bound"))?;
-    let metadata = fs::symlink_metadata(&node).map_err(|failure| error(failure.to_string()))?;
-    if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
-        return Err(error("unsupported command workspace member kind"));
-    }
-    if metadata.is_dir() {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&node).map_err(|failure| error(failure.to_string()))? {
-            if names.len() as u64 >= u64::from(ENTRY_COUNT_MAX - *count) {
-                return Err(error("command workspace directory node bound"));
+    let max_entries = usize::try_from(ENTRY_COUNT_MAX).map_err(|_| error("command workspace bound overflow"))?;
+    let max_steps = max_entries.saturating_mul(2);
+    let mut stack = Vec::with_capacity(64);
+    stack.push((start.to_path_buf(), false));
+    for _ in 0..max_steps {
+        let Some((path, is_expanded)) = stack.pop() else {
+            return Ok(());
+        };
+        let metadata = fs::symlink_metadata(&path).map_err(|failure| error(failure.to_string()))?;
+        if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
+            return Err(error("unsupported command workspace member kind"));
+        }
+        if !is_expanded {
+            *count = count
+                .checked_add(1)
+                .filter(|value| *value <= ENTRY_COUNT_MAX)
+                .ok_or_else(|| error("command workspace node bound"))?;
+            if metadata.is_dir() {
+                let remaining = usize::try_from(ENTRY_COUNT_MAX.saturating_sub(*count))
+                    .map_err(|_| error("command workspace directory bound overflow"))?;
+                let mut names = Vec::with_capacity(remaining.min(128));
+                for entry in fs::read_dir(&path).map_err(|failure| error(failure.to_string()))? {
+                    if names.len() >= remaining {
+                        return Err(error("command workspace directory node bound"));
+                    }
+                    names.push(entry.map_err(|failure| error(failure.to_string()))?.file_name());
+                }
+                names.sort_unstable();
+                if stack.len() >= max_steps {
+                    return Err(error("command workspace node bound"));
+                }
+                stack.push((path.clone(), true));
+                for name in names.into_iter().rev() {
+                    if stack.len() >= max_steps {
+                        return Err(error("command workspace node bound"));
+                    }
+                    stack.push((path.join(name), false));
+                }
+                continue;
             }
-            names.push(entry.map_err(|failure| error(failure.to_string()))?.file_name());
         }
-        names.sort_unstable();
-        for name in names {
-            node.push(name);
-            walk(root, node, count, visit)?;
-            node.pop();
-        }
+        let member = path
+            .strip_prefix(root)
+            .map_err(|failure| error(failure.to_string()))?
+            .to_str()
+            .ok_or_else(|| error("command workspace member is not UTF-8"))?;
+        relative(member, true)?;
+        visit(&path, member, &metadata)?;
     }
-    let member = node
-        .strip_prefix(root)
-        .map_err(|failure| error(failure.to_string()))?
-        .to_str()
-        .ok_or_else(|| error("command workspace member is not UTF-8"))?;
-    relative(member, true)?;
-    visit(node, member, &metadata)
+    Err(error("command workspace node bound"))
 }
 #[cfg(unix)]
 fn set_mtime(path: &Path, seconds: i64, nanoseconds: i64) -> Result<(), RunError> {
@@ -344,7 +370,7 @@ fn restore(root: &Path, bytes: &[u8]) -> Result<(), RunError> {
     if take(&mut input)? != TIMES_MAGIC {
         return Err(error("command workspace time manifest version"));
     }
-    walk(root, &mut root.to_path_buf(), &mut 0, &mut |path, member, _| {
+    walk(root, root, &mut 0, &mut |path, member, _| {
         if take(&mut input)? != member {
             return Err(error("command workspace time inventory differs from actual seed"));
         }
@@ -372,7 +398,7 @@ pub(super) fn prepare(
 fn capture_times(root: &Path, file: &mut File, remaining: &mut u64) -> Result<(), RunError> {
     use std::os::unix::fs::MetadataExt;
     record(file, TIMES_MAGIC, remaining)?;
-    walk(root, &mut root.to_path_buf(), &mut 0, &mut |_, member, metadata| {
+    walk(root, root, &mut 0, &mut |_, member, metadata| {
         record(file, member, remaining)?;
         number(file, metadata.mtime(), remaining)?;
         number(file, metadata.mtime_nsec(), remaining)

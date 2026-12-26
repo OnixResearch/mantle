@@ -34,33 +34,35 @@ struct PreparedColdActions {
 }
 
 fn sole_cold_source_file(root: &Path) -> Result<PathBuf, RunError> {
-    fn visit(root: &Path, files: &mut Vec<PathBuf>, count: &mut usize) -> Result<(), RunError> {
-        let metadata = fs::symlink_metadata(root)
-            .map_err(|error| proof_error(format!("reading admitted source {}: {error}", root.display())))?;
-        *count += 1;
-        if *count > 65_536 {
-            return Err(proof_error("single-file source entry bound exceeded".into()));
-        }
+    const MAX_WALK_ENTRIES: usize = 65_536;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root.to_path_buf());
+    let mut found: Option<PathBuf> = None;
+    for _ in 0..MAX_WALK_ENTRIES {
+        let Some(path) = stack.pop() else {
+            return found
+                .ok_or_else(|| proof_error(format!("missing single-file source authority {}", root.display())));
+        };
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| proof_error(format!("reading admitted source {}: {error}", path.display())))?;
         if metadata.is_file() {
-            files.push(root.to_path_buf());
-            if files.len() > 1 {
+            if found.is_some() {
                 return Err(proof_error("single-file source authority has multiple members".into()));
             }
-            return Ok(());
+            found = Some(path);
+            continue;
         }
         if !metadata.is_dir() {
             return Err(proof_error("source authority contains a symlink or special entry".into()));
         }
-        for entry in fs::read_dir(root).map_err(|error| proof_error(error.to_string()))? {
-            visit(&entry.map_err(|error| proof_error(error.to_string()))?.path(), files, count)?;
+        for entry in fs::read_dir(&path).map_err(|error| proof_error(error.to_string()))? {
+            if stack.len() >= MAX_WALK_ENTRIES {
+                return Err(proof_error("single-file source entry bound exceeded".into()));
+            }
+            stack.push(entry.map_err(|error| proof_error(error.to_string()))?.path());
         }
-        Ok(())
     }
-    let mut files = Vec::new();
-    visit(root, &mut files, &mut 0)?;
-    files
-        .pop()
-        .ok_or_else(|| proof_error(format!("missing single-file source authority {}", root.display())))
+    Err(proof_error("single-file source entry bound exceeded".into()))
 }
 
 pub(super) fn cold_source_roots(
@@ -150,52 +152,8 @@ fn prepare_cold_actions(
     let source = &roots[&SourceAuthorityRole::MantleSource];
     let route = read_cold_source_route(proof, &roots)?;
     let runtime = root.join("cold-runtime");
-    let transition_root = runtime.join("stagex-transition");
-    let publication_root = runtime.join("stagex-provider-publication");
-    let stagex_paths = [
-        RecipePaths {
-            source_roots: &roots,
-            runtime_root: &transition_root,
-            sandbox_binary: bwrap,
-        },
-        RecipePaths {
-            source_roots: &roots,
-            runtime_root: &publication_root,
-            sandbox_binary: bwrap,
-        },
-    ];
-    let stagex = crate::source_built_fixed_point_stagex_actions::prepare_actions(
-        crate::source_built_fixed_point_stagex_actions::StagexPrepareRequest {
-            proof,
-            transition_ref: &route.stagex_transition,
-            publication_ref: &route.stagex_publication,
-            paths: &stagex_paths,
-            prior: &[],
-            host_digest,
-        },
-    )?;
-    let stagex_recipes = [stagex.transition_recipe(), stagex.publication_recipe()];
-    let native_root = runtime.join("full-source-native-provider");
-    let native_publication = root.join("native-source-publication.json");
-    let native_paths = RecipePaths {
-        source_roots: &roots,
-        runtime_root: &native_root,
-        sandbox_binary: bwrap,
-    };
-    let native = crate::source_built_fixed_point_native_actions::prepare_actions(
-        proof,
-        source,
-        &crate::source_built_fixed_point_native_actions::AdapterPaths {
-            recipe_paths: &native_paths,
-            record_identity: &route.native.record_identity,
-            recipe_member: &route.native.recipe_member,
-            index_member: &route.native.index_member,
-            stagex_recipes: &stagex_recipes,
-            publication_path: &native_publication,
-            proof_root: root,
-        },
-        host_digest,
-    )?;
+    let stagex = prepare_cold_stagex(proof, &roots, &route, (&runtime, bwrap), host_digest)?;
+    let native = prepare_cold_native(proof, source, (&roots, &route), (root, &runtime, bwrap), (&stagex, host_digest))?;
     let rust_root = runtime.join("full-source-rust-provider");
     let rust_paths = RecipePaths {
         source_roots: &roots,
@@ -210,41 +168,8 @@ fn prepare_cold_actions(
         &prior,
         host_digest,
     )?;
-    let fixed_point = root.join(FIXED_POINT_DIR);
-    let first_root = fixed_point.join("stage1").join("recipe");
-    let second_root = fixed_point.join("stage2").join("recipe");
-    let targets = [TARGET_TRIPLE.to_string()];
-    let mantle_paths = crate::source_built_fixed_point_mantle_actions::AdapterPaths {
-        stage_paths: [
-            RecipePaths {
-                source_roots: &roots,
-                runtime_root: &first_root,
-                sandbox_binary: bwrap,
-            },
-            RecipePaths {
-                source_roots: &roots,
-                runtime_root: &second_root,
-                sandbox_binary: bwrap,
-            },
-        ],
-        recipe_sources: [&route.mantle_recipes[0], &route.mantle_recipes[1]],
-        future_rustc: &rust.recipe().export("rustc")?.path,
-        future_rustc_host: rust.compiler_host(),
-        targets: &targets,
-    };
-    let prior = [
-        stagex.transition_recipe(),
-        stagex.publication_recipe(),
-        native.recipe(),
-        rust.recipe(),
-    ];
-    let mantle = crate::source_built_fixed_point_mantle_actions::plan_actions(
-        proof,
-        source,
-        &mantle_paths,
-        &prior,
-        host_digest,
-    )?;
+    let mantle =
+        prepare_cold_mantle(proof, source, (&roots, &route), (root, bwrap), (&stagex, &native, &rust, host_digest))?;
     let action_plan = crate::source_built_fixed_point_planning::plan_actions(proof, vec![
         stagex.transition_adapter().clone(),
         stagex.publication_adapter().clone(),
@@ -263,16 +188,141 @@ fn prepare_cold_actions(
     })
 }
 
+fn prepare_cold_stagex(
+    proof: &SourceBuiltFixedPointPlan,
+    roots: &BTreeMap<SourceAuthorityRole, PathBuf>,
+    route: &ColdSourceRoute,
+    paths: (&Path, &Path),
+    host_digest: &str,
+) -> Result<crate::source_built_fixed_point_stagex_actions::PreparedStagexActions, RunError> {
+    let (runtime, bwrap) = paths;
+    let transition_root = runtime.join("stagex-transition");
+    let publication_root = runtime.join("stagex-provider-publication");
+    let stagex_paths = [
+        RecipePaths {
+            source_roots: roots,
+            runtime_root: &transition_root,
+            sandbox_binary: bwrap,
+        },
+        RecipePaths {
+            source_roots: roots,
+            runtime_root: &publication_root,
+            sandbox_binary: bwrap,
+        },
+    ];
+    crate::source_built_fixed_point_stagex_actions::prepare_actions(
+        crate::source_built_fixed_point_stagex_actions::StagexPrepareRequest {
+            proof,
+            transition_ref: &route.stagex_transition,
+            publication_ref: &route.stagex_publication,
+            paths: &stagex_paths,
+            prior: &[],
+            host_digest,
+        },
+    )
+}
+
+fn prepare_cold_native(
+    proof: &SourceBuiltFixedPointPlan,
+    source: &Path,
+    inputs: (&BTreeMap<SourceAuthorityRole, PathBuf>, &ColdSourceRoute),
+    paths: (&Path, &Path, &Path),
+    deps: (&crate::source_built_fixed_point_stagex_actions::PreparedStagexActions, &str),
+) -> Result<crate::source_built_fixed_point_native_actions::PreparedNativeActions, RunError> {
+    let (roots, route) = inputs;
+    let (root, runtime, bwrap) = paths;
+    let (stagex, host_digest) = deps;
+    let stagex_recipes = [stagex.transition_recipe(), stagex.publication_recipe()];
+    let native_root = runtime.join("full-source-native-provider");
+    let native_publication = root.join("native-source-publication.json");
+    let native_paths = RecipePaths {
+        source_roots: roots,
+        runtime_root: &native_root,
+        sandbox_binary: bwrap,
+    };
+    crate::source_built_fixed_point_native_actions::prepare_actions(
+        proof,
+        source,
+        &crate::source_built_fixed_point_native_actions::AdapterPaths {
+            recipe_paths: &native_paths,
+            record_identity: &route.native.record_identity,
+            recipe_member: &route.native.recipe_member,
+            index_member: &route.native.index_member,
+            stagex_recipes: &stagex_recipes,
+            publication_path: &native_publication,
+            proof_root: root,
+        },
+        host_digest,
+    )
+}
+
+fn prepare_cold_mantle(
+    proof: &SourceBuiltFixedPointPlan,
+    source: &Path,
+    inputs: (&BTreeMap<SourceAuthorityRole, PathBuf>, &ColdSourceRoute),
+    paths: (&Path, &Path),
+    deps: (
+        &crate::source_built_fixed_point_stagex_actions::PreparedStagexActions,
+        &crate::source_built_fixed_point_native_actions::PreparedNativeActions,
+        &crate::source_built_fixed_point_rust_actions::PreparedRustActions,
+        &str,
+    ),
+) -> Result<crate::source_built_fixed_point_mantle_actions::PreparedMantleActions, RunError> {
+    let (roots, route) = inputs;
+    let (root, bwrap) = paths;
+    let (stagex, native, rust, host_digest) = deps;
+    let fixed_point = root.join(FIXED_POINT_DIR);
+    let first_root = fixed_point.join("stage1").join("recipe");
+    let second_root = fixed_point.join("stage2").join("recipe");
+    let targets = [TARGET_TRIPLE.to_string()];
+    let mantle_paths = crate::source_built_fixed_point_mantle_actions::AdapterPaths {
+        stage_paths: [
+            RecipePaths {
+                source_roots: roots,
+                runtime_root: &first_root,
+                sandbox_binary: bwrap,
+            },
+            RecipePaths {
+                source_roots: roots,
+                runtime_root: &second_root,
+                sandbox_binary: bwrap,
+            },
+        ],
+        recipe_sources: [&route.mantle_recipes[0], &route.mantle_recipes[1]],
+        future_rustc: &rust.recipe().export("rustc")?.path,
+        future_rustc_host: rust.compiler_host(),
+        targets: &targets,
+    };
+    let prior = [
+        stagex.transition_recipe(),
+        stagex.publication_recipe(),
+        native.recipe(),
+        rust.recipe(),
+    ];
+    crate::source_built_fixed_point_mantle_actions::plan_actions(proof, source, &mantle_paths, &prior, host_digest)
+}
+
 pub(super) fn run_cold_attempt(
     options: &SourceBuiltFixedPointOptions<'_>,
     prepared: &PreparedAttempt,
 ) -> Result<bool, RunError> {
-    use crate::source_built_fixed_point_receipt::ColdProviderObservation;
-    use crate::source_built_fixed_point_receipt::ColdStageObservation;
     let host_digest = recipe::digest(&std::env::current_exe().map_err(|error| proof_error(error.to_string()))?)?.1;
     // All six complete prepared adapters exist before the first source action.
     // A missing source product is a blocker, never a legacy-route fallback.
     let actions = prepare_cold_actions(&prepared.staging_dir, &prepared.plan, options.bwrap, &host_digest)?;
+    prepare_fresh_cold_roots(&actions, &prepared.staging_dir)?;
+    let native = execute_cold_stages(options, prepared, &actions)?;
+    let observation = collect_cold_provider_observation(&actions, &native)?;
+    crate::source_built_fixed_point_receipt::write_cold_source_built_fixed_point_receipt(
+        &prepared.staging_dir,
+        &prepared.plan,
+        &observation,
+    )?;
+    validate_runtime_bounds(options, prepared)?;
+    Ok(false)
+}
+
+fn prepare_fresh_cold_roots(actions: &PreparedColdActions, staging_dir: &Path) -> Result<(), RunError> {
     let recipes = [
         actions.stagex.transition_recipe(),
         actions.stagex.publication_recipe(),
@@ -286,14 +336,19 @@ pub(super) fn run_cold_attempt(
             return Err(proof_error(format!("cold execution root is not fresh: {}", recipe.runtime_root.display())));
         }
     }
-    for path in [
-        prepared.staging_dir.join("cold-runtime"),
-        prepared.staging_dir.join(FIXED_POINT_DIR),
-    ] {
+    for path in [staging_dir.join("cold-runtime"), staging_dir.join(FIXED_POINT_DIR)] {
         fs::create_dir(&path).map_err(|error| {
             proof_error(format!("creating fresh cold execution parent {}: {error}", path.display()))
         })?;
     }
+    Ok(())
+}
+
+fn execute_cold_stages(
+    options: &SourceBuiltFixedPointOptions<'_>,
+    prepared: &PreparedAttempt,
+    actions: &PreparedColdActions,
+) -> Result<PathBuf, RunError> {
     let mut recorder = ActionObservationRecorder::create(&prepared.staging_dir, &prepared.plan, &actions.action_plan)?;
     let mut emit = |event| recorder.record(event);
     crate::source_built_fixed_point_stagex_actions::run_transition(&actions.stagex, &mut emit)?;
@@ -314,6 +369,23 @@ pub(super) fn run_cold_attempt(
     )?;
     recorder.finish(&prepared.plan)?;
     validate_runtime_bounds(options, prepared)?;
+    Ok(native)
+}
+
+fn collect_cold_provider_observation(
+    actions: &PreparedColdActions,
+    native: &Path,
+) -> Result<crate::source_built_fixed_point_receipt::ColdProviderObservation, RunError> {
+    use crate::source_built_fixed_point_receipt::ColdProviderObservation;
+    use crate::source_built_fixed_point_receipt::ColdStageObservation;
+    let recipes = [
+        actions.stagex.transition_recipe(),
+        actions.stagex.publication_recipe(),
+        actions.native.recipe(),
+        actions.rust.recipe(),
+        &actions.mantle.recipes()[0],
+        &actions.mantle.recipes()[1],
+    ];
     let export_roles = [
         "stagex-transition",
         "stagex-provider",
@@ -334,23 +406,16 @@ pub(super) fn run_cold_attempt(
             producer_action_id: action_id.clone(),
             output_id: output_id.clone(),
             execution_journal_path: recipe.runtime_root.join("execution.jsonl"),
-            native_publication_audit_path: if index == 2 { Some(native.clone()) } else { None },
+            native_publication_audit_path: if index == 2 { Some(native.to_path_buf()) } else { None },
         });
     }
-    let observation = ColdProviderObservation {
+    Ok(ColdProviderObservation {
         stages,
         native_provider_path: actions.native.export("native.provider")?.path.clone(),
         rust_provider_path: actions.rust.recipe().export("full-source-rust-provider")?.path.clone(),
         rustc_path: actions.rust.recipe().export("rustc")?.path.clone(),
         toolchain_closure_path: actions.rust.recipe().export("toolchain-closure")?.path.clone(),
-    };
-    crate::source_built_fixed_point_receipt::write_cold_source_built_fixed_point_receipt(
-        &prepared.staging_dir,
-        &prepared.plan,
-        &observation,
-    )?;
-    validate_runtime_bounds(options, prepared)?;
-    Ok(false)
+    })
 }
 
 /// Private child: canonical source reconstruction, never externally supplied
@@ -359,101 +424,142 @@ pub(crate) fn cmd_source_built_replay(
     proof_root: &Path,
     stage_id: &str,
     capture_fd: i32,
-    expected_proof_digest: &str,
-    expected_action_plan_digest: &str,
-    host_mantle_digest: &str,
+    expected_digests: [&str; 3],
     bwrap: &Path,
 ) -> Result<(), RunError> {
-    use std::os::fd::FromRawFd;
-
     use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReadEnvironment;
     use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReadInput;
     use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReplayControl;
 
+    let [expected_proof_digest, expected_action_plan_digest, host_mantle_digest] = expected_digests;
     let mut port =
         crate::bootstrap_effect_port::BootstrapPort::new(&[(ReadEnvironment, 1), (ReadInput, 3), (ReplayControl, 5)])?;
     let result = (|| {
         port.call(ReadEnvironment, || validate_cold_compiler_environment(std::env::vars_os().map(|(name, _)| name)))?;
-        if capture_fd < 3 || !matches!(stage_id, "mantle-stage1" | "mantle-stage2") {
-            return Err(proof_error("invalid private replay stage/socket descriptor".into()));
-        }
-        for (label, digest) in [
-            ("proof", expected_proof_digest),
-            ("action plan", expected_action_plan_digest),
-            ("host Mantle", host_mantle_digest),
-        ] {
-            validate_expected_digest(label, digest)?;
-        }
-        if !proof_root.is_absolute()
-            || port
-                .call(ReadInput, || fs::canonicalize(proof_root))
-                .map_err(|error| proof_error(error.to_string()))?
-                != proof_root
-        {
-            return Err(proof_error("replay proof root must be absolute and nonsymlinked".into()));
-        }
-        let mut socket_type: libc::c_int = 0;
-        let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
-        port.call(ReplayControl, || {
-            if unsafe {
-                libc::getsockopt(
-                    capture_fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_TYPE,
-                    (&mut socket_type as *mut libc::c_int).cast(),
-                    &mut length,
-                )
-            } != 0
-                || socket_type != libc::SOCK_STREAM
-            {
-                return Err(proof_error("replay capture descriptor must be an inherited live stream socket".into()));
-            }
-            Ok(())
-        })?;
-        let descriptor_flags = port.call(ReplayControl, || {
-            let flags = unsafe { libc::fcntl(capture_fd, libc::F_GETFD) };
-            if flags < 0 {
-                return Err(proof_error("could not inspect replay control descriptor".into()));
-            }
-            Ok(flags)
-        })?;
-        port.call(ReplayControl, || {
-            if unsafe { libc::fcntl(capture_fd, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) } < 0 {
-                return Err(proof_error("could not isolate replay control descriptor from leaf children".into()));
-            }
-            Ok(())
-        })?;
-        let path = proof_root.join(PLAN_FILE);
-        let metadata = port
-            .call(ReadInput, || fs::symlink_metadata(&path))
-            .map_err(|error| proof_error(error.to_string()))?;
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-            return Err(proof_error("replay proof plan is not bounded regular source admission data".into()));
-        }
-        let proof: SourceBuiltFixedPointPlan = serde_json::from_slice(
-            &port.call(ReadInput, || fs::read(&path)).map_err(|error| proof_error(error.to_string()))?,
-        )
-        .map_err(|error| proof_error(error.to_string()))?;
-        crate::source_built_fixed_point::validate_source_built_fixed_point_plan(&proof)
-            .map_err(|error| proof_error(error.to_string()))?;
-        if proof.plan_digest_blake3 != expected_proof_digest {
-            return Err(proof_error("replay proof differs from parent's immutable source root".into()));
-        }
+        validate_replay_arguments(proof_root, stage_id, capture_fd, expected_digests, &mut port)?;
+        configure_replay_capture_socket(capture_fd, &mut port)?;
+        let proof = load_replay_proof(proof_root, expected_proof_digest, &mut port)?;
         let actions = prepare_cold_actions(proof_root, &proof, bwrap, host_mantle_digest)?;
         if actions.action_plan.digest_blake3 != expected_action_plan_digest {
             return Err(proof_error(
                 "reconstructed cold action plan differs from parent's frozen in-memory plan".into(),
             ));
         }
-        let mut stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(capture_fd) };
-        let timeout = Some(Duration::from_secs(proof.resource_bounds.elapsed_seconds_max));
-        port.call(ReplayControl, || stream.set_read_timeout(timeout))
-            .map_err(|error| proof_error(error.to_string()))?;
-        port.call(ReplayControl, || stream.set_write_timeout(timeout))
-            .map_err(|error| proof_error(error.to_string()))?;
-        crate::source_built_fixed_point_mantle_actions::replay_stage(&actions.mantle, stage_id, &mut stream)
+        run_replay_stream(&actions, stage_id, capture_fd, &proof, &mut port)
     })();
     port.finish(result)
+}
+
+fn validate_replay_arguments(
+    proof_root: &Path,
+    stage_id: &str,
+    capture_fd: i32,
+    expected_digests: [&str; 3],
+    port: &mut crate::bootstrap_effect_port::BootstrapPort,
+) -> Result<(), RunError> {
+    use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReadInput;
+    let [expected_proof_digest, expected_action_plan_digest, host_mantle_digest] = expected_digests;
+    if capture_fd < 3 || !matches!(stage_id, "mantle-stage1" | "mantle-stage2") {
+        return Err(proof_error("invalid private replay stage/socket descriptor".into()));
+    }
+    for (label, digest) in [
+        ("proof", expected_proof_digest),
+        ("action plan", expected_action_plan_digest),
+        ("host Mantle", host_mantle_digest),
+    ] {
+        validate_expected_digest(label, digest)?;
+    }
+    if !proof_root.is_absolute()
+        || port
+            .call(ReadInput, || fs::canonicalize(proof_root))
+            .map_err(|error| proof_error(error.to_string()))?
+            != proof_root
+    {
+        return Err(proof_error("replay proof root must be absolute and nonsymlinked".into()));
+    }
+    Ok(())
+}
+
+fn configure_replay_capture_socket(
+    capture_fd: i32,
+    port: &mut crate::bootstrap_effect_port::BootstrapPort,
+) -> Result<(), RunError> {
+    use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReplayControl;
+    let mut socket_type: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+    port.call(ReplayControl, || {
+        if unsafe {
+            libc::getsockopt(
+                capture_fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut socket_type as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        } != 0
+            || socket_type != libc::SOCK_STREAM
+        {
+            return Err(proof_error("replay capture descriptor must be an inherited live stream socket".into()));
+        }
+        Ok(())
+    })?;
+    let descriptor_flags = port.call(ReplayControl, || {
+        let flags = unsafe { libc::fcntl(capture_fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(proof_error("could not inspect replay control descriptor".into()));
+        }
+        Ok(flags)
+    })?;
+    port.call(ReplayControl, || {
+        if unsafe { libc::fcntl(capture_fd, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(proof_error("could not isolate replay control descriptor from leaf children".into()));
+        }
+        Ok(())
+    })
+}
+
+fn load_replay_proof(
+    proof_root: &Path,
+    expected_proof_digest: &str,
+    port: &mut crate::bootstrap_effect_port::BootstrapPort,
+) -> Result<SourceBuiltFixedPointPlan, RunError> {
+    use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReadInput;
+    let path = proof_root.join(PLAN_FILE);
+    let metadata = port
+        .call(ReadInput, || fs::symlink_metadata(&path))
+        .map_err(|error| proof_error(error.to_string()))?;
+    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err(proof_error("replay proof plan is not bounded regular source admission data".into()));
+    }
+    let proof: SourceBuiltFixedPointPlan = serde_json::from_slice(
+        &port.call(ReadInput, || fs::read(&path)).map_err(|error| proof_error(error.to_string()))?,
+    )
+    .map_err(|error| proof_error(error.to_string()))?;
+    crate::source_built_fixed_point::validate_source_built_fixed_point_plan(&proof)
+        .map_err(|error| proof_error(error.to_string()))?;
+    if proof.plan_digest_blake3 != expected_proof_digest {
+        return Err(proof_error("replay proof differs from parent's immutable source root".into()));
+    }
+    Ok(proof)
+}
+
+fn run_replay_stream(
+    actions: &PreparedColdActions,
+    stage_id: &str,
+    capture_fd: i32,
+    proof: &SourceBuiltFixedPointPlan,
+    port: &mut crate::bootstrap_effect_port::BootstrapPort,
+) -> Result<(), RunError> {
+    use std::os::fd::FromRawFd;
+
+    use mantle_application_contract::bootstrap_effects::BootstrapEffect::ReplayControl;
+    let mut stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(capture_fd) };
+    let timeout = Some(Duration::from_secs(proof.resource_bounds.elapsed_seconds_max));
+    port.call(ReplayControl, || stream.set_read_timeout(timeout))
+        .map_err(|error| proof_error(error.to_string()))?;
+    port.call(ReplayControl, || stream.set_write_timeout(timeout))
+        .map_err(|error| proof_error(error.to_string()))?;
+    crate::source_built_fixed_point_mantle_actions::replay_stage(&actions.mantle, stage_id, &mut stream)
 }
 
 #[cfg(test)]
