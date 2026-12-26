@@ -10,8 +10,14 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ReleaseEvidenceError;
+use crate::manifest::canonicalize_bounded_string_vec;
+use crate::manifest::require_expected_field;
+use crate::manifest::serialize_canonical;
 use crate::manifest::u32_count;
 use crate::manifest::validate_blake3_hex;
+use crate::manifest::validate_bounded_string_slice;
+use crate::manifest::validate_non_empty_u32_count;
+use crate::manifest::validate_optional_blake3_hex;
 use crate::manifest::validation_error;
 
 pub const ADVERSARIAL_HERMETICITY_GAUNTLET_REPORT_SCHEMA: &str = "mantle-adversarial-hermeticity-gauntlet-report-v1";
@@ -2006,17 +2012,11 @@ fn canonicalize_digest_vec(values: &mut Vec<String>, field_name: &str) -> Result
 }
 
 fn canonicalize_string_vec(values: &mut Vec<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    values.sort();
-    values.dedup();
-    validate_string_slice(values, field_name)
+    canonicalize_bounded_string_vec(values, MAX_GAUNTLET_STRING_SET_COUNT, field_name, MAX_GAUNTLET_STRING_BYTES_COUNT)
 }
 
 fn validate_string_slice(values: &[String], field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    validate_collection_limit(values.len(), MAX_GAUNTLET_STRING_SET_COUNT, field_name)?;
-    for value in values {
-        validate_non_empty_string(value, FieldName(field_name))?;
-    }
-    Ok(())
+    validate_bounded_string_slice(values, MAX_GAUNTLET_STRING_SET_COUNT, field_name, MAX_GAUNTLET_STRING_BYTES_COUNT)
 }
 
 fn canonicalize_blockers(blockers: &mut Vec<GauntletBlocker>) -> Result<(), ReleaseEvidenceError> {
@@ -2062,10 +2062,7 @@ fn validate_blocker(blocker: &GauntletBlocker) -> Result<(), ReleaseEvidenceErro
 }
 
 fn validate_optional_digest(value: &Option<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    if let Some(value) = value {
-        validate_blake3_hex(value, field_name)?;
-    }
-    Ok(())
+    validate_optional_blake3_hex(value.as_deref(), field_name)
 }
 
 fn validate_optional_string(value: &Option<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
@@ -2097,29 +2094,23 @@ fn validate_collection_limit(count: usize, limit: u32, field_name: &str) -> Resu
 }
 
 fn validate_report_cell_count(count: usize, field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    let count_u32 = u32_count(count, &format!("{field_name} count overflowed u32"))?;
-    if count_u32 == ZERO_COUNT {
-        return Err(validation_error(format!("{field_name} must include at least one entry")));
-    }
-    if count_u32 > MAX_GAUNTLET_CELL_COUNT {
-        return Err(validation_error(format!(
-            "{field_name} has {count_u32} entries, limit is {MAX_GAUNTLET_CELL_COUNT}"
-        )));
-    }
-    Ok(())
+    validate_non_empty_u32_count(
+        count,
+        MAX_GAUNTLET_CELL_COUNT,
+        &format!("{field_name} count overflowed u32"),
+        || format!("{field_name} must include at least one entry"),
+        |count_u32| format!("{field_name} has {count_u32} entries, limit is {MAX_GAUNTLET_CELL_COUNT}"),
+    )
 }
 
 fn validate_continuous_track_count(count: usize) -> Result<(), ReleaseEvidenceError> {
-    let count_u32 = u32_count(count, "continuous track count overflowed u32")?;
-    if count_u32 == ZERO_COUNT {
-        return Err(validation_error("continuous tracks must include at least one entry".to_string()));
-    }
-    if count_u32 > MAX_GAUNTLET_TRACK_COUNT {
-        return Err(validation_error(format!(
-            "continuous tracks has {count_u32} entries, limit is {MAX_GAUNTLET_TRACK_COUNT}"
-        )));
-    }
-    Ok(())
+    validate_non_empty_u32_count(
+        count,
+        MAX_GAUNTLET_TRACK_COUNT,
+        "continuous track count overflowed u32",
+        || "continuous tracks must include at least one entry".to_string(),
+        |count_u32| format!("continuous tracks has {count_u32} entries, limit is {MAX_GAUNTLET_TRACK_COUNT}"),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2129,30 +2120,27 @@ struct SchemaRequirement {
 }
 
 fn require_schema(actual: &String, requirement: SchemaRequirement) -> Result<(), ReleaseEvidenceError> {
-    if actual != requirement.expected {
-        return Err(validation_error(format!(
-            "{} must be {}, got {actual}",
-            requirement.field_name, requirement.expected
-        )));
-    }
-    Ok(())
-}
-
-fn serialize_canonical<T: Serialize>(value: &T, label: &str) -> Result<Vec<u8>, ReleaseEvidenceError> {
-    serde_json::to_vec(value).map_err(|err| ReleaseEvidenceError::Parse(format!("serializing {label}: {err}")))
+    require_expected_field(
+        crate::ExpectedLiteralField {
+            actual,
+            expected: requirement.expected,
+            field_name: requirement.field_name,
+        },
+        None,
+    )
 }
 
 #[derive(Debug)]
-struct GauntletBlockerInput<'a> {
-    evidence_class: &'a str,
-    message: &'a str,
-    next_action: &'a str,
-    axis: Option<String>,
-    expected_digest_blake3: Option<String>,
-    observed_digest_blake3: Option<String>,
+pub(crate) struct GauntletBlockerInput<'a> {
+    pub(crate) evidence_class: &'a str,
+    pub(crate) message: &'a str,
+    pub(crate) next_action: &'a str,
+    pub(crate) axis: Option<String>,
+    pub(crate) expected_digest_blake3: Option<String>,
+    pub(crate) observed_digest_blake3: Option<String>,
 }
 
-fn blocker(input: GauntletBlockerInput<'_>) -> GauntletBlocker {
+pub(crate) fn blocker(input: GauntletBlockerInput<'_>) -> GauntletBlocker {
     GauntletBlocker {
         evidence_class: input.evidence_class.to_string(),
         message: input.message.to_string(),

@@ -715,20 +715,7 @@ fn undeclared_effect_reasons(receipt: &DeterministicBuildProofReceipt) -> Vec<St
 }
 
 fn validate_string_set(values: &[String], field: &str) -> Result<(), ReleaseEvidenceError> {
-    let mut seen = BTreeSet::new();
-    for value in values {
-        if value.trim().is_empty() {
-            return Err(validation_error(format!(
-                "deterministic build proof receipt {field} entries must not be empty"
-            )));
-        }
-        if !seen.insert(value) {
-            return Err(validation_error(format!(
-                "deterministic build proof receipt {field} contains duplicate {value}"
-            )));
-        }
-    }
-    Ok(())
+    crate::manifest::validate_unique_non_empty_strings(values, &format!("deterministic build proof receipt {field}"))
 }
 
 fn classify_deterministic_build_proof(

@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::manifest::DiagnosticField;
+
 const MAX_REFERENCE_COUNT: usize = 16;
 const MAX_RELEASE_PROFILE_COUNT: usize = 16;
 const MAX_WORKER_RECEIPT_COUNT: usize = 64;
@@ -20,18 +22,6 @@ const _: () = {
         "worker receipt limit must cover the reference inventory"
     );
 };
-
-struct CountBound<'a> {
-    field_name: &'a str,
-    actual_count: usize,
-    maximum_count: usize,
-}
-
-#[derive(Clone, Copy)]
-struct DiagnosticText<'a> {
-    value: &'a str,
-    field_name: &'a str,
-}
 
 struct RequiredFragment<'a> {
     value: &'a str,
@@ -147,61 +137,37 @@ pub fn validate_oxide_release_worker_fixture(fixture: OxideReleaseWorkerFixture)
 
 fn validate_fixture_collection_bounds(fixture: &OxideReleaseWorkerFixture, diagnostics: &mut Vec<String>) {
     let diagnostic_count_before = diagnostics.len();
-    for bound in [
-        CountBound {
-            field_name: "references",
-            actual_count: fixture.references.len(),
-            maximum_count: MAX_REFERENCE_COUNT,
-        },
-        CountBound {
-            field_name: "release_profiles",
-            actual_count: fixture.release_profiles.len(),
-            maximum_count: MAX_RELEASE_PROFILE_COUNT,
-        },
-        CountBound {
-            field_name: "worker_receipts",
-            actual_count: fixture.worker_receipts.len(),
-            maximum_count: MAX_WORKER_RECEIPT_COUNT,
-        },
-        CountBound {
-            field_name: "cancellation_outcomes",
-            actual_count: fixture.cancellation_outcomes.len(),
-            maximum_count: MAX_CANCELLATION_OUTCOME_COUNT,
-        },
-        CountBound {
-            field_name: "claim_texts",
-            actual_count: fixture.claim_texts.len(),
-            maximum_count: MAX_CLAIM_TEXT_COUNT,
-        },
+    for (field_name, actual_count, maximum_count) in [
+        ("references", fixture.references.len(), MAX_REFERENCE_COUNT),
+        ("release_profiles", fixture.release_profiles.len(), MAX_RELEASE_PROFILE_COUNT),
+        ("worker_receipts", fixture.worker_receipts.len(), MAX_WORKER_RECEIPT_COUNT),
+        ("cancellation_outcomes", fixture.cancellation_outcomes.len(), MAX_CANCELLATION_OUTCOME_COUNT),
+        ("claim_texts", fixture.claim_texts.len(), MAX_CLAIM_TEXT_COUNT),
     ] {
-        validate_bounded_count(bound, diagnostics);
+        if actual_count > maximum_count {
+            diagnostics.push(format!("{field_name} exceeds maximum count {maximum_count}"));
+        }
     }
     debug_assert!(diagnostics.len() >= diagnostic_count_before);
-}
-
-fn validate_bounded_count(bound: CountBound<'_>, diagnostics: &mut Vec<String>) {
-    if bound.actual_count > bound.maximum_count {
-        diagnostics.push(format!("{} exceeds maximum count {}", bound.field_name, bound.maximum_count));
-    }
 }
 
 fn validate_reference_inventory(references: &[ReferenceIntake], diagnostics: &mut Vec<String>) {
     for reference in references {
         push_required_texts(
             &[
-                DiagnosticText {
+                DiagnosticField {
                     value: &reference.source_repository,
                     field_name: "reference.source_repository",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &reference.intended_adaptation,
                     field_name: "reference.intended_adaptation",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &reference.license_posture,
                     field_name: "reference.license_posture",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &reference.trust_boundary,
                     field_name: "reference.trust_boundary",
                 },
@@ -217,7 +183,7 @@ fn validate_reference_inventory(references: &[ReferenceIntake], diagnostics: &mu
             diagnostics,
         );
         push_no_overclaim(
-            DiagnosticText {
+            DiagnosticField {
                 value: &reference.non_claim_boundary,
                 field_name: "reference.non_claim_boundary",
             },
@@ -230,19 +196,19 @@ fn validate_release_profiles(profiles: &[ReleaseRepositoryProfile], diagnostics:
     for profile in profiles {
         push_required_texts(
             &[
-                DiagnosticText {
+                DiagnosticField {
                     value: &profile.profile_id,
                     field_name: "release_profile.profile_id",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &profile.signed_metadata_identity,
                     field_name: "release_profile.signed_metadata_identity",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &profile.expiration_policy,
                     field_name: "release_profile.expiration_policy",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &profile.trust_root,
                     field_name: "release_profile.trust_root",
                 },
@@ -265,15 +231,15 @@ fn validate_release_target(target: &ReleaseTargetProfile, diagnostics: &mut Vec<
     let diagnostic_count_before = diagnostics.len();
     push_required_texts(
         &[
-            DiagnosticText {
+            DiagnosticField {
                 value: &target.artifact_identity,
                 field_name: "release_target.artifact_identity",
             },
-            DiagnosticText {
+            DiagnosticField {
                 value: &target.release_role,
                 field_name: "release_target.release_role",
             },
-            DiagnosticText {
+            DiagnosticField {
                 value: &target.signed_metadata_role,
                 field_name: "release_target.signed_metadata_role",
             },
@@ -295,27 +261,27 @@ fn validate_worker_receipts(receipts: &[WorkerReceiptProfile], diagnostics: &mut
     for receipt in receipts {
         push_required_texts(
             &[
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.job_id,
                     field_name: "worker_receipt.job_id",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.input_identity,
                     field_name: "worker_receipt.input_identity",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.target_profile,
                     field_name: "worker_receipt.target_profile",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.worker_identity,
                     field_name: "worker_receipt.worker_identity",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.log_identity,
                     field_name: "worker_receipt.log_identity",
                 },
-                DiagnosticText {
+                DiagnosticField {
                     value: &receipt.replayable_event_id,
                     field_name: "worker_receipt.replayable_event_id",
                 },
@@ -354,7 +320,7 @@ fn validate_cancellation_outcomes(outcomes: &[CancellationOutcomeProfile], diagn
 fn validate_claim_texts(claim_texts: &[String], diagnostics: &mut Vec<String>) {
     for claim_text in claim_texts {
         push_no_overclaim(
-            DiagnosticText {
+            DiagnosticField {
                 value: claim_text,
                 field_name: "claim_text",
             },
@@ -363,7 +329,7 @@ fn validate_claim_texts(claim_texts: &[String], diagnostics: &mut Vec<String>) {
     }
 }
 
-fn push_required_texts(fields: &[DiagnosticText<'_>], diagnostics: &mut Vec<String>) {
+fn push_required_texts(fields: &[DiagnosticField<'_>], diagnostics: &mut Vec<String>) {
     let diagnostic_count_before = diagnostics.len();
     for field in fields {
         push_nonempty(*field, diagnostics);
@@ -372,7 +338,7 @@ fn push_required_texts(fields: &[DiagnosticText<'_>], diagnostics: &mut Vec<Stri
     debug_assert!(fields.iter().all(|field| !field.field_name.is_empty()));
 }
 
-fn push_nonempty(field: DiagnosticText<'_>, diagnostics: &mut Vec<String>) {
+fn push_nonempty(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
     if field.value.trim().is_empty() {
         diagnostics.push(format!("{} must not be empty", field.field_name));
     }
@@ -384,7 +350,7 @@ fn push_required_fragment(field: RequiredFragment<'_>, diagnostics: &mut Vec<Str
     }
 }
 
-fn push_no_overclaim(field: DiagnosticText<'_>, diagnostics: &mut Vec<String>) {
+fn push_no_overclaim(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
     let lower = field.value.to_ascii_lowercase();
     for fragment in OVERCLAIM_FRAGMENTS {
         if lower.contains(fragment) {

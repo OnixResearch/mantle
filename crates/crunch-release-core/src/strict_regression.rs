@@ -11,10 +11,17 @@ use serde::Serialize;
 
 use crate::ReleaseEvidenceError;
 use crate::gauntlet::GauntletBlocker;
+use crate::gauntlet::GauntletBlockerInput;
 use crate::gauntlet::GauntletMode;
 use crate::gauntlet::GauntletVerdict;
+use crate::gauntlet::blocker;
+use crate::manifest::DiagnosticField;
+use crate::manifest::canonicalize_bounded_string_vec;
+use crate::manifest::require_expected_field;
+use crate::manifest::serialize_canonical;
 use crate::manifest::u32_count;
 use crate::manifest::validate_blake3_hex;
+use crate::manifest::validate_optional_blake3_hex;
 use crate::manifest::validation_error;
 
 pub const STRICT_HERMETICITY_REGRESSION_SUITE_PLAN_SCHEMA: &str = "mantle-strict-hermeticity-regression-suite-plan-v1";
@@ -38,20 +45,6 @@ const AXIS_TEMP_ROOT_DEPENDENCE: &str = "temp-root-dependence";
 const AXIS_NONDETERMINISTIC_OUTPUT: &str = "nondeterministic-output";
 
 const NON_CLAIM_STRICT_REGRESSION_BLOCKED: &str = "strict-hermeticity-regression-blocked";
-
-struct StringField<'a> {
-    value: &'a str,
-    name: &'a str,
-}
-
-struct GauntletBlockerInput<'a> {
-    evidence_class: &'a str,
-    message: &'a str,
-    next_action: &'a str,
-    axis: Option<String>,
-    expected_digest_blake3: Option<String>,
-    observed_digest_blake3: Option<String>,
-}
 
 const REQUIRED_REGRESSION_AXES: &[&str] = &[
     AXIS_CLEAN_STRICT,
@@ -149,13 +142,13 @@ pub fn canonical_strict_hermeticity_regression_suite_plan(
         field_name: "strict hermeticity regression plan schema",
     })?;
     plan.schema = STRICT_HERMETICITY_REGRESSION_SUITE_PLAN_SCHEMA.to_string();
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &plan.suite_id,
-        name: "strict regression suite_id",
+        field_name: "strict regression suite_id",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &plan.plan_version,
-        name: "strict regression plan_version",
+        field_name: "strict regression plan_version",
     })?;
     validate_case_count(plan.cases.len(), "strict regression plan cases")?;
     plan.cases.sort_by(|left, right| left.case_id.cmp(&right.case_id));
@@ -190,9 +183,9 @@ pub fn evaluate_strict_hermeticity_regression_suite(
     plan: StrictHermeticityRegressionSuitePlan,
     evidence: Vec<StrictHermeticityRegressionCaseEvidence>,
 ) -> Result<StrictHermeticityRegressionSuiteReport, ReleaseEvidenceError> {
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &run_id,
-        name: "strict regression run_id",
+        field_name: "strict regression run_id",
     })?;
     let plan = canonical_strict_hermeticity_regression_suite_plan(plan)?;
     let plan_digest_blake3 = strict_hermeticity_regression_suite_plan_digest_blake3(plan.clone())?;
@@ -239,17 +232,17 @@ pub fn canonical_strict_hermeticity_regression_suite_report(
         field_name: "strict hermeticity regression report schema",
     })?;
     report.schema = STRICT_HERMETICITY_REGRESSION_SUITE_REPORT_SCHEMA.to_string();
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &report.run_id,
-        name: "strict regression run_id",
+        field_name: "strict regression run_id",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &report.suite_id,
-        name: "strict regression suite_id",
+        field_name: "strict regression suite_id",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &report.plan_version,
-        name: "strict regression plan_version",
+        field_name: "strict regression plan_version",
     })?;
     validate_blake3_hex(&report.plan_digest_blake3, DIGEST_FIELD_PLAN)?;
     validate_case_count(report.cases.len(), "strict regression report cases")?;
@@ -281,13 +274,13 @@ pub fn strict_hermeticity_regression_suite_report_digest_blake3(
 fn validate_plan_case(case: &mut StrictHermeticityRegressionCasePlan) -> Result<(), ReleaseEvidenceError> {
     debug_assert!(!STRICT_HERMETICITY_REGRESSION_SUITE_PLAN_SCHEMA.is_empty());
     debug_assert!(!REQUIRED_REGRESSION_AXES.is_empty());
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.case_id,
-        name: "strict regression case_id",
+        field_name: "strict regression case_id",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.perturbation_axis,
-        name: "strict regression perturbation_axis",
+        field_name: "strict regression perturbation_axis",
     })?;
     if case.mode != GauntletMode::Strict {
         return Err(validation_error(format!("strict regression case {} must run in strict mode", case.case_id)));
@@ -297,9 +290,9 @@ fn validate_plan_case(case: &mut StrictHermeticityRegressionCasePlan) -> Result<
         &case.required_blocker_or_audit_class,
         "strict regression required_blocker_or_audit_class",
     )?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.unsupported_host_non_claim,
-        name: "strict regression unsupported_host_non_claim",
+        field_name: "strict regression unsupported_host_non_claim",
     })?;
     validate_optional_digest(&case.expected_output_digest_blake3, "strict regression expected_output_digest_blake3")?;
     Ok(())
@@ -337,9 +330,9 @@ fn collect_case_evidence(
 }
 
 fn validate_case_evidence(evidence: &mut StrictHermeticityRegressionCaseEvidence) -> Result<(), ReleaseEvidenceError> {
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &evidence.case_id,
-        name: "strict regression evidence case_id",
+        field_name: "strict regression evidence case_id",
     })?;
     canonicalize_string_vec(
         &mut evidence.observed_blocker_or_audit_classes,
@@ -593,21 +586,21 @@ fn unplanned_case_blockers(
 }
 
 fn canonicalize_case_report(case: &mut StrictHermeticityRegressionCaseReport) -> Result<(), ReleaseEvidenceError> {
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.case_id,
-        name: "strict regression report case_id",
+        field_name: "strict regression report case_id",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.perturbation_axis,
-        name: "strict regression report perturbation_axis",
+        field_name: "strict regression report perturbation_axis",
     })?;
     validate_optional_string(
         &case.required_blocker_or_audit_class,
         "strict regression report required_blocker_or_audit_class",
     )?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &case.unsupported_host_non_claim,
-        name: "strict regression report unsupported_host_non_claim",
+        field_name: "strict regression report unsupported_host_non_claim",
     })?;
     validate_optional_digest(
         &case.expected_output_digest_blake3,
@@ -652,25 +645,12 @@ fn validate_case_limit_count(count_u32: u32, field_name: &str) -> Result<(), Rel
 }
 
 fn canonicalize_string_vec(values: &mut Vec<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    values.sort();
-    values.dedup();
-    validate_string_slice(values, field_name)
-}
-
-fn validate_string_slice(values: &[String], field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    let count_u32 = u32_count(values.len(), &format!("{field_name} count overflowed u32"))?;
-    if count_u32 > MAX_STRICT_REGRESSION_CLASS_COUNT {
-        return Err(validation_error(format!(
-            "{field_name} has {count_u32} entries, limit is {MAX_STRICT_REGRESSION_CLASS_COUNT}"
-        )));
-    }
-    for value in values {
-        validate_non_empty_string(StringField {
-            value,
-            name: field_name,
-        })?;
-    }
-    Ok(())
+    canonicalize_bounded_string_vec(
+        values,
+        MAX_STRICT_REGRESSION_CLASS_COUNT,
+        field_name,
+        MAX_STRICT_REGRESSION_STRING_BYTES,
+    )
 }
 
 fn canonicalize_blockers(blockers: &mut Vec<GauntletBlocker>) -> Result<(), ReleaseEvidenceError> {
@@ -711,17 +691,17 @@ fn canonicalize_blockers(blockers: &mut Vec<GauntletBlocker>) -> Result<(), Rele
 }
 
 fn validate_blocker(blocker: &GauntletBlocker) -> Result<(), ReleaseEvidenceError> {
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &blocker.evidence_class,
-        name: "strict regression blocker.evidence_class",
+        field_name: "strict regression blocker.evidence_class",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &blocker.message,
-        name: "strict regression blocker.message",
+        field_name: "strict regression blocker.message",
     })?;
-    validate_non_empty_string(StringField {
+    validate_non_empty_string(DiagnosticField {
         value: &blocker.next_action,
-        name: "strict regression blocker.next_action",
+        field_name: "strict regression blocker.next_action",
     })?;
     validate_optional_string(&blocker.axis, "strict regression blocker.axis")?;
     validate_optional_digest(&blocker.expected_digest_blake3, "strict regression blocker.expected_digest_blake3")?;
@@ -730,56 +710,32 @@ fn validate_blocker(blocker: &GauntletBlocker) -> Result<(), ReleaseEvidenceErro
 }
 
 fn validate_optional_digest(value: &Option<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    if let Some(value) = value {
-        validate_blake3_hex(value, field_name)?;
-    }
-    Ok(())
+    validate_optional_blake3_hex(value.as_deref(), field_name)
 }
 
 fn validate_optional_string(value: &Option<String>, field_name: &str) -> Result<(), ReleaseEvidenceError> {
     if let Some(value) = value {
-        validate_non_empty_string(StringField {
-            value,
-            name: field_name,
-        })?;
+        validate_non_empty_string(DiagnosticField { value, field_name })?;
     }
     Ok(())
 }
 
-fn validate_non_empty_string(field: StringField<'_>) -> Result<(), ReleaseEvidenceError> {
+fn validate_non_empty_string(field: DiagnosticField<'_>) -> Result<(), ReleaseEvidenceError> {
     if field.value.is_empty() {
-        return Err(validation_error(format!("{} must not be empty", field.name)));
+        return Err(validation_error(format!("{} must not be empty", field.field_name)));
     }
-    let byte_count = u32_count(field.value.len(), &format!("{} length overflowed u32", field.name))?;
+    let byte_count = u32_count(field.value.len(), &format!("{} length overflowed u32", field.field_name))?;
     if byte_count > MAX_STRICT_REGRESSION_STRING_BYTES {
-        return Err(validation_error(format!("{} exceeds {MAX_STRICT_REGRESSION_STRING_BYTES} bytes", field.name)));
-    }
-    Ok(())
-}
-
-fn require_schema(requirement: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
-    if requirement.actual != requirement.expected {
         return Err(validation_error(format!(
-            "{} must be {}, got {}",
-            requirement.field_name, requirement.expected, requirement.actual
+            "{} exceeds {MAX_STRICT_REGRESSION_STRING_BYTES} bytes",
+            field.field_name
         )));
     }
     Ok(())
 }
 
-fn serialize_canonical<T: Serialize>(value: &T, label: &str) -> Result<Vec<u8>, ReleaseEvidenceError> {
-    serde_json::to_vec(value).map_err(|err| ReleaseEvidenceError::Parse(format!("serializing {label}: {err}")))
-}
-
-fn blocker(input: GauntletBlockerInput<'_>) -> GauntletBlocker {
-    GauntletBlocker {
-        evidence_class: input.evidence_class.to_string(),
-        message: input.message.to_string(),
-        next_action: input.next_action.to_string(),
-        axis: input.axis,
-        expected_digest_blake3: input.expected_digest_blake3,
-        observed_digest_blake3: input.observed_digest_blake3,
-    }
+fn require_schema(requirement: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
+    require_expected_field(requirement, None)
 }
 
 #[cfg(test)]

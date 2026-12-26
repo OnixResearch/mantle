@@ -186,14 +186,7 @@ pub struct ReleaseWorkflowIdentity {
     pub version: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderFixedPointProofArtifact {
-    pub kind: BundledArtifactKind,
-    pub relative_path: String,
-    pub size_bytes: u64,
-    pub digest_blake3: String,
-    pub evidence_role: String,
-}
+pub type ProviderFixedPointProofArtifact = RoleBoundedReleaseArtifact;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderFixedPointReleaseArtifactBinding {
@@ -1185,9 +1178,9 @@ struct FunctionAddressVerificationLinks {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DiagnosticField<'a> {
-    value: &'a str,
-    field_name: &'a str,
+pub(crate) struct DiagnosticField<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) field_name: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1401,7 +1394,7 @@ fn validate_stack_provenance_paths_and_hashes(
     ];
     debug_assert!(!paths.is_empty());
     for field in paths {
-        push_relative_path_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_relative_member_path(field.value, field.field_name), diagnostics);
     }
     let digests = [
         DiagnosticField {
@@ -1419,18 +1412,12 @@ fn validate_stack_provenance_paths_and_hashes(
     ];
     debug_assert!(!digests.is_empty());
     for field in digests {
-        push_blake3_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_blake3_hex(field.value, field.field_name), diagnostics);
     }
 }
 
-fn push_relative_path_diagnostic(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if let Err(error) = validate_relative_member_path(field.value, field.field_name) {
-        diagnostics.push(error.to_string());
-    }
-}
-
-fn push_blake3_diagnostic(field: DiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if let Err(error) = validate_blake3_hex(field.value, field.field_name) {
+fn push_validation_diagnostic(result: Result<(), ReleaseEvidenceError>, diagnostics: &mut Vec<String>) {
+    if let Err(error) = result {
         diagnostics.push(error.to_string());
     }
 }
@@ -1603,7 +1590,7 @@ fn validate_function_address_paths_and_hashes(
     ];
     debug_assert!(!paths.is_empty());
     for field in paths {
-        push_relative_path_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_relative_member_path(field.value, field.field_name), diagnostics);
     }
     let digests = [
         DiagnosticField {
@@ -1625,7 +1612,7 @@ fn validate_function_address_paths_and_hashes(
     ];
     debug_assert!(!digests.is_empty());
     for field in digests {
-        push_blake3_diagnostic(field, diagnostics);
+        push_validation_diagnostic(validate_blake3_hex(field.value, field.field_name), diagnostics);
     }
 }
 
@@ -1716,18 +1703,15 @@ fn validate_optional_kamacite_function_address_external_link(
                 },
                 diagnostics,
             );
-            push_relative_path_diagnostic(
-                DiagnosticField {
-                    value: relative_path,
-                    field_name: "function_address_evidence.kamacite_receipt_relative_path",
-                },
+            push_validation_diagnostic(
+                validate_relative_member_path(
+                    relative_path,
+                    "function_address_evidence.kamacite_receipt_relative_path",
+                ),
                 diagnostics,
             );
-            push_blake3_diagnostic(
-                DiagnosticField {
-                    value: digest_blake3,
-                    field_name: "function_address_evidence.kamacite_receipt_digest_blake3",
-                },
+            push_validation_diagnostic(
+                validate_blake3_hex(digest_blake3, "function_address_evidence.kamacite_receipt_digest_blake3"),
                 diagnostics,
             );
             validate_function_address_external_link(
@@ -2842,6 +2826,100 @@ pub(crate) fn validation_error(message: String) -> ReleaseEvidenceError {
 
 pub(crate) fn u32_count(count: usize, overflow_message: &str) -> Result<u32, ReleaseEvidenceError> {
     u32::try_from(count).map_err(|_| validation_error(overflow_message.to_string()))
+}
+
+pub(crate) fn validate_optional_blake3_hex(
+    digest_hex: Option<&str>,
+    field_name: &str,
+) -> Result<(), ReleaseEvidenceError> {
+    if let Some(digest_hex) = digest_hex {
+        validate_blake3_hex(digest_hex, field_name)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn serialize_canonical<T: Serialize>(value: &T, label: &str) -> Result<Vec<u8>, ReleaseEvidenceError> {
+    serde_json::to_vec(value).map_err(|err| ReleaseEvidenceError::Parse(format!("serializing {label}: {err}")))
+}
+
+pub(crate) fn validate_unique_non_empty_strings(values: &[String], label: &str) -> Result<(), ReleaseEvidenceError> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if value.trim().is_empty() {
+            return Err(validation_error(format!("{label} entries must not be empty")));
+        }
+        if !seen.insert(value) {
+            return Err(validation_error(format!("{label} contains duplicate {value}")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_non_empty_u32_count(
+    count: usize,
+    max: u32,
+    overflow_msg: &str,
+    empty_err: impl FnOnce() -> String,
+    limit_err: impl FnOnce(u32) -> String,
+) -> Result<(), ReleaseEvidenceError> {
+    let count_u32 = u32_count(count, overflow_msg)?;
+    if count_u32 == 0 {
+        return Err(validation_error(empty_err()));
+    }
+    if count_u32 > max {
+        return Err(validation_error(limit_err(count_u32)));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_expected_field(
+    field: crate::ExpectedLiteralField<'_>,
+    linkage_prefix: Option<&str>,
+) -> Result<(), ReleaseEvidenceError> {
+    if field.actual != field.expected {
+        let message = match linkage_prefix {
+            Some(prefix) => format!(
+                "{prefix} {} linkage mismatch: expected {}, got {}",
+                field.field_name, field.expected, field.actual
+            ),
+            None => format!("{} must be {}, got {}", field.field_name, field.expected, field.actual),
+        };
+        return Err(validation_error(message));
+    }
+    Ok(())
+}
+
+pub(crate) fn canonicalize_bounded_string_vec(
+    values: &mut Vec<String>,
+    max_entries: u32,
+    field_name: &str,
+    max_bytes: u32,
+) -> Result<(), ReleaseEvidenceError> {
+    values.sort();
+    values.dedup();
+    validate_bounded_string_slice(values, max_entries, field_name, max_bytes)
+}
+
+pub(crate) fn validate_bounded_string_slice(
+    values: &[String],
+    max_entries: u32,
+    field_name: &str,
+    max_bytes: u32,
+) -> Result<(), ReleaseEvidenceError> {
+    let count_u32 = u32_count(values.len(), &format!("{field_name} count overflowed u32"))?;
+    if count_u32 > max_entries {
+        return Err(validation_error(format!("{field_name} has {count_u32} entries, limit is {max_entries}")));
+    }
+    for value in values {
+        if value.is_empty() {
+            return Err(validation_error(format!("{field_name} must not be empty")));
+        }
+        let byte_count = u32_count(value.len(), &format!("{field_name} length overflowed u32"))?;
+        if byte_count > max_bytes {
+            return Err(validation_error(format!("{field_name} exceeds {max_bytes} bytes")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

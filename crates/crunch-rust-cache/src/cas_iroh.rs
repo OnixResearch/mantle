@@ -1651,18 +1651,15 @@ struct RemoteRustcToolchain {
 }
 
 fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
-    let p = Path::new(bin);
-    if p.components().count() > 1 {
-        return fs::canonicalize(p).ok().or_else(|| p.is_file().then(|| p.to_path_buf()));
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return fs::canonicalize(&candidate).ok().or(Some(candidate));
-        }
-    }
-    None
+    let direct = Path::new(bin);
+    let candidate = if direct.components().count() > 1 {
+        direct.is_file().then(|| direct.to_path_buf())
+    } else {
+        std::env::var_os("PATH").and_then(|path_var| {
+            std::env::split_paths(&path_var).map(|dir| dir.join(bin)).find(|candidate| candidate.is_file())
+        })
+    }?;
+    Some(fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 fn resolve_remote_rustc_toolchain() -> Result<RemoteRustcToolchain, String> {
@@ -1727,14 +1724,6 @@ fn resolve_remote_rustc_toolchain() -> Result<RemoteRustcToolchain, String> {
     Ok(resolved)
 }
 
-fn parse_ar_decimal_size(field: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(field).ok()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    text.parse::<usize>().ok()
-}
-
 fn canonicalize_remote_ar_in_place(bytes: &mut [u8]) -> Result<bool, String> {
     if !bytes.starts_with(AR_ARCHIVE_MAGIC) {
         return Ok(false);
@@ -1757,7 +1746,12 @@ fn canonicalize_remote_ar_in_place(bytes: &mut [u8]) -> Result<bool, String> {
             malformed_seen = true;
             break;
         }
-        let Some(member_size) = parse_ar_decimal_size(&bytes[offset + 48..offset + 58]) else {
+        let Some(member_size) = std::str::from_utf8(&bytes[offset + 48..offset + 58])
+            .ok()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<usize>().ok())
+        else {
             malformed_seen = true;
             break;
         };
@@ -1806,9 +1800,9 @@ struct LandlockPathBeneathAttr {
 }
 
 #[cfg(target_os = "linux")]
-fn remote_landlock_abi_version() -> i32 {
-    static LANDLOCK_ABI: OnceLock<i32> = OnceLock::new();
-    *LANDLOCK_ABI.get_or_init(|| {
+fn remote_landlock_handled_fs_mask() -> Option<u64> {
+    static LANDLOCK_MASK: OnceLock<Option<u64>> = OnceLock::new();
+    *LANDLOCK_MASK.get_or_init(|| {
         // SAFETY: Querying Landlock ABI version with NULL attr and size 0 is read-only.
         let rc = unsafe {
             libc::syscall(
@@ -1818,22 +1812,18 @@ fn remote_landlock_abi_version() -> i32 {
                 LANDLOCK_CREATE_RULESET_VERSION,
             )
         };
-        i32::try_from(rc).ok().filter(|version| *version > 0).unwrap_or(0)
+        let abi = i32::try_from(rc).ok().filter(|version| *version > 0)?;
+        Some(if abi >= 2 {
+            LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER
+        } else {
+            LANDLOCK_ABI_V1_ALL_FS
+        })
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn remote_landlock_abi_version() -> i32 {
-    0
-}
-
-#[cfg(target_os = "linux")]
-const fn remote_landlock_handled_fs_mask(abi: i32) -> u64 {
-    if abi >= 2 {
-        LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER
-    } else {
-        LANDLOCK_ABI_V1_ALL_FS
-    }
+const fn remote_landlock_handled_fs_mask() -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1844,29 +1834,21 @@ struct PreparedRemoteLandlockRules {
 
 #[cfg(target_os = "linux")]
 fn add_remote_landlock_path(map: &mut BTreeMap<PathBuf, u64>, path: &Path, access: u64) {
-    let Ok(meta) = fs::metadata(path) else {
-        return;
-    };
-    let effective = if meta.is_dir() {
-        access
-    } else {
-        access & LANDLOCK_ACCESS_FILE_ONLY_MASK
-    };
-    if effective == 0 {
-        return;
-    }
-    *map.entry(path.to_path_buf()).or_insert(0) |= effective;
-    if let Ok(canon) = fs::canonicalize(path)
-        && canon != path
-        && let Ok(canon_meta) = fs::metadata(&canon)
-    {
-        let canon_effective = if canon_meta.is_dir() {
+    let candidates = [
+        Some(path.to_path_buf()),
+        fs::canonicalize(path).ok().filter(|canon| canon != path),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        let effective = if meta.is_dir() {
             access
         } else {
             access & LANDLOCK_ACCESS_FILE_ONLY_MASK
         };
-        if canon_effective != 0 {
-            *map.entry(canon).or_insert(0) |= canon_effective;
+        if effective != 0 {
+            *map.entry(candidate).or_insert(0) |= effective;
         }
     }
 }
@@ -1880,7 +1862,8 @@ fn prepare_remote_sandbox_rules(
 ) -> Result<PreparedRemoteLandlockRules, String> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let handled_access_fs = remote_landlock_handled_fs_mask(remote_landlock_abi_version());
+    let handled_access_fs =
+        remote_landlock_handled_fs_mask().ok_or_else(|| "remote Landlock ABI unavailable".to_string())?;
     let mut allowlist: BTreeMap<PathBuf, u64> = BTreeMap::new();
 
     for sys_path in ["/nix/store", "/lib", "/lib64", "/usr", "/run/current-system/sw", "/dev"] {
@@ -2031,7 +2014,7 @@ fn handle_exec_rustc_action(
         Err(err) => return encode_error_response(&err),
     };
 
-    let landlock_active = cfg!(target_os = "linux") && remote_landlock_abi_version() > 0;
+    let landlock_active = remote_landlock_handled_fs_mask().is_some();
     let net_ns_isolated = cfg!(target_os = "linux");
     let pre_admission = decide_sandbox_admission(SandboxFacts {
         landlock_active,
@@ -2629,22 +2612,74 @@ fn validate_alpn(alpn: &str) -> Result<(), CasServerError> {
     Ok(())
 }
 
+fn fmt_remote_addr_debug(f: &mut fmt::Formatter<'_>, label: &str, remote_addr: SocketAddr) -> fmt::Result {
+    f.debug_struct(label).field("remote_addr", &remote_addr).finish()
+}
+
 /// Bidirectional Ed25519-authenticated QUIC stream implementing Tokio [`AsyncRead`] and
-/// [`AsyncWrite`], abstracting `quinn` stream and connection lifetime management.
-pub struct QuicBiStream {
+/// [`AsyncWrite`], parameterized by connection-lifetime ownership (`M`).
+pub struct QuicStream<M> {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    finish_context: &'static str,
+    meta: M,
+}
+
+impl<M> QuicStream<M> {
+    /// Mark the outgoing half of this bidirectional QUIC stream as finished (`FIN`).
+    pub fn finish_send(&mut self) -> Result<(), CasServerError> {
+        self.send.finish().map_err(|err| CasServerError::Io {
+            context: self.finish_context.to_string(),
+            source: std::io::Error::other(err.to_string()),
+        })
+    }
+}
+
+impl<M: Unpin> AsyncRead for QuicStream<M> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
+    }
+}
+
+impl<M: Unpin> AsyncWrite for QuicStream<M> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
+    }
+}
+
+#[doc(hidden)]
+pub struct QuicBiMeta {
     connection: quinn::Connection,
     client_endpoint: Option<Endpoint>,
     closed: bool,
 }
 
+impl Drop for QuicBiMeta {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.connection.close(1u32.into(), b"stream-dropped");
+        }
+    }
+}
+
+/// Bidirectional Ed25519-authenticated QUIC stream implementing Tokio [`AsyncRead`] and
+/// [`AsyncWrite`], abstracting `quinn` stream and connection lifetime management.
+pub type QuicBiStream = QuicStream<QuicBiMeta>;
+
 impl fmt::Debug for QuicBiStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuicBiStream")
-            .field("remote_addr", &self.connection.remote_address())
-            .field("is_client", &self.client_endpoint.is_some())
-            .field("closed", &self.closed)
+            .field("remote_addr", &self.meta.connection.remote_address())
+            .field("is_client", &self.meta.client_endpoint.is_some())
+            .field("closed", &self.meta.closed)
             .finish()
     }
 }
@@ -2654,9 +2689,12 @@ impl QuicBiStream {
         Self {
             send,
             recv,
-            connection,
-            client_endpoint: None,
-            closed: false,
+            finish_context: "finish-quic-bi-send-stream",
+            meta: QuicBiMeta {
+                connection,
+                client_endpoint: None,
+                closed: false,
+            },
         }
     }
 
@@ -2669,72 +2707,44 @@ impl QuicBiStream {
         Self {
             send,
             recv,
-            connection,
-            client_endpoint: Some(endpoint),
-            closed: false,
+            finish_context: "finish-quic-bi-send-stream",
+            meta: QuicBiMeta {
+                connection,
+                client_endpoint: Some(endpoint),
+                closed: false,
+            },
         }
     }
 
     /// Return the remote UDP socket address of the peer.
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
-        self.connection.remote_address()
-    }
-
-    /// Mark the outgoing half of the bidirectional QUIC stream as finished (`FIN`).
-    pub fn finish_send(&mut self) -> Result<(), CasServerError> {
-        self.send.finish().map_err(|err| CasServerError::Io {
-            context: "finish-quic-bi-send-stream".to_string(),
-            source: std::io::Error::other(err.to_string()),
-        })
+        self.meta.connection.remote_address()
     }
 
     /// Finish the outgoing QUIC stream and drain until the peer acknowledges closure
     /// (or `timeout` elapses), ensuring all in-flight response packets are delivered.
     pub async fn finish_and_drain(mut self, timeout: Duration) {
         let _ = self.send.finish();
-        let _ = tokio::time::timeout(timeout, self.connection.closed()).await;
-        self.closed = true;
+        let _ = tokio::time::timeout(timeout, self.meta.connection.closed()).await;
+        self.meta.closed = true;
     }
 
     /// Close the underlying QUIC connection with an explicit application code and reason,
     /// draining the client UDP endpoint when owned.
     pub async fn close_gracefully(mut self, code: u32, reason: &[u8]) {
-        self.closed = true;
+        self.meta.closed = true;
         let _ = self.send.finish();
-        self.connection.close(code.into(), reason);
-        if let Some(endpoint) = self.client_endpoint.take() {
+        self.meta.connection.close(code.into(), reason);
+        if let Some(endpoint) = self.meta.client_endpoint.take() {
             endpoint.wait_idle().await;
         }
     }
 }
 
-impl Drop for QuicBiStream {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.connection.close(1u32.into(), b"stream-dropped");
-        }
-    }
-}
-
-impl AsyncRead for QuicBiStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
-    }
-}
-
-impl AsyncWrite for QuicBiStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
-    }
+#[doc(hidden)]
+pub struct QuicAlpnMeta {
+    remote_addr: SocketAddr,
 }
 
 /// Single bidirectional stream multiplexed over an established Ed25519-authenticated
@@ -2742,15 +2752,11 @@ impl AsyncWrite for QuicBiStream {
 ///
 /// Unlike [`QuicBiStream`], dropping a `QuicAlpnStream` only finishes/drops that stream
 /// without closing the parent QUIC connection.
-pub struct QuicAlpnStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    remote_addr: SocketAddr,
-}
+pub type QuicAlpnStream = QuicStream<QuicAlpnMeta>;
 
 impl fmt::Debug for QuicAlpnStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QuicAlpnStream").field("remote_addr", &self.remote_addr).finish()
+        fmt_remote_addr_debug(f, "QuicAlpnStream", self.meta.remote_addr)
     }
 }
 
@@ -2759,22 +2765,15 @@ impl QuicAlpnStream {
         Self {
             send,
             recv,
-            remote_addr,
+            finish_context: "finish-quic-alpn-send-stream",
+            meta: QuicAlpnMeta { remote_addr },
         }
     }
 
     /// Return the remote UDP socket address of the peer.
     #[must_use]
     pub const fn remote_addr(&self) -> SocketAddr {
-        self.remote_addr
-    }
-
-    /// Mark the outgoing half of this bidirectional QUIC stream as finished (`FIN`).
-    pub fn finish_send(&mut self) -> Result<(), CasServerError> {
-        self.send.finish().map_err(|err| CasServerError::Io {
-            context: "finish-quic-alpn-send-stream".to_string(),
-            source: std::io::Error::other(err.to_string()),
-        })
+        self.meta.remote_addr
     }
 
     /// Abort the outgoing half of this bidirectional QUIC stream with an application error code.
@@ -2785,26 +2784,6 @@ impl QuicAlpnStream {
     /// Abort the incoming half of this bidirectional QUIC stream with an application error code.
     pub fn stop_recv(&mut self, code: u32) {
         let _ = self.recv.stop(code.into());
-    }
-}
-
-impl AsyncRead for QuicAlpnStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
-    }
-}
-
-impl AsyncWrite for QuicAlpnStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
     }
 }
 
@@ -2819,7 +2798,7 @@ pub struct QuicAlpnConnection {
 
 impl fmt::Debug for QuicAlpnConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("QuicAlpnConnection").field("remote_addr", &self.remote_addr).finish()
+        fmt_remote_addr_debug(f, "QuicAlpnConnection", self.remote_addr)
     }
 }
 

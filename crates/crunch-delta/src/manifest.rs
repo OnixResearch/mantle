@@ -299,7 +299,13 @@ impl SenderCandidates {
         let mut chunk_digests = HashSet::new();
         for output in &fixture.outputs {
             output_ids.insert(output.output_id.clone());
-            collect_sender_candidates(&output.root, &mut directory_digests, &mut blob_digests, &mut chunk_digests);
+            collect_artifact_digests(
+                &output.root,
+                &mut directory_digests,
+                &mut blob_digests,
+                &mut chunk_digests,
+                |digest| digest,
+            );
         }
         Self {
             output_ids,
@@ -323,11 +329,12 @@ impl LossySenderCandidates {
         let mut blob_buckets = HashSet::new();
         let mut chunk_buckets = HashSet::new();
         for output in &fixture.outputs {
-            collect_lossy_sender_candidates(
+            collect_artifact_digests(
                 &output.root,
                 &mut directory_buckets,
                 &mut blob_buckets,
                 &mut chunk_buckets,
+                |digest| lossy_digest_bucket(&digest),
             );
         }
         Self {
@@ -356,25 +363,29 @@ impl ProbabilisticSenderCandidates {
     }
 }
 
-fn collect_sender_candidates(
+fn collect_artifact_digests<T, F>(
     node: &ArtifactNode,
-    directory_digests: &mut HashSet<B3Digest>,
-    blob_digests: &mut HashSet<B3Digest>,
-    chunk_digests: &mut HashSet<B3Digest>,
-) {
+    directory_items: &mut HashSet<T>,
+    blob_items: &mut HashSet<T>,
+    chunk_items: &mut HashSet<T>,
+    mut project: F,
+) where
+    T: Eq + std::hash::Hash,
+    F: FnMut(B3Digest) -> T,
+{
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
         match current {
             ArtifactNode::Directory(directory) => {
-                directory_digests.insert(b3_digest_from_delta(directory.digest));
+                directory_items.insert(project(b3_digest_from_delta(directory.digest)));
                 for child in directory.children.iter().rev() {
                     stack.push(child);
                 }
             }
             ArtifactNode::Blob(blob) => {
-                blob_digests.insert(b3_digest_from_delta(blob.digest));
+                blob_items.insert(project(b3_digest_from_delta(blob.digest)));
                 for chunk in &blob.chunks {
-                    chunk_digests.insert(b3_digest_from_delta(chunk.digest));
+                    chunk_items.insert(project(b3_digest_from_delta(chunk.digest)));
                 }
             }
             ArtifactNode::Symlink { .. } => {}
@@ -410,32 +421,6 @@ fn apply_frontier_hits(
     for digest in &summary.chunk_digests {
         if candidates.chunk_digests.contains(digest) {
             manifest_insert_known_chunk(manifest, *digest);
-        }
-    }
-}
-
-fn collect_lossy_sender_candidates(
-    node: &ArtifactNode,
-    directory_buckets: &mut HashSet<u8>,
-    blob_buckets: &mut HashSet<u8>,
-    chunk_buckets: &mut HashSet<u8>,
-) {
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        match current {
-            ArtifactNode::Directory(directory) => {
-                directory_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(directory.digest)));
-                for child in directory.children.iter().rev() {
-                    stack.push(child);
-                }
-            }
-            ArtifactNode::Blob(blob) => {
-                blob_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(blob.digest)));
-                for chunk in &blob.chunks {
-                    chunk_buckets.insert(lossy_digest_bucket(&b3_digest_from_delta(chunk.digest)));
-                }
-            }
-            ArtifactNode::Symlink { .. } => {}
         }
     }
 }
@@ -921,25 +906,24 @@ struct FixtureBlobWriter {
 impl tokio::io::AsyncWrite for FixtureBlobWriter {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        self.data.extend_from_slice(buf);
-        std::task::Poll::Ready(Ok(buf.len()))
+        std::pin::Pin::new(&mut self.data).poll_write(cx, buf)
     }
 
     fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
+        std::pin::Pin::new(&mut self.data).poll_flush(cx)
     }
 
     fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
+        std::pin::Pin::new(&mut self.data).poll_shutdown(cx)
     }
 }
 

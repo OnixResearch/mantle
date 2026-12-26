@@ -1,6 +1,7 @@
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use core::fmt;
 
 use crate::model::ChunkProfile;
@@ -33,7 +34,12 @@ pub struct ChunkProfileWire {
 }
 
 impl ChunkProfileWire {
-    pub fn matches_runtime_profile(self, runtime: ChunkProfile) -> bool {
+    pub fn validate(self) {
+        validate_chunk_profile_wire(self);
+    }
+
+    pub fn matches_runtime_profile(self, runtime: impl Borrow<ChunkProfile>) -> bool {
+        let runtime = *runtime.borrow();
         validate_chunk_profile_wire(self);
         assert!(runtime.min_chunk_bytes > 0, "runtime chunk profile min must be positive");
         assert!(runtime.min_chunk_bytes < runtime.avg_chunk_bytes, "runtime chunk profile avg must exceed min");
@@ -128,6 +134,8 @@ impl fmt::Display for NegotiationError {
         }
     }
 }
+
+impl core::error::Error for NegotiationError {}
 
 pub fn negotiate_protocol(
     sender: NegotiationOffer,

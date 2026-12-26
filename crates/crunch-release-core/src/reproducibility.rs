@@ -17,11 +17,7 @@ pub const RELEASE_REPRODUCIBILITY_REPORT_SCHEMA: &str = "crunch-release-reproduc
 const MAX_REPRODUCIBILITY_ARTIFACT_COUNT: u32 = 256;
 const MAX_REPRODUCIBILITY_ARTIFACT_NAME_BYTES_COUNT: u32 = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RebuildWorkflowIdentity {
-    pub command: String,
-    pub version: String,
-}
+pub type RebuildWorkflowIdentity = crate::manifest::ReleaseWorkflowIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -133,8 +129,7 @@ pub fn release_reproducibility_report_canonical_bytes(
 ) -> Result<Vec<u8>, ReleaseEvidenceError> {
     let canonical = canonical_release_reproducibility_report(report)?;
     // `serde_json::to_vec` emits compact JSON; validation above fixes ordering first.
-    serde_json::to_vec(&canonical)
-        .map_err(|err| ReleaseEvidenceError::Parse(format!("serializing release reproducibility report: {err}")))
+    crate::manifest::serialize_canonical(&canonical, "release reproducibility report")
 }
 
 pub fn release_reproducibility_report_digest_blake3(
@@ -183,13 +178,7 @@ pub fn validate_release_reproducibility_report_artifact_names(
 }
 
 fn validate_linkage_field(field: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
-    if field.actual != field.expected {
-        return Err(validation_error(format!(
-            "release reproducibility report {} linkage mismatch: expected {}, got {}",
-            field.field_name, field.expected, field.actual
-        )));
-    }
-    Ok(())
+    crate::manifest::require_expected_field(field, Some("release reproducibility report"))
 }
 
 fn normalize_expected_artifact_names(mut names: Vec<String>) -> Result<Vec<String>, ReleaseEvidenceError> {
@@ -295,20 +284,7 @@ fn has_impure_assumption(values: &[String]) -> bool {
 }
 
 fn validate_non_empty_string_set(values: &[String], field_name: &str) -> Result<(), ReleaseEvidenceError> {
-    let mut seen = BTreeSet::new();
-    for value in values {
-        if value.trim().is_empty() {
-            return Err(validation_error(format!(
-                "release reproducibility report {field_name} entries must not be empty"
-            )));
-        }
-        if !seen.insert(value) {
-            return Err(validation_error(format!(
-                "release reproducibility report {field_name} contains duplicate {value}"
-            )));
-        }
-    }
-    Ok(())
+    crate::manifest::validate_unique_non_empty_strings(values, &format!("release reproducibility report {field_name}"))
 }
 
 fn validate_digest_set(values: &[String], field_name: &str) -> Result<(), ReleaseEvidenceError> {
@@ -410,16 +386,17 @@ fn validate_report_artifacts(artifacts: &[ReproducibilityArtifactComparison]) ->
 }
 
 fn validate_artifact_count(artifact_count: usize) -> Result<(), ReleaseEvidenceError> {
-    let artifact_count = u32_count(artifact_count, "release reproducibility report artifact count overflowed u32")?;
-    if artifact_count == 0 {
-        return Err(validation_error("release reproducibility report must record at least one artifact".to_string()));
-    }
-    if artifact_count > MAX_REPRODUCIBILITY_ARTIFACT_COUNT {
-        return Err(validation_error(format!(
-            "release reproducibility report records {artifact_count} artifacts, limit is {MAX_REPRODUCIBILITY_ARTIFACT_COUNT}"
-        )));
-    }
-    Ok(())
+    crate::manifest::validate_non_empty_u32_count(
+        artifact_count,
+        MAX_REPRODUCIBILITY_ARTIFACT_COUNT,
+        "release reproducibility report artifact count overflowed u32",
+        || "release reproducibility report must record at least one artifact".to_string(),
+        |count| {
+            format!(
+                "release reproducibility report records {count} artifacts, limit is {MAX_REPRODUCIBILITY_ARTIFACT_COUNT}"
+            )
+        },
+    )
 }
 
 fn validate_artifact_comparison(artifact: &ReproducibilityArtifactComparison) -> Result<(), ReleaseEvidenceError> {
