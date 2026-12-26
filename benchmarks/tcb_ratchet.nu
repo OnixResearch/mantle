@@ -548,12 +548,12 @@ def main [repo_root: string = "."] {
     let m3_count = ($m3_files | length)
     print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
 
-    # Gate 23: Wave M4+M6B+M7+M8+L6 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    # Gate 23: Wave M4+M6B+M7+M8+L6+OV1-10 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
-    let max_src_allows = 214
-    let max_crates_allows = 52
-    let max_total_allows = 266
-    let max_crate_level_allows = 26
+    let max_src_allows = 145
+    let max_crates_allows = 2
+    let max_total_allows = 147
+    let max_crate_level_allows = 0
     let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
     let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
     let src_allows = ($src_rs_files | each {|f| (open --raw $f | lines | where {|l| $l =~ '#!?\[allow\(' } | length) } | math sum)
@@ -1124,5 +1124,46 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 34: 6 frontier linear witnesses + zero-sorry Lean 4 spec + 5/5 frontier proof bundle sealed [schema=mantle.frontier-determinism-bundle.v1, #![forbid(unsafe_code)]]'
 
-    print "[tcb-ratchet] ALL 34 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 35: Monotonic Octet & Vein Seams Ceilings (Passes 1-10 Zero Headroom)
+    print "[tcb-ratchet] Gate 35: Monotonic Octet & Vein Seams Ceilings"
+    let max_nickel_drift = 1
+    let max_raw_domain_validators = 26
+    let max_near_clones = 2
+    let max_type_shape_clones = 501
+    let max_total_seams = 769
+    let octet_bins = (which cargo-octet)
+    if ($octet_bins | is-empty) {
+        print "  [PASS] Gate 35: cargo-octet not on PATH; static structural ceilings deferred to octet CI"
+    } else {
+        let octet_bin = ($octet_bins | get 0.path)
+        let seams_raw = (^$octet_bin octet seams --ban-raw-domain-strings --ban-raw-domain-validators --nickel-drift --output-format json $abs_root | complete)
+        if $seams_raw.exit_code != 0 {
+            error make { msg: $"[tcb-ratchet] FAIL: cargo-octet octet seams exited non-zero: ($seams_raw.stderr)" }
+        }
+        let seams = ($seams_raw.stdout | from json)
+        let rc = $seams.rule_counts
+        let actual_nickel = ($rc | get -o "vein/nickel-drift" | default 0)
+        let actual_validators = ($rc | get -o "octet.seams.raw_domain_validator" | default 0)
+        let actual_near = ($rc | get -o "vein/near-clone" | default 0)
+        let actual_types = ($rc | get -o "vein/type-shape-clone" | default 0)
+        let actual_total = ($seams.diagnostics | length)
+        if $actual_nickel > $max_nickel_drift {
+            error make { msg: $"[tcb-ratchet] FAIL: vein/nickel-drift ($actual_nickel) exceeds ceiling ($max_nickel_drift)" }
+        }
+        if $actual_validators > $max_raw_domain_validators {
+            error make { msg: $"[tcb-ratchet] FAIL: octet.seams.raw_domain_validator ($actual_validators) exceeds ceiling ($max_raw_domain_validators)" }
+        }
+        if $actual_near > $max_near_clones {
+            error make { msg: $"[tcb-ratchet] FAIL: vein/near-clone ($actual_near) exceeds ceiling ($max_near_clones)" }
+        }
+        if $actual_types > $max_type_shape_clones {
+            error make { msg: $"[tcb-ratchet] FAIL: vein/type-shape-clone ($actual_types) exceeds ceiling ($max_type_shape_clones)" }
+        }
+        if $actual_total > $max_total_seams {
+            error make { msg: $"[tcb-ratchet] FAIL: total Octet/Vein seams ($actual_total) exceeds ceiling ($max_total_seams)" }
+        }
+        print $"  [PASS] Gate 35: Octet/Vein seams locked [nickel_drift=($actual_nickel)/($max_nickel_drift), raw_validators=($actual_validators)/($max_raw_domain_validators), near=($actual_near)/($max_near_clones), type_shape=($actual_types)/($max_type_shape_clones), total=($actual_total)/($max_total_seams)]"
+    }
+
+    print "[tcb-ratchet] ALL 35 MONOTONIC TCB RATCHETS PASSED."
 }
