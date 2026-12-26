@@ -20,6 +20,7 @@ pub mod dispatch_build_service;
 pub mod distributed;
 pub mod dynamic;
 pub mod dynamic_plan;
+pub mod entropy_virtualizer;
 mod environment_policy;
 mod error;
 mod execution_profile;
