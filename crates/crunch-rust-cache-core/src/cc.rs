@@ -301,107 +301,97 @@ fn safe_macro(value: &str) -> bool {
     !value.is_empty() && !value.contains(['/', '\\', '@']) && !volatile_input(value.as_bytes())
 }
 
+const LITERAL_CODEGEN_OPTIONS: &[&str] = &[
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-Os",
+    "-Oz",
+    "-Og",
+    "-Ofast",
+    "-g0",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
+    "-fpic",
+    "-fPIE",
+    "-fpie",
+    "-fno-pic",
+    "-fno-pie",
+    "-fno-strict-aliasing",
+    "-fstrict-aliasing",
+    "-fno-omit-frame-pointer",
+    "-fomit-frame-pointer",
+    "-ffunction-sections",
+    "-fdata-sections",
+];
+
+const LITERAL_DIAGNOSTIC_OPTIONS: &[&str] = &[
+    "-pedantic",
+    "-pedantic-errors",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-error",
+    "-Wno-unused-parameter",
+    "-Wno-unused-function",
+    "-Wno-unused-variable",
+    "-Wno-sign-compare",
+];
+
+const LITERAL_RUNTIME_OPTIONS: &[&str] = &[
+    "-fno-builtin",
+    "-ffreestanding",
+    "-fno-common",
+    "-fcommon",
+    "-fno-exceptions",
+    "-fexceptions",
+    "-fno-rtti",
+    "-frtti",
+    "-funsigned-char",
+    "-fsigned-char",
+];
+
+const LITERAL_TARGET_OPTIONS: &[&str] = &["-m32", "-m64", "-nostdinc", "-nostdinc++"];
+
+const LITERAL_STANDARD_OPTIONS: &[&str] = &[
+    "-std=c89",
+    "-std=c90",
+    "-std=c99",
+    "-std=c11",
+    "-std=c17",
+    "-std=c23",
+    "-std=gnu89",
+    "-std=gnu90",
+    "-std=gnu99",
+    "-std=gnu11",
+    "-std=gnu17",
+    "-std=gnu23",
+    "-std=c++98",
+    "-std=c++11",
+    "-std=c++14",
+    "-std=c++17",
+    "-std=c++20",
+    "-std=c++23",
+    "-std=gnu++98",
+    "-std=gnu++11",
+    "-std=gnu++14",
+    "-std=gnu++17",
+    "-std=gnu++20",
+    "-std=gnu++23",
+];
+
+const LITERAL_OPTION_GROUPS: &[&[&str]] = &[
+    LITERAL_CODEGEN_OPTIONS,
+    LITERAL_DIAGNOSTIC_OPTIONS,
+    LITERAL_RUNTIME_OPTIONS,
+    LITERAL_TARGET_OPTIONS,
+    LITERAL_STANDARD_OPTIONS,
+];
+
 fn literal_option(value: &str) -> bool {
-    literal_codegen_option(value)
-        || literal_diagnostic_option(value)
-        || literal_runtime_option(value)
-        || literal_target_option(value)
-        || literal_standard_option(value)
-}
-
-fn literal_codegen_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-O0"
-            | "-O1"
-            | "-O2"
-            | "-O3"
-            | "-Os"
-            | "-Oz"
-            | "-Og"
-            | "-Ofast"
-            | "-g0"
-            | "-pipe"
-            | "-pthread"
-            | "-fPIC"
-            | "-fpic"
-            | "-fPIE"
-            | "-fpie"
-            | "-fno-pic"
-            | "-fno-pie"
-            | "-fno-strict-aliasing"
-            | "-fstrict-aliasing"
-            | "-fno-omit-frame-pointer"
-            | "-fomit-frame-pointer"
-            | "-ffunction-sections"
-            | "-fdata-sections"
-    )
-}
-
-fn literal_diagnostic_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-pedantic"
-            | "-pedantic-errors"
-            | "-Wall"
-            | "-Wextra"
-            | "-Werror"
-            | "-Wno-error"
-            | "-Wno-unused-parameter"
-            | "-Wno-unused-function"
-            | "-Wno-unused-variable"
-            | "-Wno-sign-compare"
-    )
-}
-
-fn literal_runtime_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-fno-builtin"
-            | "-ffreestanding"
-            | "-fno-common"
-            | "-fcommon"
-            | "-fno-exceptions"
-            | "-fexceptions"
-            | "-fno-rtti"
-            | "-frtti"
-            | "-funsigned-char"
-            | "-fsigned-char"
-    )
-}
-
-fn literal_target_option(value: &str) -> bool {
-    matches!(value, "-m32" | "-m64" | "-nostdinc" | "-nostdinc++")
-}
-
-fn literal_standard_option(value: &str) -> bool {
-    matches!(
-        value,
-        "-std=c89"
-            | "-std=c90"
-            | "-std=c99"
-            | "-std=c11"
-            | "-std=c17"
-            | "-std=c23"
-            | "-std=gnu89"
-            | "-std=gnu90"
-            | "-std=gnu99"
-            | "-std=gnu11"
-            | "-std=gnu17"
-            | "-std=gnu23"
-            | "-std=c++98"
-            | "-std=c++11"
-            | "-std=c++14"
-            | "-std=c++17"
-            | "-std=c++20"
-            | "-std=c++23"
-            | "-std=gnu++98"
-            | "-std=gnu++11"
-            | "-std=gnu++14"
-            | "-std=gnu++17"
-            | "-std=gnu++20"
-            | "-std=gnu++23"
-    )
+    LITERAL_OPTION_GROUPS.iter().any(|group| group.contains(&value))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

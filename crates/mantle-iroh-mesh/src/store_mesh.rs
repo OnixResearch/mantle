@@ -39,10 +39,12 @@ use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteSc
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::{BLAKE3_HEX_LEN, blake3_hash_hex, is_canonical_blake3_hex, parse_blake3_hex};
+use crate::{
+    BLAKE3_HEX_LEN, FramedStreamAcceptConfig, FramedStreamHandler, accept_allowlisted_framed_streams, blake3_hash_hex,
+    is_canonical_blake3_hex, parse_blake3_hex,
+};
 
 /// Canonical ALPN for Bao-verified fleet store & generation blob transfers.
 pub const STORE_BLOBS_ALPN: &[u8] = b"/onix/store-blobs/1";
@@ -104,7 +106,6 @@ pub const DEFAULT_GOSSIP_EXPIRY_HORIZON: Duration = Duration::from_secs(3600);
 /// Default expiry sweep interval for `iroh-smol-kv` store-have gossip records (60s).
 pub const DEFAULT_GOSSIP_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-const FRAME_HEADER_BYTES: usize = 4;
 const INITIAL_STREAM_BUF_CAPACITY: usize = 64 * 1024;
 const NIX_STORE_PREFIX: &str = "/nix/store/";
 const NIX_STORE_HASH_LEN: usize = 32;
@@ -1507,72 +1508,48 @@ impl StoreLookupProtocolHandler {
     }
 }
 
+impl FramedStreamHandler for StoreLookupProtocolHandler {
+    type Request = StoreLookupRequest;
+    type Response = StoreLookupResponse;
+    type Error = StoreMeshError;
+
+    fn accept_config(&self) -> FramedStreamAcceptConfig<'_> {
+        FramedStreamAcceptConfig::new(
+            &self.policy,
+            &self.concurrency,
+            self.rpc_timeout,
+            STORE_MESH_DENIED_CODE,
+            STORE_MESH_DENIED_REASON,
+        )
+    }
+
+    async fn read_request(&self, recv: &mut RecvStream) -> Result<Self::Request, Self::Error> {
+        read_store_frame(recv, MAX_STORE_LOOKUP_FRAME_BYTES).await
+    }
+
+    async fn dispatch_request(
+        &self,
+        _remote_id: EndpointId,
+        request: Self::Request,
+        _recv: &mut RecvStream,
+    ) -> Self::Response {
+        self.handle_request(request)
+    }
+
+    fn denied_response(&self, err: Self::Error) -> Self::Response {
+        StoreLookupResponse::Denied {
+            reason: err.to_string(),
+        }
+    }
+
+    async fn write_response(&self, send: &mut SendStream, response: &Self::Response) -> Result<(), Self::Error> {
+        write_store_frame(send, response, MAX_STORE_LOOKUP_FRAME_BYTES).await
+    }
+}
+
 impl ProtocolHandler for StoreLookupProtocolHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id();
-        if !self.policy.is_allowed(&remote_id) {
-            conn.close(
-                VarInt::from_u32(STORE_MESH_DENIED_CODE),
-                STORE_MESH_DENIED_REASON,
-            );
-            return Ok(());
-        }
-
-        let mut tasks = JoinSet::new();
-        let closed = conn.closed();
-        tokio::pin!(closed);
-        loop {
-            tokio::select! {
-                _ = &mut closed => break,
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-                accepted = conn.accept_bi() => {
-                    let Ok((mut send, mut recv)) = accepted else {
-                        break;
-                    };
-                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
-                        let _ = send.reset(0u32.into());
-                        let _ = recv.stop(0u32.into());
-                        continue;
-                    };
-                    let handler = self.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let outcome = timeout(handler.rpc_timeout, async {
-                            let response = match read_store_frame::<StoreLookupRequest>(
-                                &mut recv,
-                                MAX_STORE_LOOKUP_FRAME_BYTES,
-                            )
-                            .await
-                            {
-                                Ok(req) => handler.handle_request(req),
-                                Err(err) => StoreLookupResponse::Denied {
-                                    reason: err.to_string(),
-                                },
-                            };
-                            write_store_frame(
-                                &mut send,
-                                &response,
-                                MAX_STORE_LOOKUP_FRAME_BYTES,
-                            )
-                            .await?;
-                            send.finish().map_err(|err| StoreMeshError::Transport {
-                                detail: err.to_string(),
-                            })?;
-                            let _ = send.stopped().await;
-                            Ok::<(), StoreMeshError>(())
-                        })
-                        .await;
-                        if !matches!(outcome, Ok(Ok(()))) {
-                            let _ = send.reset(0u32.into());
-                            let _ = recv.stop(0u32.into());
-                        }
-                    });
-                }
-            }
-        }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+        accept_allowlisted_framed_streams(self, conn).await
     }
 }
 
@@ -2251,105 +2228,28 @@ pub(crate) async fn wait_for_endpoint_addrs(endpoint: &Endpoint) -> Result<(), S
     .map_err(|_| StoreMeshError::Deadline)?
 }
 
+fn map_store_frame_err(err: crate::FramedIoError) -> StoreMeshError {
+    err.map_into(
+        |detail| StoreMeshError::Json { detail },
+        |len, max| StoreMeshError::FrameTooLarge { len, max },
+        |detail| StoreMeshError::Transport { detail },
+        |detail| StoreMeshError::ProtocolError { detail },
+    )
+}
+
 async fn write_store_frame<T: Serialize>(
     send: &mut SendStream,
     message: &T,
     max_frame_bytes: usize,
 ) -> Result<(), StoreMeshError> {
-    let payload = serde_json::to_vec(message).map_err(|err| StoreMeshError::Json {
-        detail: err.to_string(),
-    })?;
-    if payload.len() > max_frame_bytes {
-        return Err(StoreMeshError::FrameTooLarge {
-            len: payload.len(),
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| StoreMeshError::FrameTooLarge {
-        len: payload.len(),
-        max: max_frame_bytes,
-    })?;
-    send.write_all(&len_u32.to_be_bytes())
-        .await
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
-    send.write_all(&payload)
-        .await
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
-    Ok(())
+    crate::write_json_frame(send, message, max_frame_bytes).await.map_err(map_store_frame_err)
 }
 
 async fn read_store_frame<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<T, StoreMeshError> {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    recv.read_exact(&mut header)
-        .await
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
-    let payload_len =
-        usize::try_from(u32::from_be_bytes(header)).map_err(|_| StoreMeshError::FrameTooLarge {
-            len: usize::MAX,
-            max: max_frame_bytes,
-        })?;
-    if payload_len == 0 || payload_len > max_frame_bytes {
-        return Err(StoreMeshError::FrameTooLarge {
-            len: payload_len,
-            max: max_frame_bytes,
-        });
-    }
-    let body = read_exact_incremental(recv, payload_len).await?;
-    serde_json::from_slice(&body).map_err(|err| StoreMeshError::Json {
-        detail: err.to_string(),
-    })
-}
-
-async fn read_exact_incremental(
-    recv: &mut RecvStream,
-    expected_len: usize,
-) -> Result<Vec<u8>, StoreMeshError> {
-    let mut out = Vec::with_capacity(expected_len.min(INITIAL_STREAM_BUF_CAPACITY));
-    let mut chunk = [0u8; 8192];
-    while out.len() < expected_len {
-        let remaining = expected_len.saturating_sub(out.len());
-        let to_read = remaining.min(chunk.len());
-        let Some(slice) = chunk.get_mut(..to_read) else {
-            return Err(StoreMeshError::ProtocolError {
-                detail: "chunk slice calculation failed".to_owned(),
-            });
-        };
-        let Some(n) = recv
-            .read(slice)
-            .await
-            .map_err(|err| StoreMeshError::Transport {
-                detail: err.to_string(),
-            })?
-        else {
-            return Err(StoreMeshError::Transport {
-                detail: format!(
-                    "unexpected EOF after {} of {expected_len} frame bytes",
-                    out.len()
-                ),
-            });
-        };
-        if n == 0 {
-            return Err(StoreMeshError::Transport {
-                detail: "zero-byte read before frame completion".to_owned(),
-            });
-        }
-        let Some(filled) = slice.get(..n) else {
-            return Err(StoreMeshError::ProtocolError {
-                detail: "read length exceeded chunk buffer".to_owned(),
-            });
-        };
-        out.extend_from_slice(filled);
-    }
-    Ok(out)
+    crate::read_json_frame(recv, max_frame_bytes).await.map_err(map_store_frame_err)
 }
 
 #[cfg(test)]

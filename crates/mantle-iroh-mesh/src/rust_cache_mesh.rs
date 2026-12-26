@@ -19,11 +19,11 @@ use std::time::Duration;
 
 use iroh::Endpoint;
 use iroh::EndpointAddr;
+use iroh::EndpointId;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::endpoint::RecvStream;
 use iroh::endpoint::SendStream;
-use iroh::endpoint::VarInt;
 use iroh::protocol::AcceptError;
 use iroh::protocol::ProtocolHandler;
 use iroh_blobs::Hash;
@@ -33,9 +33,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::FramedStreamAcceptConfig;
+use crate::FramedStreamHandler;
+use crate::accept_allowlisted_framed_streams;
 use crate::blake3_hash_hex;
 use crate::is_canonical_blake3_hex;
 use crate::remote_build_mesh::fetch_bao_verified_from_peer;
@@ -75,7 +77,6 @@ pub const DEFAULT_RUST_CACHE_MESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default concurrent streams accepted on `/onix/rust-cache/1`.
 pub const DEFAULT_MAX_CONCURRENT_RUST_CACHE_STREAMS: usize = 32;
 
-const FRAME_HEADER_BYTES: usize = 4;
 const RAW_BINARY_HEADER_BYTES: usize = 8;
 const RUST_CACHE_DENIED_CODE: u32 = 403;
 const RUST_CACHE_DENIED_REASON: &[u8] = b"peer_not_allowlisted";
@@ -522,83 +523,68 @@ impl RustCacheMeshHandler {
     }
 }
 
-impl ProtocolHandler for RustCacheMeshHandler {
-    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id();
-        if !self.policy.is_allowed(&remote_id) {
-            conn.close(VarInt::from_u32(RUST_CACHE_DENIED_CODE), RUST_CACHE_DENIED_REASON);
-            return Ok(());
-        }
+impl FramedStreamHandler for RustCacheMeshHandler {
+    type Request = RustCacheMeshRequest;
+    type Response = RustCacheMeshResponse;
+    type Error = RustCacheMeshError;
 
-        let mut tasks = JoinSet::new();
-        let closed = conn.closed();
-        tokio::pin!(closed);
-        loop {
-            tokio::select! {
-                _ = &mut closed => break,
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-                accepted = conn.accept_bi() => {
-                    let Ok((mut send, mut recv)) = accepted else {
-                        break;
-                    };
-                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
-                        let _ = send.reset(0u32.into());
-                        let _ = recv.stop(0u32.into());
-                        continue;
-                    };
-                    let handler = self.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let outcome = timeout(handler.rpc_timeout, async {
-                            let response = match read_cache_frame::<RustCacheMeshRequest>(
-                                &mut recv,
-                                MAX_RUST_CACHE_FRAME_BYTES,
-                            ).await {
-                                Ok(RustCacheMeshRequest::PublishObject { object_ref, size_bytes }) => {
-                                    if extract_typed_ref_hex(&object_ref, OBJECT_REF_PREFIX, "publish.object_ref").is_err() {
-                                        RustCacheMeshResponse::Denied {
-                                            reason: "invalid-object-ref".to_owned(),
-                                        }
-                                    } else if size_bytes > MAX_RUST_CACHE_OBJECT_BYTES as u64 {
-                                        RustCacheMeshResponse::Denied {
-                                            reason: "object-too-large".to_owned(),
-                                        }
-                                    } else {
-                                        match read_raw_binary_payload(
-                                            &mut recv,
-                                            size_bytes,
-                                            MAX_RUST_CACHE_OBJECT_BYTES,
-                                        ).await {
-                                            Ok(bytes) => handler.handle_publish_object(object_ref, bytes).await,
-                                            Err(err) => RustCacheMeshResponse::Denied {
-                                                reason: err.to_string(),
-                                            },
-                                        }
-                                    }
-                                }
-                                Ok(req) => handler.handle_request(req).await,
-                                Err(err) => RustCacheMeshResponse::Denied {
-                                    reason: err.to_string(),
-                                },
-                            };
-                            write_cache_frame(&mut send, &response, MAX_RUST_CACHE_FRAME_BYTES).await?;
-                            send.finish().map_err(|err| RustCacheMeshError::Transport {
-                                detail: err.to_string(),
-                            })?;
-                            let _ = send.stopped().await;
-                            Ok::<(), RustCacheMeshError>(())
-                        }).await;
-                        if !matches!(outcome, Ok(Ok(()))) {
-                            let _ = send.reset(0u32.into());
-                            let _ = recv.stop(0u32.into());
-                        }
-                    });
+    fn accept_config(&self) -> FramedStreamAcceptConfig<'_> {
+        FramedStreamAcceptConfig::new(
+            &self.policy,
+            &self.concurrency,
+            self.rpc_timeout,
+            RUST_CACHE_DENIED_CODE,
+            RUST_CACHE_DENIED_REASON,
+        )
+    }
+
+    async fn read_request(&self, recv: &mut RecvStream) -> Result<Self::Request, Self::Error> {
+        read_cache_frame(recv, MAX_RUST_CACHE_FRAME_BYTES).await
+    }
+
+    async fn dispatch_request(
+        &self,
+        _remote_id: EndpointId,
+        request: Self::Request,
+        recv: &mut RecvStream,
+    ) -> Self::Response {
+        match request {
+            RustCacheMeshRequest::PublishObject { object_ref, size_bytes } => {
+                if extract_typed_ref_hex(&object_ref, OBJECT_REF_PREFIX, "publish.object_ref").is_err() {
+                    RustCacheMeshResponse::Denied {
+                        reason: "invalid-object-ref".to_owned(),
+                    }
+                } else if size_bytes > MAX_RUST_CACHE_OBJECT_BYTES as u64 {
+                    RustCacheMeshResponse::Denied {
+                        reason: "object-too-large".to_owned(),
+                    }
+                } else {
+                    match read_raw_binary_payload(recv, size_bytes, MAX_RUST_CACHE_OBJECT_BYTES).await {
+                        Ok(bytes) => self.handle_publish_object(object_ref, bytes).await,
+                        Err(err) => RustCacheMeshResponse::Denied {
+                            reason: err.to_string(),
+                        },
+                    }
                 }
             }
+            req => self.handle_request(req).await,
         }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+    }
+
+    fn denied_response(&self, err: Self::Error) -> Self::Response {
+        RustCacheMeshResponse::Denied {
+            reason: err.to_string(),
+        }
+    }
+
+    async fn write_response(&self, send: &mut SendStream, response: &Self::Response) -> Result<(), Self::Error> {
+        write_cache_frame(send, response, MAX_RUST_CACHE_FRAME_BYTES).await
+    }
+}
+
+impl ProtocolHandler for RustCacheMeshHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        accept_allowlisted_framed_streams(self, conn).await
     }
 }
 
@@ -980,58 +966,28 @@ fn extract_typed_ref_hex<'a>(value: &'a str, prefix: &str, field: &'static str) 
     Ok(hex)
 }
 
+fn map_cache_frame_err(err: crate::FramedIoError) -> RustCacheMeshError {
+    err.map_into(
+        |detail| RustCacheMeshError::ProtocolError { detail },
+        |len, max| RustCacheMeshError::FrameTooLarge { len, max },
+        |detail| RustCacheMeshError::Transport { detail },
+        |detail| RustCacheMeshError::ProtocolError { detail },
+    )
+}
+
 async fn write_cache_frame<T: Serialize>(
     send: &mut SendStream,
     message: &T,
     max_frame_bytes: usize,
 ) -> Result<(), RustCacheMeshError> {
-    let payload = serde_json::to_vec(message).map_err(|err| RustCacheMeshError::ProtocolError {
-        detail: err.to_string(),
-    })?;
-    if payload.len() > max_frame_bytes {
-        return Err(RustCacheMeshError::FrameTooLarge {
-            len: payload.len(),
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| RustCacheMeshError::FrameTooLarge {
-        len: payload.len(),
-        max: max_frame_bytes,
-    })?;
-    send.write_all(&len_u32.to_be_bytes()).await.map_err(|err| RustCacheMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    send.write_all(&payload).await.map_err(|err| RustCacheMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    Ok(())
+    crate::write_json_frame(send, message, max_frame_bytes).await.map_err(map_cache_frame_err)
 }
 
 async fn read_cache_frame<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<T, RustCacheMeshError> {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    recv.read_exact(&mut header).await.map_err(|err| RustCacheMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    let payload_len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| RustCacheMeshError::FrameTooLarge {
-        len: usize::MAX,
-        max: max_frame_bytes,
-    })?;
-    if payload_len == 0 || payload_len > max_frame_bytes {
-        return Err(RustCacheMeshError::FrameTooLarge {
-            len: payload_len,
-            max: max_frame_bytes,
-        });
-    }
-    let mut payload = vec![0u8; payload_len];
-    recv.read_exact(&mut payload).await.map_err(|err| RustCacheMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    serde_json::from_slice(&payload).map_err(|err| RustCacheMeshError::ProtocolError {
-        detail: err.to_string(),
-    })
+    crate::read_json_frame(recv, max_frame_bytes).await.map_err(map_cache_frame_err)
 }
 
 async fn write_raw_binary_payload(

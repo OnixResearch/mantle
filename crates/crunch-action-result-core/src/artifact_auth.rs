@@ -417,47 +417,43 @@ fn compare(
     compatibility
 }
 
-fn legacy_causes(decision: &CandidateDecision) -> BTreeSet<String> {
-    decision.diagnostics.iter().map(|diagnostic| legacy_issue_class(diagnostic)).collect()
+const LEGACY_ISSUE_RULES: &[(&[&str], &str)] = &[
+    (&["signature", "signer"], "signature"),
+    (&["producer"], "producer"),
+    (&["policy"], "policy"),
+    (&["pathinfo"], "path-info"),
+    (&["object"], "object"),
+];
+
+const STANDALONE_ISSUE_RULES: &[(&[&str], &str)] = &[
+    (&["crypto", "signature"], "signature"),
+    (&["current", "revoked"], "currentness"),
+    (&["generation"], "generation"),
+    (&["threshold"], "threshold"),
+];
+
+fn classify_issue_class(text: &str, rules: &[(&[&str], &str)], fallback: &str) -> String {
+    rules
+        .iter()
+        .find_map(|(needles, class)| needles.iter().any(|needle| text.contains(needle)).then_some(*class))
+        .unwrap_or(fallback)
+        .to_string()
 }
 
-fn legacy_issue_class(diagnostic: &str) -> String {
-    if diagnostic.contains("signature") || diagnostic.contains("signer") {
-        return "signature".to_string();
-    }
-    if diagnostic.contains("producer") {
-        return "producer".to_string();
-    }
-    if diagnostic.contains("policy") {
-        return "policy".to_string();
-    }
-    if diagnostic.contains("pathinfo") {
-        return "path-info".to_string();
-    }
-    if diagnostic.contains("object") {
-        return "object".to_string();
-    }
-    "consumer-admission".to_string()
+fn legacy_causes(decision: &CandidateDecision) -> BTreeSet<String> {
+    decision
+        .diagnostics
+        .iter()
+        .map(|diagnostic| classify_issue_class(diagnostic, LEGACY_ISSUE_RULES, "consumer-admission"))
+        .collect()
 }
 
 fn standalone_causes(decision: &AuthenticationDecision) -> BTreeSet<String> {
-    decision.issues.iter().map(|issue| standalone_issue_class(&issue.code)).collect()
-}
-
-fn standalone_issue_class(issue_code: &str) -> String {
-    if issue_code.contains("crypto") || issue_code.contains("signature") {
-        return "signature".to_string();
-    }
-    if issue_code.contains("current") || issue_code.contains("revoked") {
-        return "currentness".to_string();
-    }
-    if issue_code.contains("generation") {
-        return "generation".to_string();
-    }
-    if issue_code.contains("threshold") {
-        return "threshold".to_string();
-    }
-    "standalone-policy".to_string()
+    decision
+        .issues
+        .iter()
+        .map(|issue| classify_issue_class(&issue.code, STANDALONE_ISSUE_RULES, "standalone-policy"))
+        .collect()
 }
 
 #[cfg(test)]

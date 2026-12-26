@@ -164,10 +164,8 @@ fn bound_record(identity: &ToolchainIdentity, component: &str) -> bool {
 // absolute/drive-qualified path may escape the adapter's declared source tree.
 fn safe_member(member: &str) -> bool {
     !member.is_empty()
-        && !member.starts_with('/')
-        && !member.contains('\\')
-        && !member.contains(':')
-        && member.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && !member.contains(['\\', ':'])
+        && member.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 // This only checks lexical store-path shape. The std adapter must verify that

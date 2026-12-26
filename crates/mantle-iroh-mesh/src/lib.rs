@@ -34,7 +34,12 @@ use iroh::RelayMode;
 pub use iroh::SecretKey;
 pub use iroh::TransportAddr;
 use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::Connection;
+use iroh::endpoint::RecvStream;
+use iroh::endpoint::SendStream;
+use iroh::endpoint::VarInt;
 use iroh::endpoint::presets;
+use iroh::protocol::AcceptError;
 use iroh::protocol::Router;
 use iroh_blobs::Hash;
 use iroh_blobs::api::TempTag;
@@ -46,7 +51,9 @@ use iroh_smol_kv::ExpiryConfig;
 use iroh_smol_kv::WriteScope;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 pub mod bao_outboard_cas;
@@ -165,10 +172,16 @@ pub fn blake3_hash_hex(input: &[u8]) -> String {
 /// Decode a canonical lowercase 64-hex BLAKE3 digest into its 32-byte representation.
 #[must_use]
 pub fn parse_blake3_hex(hex: &str) -> Option<[u8; 32]> {
-    if !is_canonical_blake3_hex(hex) {
+    parse_lower_hex_array(hex)
+}
+
+/// Decode a fixed-length canonical lowercase hexadecimal string into `[u8; N]`.
+#[must_use]
+pub(crate) fn parse_lower_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     let bytes = hex.as_bytes();
     for (idx, slot) in out.iter_mut().enumerate() {
         let hi = decode_lower_hex_nibble(bytes[idx * 2])?;
@@ -184,6 +197,231 @@ fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bounded length-prefixed JSON framing & incremental stream reading
+// ---------------------------------------------------------------------------
+
+const FRAME_HEADER_BYTES: usize = 4;
+const INITIAL_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Transport/framing error returned by shared length-prefixed mesh I/O helpers.
+pub(crate) enum FramedIoError {
+    Codec(String),
+    FrameTooLarge { len: usize, max: usize },
+    Transport(String),
+    Protocol(String),
+}
+
+impl FramedIoError {
+    pub(crate) fn map_into<E>(
+        self,
+        codec: impl FnOnce(String) -> E,
+        too_large: impl FnOnce(usize, usize) -> E,
+        transport: impl FnOnce(String) -> E,
+        protocol: impl FnOnce(String) -> E,
+    ) -> E {
+        match self {
+            Self::Codec(detail) => codec(detail),
+            Self::FrameTooLarge { len, max } => too_large(len, max),
+            Self::Transport(detail) => transport(detail),
+            Self::Protocol(detail) => protocol(detail),
+        }
+    }
+}
+
+pub(crate) async fn read_exact_incremental(
+    recv: &mut RecvStream,
+    expected_len: usize,
+) -> Result<Vec<u8>, FramedIoError> {
+    let mut out = Vec::with_capacity(expected_len.min(INITIAL_STREAM_BUF_CAPACITY));
+    let mut chunk = [0u8; 8192];
+    while out.len() < expected_len {
+        let remaining = expected_len.saturating_sub(out.len());
+        let to_read = remaining.min(chunk.len());
+        let Some(slice) = chunk.get_mut(..to_read) else {
+            return Err(FramedIoError::Protocol("chunk slice calculation failed".to_owned()));
+        };
+        let Some(n) = recv.read(slice).await.map_err(|err| FramedIoError::Transport(err.to_string()))? else {
+            return Err(FramedIoError::Transport(format!(
+                "unexpected EOF after {} of {expected_len} frame bytes",
+                out.len()
+            )));
+        };
+        if n == 0 {
+            return Err(FramedIoError::Transport("zero-byte read before frame completion".to_owned()));
+        }
+        let Some(filled) = slice.get(..n) else {
+            return Err(FramedIoError::Protocol("read length exceeded chunk buffer".to_owned()));
+        };
+        out.extend_from_slice(filled);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn write_json_frame<T: Serialize>(
+    send: &mut SendStream,
+    message: &T,
+    max_frame_bytes: usize,
+) -> Result<(), FramedIoError> {
+    let payload = serde_json::to_vec(message).map_err(|err| FramedIoError::Codec(err.to_string()))?;
+    if payload.len() > max_frame_bytes {
+        return Err(FramedIoError::FrameTooLarge {
+            len: payload.len(),
+            max: max_frame_bytes,
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| FramedIoError::FrameTooLarge {
+        len: payload.len(),
+        max: max_frame_bytes,
+    })?;
+    send.write_all(&len_u32.to_be_bytes())
+        .await
+        .map_err(|err| FramedIoError::Transport(err.to_string()))?;
+    send.write_all(&payload).await.map_err(|err| FramedIoError::Transport(err.to_string()))?;
+    Ok(())
+}
+
+pub(crate) async fn read_json_frame<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    max_frame_bytes: usize,
+) -> Result<T, FramedIoError> {
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    recv.read_exact(&mut header).await.map_err(|err| FramedIoError::Transport(err.to_string()))?;
+    let payload_len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| FramedIoError::FrameTooLarge {
+        len: usize::MAX,
+        max: max_frame_bytes,
+    })?;
+    if payload_len == 0 || payload_len > max_frame_bytes {
+        return Err(FramedIoError::FrameTooLarge {
+            len: payload_len,
+            max: max_frame_bytes,
+        });
+    }
+    let body = read_exact_incremental(recv, payload_len).await?;
+    serde_json::from_slice(&body).map_err(|err| FramedIoError::Codec(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Shared allowlist-gated bounded framed-stream ProtocolHandler accept loop
+// ---------------------------------------------------------------------------
+
+/// Policy, concurrency, timeout, and rejection parameters for
+/// [`accept_allowlisted_framed_streams`].
+pub(crate) struct FramedStreamAcceptConfig<'a> {
+    pub(crate) policy: &'a StoreMeshPeerPolicy,
+    pub(crate) concurrency: &'a Arc<Semaphore>,
+    pub(crate) rpc_timeout: Duration,
+    pub(crate) denied_code: u32,
+    pub(crate) denied_reason: &'static [u8],
+}
+
+impl<'a> FramedStreamAcceptConfig<'a> {
+    pub(crate) fn new(
+        policy: &'a StoreMeshPeerPolicy,
+        concurrency: &'a Arc<Semaphore>,
+        rpc_timeout: Duration,
+        denied_code: u32,
+        denied_reason: &'static [u8],
+    ) -> Self {
+        Self {
+            policy,
+            concurrency,
+            rpc_timeout,
+            denied_code,
+            denied_reason,
+        }
+    }
+}
+
+/// Protocol-specific request/response hooks executed inside [`accept_allowlisted_framed_streams`].
+pub(crate) trait FramedStreamHandler: Clone + Send + Sync + 'static {
+    type Request: Send;
+    type Response: Send + Sync;
+    type Error: fmt::Display + Send;
+
+    fn accept_config(&self) -> FramedStreamAcceptConfig<'_>;
+
+    fn read_request(
+        &self,
+        recv: &mut RecvStream,
+    ) -> impl std::future::Future<Output = Result<Self::Request, Self::Error>> + Send;
+
+    fn dispatch_request(
+        &self,
+        remote_id: EndpointId,
+        request: Self::Request,
+        recv: &mut RecvStream,
+    ) -> impl std::future::Future<Output = Self::Response> + Send;
+
+    fn denied_response(&self, err: Self::Error) -> Self::Response;
+
+    fn write_response(
+        &self,
+        send: &mut SendStream,
+        response: &Self::Response,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Shared allowlist-gated, concurrency-bounded, timeout-enforced bi-stream accept loop
+/// for Mantle's framed mesh protocols (`/onix/eval-cache/1`, `/onix/mantle-remote-build/1`,
+/// `/onix/rust-cache/1`, `/onix/store-lookup/1`).
+pub(crate) async fn accept_allowlisted_framed_streams<H: FramedStreamHandler>(
+    handler: &H,
+    conn: Connection,
+) -> Result<(), AcceptError> {
+    let config = handler.accept_config();
+    let remote_id = conn.remote_id();
+    if !config.policy.is_allowed(&remote_id) {
+        // Immediate fail-closed rejection: never accept streams, read payload, or wait.
+        conn.close(VarInt::from_u32(config.denied_code), config.denied_reason);
+        return Ok(());
+    }
+
+    let concurrency = Arc::clone(config.concurrency);
+    let rpc_timeout = config.rpc_timeout;
+    let mut tasks = JoinSet::new();
+    let closed = conn.closed();
+    tokio::pin!(closed);
+    loop {
+        tokio::select! {
+            _ = &mut closed => break,
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = conn.accept_bi() => {
+                let Ok((mut send, mut recv)) = accepted else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&concurrency).try_acquire_owned() else {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                };
+                let handler = handler.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let outcome = timeout(rpc_timeout, async {
+                        let response = match handler.read_request(&mut recv).await {
+                            Ok(req) => handler.dispatch_request(remote_id, req, &mut recv).await,
+                            Err(err) => handler.denied_response(err),
+                        };
+                        handler.write_response(&mut send, &response).await.map_err(|_| ())?;
+                        send.finish().map_err(|_| ())?;
+                        let _ = send.stopped().await;
+                        Ok::<(), ()>(())
+                    })
+                    .await;
+                    if !matches!(outcome, Ok(Ok(()))) {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                    }
+                });
+            }
+        }
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

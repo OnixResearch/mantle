@@ -54,7 +54,6 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::endpoint::RecvStream;
 use iroh::endpoint::SendStream;
-use iroh::endpoint::VarInt;
 use iroh::protocol::AcceptError;
 use iroh::protocol::ProtocolHandler;
 use iroh_blobs::Hash;
@@ -64,9 +63,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::FramedStreamAcceptConfig;
+use crate::FramedStreamHandler;
+use crate::accept_allowlisted_framed_streams;
 use crate::blake3_hash_hex;
 use crate::is_canonical_blake3_hex;
 use crate::parse_blake3_hex;
@@ -118,7 +119,6 @@ pub const DEFAULT_REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default concurrent streams accepted per worker on `/onix/mantle-remote-build/1`.
 pub const DEFAULT_MAX_CONCURRENT_BUILD_STREAMS: usize = 32;
 
-const FRAME_HEADER_BYTES: usize = 4;
 const BUILD_MESH_DENIED_CODE: u32 = 403;
 const BUILD_MESH_DENIED_REASON: &[u8] = b"peer_not_allowlisted";
 const CAPABILITY_SIGNING_DOMAIN: &[u8] = b"mantle/remote-build-capability/v1\0";
@@ -1227,62 +1227,49 @@ impl Drop for CapacityReleaseGuard {
     }
 }
 
+impl FramedStreamHandler for RemoteBuildMeshHandler {
+    type Request = RemoteBuildWireRequest;
+    type Response = RemoteBuildWireResponse;
+    type Error = RemoteBuildMeshError;
+
+    fn accept_config(&self) -> FramedStreamAcceptConfig<'_> {
+        FramedStreamAcceptConfig::new(
+            &self.policy,
+            &self.concurrency,
+            self.rpc_timeout,
+            BUILD_MESH_DENIED_CODE,
+            BUILD_MESH_DENIED_REASON,
+        )
+    }
+
+    async fn read_request(&self, recv: &mut RecvStream) -> Result<Self::Request, Self::Error> {
+        read_build_frame(recv, MAX_REMOTE_BUILD_FRAME_BYTES).await
+    }
+
+    async fn dispatch_request(
+        &self,
+        remote_id: EndpointId,
+        request: Self::Request,
+        _recv: &mut RecvStream,
+    ) -> Self::Response {
+        self.handle_wire_request(remote_id, request).await
+    }
+
+    fn denied_response(&self, err: Self::Error) -> Self::Response {
+        RemoteBuildWireResponse::Denied {
+            code: "frame-error".to_owned(),
+            detail: err.to_string(),
+        }
+    }
+
+    async fn write_response(&self, send: &mut SendStream, response: &Self::Response) -> Result<(), Self::Error> {
+        write_build_frame(send, response, MAX_REMOTE_BUILD_FRAME_BYTES).await
+    }
+}
+
 impl ProtocolHandler for RemoteBuildMeshHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id();
-        if !self.policy.is_allowed(&remote_id) {
-            conn.close(VarInt::from_u32(BUILD_MESH_DENIED_CODE), BUILD_MESH_DENIED_REASON);
-            return Ok(());
-        }
-
-        let mut tasks = JoinSet::new();
-        let closed = conn.closed();
-        tokio::pin!(closed);
-        loop {
-            tokio::select! {
-                _ = &mut closed => break,
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-                accepted = conn.accept_bi() => {
-                    let Ok((mut send, mut recv)) = accepted else {
-                        break;
-                    };
-                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
-                        let _ = send.reset(0u32.into());
-                        let _ = recv.stop(0u32.into());
-                        continue;
-                    };
-                    let handler = self.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let outcome = timeout(handler.rpc_timeout, async {
-                            let response = match read_build_frame::<RemoteBuildWireRequest>(
-                                &mut recv,
-                                MAX_REMOTE_BUILD_FRAME_BYTES,
-                            ).await {
-                                Ok(req) => handler.handle_wire_request(remote_id, req).await,
-                                Err(err) => RemoteBuildWireResponse::Denied {
-                                    code: "frame-error".to_owned(),
-                                    detail: err.to_string(),
-                                },
-                            };
-                            write_build_frame(&mut send, &response, MAX_REMOTE_BUILD_FRAME_BYTES).await?;
-                            send.finish().map_err(|err| RemoteBuildMeshError::Transport {
-                                detail: err.to_string(),
-                            })?;
-                            let _ = send.stopped().await;
-                            Ok::<(), RemoteBuildMeshError>(())
-                        }).await;
-                        if !matches!(outcome, Ok(Ok(()))) {
-                            let _ = send.reset(0u32.into());
-                            let _ = recv.stop(0u32.into());
-                        }
-                    });
-                }
-            }
-        }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+        accept_allowlisted_framed_streams(self, conn).await
     }
 }
 
@@ -1749,25 +1736,16 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
 }
 
 fn parse_lower_hex_64(hex: &str) -> Option<[u8; 64]> {
-    if !is_canonical_lower_hex(hex, CANONICAL_HEX_64_LEN) {
-        return None;
-    }
-    let mut out = [0u8; 64];
-    let bytes = hex.as_bytes();
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = decode_nibble(bytes[idx * 2])?;
-        let lo = decode_nibble(bytes[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
+    crate::parse_lower_hex_array(hex)
 }
 
-fn decode_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+fn map_build_frame_err(err: crate::FramedIoError) -> RemoteBuildMeshError {
+    err.map_into(
+        |detail| RemoteBuildMeshError::ProtocolError { detail },
+        |len, max| RemoteBuildMeshError::FrameTooLarge { len, max },
+        |detail| RemoteBuildMeshError::Transport { detail },
+        |detail| RemoteBuildMeshError::ProtocolError { detail },
+    )
 }
 
 async fn write_build_frame<T: Serialize>(
@@ -1775,53 +1753,14 @@ async fn write_build_frame<T: Serialize>(
     message: &T,
     max_frame_bytes: usize,
 ) -> Result<(), RemoteBuildMeshError> {
-    let payload = serde_json::to_vec(message).map_err(|err| RemoteBuildMeshError::ProtocolError {
-        detail: err.to_string(),
-    })?;
-    if payload.len() > max_frame_bytes {
-        return Err(RemoteBuildMeshError::FrameTooLarge {
-            len: payload.len(),
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| RemoteBuildMeshError::FrameTooLarge {
-        len: payload.len(),
-        max: max_frame_bytes,
-    })?;
-    send.write_all(&len_u32.to_be_bytes()).await.map_err(|err| RemoteBuildMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    send.write_all(&payload).await.map_err(|err| RemoteBuildMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    Ok(())
+    crate::write_json_frame(send, message, max_frame_bytes).await.map_err(map_build_frame_err)
 }
 
 async fn read_build_frame<T: DeserializeOwned>(
     recv: &mut RecvStream,
     max_frame_bytes: usize,
 ) -> Result<T, RemoteBuildMeshError> {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    recv.read_exact(&mut header).await.map_err(|err| RemoteBuildMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    let payload_len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| RemoteBuildMeshError::FrameTooLarge {
-        len: usize::MAX,
-        max: max_frame_bytes,
-    })?;
-    if payload_len == 0 || payload_len > max_frame_bytes {
-        return Err(RemoteBuildMeshError::FrameTooLarge {
-            len: payload_len,
-            max: max_frame_bytes,
-        });
-    }
-    let mut payload = vec![0u8; payload_len];
-    recv.read_exact(&mut payload).await.map_err(|err| RemoteBuildMeshError::Transport {
-        detail: err.to_string(),
-    })?;
-    serde_json::from_slice(&payload).map_err(|err| RemoteBuildMeshError::ProtocolError {
-        detail: err.to_string(),
-    })
+    crate::read_json_frame(recv, max_frame_bytes).await.map_err(map_build_frame_err)
 }
 
 #[cfg(test)]

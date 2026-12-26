@@ -27,16 +27,18 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt, presets};
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::store_mesh::{StoreMeshError, StoreMeshPeerPolicy};
-use crate::{BLAKE3_HEX_LEN, blake3_hash_hex, is_canonical_blake3_hex};
+use crate::{
+    BLAKE3_HEX_LEN, FramedStreamAcceptConfig, FramedStreamHandler, accept_allowlisted_framed_streams, blake3_hash_hex,
+    is_canonical_blake3_hex,
+};
 
 /// Canonical ALPN for fleet-shared BLAKE3 eval-cache & drvcs-proof queries.
 pub const EVAL_CACHE_ALPN: &[u8] = b"/onix/eval-cache/1";
@@ -805,64 +807,48 @@ impl EvalCacheMeshHandler {
     }
 }
 
+impl FramedStreamHandler for EvalCacheMeshHandler {
+    type Request = EvalCacheRequest;
+    type Response = EvalCacheResponse;
+    type Error = EvalCacheMeshError;
+
+    fn accept_config(&self) -> FramedStreamAcceptConfig<'_> {
+        FramedStreamAcceptConfig::new(
+            &self.policy,
+            &self.concurrency,
+            self.rpc_timeout,
+            EVAL_CACHE_DENIED_CODE,
+            EVAL_CACHE_DENIED_REASON,
+        )
+    }
+
+    async fn read_request(&self, recv: &mut RecvStream) -> Result<Self::Request, Self::Error> {
+        read_eval_request(recv).await
+    }
+
+    async fn dispatch_request(
+        &self,
+        _remote_id: EndpointId,
+        request: Self::Request,
+        _recv: &mut RecvStream,
+    ) -> Self::Response {
+        self.handle_request(request)
+    }
+
+    fn denied_response(&self, err: Self::Error) -> Self::Response {
+        EvalCacheResponse::Denied {
+            reason: err.to_string(),
+        }
+    }
+
+    async fn write_response(&self, send: &mut SendStream, response: &Self::Response) -> Result<(), Self::Error> {
+        write_eval_response(send, response, self.max_entry_bytes).await
+    }
+}
+
 impl ProtocolHandler for EvalCacheMeshHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id();
-        if !self.policy.is_allowed(&remote_id) {
-            // Immediate fail-closed rejection: never accept streams, read payload, or wait.
-            conn.close(
-                VarInt::from_u32(EVAL_CACHE_DENIED_CODE),
-                EVAL_CACHE_DENIED_REASON,
-            );
-            return Ok(());
-        }
-
-        let mut tasks = JoinSet::new();
-        let closed = conn.closed();
-        tokio::pin!(closed);
-        loop {
-            tokio::select! {
-                _ = &mut closed => break,
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
-                accepted = conn.accept_bi() => {
-                    let Ok((mut send, mut recv)) = accepted else {
-                        break;
-                    };
-                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
-                        let _ = send.reset(0u32.into());
-                        let _ = recv.stop(0u32.into());
-                        continue;
-                    };
-                    let handler = self.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let outcome = timeout(handler.rpc_timeout, async {
-                            let response = match read_eval_request(&mut recv).await {
-                                Ok(req) => handler.handle_request(req),
-                                Err(err) => EvalCacheResponse::Denied {
-                                    reason: err.to_string(),
-                                },
-                            };
-                            write_eval_response(&mut send, &response, handler.max_entry_bytes)
-                                .await?;
-                            send.finish().map_err(|err| EvalCacheMeshError::Transport {
-                                detail: err.to_string(),
-                            })?;
-                            let _ = send.stopped().await;
-                            Ok::<(), EvalCacheMeshError>(())
-                        })
-                        .await;
-                        if !matches!(outcome, Ok(Ok(()))) {
-                            let _ = send.reset(0u32.into());
-                            let _ = recv.stop(0u32.into());
-                        }
-                    });
-                }
-            }
-        }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+        accept_allowlisted_framed_streams(self, conn).await
     }
 }
 
@@ -1406,43 +1392,16 @@ async fn read_exact_incremental(
     recv: &mut RecvStream,
     expected_len: usize,
 ) -> Result<Vec<u8>, EvalCacheMeshError> {
-    let mut out = Vec::with_capacity(expected_len.min(INITIAL_STREAM_BUF_CAPACITY));
-    let mut chunk = [0u8; 8192];
-    while out.len() < expected_len {
-        let remaining = expected_len.saturating_sub(out.len());
-        let to_read = remaining.min(chunk.len());
-        let Some(slice) = chunk.get_mut(..to_read) else {
-            return Err(EvalCacheMeshError::ProtocolError {
-                detail: "chunk slice calculation failed".to_owned(),
-            });
-        };
-        let Some(n) = recv
-            .read(slice)
-            .await
-            .map_err(|err| EvalCacheMeshError::Transport {
-                detail: err.to_string(),
-            })?
-        else {
-            return Err(EvalCacheMeshError::Transport {
-                detail: format!(
-                    "unexpected EOF after {} of {expected_len} payload bytes",
-                    out.len()
-                ),
-            });
-        };
-        if n == 0 {
-            return Err(EvalCacheMeshError::Transport {
-                detail: "zero-byte read before payload completion".to_owned(),
-            });
-        }
-        let Some(filled) = slice.get(..n) else {
-            return Err(EvalCacheMeshError::ProtocolError {
-                detail: "read length exceeded chunk buffer".to_owned(),
-            });
-        };
-        out.extend_from_slice(filled);
-    }
-    Ok(out)
+    crate::read_exact_incremental(recv, expected_len).await.map_err(|err| {
+        err.map_into(
+            |detail| EvalCacheMeshError::ProtocolError { detail },
+            |len, max| EvalCacheMeshError::ProtocolError {
+                detail: format!("frame too large ({len} > {max})"),
+            },
+            |detail| EvalCacheMeshError::Transport { detail },
+            |detail| EvalCacheMeshError::ProtocolError { detail },
+        )
+    })
 }
 
 fn validate_digest(value: &str, field: &'static str) -> Result<(), EvalCacheMeshError> {

@@ -235,37 +235,38 @@ fn validate_schema_definitions(
     }
 }
 
+const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$defs",
+    "$ref",
+    "title",
+    "description",
+    "type",
+    "const",
+    "enum",
+    "required",
+    "properties",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "minProperties",
+    "maxProperties",
+    "minimum",
+    "maximum",
+    "x-mantle-bound-name",
+    "x-mantle-length-unit",
+    "x-mantle-semantic",
+    "x-mantle-invariants",
+    "x-mantle-rust-owner",
+    "x-mantle-issue-class",
+];
+
 fn supported_schema_key(key: &str) -> bool {
-    matches!(
-        key,
-        "$schema"
-            | "$id"
-            | "$defs"
-            | "$ref"
-            | "title"
-            | "description"
-            | "type"
-            | "const"
-            | "enum"
-            | "required"
-            | "properties"
-            | "additionalProperties"
-            | "items"
-            | "minItems"
-            | "maxItems"
-            | "minLength"
-            | "maxLength"
-            | "minProperties"
-            | "maxProperties"
-            | "minimum"
-            | "maximum"
-            | "x-mantle-bound-name"
-            | "x-mantle-length-unit"
-            | "x-mantle-semantic"
-            | "x-mantle-invariants"
-            | "x-mantle-rust-owner"
-            | "x-mantle-issue-class"
-    )
+    SUPPORTED_SCHEMA_KEYS.contains(&key)
 }
 
 fn validate_type_declaration(surface_id: &str, object: &Map<String, Value>, path: &str, issues: &mut Vec<Issue>) {
