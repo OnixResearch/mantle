@@ -13,6 +13,7 @@ extern crate alloc;
 mod canonical;
 pub mod chaos_guest_manifest;
 pub mod commit_derivation;
+pub mod cross_os_quorum;
 mod digest;
 mod error;
 pub mod fleet_seal_gate;
