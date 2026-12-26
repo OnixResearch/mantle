@@ -7,14 +7,56 @@ pub fn render_json(value: &impl Serialize) -> Result<String, RunError> {
         .map_err(|err| RunError::Internal(format!("serializing source bundle report: {err}")))
 }
 
-pub fn cmd_source(
-    action: crate::SourceAction,
-    state_dir: &Path,
-    output_dir: &Path,
-    backend: crunch_store::StoreBackend,
-    store_prefix: &str,
-    is_json_output: bool,
-) -> Result<(), RunError> {
+#[derive(Debug, Clone, Copy)]
+pub struct SourceCliContext<'a> {
+    pub state_dir: &'a Path,
+    pub output_dir: &'a Path,
+    pub backend: crunch_store::StoreBackend,
+    pub store_prefix: &'a str,
+    pub is_json_output: bool,
+}
+
+impl<'a> SourceCliContext<'a> {
+    pub const fn new(
+        state_dir: &'a Path,
+        output_dir: &'a Path,
+        backend: crunch_store::StoreBackend,
+        store_prefix: &'a str,
+        is_json_output: bool,
+    ) -> Self {
+        Self {
+            state_dir,
+            output_dir,
+            backend,
+            store_prefix,
+            is_json_output,
+        }
+    }
+}
+
+struct SourceBundleCommandRunner<'a, P: SourceBundleEffectPort> {
+    context: &'a SourceBundleCliContext<'a>,
+    plan: &'a mantle_application_contract::EffectPlan,
+    port: &'a mut P,
+}
+
+struct SourcePortFailure<'a> {
+    effect_id: &'a str,
+    kind: mantle_application_contract::EffectKind,
+    usage: mantle_application_contract::EffectMeasure,
+    code: &'a str,
+}
+
+struct HydrateSelfBuildCliRequest<'a> {
+    from: &'a Path,
+    expected_manifest_blake3: &'a str,
+    checkout: &'a Path,
+    lock_vendor_output: Option<&'a Path>,
+    parent_drv_path: Option<&'a str>,
+    canonical_plan_digest: Option<&'a str>,
+}
+
+pub fn cmd_source(action: crate::SourceAction, cli: SourceCliContext<'_>) -> Result<(), RunError> {
     let trusted_input = match &action {
         crate::SourceAction::Bundle {
             action:
@@ -29,12 +71,12 @@ pub fn cmd_source(
     };
     let parsed_trusted = crate::trusted_keys::parse_trusted_public_keys(trusted_input)?.unwrap_or_default();
     let context = SourceBundleCliContext {
-        state_dir,
-        store_prefix,
-        is_json_output,
+        state_dir: cli.state_dir,
+        store_prefix: cli.store_prefix,
+        is_json_output: cli.is_json_output,
         store_trust: Some(SourceStoreTrust {
-            output_dir,
-            backend,
+            output_dir: cli.output_dir,
+            backend: cli.backend,
             trusted_keys: &parsed_trusted,
         }),
     };
@@ -64,22 +106,18 @@ struct BootstrapProfileCliInput {
     preflight: bool,
 }
 
-fn cmd_bootstrap_profile(
-    input: BootstrapProfileCliInput,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
-) -> Result<(), RunError> {
-    let mode = BootstrapSourceBundleMode::parse(&input.mode)?;
-    let lock_vendor = match (
-        input.lock_vendor_producer,
-        input.lock_vendor_selected_table,
-        input.lock_vendor_output,
-        input.excluded_vendor_deps,
-        input.lock_vendor_parent_drv_path,
-        input.lock_vendor_plan_digest,
+fn parse_lock_vendor_profile_inputs(
+    input: &mut BootstrapProfileCliInput,
+) -> Result<Option<LockVendorProfileInputs>, RunError> {
+    match (
+        input.lock_vendor_producer.take(),
+        input.lock_vendor_selected_table.take(),
+        input.lock_vendor_output.take(),
+        input.excluded_vendor_deps.take(),
+        input.lock_vendor_parent_drv_path.take(),
+        input.lock_vendor_plan_digest.take(),
     ) {
-        (None, None, None, None, None, None) => None,
+        (None, None, None, None, None, None) => Ok(None),
         (
             Some(producer),
             Some(selected_table),
@@ -87,19 +125,28 @@ fn cmd_bootstrap_profile(
             Some(excluded_vendor),
             Some(parent_drv_path),
             Some(canonical_plan_digest),
-        ) => Some(LockVendorProfileInputs {
+        ) => Ok(Some(LockVendorProfileInputs {
             producer,
             selected_table,
             output,
             excluded_vendor,
             parent_drv_path,
             canonical_plan_digest,
-        }),
-        _ => return Err(RunError::Internal(
-            "lock-vendor profile requires --lock-vendor-producer, --lock-vendor-selected-table, --lock-vendor-output, --excluded-vendor-deps, --lock-vendor-parent-drv-path and --lock-vendor-plan-digest together".to_string(),
+        })),
+        _ => Err(RunError::Internal(
+            "lock-vendor profile requires --lock-vendor-producer, --lock-vendor-selected-table, --lock-vendor-output, --excluded-vendor-deps, --lock-vendor-parent-drv-path and --lock-vendor-plan-digest together"
+                .to_string(),
         )),
-    };
-    let supplemental_records = port.supplementary(&input.include_bundles, false)?;
+    }
+}
+
+fn cmd_bootstrap_profile(
+    mut input: BootstrapProfileCliInput,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<(), RunError> {
+    let mode = BootstrapSourceBundleMode::parse(&input.mode)?;
+    let lock_vendor = parse_lock_vendor_profile_inputs(&mut input)?;
+    let supplemental_records = runner.port.supplementary(&input.include_bundles, false)?;
     let profile_input = BootstrapSourceBundleProfileInput {
         mode,
         provider_archive: input.provider_archive,
@@ -113,32 +160,25 @@ fn cmd_bootstrap_profile(
         supplemental_records,
         lock_vendor,
     };
-    let manifest = port.bootstrap(&profile_input, context.store_prefix)?;
-    let (observations, preflight) = observe_bootstrap_profile_effects(
-        &manifest,
-        input.to.as_deref(),
-        input.preflight,
-        context.state_dir,
-        context.store_trust.as_ref(),
-        plan,
-        port,
-    )?;
-    let ready = preflight.as_ref().is_none_or(source_offline_preflight_is_ready);
-    let terminal = classify_source_plan(plan, &observations, (!ready).then_some(RunError::Reported(1)));
+    let manifest = runner.port.bootstrap(&profile_input, runner.context.store_prefix)?;
+    let (observations, preflight) =
+        observe_bootstrap_profile_effects(&manifest, input.to.as_deref(), input.preflight, runner)?;
+    let is_ready = preflight.as_ref().is_none_or(source_offline_preflight_is_ready);
+    let terminal = classify_source_plan(runner.plan, &observations, (!is_ready).then_some(RunError::Reported(1)));
     if !matches!(&terminal, Ok(()) | Err(RunError::Reported(1))) {
         return terminal;
     }
     if let Some(report) = preflight {
-        if context.is_json_output {
-            println!("{}", port.render(&report)?);
+        if runner.context.is_json_output {
+            println!("{}", runner.port.render(&report)?);
         } else {
             print_offline_preflight_report(&report, false)?;
         }
         return terminal;
     }
     let report = bootstrap_source_bundle_profile_report(&manifest, mode)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
     } else {
         print_bootstrap_profile_report(&report, false)?;
     }
@@ -148,16 +188,13 @@ fn cmd_bootstrap_profile(
 fn observe_bootstrap_profile_effects(
     manifest: &SourceBundleManifest,
     published_path: Option<&Path>,
-    run_preflight: bool,
-    state_dir: &Path,
-    trust: Option<&SourceStoreTrust<'_>>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    is_running_preflight: bool,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(Vec<mantle_application_contract::Observation>, Option<SourceOfflinePreflightReport>), RunError> {
     let mut observations = vec![source_manifest_observation(manifest, None)?];
     if let Some(path) = published_path {
-        port.publish(path, manifest, true)?;
-        let bytes = port.published_bytes(path)?;
+        runner.port.publish(path, manifest, true)?;
+        let bytes = runner.port.published_bytes(path)?;
         observations.push(source_observation(
             "source-publication",
             mantle_application_contract::EffectKind::WriteFiles,
@@ -166,33 +203,38 @@ fn observe_bootstrap_profile_effects(
             None,
         ));
     }
-    let preflight = if run_preflight {
-        let report = port.preflight_manifest(manifest, state_dir, trust)?;
-        let ready = source_offline_preflight_is_ready(&report);
+    let preflight = if is_running_preflight {
+        let report =
+            runner
+                .port
+                .preflight_manifest(manifest, runner.context.state_dir, runner.context.store_trust.as_ref())?;
+        let is_ready = source_offline_preflight_is_ready(&report);
         observations.push(source_observation(
             "source-state",
             mantle_application_contract::EffectKind::ReadFiles,
-            ready.then_some("source-state"),
+            is_ready.then_some("source-state"),
             mantle_application_contract::EffectMeasure::Items(
                 report
                     .record_count
                     .saturating_sub(checked_u32(report.missing_records.len(), "missing source records")?),
             ),
-            (!ready).then_some(SOURCE_PREFLIGHT_NOT_READY_CODE),
+            (!is_ready).then_some(SOURCE_PREFLIGHT_NOT_READY_CODE),
         ));
         Some(report)
     } else {
         None
     };
     if let Some(path) = published_path {
-        let bytes = port.confirm_bundle(path, manifest).map_err(|error| {
+        let bytes = runner.port.confirm_bundle(path, manifest).map_err(|error| {
             classified_source_port_failure(
-                plan,
+                runner.plan,
                 &observations,
-                "source-readback",
-                mantle_application_contract::EffectKind::ReadFiles,
-                mantle_application_contract::EffectMeasure::Bytes(0),
-                "source-bundle-readback-mismatch",
+                SourcePortFailure {
+                    effect_id: "source-readback",
+                    kind: mantle_application_contract::EffectKind::ReadFiles,
+                    usage: mantle_application_contract::EffectMeasure::Bytes(0),
+                    code: "source-bundle-readback-mismatch",
+                },
                 error,
             )
         })?;
@@ -218,9 +260,7 @@ fn cmd_refresh_mantle_source(
     mantle_source: &Path,
     include_bundles: &[PathBuf],
     to: &Path,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
     cmd_refresh_profile_record(
         RefreshProfileRecordRequest {
@@ -233,10 +273,10 @@ fn cmd_refresh_mantle_source(
             },
             include_bundles,
             to,
-            context,
-            plan,
+            context: runner.context,
+            plan: runner.plan,
         },
-        port,
+        runner.port,
     )
 }
 
@@ -245,9 +285,7 @@ fn cmd_refresh_vendor_inputs(
     vendor_inputs: &Path,
     include_bundles: &[PathBuf],
     to: &Path,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
     cmd_refresh_profile_record(
         RefreshProfileRecordRequest {
@@ -260,10 +298,10 @@ fn cmd_refresh_vendor_inputs(
             },
             include_bundles,
             to,
-            context,
-            plan,
+            context: runner.context,
+            plan: runner.plan,
         },
-        port,
+        runner.port,
     )
 }
 
@@ -328,10 +366,12 @@ fn cmd_refresh_profile_record(
         classified_source_port_failure(
             plan,
             &[input.clone(), published.clone()],
-            "source-readback",
-            mantle_application_contract::EffectKind::ReadFiles,
-            mantle_application_contract::EffectMeasure::Bytes(0),
-            "source-bundle-readback-mismatch",
+            SourcePortFailure {
+                effect_id: "source-readback",
+                kind: mantle_application_contract::EffectKind::ReadFiles,
+                usage: mantle_application_contract::EffectMeasure::Bytes(0),
+                code: "source-bundle-readback-mismatch",
+            },
             error,
         )
     })?;
@@ -564,120 +604,149 @@ fn classify_source_plan(
 fn classified_source_port_failure(
     plan: &mantle_application_contract::EffectPlan,
     prior: &[mantle_application_contract::Observation],
-    effect_id: &str,
-    kind: mantle_application_contract::EffectKind,
-    usage: mantle_application_contract::EffectMeasure,
-    code: &str,
+    failure: SourcePortFailure<'_>,
     error: RunError,
 ) -> RunError {
     let mut observed = Vec::with_capacity(prior.len().saturating_add(1));
     observed.extend_from_slice(prior);
-    observed.push(source_observation(effect_id, kind, None, usage, Some(code)));
+    observed.push(source_observation(failure.effect_id, failure.kind, None, failure.usage, Some(failure.code)));
     match mantle_application_contract::classify_observations(plan, &observed) {
         mantle_application_contract::ApplicationOutcome::Completed => {
-            RunError::Internal(format!("source {effect_id} adapter failure classified as success"))
+            RunError::Internal(format!("source {} adapter failure classified as success", failure.effect_id))
         }
         _ => error,
     }
 }
 
+fn dispatch_bootstrap_profile_action(
+    action: crate::SourceBundleAction,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<(), RunError> {
+    let crate::SourceBundleAction::BootstrapProfile(args) = action else {
+        return Err(RunError::Internal("expected bootstrap-profile source bundle action".to_string()));
+    };
+    cmd_bootstrap_profile(
+        BootstrapProfileCliInput {
+            mode: args.mode,
+            provider_archive: args.provider_archive,
+            provider_manifest: args.provider_manifest,
+            bootstrap_sources: args.bootstrap_sources,
+            stagex_source_bundle: args.stagex_source_bundle,
+            mantle_source: args.mantle_source,
+            vendor_deps: args.vendor_deps,
+            toolchain_source_root: args.toolchain_source_root,
+            lock_vendor_producer: args.lock_vendor_producer,
+            lock_vendor_selected_table: args.lock_vendor_selected_table,
+            lock_vendor_output: args.lock_vendor_output,
+            lock_vendor_parent_drv_path: args.lock_vendor_parent_drv_path,
+            lock_vendor_plan_digest: args.lock_vendor_plan_digest,
+            excluded_vendor_deps: args.excluded_vendor_deps,
+            proof_inputs: args.proof_inputs,
+            include_bundles: args.include_bundles,
+            to: args.to,
+            preflight: args.preflight,
+        },
+        runner,
+    )
+}
+
+fn dispatch_export_action(
+    action: crate::SourceBundleAction,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<(), RunError> {
+    let crate::SourceBundleAction::Export {
+        sources,
+        build_roots,
+        import_paths,
+        cached_fetches,
+        to,
+        fetch_missing,
+    } = action
+    else {
+        return Err(RunError::Internal("expected export source bundle action".to_string()));
+    };
+    let request = SourceBundleExportRequest {
+        sources: &sources,
+        roots: &build_roots,
+        imports: &import_paths,
+        cached_fetches: &cached_fetches,
+        is_fetching_missing: fetch_missing,
+    };
+    cmd_export_source_bundle(&request, &to, runner)
+}
+
+fn dispatch_hydrate_self_build_action(
+    action: crate::SourceBundleAction,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<(), RunError> {
+    let crate::SourceBundleAction::HydrateSelfBuild {
+        from,
+        expected_manifest_blake3,
+        checkout,
+        lock_vendor_output,
+        lock_vendor_parent_drv_path,
+        lock_vendor_plan_digest,
+    } = action
+    else {
+        return Err(RunError::Internal("expected hydrate-self-build source bundle action".to_string()));
+    };
+    cmd_hydrate_self_build_source_bundle(
+        HydrateSelfBuildCliRequest {
+            from: &from,
+            expected_manifest_blake3: &expected_manifest_blake3,
+            checkout: &checkout,
+            lock_vendor_output: lock_vendor_output.as_deref(),
+            parent_drv_path: lock_vendor_parent_drv_path.as_deref(),
+            canonical_plan_digest: lock_vendor_plan_digest.as_deref(),
+        },
+        runner,
+    )
+}
+
 fn cmd_source_bundle(action: crate::SourceBundleAction, context: &SourceBundleCliContext<'_>) -> Result<(), RunError> {
     let plan = source_cli_effect_plan(&action)?;
     let mut port = SourceBundleFilePort;
+    let mut runner = SourceBundleCommandRunner {
+        context,
+        plan: &plan,
+        port: &mut port,
+    };
     match action {
         crate::SourceBundleAction::Plan {
             sources,
             build_roots,
             import_paths,
-        } => cmd_plan_source_bundle(&sources, &build_roots, &import_paths, context, &plan, &mut port),
-        crate::SourceBundleAction::Export {
-            sources,
-            build_roots,
-            import_paths,
-            cached_fetches,
-            to,
-            fetch_missing,
-        } => cmd_export_source_bundle(
-            &sources,
-            &build_roots,
-            &import_paths,
-            &cached_fetches,
-            &to,
-            fetch_missing,
-            context,
-            &plan,
-            &mut port,
-        ),
-        crate::SourceBundleAction::BootstrapProfile(args) => cmd_bootstrap_profile(
-            BootstrapProfileCliInput {
-                mode: args.mode,
-                provider_archive: args.provider_archive,
-                provider_manifest: args.provider_manifest,
-                bootstrap_sources: args.bootstrap_sources,
-                stagex_source_bundle: args.stagex_source_bundle,
-                mantle_source: args.mantle_source,
-                vendor_deps: args.vendor_deps,
-                toolchain_source_root: args.toolchain_source_root,
-                lock_vendor_producer: args.lock_vendor_producer,
-                lock_vendor_selected_table: args.lock_vendor_selected_table,
-                lock_vendor_output: args.lock_vendor_output,
-                lock_vendor_parent_drv_path: args.lock_vendor_parent_drv_path,
-                lock_vendor_plan_digest: args.lock_vendor_plan_digest,
-                excluded_vendor_deps: args.excluded_vendor_deps,
-                proof_inputs: args.proof_inputs,
-                include_bundles: args.include_bundles,
-                to: args.to,
-                preflight: args.preflight,
-            },
-            context,
-            &plan,
-            &mut port,
-        ),
+        } => cmd_plan_source_bundle(&sources, &build_roots, &import_paths, &mut runner),
+        action @ crate::SourceBundleAction::Export { .. } => dispatch_export_action(action, &mut runner),
+        action @ crate::SourceBundleAction::HydrateSelfBuild { .. } => {
+            dispatch_hydrate_self_build_action(action, &mut runner)
+        }
+        action @ crate::SourceBundleAction::BootstrapProfile(_) => {
+            dispatch_bootstrap_profile_action(action, &mut runner)
+        }
         crate::SourceBundleAction::RefreshMantleSource {
             from,
             mantle_source,
             include_bundles,
             to,
-        } => cmd_refresh_mantle_source(&from, &mantle_source, &include_bundles, &to, context, &plan, &mut port),
+        } => cmd_refresh_mantle_source(&from, &mantle_source, &include_bundles, &to, &mut runner),
         crate::SourceBundleAction::RefreshVendorInputs {
             from,
             vendor_inputs,
             include_bundles,
             to,
-        } => cmd_refresh_vendor_inputs(&from, &vendor_inputs, &include_bundles, &to, context, &plan, &mut port),
-        crate::SourceBundleAction::List { from } => cmd_list_source_bundle(&from, context, &plan, &mut port),
-        crate::SourceBundleAction::Import { from, pin } => {
-            cmd_import_source_bundle(&from, pin, context, &plan, &mut port)
-        }
+        } => cmd_refresh_vendor_inputs(&from, &vendor_inputs, &include_bundles, &to, &mut runner),
+        crate::SourceBundleAction::List { from } => cmd_list_source_bundle(&from, &mut runner),
+        crate::SourceBundleAction::Import { from, pin } => cmd_import_source_bundle(&from, pin, &mut runner),
         crate::SourceBundleAction::ImportStorePath {
             logical, physical, pin, ..
-        } => cmd_import_signed_store_path(&logical, &physical, pin, context, &plan, &mut port),
-        crate::SourceBundleAction::HydrateSelfBuild {
-            from,
-            expected_manifest_blake3,
-            checkout,
-            lock_vendor_output,
-            lock_vendor_parent_drv_path,
-            lock_vendor_plan_digest,
-        } => cmd_hydrate_self_build_source_bundle(
-            &from,
-            &expected_manifest_blake3,
-            &checkout,
-            lock_vendor_output.as_deref(),
-            lock_vendor_parent_drv_path.as_deref(),
-            lock_vendor_plan_digest.as_deref(),
-            context,
-            &plan,
-            &mut port,
-        ),
-        crate::SourceBundleAction::Verify { from, imported } => {
-            cmd_verify_source_bundle(&from, imported, context, &plan, &mut port)
-        }
+        } => cmd_import_signed_store_path(&logical, &physical, pin, &mut runner),
+        crate::SourceBundleAction::Verify { from, imported } => cmd_verify_source_bundle(&from, imported, &mut runner),
         crate::SourceBundleAction::Preflight {
             build_roots,
             import_paths,
             ..
-        } => cmd_preflight_source_bundle(&build_roots, &import_paths, context, &plan, &mut port),
+        } => cmd_preflight_source_bundle(&build_roots, &import_paths, &mut runner),
     }
 }
 
@@ -685,37 +754,28 @@ fn cmd_plan_source_bundle(
     sources: &[String],
     build_roots: &[PathBuf],
     import_paths: &[PathBuf],
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let manifest = port.capture(sources, build_roots, import_paths, context.store_prefix)?;
+    let manifest = runner.port.capture(sources, build_roots, import_paths, runner.context.store_prefix)?;
     let observation = source_manifest_observation(&manifest, None)?;
     let report = plan_report(&manifest)?;
-    classify_source_plan(plan, &[observation], None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &[observation], None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_plan_report(&report, false)
 }
 
 fn cmd_export_source_bundle(
-    sources: &[String],
-    build_roots: &[PathBuf],
-    import_paths: &[PathBuf],
-    cached_fetches: &[String],
+    request: &SourceBundleExportRequest<'_>,
     to: &Path,
-    fetch_missing: bool,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let (manifest, fetch_calls) =
-        port.export(sources, build_roots, import_paths, context, cached_fetches, fetch_missing)?;
-    let mut observations = Vec::with_capacity(plan.effects.len());
+    let (manifest, fetch_calls) = runner.port.export(request, runner.context)?;
+    let mut observations = Vec::with_capacity(runner.plan.effects.len());
     observations.push(source_manifest_observation(&manifest, None)?);
-    if fetch_missing {
+    if request.is_fetching_missing {
         observations.push(source_observation(
             "source-connected-fetch",
             mantle_application_contract::EffectKind::UseNetwork,
@@ -724,8 +784,8 @@ fn cmd_export_source_bundle(
             None,
         ));
     }
-    port.publish(to, &manifest, true)?;
-    let written_bytes = port.published_bytes(to)?;
+    runner.port.publish(to, &manifest, true)?;
+    let written_bytes = runner.port.published_bytes(to)?;
     observations.push(source_observation(
         "source-publication",
         mantle_application_contract::EffectKind::WriteFiles,
@@ -733,14 +793,16 @@ fn cmd_export_source_bundle(
         mantle_application_contract::EffectMeasure::Bytes(written_bytes),
         None,
     ));
-    let readback_bytes = port.confirm_bundle(to, &manifest).map_err(|error| {
+    let readback_bytes = runner.port.confirm_bundle(to, &manifest).map_err(|error| {
         classified_source_port_failure(
-            plan,
+            runner.plan,
             &observations,
-            "source-readback",
-            mantle_application_contract::EffectKind::ReadFiles,
-            mantle_application_contract::EffectMeasure::Bytes(0),
-            "source-bundle-readback-mismatch",
+            SourcePortFailure {
+                effect_id: "source-readback",
+                kind: mantle_application_contract::EffectKind::ReadFiles,
+                usage: mantle_application_contract::EffectMeasure::Bytes(0),
+                code: "source-bundle-readback-mismatch",
+            },
             error,
         )
     })?;
@@ -752,9 +814,9 @@ fn cmd_export_source_bundle(
         None,
     ));
     let report = plan_report(&manifest)?;
-    classify_source_plan(plan, &observations, None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &observations, None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_plan_report(&report, false)
@@ -762,16 +824,14 @@ fn cmd_export_source_bundle(
 
 fn cmd_list_source_bundle(
     from: &Path,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let (manifest, input_bytes) = port.read(from)?;
+    let (manifest, input_bytes) = runner.port.read(from)?;
     let observation = source_manifest_observation(&manifest, Some(input_bytes))?;
     let report = list_source_bundle(&manifest)?;
-    classify_source_plan(plan, &[observation], None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &[observation], None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_plan_report(&report, false)
@@ -780,60 +840,54 @@ fn cmd_list_source_bundle(
 fn cmd_import_source_bundle(
     from: &Path,
     pin: bool,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let (manifest, input_bytes) = port.read(from)?;
+    let (manifest, input_bytes) = runner.port.read(from)?;
     if manifest.records.iter().any(|record| record.store_path_attestation.is_some()) {
         return Err(RunError::Internal(
             "attested store roots require import-store-path with explicit trusted public keys and physical output"
                 .to_string(),
         ));
     }
-    import_verified_source_manifest(&manifest, input_bytes, pin, context, plan, port)
+    import_verified_source_manifest(&manifest, input_bytes, pin, runner)
 }
 
 fn cmd_import_signed_store_path(
     logical: &str,
     physical: &Path,
     pin: bool,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let trust = context
-        .store_trust
-        .as_ref()
-        .ok_or_else(|| RunError::Internal("signed store path requires explicit trusted store authority".to_string()))?;
-    let expected_physical = offline_cache_physical_path(logical, trust.output_dir, context.store_prefix)?;
+    let trust =
+        runner.context.store_trust.as_ref().ok_or_else(|| {
+            RunError::Internal("signed store path requires explicit trusted store authority".to_string())
+        })?;
+    let expected_physical = offline_cache_physical_path(logical, trust.output_dir, runner.context.store_prefix)?;
     if physical != expected_physical {
         return Err(RunError::Internal(format!(
             "signed store path physical location must be {}",
             expected_physical.display()
         )));
     }
-    let attestation = verify_signed_store_root(logical, context.state_dir, context.store_prefix, trust)?;
+    let attestation = verify_signed_store_root(logical, runner.context.state_dir, runner.context.store_prefix, trust)?;
     let mut record = store_path_source_record(StorePathSourceRequest {
         source_path: logical,
-        store_prefix: context.store_prefix,
+        store_prefix: runner.context.store_prefix,
     })?;
     record.content_blake3 = digest_attested_store_path_record(&record.kind, &record.metadata, &attestation)?;
     record.store_path_attestation = Some(attestation.clone());
-    let manifest = assemble_source_bundle(vec![record], context.store_prefix)?;
-    import_verified_source_manifest(&manifest, attestation.nar_size, pin, context, plan, port)
+    let manifest = assemble_source_bundle(vec![record], runner.context.store_prefix)?;
+    import_verified_source_manifest(&manifest, attestation.nar_size, pin, runner)
 }
 
 fn import_verified_source_manifest(
     manifest: &SourceBundleManifest,
     input_bytes: u64,
     pin: bool,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
     let input_observation = source_manifest_observation(manifest, Some(input_bytes))?;
-    let report = port.import(manifest, context.state_dir, pin)?;
+    let report = runner.port.import(manifest, runner.context.state_dir, pin)?;
     let accounted = validated_import_accounting(&report)?;
     let publication = source_observation(
         "source-publication",
@@ -842,14 +896,16 @@ fn import_verified_source_manifest(
         mantle_application_contract::EffectMeasure::Items(accounted),
         None,
     );
-    let recorded = port.confirm_state(manifest, context.state_dir, pin).map_err(|error| {
+    let recorded = runner.port.confirm_state(manifest, runner.context.state_dir, pin).map_err(|error| {
         classified_source_port_failure(
-            plan,
+            runner.plan,
             &[input_observation.clone(), publication.clone()],
-            "source-state",
-            mantle_application_contract::EffectKind::ReadFiles,
-            mantle_application_contract::EffectMeasure::Items(0),
-            "source-bundle-import-incomplete",
+            SourcePortFailure {
+                effect_id: "source-state",
+                kind: mantle_application_contract::EffectKind::ReadFiles,
+                usage: mantle_application_contract::EffectMeasure::Items(0),
+                code: "source-bundle-import-incomplete",
+            },
             error,
         )
     })?;
@@ -860,9 +916,9 @@ fn import_verified_source_manifest(
         mantle_application_contract::EffectMeasure::Items(recorded),
         None,
     );
-    classify_source_plan(plan, &[input_observation, publication, readback], None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &[input_observation, publication, readback], None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_import_report(&report, false)
@@ -883,60 +939,70 @@ pub(super) fn validated_import_accounting(report: &SourceBundleImportReport) -> 
 /// Diagnostic code reported when a preflight is not ready.
 const SOURCE_PREFLIGHT_NOT_READY_CODE: &str = "source-preflight-not-ready";
 
-fn cmd_hydrate_self_build_source_bundle(
-    from: &Path,
-    expected_manifest_blake3: &str,
-    checkout: &Path,
-    lock_vendor_output: Option<&Path>,
-    parent_drv_path: Option<&str>,
-    canonical_plan_digest: Option<&str>,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
-) -> Result<(), RunError> {
-    let (manifest, input_bytes) = port.read(from)?;
-    let input = source_manifest_observation(&manifest, Some(input_bytes))?;
-    let report = if manifest.records.iter().any(|record| {
+fn execute_self_build_hydration(
+    manifest: &SourceBundleManifest,
+    request: &HydrateSelfBuildCliRequest<'_>,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<SelfBuildHydrationReport, RunError> {
+    let is_lock_vendor_manifest = manifest.records.iter().any(|record| {
         record.metadata.get(RECORD_METADATA_PROFILE_CLASS_KEY).map(String::as_str)
             == Some(BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_ACQUISITION)
-    }) {
-        let output = lock_vendor_output.ok_or_else(|| {
-            RunError::Internal(
-                "lock-vendor hydration requires --lock-vendor-output (the separately realized producer output)"
-                    .to_string(),
-            )
-        })?;
-        let (Some(parent_drv_path), Some(canonical_plan_digest)) = (parent_drv_path, canonical_plan_digest) else {
-            return Err(RunError::Internal(
-                "lock-vendor hydration requires --lock-vendor-parent-drv-path and --lock-vendor-plan-digest"
-                    .to_string(),
-            ));
-        };
-        port.hydrate_lock_vendor(
-            &manifest,
-            expected_manifest_blake3,
-            checkout,
-            context.state_dir,
-            output,
-            parent_drv_path,
-            canonical_plan_digest,
-        )?
-    } else {
-        if lock_vendor_output.is_some() || parent_drv_path.is_some() || canonical_plan_digest.is_some() {
+    });
+    if !is_lock_vendor_manifest {
+        if request.lock_vendor_output.is_some()
+            || request.parent_drv_path.is_some()
+            || request.canonical_plan_digest.is_some()
+        {
             return Err(RunError::Internal(
                 "lock-vendor hydration flags require a lock-vendor profile manifest".to_string(),
             ));
         }
-        port.hydrate(&manifest, expected_manifest_blake3, checkout, context.state_dir)?
+        return runner.port.hydrate(
+            manifest,
+            request.expected_manifest_blake3,
+            request.checkout,
+            runner.context.state_dir,
+        );
+    }
+    let producer_output = request.lock_vendor_output.ok_or_else(|| {
+        RunError::Internal(
+            "lock-vendor hydration requires --lock-vendor-output (the separately realized producer output)".to_string(),
+        )
+    })?;
+    let (Some(parent_drv_path), Some(canonical_plan_digest)) = (request.parent_drv_path, request.canonical_plan_digest)
+    else {
+        return Err(RunError::Internal(
+            "lock-vendor hydration requires --lock-vendor-parent-drv-path and --lock-vendor-plan-digest".to_string(),
+        ));
     };
-    let vendor_bytes = port.confirm_vendor(&manifest, checkout).map_err(|error| {
+    runner.port.hydrate_lock_vendor(LockVendorHydrationRequest {
+        manifest,
+        expected_manifest_blake3: request.expected_manifest_blake3,
+        checkout: request.checkout,
+        state_dir: runner.context.state_dir,
+        producer_output,
+        parent_drv_path,
+        canonical_plan_digest,
+    })
+}
+
+fn cmd_hydrate_self_build_source_bundle(
+    request: HydrateSelfBuildCliRequest<'_>,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
+) -> Result<(), RunError> {
+    let (manifest, input_bytes) = runner.port.read(request.from)?;
+    let input = source_manifest_observation(&manifest, Some(input_bytes))?;
+    let report = execute_self_build_hydration(&manifest, &request, runner)?;
+    let vendor_bytes = runner.port.confirm_vendor(&manifest, request.checkout).map_err(|error| {
         classified_source_port_failure(
-            plan,
+            runner.plan,
             std::slice::from_ref(&input),
-            "source-vendor-hydration",
-            mantle_application_contract::EffectKind::WriteFiles,
-            mantle_application_contract::EffectMeasure::Bytes(0),
-            "source-bundle-hydration-incomplete",
+            SourcePortFailure {
+                effect_id: "source-vendor-hydration",
+                kind: mantle_application_contract::EffectKind::WriteFiles,
+                usage: mantle_application_contract::EffectMeasure::Bytes(0),
+                code: "source-bundle-hydration-incomplete",
+            },
             error,
         )
     })?;
@@ -947,14 +1013,16 @@ fn cmd_hydrate_self_build_source_bundle(
         mantle_application_contract::EffectMeasure::Bytes(vendor_bytes),
         None,
     );
-    let recorded = port.confirm_state(&manifest, context.state_dir, true).map_err(|error| {
+    let recorded = runner.port.confirm_state(&manifest, runner.context.state_dir, true).map_err(|error| {
         classified_source_port_failure(
-            plan,
+            runner.plan,
             &[input.clone(), vendor.clone()],
-            "source-state",
-            mantle_application_contract::EffectKind::ReadFiles,
-            mantle_application_contract::EffectMeasure::Items(0),
-            "source-bundle-hydration-incomplete",
+            SourcePortFailure {
+                effect_id: "source-state",
+                kind: mantle_application_contract::EffectKind::ReadFiles,
+                usage: mantle_application_contract::EffectMeasure::Items(0),
+                code: "source-bundle-hydration-incomplete",
+            },
             error,
         )
     })?;
@@ -965,9 +1033,9 @@ fn cmd_hydrate_self_build_source_bundle(
         mantle_application_contract::EffectMeasure::Items(recorded),
         None,
     );
-    classify_source_plan(plan, &[input, vendor, state], None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &[input, vendor, state], None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_self_build_hydration_report(&report, false)
@@ -976,14 +1044,12 @@ fn cmd_hydrate_self_build_source_bundle(
 fn cmd_verify_source_bundle(
     from: &Path,
     imported: bool,
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let (manifest, input_bytes) = port.read(from)?;
+    let (manifest, input_bytes) = runner.port.read(from)?;
     let input = source_manifest_observation(&manifest, Some(input_bytes))?;
     let report = if imported {
-        port.verify_state(&manifest, context.state_dir)?
+        runner.port.verify_state(&manifest, runner.context.state_dir)?
     } else {
         SourceBundleVerifyReport {
             manifest_blake3: manifest.manifest_blake3.clone(),
@@ -1007,9 +1073,9 @@ fn cmd_verify_source_bundle(
             None,
         ));
     }
-    classify_source_plan(plan, &observations, None)?;
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    classify_source_plan(runner.plan, &observations, None)?;
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
         return Ok(());
     }
     print_verify_report(&report, false)
@@ -1018,11 +1084,9 @@ fn cmd_verify_source_bundle(
 fn cmd_preflight_source_bundle(
     build_roots: &[PathBuf],
     import_paths: &[PathBuf],
-    context: &SourceBundleCliContext<'_>,
-    plan: &mantle_application_contract::EffectPlan,
-    port: &mut impl SourceBundleEffectPort,
+    runner: &mut SourceBundleCommandRunner<'_, impl SourceBundleEffectPort>,
 ) -> Result<(), RunError> {
-    let report = port.preflight_roots(build_roots, import_paths, context)?;
+    let report = runner.port.preflight_roots(build_roots, import_paths, runner.context)?;
     let observed_bytes = report.records.iter().try_fold(0u64, |sum, record| {
         sum.checked_add(record.payload_bytes)
             .ok_or_else(|| RunError::Internal("preflight observed payload bytes overflow".to_string()))
@@ -1034,24 +1098,24 @@ fn cmd_preflight_source_bundle(
         mantle_application_contract::EffectMeasure::Bytes(observed_bytes),
         None,
     );
-    let ready = source_offline_preflight_is_ready(&report);
+    let is_ready = source_offline_preflight_is_ready(&report);
     let state = source_observation(
         "source-state",
         mantle_application_contract::EffectKind::ReadFiles,
-        ready.then_some("source-state"),
+        is_ready.then_some("source-state"),
         mantle_application_contract::EffectMeasure::Items(
             report
                 .record_count
                 .saturating_sub(checked_u32(report.missing_records.len(), "missing source records")?),
         ),
-        (!ready).then_some(SOURCE_PREFLIGHT_NOT_READY_CODE),
+        (!is_ready).then_some(SOURCE_PREFLIGHT_NOT_READY_CODE),
     );
-    let terminal = classify_source_plan(plan, &[read, state], (!ready).then_some(RunError::Reported(1)));
+    let terminal = classify_source_plan(runner.plan, &[read, state], (!is_ready).then_some(RunError::Reported(1)));
     if !matches!(&terminal, Ok(()) | Err(RunError::Reported(1))) {
         return terminal;
     }
-    if context.is_json_output {
-        println!("{}", port.render(&report)?);
+    if runner.context.is_json_output {
+        println!("{}", runner.port.render(&report)?);
     } else {
         print_offline_preflight_report(&report, false)?;
     }
@@ -1075,77 +1139,30 @@ pub(super) fn plan_from_cli_inputs(
 }
 
 pub(super) fn export_from_cli_inputs(
-    sources: &[String],
-    build_roots: &[PathBuf],
-    import_paths: &[PathBuf],
-    cached_fetches: &[String],
+    request: &SourceBundleExportRequest<'_>,
     store_prefix: &str,
     state_dir: &Path,
-    fetch_missing: bool,
 ) -> Result<(SourceBundleManifest, u32), RunError> {
-    let specs = sources.iter().map(|source| parse_source_spec(source)).collect::<Result<Vec<_>, _>>()?;
-    if fetch_missing && !cached_fetches.is_empty() {
+    let specs = request.sources.iter().map(|source| parse_source_spec(source)).collect::<Result<Vec<_>, _>>()?;
+    if request.is_fetching_missing && !request.cached_fetches.is_empty() {
         return Err(RunError::Internal("--cached-fetch cannot be combined with --fetch-missing".to_string()));
     }
-    if build_roots.is_empty() {
-        if !cached_fetches.is_empty() {
+    if request.roots.is_empty() {
+        if !request.cached_fetches.is_empty() {
             return Err(RunError::Internal(
                 "--cached-fetch requires --build-root with pinned fetch records".to_string(),
             ));
         }
         return Ok((plan_source_bundle(&specs, store_prefix)?, 0));
     }
-    let evaluation_paths = crate::build_cmd::build_import_paths(import_paths)?;
-    let derived_records = collect_build_source_records_from_files(build_roots, &evaluation_paths, store_prefix)?;
+    let evaluation_paths = crate::build_cmd::build_import_paths(request.imports)?;
+    let derived_records = collect_build_source_records_from_files(request.roots, &evaluation_paths, store_prefix)?;
     let mut available_sources = read_imported_source_records(state_dir)?;
     let mut records = canonicalize_source_specs(&specs, store_prefix)?;
     let expected = normalize_source_records(derived_records)?;
-    let mut cached = BTreeMap::<String, PathBuf>::new();
-    if !cached_fetches.is_empty() {
-        let expected_urls = expected
-            .iter()
-            .filter(|record| record.kind == SourceRecordKind::FixedUrl)
-            .filter_map(|record| record.metadata.get(RECORD_METADATA_URL_KEY).map(String::as_str))
-            .collect::<BTreeSet<_>>();
-        for mapping in cached_fetches {
-            let (url, filename) = resolve_cached_fetch_mapping(mapping, &expected_urls)?;
-            let parsed = Url::parse(url)
-                .map_err(|error| RunError::Internal(format!("invalid cached fetch URL {url}: {error}")))?;
-            if parsed.scheme() != "https" {
-                return Err(RunError::Internal(format!(
-                    "cached fetch requires a pinned HTTPS URL and an absolute local file: {mapping}"
-                )));
-            }
-            if cached.insert(url.to_string(), PathBuf::from(filename)).is_some() {
-                return Err(RunError::Internal(format!("duplicate cached fetch URL: {url}")));
-            }
-        }
-    }
-    let mut used_cached = BTreeSet::<String>::new();
-    for record in &expected {
-        let Some(url) = record.metadata.get(RECORD_METADATA_URL_KEY) else {
-            continue;
-        };
-        let Some(path) = cached.get(url) else {
-            continue;
-        };
-        if record.kind != SourceRecordKind::FixedUrl {
-            return Err(RunError::Internal(format!(
-                "cached fetch URL {url} does not identify a fixed-output URL source"
-            )));
-        }
-        used_cached.insert(url.clone());
-        let materialized = materialize_cached_fetch_record(record, path)?;
-        available_sources.retain(|existing| existing.identity != record.identity);
-        available_sources.push(materialized);
-    }
-    if let Some(unmatched) = cached.keys().find(|url| !used_cached.contains(*url)) {
-        return Err(RunError::Internal(format!(
-            "cached fetch URL does not match a pinned fixed-output source in --build-root: {unmatched}"
-        )));
-    }
+    apply_cached_fetch_overrides(&expected, request.cached_fetches, &mut available_sources)?;
     let mut fetch_calls = 0;
-    if fetch_missing {
+    if request.is_fetching_missing {
         records.extend(materialize_export_records_with_connected_fetch(
             &expected,
             &available_sources,
@@ -1157,12 +1174,74 @@ pub(super) fn export_from_cli_inputs(
     Ok((assemble_source_bundle(records, store_prefix)?, fetch_calls))
 }
 
+fn apply_cached_fetch_overrides(
+    expected: &[SourceRecord],
+    cached_fetches: &[String],
+    available_sources: &mut Vec<SourceRecord>,
+) -> Result<(), RunError> {
+    if cached_fetches.is_empty() {
+        return Ok(());
+    }
+    let expected_urls = expected
+        .iter()
+        .filter(|record| record.kind == SourceRecordKind::FixedUrl)
+        .filter_map(|record| record.metadata.get(RECORD_METADATA_URL_KEY).map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    let mut cached = BTreeMap::<String, PathBuf>::new();
+    for mapping in cached_fetches {
+        if cached.len() >= cached_fetches.len() {
+            return Err(RunError::Internal("cached fetch mapping set exceeded input count".to_string()));
+        }
+        let (url, filename) = resolve_cached_fetch_mapping(mapping, &expected_urls)?;
+        let parsed =
+            Url::parse(url).map_err(|error| RunError::Internal(format!("invalid cached fetch URL {url}: {error}")))?;
+        if parsed.scheme() != "https" {
+            return Err(RunError::Internal(format!(
+                "cached fetch requires a pinned HTTPS URL and an absolute local file: {mapping}"
+            )));
+        }
+        if cached.insert(url.to_string(), PathBuf::from(filename)).is_some() {
+            return Err(RunError::Internal(format!("duplicate cached fetch URL: {url}")));
+        }
+    }
+    let mut used_cached = BTreeSet::<String>::new();
+    for record in expected {
+        let Some(url) = record.metadata.get(RECORD_METADATA_URL_KEY) else {
+            continue;
+        };
+        let Some(path) = cached.get(url) else {
+            continue;
+        };
+        if record.kind != SourceRecordKind::FixedUrl {
+            return Err(RunError::Internal(format!(
+                "cached fetch URL {url} does not identify a fixed-output URL source"
+            )));
+        }
+        if used_cached.len() >= cached.len() && !used_cached.contains(url) {
+            return Err(RunError::Internal("used cached fetch set exceeded declared count".to_string()));
+        }
+        used_cached.insert(url.clone());
+        let materialized = materialize_cached_fetch_record(record, path)?;
+        available_sources.retain(|existing| existing.identity != record.identity);
+        if available_sources.len() >= MAX_SOURCE_RECORDS {
+            return Err(RunError::Internal(format!("available source records exceed {MAX_SOURCE_RECORDS}")));
+        }
+        available_sources.push(materialized);
+    }
+    if let Some(unmatched) = cached.keys().find(|url| !used_cached.contains(*url)) {
+        return Err(RunError::Internal(format!(
+            "cached fetch URL does not match a pinned fixed-output source in --build-root: {unmatched}"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_cached_fetch_mapping<'a>(
     mapping: &'a str,
     expected_urls: &BTreeSet<&str>,
 ) -> Result<(&'a str, &'a str), RunError> {
     let mut matched = None;
-    let mut invalid_path = false;
+    let mut has_invalid_path = false;
     for (separator, _) in mapping.match_indices('=') {
         let url = &mapping[..separator];
         if !expected_urls.contains(url) {
@@ -1170,7 +1249,7 @@ fn resolve_cached_fetch_mapping<'a>(
         }
         let filename = &mapping[separator + 1..];
         if filename.is_empty() || !Path::new(filename).is_absolute() {
-            invalid_path = true;
+            has_invalid_path = true;
             continue;
         }
         if matched.is_some() {
@@ -1179,7 +1258,7 @@ fn resolve_cached_fetch_mapping<'a>(
         matched = Some((url, filename));
     }
     matched.ok_or_else(|| {
-        if invalid_path {
+        if has_invalid_path {
             RunError::Internal(format!(
                 "cached fetch requires a pinned HTTPS URL and an absolute local file: {mapping}"
             ))
@@ -1352,8 +1431,8 @@ impl<'a> DerivationFileSourceWalker<'a> {
         let outputs = derivation.outputs.iter().cloned().collect::<BTreeSet<_>>();
         validate_source_derivation_output(&path, reference.output.as_deref(), &outputs)?;
         let result = self.walk_derivation(root_dir, &path, &derivation, depth.saturating_add(1));
-        let removed = self.visiting.remove(&path);
-        assert!(removed, "visited source-bundle derivation file must be removed");
+        let was_removed = self.visiting.remove(&path);
+        assert!(was_removed, "visited source-bundle derivation file must be removed");
         result?;
         self.completed_outputs.insert(path, outputs);
         Ok(())
@@ -1413,14 +1492,14 @@ fn validate_source_derivation_output(
 
 fn resolve_source_derivation_file(root_dir: &Path, owner_file: &Path, reference: &str) -> Result<PathBuf, RunError> {
     let reference_path = Path::new(reference);
-    let normalized = reference_path.components().all(|component| matches!(component, Component::Normal(_)));
-    let expected_extension =
+    let is_normalized = reference_path.components().all(|component| matches!(component, Component::Normal(_)));
+    let has_expected_extension =
         reference_path.extension().and_then(|extension| extension.to_str()) == Some(DERIVATION_FILE_EXTENSION);
     if reference.is_empty()
         || reference.len() > DERIVATION_FILE_PATH_BYTES_MAX
         || reference_path.is_absolute()
-        || !normalized
-        || !expected_extension
+        || !is_normalized
+        || !has_expected_extension
     {
         return Err(RunError::Internal(format!(
             "source-bundle derivation-file input must be a bounded normalized relative .ncl path: {reference}"

@@ -173,7 +173,7 @@ mod tests {
                 symlink_target: None,
                 chunk_index: None,
                 chunk_count: None,
-                blake3: "b".repeat(64),
+                blake3: crunch_store::Blake3Hex::from_bytes(&[0xbb; 32]),
             }],
             store_path_attestation: None,
         }

@@ -265,19 +265,6 @@ mod source_built_recipe;
 mod source_built_recipe_exec;
 mod source_built_rust_programs;
 mod source_built_stagex_programs;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::compound_assertion,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod source_bundle;
 mod source_observation;
 mod source_root_capability;

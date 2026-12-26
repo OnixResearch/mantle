@@ -292,7 +292,9 @@ fn materialize_chunked_regular_file_entries_at_path(
     files: &[SourceFileEntry],
     output_path: &Path,
 ) -> Result<(), RunError> {
-    assert!(files.len() >= usize::try_from(MIN_SOURCE_FILE_CHUNK_COUNT).expect("chunk count fits in usize"));
+    let min_chunks = usize::try_from(MIN_SOURCE_FILE_CHUNK_COUNT)
+        .map_err(|_| RunError::Internal("minimum source file chunk count exceeds usize".to_string()))?;
+    assert!(files.len() >= min_chunks);
     let mut output = fs::File::create(output_path)
         .map_err(|err| RunError::Internal(format!("creating chunked source file {}: {err}", output_path.display())))?;
     for file in files {
@@ -701,17 +703,16 @@ pub(crate) fn materialize_source_record_from_path(
     let (files, payload_bytes) = if source_record_is_fetcher_input(record) {
         canonicalize_fetch_payload_entries(payload_path, is_skipping_git_dir)?
     } else {
-        canonicalize_payload_entries_with_policy(
-            payload_path,
+        canonicalize_payload_entries_with_policy(payload_path, SourcePayloadCollectionPolicy {
             is_skipping_git_dir,
-            source_record_uses_canonical_chunks(record),
-            None,
-            record.metadata.get(RECORD_METADATA_PROFILE_CLASS_KEY).map(String::as_str)
+            is_chunking_large_files: source_record_uses_canonical_chunks(record),
+            root_entry_allowlist: None,
+            is_skipping_lock_vendor_table: record.metadata.get(RECORD_METADATA_PROFILE_CLASS_KEY).map(String::as_str)
                 == Some(BOOTSTRAP_PROFILE_CLASS_MANTLE_SOURCE)
                 && record.metadata.get(RECORD_METADATA_PROFILE_MODE_KEY).is_some_and(|mode| {
                     BootstrapSourceBundleMode::parse(mode).is_ok_and(BootstrapSourceBundleMode::is_lock_vendor)
                 }),
-        )?
+        })?
     };
     let content_blake3 = digest_source_record_content(&record.kind, &record.metadata, &files)?;
     Ok(SourceRecord {
@@ -862,7 +863,17 @@ fn populate_shared_source_tree(record: &SourceRecord, trees_dir: &Path, cached_r
     materialize_source_record_files(record, &tmp_root)?;
     verify_materialized_tree_matches_record(record, &tmp_root, "staged shared source tree")?;
     if let Err(rename_err) = fs::rename(&tmp_root, cached_root) {
-        let _ = fs::remove_dir_all(&tmp_root);
+        match fs::remove_dir_all(&tmp_root) {
+            Ok(()) => {}
+            Err(cleanup_err) if cleanup_err.kind() == ErrorKind::NotFound => {}
+            Err(cleanup_err) => {
+                return Err(RunError::Internal(format!(
+                    "publishing shared source tree {}: {rename_err} (cleanup {} also failed: {cleanup_err})",
+                    cached_root.display(),
+                    tmp_root.display()
+                )));
+            }
+        }
         if cached_root.exists() {
             return verify_materialized_tree_matches_record(record, cached_root, "cached shared source tree");
         }
@@ -975,7 +986,9 @@ fn materialize_source_file_entry(file: &SourceFileEntry, target: &Path) -> Resul
 }
 
 fn materialize_chunked_regular_file_entries(files: &[SourceFileEntry], target: &Path) -> Result<(), RunError> {
-    assert!(files.len() >= usize::try_from(MIN_SOURCE_FILE_CHUNK_COUNT).expect("chunk count fits in usize"));
+    let min_chunks = usize::try_from(MIN_SOURCE_FILE_CHUNK_COUNT)
+        .map_err(|_| RunError::Internal("minimum source file chunk count exceeds usize".to_string()))?;
+    assert!(files.len() >= min_chunks);
     assert!(files.iter().all(|file| file.path == files[0].path));
     let output_path = prepare_source_output_path(&files[0], target)?;
     materialize_chunked_regular_file_entries_at_path(files, &output_path)

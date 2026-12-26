@@ -393,7 +393,7 @@ fn authored_source_entry(path: String, content: &[u8], chunk: Option<(u32, u32)>
         symlink_target: None,
         chunk_index,
         chunk_count,
-        blake3: blake3::hash(content).to_hex().to_string(),
+        blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(content).as_bytes()),
     })
 }
 
@@ -636,7 +636,8 @@ mod tests {
         assert_eq!(fs::read_to_string(output.join("helpers/main.c")).unwrap(), "int main(void) { return 0; }\n");
         let mut altered = record;
         altered.files[0].content_hex = Some(data_encoding::HEXLOWER.encode(b"int main(void) { return 1; }\n"));
-        altered.files[0].blake3 = blake3::hash(b"int main(void) { return 1; }\n").to_hex().to_string();
+        altered.files[0].blake3 =
+            crunch_store::Blake3Hex::from_bytes(blake3::hash(b"int main(void) { return 1; }\n").as_bytes());
         assert!(
             crate::source_bundle::materialize_source_record_for_offline_use(&altered, &temp.path().join("altered"))
                 .is_err()

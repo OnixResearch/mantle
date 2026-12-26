@@ -2777,7 +2777,7 @@ fn ready_source_record(source_ref: &str) -> crate::source_bundle::SourceRecord {
         symlink_target: None,
         chunk_index: None,
         chunk_count: None,
-        blake3: blake3::hash(b"x").to_hex().to_string(),
+        blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(b"x").as_bytes()),
     }];
     record
 }

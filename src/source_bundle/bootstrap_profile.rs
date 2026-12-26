@@ -9,7 +9,9 @@ pub fn plan_bootstrap_source_bundle_profile(
 ) -> Result<SourceBundleManifest, RunError> {
     validate_bootstrap_profile_input(input, store_prefix)?;
     assert!(store_prefix.starts_with('/'));
-    assert!(!input.mode.requires_bootstrap_sources() || !input.bootstrap_sources.is_empty());
+    if input.mode.requires_bootstrap_sources() {
+        assert!(!input.bootstrap_sources.is_empty());
+    }
     let provider_metadata = read_bootstrap_provider_profile_metadata(input.mode, &input.provider_manifest)?;
     validate_bootstrap_provider_kind(input.mode, &provider_metadata.provider_kind)?;
     assert_eq!(provider_metadata.provider_kind, input.mode.expected_provider_kind());
@@ -208,17 +210,120 @@ pub(super) fn read_lock_vendor_bounded(path: &Path, limit: usize) -> Result<Vec<
         .metadata()
         .map_err(|error| RunError::Internal(format!("reading lock-vendor input {} size: {error}", path.display())))?
         .len();
-    if size > limit as u64 {
+    let limit_u64 = u64::try_from(limit)
+        .map_err(|_| RunError::Internal(format!("lock-vendor input {} byte limit exceeds u64", path.display())))?;
+    if size > limit_u64 {
         return Err(RunError::Internal(format!("lock-vendor input {} exceeds {limit} bytes", path.display())));
     }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(limit as u64 + 1)
+    let capacity = usize::try_from(size)
+        .map_err(|_| RunError::Internal(format!("lock-vendor input {} exceeds usize capacity", path.display())))?;
+    let mut bytes = Vec::with_capacity(capacity);
+    let read_limit = limit_u64
+        .checked_add(1)
+        .ok_or_else(|| RunError::Internal(format!("lock-vendor input {} byte limit overflow", path.display())))?;
+    file.take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|error| RunError::Internal(format!("reading lock-vendor input {}: {error}", path.display())))?;
     if bytes.len() > limit {
         return Err(RunError::Internal(format!("lock-vendor input {} grew beyond {limit} bytes", path.display())));
     }
     Ok(bytes)
+}
+
+struct LockVendorAcquisitionBindings<'a> {
+    mode: BootstrapSourceBundleMode,
+    store_prefix: &'a str,
+    lock_content_blake3: &'a str,
+    producer_identity: &'a str,
+    selected_table_identity: &'a str,
+}
+
+fn validate_lock_vendor_selected_table(source: &Path, selected_table_path: &Path) -> Result<String, RunError> {
+    let lock_path = source.join("Cargo.lock");
+    let max_lock_bytes = usize::try_from(mantle_lock_vendor_core::MAX_LOCK_BYTES)
+        .map_err(|_| RunError::Internal("lock-vendor MAX_LOCK_BYTES exceeds usize".to_string()))?;
+    let max_table_bytes = usize::try_from(mantle_lock_vendor_core::shared_table::MAX_TABLE_BYTES)
+        .map_err(|_| RunError::Internal("lock-vendor MAX_TABLE_BYTES exceeds usize".to_string()))?;
+    let lock = read_lock_vendor_bounded(&lock_path, max_lock_bytes)?;
+    let table = read_lock_vendor_bounded(selected_table_path, max_table_bytes)?;
+    let parsed = mantle_lock_vendor_core::shared_table::SharedHashTable::parse(&table)
+        .map_err(|error| RunError::Internal(format!("selected lock-vendor hash table: {error:?}")))?;
+    let limits = mantle_lock_vendor_core::Limits {
+        lock_bytes: mantle_lock_vendor_core::MAX_LOCK_BYTES,
+        artifacts: mantle_lock_vendor_core::MAX_ARTIFACTS,
+        plan_bytes: mantle_lock_vendor_core::MAX_PLAN_BYTES,
+    };
+    let planned = mantle_lock_vendor_core::plan_cargo_vendor_with_table(&lock, limits, Some(&parsed))
+        .map_err(|error| RunError::Internal(format!("lock-vendor Cargo.lock: {error:?}")))?;
+    let selected = planned
+        .selected_shared_hashes(&parsed)
+        .map_err(|error| RunError::Internal(format!("selecting lock-vendor hashes: {error:?}")))?;
+    if selected.render().as_bytes() != table.as_slice() {
+        return Err(RunError::Internal(
+            "lock-vendor profile requires canonical selected table output, not the mutable full table".to_string(),
+        ));
+    }
+    Ok(blake3::hash(&lock).to_hex().to_string())
+}
+
+fn build_lock_vendor_acquisition_record(
+    lock_vendor: &LockVendorProfileInputs,
+    source: &Path,
+    bindings: &LockVendorAcquisitionBindings<'_>,
+) -> Result<SourceRecord, RunError> {
+    validate_lock_vendor_parent_identity(
+        &lock_vendor.parent_drv_path,
+        &lock_vendor.canonical_plan_digest,
+        bindings.store_prefix,
+    )?;
+    let prior = lock_vendor_tree_receipt(&lock_vendor.excluded_vendor)?;
+    let completed = lock_vendor_tree_receipt(&lock_vendor.output)?;
+    crate::self_build::verify_checked_vendor_freshness(source, &lock_vendor.excluded_vendor)?;
+    crate::self_build::verify_checked_vendor_freshness(source, &lock_vendor.output)?;
+    if prior.content_blake3 != completed.content_blake3 {
+        return Err(RunError::Internal(
+            "lock-vendor producer output does not match excluded vendored tree content hashes".to_string(),
+        ));
+    }
+    let name = lock_vendor
+        .output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| RunError::Internal("lock-vendor output has no UTF-8 store basename".to_string()))?;
+    let logical_path = format!("{}/{name}", bindings.store_prefix);
+    nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(
+        logical_path.as_bytes(),
+        bindings.store_prefix,
+    )
+    .map_err(|error| RunError::Internal(format!("lock-vendor output must be a store path: {error}")))?;
+    let mut metadata = BTreeMap::new();
+    metadata.insert(RECORD_METADATA_PROFILE_MODE_KEY.to_string(), bindings.mode.as_str().to_string());
+    metadata.insert(
+        RECORD_METADATA_PROFILE_CLASS_KEY.to_string(),
+        BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_ACQUISITION.to_string(),
+    );
+    metadata.insert(LOCK_VENDOR_PRODUCER_IDENTITY_KEY.to_string(), bindings.producer_identity.to_string());
+    metadata.insert(LOCK_VENDOR_SELECTED_TABLE_IDENTITY_KEY.to_string(), bindings.selected_table_identity.to_string());
+    metadata.insert(LOCK_VENDOR_PARENT_DRV_PATH_KEY.to_string(), lock_vendor.parent_drv_path.clone());
+    metadata.insert(LOCK_VENDOR_PLAN_DIGEST_KEY.to_string(), lock_vendor.canonical_plan_digest.clone());
+    metadata.insert(LOCK_VENDOR_LOCK_CONTENT_KEY.to_string(), bindings.lock_content_blake3.to_string());
+    metadata.insert(LOCK_VENDOR_OUTPUT_STORE_PATH_KEY.to_string(), logical_path);
+    metadata.insert(LOCK_VENDOR_OUTPUT_CONTENT_KEY.to_string(), completed.content_blake3);
+    metadata.insert(LOCK_VENDOR_EXCLUDED_CONTENT_KEY.to_string(), prior.content_blake3);
+    metadata.insert(LOCK_VENDOR_EXCLUDED_PAYLOAD_KEY.to_string(), prior.payload_bytes.to_string());
+    let kind = SourceRecordKind::PackageMirror;
+    let digest = digest_source_record_content(&kind, &metadata, &[])?;
+    Ok(SourceRecord {
+        kind,
+        identity: BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_ACQUISITION.to_string(),
+        store_prefix: None,
+        adapter: None,
+        metadata,
+        payload_bytes: 0,
+        content_blake3: digest,
+        files: Vec::new(),
+        store_path_attestation: None,
+    })
 }
 
 /// Bind producer and selected lock rows, but keep the completed vendor tree
@@ -236,28 +341,7 @@ fn append_lock_vendor_profile_records(
         .mantle_source
         .as_deref()
         .ok_or_else(|| RunError::Internal("lock-vendor profile is missing --mantle-source".to_string()))?;
-    let lock_path = source.join("Cargo.lock");
-    let lock = read_lock_vendor_bounded(&lock_path, mantle_lock_vendor_core::MAX_LOCK_BYTES as usize)?;
-    let table = read_lock_vendor_bounded(
-        &lock_vendor.selected_table,
-        mantle_lock_vendor_core::shared_table::MAX_TABLE_BYTES as usize,
-    )?;
-    let parsed = mantle_lock_vendor_core::shared_table::SharedHashTable::parse(&table)
-        .map_err(|error| RunError::Internal(format!("selected lock-vendor hash table: {error:?}")))?;
-    let planned = mantle_lock_vendor_core::plan_cargo_vendor_with_table(
-        &lock,
-        mantle_lock_vendor_core::Limits::default(),
-        Some(&parsed),
-    )
-    .map_err(|error| RunError::Internal(format!("lock-vendor Cargo.lock: {error:?}")))?;
-    let selected = planned
-        .selected_shared_hashes(&parsed)
-        .map_err(|error| RunError::Internal(format!("selecting lock-vendor hashes: {error:?}")))?;
-    if selected.render().as_bytes() != table.as_slice() {
-        return Err(RunError::Internal(
-            "lock-vendor profile requires canonical selected table output, not the mutable full table".to_string(),
-        ));
-    }
+    let lock_content_blake3 = validate_lock_vendor_selected_table(source, &lock_vendor.selected_table)?;
     let producer = bootstrap_profile_record(BootstrapProfileRecordRequest {
         kind: SourceRecordKind::ProofInput,
         identity: BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_PRODUCER.to_string(),
@@ -276,56 +360,15 @@ fn append_lock_vendor_profile_records(
         provider_metadata: None,
         store_prefix,
     })?;
-    validate_lock_vendor_parent_identity(
-        &lock_vendor.parent_drv_path,
-        &lock_vendor.canonical_plan_digest,
+    let bindings = LockVendorAcquisitionBindings {
+        mode: input.mode,
         store_prefix,
-    )?;
-    let prior = lock_vendor_tree_receipt(&lock_vendor.excluded_vendor)?;
-    let completed = lock_vendor_tree_receipt(&lock_vendor.output)?;
-    crate::self_build::verify_checked_vendor_freshness(source, &lock_vendor.excluded_vendor)?;
-    crate::self_build::verify_checked_vendor_freshness(source, &lock_vendor.output)?;
-    if prior.content_blake3 != completed.content_blake3 {
-        return Err(RunError::Internal(
-            "lock-vendor producer output does not match excluded vendored tree content hashes".to_string(),
-        ));
-    }
-    let name = lock_vendor
-        .output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| RunError::Internal("lock-vendor output has no UTF-8 store basename".to_string()))?;
-    let logical_path = format!("{store_prefix}/{name}");
-    nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(logical_path.as_bytes(), store_prefix)
-        .map_err(|error| RunError::Internal(format!("lock-vendor output must be a store path: {error}")))?;
-    let mut metadata = BTreeMap::new();
-    metadata.insert(RECORD_METADATA_PROFILE_MODE_KEY.to_string(), input.mode.as_str().to_string());
-    metadata.insert(
-        RECORD_METADATA_PROFILE_CLASS_KEY.to_string(),
-        BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_ACQUISITION.to_string(),
-    );
-    metadata.insert(LOCK_VENDOR_PRODUCER_IDENTITY_KEY.to_string(), producer.content_blake3.clone());
-    metadata.insert(LOCK_VENDOR_SELECTED_TABLE_IDENTITY_KEY.to_string(), selected_table.content_blake3.clone());
-    metadata.insert(LOCK_VENDOR_PARENT_DRV_PATH_KEY.to_string(), lock_vendor.parent_drv_path.clone());
-    metadata.insert(LOCK_VENDOR_PLAN_DIGEST_KEY.to_string(), lock_vendor.canonical_plan_digest.clone());
-    metadata.insert(LOCK_VENDOR_LOCK_CONTENT_KEY.to_string(), blake3::hash(&lock).to_hex().to_string());
-    metadata.insert(LOCK_VENDOR_OUTPUT_STORE_PATH_KEY.to_string(), logical_path);
-    metadata.insert(LOCK_VENDOR_OUTPUT_CONTENT_KEY.to_string(), completed.content_blake3);
-    metadata.insert(LOCK_VENDOR_EXCLUDED_CONTENT_KEY.to_string(), prior.content_blake3);
-    metadata.insert(LOCK_VENDOR_EXCLUDED_PAYLOAD_KEY.to_string(), prior.payload_bytes.to_string());
-    let kind = SourceRecordKind::PackageMirror;
-    let digest = digest_source_record_content(&kind, &metadata, &[])?;
-    records.extend([producer, selected_table, SourceRecord {
-        kind,
-        identity: BOOTSTRAP_PROFILE_CLASS_LOCK_VENDOR_ACQUISITION.to_string(),
-        store_prefix: None,
-        adapter: None,
-        metadata,
-        payload_bytes: 0,
-        content_blake3: digest,
-        files: Vec::new(),
-        store_path_attestation: None,
-    }]);
+        lock_content_blake3: &lock_content_blake3,
+        producer_identity: &producer.content_blake3,
+        selected_table_identity: &selected_table.content_blake3,
+    };
+    let acquisition = build_lock_vendor_acquisition_record(lock_vendor, source, &bindings)?;
+    records.extend([producer, selected_table, acquisition]);
     Ok(())
 }
 
@@ -678,6 +721,40 @@ pub(super) fn validate_lock_vendor_parent_identity(
         label: "lock-vendor accepted canonical plan digest",
     })
 }
+
+fn validate_lock_vendor_receipt_digests(receipt: &SourceRecord, store_prefix: &str) -> Result<(), RunError> {
+    let logical = receipt
+        .metadata
+        .get(LOCK_VENDOR_OUTPUT_STORE_PATH_KEY)
+        .ok_or_else(|| RunError::Internal("lock-vendor receipt has no output store path".to_string()))?;
+    nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(logical.as_bytes(), store_prefix)
+        .map_err(|error| RunError::Internal(format!("lock-vendor receipt output is not a store path: {error}")))?;
+    for key in [
+        LOCK_VENDOR_OUTPUT_CONTENT_KEY,
+        LOCK_VENDOR_EXCLUDED_CONTENT_KEY,
+        LOCK_VENDOR_LOCK_CONTENT_KEY,
+    ] {
+        let value = receipt
+            .metadata
+            .get(key)
+            .ok_or_else(|| RunError::Internal(format!("lock-vendor receipt missing {key}")))?;
+        validate_blake3_hex(Blake3HexValidation {
+            value,
+            label: "lock-vendor tree content BLAKE3",
+        })?;
+    }
+    receipt
+        .metadata
+        .get(LOCK_VENDOR_EXCLUDED_PAYLOAD_KEY)
+        .ok_or_else(|| RunError::Internal("lock-vendor receipt missing excluded payload bytes".to_string()))?
+        .parse::<u64>()
+        .map_err(|error| RunError::Internal(format!("invalid excluded payload byte count: {error}")))?;
+    if receipt.metadata[LOCK_VENDOR_OUTPUT_CONTENT_KEY] != receipt.metadata[LOCK_VENDOR_EXCLUDED_CONTENT_KEY] {
+        return Err(RunError::Internal("lock-vendor output differs from excluded tree content identity".to_string()));
+    }
+    Ok(())
+}
+
 pub(super) fn lock_vendor_acquisition_record(manifest: &SourceBundleManifest) -> Result<&SourceRecord, RunError> {
     let mut matches = manifest.records.iter().filter(|record| {
         record.metadata.get(RECORD_METADATA_PROFILE_CLASS_KEY).map(String::as_str)
@@ -725,38 +802,7 @@ pub(super) fn lock_vendor_acquisition_record(manifest: &SourceBundleManifest) ->
             return Err(RunError::Internal(format!("lock-vendor {class} identity differs from acquisition receipt")));
         }
     }
-    let logical = receipt
-        .metadata
-        .get(LOCK_VENDOR_OUTPUT_STORE_PATH_KEY)
-        .ok_or_else(|| RunError::Internal("lock-vendor receipt has no output store path".to_string()))?;
-    nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(
-        logical.as_bytes(),
-        &manifest.store_prefix,
-    )
-    .map_err(|error| RunError::Internal(format!("lock-vendor receipt output is not a store path: {error}")))?;
-    for key in [
-        LOCK_VENDOR_OUTPUT_CONTENT_KEY,
-        LOCK_VENDOR_EXCLUDED_CONTENT_KEY,
-        LOCK_VENDOR_LOCK_CONTENT_KEY,
-    ] {
-        let value = receipt
-            .metadata
-            .get(key)
-            .ok_or_else(|| RunError::Internal(format!("lock-vendor receipt missing {key}")))?;
-        validate_blake3_hex(Blake3HexValidation {
-            value,
-            label: "lock-vendor tree content BLAKE3",
-        })?;
-    }
-    receipt
-        .metadata
-        .get(LOCK_VENDOR_EXCLUDED_PAYLOAD_KEY)
-        .ok_or_else(|| RunError::Internal("lock-vendor receipt missing excluded payload bytes".to_string()))?
-        .parse::<u64>()
-        .map_err(|error| RunError::Internal(format!("invalid excluded payload byte count: {error}")))?;
-    if receipt.metadata[LOCK_VENDOR_OUTPUT_CONTENT_KEY] != receipt.metadata[LOCK_VENDOR_EXCLUDED_CONTENT_KEY] {
-        return Err(RunError::Internal("lock-vendor output differs from excluded tree content identity".to_string()));
-    }
+    validate_lock_vendor_receipt_digests(receipt, &manifest.store_prefix)?;
     Ok(receipt)
 }
 
@@ -950,12 +996,24 @@ fn validate_bootstrap_profile_input(
         return Err(RunError::Internal(format!("bootstrap profile source count exceeds {MAX_SOURCE_RECORDS}")));
     }
     validate_supplemental_profile_records(input)?;
-    assert!(store_prefix.starts_with('/'));
-    assert!(!input.mode.requires_bootstrap_sources() || !input.bootstrap_sources.is_empty());
-    assert!(input.mode != BootstrapSourceBundleMode::SourceBuiltFixedPoint || input.stagex_source_bundle.is_some());
-    assert!(!input.mode.requires_vendor_inputs() || input.vendor_deps.is_some());
-    assert!(!input.mode.requires_supplemental_fetch_closure() || !input.supplemental_records.is_empty());
+    assert_bootstrap_profile_input_invariants(input, store_prefix);
     Ok(())
+}
+
+fn assert_bootstrap_profile_input_invariants(input: &BootstrapSourceBundleProfileInput, store_prefix: &str) {
+    assert!(store_prefix.starts_with('/'));
+    if input.mode.requires_bootstrap_sources() {
+        assert!(!input.bootstrap_sources.is_empty());
+    }
+    if input.mode == BootstrapSourceBundleMode::SourceBuiltFixedPoint {
+        assert!(input.stagex_source_bundle.is_some());
+    }
+    if input.mode.requires_vendor_inputs() {
+        assert!(input.vendor_deps.is_some());
+    }
+    if input.mode.requires_supplemental_fetch_closure() {
+        assert!(!input.supplemental_records.is_empty());
+    }
 }
 
 fn validate_supplemental_profile_records(input: &BootstrapSourceBundleProfileInput) -> Result<(), RunError> {

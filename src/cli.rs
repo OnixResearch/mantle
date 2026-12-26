@@ -2024,14 +2024,14 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
         },
         Command::Source { action } => {
             command_input::admit_source_action_or_block(action)?;
-            source_bundle::cmd_source(
-                action.as_ref().clone(),
+            let source = source_bundle::SourceCliContext::new(
                 &ctx.resolved_state_dir,
                 &ctx.store,
                 ctx.store_backend,
                 &ctx.store_prefix,
                 ctx.json,
-            )
+            );
+            source_bundle::cmd_source(action.as_ref().clone(), source)
         }
         Command::Receipt { action } => {
             portable_receipt::cmd_receipt(action.clone(), &ctx.resolved_state_dir, &ctx.store_prefix, ctx.json)
@@ -3878,15 +3878,10 @@ fn signed_offline_vendor_overrides(
     let (Some(path), Some(digest)) = (prepared.offline_source_manifest, prepared.offline_source_manifest_blake3) else {
         return Ok(Vec::new());
     };
-    source_bundle::offline_vendor_cache_overrides(
-        path,
-        digest,
-        &prepared.ctx.resolved_state_dir,
-        &prepared.ctx.store,
-        &prepared.ctx.store_prefix,
-        prepared.ctx.store_backend,
-        prepared.parsed_trusted.as_deref().unwrap_or(&[]),
-    )
+    let ctx = prepared.ctx;
+    let keys = prepared.parsed_trusted.as_deref().unwrap_or(&[]);
+    let trust = source_bundle::SourceStoreTrust::new(&ctx.store, ctx.store_backend, keys);
+    source_bundle::offline_vendor_cache_overrides(path, digest, &ctx.resolved_state_dir, &ctx.store_prefix, trust)
 }
 
 fn run_file_build_target(prepared: &PreparedBuildCommand<'_>, path: &Path) -> Result<(), RunError> {

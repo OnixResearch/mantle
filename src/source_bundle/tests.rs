@@ -72,7 +72,13 @@ fn materialized_record_from_payload(record: &SourceRecord, payload_path: &Path, 
     let (files, payload_bytes) = if source_record_is_fetcher_input(record) {
         canonicalize_fetch_payload_entries(payload_path, skip_git_dir).unwrap()
     } else {
-        canonicalize_payload_entries_with_policy(payload_path, skip_git_dir, false, None, false).unwrap()
+        canonicalize_payload_entries_with_policy(payload_path, SourcePayloadCollectionPolicy {
+            is_skipping_git_dir: skip_git_dir,
+            is_chunking_large_files: false,
+            root_entry_allowlist: None,
+            is_skipping_lock_vendor_table: false,
+        })
+        .unwrap()
     };
     let content_blake3 = digest_source_record_content(&record.kind, &record.metadata, &files).unwrap();
     SourceRecord {
@@ -326,15 +332,15 @@ fn lock_vendor_profile_omits_vendor_bytes_and_hydrates_fresh_checkout_with_verif
     assert_eq!(receipt.payload_bytes, 0);
     assert!(!checkout.join(VENDOR_DEPS_DIR_NAME).exists());
     let state = temp.path().join("state");
-    let hydrated = hydrate_lock_vendor_source_bundle(
-        &manifest,
-        &initial,
-        &checkout,
-        &state,
-        &output,
-        LOCK_VENDOR_TEST_PARENT,
-        LOCK_VENDOR_TEST_PLAN_DIGEST,
-    )
+    let hydrated = hydrate_lock_vendor_source_bundle(LockVendorHydrationRequest {
+        manifest: &manifest,
+        expected_manifest_blake3: &initial,
+        checkout: &checkout,
+        state_dir: &state,
+        producer_output: &output,
+        parent_drv_path: LOCK_VENDOR_TEST_PARENT,
+        canonical_plan_digest: LOCK_VENDOR_TEST_PLAN_DIGEST,
+    })
     .unwrap();
     assert_eq!(hydrated.vendor_content_blake3, receipt.metadata[LOCK_VENDOR_OUTPUT_CONTENT_KEY]);
     assert_eq!(
@@ -353,15 +359,15 @@ fn lock_vendor_hydration_rejects_output_or_checkout_lock_mismatch_before_publica
     let state = temp.path().join("state");
     fs::write(output.join("dep-a/src/lib.rs"), b"pub fn tampered() {}\n").unwrap();
     assert!(
-        hydrate_lock_vendor_source_bundle(
-            &manifest,
-            &manifest.manifest_blake3,
-            &checkout,
-            &state,
-            &output,
-            LOCK_VENDOR_TEST_PARENT,
-            LOCK_VENDOR_TEST_PLAN_DIGEST,
-        )
+        hydrate_lock_vendor_source_bundle(LockVendorHydrationRequest {
+            manifest: &manifest,
+            expected_manifest_blake3: &manifest.manifest_blake3,
+            checkout: &checkout,
+            state_dir: &state,
+            producer_output: &output,
+            parent_drv_path: LOCK_VENDOR_TEST_PARENT,
+            canonical_plan_digest: LOCK_VENDOR_TEST_PLAN_DIGEST,
+        })
         .is_err()
     );
     assert!(!checkout.join(VENDOR_DEPS_DIR_NAME).exists());
@@ -374,15 +380,15 @@ fn lock_vendor_hydration_rejects_output_or_checkout_lock_mismatch_before_publica
         .write_all(b"\n")
         .unwrap();
     assert!(
-        hydrate_lock_vendor_source_bundle(
-            &manifest,
-            &manifest.manifest_blake3,
-            &checkout,
-            &state,
-            &output,
-            LOCK_VENDOR_TEST_PARENT,
-            LOCK_VENDOR_TEST_PLAN_DIGEST,
-        )
+        hydrate_lock_vendor_source_bundle(LockVendorHydrationRequest {
+            manifest: &manifest,
+            expected_manifest_blake3: &manifest.manifest_blake3,
+            checkout: &checkout,
+            state_dir: &state,
+            producer_output: &output,
+            parent_drv_path: LOCK_VENDOR_TEST_PARENT,
+            canonical_plan_digest: LOCK_VENDOR_TEST_PLAN_DIGEST,
+        })
         .is_err()
     );
     assert!(!checkout.join(VENDOR_DEPS_DIR_NAME).exists());
@@ -400,15 +406,15 @@ fn lock_vendor_parent_identity_is_required_and_checked_before_hydration_publicat
         ("/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-not-a-derivation", LOCK_VENDOR_TEST_PLAN_DIGEST),
         (LOCK_VENDOR_TEST_PARENT, "not-a-blake3-digest"),
     ] {
-        let error = hydrate_lock_vendor_source_bundle(
-            &manifest,
-            &manifest.manifest_blake3,
-            &checkout,
-            &state,
-            &output,
-            parent,
-            digest,
-        )
+        let error = hydrate_lock_vendor_source_bundle(LockVendorHydrationRequest {
+            manifest: &manifest,
+            expected_manifest_blake3: &manifest.manifest_blake3,
+            checkout: &checkout,
+            state_dir: &state,
+            producer_output: &output,
+            parent_drv_path: parent,
+            canonical_plan_digest: digest,
+        })
         .unwrap_err()
         .to_string();
         assert!(error.contains("lock-vendor"), "{error}");
@@ -2540,11 +2546,13 @@ fn refresh_mantle_source_writes_only_changed_record_and_verifies_blake3() {
                 to: profile_v2.clone(),
             },
         },
-        temp.path(),
-        temp.path(),
-        crunch_store::StoreBackend::Snix,
-        "/mantle/store",
-        true,
+        SourceCliContext {
+            state_dir: temp.path(),
+            output_dir: temp.path(),
+            backend: crunch_store::StoreBackend::Snix,
+            store_prefix: "/mantle/store",
+            is_json_output: true,
+        },
     )
     .unwrap();
 
@@ -2775,7 +2783,7 @@ fn source_bundle_rejects_file_below_symlink_record() {
         symlink_target: None,
         chunk_index: None,
         chunk_count: None,
-        blake3: blake3::hash(content).to_hex().to_string(),
+        blake3: Blake3Hex::from_bytes(blake3::hash(content).as_bytes()),
     };
     let symlink = SourceFileEntry {
         path: "link".to_string(),
@@ -2786,7 +2794,7 @@ fn source_bundle_rejects_file_below_symlink_record() {
         symlink_target: Some("safe-target".to_string()),
         chunk_index: None,
         chunk_count: None,
-        blake3: blake3::hash(b"symlink\0link\0safe-target").to_hex().to_string(),
+        blake3: Blake3Hex::from_bytes(blake3::hash(b"symlink\0link\0safe-target").as_bytes()),
     };
     let files = vec![symlink, regular];
     let content_blake3 = digest_source_record_content(&SourceRecordKind::LocalPath, &BTreeMap::new(), &files).unwrap();

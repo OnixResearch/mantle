@@ -1726,7 +1726,7 @@ mod tests {
             symlink_target: None,
             chunk_index: None,
             chunk_count: None,
-            blake3: DIGEST_A.to_string(),
+            blake3: crunch_store::Blake3Hex::from_bytes(&[0xaa; 32]),
         }
     }
 

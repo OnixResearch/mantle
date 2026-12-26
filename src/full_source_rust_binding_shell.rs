@@ -1669,7 +1669,7 @@ mod tests {
             symlink_target: None,
             chunk_index: Some(chunk_index),
             chunk_count: Some(chunk_count),
-            blake3: blake3::hash(content_hex.as_bytes()).to_hex().to_string(),
+            blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(content_hex.as_bytes()).as_bytes()),
         }
     }
 

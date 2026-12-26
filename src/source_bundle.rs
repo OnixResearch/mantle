@@ -16,6 +16,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crunch_store::Blake3Hex;
 use crunch_store::store_prefix::MANTLE_STORE_ROOT;
 use data_encoding::HEXLOWER;
 use nix_compat::nixhash::HashAlgo;
@@ -31,6 +32,7 @@ mod cli;
 mod materialize;
 #[cfg(test)]
 mod tests;
+mod vendor;
 
 pub(crate) use bootstrap_profile::SourceBuiltFixedPointProfileRecords;
 use bootstrap_profile::bootstrap_profile_record;
@@ -48,6 +50,7 @@ use bootstrap_profile::source_built_mantle_source_record;
 use bootstrap_profile::unique_hydration_record_index;
 use bootstrap_profile::validate_bootstrap_provider_kind;
 use bootstrap_profile::validate_lock_vendor_parent_identity;
+pub use cli::SourceCliContext;
 pub use cli::cmd_source;
 use cli::collect_build_source_records_from_files;
 use cli::export_from_cli_inputs;
@@ -93,6 +96,12 @@ use materialize::store_path_source_record;
 use materialize::verify_imported_record_fixed_output;
 #[cfg(test)]
 use materialize::walk_derivation_source_records;
+pub use vendor::LockVendorHydrationRequest;
+pub use vendor::hydrate_lock_vendor_source_bundle;
+use vendor::lock_vendor_tree_receipt;
+use vendor::offline_cache_physical_path;
+pub use vendor::offline_vendor_cache_overrides;
+pub(crate) use vendor::verify_signed_store_root;
 
 pub const SOURCE_BUNDLE_FORMAT: &str = "mantle-source-bundle-v1";
 pub const SOURCE_BUNDLE_REF_FORMAT: &str = "mantle-source-bundle-ref-v1";
@@ -266,11 +275,11 @@ pub struct SourceFileEntry {
     pub content_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symlink_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_index: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_count: Option<u32>,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +314,7 @@ pub struct SourceRecord {
     pub payload_bytes: u64,
     pub content_blake3: String,
     pub files: Vec<SourceFileEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path_attestation: Option<StorePathAttestation>,
 }
 
@@ -332,7 +341,7 @@ pub struct SourceRecordRef {
     pub metadata: BTreeMap<String, String>,
     pub payload_bytes: u64,
     pub content_blake3: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path_attestation: Option<StorePathAttestation>,
 }
 
@@ -751,6 +760,20 @@ pub struct SourceStoreTrust<'a> {
     pub trusted_keys: &'a [nix_compat::narinfo::VerifyingKey],
 }
 
+impl<'a> SourceStoreTrust<'a> {
+    pub const fn new(
+        output_dir: &'a Path,
+        backend: crunch_store::StoreBackend,
+        trusted_keys: &'a [nix_compat::narinfo::VerifyingKey],
+    ) -> Self {
+        Self {
+            output_dir,
+            backend,
+            trusted_keys,
+        }
+    }
+}
+
 struct StorePathLookup<'a> {
     store_prefix: &'a str,
     logical_store_path: &'a str,
@@ -768,8 +791,16 @@ struct SourceBundleCliContext<'a> {
     store_trust: Option<SourceStoreTrust<'a>>,
 }
 
-/// Host authority selected by the source command before executing its plan.
-trait SourceBundleEffectPort {
+struct SourceBundleExportRequest<'a> {
+    sources: &'a [String],
+    roots: &'a [PathBuf],
+    imports: &'a [PathBuf],
+    cached_fetches: &'a [String],
+    is_fetching_missing: bool,
+}
+
+/// Host authority for capturing, reading, and synthesizing source bundles.
+trait SourceBundleCapturePort {
     fn capture(
         &mut self,
         sources: &[String],
@@ -779,15 +810,29 @@ trait SourceBundleEffectPort {
     ) -> Result<SourceBundleManifest, RunError>;
     fn export(
         &mut self,
-        sources: &[String],
-        roots: &[PathBuf],
-        imports: &[PathBuf],
+        request: &SourceBundleExportRequest<'_>,
         context: &SourceBundleCliContext<'_>,
-        cached_fetches: &[String],
-        fetch_missing: bool,
     ) -> Result<(SourceBundleManifest, u32), RunError>;
     fn read(&mut self, path: &Path) -> Result<(SourceBundleManifest, u64), RunError>;
     fn read_with_records_dir(&mut self, path: &Path) -> Result<(SourceBundleManifest, u64, Option<PathBuf>), RunError>;
+    fn bootstrap(
+        &mut self,
+        input: &BootstrapSourceBundleProfileInput,
+        prefix: &str,
+    ) -> Result<SourceBundleManifest, RunError>;
+    fn supplementary(&mut self, paths: &[PathBuf], refresh: bool) -> Result<Vec<SourceRecord>, RunError>;
+    fn refreshed_record(
+        &mut self,
+        path: &Path,
+        kind: SourceRecordKind,
+        identity: &str,
+        class: &str,
+        prefix: &str,
+    ) -> Result<SourceRecord, RunError>;
+}
+
+/// Host authority for publishing, importing, hydrating, and preflighting state.
+trait SourceBundleStatePort {
     fn publish(&mut self, path: &Path, manifest: &SourceBundleManifest, replace: bool) -> Result<(), RunError>;
     fn publish_shared(
         &mut self,
@@ -811,13 +856,7 @@ trait SourceBundleEffectPort {
     ) -> Result<SelfBuildHydrationReport, RunError>;
     fn hydrate_lock_vendor(
         &mut self,
-        manifest: &SourceBundleManifest,
-        digest: &str,
-        checkout: &Path,
-        state: &Path,
-        producer_output: &Path,
-        parent_drv_path: &str,
-        canonical_plan_digest: &str,
+        request: LockVendorHydrationRequest<'_>,
     ) -> Result<SelfBuildHydrationReport, RunError>;
     fn verify_state(
         &mut self,
@@ -830,26 +869,16 @@ trait SourceBundleEffectPort {
         imports: &[PathBuf],
         context: &SourceBundleCliContext<'_>,
     ) -> Result<SourceOfflinePreflightReport, RunError>;
+}
+
+/// Host authority for readback confirmation and report rendering.
+trait SourceBundleConfirmPort {
     fn preflight_manifest(
         &mut self,
         manifest: &SourceBundleManifest,
         state: &Path,
         trust: Option<&SourceStoreTrust<'_>>,
     ) -> Result<SourceOfflinePreflightReport, RunError>;
-    fn bootstrap(
-        &mut self,
-        input: &BootstrapSourceBundleProfileInput,
-        prefix: &str,
-    ) -> Result<SourceBundleManifest, RunError>;
-    fn supplementary(&mut self, paths: &[PathBuf], refresh: bool) -> Result<Vec<SourceRecord>, RunError>;
-    fn refreshed_record(
-        &mut self,
-        path: &Path,
-        kind: SourceRecordKind,
-        identity: &str,
-        class: &str,
-        prefix: &str,
-    ) -> Result<SourceRecord, RunError>;
     fn published_bytes(&mut self, path: &Path) -> Result<u64, RunError>;
     fn confirm_bundle(&mut self, path: &Path, expected: &SourceBundleManifest) -> Result<u64, RunError>;
     fn confirm_state(
@@ -862,9 +891,12 @@ trait SourceBundleEffectPort {
     fn render<T: Serialize>(&mut self, value: &T) -> Result<String, RunError>;
 }
 
+/// Host authority selected by the source command before executing its plan.
+trait SourceBundleEffectPort: SourceBundleCapturePort + SourceBundleStatePort + SourceBundleConfirmPort {}
+
 struct SourceBundleFilePort;
 
-impl SourceBundleEffectPort for SourceBundleFilePort {
+impl SourceBundleCapturePort for SourceBundleFilePort {
     fn capture(
         &mut self,
         sources: &[String],
@@ -876,22 +908,10 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
     }
     fn export(
         &mut self,
-        sources: &[String],
-        roots: &[PathBuf],
-        imports: &[PathBuf],
+        request: &SourceBundleExportRequest<'_>,
         context: &SourceBundleCliContext<'_>,
-        cached_fetches: &[String],
-        fetch_missing: bool,
     ) -> Result<(SourceBundleManifest, u32), RunError> {
-        export_from_cli_inputs(
-            sources,
-            roots,
-            imports,
-            cached_fetches,
-            context.store_prefix,
-            context.state_dir,
-            fetch_missing,
-        )
+        export_from_cli_inputs(request, context.store_prefix, context.state_dir)
     }
     fn read(&mut self, path: &Path) -> Result<(SourceBundleManifest, u64), RunError> {
         let manifest = read_source_bundle(path)?;
@@ -903,6 +923,41 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
         let bytes = self.published_bytes(path)?;
         Ok((manifest, bytes, records_dir))
     }
+    fn bootstrap(
+        &mut self,
+        input: &BootstrapSourceBundleProfileInput,
+        prefix: &str,
+    ) -> Result<SourceBundleManifest, RunError> {
+        plan_bootstrap_source_bundle_profile(input, prefix)
+    }
+    fn supplementary(&mut self, paths: &[PathBuf], refresh: bool) -> Result<Vec<SourceRecord>, RunError> {
+        if refresh {
+            read_refresh_supplemental_bundle_records(paths)
+        } else {
+            read_supplemental_bundle_records(paths)
+        }
+    }
+    fn refreshed_record(
+        &mut self,
+        path: &Path,
+        kind: SourceRecordKind,
+        identity: &str,
+        class: &str,
+        prefix: &str,
+    ) -> Result<SourceRecord, RunError> {
+        bootstrap_profile_record(BootstrapProfileRecordRequest {
+            kind,
+            identity: identity.to_string(),
+            path,
+            mode: BootstrapSourceBundleMode::SourceBuiltFixedPoint,
+            class,
+            provider_metadata: None,
+            store_prefix: prefix,
+        })
+    }
+}
+
+impl SourceBundleStatePort for SourceBundleFilePort {
     fn publish(&mut self, path: &Path, manifest: &SourceBundleManifest, replace: bool) -> Result<(), RunError> {
         if replace {
             write_source_bundle(path, manifest)
@@ -938,23 +993,9 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
     }
     fn hydrate_lock_vendor(
         &mut self,
-        manifest: &SourceBundleManifest,
-        digest: &str,
-        checkout: &Path,
-        state: &Path,
-        producer_output: &Path,
-        parent_drv_path: &str,
-        canonical_plan_digest: &str,
+        request: LockVendorHydrationRequest<'_>,
     ) -> Result<SelfBuildHydrationReport, RunError> {
-        hydrate_lock_vendor_source_bundle(
-            manifest,
-            digest,
-            checkout,
-            state,
-            producer_output,
-            parent_drv_path,
-            canonical_plan_digest,
-        )
+        hydrate_lock_vendor_source_bundle(request)
     }
     fn verify_state(
         &mut self,
@@ -977,6 +1018,9 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
             context.store_trust.as_ref(),
         )
     }
+}
+
+impl SourceBundleConfirmPort for SourceBundleFilePort {
     fn preflight_manifest(
         &mut self,
         manifest: &SourceBundleManifest,
@@ -984,38 +1028,6 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
         trust: Option<&SourceStoreTrust<'_>>,
     ) -> Result<SourceOfflinePreflightReport, RunError> {
         offline_preflight_for_manifest(manifest, state, trust)
-    }
-    fn bootstrap(
-        &mut self,
-        input: &BootstrapSourceBundleProfileInput,
-        prefix: &str,
-    ) -> Result<SourceBundleManifest, RunError> {
-        plan_bootstrap_source_bundle_profile(input, prefix)
-    }
-    fn supplementary(&mut self, paths: &[PathBuf], refresh: bool) -> Result<Vec<SourceRecord>, RunError> {
-        if refresh {
-            read_refresh_supplemental_bundle_records(paths)
-        } else {
-            read_supplemental_bundle_records(paths)
-        }
-    }
-    fn refreshed_record(
-        &mut self,
-        path: &Path,
-        kind: SourceRecordKind,
-        identity: &str,
-        class: &str,
-        prefix: &str,
-    ) -> Result<SourceRecord, RunError> {
-        bootstrap_profile_record(BootstrapProfileRecordRequest {
-            kind,
-            identity: identity.to_string(),
-            path,
-            mode: BootstrapSourceBundleMode::SourceBuiltFixedPoint,
-            class,
-            provider_metadata: None,
-            store_prefix: prefix,
-        })
     }
     fn published_bytes(&mut self, path: &Path) -> Result<u64, RunError> {
         fs::metadata(path)
@@ -1040,6 +1052,8 @@ impl SourceBundleEffectPort for SourceBundleFilePort {
         render_json(value)
     }
 }
+
+impl SourceBundleEffectPort for SourceBundleFilePort {}
 
 #[cfg(test)]
 enum DerivationSourceWalkItem<'a> {
@@ -1157,6 +1171,30 @@ pub(crate) fn plan_bound_foreign_source_bundle(
         .iter()
         .map(|requirement| (requirement.payload_id.as_str(), requirement))
         .collect::<BTreeMap<_, _>>();
+    let specs = collect_bound_foreign_source_specs(&requirements_by_payload, requirements.len(), bindings)?;
+    let binding_by_payload =
+        bindings.iter().map(|binding| (binding.payload_id.as_str(), binding)).collect::<BTreeMap<_, _>>();
+    let records = canonicalize_bound_foreign_source_specs(&specs, store_prefix)?;
+    let mut manifest = assemble_source_bundle(records, store_prefix)?;
+    for record in &mut manifest.records {
+        let requirement = requirements_by_payload.get(record.identity.as_str()).copied().ok_or_else(|| {
+            RunError::Internal(format!("planned foreign source record has no requirement: {}", record.identity))
+        })?;
+        let binding = binding_by_payload.get(record.identity.as_str()).copied().ok_or_else(|| {
+            RunError::Internal(format!("foreign source record has no path binding: {}", record.identity))
+        })?;
+        bind_foreign_source_record_metadata(record, requirement, binding)?;
+    }
+    manifest.manifest_blake3 = digest_manifest_without_digest(&manifest)?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn collect_bound_foreign_source_specs(
+    requirements_by_payload: &BTreeMap<&str, &crate::foreign_graph_compiler::CompiledSourceRequirement>,
+    expected_requirement_count: usize,
+    bindings: &[ForeignSourcePathBinding],
+) -> Result<Vec<SourceSpec>, RunError> {
     let mut seen = BTreeSet::new();
     let mut specs = Vec::with_capacity(bindings.len());
     for binding in bindings {
@@ -1165,6 +1203,9 @@ pub(crate) fn plan_bound_foreign_source_bundle(
                 "foreign source binding has no plan requirement: {}",
                 binding.payload_id
             )));
+        }
+        if seen.len() >= bindings.len() {
+            return Err(RunError::Internal("foreign source binding set exceeded input count".to_string()));
         }
         if !seen.insert(binding.payload_id.clone()) {
             return Err(RunError::Internal(format!(
@@ -1179,61 +1220,55 @@ pub(crate) fn plan_bound_foreign_source_bundle(
             adapter: None,
         });
     }
-    if seen.len() != requirements.len() {
+    if seen.len() != expected_requirement_count {
         return Err(RunError::Internal("foreign source bindings do not cover every plan requirement".to_string()));
     }
-    let binding_by_payload =
-        bindings.iter().map(|binding| (binding.payload_id.as_str(), binding)).collect::<BTreeMap<_, _>>();
-    let records = canonicalize_bound_foreign_source_specs(&specs, store_prefix)?;
-    let mut manifest = assemble_source_bundle(records, store_prefix)?;
-    for record in &mut manifest.records {
-        let requirement = requirements_by_payload.get(record.identity.as_str()).copied().ok_or_else(|| {
-            RunError::Internal(format!("planned foreign source record has no requirement: {}", record.identity))
-        })?;
-        let binding = binding_by_payload.get(record.identity.as_str()).copied().ok_or_else(|| {
-            RunError::Internal(format!("foreign source record has no path binding: {}", record.identity))
-        })?;
-        if requirement
-            .expected_content_blake3
-            .as_ref()
-            .is_some_and(|expected| expected != &record.content_blake3)
-        {
-            return Err(RunError::Internal(format!(
-                "foreign source content BLAKE3 does not match the producer binding: {}",
-                record.identity
-            )));
-        }
-        let metadata = fs::symlink_metadata(&binding.path).map_err(|error| {
-            RunError::Internal(format!("reading foreign source binding {}: {error}", binding.path.display()))
-        })?;
-        if metadata.file_type().is_symlink() {
-            return Err(RunError::Internal(format!(
-                "foreign source binding root must not be a symlink: {}",
-                binding.path.display()
-            )));
-        }
-        if metadata.is_file() {
-            record
-                .metadata
-                .insert(FOREIGN_PAYLOAD_SHAPE_METADATA_KEY.to_string(), FOREIGN_PAYLOAD_SHAPE_FLAT_FILE.to_string());
-        }
-        record
-            .metadata
-            .insert(FOREIGN_SOURCE_PAYLOAD_ID_METADATA.to_string(), requirement.payload_id.clone());
-        record
-            .metadata
-            .insert(FOREIGN_SOURCE_DESCRIPTOR_DIGEST_METADATA.to_string(), requirement.descriptor_digest.clone());
-        record
-            .metadata
-            .insert(FOREIGN_SOURCE_FOREIGN_PATH_METADATA.to_string(), requirement.foreign_path.clone());
-        record
-            .metadata
-            .insert(FOREIGN_SOURCE_TARGET_PATH_METADATA.to_string(), requirement.target_path.clone());
-        record.content_blake3 = digest_source_record_content(&record.kind, &record.metadata, &record.files)?;
+    Ok(specs)
+}
+
+fn bind_foreign_source_record_metadata(
+    record: &mut SourceRecord,
+    requirement: &crate::foreign_graph_compiler::CompiledSourceRequirement,
+    binding: &ForeignSourcePathBinding,
+) -> Result<(), RunError> {
+    if requirement
+        .expected_content_blake3
+        .as_ref()
+        .is_some_and(|expected| expected != &record.content_blake3)
+    {
+        return Err(RunError::Internal(format!(
+            "foreign source content BLAKE3 does not match the producer binding: {}",
+            record.identity
+        )));
     }
-    manifest.manifest_blake3 = digest_manifest_without_digest(&manifest)?;
-    validate_manifest(&manifest)?;
-    Ok(manifest)
+    let metadata = fs::symlink_metadata(&binding.path).map_err(|error| {
+        RunError::Internal(format!("reading foreign source binding {}: {error}", binding.path.display()))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(RunError::Internal(format!(
+            "foreign source binding root must not be a symlink: {}",
+            binding.path.display()
+        )));
+    }
+    if metadata.is_file() {
+        record
+            .metadata
+            .insert(FOREIGN_PAYLOAD_SHAPE_METADATA_KEY.to_string(), FOREIGN_PAYLOAD_SHAPE_FLAT_FILE.to_string());
+    }
+    record
+        .metadata
+        .insert(FOREIGN_SOURCE_PAYLOAD_ID_METADATA.to_string(), requirement.payload_id.clone());
+    record
+        .metadata
+        .insert(FOREIGN_SOURCE_DESCRIPTOR_DIGEST_METADATA.to_string(), requirement.descriptor_digest.clone());
+    record
+        .metadata
+        .insert(FOREIGN_SOURCE_FOREIGN_PATH_METADATA.to_string(), requirement.foreign_path.clone());
+    record
+        .metadata
+        .insert(FOREIGN_SOURCE_TARGET_PATH_METADATA.to_string(), requirement.target_path.clone());
+    record.content_blake3 = digest_source_record_content(&record.kind, &record.metadata, &record.files)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1452,10 +1487,18 @@ fn write_source_bundle_no_replace(path: &Path, manifest: &SourceBundleManifest) 
         })?;
         Ok(())
     })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&stage);
+    if let Err(error) = write_result {
+        if let Err(cleanup_error) = fs::remove_file(&stage)
+            && cleanup_error.kind() != ErrorKind::NotFound
+        {
+            return Err(RunError::Internal(format!(
+                "{error}; additionally failed cleaning source bundle stage {}: {cleanup_error}",
+                stage.display()
+            )));
+        }
+        return Err(error);
     }
-    write_result
+    Ok(())
 }
 
 pub fn read_source_bundle(path: &Path) -> Result<SourceBundleManifest, RunError> {
@@ -1661,26 +1704,7 @@ pub(crate) fn import_source_bundle_shared(
     assert!(manifest.records.len() <= MAX_SOURCE_RECORDS);
     assert_eq!(manifest.non_claim, SOURCE_BUNDLE_NON_CLAIM);
     let records_dir = source_records_dir(state_dir);
-    // Decide the complete batch before creating directories, records, or pins.
-    // A conflict late in the bundle must not publish an earlier addition.
-    let mut identities = BTreeMap::new();
-    let plans = manifest
-        .records
-        .iter()
-        .map(|record| {
-            if let Some(previous) = identities.insert(&record.content_blake3, record)
-                && previous != record
-            {
-                return Err(RunError::Internal(format!(
-                    "source record identity conflict within bundle for {}",
-                    record.content_blake3
-                )));
-            }
-            let target = records_dir.join(format!("{}.json", record.content_blake3));
-            let outcome = crate::source_observation::plan_record_ingest(&target, record)?;
-            Ok((target, outcome, summary_for_record(record)?))
-        })
-        .collect::<Result<Vec<_>, RunError>>()?;
+    let plans = plan_source_bundle_import(manifest, &records_dir)?;
     if pin {
         validate_existing_source_pin(state_dir, manifest)?;
     }
@@ -1730,6 +1754,32 @@ pub(crate) fn import_source_bundle_shared(
         },
         stats,
     ))
+}
+
+fn plan_source_bundle_import(
+    manifest: &SourceBundleManifest,
+    records_dir: &Path,
+) -> Result<Vec<(PathBuf, crate::source_observation::RecordIngestOutcome, SourceRecordSummary)>, RunError> {
+    // Decide the complete batch before creating directories, records, or pins.
+    // A conflict late in the bundle must not publish an earlier addition.
+    let mut identities = BTreeMap::new();
+    manifest
+        .records
+        .iter()
+        .map(|record| {
+            if let Some(previous) = identities.insert(&record.content_blake3, record)
+                && previous != record
+            {
+                return Err(RunError::Internal(format!(
+                    "source record identity conflict within bundle for {}",
+                    record.content_blake3
+                )));
+            }
+            let target = records_dir.join(format!("{}.json", record.content_blake3));
+            let outcome = crate::source_observation::plan_record_ingest(&target, record)?;
+            Ok((target, outcome, summary_for_record(record)?))
+        })
+        .collect()
 }
 
 fn try_link_shared_source_record(
@@ -1800,142 +1850,6 @@ pub fn hydrate_self_build_source_bundle(
         imported_record_count: import_report.imported_count,
         existing_record_count: import_report.skipped_present_count,
         pinned: import_report.pinned,
-        non_claim: SOURCE_BUNDLE_NON_CLAIM,
-    })
-}
-
-/// Hydrate an excluded vendor tree from the separately realized producer
-/// output. The source manifest carries only its bounded content receipt, so
-/// no vendored package bytes are copied into a first-class source archive.
-pub fn hydrate_lock_vendor_source_bundle(
-    manifest: &SourceBundleManifest,
-    expected_manifest_blake3: &str,
-    checkout: &Path,
-    state_dir: &Path,
-    producer_output: &Path,
-    parent_drv_path: &str,
-    canonical_plan_digest: &str,
-) -> Result<SelfBuildHydrationReport, RunError> {
-    validate_manifest(manifest)?;
-    validate_blake3_hex(Blake3HexValidation {
-        value: expected_manifest_blake3,
-        label: "expected source bundle manifest BLAKE3",
-    })?;
-    if manifest.manifest_blake3 != expected_manifest_blake3 {
-        return Err(RunError::Internal("lock-vendor hydration source manifest identity mismatch".to_string()));
-    }
-    let receipt = lock_vendor_acquisition_record(manifest)?;
-    validate_lock_vendor_parent_identity(parent_drv_path, canonical_plan_digest, &manifest.store_prefix)?;
-    if receipt.metadata[LOCK_VENDOR_PARENT_DRV_PATH_KEY] != parent_drv_path
-        || receipt.metadata[LOCK_VENDOR_PLAN_DIGEST_KEY] != canonical_plan_digest
-    {
-        return Err(RunError::Internal(
-            "lock-vendor hydration parent derivation or accepted plan digest differs from acquisition receipt"
-                .to_string(),
-        ));
-    }
-    if manifest.records.iter().any(|record| {
-        record.metadata.get(RECORD_METADATA_PROFILE_CLASS_KEY).map(String::as_str)
-            == Some(BOOTSTRAP_PROFILE_CLASS_VENDOR_DEPS)
-    }) {
-        return Err(RunError::Internal("lock-vendor hydration cannot also embed a vendor tree record".to_string()));
-    }
-    let mode = BootstrapSourceBundleMode::parse(&receipt.metadata[RECORD_METADATA_PROFILE_MODE_KEY])?;
-    let (archive_class, manifest_class) = mode.hydration_authority_classes();
-    let archive_index = unique_hydration_record_index(manifest, archive_class, SourceRecordKind::BootstrapArchive)?;
-    let manifest_index = unique_hydration_record_index(manifest, manifest_class, SourceRecordKind::ProviderManifest)?;
-    for index in [archive_index, manifest_index] {
-        if manifest.records[index].metadata.get(RECORD_METADATA_PROFILE_MODE_KEY).map(String::as_str)
-            != Some(mode.as_str())
-        {
-            return Err(RunError::Internal(
-                "lock-vendor hydration provider mode differs from producer receipt".to_string(),
-            ));
-        }
-    }
-    let provider_kind =
-        manifest.records[manifest_index].metadata.get(RECORD_METADATA_PROVIDER_KIND_KEY).ok_or_else(|| {
-            RunError::Internal("lock-vendor hydration provider manifest is missing provider kind".to_string())
-        })?;
-    validate_bootstrap_provider_kind(mode, provider_kind)?;
-    if manifest.records[archive_index].files.is_empty() || manifest.records[manifest_index].files.is_empty() {
-        return Err(RunError::Internal(
-            "lock-vendor hydration requires materialized provider authority inputs".to_string(),
-        ));
-    }
-    let checkout = fs::canonicalize(checkout).map_err(|error| {
-        RunError::Internal(format!("canonicalizing lock-vendor checkout {}: {error}", checkout.display()))
-    })?;
-    if !checkout.is_dir() {
-        return Err(RunError::Internal("lock-vendor hydration checkout is not a directory".to_string()));
-    }
-    let destination = checkout.join(VENDOR_DEPS_DIR_NAME);
-    if destination.exists() {
-        return Err(RunError::Internal(format!("lock-vendor hydration refuses existing {}", destination.display())));
-    }
-    let expected_output = &receipt.metadata[LOCK_VENDOR_OUTPUT_STORE_PATH_KEY];
-    let actual_name = producer_output.file_name().and_then(|name| name.to_str());
-    if actual_name != expected_output.rsplit('/').next() {
-        return Err(RunError::Internal(format!(
-            "missing lock-vendor materialization step: producer output path differs from {expected_output}"
-        )));
-    }
-    let lock =
-        read_lock_vendor_bounded(&checkout.join("Cargo.lock"), mantle_lock_vendor_core::MAX_LOCK_BYTES as usize)?;
-    if blake3::hash(&lock).to_hex().as_str() != receipt.metadata[LOCK_VENDOR_LOCK_CONTENT_KEY] {
-        return Err(RunError::Internal(
-            "lock-vendor hydration checkout Cargo.lock differs from selected producer input".to_string(),
-        ));
-    }
-    let expected = &receipt.metadata[LOCK_VENDOR_OUTPUT_CONTENT_KEY];
-    let measured = lock_vendor_tree_receipt(producer_output)?;
-    if &measured.content_blake3 != expected
-        || measured.payload_bytes
-            != receipt.metadata[LOCK_VENDOR_EXCLUDED_PAYLOAD_KEY]
-                .parse::<u64>()
-                .map_err(|error| RunError::Internal(format!("invalid excluded payload size: {error}")))?
-    {
-        return Err(RunError::Internal(format!(
-            "lock-vendor producer output content or excluded payload size mismatch: {expected_output}"
-        )));
-    }
-    validate_existing_source_state_for_hydration(manifest, state_dir)?;
-    let staging = tempfile::Builder::new()
-        .prefix(HYDRATION_STAGING_PREFIX)
-        .tempdir_in(&checkout)
-        .map_err(|error| RunError::Internal(format!("creating lock-vendor hydration staging: {error}")))?;
-    let cargo_dir = staging.path().join(".cargo");
-    fs::create_dir(&cargo_dir)
-        .map_err(|error| RunError::Internal(format!("creating lock-vendor staged Cargo config: {error}")))?;
-    copy_hydration_input(&checkout.join("Cargo.lock"), &staging.path().join("Cargo.lock"))?;
-    copy_hydration_input(&checkout.join(".cargo/vendor-config.toml"), &cargo_dir.join("vendor-config.toml"))?;
-    let staged_vendor = staging.path().join(VENDOR_DEPS_DIR_NAME);
-    copy_lock_vendor_tree(producer_output, &staged_vendor)?;
-    crate::self_build::require_checked_vendor_inputs(staging.path())?;
-    if lock_vendor_tree_receipt(&staged_vendor)? != measured {
-        return Err(RunError::Internal(
-            "lock-vendor hydrated output changed during per-artifact verification".to_string(),
-        ));
-    }
-    publish_hydrated_vendor(staging.path(), &destination)?;
-    let import = match import_source_bundle(manifest, state_dir, true) {
-        Ok(report) => report,
-        Err(error) => return rollback_hydrated_vendor(&destination, error),
-    };
-    if lock_vendor_tree_receipt(&destination)? != measured {
-        return rollback_hydrated_vendor(
-            &destination,
-            RunError::Internal("lock-vendor published vendor tree failed readback verification".to_string()),
-        );
-    }
-    Ok(SelfBuildHydrationReport {
-        format: SELF_BUILD_HYDRATION_REPORT_FORMAT,
-        manifest_blake3: manifest.manifest_blake3.clone(),
-        vendor_content_blake3: measured.content_blake3,
-        provider_archive_content_blake3: manifest.records[archive_index].content_blake3.clone(),
-        imported_record_count: import.imported_count,
-        existing_record_count: import.skipped_present_count,
-        pinned: import.pinned,
         non_claim: SOURCE_BUNDLE_NON_CLAIM,
     })
 }
@@ -2204,349 +2118,6 @@ pub fn source_fetch_override_plan_for_file(
     source_fetch_override_plan_for_records(records, state_dir, store_prefix, trust)
 }
 
-/// Admit only a complete catalog whose bytes and every referenced artifact
-/// have locally trusted PathInfo and independently match the producer's lock
-/// decisions. The signing key attests local observation, not upstream origin.
-pub fn offline_vendor_cache_overrides(
-    catalog_path: &Path,
-    expected_blake3: &str,
-    state_dir: &Path,
-    output_dir: &Path,
-    store_prefix: &str,
-    backend: crunch_store::StoreBackend,
-    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
-) -> Result<Vec<crunch_build::FetchSourceOverride>, RunError> {
-    validate_blake3_hex(Blake3HexValidation {
-        value: expected_blake3,
-        label: "offline vendor catalog BLAKE3",
-    })?;
-    if trusted_keys.is_empty() {
-        return Err(RunError::Internal("offline vendor cache requires explicit trusted public keys".to_string()));
-    }
-    let catalog_name = offline_cache_store_name(catalog_path, output_dir, store_prefix)?;
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| RunError::Internal(format!("offline cache verification runtime: {error}")))?;
-    runtime.block_on(async {
-        let store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
-            backend,
-            state_dir: state_dir.to_path_buf(),
-            output_dir: output_dir.to_path_buf(),
-            remote_cache_urls: Vec::new(),
-            fallback_mode: crunch_store::StoreFallbackMode::Practical,
-            store_dir: store_prefix.to_string(),
-            base_state_dirs: Vec::new(),
-            source_admission: None,
-        })
-        .await
-        .map_err(|error| RunError::Internal(format!("opening offline cache store: {error}")))?;
-        let parts = store.into_pipeline_store_parts();
-        verified_offline_cache_path(&parts.output_lookup, catalog_path, catalog_name, store_prefix, trusted_keys)
-            .await?;
-        let metadata = fs::metadata(catalog_path)
-            .map_err(|error| RunError::Internal(format!("reading offline catalog: {error}")))?;
-        if metadata.len() > MAX_OFFLINE_VENDOR_CACHE_BYTES {
-            return Err(RunError::Internal("offline vendor catalog exceeds bounded read size".to_string()));
-        }
-        let bytes =
-            fs::read(catalog_path).map_err(|error| RunError::Internal(format!("reading offline catalog: {error}")))?;
-        if blake3::hash(&bytes).to_hex().as_str() != expected_blake3 {
-            return Err(RunError::Internal("offline vendor catalog digest differs from declared BLAKE3".to_string()));
-        }
-        let catalog: OfflineVendorCache = serde_json::from_slice(&bytes)
-            .map_err(|error| RunError::Internal(format!("parsing offline vendor catalog: {error}")))?;
-        if catalog.format != OFFLINE_VENDOR_CACHE_FORMAT
-            || catalog.store_prefix != store_prefix
-            || catalog.provenance != OFFLINE_VENDOR_LOCAL_PROVENANCE
-        {
-            return Err(RunError::Internal(
-                "offline vendor catalog format, local-integrity provenance or logical store prefix differs".to_string(),
-            ));
-        }
-        let source = offline_cache_physical_path(&catalog.source_bundle_store_path, output_dir, store_prefix)?;
-        let source_name = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| RunError::Internal("invalid offline source-bundle store path".to_string()))?;
-        verified_offline_cache_path(&parts.output_lookup, &source, source_name, store_prefix, trusted_keys).await?;
-        let lock_path = source.join("workspace/Cargo.lock");
-        if lock_path.is_symlink() || !lock_path.is_file() {
-            return Err(RunError::Internal(
-                "signed offline source bundle lacks a regular workspace/Cargo.lock".to_string(),
-            ));
-        }
-        let lock = fs::read(&lock_path)
-            .map_err(|error| RunError::Internal(format!("reading signed offline Cargo.lock: {error}")))?;
-        if lock.len() > mantle_lock_vendor_core::MAX_LOCK_BYTES as usize {
-            return Err(RunError::Internal("signed offline Cargo.lock exceeds producer bound".to_string()));
-        }
-        let table = mantle_lock_vendor_core::shared_table::SharedHashTable::parse(catalog.reviewed_table.as_bytes())
-            .map_err(|error| RunError::Internal(format!("offline reviewed table: {error:?}")))?;
-        let planned = mantle_lock_vendor_core::plan_cargo_vendor_with_table(
-            &lock,
-            mantle_lock_vendor_core::Limits::default(),
-            Some(&table),
-        )
-        .map_err(|error| RunError::Internal(format!("offline locked artifact plan: {error:?}")))?;
-        if planned.artifacts.is_empty() {
-            return Err(RunError::Internal(
-                "offline vendor catalog requires at least one locked external artifact".to_string(),
-            ));
-        }
-        let mut seen_artifacts = BTreeSet::new();
-        for artifact in &catalog.artifacts {
-            if !seen_artifacts.insert((artifact.name.as_str(), artifact.version.as_str())) {
-                return Err(RunError::Internal(format!(
-                    "duplicate offline vendor catalog artifact: {}@{}",
-                    artifact.name, artifact.version,
-                )));
-            }
-        }
-        if planned.artifacts.len() != catalog.artifacts.len() {
-            let offending = planned
-                .artifacts
-                .iter()
-                .find(|artifact| !seen_artifacts.contains(&(artifact.name.as_str(), artifact.version.as_str())))
-                .map(|artifact| format!("missing {}@{}", artifact.name, artifact.version))
-                .or_else(|| {
-                    catalog
-                        .artifacts
-                        .iter()
-                        .find(|declared| {
-                            !planned
-                                .artifacts
-                                .iter()
-                                .any(|expected| declared.name == expected.name && declared.version == expected.version)
-                        })
-                        .map(|artifact| format!("unexpected {}@{}", artifact.name, artifact.version))
-                })
-                .ok_or_else(|| {
-                    RunError::Internal("offline vendor catalog artifact cardinality is inconsistent".to_string())
-                })?;
-            return Err(RunError::Internal(format!(
-                "offline vendor catalog {offending}; has {} artifacts but signed Cargo.lock requires {}",
-                catalog.artifacts.len(),
-                planned.artifacts.len(),
-            )));
-        }
-        let mut cache_paths = BTreeMap::new();
-        let mut override_paths = BTreeMap::new();
-        let mut overrides = Vec::with_capacity(planned.artifacts.len());
-        for (expected, declared) in planned.artifacts.iter().zip(&catalog.artifacts) {
-            let identity = format!("{}@{}", expected.name, expected.version);
-            let mode = match expected.hash_mode {
-                mantle_lock_vendor_core::shared_table::HashMode::FlatSha256 => "flat",
-                mantle_lock_vendor_core::shared_table::HashMode::RecursiveSha256 => "recursive",
-            };
-            if declared.name != expected.name
-                || declared.version != expected.version
-                || declared.sha256 != expected.sha256
-                || declared.hash_mode != mode
-                || declared.fetch_url != expected.fetch_url
-                || declared.git_rev.as_deref() != expected.git_rev.as_deref()
-            {
-                return Err(RunError::Internal(format!(
-                    "offline vendor catalog identity, hash, mode or transport differs for {identity}"
-                )));
-            }
-            let source_path = offline_cache_physical_path(&declared.store_path, output_dir, store_prefix)?;
-            let stored_name = source_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| RunError::Internal(format!("invalid cache store path for {identity}")))?;
-            let stored_nar = if let Some(nar) = cache_paths.get(stored_name) {
-                *nar
-            } else {
-                let (nar, _, _) = verified_offline_cache_path(
-                    &parts.output_lookup,
-                    &source_path,
-                    stored_name,
-                    store_prefix,
-                    trusted_keys,
-                )
-                .await?;
-                cache_paths.insert(stored_name.to_string(), nar);
-                nar
-            };
-            let kind = if mode == "flat" {
-                if !source_path.is_file() || source_path.is_symlink() {
-                    return Err(RunError::Internal(format!("offline crate cache is not a regular file: {identity}")));
-                }
-                use sha2::Digest as _;
-                let mut hasher = sha2::Sha256::new();
-                let mut input = fs::File::open(&source_path)
-                    .map_err(|error| RunError::Internal(format!("opening offline crate {identity}: {error}")))?;
-                let mut buffer = [0_u8; 65_536];
-                loop {
-                    let read = input
-                        .read(&mut buffer)
-                        .map_err(|error| RunError::Internal(format!("reading offline crate {identity}: {error}")))?;
-                    if read == 0 {
-                        break;
-                    };
-                    hasher.update(&buffer[..read]);
-                }
-                if HEXLOWER.encode(&hasher.finalize()) != expected.sha256 {
-                    return Err(RunError::Internal(format!("offline crate archive SHA-256 differs for {identity}")));
-                }
-                crunch_build::FetchSourceOverrideKind::File
-            } else {
-                if !source_path.is_dir() || source_path.is_symlink() || HEXLOWER.encode(&stored_nar) != expected.sha256
-                {
-                    return Err(RunError::Internal(format!("offline reviewed Git NAR SHA-256 differs for {identity}")));
-                }
-                crunch_build::FetchSourceOverrideKind::Git
-            };
-            let key = (mode, declared.fetch_url.as_str(), declared.git_rev.as_deref());
-            if let Some(prior) = override_paths.insert(key, declared.store_path.as_str()) {
-                if prior != declared.store_path {
-                    return Err(RunError::Internal(format!("contradictory offline Git source paths for {identity}")));
-                }
-                continue;
-            }
-            overrides.push(crunch_build::FetchSourceOverride {
-                url: declared.fetch_url.clone(),
-                kind,
-                rev: declared.git_rev.clone(),
-                payload_path: source_path,
-                source_state_blake3: expected_blake3.to_string(),
-            });
-        }
-        Ok(overrides)
-    })
-}
-
-fn offline_cache_store_name<'a>(path: &'a Path, output_dir: &Path, store_prefix: &str) -> Result<&'a str, RunError> {
-    if path.is_symlink() || !path.exists() || path.parent() != Some(output_dir) {
-        return Err(RunError::Internal(format!(
-            "offline artifact must be directly exported from the declared store: {}",
-            path.display()
-        )));
-    }
-    let name = path
-        .file_name()
-        .and_then(|entry| entry.to_str())
-        .ok_or_else(|| RunError::Internal("offline store artifact name is not UTF-8".to_string()))?;
-    let logical = format!("{store_prefix}/{name}");
-    nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(logical.as_bytes(), store_prefix)
-        .map_err(|error| RunError::Internal(format!("invalid offline store identity {name}: {error}")))?;
-    Ok(name)
-}
-
-fn offline_cache_physical_path(logical: &str, output_dir: &Path, store_prefix: &str) -> Result<PathBuf, RunError> {
-    let path =
-        nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(logical.as_bytes(), store_prefix)
-            .map_err(|error| RunError::Internal(format!("invalid declared offline store path {logical}: {error}")))?;
-    let physical = output_dir.join(path.to_string());
-    offline_cache_store_name(&physical, output_dir, store_prefix)?;
-    Ok(physical)
-}
-
-async fn verified_offline_cache_path(
-    lookup: &crunch_store::OutputLookup,
-    physical: &Path,
-    name: &str,
-    store_prefix: &str,
-    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
-) -> Result<([u8; 32], u64, String), RunError> {
-    let logical = format!("{store_prefix}/{name}");
-    let path =
-        nix_compat::store_path::StorePath::<String>::from_absolute_path_with_prefix(logical.as_bytes(), store_prefix)
-            .map_err(|error| RunError::Internal(format!("invalid offline store identity {name}: {error}")))?;
-    let info = lookup
-        .find(&path)
-        .await
-        .map_err(|error| RunError::Internal(format!("reading offline PathInfo {name}: {error}")))?
-        .ok_or_else(|| RunError::Internal(format!("missing signed offline PathInfo: {name}")))?;
-    if info.store_path != path {
-        return Err(RunError::Internal(format!("offline PathInfo identity differs for {name}")));
-    }
-    let references: Vec<_> = info.references.iter().map(|reference| reference.as_ref()).collect();
-    let fingerprint = nix_compat::narinfo::fingerprint_with_store_dir(
-        &info.store_path.as_ref(),
-        &info.nar_sha256,
-        info.nar_size,
-        references.iter(),
-        store_prefix,
-    );
-    if !info
-        .signatures
-        .iter()
-        .any(|signature| trusted_keys.iter().any(|key| key.verify(&fingerprint, &signature.as_ref())))
-    {
-        return Err(RunError::Internal(format!("untrusted or unsigned offline PathInfo: {name}")));
-    }
-    let observation = crunch_nar::observe_path_blocking(
-        physical.to_path_buf(),
-        crunch_nar::FilesystemNarRequest::new(
-            HashAlgo::Sha256,
-            crunch_nar::CaseHackPolicy::native(),
-            MAX_SOURCE_TOTAL_BYTES,
-        ),
-    )
-    .await
-    .map_err(|error| RunError::Internal(format!("observing offline NAR {name}: {error}")))?;
-    if observation.digest.digest_as_bytes() != info.nar_sha256 || observation.nar_size != info.nar_size {
-        return Err(RunError::Internal(format!("signed offline NAR differs from physical bytes: {name}")));
-    }
-    Ok((info.nar_sha256, info.nar_size, blake3::hash(fingerprint.as_bytes()).to_hex().to_string()))
-}
-
-pub(crate) fn verify_signed_store_root(
-    logical: &str,
-    state_dir: &Path,
-    store_prefix: &str,
-    trust: &SourceStoreTrust<'_>,
-) -> Result<StorePathAttestation, RunError> {
-    if trust.trusted_keys.is_empty() || !trust.output_dir.is_absolute() {
-        return Err(RunError::Internal(
-            "store-path attestation requires explicit trusted keys and absolute output store".to_string(),
-        ));
-    }
-    let store_metadata = fs::symlink_metadata(trust.output_dir).map_err(|error| {
-        RunError::Internal(format!("reading attested output store {}: {error}", trust.output_dir.display()))
-    })?;
-    if !store_metadata.is_dir() || store_metadata.file_type().is_symlink() {
-        return Err(RunError::Internal("attested output store must be a direct directory".to_string()));
-    }
-    let physical = offline_cache_physical_path(logical, trust.output_dir, store_prefix)?;
-    let metadata = fs::symlink_metadata(&physical)
-        .map_err(|error| RunError::Internal(format!("reading attested store root {}: {error}", physical.display())))?;
-    if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
-        return Err(RunError::Internal(format!(
-            "attested store root is not a direct physical store output: {}",
-            physical.display()
-        )));
-    }
-    let name = physical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| RunError::Internal("attested store path has no UTF-8 basename".to_string()))?;
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| RunError::Internal(format!("store-root verification runtime: {error}")))?;
-    let (nar_sha256, nar_size, signed_fingerprint_blake3) = runtime.block_on(async {
-        let store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
-            backend: trust.backend,
-            state_dir: state_dir.to_path_buf(),
-            output_dir: trust.output_dir.to_path_buf(),
-            remote_cache_urls: Vec::new(),
-            fallback_mode: crunch_store::StoreFallbackMode::Practical,
-            store_dir: store_prefix.to_string(),
-            base_state_dirs: Vec::new(),
-            source_admission: None,
-        })
-        .await
-        .map_err(|error| RunError::Internal(format!("opening attested store: {error}")))?;
-        let parts = store.into_pipeline_store_parts();
-        verified_offline_cache_path(&parts.output_lookup, &physical, name, store_prefix, trust.trusted_keys).await
-    })?;
-    Ok(StorePathAttestation {
-        logical_store_path: logical.to_string(),
-        nar_sha256: HEXLOWER.encode(&nar_sha256),
-        nar_size,
-        signed_fingerprint_blake3,
-    })
-}
-
 // r[impl source_transports.source_bundle_realizes_fetcher_inputs]
 pub fn full_proof_source_fetch_override_plan(
     state_dir: &Path,
@@ -2739,16 +2310,24 @@ fn canonicalize_source_spec(spec: &SourceSpec, store_prefix: &str) -> Result<Sou
     })
 }
 
+#[derive(Clone, Copy)]
+struct SourcePayloadCollectionPolicy<'a> {
+    is_skipping_git_dir: bool,
+    is_chunking_large_files: bool,
+    root_entry_allowlist: Option<&'a [&'a str]>,
+    is_skipping_lock_vendor_table: bool,
+}
+
 fn source_record_from_path(request: SourceRecordPathRequest<'_>) -> Result<SourceRecord, RunError> {
     validate_identity(&request.identity)?;
     validate_adapter_metadata(request.adapter.as_ref())?;
-    let (files, payload_bytes) = canonicalize_payload_entries_with_policy(
-        request.path,
-        request.is_skipping_git_dir,
-        request.allow_large_file_chunks,
-        request.root_entry_allowlist,
-        request.skip_lock_vendor_table,
-    )?;
+    let (files, payload_bytes) =
+        canonicalize_payload_entries_with_policy(request.path, SourcePayloadCollectionPolicy {
+            is_skipping_git_dir: request.is_skipping_git_dir,
+            is_chunking_large_files: request.allow_large_file_chunks,
+            root_entry_allowlist: request.root_entry_allowlist,
+            is_skipping_lock_vendor_table: request.skip_lock_vendor_table,
+        })?;
     let content_blake3 = digest_source_record_content(&request.kind, &request.metadata, &files)?;
     Ok(SourceRecord {
         store_prefix: record_store_prefix(&request.kind, request.store_prefix),
@@ -2777,8 +2356,12 @@ pub(crate) fn recapture_source_record_payload(record: &mut SourceRecord, path: &
             .filter(|entry| *entry != VENDOR_DEPS_DIR_NAME)
             .collect::<Vec<_>>()
     });
-    let (files, payload_bytes) =
-        canonicalize_payload_entries_with_policy(path, is_mantle_source, true, mantle_entries.as_deref(), false)?;
+    let (files, payload_bytes) = canonicalize_payload_entries_with_policy(path, SourcePayloadCollectionPolicy {
+        is_skipping_git_dir: is_mantle_source,
+        is_chunking_large_files: true,
+        root_entry_allowlist: mantle_entries.as_deref(),
+        is_skipping_lock_vendor_table: false,
+    })?;
     let content_blake3 = digest_source_record_content(&record.kind, &record.metadata, &files)?;
     record.files = files;
     record.payload_bytes = payload_bytes;
@@ -2792,15 +2375,17 @@ fn canonicalize_fetch_payload_entries(
     path: &Path,
     is_skipping_git_dir: bool,
 ) -> Result<(Vec<SourceFileEntry>, u64), RunError> {
-    canonicalize_payload_entries_with_policy(path, is_skipping_git_dir, true, None, false)
+    canonicalize_payload_entries_with_policy(path, SourcePayloadCollectionPolicy {
+        is_skipping_git_dir,
+        is_chunking_large_files: true,
+        root_entry_allowlist: None,
+        is_skipping_lock_vendor_table: false,
+    })
 }
 
 fn canonicalize_payload_entries_with_policy(
     path: &Path,
-    is_skipping_git_dir: bool,
-    allow_large_file_chunks: bool,
-    root_entry_allowlist: Option<&[&str]>,
-    skip_lock_vendor_table: bool,
+    policy: SourcePayloadCollectionPolicy<'_>,
 ) -> Result<(Vec<SourceFileEntry>, u64), RunError> {
     let root = fs::canonicalize(path)
         .map_err(|err| RunError::Internal(format!("canonicalizing source path {}: {err}", path.display())))?;
@@ -2820,15 +2405,7 @@ fn canonicalize_payload_entries_with_policy(
         payload_bytes: 0,
         visited_nodes_len: 0,
     };
-    collect_source_entries(
-        &relative_root,
-        &root,
-        is_skipping_git_dir,
-        allow_large_file_chunks,
-        root_entry_allowlist,
-        skip_lock_vendor_table,
-        &mut collection,
-    )?;
+    collect_source_entries(&relative_root, &root, policy, &mut collection)?;
     collection
         .files
         .sort_by(|left, right| left.path.cmp(&right.path).then(left.chunk_index.cmp(&right.chunk_index)));
@@ -2840,10 +2417,7 @@ fn canonicalize_payload_entries_with_policy(
 fn collect_source_entries(
     root: &Path,
     current: &Path,
-    is_skipping_git_dir: bool,
-    allow_large_file_chunks: bool,
-    root_entry_allowlist: Option<&[&str]>,
-    skip_lock_vendor_table: bool,
+    policy: SourcePayloadCollectionPolicy<'_>,
     collection: &mut SourceEntryCollection,
 ) -> Result<(), RunError> {
     assert!(current.starts_with(root));
@@ -2863,165 +2437,23 @@ fn collect_source_entries(
         let metadata = fs::symlink_metadata(&next_path)
             .map_err(|err| RunError::Internal(format!("reading source metadata {}: {err}", next_path.display())))?;
         if metadata.is_dir() {
-            let allowlist = (next_path == root).then_some(root_entry_allowlist).flatten();
-            let mut children = read_sorted_source_children(&next_path, is_skipping_git_dir, allowlist)?;
-            if skip_lock_vendor_table && next_path.strip_prefix(root).ok() == Some(Path::new("bootstrap/pins")) {
+            let allowlist = (next_path == root).then_some(policy.root_entry_allowlist).flatten();
+            let mut children = read_sorted_source_children(&next_path, policy.is_skipping_git_dir, allowlist)?;
+            if policy.is_skipping_lock_vendor_table
+                && next_path.strip_prefix(root).ok() == Some(Path::new("bootstrap/pins"))
+            {
                 children.retain(|path| path.file_name().is_none_or(|name| name != "cargo-shared-lock-hashes-v1"));
             }
             reserve_pending_source_paths(&mut pending_paths, children.len())?;
             pending_paths.extend(children.into_iter().rev());
             continue;
         }
-        let files = source_file_entries(root, &next_path, &metadata, allow_large_file_chunks)?;
+        let files = source_file_entries(root, &next_path, &metadata, policy.is_chunking_large_files)?;
         for file in files {
             append_source_file_entry(collection, file)?;
         }
     }
     Err(RunError::Internal(format!("source entry walk exceeds {MAX_SOURCE_FILES_PER_RECORD} nodes")))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LockVendorTreeReceipt {
-    content_blake3: String,
-    payload_bytes: u64,
-}
-
-/// Observe content, modes and empty directories without retaining vendor
-/// bytes in the source manifest. Both the old tree and producer output use
-/// the same bounded walk; hydration repeats it before and after publication.
-fn lock_vendor_tree_receipt(path: &Path) -> Result<LockVendorTreeReceipt, RunError> {
-    let root_meta = fs::symlink_metadata(path)
-        .map_err(|error| RunError::Internal(format!("reading lock-vendor tree {}: {error}", path.display())))?;
-    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
-        return Err(RunError::Internal(format!("lock-vendor tree is not an ordinary directory: {}", path.display())));
-    }
-    let root = fs::canonicalize(path)
-        .map_err(|error| RunError::Internal(format!("canonicalizing lock-vendor tree {}: {error}", path.display())))?;
-    let mut pending = vec![root.clone()];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mantle-lock-vendor-tree-v1\0");
-    let mut payload_bytes = 0u64;
-    for _ in 0..MAX_SOURCE_FILES_PER_RECORD {
-        let Some(current) = pending.pop() else {
-            return Ok(LockVendorTreeReceipt {
-                content_blake3: hasher.finalize().to_hex().to_string(),
-                payload_bytes,
-            });
-        };
-        let metadata = fs::symlink_metadata(&current)
-            .map_err(|error| RunError::Internal(format!("reading lock-vendor entry {}: {error}", current.display())))?;
-        let relative = current
-            .strip_prefix(&root)
-            .map_err(|error| RunError::Internal(format!("lock-vendor path escaped root: {error}")))?;
-        let name = relative
-            .to_str()
-            .ok_or_else(|| RunError::Internal(format!("lock-vendor path is not UTF-8: {}", relative.display())))?;
-        let name_length = u64::try_from(name.len())
-            .map_err(|_| RunError::Internal("lock-vendor path length exceeds u64".to_string()))?;
-        hasher.update(&name_length.to_le_bytes());
-        hasher.update(name.as_bytes());
-        if metadata.file_type().is_symlink() {
-            return Err(RunError::Internal(format!("lock-vendor tree contains a symlink: {}", current.display())));
-        }
-        if metadata.is_dir() {
-            hasher.update(b"d");
-            let children = read_sorted_source_children(&current, false, None)?;
-            reserve_pending_source_paths(&mut pending, children.len())?;
-            pending.extend(children.into_iter().rev());
-        } else if metadata.is_file() {
-            hasher.update(b"f");
-            hasher.update(&[u8::from(is_executable(&metadata))]);
-            hasher.update(&metadata.len().to_le_bytes());
-            payload_bytes = payload_bytes
-                .checked_add(metadata.len())
-                .ok_or_else(|| RunError::Internal("lock-vendor payload byte count overflow".to_string()))?;
-            if payload_bytes > MAX_SOURCE_TOTAL_BYTES {
-                return Err(RunError::Internal(format!("lock-vendor payload exceeds {MAX_SOURCE_TOTAL_BYTES} bytes")));
-            }
-            let mut file = fs::File::open(&current).map_err(|error| {
-                RunError::Internal(format!("opening lock-vendor file {}: {error}", current.display()))
-            })?;
-            let mut buffer = [0u8; 64 * 1024];
-            let mut observed = 0u64;
-            loop {
-                let bytes = file.read(&mut buffer).map_err(|error| {
-                    RunError::Internal(format!("reading lock-vendor file {}: {error}", current.display()))
-                })?;
-                if bytes == 0 {
-                    break;
-                }
-                observed = observed
-                    .checked_add(bytes as u64)
-                    .ok_or_else(|| RunError::Internal("lock-vendor file size overflow".to_string()))?;
-                if observed > metadata.len() {
-                    return Err(RunError::Internal(format!(
-                        "lock-vendor file grew during observation: {}",
-                        current.display()
-                    )));
-                }
-                hasher.update(&buffer[..bytes]);
-            }
-            if observed != metadata.len() {
-                return Err(RunError::Internal(format!(
-                    "lock-vendor file changed during observation: {}",
-                    current.display()
-                )));
-            }
-        } else {
-            return Err(RunError::Internal(format!("lock-vendor tree contains a special file: {}", current.display())));
-        }
-    }
-    Err(RunError::Internal(format!("lock-vendor tree exceeds {MAX_SOURCE_FILES_PER_RECORD} entries")))
-}
-
-fn copy_lock_vendor_tree(source: &Path, destination: &Path) -> Result<(), RunError> {
-    let root_metadata = fs::symlink_metadata(source)
-        .map_err(|error| RunError::Internal(format!("reading producer vendor output {}: {error}", source.display())))?;
-    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() || destination.exists() {
-        return Err(RunError::Internal(
-            "producer vendor output must be an ordinary directory and hydration staging must be absent".to_string(),
-        ));
-    }
-    let root = fs::canonicalize(source)
-        .map_err(|error| RunError::Internal(format!("canonicalizing producer vendor output: {error}")))?;
-    let mut pending = vec![root.clone()];
-    for _ in 0..MAX_SOURCE_FILES_PER_RECORD {
-        let Some(current) = pending.pop() else { return Ok(()) };
-        let metadata = fs::symlink_metadata(&current).map_err(|error| {
-            RunError::Internal(format!("reading producer vendor entry {}: {error}", current.display()))
-        })?;
-        if metadata.file_type().is_symlink() {
-            return Err(RunError::Internal(format!(
-                "producer vendor output contains a symlink: {}",
-                current.display()
-            )));
-        }
-        let relative = current
-            .strip_prefix(&root)
-            .map_err(|error| RunError::Internal(format!("producer vendor entry escaped root: {error}")))?;
-        let target = destination.join(relative);
-        if metadata.is_dir() {
-            fs::create_dir(&target).map_err(|error| {
-                RunError::Internal(format!("creating hydrated vendor directory {}: {error}", target.display()))
-            })?;
-            let children = read_sorted_source_children(&current, false, None)?;
-            reserve_pending_source_paths(&mut pending, children.len())?;
-            pending.extend(children.into_iter().rev());
-        } else if metadata.is_file() {
-            fs::copy(&current, &target).map_err(|error| {
-                RunError::Internal(format!("copying verified vendor file {}: {error}", current.display()))
-            })?;
-            fs::set_permissions(&target, metadata.permissions()).map_err(|error| {
-                RunError::Internal(format!("preserving vendor file mode {}: {error}", target.display()))
-            })?;
-        } else {
-            return Err(RunError::Internal(format!(
-                "producer vendor output contains a special file: {}",
-                current.display()
-            )));
-        }
-    }
-    Err(RunError::Internal(format!("producer vendor output exceeds {MAX_SOURCE_FILES_PER_RECORD} entries")))
 }
 
 fn read_sorted_source_children(
@@ -3103,7 +2535,7 @@ fn symlink_source_file_entry(current: &Path, relative: String) -> Result<SourceF
         symlink_target: Some(target_text),
         chunk_index: None,
         chunk_count: None,
-        blake3: digest.to_hex().to_string(),
+        blake3: Blake3Hex::from_bytes(digest.as_bytes()),
     })
 }
 
@@ -3124,7 +2556,7 @@ fn regular_source_file_entries(
             is_executable(metadata),
             content,
             None,
-        )]);
+        )?]);
     }
     if !allow_large_file_chunks {
         return Err(RunError::Internal(format!(
@@ -3140,11 +2572,12 @@ fn regular_source_file_entry_from_content(
     executable: bool,
     content: Vec<u8>,
     chunk: Option<(u32, u32)>,
-) -> SourceFileEntry {
-    let size = u64::try_from(content.len()).expect("source chunk length fits in u64");
-    let digest = blake3::hash(&content).to_hex().to_string();
+) -> Result<SourceFileEntry, RunError> {
+    let size = u64::try_from(content.len())
+        .map_err(|_| RunError::Internal(format!("source file {path} length does not fit in u64")))?;
+    let digest = Blake3Hex::from_bytes(blake3::hash(&content).as_bytes());
     let (chunk_index, chunk_count) = chunk.map_or((None, None), |(index, count)| (Some(index), Some(count)));
-    SourceFileEntry {
+    Ok(SourceFileEntry {
         path,
         file_type: SourceFileType::Regular,
         executable,
@@ -3154,7 +2587,7 @@ fn regular_source_file_entry_from_content(
         chunk_index,
         chunk_count,
         blake3: digest,
-    }
+    })
 }
 
 fn source_file_chunk_sizes(size_bytes: u64, chunk_size_bytes_max: u64) -> Result<Vec<u64>, RunError> {
@@ -3199,7 +2632,9 @@ fn chunked_source_file_entries(
     for (chunk_index, chunk_size) in chunk_sizes.into_iter().enumerate() {
         let chunk_index = u32::try_from(chunk_index)
             .map_err(|_| RunError::Internal(format!("source file chunk index overflow for {}", current.display())))?;
-        let mut content = vec![0; usize::try_from(chunk_size).expect("bounded source chunk size fits in usize")];
+        let chunk_len = usize::try_from(chunk_size)
+            .map_err(|_| RunError::Internal(format!("source file chunk size overflow for {}", current.display())))?;
+        let mut content = vec![0; chunk_len];
         input
             .read_exact(&mut content)
             .map_err(|err| RunError::Internal(format!("reading source file chunk {}: {err}", current.display())))?;
@@ -3208,7 +2643,7 @@ fn chunked_source_file_entries(
             is_executable(metadata),
             content,
             Some((chunk_index, chunk_count)),
-        ));
+        )?);
     }
     let mut trailing = [0u8; 1];
     if input
@@ -3330,7 +2765,12 @@ fn validate_adapter_metadata(adapter: Option<&SourceAdapterMetadata>) -> Result<
 pub(crate) fn record_store_prefix(kind: &SourceRecordKind, store_prefix: &str) -> Option<String> {
     match kind {
         SourceRecordKind::ProviderManifest | SourceRecordKind::ToolchainSourceRoot => Some(store_prefix.to_string()),
-        _ => None,
+        SourceRecordKind::FixedUrl
+        | SourceRecordKind::LocalPath
+        | SourceRecordKind::VcsSnapshot
+        | SourceRecordKind::PackageMirror
+        | SourceRecordKind::BootstrapArchive
+        | SourceRecordKind::ProofInput => None,
     }
 }
 
@@ -3637,7 +3077,7 @@ fn validate_source_record_files(
     let mut total_bytes = 0u64;
     let mut case_folded_paths = BTreeMap::<String, String>::new();
     let mut previous_key: Option<(&str, Option<u32>)> = None;
-    let requires_case_sensitive_paths = matches!(record.kind, SourceRecordKind::BootstrapArchive);
+    let is_case_sensitive_paths = matches!(record.kind, SourceRecordKind::BootstrapArchive);
     for file in &record.files {
         validate_source_file_entry(file, payload_mode)?;
         let current_key = (file.path.as_str(), file.chunk_index);
@@ -3651,10 +3091,16 @@ fn validate_source_record_files(
         let case_key = file.path.to_lowercase();
         if let Some(first_path) = case_folded_paths.get(&case_key) {
             let is_exact_path = first_path == &file.path;
-            if !is_exact_path && !requires_case_sensitive_paths {
+            if !is_exact_path && !is_case_sensitive_paths {
                 return Err(RunError::Internal(format!("source record {} has a path case collision", record.identity)));
             }
         } else {
+            if case_folded_paths.len() >= MAX_SOURCE_FILES_PER_RECORD {
+                return Err(RunError::Internal(format!(
+                    "source record {} exceeds {MAX_SOURCE_FILES_PER_RECORD} distinct paths",
+                    record.identity
+                )));
+            }
             case_folded_paths.insert(case_key, file.path.clone());
         }
         total_bytes = total_bytes.checked_add(file.size).ok_or_else(|| {
@@ -3698,19 +3144,19 @@ fn validate_source_file_chunk_group(record: &SourceRecord, files: &[SourceFileEn
             record.identity
         )));
     }
-    let executable = files[0].executable;
+    let is_executable_file = files[0].executable;
     let mut logical_size_bytes = 0u64;
     for (expected_index, file) in files.iter().enumerate() {
         let expected_index = u32::try_from(expected_index).map_err(|_| {
             RunError::Internal(format!("source record {} chunk index overflow for {path}", record.identity))
         })?;
         let is_final_chunk = expected_index.checked_add(1) == Some(chunk_count);
-        let invalid_chunk_size = file.size == 0 || (!is_final_chunk && file.size != MAX_SOURCE_FILE_BYTES);
+        let has_invalid_chunk_size = file.size == 0 || (!is_final_chunk && file.size != MAX_SOURCE_FILE_BYTES);
         if file.file_type != SourceFileType::Regular
             || file.chunk_index != Some(expected_index)
             || file.chunk_count != Some(chunk_count)
-            || file.executable != executable
-            || invalid_chunk_size
+            || file.executable != is_executable_file
+            || has_invalid_chunk_size
         {
             return Err(RunError::Internal(format!(
                 "source record {} has a non-canonical chunk sequence for {path}",
@@ -3753,10 +3199,6 @@ fn validate_no_symlink_descendants(record: &SourceRecord) -> Result<(), RunError
 
 fn validate_source_file_entry(file: &SourceFileEntry, payload_mode: ManifestPayloadValidation) -> Result<(), RunError> {
     validate_source_entry_path(&file.path)?;
-    validate_blake3_hex(Blake3HexValidation {
-        value: &file.blake3,
-        label: "source file digest",
-    })?;
     match file.file_type {
         SourceFileType::Regular => validate_regular_file_entry(file, payload_mode),
         SourceFileType::Symlink => validate_symlink_file_entry(file),
@@ -3792,7 +3234,7 @@ fn validate_regular_file_entry(
     if content_len != file.size {
         return Err(RunError::Internal(format!("regular source file {} size mismatch", file.path)));
     }
-    let expected = blake3::hash(&content).to_hex().to_string();
+    let expected = Blake3Hex::from_bytes(blake3::hash(&content).as_bytes());
     if expected != file.blake3 {
         return Err(RunError::Internal(format!("regular source file {} digest mismatch", file.path)));
     }
@@ -3829,7 +3271,8 @@ fn validate_symlink_file_entry(file: &SourceFileEntry) -> Result<(), RunError> {
         .as_ref()
         .ok_or_else(|| RunError::Internal(format!("symlink source file {} is missing target", file.path)))?;
     validate_symlink_target_text(target)?;
-    let expected = blake3::hash(format!("symlink\0{}\0{target}", file.path).as_bytes()).to_hex().to_string();
+    let expected =
+        Blake3Hex::from_bytes(blake3::hash(format!("symlink\0{}\0{target}", file.path).as_bytes()).as_bytes());
     if expected != file.blake3 {
         return Err(RunError::Internal(format!("symlink source file {} digest mismatch", file.path)));
     }
@@ -3888,6 +3331,39 @@ fn classify_source_state(
     SourceReadiness::Ready
 }
 
+enum PreflightStoreRootCheck {
+    Ready,
+    Missing,
+    Untrusted,
+}
+
+fn check_preflight_store_root_record(
+    expected: &SourceRecord,
+    stored_record: &SourceRecord,
+    state_dir: &Path,
+    store_prefix: &str,
+    trust: Option<&SourceStoreTrust<'_>>,
+) -> PreflightStoreRootCheck {
+    if expected.kind != SourceRecordKind::ToolchainSourceRoot
+        || expected.metadata.get(RECORD_METADATA_SOURCE_KIND_KEY).map(String::as_str) != Some("pre-existing-store-path")
+    {
+        return PreflightStoreRootCheck::Ready;
+    }
+    if let Some(attestation) = &stored_record.store_path_attestation {
+        let Some(trust) = trust else {
+            return PreflightStoreRootCheck::Untrusted;
+        };
+        match verify_signed_store_root(&attestation.logical_store_path, state_dir, store_prefix, trust) {
+            Ok(observed) if observed == *attestation => PreflightStoreRootCheck::Ready,
+            _ => PreflightStoreRootCheck::Untrusted,
+        }
+    } else if stored_record.files.is_empty() {
+        PreflightStoreRootCheck::Missing
+    } else {
+        PreflightStoreRootCheck::Ready
+    }
+}
+
 fn classify_offline_preflight(
     manifest: &SourceBundleManifest,
     available_sources: &[SourceRecord],
@@ -3923,29 +3399,14 @@ fn classify_offline_preflight(
             stale_source_ids.push(expected.identity.clone());
             continue;
         }
-        if expected.kind == SourceRecordKind::ToolchainSourceRoot
-            && expected.metadata.get(RECORD_METADATA_SOURCE_KIND_KEY).map(String::as_str)
-                == Some("pre-existing-store-path")
-        {
-            if let Some(attestation) = &stored_record.store_path_attestation {
-                let Some(trust) = trust else {
-                    untrusted_source_ids.push(expected.identity.clone());
-                    continue;
-                };
-                match verify_signed_store_root(
-                    &attestation.logical_store_path,
-                    state_dir,
-                    &manifest.store_prefix,
-                    trust,
-                ) {
-                    Ok(observed) if observed == *attestation => {}
-                    _ => {
-                        untrusted_source_ids.push(expected.identity.clone());
-                        continue;
-                    }
-                }
-            } else if stored_record.files.is_empty() {
+        match check_preflight_store_root_record(expected, stored_record, state_dir, &manifest.store_prefix, trust) {
+            PreflightStoreRootCheck::Ready => {}
+            PreflightStoreRootCheck::Missing => {
                 missing_source_ids.push(expected.identity.clone());
+                continue;
+            }
+            PreflightStoreRootCheck::Untrusted => {
+                untrusted_source_ids.push(expected.identity.clone());
                 continue;
             }
         }
