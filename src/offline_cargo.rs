@@ -5,7 +5,6 @@ use serde::Serialize;
 
 pub const OFFLINE_CARGO_EVIDENCE_SCHEMA_V1: &str = "mantle-offline-cargo-build-evidence-v1";
 pub const OFFLINE_CARGO_EVIDENCE_SCHEMA_V2: &str = "mantle-offline-cargo-build-evidence-v2";
-pub const OFFLINE_CARGO_EVIDENCE_SCHEMA: &str = OFFLINE_CARGO_EVIDENCE_SCHEMA_V2;
 pub const OFFLINE_CARGO_EVIDENCE_VERSION_V1: u32 = 1;
 pub const OFFLINE_CARGO_EVIDENCE_VERSION_V2: u32 = 2;
 pub const OFFLINE_CARGO_EVIDENCE_KIND_LEGACY: &str = "legacy-path-evidence";
@@ -37,6 +36,7 @@ const OFFLINE_CARGO_NON_CLAIMS: [&str; 5] = [
     "not-bootstrap-correctness",
 ];
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustOfflineCargoPackageRequest {
     pub package_name: String,
@@ -57,6 +57,7 @@ pub struct RustOfflineCargoSource {
     pub expected_digest_blake3: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustOfflineCargoPlan {
     pub ready: bool,
@@ -71,11 +72,7 @@ pub struct RustOfflineCargoPlan {
     pub blockers: Vec<RustOfflineCargoBlocker>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RustOfflineCargoBlocker {
-    pub class: String,
-    pub message: String,
-}
+pub type RustOfflineCargoBlocker = crate::cargo_import::CargoImportBlocker;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct OfflineCargoEvidenceV1File {
@@ -151,10 +148,12 @@ pub struct OfflineCargoEvidenceOutput {
     pub path: String,
 }
 
+#[cfg(test)]
 pub fn offline_cargo_non_claims() -> Vec<String> {
     OFFLINE_CARGO_NON_CLAIMS.iter().map(|claim| (*claim).to_string()).collect()
 }
 
+#[cfg(test)]
 pub fn plan_offline_cargo_package(request: RustOfflineCargoPackageRequest) -> RustOfflineCargoPlan {
     debug_assert!(!OFFLINE_CARGO_EVIDENCE_CLASS.is_empty());
     debug_assert!(!OFFLINE_CARGO_PROJECT_BUILD_STATUS.is_empty());
@@ -504,11 +503,7 @@ fn validate_non_claims(non_claims: &[String], blockers: &mut Vec<RustOfflineCarg
     }
 }
 
-struct ValidationField<'a> {
-    label: &'a str,
-    value: &'a str,
-    blocker_class: &'a str,
-}
+use crate::cargo_import::NameValidation as ValidationField;
 
 fn validate_name(field: ValidationField<'_>, blockers: &mut Vec<RustOfflineCargoBlocker>) {
     if is_valid_derivation_name(field.value) {
@@ -560,14 +555,14 @@ fn validate_lockfile_digest(
         ));
         return;
     };
-    if !is_blake3_hex(digest) {
+    if !crate::is_lower_hex_64(digest) {
         blockers.push(blocker("invalid-lockfile-digest", "Cargo.lock digest must be lowercase BLAKE3 hex"));
         return;
     }
     let Some(expected) = expected_digest else {
         return;
     };
-    if !is_blake3_hex(expected) {
+    if !crate::is_lower_hex_64(expected) {
         blockers.push(blocker(
             "invalid-expected-lockfile-digest",
             "expected Cargo.lock digest must be lowercase BLAKE3 hex",
@@ -580,6 +575,7 @@ fn validate_lockfile_digest(
     blockers.push(blocker("stale-lockfile-digest", "Cargo.lock digest differs from the recorded project expectation"));
 }
 
+#[cfg(test)]
 fn validate_network_policy(allow_network: bool, blockers: &mut Vec<RustOfflineCargoBlocker>) {
     if !allow_network {
         return;
@@ -590,6 +586,7 @@ fn validate_network_policy(allow_network: bool, blockers: &mut Vec<RustOfflineCa
     ));
 }
 
+#[cfg(test)]
 fn validate_source_closure(sources: &[RustOfflineCargoSource], blockers: &mut Vec<RustOfflineCargoBlocker>) {
     debug_assert!(MAX_SOURCE_CLOSURE_ENTRIES >= REQUIRED_SOURCE_ROLES.len());
     debug_assert!(MAX_SOURCE_CLOSURE_ENTRIES >= REQUIRED_DIGEST_SOURCE_ROLES.len());
@@ -648,7 +645,7 @@ fn validate_source_digest(source: &RustOfflineCargoSource, blockers: &mut Vec<Ru
     let Some(digest) = source.digest_blake3.as_deref() else {
         return;
     };
-    if !is_blake3_hex(digest) {
+    if !crate::is_lower_hex_64(digest) {
         blockers.push(blocker(
             "invalid-source-digest",
             format!("source `{}` digest must be lowercase BLAKE3 hex", source.name),
@@ -658,7 +655,7 @@ fn validate_source_digest(source: &RustOfflineCargoSource, blockers: &mut Vec<Ru
     let Some(expected) = source.expected_digest_blake3.as_deref() else {
         return;
     };
-    if !is_blake3_hex(expected) {
+    if !crate::is_lower_hex_64(expected) {
         blockers.push(blocker(
             "invalid-expected-source-digest",
             format!("source `{}` expected digest must be lowercase BLAKE3 hex", source.name),
@@ -681,10 +678,6 @@ fn is_valid_derivation_name(value: &str) -> bool {
     value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-'))
-}
-
-pub fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn blocker(class: &str, message: impl AsRef<str>) -> RustOfflineCargoBlocker {

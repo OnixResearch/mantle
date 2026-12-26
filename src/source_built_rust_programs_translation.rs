@@ -104,11 +104,7 @@ pub(crate) struct TranslationInvocation {
     /// Authored continuation ceiling; exhaustion is an explicit proof failure.
     pub proc_macro_slots: usize,
 }
-pub(crate) struct Fragment {
-    pub steps: Vec<RecipeStep>,
-    pub files: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, ArtifactRef>,
-}
+pub(crate) use super::patches::Fragment;
 fn error(s: impl Into<String>) -> RunError {
     RunError::Build(format!("mrustc translation authoring: {}", s.into()))
 }

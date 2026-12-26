@@ -36,11 +36,7 @@ pub(crate) const HELPER_PATH: &str = "mantle-source-authoring/rust-minicargo.c";
 pub(crate) const HELPER_SOURCE: &str = include_str!("source_built_rust_programs_minicargo_helper.c");
 pub(crate) const STD_PROCESS_DESCRIPTOR_PATH: &str = "mantle-source-authoring/rust-minicargo-std-process.patch";
 pub(crate) const STD_PROCESS_MODULE_PATH: &str = "mantle-source-authoring/rust-minicargo-std-process.rs";
-pub(crate) struct Fragment {
-    pub steps: Vec<RecipeStep>,
-    pub files: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, ArtifactRef>,
-}
+pub(crate) use super::patches::Fragment;
 fn error(s: impl Into<String>) -> RunError {
     RunError::Build(format!("original minicargo author: {}", s.into()))
 }

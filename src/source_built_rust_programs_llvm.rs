@@ -26,11 +26,7 @@ const STAGE: &str = "full-source-rust-provider";
 const HELPER_PATH: &str = "mantle-source-authoring/rust-llvm-products.c";
 const CONTROLLER_PATH: &str = "mantle-source-authoring/rust-llvm-controller.c";
 const COMMAND_LOG_BYTES_MAX: u64 = 64 * 1024 * 1024;
-pub(crate) struct Fragment {
-    pub steps: Vec<RecipeStep>,
-    pub files: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, ArtifactRef>,
-}
+pub(crate) use super::patches::Fragment;
 fn error(s: impl Into<String>) -> RunError {
     RunError::Build(format!("original LLVM source authoring: {}", s.into()))
 }

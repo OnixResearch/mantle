@@ -69,11 +69,7 @@ pub(super) struct CompileProgramRequest<'a> {
     pub(super) generated: &'a BTreeMap<String, ArtifactRef>,
 }
 
-pub(crate) struct Fragment {
-    pub steps: Vec<RecipeStep>,
-    pub files: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, ArtifactRef>,
-}
+pub(crate) use super::patches::Fragment;
 pub(super) fn error(message: impl Into<String>) -> RunError {
     RunError::Build(format!("Rust successor source authoring: {}", message.into()))
 }

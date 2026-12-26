@@ -283,9 +283,7 @@ impl From<FlakeDevShellBridgeError> for RunError {
 /// Deserialize `crunch_shell::ShellSidecar` through `ShellSidecar::from_json` so version and
 /// environment bounds enforced by `crunch-shell-core` apply identically on load.
 fn deserialize_shell_sidecar<'de, D>(deserializer: D) -> Result<ShellSidecar, D::Error>
-where
-    D: Deserializer<'de>,
-{
+where D: Deserializer<'de> {
     #[derive(Serialize, Deserialize)]
     struct RawSidecar {
         version: u32,
@@ -396,10 +394,6 @@ fn validate_flake_ref(flake_ref: &str) -> Result<(), FlakeDevShellBridgeError> {
         });
     }
     Ok(())
-}
-
-fn validate_blake3_hex(digest: &str) -> bool {
-    digest.len() == BLAKE3_HEX_LEN && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_transient_builder_var(key: &str) -> bool {
@@ -1089,7 +1083,8 @@ pub(crate) fn parse_nix_shell_env_script(
             continue;
         }
 
-        // Check for bash function definition (`name () { ... }`, `name ()\n{\n...\n}`, or `function name { ... }`).
+        // Check for bash function definition (`name () { ... }`, `name ()\n{\n...\n}`, or `function name {
+        // ... }`).
         if let Some((fn_name, body, next_idx)) = try_parse_shell_function(script, idx) {
             scan_nix_store_paths(&body, &mut store_paths)?;
             if fn_name == "enterShell" && !body.trim().is_empty() {
@@ -1352,7 +1347,12 @@ fn consume_shell_statement_prefix(script: &str, start: usize) -> (ShellStmtKind,
                 }
                 pos = skip_horizontal_ws(script, after_flag);
             }
-            (ShellStmtKind::ExportDecl { is_export_keyword: true }, pos)
+            (
+                ShellStmtKind::ExportDecl {
+                    is_export_keyword: true,
+                },
+                pos,
+            )
         }
         "declare" | "typeset" => {
             pos = skip_horizontal_ws(script, pos);
@@ -1371,7 +1371,12 @@ fn consume_shell_statement_prefix(script: &str, start: usize) -> (ShellStmtKind,
                 pos = skip_horizontal_ws(script, after_flag);
             }
             if is_exported {
-                (ShellStmtKind::ExportDecl { is_export_keyword: false }, pos)
+                (
+                    ShellStmtKind::ExportDecl {
+                        is_export_keyword: false,
+                    },
+                    pos,
+                )
             } else {
                 (ShellStmtKind::Bare, pos)
             }
@@ -1912,7 +1917,8 @@ fn skip_to_statement_end(script: &str, mut pos: usize) -> usize {
     pos
 }
 
-/// Capture a flake `devShell` live by invoking `nix print-dev-env --json <flake_ref>#devShells.<system>.<name>`.
+/// Capture a flake `devShell` live by invoking `nix print-dev-env --json
+/// <flake_ref>#devShells.<system>.<name>`.
 ///
 /// On a zero-Nix host where `nix` is absent, fails cleanly with an actionable error pointing to
 /// `--from-nix-dev-env` or `.mantle/devshell-lock/<name>.json`.
@@ -2007,7 +2013,7 @@ fn validate_lock(lock: &FlakeDevShellLock) -> Result<(), FlakeDevShellBridgeErro
         )));
     }
     if let Some(ref digest) = lock.flake_lock_blake3
-        && !validate_blake3_hex(digest)
+        && !crate::is_lower_hex_64(digest)
     {
         return Err(FlakeDevShellBridgeError::InvalidLockFile(format!(
             "flake_lock_blake3 '{digest}' is not a valid 64-char lowercase hex BLAKE3 digest"
@@ -2367,29 +2373,23 @@ mod tests {
         assert!(!lock.sidecar.env.contains_key("propagatedBuildInputs"));
 
         // PATH split, deduplicated preserving order, empty segments dropped.
-        assert_eq!(
-            lock.sidecar.path_entries,
-            vec![
-                PathBuf::from(format!("{RUSTC_STORE}/bin")),
-                PathBuf::from(format!("{CARGO_STORE}/bin")),
-            ]
-        );
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{RUSTC_STORE}/bin")),
+            PathBuf::from(format!("{CARGO_STORE}/bin")),
+        ]);
 
         assert_eq!(lock.sidecar.hook.as_deref(), Some("export MANTLE_ACTIVE=1\nprintf 'ready %s\\n' \"%{literal}\""));
 
         // Store paths deduplicated, sorted, roots only, excluding .drv, dummy out, and `_` noise.
-        assert_eq!(
-            lock.store_paths,
-            vec![
-                RUSTC_STORE.to_string(),
-                CARGO_STORE.to_string(),
-                OPENSSL_STORE.to_string(),
-                PKGCFG_STORE.to_string(),
-                CACERT_STORE.to_string(),
-                GLIBC_STORE.to_string(),
-                ZLIB_STORE.to_string(),
-            ]
-        );
+        assert_eq!(lock.store_paths, vec![
+            RUSTC_STORE.to_string(),
+            CARGO_STORE.to_string(),
+            OPENSSL_STORE.to_string(),
+            PKGCFG_STORE.to_string(),
+            CACERT_STORE.to_string(),
+            GLIBC_STORE.to_string(),
+            ZLIB_STORE.to_string(),
+        ]);
     }
 
     #[test]
@@ -2453,15 +2453,12 @@ mod tests {
         assert_eq!(lock.sidecar.hook.as_deref(), Some("echo entering foreign shell"));
 
         // `/path-not-set` filtered; `<input>/bin` entries synthesized deterministically.
-        assert_eq!(
-            lock.sidecar.path_entries,
-            vec![
-                PathBuf::from(format!("{RUSTC_STORE}/bin")),
-                PathBuf::from(format!("{PKGCFG_STORE}/bin")),
-                PathBuf::from(format!("{OPENSSL_STORE}/bin")),
-                PathBuf::from(format!("{ZLIB_STORE}/bin")),
-            ]
-        );
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{RUSTC_STORE}/bin")),
+            PathBuf::from(format!("{PKGCFG_STORE}/bin")),
+            PathBuf::from(format!("{OPENSSL_STORE}/bin")),
+            PathBuf::from(format!("{ZLIB_STORE}/bin")),
+        ]);
 
         // Includes root builder, inputSrcs, build inputs, and non-root derivation outputs; excludes
         // .drv paths and root dummy `out`.
@@ -2853,7 +2850,10 @@ mod tests {
 
         assert!(is_nix_sandbox_internal_var("SSL_CERT_FILE", "/no-cert-file.crt"));
         assert!(is_nix_sandbox_internal_var("NIX_SSL_CERT_FILE", "/no-cert-file.crt"));
-        assert!(!is_nix_sandbox_internal_var("SSL_CERT_FILE", &format!("{CACERT_STORE}/etc/ssl/certs/ca-bundle.crt")));
+        assert!(!is_nix_sandbox_internal_var(
+            "SSL_CERT_FILE",
+            &format!("{CACERT_STORE}/etc/ssl/certs/ca-bundle.crt")
+        ));
 
         for kept in [
             "CC",
@@ -2980,20 +2980,18 @@ eval "${{shellHook:-}}"
         }
 
         // `/build` and empty segments stripped from PATH, store bin entries preserved.
-        assert_eq!(
-            lock.sidecar.path_entries,
-            vec![
-                PathBuf::from(format!("{RUSTC_STORE}/bin")),
-                PathBuf::from(format!("{CARGO_STORE}/bin")),
-            ]
-        );
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{RUSTC_STORE}/bin")),
+            PathBuf::from(format!("{CARGO_STORE}/bin")),
+        ]);
 
         assert_eq!(
             lock.sidecar.hook.as_deref(),
             Some(format!("export LD_LIBRARY_PATH=\"{ZLIB_STORE}/lib\"\necho \"hook active\"\n").as_str())
         );
 
-        // All store paths (including from nativeBuildInputs, pkgsHostTarget, builder) collected; dummy `out` excluded.
+        // All store paths (including from nativeBuildInputs, pkgsHostTarget, builder) collected; dummy
+        // `out` excluded.
         for expected_store in [
             RUSTC_STORE,
             CARGO_STORE,
@@ -3004,10 +3002,7 @@ eval "${{shellHook:-}}"
             COREUTILS_STORE,
             CACERT_STORE,
         ] {
-            assert!(
-                lock.store_paths.contains(&expected_store.to_string()),
-                "missing store path {expected_store}"
-            );
+            assert!(lock.store_paths.contains(&expected_store.to_string()), "missing store path {expected_store}");
         }
         assert!(!lock.store_paths.contains(&DUMMY_OUT_STORE.to_string()));
     }
@@ -3037,10 +3032,7 @@ eval "${{shellHook:-}}"
         );
         assert!(!lock.sidecar.path_entries.is_empty(), "expected non-empty PATH entries");
         assert!(
-            lock.sidecar
-                .path_entries
-                .iter()
-                .all(|p| !p.to_string_lossy().starts_with("/build")),
+            lock.sidecar.path_entries.iter().all(|p| !p.to_string_lossy().starts_with("/build")),
             "PATH must not contain /build entries"
         );
         assert!(

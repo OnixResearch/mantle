@@ -76,9 +76,6 @@ const MAX_COMPONENT_BYTES: usize = 255;
 /// Maximum number of manifest entries accepted.
 const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
 
-/// Canonical length of a lowercase hex BLAKE3 digest.
-const BLAKE3_HEX_LEN: usize = 64;
-
 /// One file exposed by [`BaoRangeManifest`], backed by a live Iroh `BlobTicket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaoRangeFileEntry {
@@ -130,10 +127,6 @@ struct AtomicBaoMetrics {
 
 fn os_err(code: libc::c_int) -> io::Error {
     io::Error::from_raw_os_error(code)
-}
-
-fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
@@ -249,7 +242,7 @@ impl BaoRangeFuseFs {
             if !seen.insert(entry.rel_path.as_str()) {
                 return Err(RunError::Build(format!("duplicate manifest rel_path '{}'", entry.rel_path)));
             }
-            if !is_canonical_blake3_hex(&entry.blake3_hex) {
+            if !crate::is_lower_hex_64(&entry.blake3_hex) {
                 return Err(RunError::Build(format!(
                     "entry '{}' has non-canonical blake3 digest '{}'",
                     entry.rel_path, entry.blake3_hex

@@ -34,11 +34,7 @@ const GCC_TARGET: &str = "x86_64-unknown-linux-musl";
 const BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 const MAKE_BYTES_MAX: u64 = 1024 * 1024;
 
-pub(crate) struct Fragment {
-    pub steps: Vec<RecipeStep>,
-    pub files: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, ArtifactRef>,
-}
+pub(crate) use super::patches::Fragment;
 
 fn error(message: impl Into<String>) -> RunError {
     RunError::Build(format!("mrustc source authoring: {}", message.into()))

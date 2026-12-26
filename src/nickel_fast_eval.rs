@@ -245,7 +245,7 @@ pub fn default_nickel_eval_cache_dir() -> PathBuf {
 
 /// Compute the deterministic 64-hex BLAKE3 Aspen fleet eval cache key from a local closure key.
 pub fn compute_fleet_eval_key(cache_key: &str) -> String {
-    assert!(is_valid_blake3_hex(cache_key), "cache_key must be 64-char lowercase BLAKE3 hex");
+    assert!(crate::is_lower_hex_64(cache_key), "cache_key must be 64-char lowercase BLAKE3 hex");
     let mut hasher = blake3::Hasher::new();
     hasher.update(NICKEL_EVAL_FLEET_SCHEMA.as_bytes());
     hasher.update(&[0]);
@@ -449,7 +449,7 @@ fn normalize_fields_list(fields: &[String]) -> Result<Vec<String>, RunError> {
 }
 
 fn derive_attr_cache_key(base_closure_key: &str, segments: &[String]) -> String {
-    assert!(is_valid_blake3_hex(base_closure_key), "base closure key must be 64-char BLAKE3 hex");
+    assert!(crate::is_lower_hex_64(base_closure_key), "base closure key must be 64-char BLAKE3 hex");
     assert!(!segments.is_empty(), "attribute path segments must not be empty");
     let mut hasher = blake3::Hasher::new();
     hasher.update(ATTR_KEY_DOMAIN);
@@ -822,7 +822,7 @@ fn try_fetch_fleet_eval(session: &RankedCasSession, fleet_key: &str, expected_ca
     if manifest.schema != NICKEL_EVAL_FLEET_SCHEMA
         || manifest.fleet_key != fleet_key
         || manifest.cache_key != expected_cache_key
-        || !is_valid_blake3_hex(&manifest.json_blake3)
+        || !crate::is_lower_hex_64(&manifest.json_blake3)
     {
         return None;
     }
@@ -887,7 +887,7 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 fn read_disk_cache_envelope(dir: &Path, expected_cache_key: &str) -> Option<String> {
-    if !is_valid_blake3_hex(expected_cache_key) {
+    if !crate::is_lower_hex_64(expected_cache_key) {
         return None;
     }
     let path = dir.join(format!("{expected_cache_key}.json"));
@@ -896,7 +896,7 @@ fn read_disk_cache_envelope(dir: &Path, expected_cache_key: &str) -> Option<Stri
     if entry.schema_version != EVAL_CACHE_SCHEMA_VERSION
         || entry.nickel_version != EMBEDDED_NICKEL_VERSION
         || entry.cache_key != expected_cache_key
-        || !is_valid_blake3_hex(&entry.json_blake3)
+        || !crate::is_lower_hex_64(&entry.json_blake3)
     {
         return None;
     }
@@ -908,7 +908,7 @@ fn read_disk_cache_envelope(dir: &Path, expected_cache_key: &str) -> Option<Stri
 }
 
 fn write_disk_cache_envelope(dir: &Path, cache_key: &str, json: &str) -> std::io::Result<()> {
-    assert!(is_valid_blake3_hex(cache_key), "disk cache key must be 64-char BLAKE3 hex");
+    assert!(crate::is_lower_hex_64(cache_key), "disk cache key must be 64-char BLAKE3 hex");
     std::fs::create_dir_all(dir)?;
     let envelope = DiskCacheEnvelope {
         schema_version: EVAL_CACHE_SCHEMA_VERSION.to_string(),
@@ -938,10 +938,6 @@ fn write_disk_cache_envelope(dir: &Path, cache_key: &str, json: &str) -> std::io
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_outcome
-}
-
-fn is_valid_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]

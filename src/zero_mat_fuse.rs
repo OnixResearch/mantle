@@ -72,9 +72,6 @@ const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
 /// Maximum size of a single faulted file (4 GiB), bounding in-memory caching.
 const MAX_FAULT_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Canonical length of a lowercase hex BLAKE3 digest.
-const BLAKE3_HEX_LEN: usize = 64;
-
 /// One file of a virtual build output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualOutputEntry {
@@ -110,10 +107,6 @@ pub trait BaoSliceFetcher: Send + Sync {
 
 fn blake3_hex_of(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn verify_entry_bytes(entry: &VirtualOutputEntry, bytes: &[u8]) -> Result<(), RunError> {
@@ -247,7 +240,7 @@ impl IrohTicketBaoFetcher {
     }
 
     fn cache_path(&self, entry: &VirtualOutputEntry) -> Result<PathBuf, RunError> {
-        if !is_canonical_blake3_hex(&entry.blake3_hex) {
+        if !crate::is_lower_hex_64(&entry.blake3_hex) {
             return Err(RunError::Build(format!("entry '{}' has non-canonical blake3 digest", entry.rel_path)));
         }
         Ok(self.cache_dir.join(format!("{}.blob", entry.blake3_hex)))
@@ -424,7 +417,7 @@ impl ZeroMatFuseFs {
             if !seen.insert(entry.rel_path.as_str()) {
                 return Err(RunError::Build(format!("duplicate manifest rel_path '{}'", entry.rel_path)));
             }
-            if !is_canonical_blake3_hex(&entry.blake3_hex) {
+            if !crate::is_lower_hex_64(&entry.blake3_hex) {
                 return Err(RunError::Build(format!(
                     "entry '{}' has non-canonical blake3 digest '{}'",
                     entry.rel_path, entry.blake3_hex
