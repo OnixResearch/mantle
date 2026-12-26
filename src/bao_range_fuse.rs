@@ -40,12 +40,15 @@ use fuse_backend_rs::api::filesystem::FsOptions;
 use fuse_backend_rs::api::filesystem::ZeroCopyWriter;
 use fuse_backend_rs::transport::FuseSession;
 use mantle_iroh_mesh::BAO_CHUNK_GROUP_BYTES;
+use mantle_iroh_mesh::Blake3Hex as ContractBlake3Hex;
 use mantle_iroh_mesh::DEFAULT_RANGE_FETCH_TIMEOUT;
+use mantle_iroh_mesh::VerifiedBaoRangePage;
 use mantle_iroh_mesh::bao_range_stream::BlobTicket;
 use mantle_iroh_mesh::bao_range_stream::Endpoint;
 use mantle_iroh_mesh::bind_range_client_endpoint;
-use mantle_iroh_mesh::fetch_bao_verified_byte_range_with_endpoint_timeout;
+use mantle_iroh_mesh::fetch_verified_bao_page_with_endpoint;
 use mantle_iroh_mesh::parse_raw_blob_ticket;
+use mantle_iroh_mesh::plan_elf_prefetch_ranges;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -74,6 +77,9 @@ const MAX_COMPONENT_BYTES: usize = 255;
 
 /// Maximum number of manifest entries accepted.
 const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
+
+/// Maximum number of 16 KiB Bao chunk groups prefetched per ELF64 file on initial header fault.
+const MAX_FUSE_ELF_PREFETCH_GROUPS: usize = 4;
 
 /// One file exposed by [`BaoRangeManifest`], backed by a live Iroh `BlobTicket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +115,8 @@ pub struct BaoRangeFuseMetrics {
     /// Number of 16 KiB chunk group reads served from the in-memory `(ino, chunk_group_index)`
     /// cache.
     pub chunk_cache_hits: u64,
+    /// Number of 16 KiB Bao chunk groups verified and prefetched via ELF64 lookahead planning.
+    pub elf_prefetch_chunks: u64,
     /// Exact Bao-verified bytes transferred over QUIC across all chunk faults (payload + proofs).
     pub bao_bytes_transferred: u64,
     /// Sum of `size_bytes` across all files exposed by the manifest.
@@ -121,6 +129,7 @@ pub struct BaoRangeFuseMetrics {
 struct AtomicBaoMetrics {
     chunk_faults: AtomicU64,
     chunk_cache_hits: AtomicU64,
+    elf_prefetch_chunks: AtomicU64,
     bao_bytes_transferred: AtomicU64,
 }
 
@@ -204,6 +213,7 @@ enum NodeKind {
     File {
         entry: BaoRangeFileEntry,
         ticket: BlobTicket,
+        root_digest: ContractBlake3Hex,
     },
 }
 
@@ -213,6 +223,7 @@ type ChunkCacheMap = BTreeMap<(u64, u64), Arc<Vec<u8>>>;
 pub struct BaoRangeFuseFs {
     nodes: Vec<NodeKind>,
     chunk_cache: Mutex<ChunkCacheMap>,
+    elf_prefetched: Mutex<BTreeSet<u64>>,
     endpoint: Endpoint,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     fetch_timeout: Duration,
@@ -277,8 +288,10 @@ impl BaoRangeFuseFs {
             }
             let ticket = parse_raw_blob_ticket(&entry.blob_ticket)
                 .map_err(|err| RunError::Build(format!("entry '{}' has invalid blob_ticket: {err}", entry.rel_path)))?;
+            let root_digest = ContractBlake3Hex::parse(entry.blake3_hex.as_str())
+                .map_err(|err| RunError::Build(format!("entry '{}' has invalid blake3_hex: {err}", entry.rel_path)))?;
             let ticket_hash_hex = ticket.hash().to_hex().to_string();
-            if ticket_hash_hex != entry.blake3_hex.as_str() {
+            if ticket_hash_hex != root_digest.as_str() {
                 return Err(RunError::Build(format!(
                     "entry '{}' blob_ticket hash '{ticket_hash_hex}' does not match manifest blake3_hex '{}'",
                     entry.rel_path, entry.blake3_hex
@@ -330,6 +343,7 @@ impl BaoRangeFuseFs {
             nodes.push(NodeKind::File {
                 entry: entry.clone(),
                 ticket,
+                root_digest,
             });
             files_exposed = files_exposed.saturating_add(1);
             total_virtual_bytes = total_virtual_bytes.saturating_add(entry.size_bytes);
@@ -357,6 +371,7 @@ impl BaoRangeFuseFs {
         Ok(Self {
             nodes,
             chunk_cache: Mutex::new(BTreeMap::new()),
+            elf_prefetched: Mutex::new(BTreeSet::new()),
             endpoint,
             runtime: Mutex::new(Some(runtime)),
             fetch_timeout,
@@ -371,6 +386,7 @@ impl BaoRangeFuseFs {
     pub fn metrics(&self) -> BaoRangeFuseMetrics {
         let chunk_faults = self.metrics.chunk_faults.load(Ordering::SeqCst);
         let chunk_cache_hits = self.metrics.chunk_cache_hits.load(Ordering::SeqCst);
+        let elf_prefetch_chunks = self.metrics.elf_prefetch_chunks.load(Ordering::SeqCst);
         let bao_bytes_transferred = self.metrics.bao_bytes_transferred.load(Ordering::SeqCst);
         let bytes_saved_pct = if self.total_virtual_bytes == 0 {
             0.0
@@ -382,6 +398,7 @@ impl BaoRangeFuseFs {
             files_exposed: self.files_exposed,
             chunk_faults,
             chunk_cache_hits,
+            elf_prefetch_chunks,
             bao_bytes_transferred,
             total_virtual_bytes: self.total_virtual_bytes,
             bytes_saved_pct,
@@ -446,13 +463,117 @@ impl BaoRangeFuseFs {
         }
     }
 
+    fn validate_verified_page(
+        entry: &BaoRangeFileEntry,
+        chunk_group_index: u64,
+        expected_len: usize,
+        page: VerifiedBaoRangePage,
+    ) -> io::Result<(Vec<u8>, u64)> {
+        if page.total_blob_bytes() != entry.size_bytes
+            || page.bytes().len() != expected_len
+            || page.chunk_group_index() != chunk_group_index
+        {
+            tracing::error!(
+                path = %entry.rel_path,
+                expected_total = entry.size_bytes,
+                actual_total = page.total_blob_bytes(),
+                expected_len,
+                actual_len = page.bytes().len(),
+                expected_group = chunk_group_index,
+                actual_group = page.chunk_group_index(),
+                "VerifiedBaoRangePage geometry mismatch (fail-closed)"
+            );
+            return Err(os_err(libc::EIO));
+        }
+        let proof_bytes = page.proof_bytes_verified();
+        Ok((page.into_bytes(), proof_bytes))
+    }
+
+    fn prefetch_elf_segments_for_header(
+        &self,
+        ino: u64,
+        entry: &BaoRangeFileEntry,
+        ticket: &BlobTicket,
+        root_digest: &ContractBlake3Hex,
+        header_bytes: &[u8],
+        handle: &tokio::runtime::Handle,
+    ) {
+        let windows = plan_elf_prefetch_ranges(header_bytes, entry.size_bytes);
+        if windows.is_empty() {
+            return;
+        }
+        {
+            let mut prefetched = self.elf_prefetched.lock().unwrap_or_else(PoisonError::into_inner);
+            if !prefetched.insert(ino) {
+                return;
+            }
+        }
+
+        let mut target_groups: Vec<u64> = Vec::new();
+        {
+            let cache = self.chunk_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            for (win_offset, win_len) in windows {
+                if win_len == 0 || target_groups.len() >= MAX_FUSE_ELF_PREFETCH_GROUPS {
+                    break;
+                }
+                let first_group = win_offset / BAO_CHUNK_GROUP_BYTES;
+                let last_group = win_offset.saturating_add(win_len - 1) / BAO_CHUNK_GROUP_BYTES;
+                for group_idx in first_group..=last_group {
+                    if target_groups.len() >= MAX_FUSE_ELF_PREFETCH_GROUPS {
+                        break;
+                    }
+                    if group_idx == 0 || cache.contains_key(&(ino, group_idx)) || target_groups.contains(&group_idx) {
+                        continue;
+                    }
+                    target_groups.push(group_idx);
+                }
+            }
+        }
+
+        for group_idx in target_groups {
+            let Some(group_start) = group_idx.checked_mul(BAO_CHUNK_GROUP_BYTES) else {
+                continue;
+            };
+            if group_start >= entry.size_bytes {
+                continue;
+            }
+            let Ok(expected_len) =
+                usize::try_from(entry.size_bytes.saturating_sub(group_start).min(BAO_CHUNK_GROUP_BYTES))
+            else {
+                continue;
+            };
+            let Ok(page) = handle.block_on(fetch_verified_bao_page_with_endpoint(
+                &self.endpoint,
+                ticket,
+                root_digest,
+                group_start,
+                expected_len,
+                self.fetch_timeout,
+            )) else {
+                continue;
+            };
+            let Ok((bytes, proof_bytes)) = Self::validate_verified_page(entry, group_idx, expected_len, page) else {
+                continue;
+            };
+
+            let mut cache = self.chunk_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry((ino, group_idx)) {
+                slot.insert(Arc::new(bytes));
+                self.metrics.elf_prefetch_chunks.fetch_add(1, Ordering::SeqCst);
+                self.metrics.bao_bytes_transferred.fetch_add(proof_bytes, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Return the verified 16 KiB chunk group `(ino, chunk_group_index)`, serving from cache on
-    /// hit or faulting only that single 16 KiB Bao chunk group over the persistent Iroh endpoint.
+    /// hit or faulting only that single 16 KiB Bao chunk group as a sealed [`VerifiedBaoRangePage`]
+    /// over the persistent Iroh endpoint.
     fn get_or_fault_chunk_group(
         &self,
         ino: u64,
         entry: &BaoRangeFileEntry,
         ticket: &BlobTicket,
+        root_digest: &ContractBlake3Hex,
         chunk_group_index: u64,
     ) -> io::Result<Arc<Vec<u8>>> {
         if let Some(cached) = self
@@ -478,10 +599,11 @@ impl BaoRangeFuseFs {
             guard.as_ref().ok_or_else(|| os_err(libc::EIO))?.handle().clone()
         };
 
-        let result = handle
-            .block_on(fetch_bao_verified_byte_range_with_endpoint_timeout(
+        let page = handle
+            .block_on(fetch_verified_bao_page_with_endpoint(
                 &self.endpoint,
                 ticket,
+                root_digest,
                 group_start,
                 expected_len,
                 self.fetch_timeout,
@@ -496,28 +618,21 @@ impl BaoRangeFuseFs {
                 os_err(libc::EIO)
             })?;
 
-        if result.total_blob_bytes != entry.size_bytes || result.bytes.len() != expected_len {
-            tracing::error!(
-                path = %entry.rel_path,
-                expected_total = entry.size_bytes,
-                actual_total = result.total_blob_bytes,
-                expected_len,
-                actual_len = result.bytes.len(),
-                "Bao chunk-range size mismatch (fail-closed)"
-            );
-            return Err(os_err(libc::EIO));
-        }
+        let (bytes, proof_bytes) = Self::validate_verified_page(entry, chunk_group_index, expected_len, page)?;
 
         self.metrics.chunk_faults.fetch_add(1, Ordering::SeqCst);
-        self.metrics
-            .bao_bytes_transferred
-            .fetch_add(result.bao_verified_bytes_transferred, Ordering::SeqCst);
+        self.metrics.bao_bytes_transferred.fetch_add(proof_bytes, Ordering::SeqCst);
 
-        let chunk = Arc::new(result.bytes);
+        let chunk = Arc::new(bytes);
         self.chunk_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert((ino, chunk_group_index), Arc::clone(&chunk));
+
+        if chunk_group_index == 0 {
+            self.prefetch_elf_segments_for_header(ino, entry, ticket, root_digest, &chunk, &handle);
+        }
+
         Ok(chunk)
     }
 }
@@ -638,7 +753,12 @@ impl FileSystem for BaoRangeFuseFs {
         _lock_owner: Option<u64>,
         _flags: u32,
     ) -> io::Result<usize> {
-        let NodeKind::File { entry, ticket } = self.node(inode).ok_or_else(|| os_err(libc::ENOENT))? else {
+        let NodeKind::File {
+            entry,
+            ticket,
+            root_digest,
+        } = self.node(inode).ok_or_else(|| os_err(libc::ENOENT))?
+        else {
             return Err(os_err(libc::EISDIR));
         };
         if size == 0 || offset >= entry.size_bytes {
@@ -652,7 +772,7 @@ impl FileSystem for BaoRangeFuseFs {
 
         let mut out = Vec::with_capacity(read_len);
         for group_idx in first_group..=last_group {
-            let chunk = self.get_or_fault_chunk_group(inode, entry, ticket, group_idx)?;
+            let chunk = self.get_or_fault_chunk_group(inode, entry, ticket, root_digest, group_idx)?;
             let group_start = group_idx * BAO_CHUNK_GROUP_BYTES;
             let group_end = group_start + chunk.len() as u64;
             let slice_start = offset.max(group_start);
@@ -920,6 +1040,101 @@ mod tests {
         handle.unmount().expect("clean unmount");
         assert!(fs::read_dir(&mountpoint).expect("empty mountpoint dir after unmount").next().is_none());
 
+        share.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_fuse_3_elf64_header_fault_prefetches_verified_text_segment_into_cache() {
+        assert!(fuse_available(), "/dev/fuse is required for the live FUSE 3 ELF prefetch test");
+
+        // Build a 1 MiB ELF64 image with executable .text at 128 KiB and .rodata at 512 KiB.
+        let total_len: usize = 1024 * 1024;
+        let text_off: u64 = 128 * 1024;
+        let rodata_off: u64 = 512 * 1024;
+        let mut elf = vec![0u8; total_len];
+        for (i, byte) in elf.iter_mut().enumerate().skip(16_384) {
+            *byte = ((i.wrapping_mul(19) ^ (i >> 5)) & 0xff) as u8;
+        }
+        elf[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        elf[24..32].copy_from_slice(&0x0042_0000u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        // Phdr 0: PT_LOAD PF_R|PF_X (.text at 128 KiB, 64 KiB)
+        let ph0 = 64usize;
+        elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&text_off.to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&0x0042_0000u64.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+
+        // Phdr 1: PT_LOAD PF_R (.rodata at 512 KiB, 64 KiB)
+        let ph1 = 64 + 56;
+        elf[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&4u32.to_le_bytes());
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&rodata_off.to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&0x0080_0000u64.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let src_path = tmp.path().join("app.elf");
+        fs::write(&src_path, &elf).expect("write ELF source");
+
+        let share = mantle_iroh_mesh::start_sharing_file_ticket_with_options(&src_path, false, true)
+            .await
+            .expect("share ELF over loopback Iroh");
+
+        let manifest = BaoRangeManifest {
+            schema: BAO_RANGE_MANIFEST_SCHEMA_V1.to_string(),
+            entries: vec![BaoRangeFileEntry {
+                rel_path: "bin/app".to_string(),
+                size_bytes: elf.len() as u64,
+                mode: 0o555,
+                blake3_hex: Blake3Hex::new(share.hash_hex.clone()).expect("valid blake3"),
+                blob_ticket: share.ticket.clone(),
+            }],
+        };
+
+        let mountpoint = tmp.path().join("mnt-elf");
+        fs::create_dir_all(&mountpoint).expect("create mountpoint");
+        let handle = mount_bao_range_fuse_with_options(manifest, &mountpoint, 2, false, true, Duration::from_secs(30))
+            .expect("mount ELF bao-range FUSE");
+        let elf_file = handle.mountpoint().join("bin/app");
+
+        // 1. Read ELF header (64 bytes at offset 0) -> faults chunk 0 and prefetches .text/.rodata.
+        let mut hdr = [0u8; 64];
+        {
+            let mut f = fs::File::open(&elf_file).expect("open mounted ELF");
+            f.read_exact(&mut hdr).expect("read ELF header");
+        }
+        assert_eq!(&hdr, &elf[..64]);
+
+        let m_after_hdr = handle.metrics();
+        assert_eq!(m_after_hdr.chunk_faults, 1);
+        assert!(
+            m_after_hdr.elf_prefetch_chunks >= 2,
+            "expected ELF lookahead prefetch of .text/.rodata chunks, got {}",
+            m_after_hdr.elf_prefetch_chunks
+        );
+        assert!(m_after_hdr.bytes_saved_pct >= 85.0);
+
+        // 2. Read executable .text page at 128 KiB -> served directly from prefetched cache!
+        let mut text_buf = vec![0u8; 4096];
+        {
+            let mut f = fs::File::open(&elf_file).expect("reopen mounted ELF");
+            f.seek(SeekFrom::Start(text_off)).expect("seek .text");
+            f.read_exact(&mut text_buf).expect("read prefetched .text");
+        }
+        assert_eq!(text_buf, &elf[text_off as usize..text_off as usize + 4096]);
+
+        let m_after_text = handle.metrics();
+        assert_eq!(m_after_text.chunk_faults, 1, "prefetched .text read must not incur a new fault");
+        assert!(m_after_text.chunk_cache_hits >= 1, "prefetched .text must hit verified cache");
+
+        handle.unmount().expect("clean unmount");
         share.shutdown().await;
     }
 }
