@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -273,7 +274,7 @@ pub struct ElfSectionSummary {
     pub section_type: u32,
     pub offset: u64,
     pub size_bytes: u64,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 /// Kind of delta detected between 64-bit ELF sections.
@@ -1355,7 +1356,7 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
             &bytes[off_usize..end_usize]
         };
 
-        let digest = blake3::hash(data).to_hex().to_string();
+        let digest = Blake3Hex::from_bytes(blake3::hash(data).as_bytes());
         sections.push(ParsedElfSection {
             summary: ElfSectionSummary {
                 index: idx,
@@ -1967,8 +1968,8 @@ fn compare_shared_elf_section(
         section_type: l.section_type,
         left_size: Some(l.size_bytes),
         right_size: Some(r.size_bytes),
-        left_blake3: Some(l.blake3.clone()),
-        right_blake3: Some(r.blake3.clone()),
+        left_blake3: Some(l.blake3.as_str().to_string()),
+        right_blake3: Some(r.blake3.as_str().to_string()),
     });
 
     let is_dwarf = is_elf_dwarf_section(&l.name);
@@ -2077,7 +2078,7 @@ fn record_one_sided_elf_section(
             section_type: s.section_type,
             left_size: Some(s.size_bytes),
             right_size: None,
-            left_blake3: Some(s.blake3.clone()),
+            left_blake3: Some(s.blake3.as_str().to_string()),
             right_blake3: None,
         }
     } else {
@@ -2088,7 +2089,7 @@ fn record_one_sided_elf_section(
             left_size: None,
             right_size: Some(s.size_bytes),
             left_blake3: None,
-            right_blake3: Some(s.blake3.clone()),
+            right_blake3: Some(s.blake3.as_str().to_string()),
         }
     };
     acc.elf_section_deltas.push(delta);

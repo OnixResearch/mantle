@@ -918,10 +918,14 @@ fn build_release_attestation_from_bundle(manifest: &ReleaseEvidenceManifest) -> 
     Ok(ReleaseAttestation::new(ReleaseAttestationInit {
         release_id: manifest.release_id.clone(),
         release_evidence_manifest_digest_blake3,
-        proof_bundle_digest_blake3: parse_attestation_digest(AttestationDigestInput {
-            value: &manifest.proof_bundle.digest_blake3,
-            field_name: "proof_bundle",
-        })?,
+        proof_bundle_digest_blake3: AttestationDigest::parse_hex(manifest.proof_bundle.digest_blake3.clone()).map_err(
+            |err| {
+                RunError::Internal(format!(
+                    "parsing proof_bundle digest '{}': {err}",
+                    manifest.proof_bundle.digest_blake3
+                ))
+            },
+        )?,
         proof_mode: manifest.proof_linkage.proof_mode.clone(),
         declared_effect_claims: None,
         observed_effect_facts: None,
@@ -937,16 +941,6 @@ fn release_manifest_digest(manifest: &ReleaseEvidenceManifest) -> Result<Attesta
     let canonical_bytes = crunch_release_core::canonical_release_evidence_manifest(manifest.clone())
         .map_err(|err| RunError::Internal(format!("release evidence manifest canonicalization: {err}")))?;
     Ok(AttestationDigest::from_canonical_bytes(canonical_bytes))
-}
-
-struct AttestationDigestInput<'a> {
-    value: &'a str,
-    field_name: &'a str,
-}
-
-fn parse_attestation_digest(input: AttestationDigestInput<'_>) -> Result<AttestationDigest, RunError> {
-    AttestationDigest::parse_hex(input.value.to_string())
-        .map_err(|err| RunError::Internal(format!("parsing {} digest '{}': {err}", input.field_name, input.value)))
 }
 
 fn published_binary_digests(manifest: &ReleaseEvidenceManifest) -> Vec<BinaryDigest> {

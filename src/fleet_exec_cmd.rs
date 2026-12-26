@@ -2171,7 +2171,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                         deps_ready = false;
                         break;
                     };
-                    let dep_blake3 = blake3::hash(&dep_bytes).to_hex().to_string();
+                    let dep_blake3 = crunch_store::Blake3Hex::from_bytes(blake3::hash(&dep_bytes).as_bytes());
                     if !dep_on_aspen[dep.dep_idx] {
                         match CasObjectId::parse(&dep_blake3) {
                             Ok(obj_id) => {
@@ -2753,10 +2753,13 @@ fn try_repro_remote_build(
                 let Some(dep_art) = remote_artifacts[dep.dep_idx].as_ref() else {
                     return Ok(RemoteReproOutcome::FallbackToLocal);
                 };
+                let Ok(blake3_hex) = crunch_store::Blake3Hex::parse(&dep_art.artifact_blake3) else {
+                    return Ok(RemoteReproOutcome::FallbackToLocal);
+                };
                 dep_rlibs.push(RemoteRustcDep {
                     extern_name: dep.extern_name.clone(),
                     rlib_name: format!("lib{}.rlib", crates[dep.dep_idx].crate_name),
-                    blake3_hex: dep_art.artifact_blake3.clone(),
+                    blake3_hex,
                 });
             }
 

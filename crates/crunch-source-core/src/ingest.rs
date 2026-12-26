@@ -177,17 +177,16 @@ pub fn project_legacy_v1(
     };
     let request = match facts.kind.as_str() {
         "git" => {
-            let Some(revision) = facts.revision.clone() else {
+            let Some(revision_raw) = facts.revision.clone() else {
                 return Ok(unavailable("legacy-revision-unavailable"));
             };
             let Some(locator_value) = locator_value.strip_prefix("git+") else {
                 return Ok(unavailable("legacy-git-locator-class-unknown"));
             };
-            let object_format = match revision.len() {
-                40 => crate::model::GitObjectFormat::Sha1,
-                64 => crate::model::GitObjectFormat::Sha256,
-                _ => return Ok(unavailable("legacy-revision-format-unknown")),
+            let Ok(revision) = crate::model::GitRevision::parse_owned(revision_raw) else {
+                return Ok(unavailable("legacy-revision-format-unknown"));
             };
+            let object_format = revision.object_format();
             SourceObservationRequest {
                 kind: SourceKind::Git,
                 locator: crate::model::LocatorClass::GitRemote {

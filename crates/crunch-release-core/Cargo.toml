@@ -9,7 +9,9 @@ artifact-auth-core = { git = "https://github.com/OnixResearch/onix-artifact.git"
 artifact-auth-ed25519 = { git = "https://github.com/OnixResearch/onix-artifact.git", rev = "5f3962d7471d1547e044f57daeda72f56621fd52", default-features = false }
 blake3 = { version = "=1.8.5", default-features = false }
 bounded-tree-core = { git = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git", rev = "250f3b25d0933c2fa106aa82d1cc17a496716f06" }
+crunch-attestation-core = { path = "../crunch-attestation-core" }
 crunch-source-core = { path = "../crunch-source-core" }
+mantle-store-contract = { path = "../mantle-store-contract" }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 

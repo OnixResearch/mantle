@@ -80,7 +80,7 @@ fn extract_kind_and_locator(
     }
 }
 
-type GitFacts = (Option<crunch_source_core::GitObjectFormat>, Option<String>);
+type GitFacts = (Option<crunch_source_core::GitObjectFormat>, Option<crunch_source_core::GitRevision>);
 
 fn extract_git_facts(
     kind: crunch_source_core::SourceKind,
@@ -95,7 +95,9 @@ fn extract_git_facts(
             "sha256" => crunch_source_core::GitObjectFormat::Sha256,
             _ => return Err(observation_error("unsupported Git object format")),
         };
-        Ok(Some((Some(format), Some(revision.clone()))))
+        let revision =
+            crunch_source_core::GitRevision::parse(revision).map_err(|_| observation_error("invalid Git revision"))?;
+        Ok(Some((Some(format), Some(revision))))
     } else {
         if metadata.contains_key("git_object_format") || metadata.contains_key("rev") {
             return Err(observation_error("Git facts require a Git source record"));

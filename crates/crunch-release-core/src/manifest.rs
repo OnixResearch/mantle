@@ -148,12 +148,7 @@ const FUNCTION_ADDRESS_OVERCLAIM_FRAGMENTS: &[&str] = &[
     "proves verifier soundness",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BundledArtifactKind {
-    File,
-    Directory,
-}
+pub use crunch_source_core::PathEntryKind as BundledArtifactKind;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundledArtifact {
@@ -180,11 +175,7 @@ fn validate_bundled_artifact(artifact: &BundledArtifact, field_name: &str) -> Re
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseWorkflowIdentity {
-    pub command: String,
-    pub version: String,
-}
+pub use crunch_attestation_core::Workflow as ReleaseWorkflowIdentity;
 
 pub type ProviderFixedPointProofArtifact = RoleBoundedReleaseArtifact;
 
@@ -370,27 +361,26 @@ impl SourceObservationBinding {
         commit: Option<String>,
     ) -> Result<Self, ReleaseEvidenceError> {
         use crunch_source_core::Blake3Digest;
-        use crunch_source_core::GitObjectFormat;
+        use crunch_source_core::GitRevision;
         use crunch_source_core::LocatorBoundaryPolicy;
         use crunch_source_core::LocatorClass;
         use crunch_source_core::ProjectionPath;
         use crunch_source_core::SnapshotProfile;
         use crunch_source_core::SourceKind;
         use crunch_source_core::SourceObservationRequest;
-        let (kind, locator, git_object_format) = match acquisition_kind {
-            SOURCE_ACQUISITION_KIND_EXTERNAL_ARCHIVE => (SourceKind::FixedUrl, LocatorClass::FixedUrl { url }, None),
+        let (kind, locator, git_object_format, git_revision) = match acquisition_kind {
+            SOURCE_ACQUISITION_KIND_EXTERNAL_ARCHIVE => {
+                (SourceKind::FixedUrl, LocatorClass::FixedUrl { url }, None, None)
+            }
             SOURCE_ACQUISITION_KIND_GIT => {
-                let revision = commit.as_deref().unwrap_or("");
-                let format = match revision.len() {
-                    40 => GitObjectFormat::Sha1,
-                    64 => GitObjectFormat::Sha256,
-                    _ => {
-                        return Err(validation_error(
-                            "source observation requires an immutable Git object ID".to_string(),
-                        ));
-                    }
-                };
-                (SourceKind::Git, LocatorClass::GitRemote { remote: url }, Some(format))
+                let revision = commit.ok_or_else(|| {
+                    validation_error("source observation requires an immutable Git object ID".to_string())
+                })?;
+                let parsed_revision = GitRevision::parse_owned(revision).map_err(|_| {
+                    validation_error("source observation requires an immutable Git object ID".to_string())
+                })?;
+                let format = parsed_revision.object_format();
+                (SourceKind::Git, LocatorClass::GitRemote { remote: url }, Some(format), Some(parsed_revision))
             }
             _ => return Err(validation_error("source observation acquisition kind is unsupported".to_string())),
         };
@@ -401,7 +391,7 @@ impl SourceObservationBinding {
             locator,
             mutable_ref_hint: None,
             git_object_format,
-            git_revision: commit,
+            git_revision,
             projection: ProjectionPath::parse("source")
                 .map_err(|_| validation_error("source observation projection is invalid".to_string()))?,
             snapshot_profile: SnapshotProfile {
@@ -3828,7 +3818,9 @@ mod tests {
                 },
                 mutable_ref_hint: None,
                 git_object_format: Some(crunch_source_core::GitObjectFormat::Sha1),
-                git_revision: Some("a".repeat(40)),
+                git_revision: Some(
+                    crunch_source_core::GitRevision::parse_owned("a".repeat(40)).expect("valid sha1 revision"),
+                ),
                 projection: crunch_source_core::ProjectionPath::parse("other").unwrap(),
                 snapshot_profile: crunch_source_core::SnapshotProfile {
                     name: RELEASE_SOURCE_ARCHIVE_PROFILE.to_string(),

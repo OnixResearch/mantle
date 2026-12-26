@@ -399,6 +399,11 @@ impl SourceAdt {
             Self::Git { url, rev, hash } => {
                 validate_locator_url(url)?;
                 let object_format = infer_git_object_format(rev)?;
+                let git_revision = crunch_source_core::GitRevision::parse(rev).map_err(|_| {
+                    Error::InvalidSource(format!(
+                        "git revision '{rev}' must be an immutable lowercase 40-char SHA-1 or 64-char SHA-256 hex digest"
+                    ))
+                })?;
                 let parsed_hash = parse_source_hash(hash)?;
                 let payload_blake3 = match payload_override {
                     Some(digest) => digest,
@@ -409,7 +414,7 @@ impl SourceAdt {
                     locator: self.to_locator_class(),
                     mutable_ref_hint: None,
                     git_object_format: Some(object_format),
-                    git_revision: Some(rev.clone()),
+                    git_revision: Some(git_revision),
                     projection: default_source_projection()?,
                     snapshot_profile: SnapshotProfile {
                         name: SOURCE_ADT_GIT_PROFILE.to_string(),

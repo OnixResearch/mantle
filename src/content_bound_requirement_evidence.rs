@@ -187,7 +187,7 @@ fn seal_row(
         size_bytes,
         content_identity: ContentBoundDigestV1 {
             domain: ContentBoundDigestDomainV1::EvidenceFile,
-            blake3: blake3::hash(bytes).to_hex().to_string(),
+            blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(bytes).as_bytes()),
         },
         span: input.span.clone(),
         symbol: input.symbol.clone(),
@@ -195,7 +195,7 @@ fn seal_row(
         non_claims: input.non_claims.clone(),
         row_identity: ContentBoundDigestV1 {
             domain: ContentBoundDigestDomainV1::EvidenceRow,
-            blake3: String::new(),
+            blake3: crunch_store::Blake3Hex::from_bytes(&[0u8; 32]),
         },
     };
     seal_content_bound_evidence_row(row).map_err(render_core_issues)

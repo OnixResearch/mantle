@@ -3,6 +3,7 @@
 use crunch_source_core::Blake3Digest;
 use crunch_source_core::ExistingObservation;
 use crunch_source_core::GitObjectFormat;
+use crunch_source_core::GitRevision;
 use crunch_source_core::IngestOutcome;
 use crunch_source_core::LegacyProvenanceProjection;
 use crunch_source_core::LegacyV1Facts;
@@ -162,7 +163,7 @@ fn legacy_projection_requires_unambiguous_facts() {
 #[test]
 fn stored_observation_cannot_reuse_a_forged_identity() {
     let mut stored = admitted();
-    stored.git_revision = Some("b".repeat(64));
+    stored.git_revision = Some(GitRevision::parse_owned("b".repeat(64)).expect("valid sha256 revision"));
     let outcome =
         plan_ingest(&request(), &LocatorBoundaryPolicy::default(), &ExistingObservation::Present(Box::new(stored)));
     assert_eq!(outcome.outcome, IngestOutcome::RejectIdentityConflict);

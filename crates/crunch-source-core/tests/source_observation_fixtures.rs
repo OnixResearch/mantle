@@ -3,6 +3,7 @@
 
 use crunch_source_core::Blake3Digest;
 use crunch_source_core::GitObjectFormat;
+use crunch_source_core::GitRevision;
 use crunch_source_core::LocatorBoundaryPolicy;
 use crunch_source_core::LocatorClass;
 use crunch_source_core::ProjectionPath;
@@ -19,7 +20,10 @@ fn git_request() -> SourceObservationRequest {
         },
         mutable_ref_hint: Some(String::from("refs/heads/main")),
         git_object_format: Some(GitObjectFormat::Sha256),
-        git_revision: Some(String::from("1320a983e6c3d1e2fb53dd2464b084b4903b1426000000000000000000000000")),
+        git_revision: Some(
+            GitRevision::parse("1320a983e6c3d1e2fb53dd2464b084b4903b1426000000000000000000000000")
+                .expect("valid sha256 revision"),
+        ),
         projection: ProjectionPath::parse("source").expect("projection parses"),
         snapshot_profile: SnapshotProfile {
             name: String::from("mantle-source-snapshot"),
@@ -81,8 +85,10 @@ fn mutable_ref_without_revision_rejects() {
 
 #[test]
 fn wrong_revision_format_rejects() {
+    assert!(GitRevision::parse("abc123").is_err());
     let mut request = git_request();
-    request.git_revision = Some(String::from("abc123"));
+    request.git_revision =
+        Some(GitRevision::parse("1320a983e6c3d1e2fb53dd2464b084b4903b1426").expect("valid sha1 revision"));
     let result = admit_source_observation(&request, &policy());
     assert!(result.observation.is_none());
     assert!(result.diagnostics.iter().any(|d| d.code == "source-git-revision-format"));

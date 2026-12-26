@@ -507,7 +507,7 @@ fn sealed_content_bound_test_row(
         size_bytes: u64::try_from(input.bytes.len()).expect("content-bound fixture size"),
         content_identity: crunch_release_core::ContentBoundDigestV1 {
             domain: crunch_release_core::ContentBoundDigestDomainV1::EvidenceFile,
-            blake3: blake3::hash(input.bytes).to_hex().to_string(),
+            blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(input.bytes).as_bytes()),
         },
         span: None,
         symbol: None,
@@ -518,7 +518,7 @@ fn sealed_content_bound_test_row(
             .collect(),
         row_identity: crunch_release_core::ContentBoundDigestV1 {
             domain: crunch_release_core::ContentBoundDigestDomainV1::EvidenceRow,
-            blake3: String::new(),
+            blake3: crunch_store::Blake3Hex::from_bytes(&[0u8; 32]),
         },
     };
     crunch_release_core::seal_content_bound_evidence_row(row).expect("seal content-bound test row")
@@ -577,7 +577,7 @@ fn build_content_bound_test_evidence(
         requirement_refs: vec![reference.clone()],
         coverage: vec![
             crunch_release_core::ContentBoundCoverageDraftV1 {
-                requirement_reference_blake3: reference.reference_identity.blake3.clone(),
+                requirement_reference_blake3: reference.reference_identity.blake3.as_str().to_string(),
                 evidence_role: crunch_release_core::ContentBoundEvidenceRoleV1::Source,
                 evidence_repository_paths: vec![
                     "src/content_bound_fixture.rs".to_string(),
@@ -585,7 +585,7 @@ fn build_content_bound_test_evidence(
                 ],
             },
             crunch_release_core::ContentBoundCoverageDraftV1 {
-                requirement_reference_blake3: reference.reference_identity.blake3,
+                requirement_reference_blake3: reference.reference_identity.blake3.into_string(),
                 evidence_role: crunch_release_core::ContentBoundEvidenceRoleV1::Test,
                 evidence_repository_paths: vec!["tests/content_bound_fixture.txt".to_string()],
             },

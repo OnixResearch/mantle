@@ -411,7 +411,7 @@ fn append_expected_content_bound_requirement_artifacts(
             kind: BundledArtifactKind::File,
             relative_path: file.row.bundle_relative_path.clone(),
             size_bytes: file.row.size_bytes,
-            digest_blake3: file.row.content_identity.blake3.clone(),
+            digest_blake3: file.row.content_identity.blake3.as_str().to_string(),
         };
         artifacts.push(
             validate_bundled_artifact_record(artifact, "content_bound_requirement_evidence".to_string())
@@ -1569,7 +1569,7 @@ fn copy_content_bound_requirement_files(
             role: file.row.role.external_role(),
             schema: CONTENT_BOUND_EVIDENCE_EXTERNAL_SCHEMA_V1.to_string(),
             relative_path: file.row.bundle_relative_path.clone(),
-            digest_blake3: file.row.content_identity.blake3.clone(),
+            digest_blake3: file.row.content_identity.blake3.as_str().to_string(),
             claim_scope: CONTENT_BOUND_EVIDENCE_CLAIM_SCOPE.to_string(),
             non_claims: file.row.non_claims.clone(),
         });

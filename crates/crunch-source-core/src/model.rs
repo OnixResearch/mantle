@@ -3,9 +3,19 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
+use core::fmt;
+use core::ops::Deref;
+use core::str::FromStr;
 
+use mantle_store_contract::BLAKE3_HEX_LEN;
+use mantle_store_contract::Blake3Hex;
+use mantle_store_contract::DomainIdentityError;
+use mantle_store_contract::GitRevision as Sha1GitRevision;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 
 use crate::digest::Blake3Digest;
 use crate::digest::domain_digest;
@@ -52,6 +62,14 @@ fn diagnostic(spec: (&str, &str, &str)) -> SourceDiagnostic {
     }
 }
 
+/// Filesystem entry kind for bundled release artifacts and declared build inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathEntryKind {
+    File,
+    Directory,
+}
+
 /// Admitted source kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -72,12 +90,148 @@ pub enum GitObjectFormat {
     Sha256,
 }
 
-impl GitObjectFormat {
-    fn revision_hex_length(self) -> usize {
-        match self {
-            GitObjectFormat::Sha1 => 40,
-            GitObjectFormat::Sha256 => 64,
+/// Validated lowercase hexadecimal Git commit revision (40-char SHA-1 or 64-char SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitRevision {
+    Sha1(Sha1GitRevision),
+    Sha256(Blake3Hex),
+}
+
+impl GitRevision {
+    /// Parse and validate a borrowed lowercase hexadecimal Git object revision.
+    pub fn parse(value: &str) -> Result<Self, DomainIdentityError> {
+        Self::parse_owned(String::from(value))
+    }
+
+    /// Parse and validate an owned lowercase hexadecimal Git object revision.
+    pub fn parse_owned(value: String) -> Result<Self, DomainIdentityError> {
+        if value.len() == BLAKE3_HEX_LEN {
+            Blake3Hex::parse_owned(value).map(Self::Sha256)
+        } else {
+            Sha1GitRevision::parse_owned(value).map(Self::Sha1)
         }
+    }
+
+    /// Borrow the validated lowercase hexadecimal revision string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Sha1(rev) => rev.as_str(),
+            Self::Sha256(rev) => rev.as_str(),
+        }
+    }
+
+    /// Unwrap into the underlying validated `String`.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Sha1(rev) => rev.into_string(),
+            Self::Sha256(rev) => rev.into_string(),
+        }
+    }
+
+    /// Return the Git object format implied by this revision's validated length.
+    #[must_use]
+    pub const fn object_format(&self) -> GitObjectFormat {
+        match self {
+            Self::Sha1(_) => GitObjectFormat::Sha1,
+            Self::Sha256(_) => GitObjectFormat::Sha256,
+        }
+    }
+}
+
+impl Deref for GitRevision {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for GitRevision {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for GitRevision {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for GitRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GitRevision {
+    type Err = DomainIdentityError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for GitRevision {
+    type Error = DomainIdentityError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for GitRevision {
+    type Error = DomainIdentityError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse_owned(value)
+    }
+}
+
+impl From<Sha1GitRevision> for GitRevision {
+    fn from(value: Sha1GitRevision) -> Self {
+        Self::Sha1(value)
+    }
+}
+
+impl From<GitRevision> for String {
+    fn from(value: GitRevision) -> Self {
+        value.into_string()
+    }
+}
+
+impl PartialEq<str> for GitRevision {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for GitRevision {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for GitRevision {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Serialize for GitRevision {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for GitRevision {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_owned(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -199,7 +353,7 @@ pub struct SourceObservationRequest {
     /// Mutable ref recorded as a hint; never canonical identity.
     pub mutable_ref_hint: Option<String>,
     pub git_object_format: Option<GitObjectFormat>,
-    pub git_revision: Option<String>,
+    pub git_revision: Option<GitRevision>,
     pub projection: ProjectionPath,
     pub snapshot_profile: SnapshotProfile,
     pub payload_blake3: Blake3Digest,
@@ -213,7 +367,7 @@ pub struct SourceObservation {
     pub locator: LocatorClass,
     pub mutable_ref_hint: Option<String>,
     pub git_object_format: Option<GitObjectFormat>,
-    pub git_revision: Option<String>,
+    pub git_revision: Option<GitRevision>,
     pub projection: ProjectionPath,
     pub snapshot_profile: SnapshotProfile,
     pub payload_blake3: Blake3Digest,
@@ -374,7 +528,7 @@ fn check_git_facts(request: &SourceObservationRequest, diagnostics: &mut Vec<Sou
     let blocker_count_before = diagnostics.len();
     let is_git = request.kind == SourceKind::Git;
     if is_git {
-        let Some(revision) = request.git_revision.as_deref() else {
+        let Some(revision) = request.git_revision.as_ref() else {
             diagnostics.push(diagnostic((
                 "source-git-revision-required",
                 "git-revision",
@@ -390,9 +544,7 @@ fn check_git_facts(request: &SourceObservationRequest, diagnostics: &mut Vec<Sou
             )));
             return;
         };
-        let is_hex_revision = revision.len() == format.revision_hex_length()
-            && revision.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !is_hex_revision {
+        if revision.object_format() != format {
             diagnostics.push(diagnostic((
                 "source-git-revision-format",
                 "git-revision",

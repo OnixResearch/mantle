@@ -10,8 +10,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_gh
 [dependencies]
 bao-tree = { version = "0.16.1", default-features = false }
 blake3 = "=1.8.5"
+crunch-source-core = { path = "../crunch-source-core" }
 data-encoding = "2.6"
 ed25519-dalek = "2.2"
+mantle-store-contract = { path = "../mantle-store-contract" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 vstd = "=0.0.0-2026-01-25-0057"

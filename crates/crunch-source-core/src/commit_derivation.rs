@@ -1,11 +1,15 @@
 //! Commit-derivation (`mantle.vcs.commit-derivation.v1`) contract admission and canonical `drv_id`
 //! hashing.
 
-use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use mantle_build_contract::commit_derivation::CommitDerivationMode;
+pub use mantle_build_contract::commit_derivation::CommitDerivationTopology;
+pub use mantle_build_contract::commit_derivation::CommitDerivationV1;
+pub use mantle_build_contract::commit_derivation::FodInferenceProvenance;
+pub use mantle_build_contract::commit_derivation::is_canonical_blake3_hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -28,80 +32,6 @@ pub const MAX_FOD_SAMPLER_PARAMS: usize = 64;
 /// Maximum byte length of a single FOD sampler parameter key or value.
 pub const MAX_FOD_SAMPLER_PARAM_BYTES: usize = 256;
 
-/// Execution mode for a commit derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommitDerivationMode {
-    HermeticRecipe,
-    PijulResidual,
-    FodInference,
-}
-
-impl CommitDerivationMode {
-    /// Canonical snake_case mode name used in wire serialization and hashing.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HermeticRecipe => "hermetic_recipe",
-            Self::PijulResidual => "pijul_residual",
-            Self::FodInference => "fod_inference",
-        }
-    }
-}
-
-/// Parent-arity topology of a commit derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CommitDerivationTopology {
-    Root,
-    Linear,
-    Merge { parent_count: usize },
-}
-
-/// Fixed-output derivation provenance for stochastic inference commits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FodInferenceProvenance {
-    pub expected_tree_id: String,
-    pub prompt_digest: String,
-    pub model_weights_blake3: String,
-    pub sampler_params: BTreeMap<String, String>,
-    pub seed: u64,
-}
-
-/// Versioned commit-derivation contract (`mantle.vcs.commit-derivation.v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommitDerivationV1 {
-    pub schema_version: String,
-    pub parent_tree_ids: Vec<String>,
-    pub mode: CommitDerivationMode,
-    pub recipe_digest: String,
-    pub tool_closure_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fod_provenance: Option<FodInferenceProvenance>,
-}
-
-impl CommitDerivationV1 {
-    /// Validate all contract invariants fail-closed.
-    pub fn validate(&self) -> Result<(), Vec<SourceDiagnostic>> {
-        validate_commit_derivation(self)
-    }
-
-    /// Validate and compute the deterministic canonical `drv_id`.
-    pub fn drv_id(&self) -> Result<Blake3Digest, Vec<SourceDiagnostic>> {
-        commit_derivation_id(self)
-    }
-
-    /// Classify parent arity (`0` = root, `1` = linear, `>= 2` = merge).
-    pub fn topology(&self) -> CommitDerivationTopology {
-        use CommitDerivationTopology::*;
-        match self.parent_tree_ids.len() {
-            0 => Root,
-            1 => Linear,
-            parent_count => Merge { parent_count },
-        }
-    }
-}
-
 /// Admitted commit derivation with its domain-separated canonical `drv_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmittedCommitDerivation {
@@ -122,11 +52,6 @@ impl AdmittedCommitDerivation {
 pub struct CommitDerivationAdmissionResult {
     pub admitted: Option<AdmittedCommitDerivation>,
     pub diagnostics: Vec<SourceDiagnostic>,
-}
-
-/// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
-pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Admit a `CommitDerivationV1`, returning ordered fail-closed diagnostics on any violation.
@@ -484,17 +409,17 @@ mod tests {
     fn rejects_unsorted_duplicate_parents_and_uppercase_hex() {
         let mut unsorted = linear_hermetic();
         unsorted.parent_tree_ids = vec![hex_of('b'), hex_of('a')];
-        let unsorted_err = unsorted.validate().expect_err("unsorted parents fail closed");
+        let unsorted_err = validate_commit_derivation(&unsorted).expect_err("unsorted parents fail closed");
         assert!(unsorted_err.iter().any(|d| d.code == "commit-derivation-parent-unsorted"));
 
         let mut duplicate = linear_hermetic();
         duplicate.parent_tree_ids = vec![hex_of('a'), hex_of('a')];
-        let dup_err = duplicate.validate().expect_err("duplicate parents fail closed");
+        let dup_err = validate_commit_derivation(&duplicate).expect_err("duplicate parents fail closed");
         assert!(dup_err.iter().any(|d| d.code == "commit-derivation-parent-duplicate"));
 
         let mut upper = linear_hermetic();
         upper.recipe_digest = hex_of('A');
-        let upper_err = upper.drv_id().expect_err("uppercase recipe_digest fails closed");
+        let upper_err = commit_derivation_id(&upper).expect_err("uppercase recipe_digest fails closed");
         assert!(upper_err.iter().any(|d| d.code == "commit-derivation-recipe-digest-invalid"));
     }
 
@@ -503,12 +428,12 @@ mod tests {
     fn rejects_unpinned_fod_and_unexpected_fod_provenance() {
         let mut unpinned = linear_hermetic();
         unpinned.mode = CommitDerivationMode::FodInference;
-        let err = unpinned.drv_id().expect_err("unpinned fod fails closed");
+        let err = commit_derivation_id(&unpinned).expect_err("unpinned fod fails closed");
         assert!(err.iter().any(|d| d.code == "commit-derivation-fod-unpinned"));
 
         let mut unexpected = fod_derivation();
         unexpected.mode = CommitDerivationMode::PijulResidual;
-        let err = unexpected.validate().expect_err("fod provenance on pijul fails closed");
+        let err = validate_commit_derivation(&unexpected).expect_err("fod provenance on pijul fails closed");
         assert!(err.iter().any(|d| d.code == "commit-derivation-fod-unexpected"));
     }
 }

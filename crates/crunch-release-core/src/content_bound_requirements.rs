@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -130,7 +131,7 @@ pub enum RequirementDigestDomainV1 {
 #[serde(deny_unknown_fields)]
 pub struct RequirementDigestV1 {
     pub domain: RequirementDigestDomainV1,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -283,7 +284,7 @@ pub enum ContentBoundDigestDomainV1 {
 #[serde(deny_unknown_fields)]
 pub struct ContentBoundDigestV1 {
     pub domain: ContentBoundDigestDomainV1,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,11 +637,21 @@ fn assemble_content_bound_release_evidence(
     let mut binary_identities = build
         .binary_digests_blake3
         .into_iter()
-        .map(|blake3| ContentBoundDigestV1 {
-            domain: ContentBoundDigestDomainV1::Binary,
-            blake3,
+        .enumerate()
+        .map(|(index, blake3)| {
+            let blake3 = Blake3Hex::parse_owned(blake3).map_err(|_| {
+                vec![issue(IssueSpec {
+                    code: ContentBoundRequirementIssueCodeV1::Blake3Invalid,
+                    field_path: &format!("binary_digests_blake3[{index}]"),
+                    message: "BLAKE3 identity must use 64 lowercase hexadecimal characters",
+                })]
+            })?;
+            Ok(ContentBoundDigestV1 {
+                domain: ContentBoundDigestDomainV1::Binary,
+                blake3,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, Vec<ContentBoundRequirementIssueV1>>>()?;
     binary_identities.sort();
     let release_identity = ContentBoundDigestV1 {
         domain: ContentBoundDigestDomainV1::Release,
@@ -680,7 +691,11 @@ fn validate_built_content_bound_release(
 ) -> Result<ContentBoundReleaseEvidenceV1, Vec<ContentBoundRequirementIssueV1>> {
     debug_assert!(evidence.binary_identities.capacity() >= evidence.binary_identities.len());
     debug_assert!(evidence.evidence_manifest.rows.capacity() >= evidence.evidence_manifest.rows.len());
-    let binary_digests = evidence.binary_identities.iter().map(|identity| identity.blake3.clone()).collect::<Vec<_>>();
+    let binary_digests = evidence
+        .binary_identities
+        .iter()
+        .map(|identity| identity.blake3.as_str().to_string())
+        .collect::<Vec<_>>();
     let external_evidence = evidence
         .evidence_manifest
         .rows
@@ -689,7 +704,7 @@ fn validate_built_content_bound_release(
             role: row.role.external_role(),
             schema: CONTENT_BOUND_EVIDENCE_EXTERNAL_SCHEMA_V1.to_string(),
             bundle_relative_path: row.bundle_relative_path.clone(),
-            digest_blake3: row.content_identity.blake3.clone(),
+            digest_blake3: row.content_identity.blake3.as_str().to_string(),
         })
         .collect::<Vec<_>>();
     let verification = validate_content_bound_release_evidence_borrowed(
@@ -753,7 +768,7 @@ fn validate_content_bound_release_evidence_borrowed(
                 .coverage
                 .iter()
                 .map(|row| ContentBoundCoverageDraftV1 {
-                    requirement_reference_blake3: row.requirement_reference_identity.blake3.clone(),
+                    requirement_reference_blake3: row.requirement_reference_identity.blake3.as_str().to_string(),
                     evidence_role: row.evidence_role,
                     evidence_repository_paths: evidence_paths_for_coverage(row, &evidence.evidence_manifest.rows),
                 })
@@ -1771,6 +1786,15 @@ fn build_coverage_row(
         );
         return Ok(None);
     }
+    let Ok(registry_blake3) = Blake3Hex::parse(&registry.registry_blake3) else {
+        push_issue(
+            issues,
+            ContentBoundRequirementIssueCodeV1::Blake3Invalid,
+            &format!("input.coverage[{row_index}].registry_identity.blake3"),
+            "BLAKE3 identity must use 64 lowercase hexadecimal characters",
+        );
+        return Ok(None);
+    };
     let mut row = ContentBoundCoverageRowV1 {
         schema: CONTENT_BOUND_COVERAGE_ROW_SCHEMA_V1.to_string(),
         repository_id: reference.repository_id.clone(),
@@ -1778,7 +1802,7 @@ fn build_coverage_row(
         requirement_reference_identity: reference.reference_identity.clone(),
         registry_identity: RequirementDigestV1 {
             domain: RequirementDigestDomainV1::RequirementRegistry,
-            blake3: registry.registry_blake3.clone(),
+            blake3: registry_blake3,
         },
         evidence_role: draft.evidence_role,
         evidence_row_identities: evidence_identities,
@@ -1890,7 +1914,7 @@ fn validate_coverage_row(
             "content-bound coverage row schema is unsupported",
         );
     }
-    let key = (row.requirement_reference_identity.blake3.clone(), row.evidence_role);
+    let key = (row.requirement_reference_identity.blake3.as_str().to_string(), row.evidence_role);
     if !state.coverage_seen.insert(key.clone()) {
         push_issue(
             state.issues,
@@ -2024,7 +2048,7 @@ fn validate_required_coverage_roles(
 ) {
     for reference in references {
         for required_role in [ContentBoundEvidenceRoleV1::Source, ContentBoundEvidenceRoleV1::Test] {
-            if !required_roles.contains(&(reference.reference_identity.blake3.clone(), required_role)) {
+            if !required_roles.contains(&(reference.reference_identity.blake3.as_str().to_string(), required_role)) {
                 push_issue(
                     issues,
                     ContentBoundRequirementIssueCodeV1::CoverageMissing,
@@ -2091,7 +2115,11 @@ fn validate_release_links(
     }
     let mut expected = expected_binary_digests_blake3.to_vec();
     expected.sort();
-    let mut actual = evidence.binary_identities.iter().map(|identity| identity.blake3.clone()).collect::<Vec<_>>();
+    let mut actual = evidence
+        .binary_identities
+        .iter()
+        .map(|identity| identity.blake3.as_str().to_string())
+        .collect::<Vec<_>>();
     actual.sort();
     for (index, identity) in evidence.binary_identities.iter().enumerate() {
         validate_content_digest(
@@ -2192,7 +2220,9 @@ fn evidence_paths_for_coverage(
         .collect()
 }
 
-fn evidence_row_hash(row: &ContentBoundMeasuredEvidenceRowV1) -> Result<String, Vec<ContentBoundRequirementIssueV1>> {
+fn evidence_row_hash(
+    row: &ContentBoundMeasuredEvidenceRowV1,
+) -> Result<Blake3Hex, Vec<ContentBoundRequirementIssueV1>> {
     domain_hash_json(
         EVIDENCE_ROW_DOMAIN,
         &EvidenceRowHashMaterial {
@@ -2223,7 +2253,7 @@ pub fn seal_content_bound_evidence_row(
     if issues.is_empty() { Ok(row) } else { Err(issues) }
 }
 
-fn coverage_row_hash(row: &ContentBoundCoverageRowV1) -> Result<String, Vec<ContentBoundRequirementIssueV1>> {
+fn coverage_row_hash(row: &ContentBoundCoverageRowV1) -> Result<Blake3Hex, Vec<ContentBoundRequirementIssueV1>> {
     domain_hash_json(
         COVERAGE_ROW_DOMAIN,
         &CoverageRowHashMaterial {
@@ -2241,7 +2271,7 @@ fn coverage_row_hash(row: &ContentBoundCoverageRowV1) -> Result<String, Vec<Cont
 
 fn release_evidence_hash(
     evidence: &ContentBoundReleaseEvidenceV1,
-) -> Result<String, Vec<ContentBoundRequirementIssueV1>> {
+) -> Result<Blake3Hex, Vec<ContentBoundRequirementIssueV1>> {
     domain_hash_json(
         RELEASE_EVIDENCE_DOMAIN,
         &ReleaseEvidenceHashMaterial {
@@ -2260,7 +2290,7 @@ fn release_evidence_hash(
     )
 }
 
-fn requirement_ref_hash(reference: &RequirementRefV1) -> Result<String, Vec<ContentBoundRequirementIssueV1>> {
+fn requirement_ref_hash(reference: &RequirementRefV1) -> Result<Blake3Hex, Vec<ContentBoundRequirementIssueV1>> {
     domain_hash_json(
         VALENCE_REQUIREMENT_REF_DOMAIN,
         &RequirementRefHashMaterial {
@@ -2619,7 +2649,7 @@ fn is_lower_hex(value: &str) -> bool {
 fn empty_content_digest(domain: ContentBoundDigestDomainV1) -> ContentBoundDigestV1 {
     ContentBoundDigestV1 {
         domain,
-        blake3: String::new(),
+        blake3: Blake3Hex::from_bytes(&[0u8; 32]),
     }
 }
 
@@ -2631,7 +2661,7 @@ fn domain_hash_json<T: Serialize>(
     domain: &str,
     value: &T,
     field_path: &str,
-) -> Result<String, Vec<ContentBoundRequirementIssueV1>> {
+) -> Result<Blake3Hex, Vec<ContentBoundRequirementIssueV1>> {
     debug_assert!(!domain.is_empty());
     debug_assert!(!field_path.is_empty());
     let value = serde_json::to_value(value).map_err(|_error| {
@@ -2652,7 +2682,7 @@ fn domain_hash_json<T: Serialize>(
     hasher.update(domain.as_bytes());
     hasher.update(&[DOMAIN_SEPARATOR]);
     hasher.update(&bytes);
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(Blake3Hex::from_bytes(hasher.finalize().as_bytes()))
 }
 
 fn issue(spec: IssueSpec<'_>) -> ContentBoundRequirementIssueV1 {
@@ -2744,14 +2774,16 @@ mod tests {
             },
             "row",
         )
-        .expect("row hash");
+        .expect("row hash")
+        .into_string();
         let specifications = vec![CairnContentBoundSpecificationIdentityV1 {
             path: SPECIFICATION_PATH.to_string(),
             content_blake3: specification_blake3,
         }];
         let specification_set_blake3 =
             domain_hash_json(CAIRN_SPECIFICATION_SET_DOMAIN, &specifications, "specifications")
-                .expect("specification set hash");
+                .expect("specification set hash")
+                .into_string();
         let policy_blake3 = hash("fixture.policy.v1", b"policy");
         let non_claims = required_non_claims(CAIRN_REGISTRY_NON_CLAIMS);
         let mut registry = CairnContentBoundRequirementRegistryV1 {
@@ -2793,7 +2825,8 @@ mod tests {
             },
             "registry",
         )
-        .expect("registry hash");
+        .expect("registry hash")
+        .into_string();
         registry.receipt = CairnContentBoundRequirementRegistryReceiptV1 {
             schema_version: CAIRN_CONTENT_BOUND_REQUIREMENT_REGISTRY_RECEIPT_SCHEMA_V1.to_string(),
             registry_blake3: registry.registry_blake3.clone(),
@@ -2821,7 +2854,8 @@ mod tests {
             },
             "receipt",
         )
-        .expect("receipt hash");
+        .expect("receipt hash")
+        .into_string();
         registry
     }
 
@@ -2838,33 +2872,33 @@ mod tests {
             specification_path: row.specification_path.clone(),
             specification_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::Specification,
-                blake3: row.specification_blake3.clone(),
+                blake3: Blake3Hex::parse(&row.specification_blake3).expect("spec blake3"),
             },
             requirement_body_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::RequirementBody,
-                blake3: row.requirement_body_blake3.clone(),
+                blake3: Blake3Hex::parse(&row.requirement_body_blake3).expect("body blake3"),
             },
             policy_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::Policy,
-                blake3: registry.policy_blake3.clone(),
+                blake3: Blake3Hex::parse(&registry.policy_blake3).expect("policy blake3"),
             },
             row_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::RequirementRow,
-                blake3: row.row_blake3.clone(),
+                blake3: Blake3Hex::parse(&row.row_blake3).expect("row blake3"),
             },
             registry_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::RequirementRegistry,
-                blake3: registry.registry_blake3.clone(),
+                blake3: Blake3Hex::parse(&registry.registry_blake3).expect("registry blake3"),
             },
             registry_receipt_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::RequirementRegistryReceipt,
-                blake3: registry.receipt.receipt_blake3.clone(),
+                blake3: Blake3Hex::parse(&registry.receipt.receipt_blake3).expect("receipt blake3"),
             },
             verification_role: ValenceVerificationRoleV1::RecordedOnly,
             non_claims: required_non_claims(VALENCE_REQUIREMENT_NON_CLAIMS),
             reference_identity: RequirementDigestV1 {
                 domain: RequirementDigestDomainV1::RequirementReference,
-                blake3: String::new(),
+                blake3: Blake3Hex::from_bytes(&[0u8; 32]),
             },
         };
         reference.reference_identity.blake3 = requirement_ref_hash(&reference).expect("reference hash");
@@ -2886,7 +2920,7 @@ mod tests {
             size_bytes: u64::try_from(bytes.len()).expect("fixture length"),
             content_identity: ContentBoundDigestV1 {
                 domain: ContentBoundDigestDomainV1::EvidenceFile,
-                blake3: blake3::hash(bytes).to_hex().to_string(),
+                blake3: Blake3Hex::from_bytes(blake3::hash(bytes).as_bytes()),
             },
             span: Some(ContentBoundEvidenceSpanV1 {
                 start_byte: 0,
@@ -2939,12 +2973,12 @@ mod tests {
                 requirement_refs: vec![reference.clone()],
                 coverage: vec![
                     ContentBoundCoverageDraftV1 {
-                        requirement_reference_blake3: reference.reference_identity.blake3.clone(),
+                        requirement_reference_blake3: reference.reference_identity.blake3.as_str().to_string(),
                         evidence_role: ContentBoundEvidenceRoleV1::Source,
                         evidence_repository_paths: vec!["src/lib.rs".to_string()],
                     },
                     ContentBoundCoverageDraftV1 {
-                        requirement_reference_blake3: reference.reference_identity.blake3,
+                        requirement_reference_blake3: reference.reference_identity.blake3.into_string(),
                         evidence_role: ContentBoundEvidenceRoleV1::Test,
                         evidence_repository_paths: vec!["tests/release.rs".to_string()],
                     },
@@ -2966,7 +3000,7 @@ mod tests {
                 role: row.role.external_role(),
                 schema: CONTENT_BOUND_EVIDENCE_EXTERNAL_SCHEMA_V1.to_string(),
                 bundle_relative_path: row.bundle_relative_path.clone(),
-                digest_blake3: row.content_identity.blake3.clone(),
+                digest_blake3: row.content_identity.blake3.as_str().to_string(),
             })
             .collect()
     }
@@ -2986,7 +3020,8 @@ mod tests {
         assert!(issues.is_empty(), "issues: {issues:?}");
 
         let mut stale_reference = reference;
-        stale_reference.registry_identity.blake3 = blake3::hash(b"stale selected registry").to_hex().to_string();
+        stale_reference.registry_identity.blake3 =
+            Blake3Hex::from_bytes(blake3::hash(b"stale selected registry").as_bytes());
         let mut stale_issues = Vec::new();
         validate_requirement_ref(&stale_reference, &registry, "reference", &mut stale_issues);
         let stale_codes = stale_issues.iter().map(|issue| issue.code).collect::<BTreeSet<_>>();
@@ -3041,7 +3076,8 @@ mod tests {
         let second = build_content_bound_release_evidence(reordered).expect("reordered content-bound release");
         assert_eq!(first.evidence_identity, second.evidence_identity);
         let release_id = first.release_id.clone();
-        let binary_digests = first.binary_identities.iter().map(|identity| identity.blake3.clone()).collect();
+        let binary_digests =
+            first.binary_identities.iter().map(|identity| identity.blake3.as_str().to_string()).collect();
         let links = external_links(&first);
         let verification = validate_content_bound_release_evidence(
             first,
@@ -3063,7 +3099,8 @@ mod tests {
         assert!(wrong_repository_codes.contains(&ContentBoundRequirementIssueCodeV1::RegistryMissing));
 
         let mut stale = build_input();
-        stale.input.requirement_refs[0].registry_identity.blake3 = blake3::hash(b"stale registry").to_hex().to_string();
+        stale.input.requirement_refs[0].registry_identity.blake3 =
+            Blake3Hex::from_bytes(blake3::hash(b"stale registry").as_bytes());
         stale.input.requirement_refs[0].row_identity.domain = RequirementDigestDomainV1::Policy;
         let stale_issues =
             build_content_bound_release_evidence(stale).expect_err("stale domain-substituted input must fail");
@@ -3138,7 +3175,8 @@ mod tests {
         let mut stale_links = external_links(&evidence);
         stale_links[0].digest_blake3 = blake3::hash(b"stale evidence").to_hex().to_string();
         let release_id = evidence.release_id.clone();
-        let binary_digests = evidence.binary_identities.iter().map(|identity| identity.blake3.clone()).collect();
+        let binary_digests =
+            evidence.binary_identities.iter().map(|identity| identity.blake3.as_str().to_string()).collect();
         let invalid = evaluate_optional_content_bound_release_evidence(
             Some(evidence),
             release_id,

@@ -20,6 +20,7 @@ use data_encoding::BASE64;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::Signature;
 use ed25519_dalek::VerifyingKey;
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -1292,7 +1293,7 @@ impl RemoteRustcFile {
 pub struct RemoteRustcDep {
     pub extern_name: String,
     pub rlib_name: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
 }
 
 /// 0-RTT inline QUIC remote `rustc` compilation request (`POST /v1/exec/rustc`).

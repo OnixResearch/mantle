@@ -107,12 +107,7 @@ pub enum WrapperCacheMode {
     SharedReadWrite,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "kebab-case")]
-pub enum DeclaredInputKind {
-    File,
-    Directory,
-}
+pub use crunch_source_core::PathEntryKind as DeclaredInputKind;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
