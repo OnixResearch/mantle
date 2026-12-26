@@ -4,6 +4,7 @@
 //! kernel Peak RSS (`ru_maxrss`), User+Sys CPU time, and page faults with <10 us harness
 //! overhead, alternating A/B and B/A across trials to eliminate thermal/background drift.
 
+mod determinism_report;
 mod vs_nix_report;
 
 use std::collections::BTreeMap;
@@ -345,6 +346,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("prove-report") {
         return vs_nix_report::run_prove_report_cli(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("determinism-report") {
+        return determinism_report::run_determinism_report_cli(&args[1..]);
+    }
     let mut spec_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut check_baseline: Option<PathBuf> = None;
@@ -377,7 +381,7 @@ fn main() -> ExitCode {
 
     let Some(spec_path) = spec_path else {
         eprintln!(
-            "usage:\n  mantle-bench --spec <spec.json> [--out <report.json>] [--check-baseline <prev.json> --max-regression-pct <N>]\n  mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]"
+            "usage:\n  mantle-bench --spec <spec.json> [--out <report.json>] [--check-baseline <prev.json> --max-regression-pct <N>]\n  mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]\n  mantle-bench determinism-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <DETERMINISM_SCOREBOARD.md>]"
         );
         return ExitCode::from(2);
     };
