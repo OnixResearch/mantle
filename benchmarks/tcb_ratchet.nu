@@ -548,11 +548,11 @@ def main [repo_root: string = "."] {
     let m3_count = ($m3_files | length)
     print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
 
-    # Gate 23: Wave M4+M6B+M7+M8+L6+OV1-10 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    # Gate 23: Wave M4+M6B+M7+M8+L6+OV1-10+P2 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
-    let max_src_allows = 145
+    let max_src_allows = 100
     let max_crates_allows = 2
-    let max_total_allows = 147
+    let max_total_allows = 102
     let max_crate_level_allows = 0
     let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
     let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
@@ -578,7 +578,7 @@ def main [repo_root: string = "."] {
     print "[tcb-ratchet] Gate 24: God-File FCIS Decomposition LOC Ceilings"
     let god_file_caps = [
         { path: "src/remote_build.rs", max_loc: 9523 }
-        { path: "src/rust_plan.rs", max_loc: 6654 }
+        { path: "src/rust_plan.rs", max_loc: 6601 }
         { path: "src/cli.rs", max_loc: 6338 }
         { path: "src/source_bundle.rs", max_loc: 4367 }
         { path: "src/rust_source_provider.rs", max_loc: 3245 }
@@ -1124,13 +1124,13 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 34: 6 frontier linear witnesses + zero-sorry Lean 4 spec + 5/5 frontier proof bundle sealed [schema=mantle.frontier-determinism-bundle.v1, #![forbid(unsafe_code)]]'
 
-    # Gate 35: Monotonic Octet & Vein Seams Ceilings (Passes 1-10 Zero Headroom)
+    # Gate 35: Monotonic Octet & Vein Seams Ceilings (Passes 1-10 + Pass 2 Zero Headroom)
     print "[tcb-ratchet] Gate 35: Monotonic Octet & Vein Seams Ceilings"
     let max_nickel_drift = 1
-    let max_raw_domain_validators = 26
-    let max_near_clones = 2
-    let max_type_shape_clones = 501
-    let max_total_seams = 769
+    let max_raw_domain_validators = 11
+    let max_near_clones = 0
+    let max_type_shape_clones = 421
+    let max_total_seams = 674
     let octet_bins = (which cargo-octet)
     if ($octet_bins | is-empty) {
         print "  [PASS] Gate 35: cargo-octet not on PATH; static structural ceilings deferred to octet CI"
