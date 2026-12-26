@@ -2,14 +2,16 @@
 //!
 //! This crate intentionally has zero OS-specific dependencies and forbids `unsafe`
 //! code. It provides:
-//! - Canonical platform profiles, backend trait boundaries, cross-OS service
-//!   manifest rendering, and Iroh fleet Linux build routing ([`traits`]).
-//! - Portable relative path normalization and deterministic case-collision
-//!   detection across Linux, macOS, and Windows filesystems ([`paths`]).
-//! - Pure-Rust binary header inspection for ELF64, Mach-O 64, Mach-O universal,
-//!   PE64, WebAssembly, and shebang scripts ([`binary_format`]).
-//! - Static source-tree portability auditing that rejects un-`#[cfg(...)]`-gated
-//!   OS-specific imports and Linux-only paths ([`portability_audit`]).
+//! - Canonical platform profiles, backend trait boundaries, cross-OS service manifest rendering,
+//!   and Iroh fleet Linux build routing ([`traits`]).
+//! - Portable relative path normalization and deterministic case-collision detection across Linux,
+//!   macOS, and Windows filesystems ([`paths`]).
+//! - Pure-Rust cross-OS canonical tree admission, hazard rejection, and non-forgeable
+//!   [`VerifiedCanonicalTree`] digest witnesses ([`canonical_tree`]).
+//! - Pure-Rust binary header inspection for ELF64, Mach-O 64, Mach-O universal, PE64, WebAssembly,
+//!   and shebang scripts ([`binary_format`]).
+//! - Static source-tree portability auditing that rejects un-`#[cfg(...)]`-gated OS-specific
+//!   imports and Linux-only paths ([`portability_audit`]).
 
 #![forbid(unsafe_code)]
 
@@ -17,22 +19,47 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub mod binary_format;
+pub mod canonical_tree;
 pub mod paths;
 pub mod portability_audit;
 pub mod traits;
 
-pub use binary_format::{BinaryFormat, BinaryHeaderSummary, inspect_binary_header};
-pub use paths::{detect_case_collisions, normalize_portable_rel_path};
-pub use portability_audit::{
-    PortabilityAuditReport, PortabilityViolation, audit_crate_source_tree,
-};
-pub use traits::{
-    BuildRouteDecision, HostPlatformProfile, PlatformFileWatcher, PlatformSandboxExecutor,
-    PlatformServiceRenderer, PlatformVirtualMounter, SandboxBackendKind, SandboxExecOutput,
-    SandboxExecRequest, ServiceManagerKind, TargetArch, TargetOs, VirtualMountBackendKind,
-    WatcherBackendKind, detect_host_platform_profile, render_service_manifest,
-    route_build_execution,
-};
+pub use binary_format::BinaryFormat;
+pub use binary_format::BinaryHeaderSummary;
+pub use binary_format::inspect_binary_header;
+pub use canonical_tree::CANONICAL_TREE_DOMAIN;
+pub use canonical_tree::CanonicalMode;
+pub use canonical_tree::CanonicalTreeEntry;
+pub use canonical_tree::CanonicalTreeError;
+pub use canonical_tree::CanonicalTreeOptions;
+pub use canonical_tree::RawEntryContent;
+pub use canonical_tree::RawTreeEntry;
+pub use canonical_tree::RawTreeMetadata;
+pub use canonical_tree::VerifiedCanonicalTree;
+pub use canonical_tree::admit_canonical_tree;
+pub use canonical_tree::admit_directory_tree;
+pub use paths::detect_case_collisions;
+pub use paths::normalize_portable_rel_path;
+pub use portability_audit::PortabilityAuditReport;
+pub use portability_audit::PortabilityViolation;
+pub use portability_audit::audit_crate_source_tree;
+pub use traits::BuildRouteDecision;
+pub use traits::HostPlatformProfile;
+pub use traits::PlatformFileWatcher;
+pub use traits::PlatformSandboxExecutor;
+pub use traits::PlatformServiceRenderer;
+pub use traits::PlatformVirtualMounter;
+pub use traits::SandboxBackendKind;
+pub use traits::SandboxExecOutput;
+pub use traits::SandboxExecRequest;
+pub use traits::ServiceManagerKind;
+pub use traits::TargetArch;
+pub use traits::TargetOs;
+pub use traits::VirtualMountBackendKind;
+pub use traits::WatcherBackendKind;
+pub use traits::detect_host_platform_profile;
+pub use traits::render_service_manifest;
+pub use traits::route_build_execution;
 
 /// Unified error type returned by `mantle-platform` operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
