@@ -476,7 +476,7 @@ fn tree_bytes_len(root: &Path) -> Result<u64, TccMuslPrepError> {
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, TccMuslPrepError> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(TCC_MUSL_PREP_TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {

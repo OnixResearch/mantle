@@ -329,7 +329,9 @@ pub(crate) fn create_unified_libc(mes_root: &Path) -> Result<u32, TinyccError> {
             .len()
             .checked_add(source_bytes.len())
             .ok_or_else(|| TinyccError::Materialization("unified Mes libc size overflow".to_string()))?;
-        if u64::try_from(next_len).unwrap_or(u64::MAX) > TCC_MES_FILE_BYTES_MAX {
+        let next_len_u64 = u64::try_from(next_len)
+            .map_err(|_| TinyccError::Materialization("unified Mes libc size does not fit u64".to_string()))?;
+        if next_len_u64 > TCC_MES_FILE_BYTES_MAX {
             return Err(TinyccError::Materialization(format!(
                 "unified Mes libc exceeds {TCC_MES_FILE_BYTES_MAX} bytes"
             )));
@@ -353,7 +355,9 @@ fn append_abort_object(archive: &Path) -> Result<(), TinyccError> {
     fs::write(archive, &bytes)
         .map_err(|error| TinyccError::Materialization(format!("appending Mes abort object: {error}")))?;
     assert!(bytes.windows(b":abort\n".len()).any(|window| window == b":abort\n"));
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= TCC_MES_FILE_BYTES_MAX);
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| TinyccError::Materialization("Mes libc+tcc archive size does not fit u64".to_string()))?;
+    assert!(bytes_len <= TCC_MES_FILE_BYTES_MAX);
     Ok(())
 }
 
@@ -442,6 +446,19 @@ fn finish_tinycc_runtime(
     let tcc_runtime = libdir.join("tcc");
     let include = prefix.join("include/mes");
     let empty_env = BTreeMap::<String, String>::new();
+    let runtime_build = compile_tinycc_runtime_objects(request, &tcc_mes, mes_root, &empty_env)?;
+    archive_tinycc_runtime_objects(request, &tcc_mes, &runtime_build, &libdir, &tcc_runtime)?;
+    let _boot0 = build_tinycc_boot0(request, &tcc_mes, tcc_root, &include, &libdir)?;
+    let _output_root = stage_tinycc_output_tree(request, &include, &libdir, &tcc_runtime)?;
+    link_final_tinycc(request, tcc_root, &include, mes_link)
+}
+
+fn compile_tinycc_runtime_objects(
+    request: &TccMesInventoryRequest<'_>,
+    tcc_mes: &Path,
+    mes_root: &Path,
+    empty_env: &BTreeMap<String, String>,
+) -> Result<PathBuf, TinyccError> {
     let runtime_build = request.scratch_dir.join("tinycc-runtime-build");
     fs::create_dir(&runtime_build)
         .map_err(|error| TinyccError::Materialization(format!("creating TinyCC runtime build root: {error}")))?;
@@ -486,13 +503,24 @@ fn finish_tinycc_runtime(
             format!("src/{source_name}"),
         ]);
         crate::stagex_mes_lib::run_bounded_process(
-            &tcc_mes,
+            tcc_mes,
             &args,
             &runtime_build,
-            &empty_env,
+            empty_env,
             &request.scratch_dir.join(format!("{label}.stderr.txt")),
         )?;
     }
+    Ok(runtime_build)
+}
+
+fn archive_tinycc_runtime_objects(
+    request: &TccMesInventoryRequest<'_>,
+    tcc_mes: &Path,
+    runtime_build: &Path,
+    libdir: &Path,
+    tcc_runtime: &Path,
+) -> Result<(), TinyccError> {
+    let empty_env = BTreeMap::<String, String>::new();
     crate::stagex_mes_lib::copy_file_replace(&runtime_build.join("obj/crt1.o"), &libdir.join("crt1.o"))?;
     for empty in [libdir.join("crti.o"), libdir.join("crtn.o")] {
         crate::stagex_mes_lib::remove_path_if_present(&empty)?;
@@ -512,9 +540,9 @@ fn finish_tinycc_runtime(
             object.to_string(),
         ];
         crate::stagex_mes_lib::run_bounded_process(
-            &tcc_mes,
+            tcc_mes,
             &args,
-            &runtime_build,
+            runtime_build,
             &empty_env,
             &request.scratch_dir.join(format!("{label}.stderr.txt")),
         )?;
@@ -522,10 +550,22 @@ fn finish_tinycc_runtime(
     for file in ["crt1.o", "crti.o", "crtn.o", "libc.a"] {
         crate::stagex_mes_lib::copy_file_replace(&libdir.join(file), &tcc_runtime.join(file))?;
     }
+    Ok(())
+}
+
+fn build_tinycc_boot0(
+    request: &TccMesInventoryRequest<'_>,
+    tcc_mes: &Path,
+    tcc_root: &Path,
+    include: &Path,
+    libdir: &Path,
+) -> Result<PathBuf, TinyccError> {
+    let empty_env = BTreeMap::<String, String>::new();
+    let tcc_runtime = libdir.join("tcc");
     let boot0 = tcc_root.join("tcc-boot0");
-    let boot_args = tcc_boot_compile_args(&boot0, tcc_root, &include, &libdir, &tcc_runtime)?;
+    let boot_args = tcc_boot_compile_args(&boot0, tcc_root, include, libdir, &tcc_runtime)?;
     crate::stagex_mes_lib::run_bounded_process(
-        &tcc_mes,
+        tcc_mes,
         &boot_args,
         tcc_root,
         &empty_env,
@@ -539,6 +579,15 @@ fn finish_tinycc_runtime(
         &empty_env,
         &request.scratch_dir.join("tcc-boot0-version.stderr.txt"),
     )?;
+    Ok(boot0)
+}
+
+fn stage_tinycc_output_tree(
+    request: &TccMesInventoryRequest<'_>,
+    include: &Path,
+    libdir: &Path,
+    tcc_runtime: &Path,
+) -> Result<PathBuf, TinyccError> {
     let output_root = request.scratch_dir.join("output");
     for directory in [
         output_root.join("bin"),
@@ -548,16 +597,28 @@ fn finish_tinycc_runtime(
         fs::create_dir_all(&directory)
             .map_err(|error| TinyccError::Materialization(format!("creating final TinyCC directory: {error}")))?;
     }
-    crate::stagex_mes_lib::copy_tree_bounded(&include, &output_root.join("include/mes"))?;
-    crate::stagex_mes_lib::copy_tree_bounded(&include, &output_root.join("include/mes-include"))?;
+    crate::stagex_mes_lib::copy_tree_bounded(include, &output_root.join("include/mes"))?;
+    crate::stagex_mes_lib::copy_tree_bounded(include, &output_root.join("include/mes-include"))?;
     for file in ["crt1.o", "crti.o", "crtn.o", "libc.a", "libgetopt.a"] {
         crate::stagex_mes_lib::copy_file_exact(&libdir.join(file), &output_root.join("lib/mes").join(file))?;
     }
     crate::stagex_mes_lib::copy_file_exact(&tcc_runtime.join("libtcc1.a"), &output_root.join("lib/mes/tcc/libtcc1.a"))?;
+    Ok(output_root)
+}
+
+fn link_final_tinycc(
+    request: &TccMesInventoryRequest<'_>,
+    tcc_root: &Path,
+    include: &Path,
+    mes_link: &Path,
+) -> Result<Vec<TccMesOutput>, TinyccError> {
+    let empty_env = BTreeMap::<String, String>::new();
+    let boot0 = tcc_root.join("tcc-boot0");
+    let output_root = request.scratch_dir.join("output");
     let final_s = tcc_root.join("tcc-final.s");
     let mes = request.mes_m2_path.to_path_buf();
     let mescc = request.mes_runtime_root.join("bin/mescc.scm");
-    let final_args = tcc_mes_compile_args(&mescc, &final_s, &include, tcc_root)?;
+    let final_args = tcc_mes_compile_args(&mescc, &final_s, include, tcc_root)?;
     let compile_env = tcc_mes_environment(request, None)?;
     crate::stagex_mes_lib::run_bounded_process(
         &mes,
@@ -921,8 +982,12 @@ pub(crate) fn replace_required_text(path: &Path, old: &str, new: &str) -> Result
     fs::write(path, patched.as_bytes()).map_err(|error| {
         TinyccError::Materialization(format!("writing TinyCC patch target {}: {error}", path.display()))
     })?;
-    assert!(new.is_empty() || patched.contains(new));
-    assert!(new.contains(old) || !patched.contains(old));
+    if !new.is_empty() {
+        assert!(patched.contains(new));
+    }
+    if !new.contains(old) {
+        assert!(!patched.contains(old));
+    }
     Ok(())
 }
 

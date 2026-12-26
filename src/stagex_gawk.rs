@@ -564,9 +564,15 @@ fn build_gawk(
         "-Dstrtod=mantle_strtod".to_string(),
         "-Datof=mantle_atof".to_string(),
     ];
+    let context = GawkCompileContext {
+        request,
+        source_root,
+        compiler: &compiler,
+        common_args: &common_args,
+    };
     let mut objects = Vec::with_capacity(GAWK_COMPILE_SOURCES.len() + 1);
     for source in GAWK_COMPILE_SOURCES {
-        objects.push(compile_gawk_source(request, source_root, &compiler, &common_args, source, false)?);
+        objects.push(compile_gawk_source(&context, source, false)?);
     }
     let parser = if source_root.join("awkgram.c").is_file() {
         "awkgram.c"
@@ -575,38 +581,45 @@ fn build_gawk(
     } else {
         return Err(StagexGawkError::Materialization("no pregenerated Gawk parser source was found".to_string()));
     };
-    objects.push(compile_gawk_source(request, source_root, &compiler, &common_args, parser, parser == "awktab.c")?);
+    objects.push(compile_gawk_source(&context, parser, parser == "awktab.c")?);
     let gawk = link_gawk(request, source_root, output_bin, &compiler, &objects)?;
     assert_eq!(objects.len(), GAWK_OBJECT_COUNT);
     assert!(gawk.is_file());
     Ok(gawk)
 }
 
+struct GawkCompileContext<'a> {
+    request: &'a GawkInventoryRequest<'a>,
+    source_root: &'a Path,
+    compiler: &'a Path,
+    common_args: &'a [String],
+}
+
 fn compile_gawk_source(
-    request: &GawkInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
-    common_args: &[String],
+    context: &GawkCompileContext<'_>,
     source: &str,
-    define_alloca: bool,
+    should_define_alloca: bool,
 ) -> Result<String, StagexGawkError> {
     let object = format!("{}.o", source.trim_end_matches(".c"));
     let mut args = vec!["-c".to_string()];
-    args.extend_from_slice(common_args);
-    if define_alloca {
+    args.extend_from_slice(context.common_args);
+    if should_define_alloca {
         args.push("-Dalloca=malloc".to_string());
     }
     args.push(source.to_string());
     args.push("-o".to_string());
     args.push(object.clone());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("gawk-{}-compile.stderr.txt", source.trim_end_matches(".c"))),
+        &context
+            .request
+            .scratch_dir
+            .join(format!("gawk-{}-compile.stderr.txt", source.trim_end_matches(".c"))),
     )?;
-    let object_path = source_root.join(&object);
+    let object_path = context.source_root.join(&object);
     add_owner_read_write_mode(&object_path)?;
     validate_nonempty_artifact(&object_path, "Gawk object")?;
     assert_eq!(
@@ -616,7 +629,7 @@ fn compile_gawk_source(
             .unwrap_or(0),
         GAWK_OBJECT_OWNER_READ_WRITE_MASK
     );
-    assert!(source_root.join(source).is_file());
+    assert!(context.source_root.join(source).is_file());
     Ok(object)
 }
 
@@ -754,11 +767,13 @@ fn run_gawk_smoke(
         &args,
         smoke,
         &gawk_environment(),
-        &stdin_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -776,11 +791,13 @@ fn run_negative_smoke(gawk: &Path, smoke: &Path) -> Result<(PathBuf, i32), Stage
         &args,
         smoke,
         &gawk_environment(),
-        &stdin_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GAWK_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GAWK_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     if exit_code == 0 {
         return Err(StagexGawkError::Materialization("invalid Gawk program unexpectedly succeeded".to_string()));
@@ -863,7 +880,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
             "{label} mismatch: expected {expected:?}, observed {observed:?}"
         )));
     }
-    assert_eq!(u64::try_from(observed.len()).unwrap_or(u64::MAX), metadata.len());
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     assert_eq!(observed, expected);
     Ok(())
 }

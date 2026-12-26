@@ -101,7 +101,7 @@ fn parse_unified_patch(text: &str) -> Result<UnifiedPatch, UnifiedPatchError> {
     let lines = text.lines().collect::<Vec<_>>();
     validate_patch_lines(&lines)?;
     let mut index = 0usize;
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(PATCH_FILE_COUNT_MAX);
     let mut hunk_count = 0usize;
     while index < lines.len() {
         let (file_patch, next_index) = parse_file_patch(&lines, index, &mut hunk_count)?;
@@ -154,7 +154,7 @@ fn parse_file_patch(
     let new_line = required_line(lines, index, "new path")?;
     index = index.saturating_add(1);
     let relative_path = parse_patch_paths(old_line, new_line)?;
-    let mut hunks = Vec::new();
+    let mut hunks = Vec::with_capacity(PATCH_HUNK_COUNT_MAX.min(64));
     while index < lines.len() && !lines[index].starts_with("diff --git ") {
         let (hunk, next_index) = parse_hunk(lines, index)?;
         hunks.push(hunk);
@@ -188,8 +188,8 @@ fn parse_patch_paths(old_line: &str, new_line: &str) -> Result<String, UnifiedPa
     }
     let path = Path::new(old_path);
     let component_count = path.components().count();
-    let all_normal = path.components().all(|component| matches!(component, Component::Normal(_)));
-    if component_count != 1 || !all_normal {
+    let is_all_normal = path.components().all(|component| matches!(component, Component::Normal(_)));
+    if component_count != 1 || !is_all_normal {
         return Err(UnifiedPatchError::Invalid(format!("patch path must be one relative filename: {old_path}")));
     }
     assert_eq!(old_path, new_path);
@@ -201,7 +201,7 @@ fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize), Unifi
     let header = required_line(lines, start_index, "hunk header")?;
     let (old_start, old_count, new_start, new_count) = parse_hunk_header(header)?;
     let mut index = start_index.saturating_add(1);
-    let mut hunk_lines = Vec::new();
+    let mut hunk_lines = Vec::with_capacity(lines.len().saturating_sub(index));
     while index < lines.len() {
         let line = lines[index];
         if line.starts_with(HUNK_HEADER_PREFIX) || line.starts_with("diff --git ") {
@@ -285,15 +285,17 @@ fn parse_hunk_line(line: &str, index: usize) -> Result<HunkLine, UnifiedPatchErr
 fn validate_hunk_counts(old_count: u32, new_count: u32, lines: &[HunkLine]) -> Result<(), UnifiedPatchError> {
     let observed_old = lines.iter().filter(|line| !matches!(line, HunkLine::Add(_))).count();
     let observed_new = lines.iter().filter(|line| !matches!(line, HunkLine::Remove(_))).count();
-    if observed_old != usize::try_from(old_count).unwrap_or(usize::MAX)
-        || observed_new != usize::try_from(new_count).unwrap_or(usize::MAX)
-    {
+    let expected_old = usize::try_from(old_count)
+        .map_err(|_| UnifiedPatchError::Invalid("hunk old count does not fit usize".to_string()))?;
+    let expected_new = usize::try_from(new_count)
+        .map_err(|_| UnifiedPatchError::Invalid("hunk new count does not fit usize".to_string()))?;
+    if observed_old != expected_old || observed_new != expected_new {
         return Err(UnifiedPatchError::Invalid(format!(
             "hunk count mismatch: header old/new {old_count}/{new_count}, observed {observed_old}/{observed_new}"
         )));
     }
     assert!(!lines.is_empty());
-    assert!(observed_old > 0 || observed_new > 0);
+    assert!(observed_old.saturating_add(observed_new) > 0);
     Ok(())
 }
 
@@ -305,7 +307,7 @@ fn apply_file_patch(original: &str, patch: &FilePatch) -> Result<String, Unified
         )));
     }
     let original_lines = original.lines().collect::<Vec<_>>();
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(original_lines.len());
     let mut cursor = 0usize;
     for hunk in &patch.hunks {
         let target = usize::try_from(hunk.old_start.saturating_sub(1))

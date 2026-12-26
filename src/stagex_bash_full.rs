@@ -13,8 +13,10 @@ const BASH_FULL_REGULAR_MODE: u32 = 0o644;
 const BASH_FULL_BUILTIN_DEFINITION_COUNT: usize = 43;
 const BASH_FULL_GENERATED_FILE_COUNT: usize = 42;
 const BASH_FULL_PIPE_SIZE_BYTES: u32 = 512;
+#[cfg(test)]
 const BASH_FULL_GENERATOR_BUILD_COMMAND_COUNT: u32 = 2;
 const BASH_FULL_GENERATOR_COMMAND_COUNT: u32 = 40;
+#[cfg(test)]
 const BASH_FULL_GENERATOR_NON_CLAIM: &str = "this generator probe binds Bash 2.05b mkbuiltins output only; it does not prove a full shell, configure compatibility, binutils, or provider admission";
 const BASH_FULL_STATIC_BUILTIN_SOURCE_COUNT: usize = 5;
 const BASH_FULL_GENERATED_BUILTIN_SOURCE_COUNT: usize = 39;
@@ -110,6 +112,7 @@ pub(crate) struct BashFullGeneratorRequest<'a> {
     pub scratch_dir: &'a Path,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct BashFullGeneratorReport {
     pub format: &'static str,
@@ -184,6 +187,7 @@ pub(crate) struct BashFullInventoryReport {
 
 pub(crate) type StagexBashFullError = crate::stagex_common::StagexRuntimeError;
 
+#[cfg(test)]
 pub(crate) fn derive_bash_full_generator(
     request: BashFullGeneratorRequest<'_>,
 ) -> Result<BashFullGeneratorReport, StagexBashFullError> {
@@ -621,11 +625,13 @@ fn run_shell_success(
         arguments,
         smoke,
         &BTreeMap::<String, String>::new(),
-        &stdin_path,
-        BASH_FULL_ARTIFACT_BYTES_MAX,
-        &stdout_path,
-        BASH_FULL_ARTIFACT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BASH_FULL_ARTIFACT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BASH_FULL_ARTIFACT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -665,11 +671,13 @@ fn run_shell_negative(bash: &Path, smoke: &Path) -> Result<(PathBuf, i32), Stage
         &args,
         smoke,
         &BTreeMap::<String, String>::new(),
-        &stdin_path,
-        BASH_FULL_ARTIFACT_BYTES_MAX,
-        &stdout_path,
-        BASH_FULL_ARTIFACT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BASH_FULL_ARTIFACT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BASH_FULL_ARTIFACT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     if exit_code == 0 {
         return Err(StagexBashFullError::Materialization("full Bash accepted malformed shell input".to_string()));
@@ -764,7 +772,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
         return Err(StagexBashFullError::Materialization(format!("{label} bytes differ")));
     }
     assert_eq!(observed, expected);
-    assert!(u64::try_from(observed.len()).unwrap_or(u64::MAX) <= BASH_FULL_ARTIFACT_BYTES_MAX);
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     Ok(())
 }
 
@@ -899,10 +907,10 @@ fn generate_builtins(
 }
 
 fn is_non_generated_definition(definition: &str) -> bool {
-    let non_generated = matches!(definition, "common" | "evalstring" | "evalfile" | "reserved");
+    let is_non_generated = matches!(definition, "common" | "evalstring" | "evalfile" | "reserved");
     assert!(!definition.is_empty());
     assert!(definition.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
-    non_generated
+    is_non_generated
 }
 
 fn run_generator(

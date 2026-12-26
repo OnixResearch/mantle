@@ -42,7 +42,7 @@ const BZIP2_SMOKE_BLAKE3: &str = "b37fa30b2c16ae67d4e023b19fbecf3b10dab989e5fded
 pub(crate) const BZIP2_CONFIGURED_SOURCE_BLAKE3: &str =
     "a3e8d977c0652889d2714f7eb9d1cfbe48581c05c7b7e3b79405334504fedd73";
 const BZIP2_COMMON_FLAGS: [&str; 3] = ["-D_FILE_OFFSET_BITS=64", "-I.", "-c"];
-const BZIP2_LIBRARY_SOURCES: [&str; BZIP2_LIBRARY_COMPILE_COUNT as usize] = [
+const BZIP2_LIBRARY_SOURCES: [&str; 7] = [
     "blocksort",
     "huffman",
     "crctable",
@@ -51,7 +51,7 @@ const BZIP2_LIBRARY_SOURCES: [&str; BZIP2_LIBRARY_COMPILE_COUNT as usize] = [
     "decompress",
     "bzlib",
 ];
-const BZIP2_REWRITES: [(&str, &str); BZIP2_REWRITE_COMMAND_COUNT as usize] = [
+const BZIP2_REWRITES: [(&str, &str); 3] = [
     ("s/retVal = utime ( dstName, \\&uTimBuf );/retVal = 0;/", "disable unavailable utime preservation"),
     (
         "s/retVal = fchmod ( fd, fileMetaInfo.st_mode );/retVal = 0;/",
@@ -242,7 +242,7 @@ fn apply_source_rewrites(request: &Bzip2InventoryRequest<'_>, source_root: &Path
     if text.contains("retVal = fchmod") || text.contains("(void) fchown") || text.contains("retVal = utime") {
         return Err(StagexBzip2Error::Materialization("bzip2 protected source rewrites were incomplete".to_string()));
     }
-    assert_eq!(BZIP2_REWRITES.len(), usize::try_from(BZIP2_REWRITE_COMMAND_COUNT).unwrap());
+    assert_eq!(u32::try_from(BZIP2_REWRITES.len()), Ok(BZIP2_REWRITE_COMMAND_COUNT));
     assert!(text.contains("retVal = 0;"));
     Ok(())
 }
@@ -256,9 +256,9 @@ fn build_bzip2(
     for (index, source_name) in BZIP2_LIBRARY_SOURCES.iter().enumerate() {
         compile_source(request, &compiler, source_root, source_name, index)?;
     }
-    let bzip2_index = usize::try_from(BZIP2_LIBRARY_COMPILE_COUNT).unwrap();
+    let bzip2_index = BZIP2_LIBRARY_SOURCES.len();
     compile_source(request, &compiler, source_root, "bzip2", bzip2_index)?;
-    let recover_index = bzip2_index.checked_add(1).unwrap();
+    let recover_index = bzip2_index.saturating_add(1);
     compile_source(request, &compiler, source_root, "bzip2recover", recover_index)?;
     let bzip2 = output_root.join("bzip2");
     let mut bzip2_objects = vec!["bzip2.o"];
@@ -273,9 +273,17 @@ fn build_bzip2(
             }
         })
         .collect::<Vec<_>>();
-    link_executable(request, &compiler, source_root, &bzip2, &bzip2_object_names, "bzip2-link")?;
+    link_executable(request, &compiler, source_root, &Bzip2LinkTarget {
+        output: &bzip2,
+        objects: &bzip2_object_names,
+        log_name: "bzip2-link",
+    })?;
     let recover = output_root.join("bzip2recover");
-    link_executable(request, &compiler, source_root, &recover, &["bzip2recover.o".to_string()], "bzip2recover-link")?;
+    link_executable(request, &compiler, source_root, &Bzip2LinkTarget {
+        output: &recover,
+        objects: &["bzip2recover.o".to_string()],
+        log_name: "bzip2recover-link",
+    })?;
     crate::stagex_tinycc::set_owner_executable(&bzip2)?;
     crate::stagex_tinycc::set_owner_executable(&recover)?;
     validate_nonempty_file(&bzip2, "bzip2 1.0.8")?;
@@ -308,13 +316,17 @@ fn compile_source(
     Ok(())
 }
 
+struct Bzip2LinkTarget<'a> {
+    output: &'a Path,
+    objects: &'a [String],
+    log_name: &'a str,
+}
+
 fn link_executable(
     request: &Bzip2InventoryRequest<'_>,
     compiler: &Path,
     source_root: &Path,
-    output: &Path,
-    objects: &[String],
-    log_name: &str,
+    target: &Bzip2LinkTarget<'_>,
 ) -> Result<(), StagexBzip2Error> {
     let libdir = request.tinycc27_root.join("lib/mes");
     let runtime = libdir.join("tcc");
@@ -324,9 +336,9 @@ fn link_executable(
         "-B".to_string(),
         crate::stagex_mes_lib::utf8_absolute(&runtime, "TinyCC runtime")?.to_string(),
         "-o".to_string(),
-        crate::stagex_mes_lib::utf8_absolute(output, "bzip2 output")?.to_string(),
+        crate::stagex_mes_lib::utf8_absolute(target.output, "bzip2 output")?.to_string(),
     ];
-    args.extend(objects.iter().cloned());
+    args.extend(target.objects.iter().cloned());
     args.extend([
         crate::stagex_mes_lib::utf8_absolute(&libdir.join("crt1.o"), "TinyCC crt1")?.to_string(),
         crate::stagex_mes_lib::utf8_absolute(&libdir.join("libc.a"), "TinyCC libc")?.to_string(),
@@ -337,9 +349,9 @@ fn link_executable(
         &args,
         source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("{log_name}.stderr.txt")),
+        &request.scratch_dir.join(format!("{}.stderr.txt", target.log_name)),
     )?;
-    assert!(!objects.is_empty());
+    assert!(!target.objects.is_empty());
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(())
 }
@@ -498,7 +510,8 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexBzip2Error>
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexBzip2Error::Materialization(format!("reading {label} bytes: {error}")))?;
-    let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexBzip2Error::Materialization(format!("{label} length does not fit u64")))?;
     if bytes_len > BZIP2_FILE_BYTES_MAX {
         return Err(StagexBzip2Error::Materialization(format!("{label} exceeds {BZIP2_FILE_BYTES_MAX} bytes")));
     }

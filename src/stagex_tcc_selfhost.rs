@@ -12,6 +12,7 @@ const REPORT_FORMAT: &str = "mantle-stagex-tcc-musl-selfhost-inventory-v1";
 const NON_CLAIM: &str = "this inventory binds TinyCC 0.9.27 rebuilt from separate compiler objects by the protected TinyCC musl-v2 predecessor and linked by the declared TinyCC 0.9.26 path only; it does not prove native-runtime replacement, the later GNU/GCC/binutils chain, or provider admission";
 const BUILD_COMMAND_COUNT: u32 = 13;
 const SMOKE_COMMAND_COUNT: u32 = 1;
+#[cfg(test)]
 const COMPILER_SOURCE_COUNT: u32 = 10;
 const OUTPUT_COUNT: usize = 7;
 const FILE_BYTES_MAX: u64 = 64 * 1_024 * 1_024;
@@ -22,7 +23,7 @@ const PATCHED_SOURCE_BLAKE3: &str = "5e918d19d4d7151f17a5a81bd07d25fd8a55e57037b
 const OBJECT_TREE_BLAKE3: &str = "e5c7d2d26adf9230fa6c713ae526d666089c31d9bca4a32c3bdc4a876a01ae39";
 const SMOKE_OBJECT_BLAKE3: &str = "cc40480286f053fc69e7d17431b4cf5de82b477b0f84e646717cd6c3c71cecb1";
 const SMOKE_SOURCE: &[u8] = b"#include <stdarg.h>\nstruct item { int first; int second; };\nstatic const struct item item = { .second = 2, .first = 1 };\nstatic int first_variadic(int ignored, ...) { va_list arguments; int value; va_start(arguments, ignored); value = va_arg(arguments, int); va_end(arguments); return value; }\nint smoke(void) { return item.first == 1 && item.second == 2 && first_variadic(0, 1) == 1 ? 0 : 1; }\n";
-const COMPILER_SOURCES: [&str; COMPILER_SOURCE_COUNT as usize] = [
+const COMPILER_SOURCES: [&str; 10] = [
     "tcc.c",
     "libtcc.c",
     "tccpp.c",
@@ -440,7 +441,7 @@ fn archive_args(object_root: &Path, archive: &Path) -> Result<Vec<String>, Error
     for source in COMPILER_SOURCES.iter().skip(1) {
         args.push(absolute_utf8(&object_root.join(source.replace(".c", ".o")), "TinyCC self-host library object")?);
     }
-    assert_eq!(args.len(), COMPILER_SOURCE_COUNT as usize + 2);
+    assert_eq!(args.len(), COMPILER_SOURCES.len() + 2);
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(args)
 }

@@ -27,6 +27,7 @@ const FLEX_RECORD_HASH: &str = "sha256-HBPAUDpqF4HYocMD3YDIk6OaIUrZw8Gk3K59OmHB6
 const FLEX_RECORD_URL: &str = "https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz";
 const FLEX_RECORD_PAYLOAD_ENCODING: &str = "tarball-archive-v1";
 const FLEX_RECORD_UNPACK: &str = "1";
+#[cfg(test)]
 const FLEX_SOURCE_ARTIFACT_COUNT: usize = 2;
 const REQUIRED_SOURCE_FILES: &[&str] = &[
     "src/main.c",
@@ -54,7 +55,9 @@ const FLEX_SMOKE_COMMAND_COUNT: u32 = 4;
 const FLEX_OUTPUT_COUNT: usize = 7;
 const FLEX_EXECUTABLE_MODE: u32 = 0o755;
 const FLEX_REGULAR_MODE: u32 = 0o644;
+#[cfg(test)]
 const FLEX_PERMISSION_MODE_MASK: u32 = 0o777;
+#[cfg(test)]
 const FLEX_NO_PERMISSION_MODE: u32 = 0o000;
 const FLEX_EXECUTE_MODE_MASK: u32 = 0o111;
 const ELF_MAGIC_BYTES: usize = 4;
@@ -172,6 +175,7 @@ pub(crate) type FlexInventoryRequest<'a> = crate::stagex_common::StagexM4MuslInv
 
 pub(crate) type StagexFlexError = crate::stagex_common::StagexPlanError;
 
+#[cfg(test)]
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); FLEX_SOURCE_ARTIFACT_COUNT] {
     [
         (FLEX_SOURCE_ARTIFACT_ID, FLEX_SOURCE_CONTENT_BLAKE3),
@@ -742,27 +746,27 @@ fn replace_c_function(
 
 fn find_balanced_c_function_end(text: &str, open: usize, label: &str) -> Result<usize, StagexFlexError> {
     let mut depth = 0_u32;
-    let mut in_string = false;
-    let mut in_character = false;
-    let mut escaped = false;
+    let mut is_in_string = false;
+    let mut is_in_character = false;
+    let mut is_escaped = false;
     for (relative, byte) in text.as_bytes()[open..].iter().copied().enumerate() {
-        if escaped {
-            escaped = false;
+        if is_escaped {
+            is_escaped = false;
             continue;
         }
-        if byte == b'\\' && (in_string || in_character) {
-            escaped = true;
+        if byte == b'\\' && (is_in_string || is_in_character) {
+            is_escaped = true;
             continue;
         }
-        if byte == b'"' && !in_character {
-            in_string = !in_string;
+        if byte == b'"' && !is_in_character {
+            is_in_string = !is_in_string;
             continue;
         }
-        if byte == b'\'' && !in_string {
-            in_character = !in_character;
+        if byte == b'\'' && !is_in_string {
+            is_in_character = !is_in_character;
             continue;
         }
-        if in_string || in_character {
+        if is_in_string || is_in_character {
             continue;
         }
         if byte == b'{' {
@@ -1396,10 +1400,15 @@ fn build_libfl(
     output_lib: &Path,
     compiler: &Path,
 ) -> Result<(PathBuf, PathBuf), StagexFlexError> {
+    let build_context = FlexAuxBuildContext {
+        request,
+        source_root,
+        compiler,
+    };
     let main_source = source_root.join("stagex-libfl-main.c");
     let main_object = source_root.join("stagex-libfl-main.o");
     crate::stagex_mes_lib::write_create_new(&main_source, b"int yywrap(void) { return 1; }\n")?;
-    compile_absolute_source(request, source_root, compiler, &main_source, &main_object, "libfl-main")?;
+    compile_absolute_source(&build_context, &main_source, &main_object, "libfl-main")?;
     fs::set_permissions(&main_object, fs::Permissions::from_mode(FLEX_REGULAR_MODE))
         .map_err(|error| StagexFlexError::Materialization(format!("setting libfl object mode: {error}")))?;
     let libfl = output_lib.join("libfl.a");
@@ -1411,26 +1420,30 @@ fn build_libfl(
         &consumer_source,
         b"int yywrap(void);\nint main(void) { return yywrap() == 1 ? 0 : 1; }\n",
     )?;
-    compile_absolute_source(request, source_root, compiler, &consumer_source, &consumer_object, "libfl-consumer")?;
+    compile_absolute_source(&build_context, &consumer_source, &consumer_object, "libfl-consumer")?;
     fs::set_permissions(&consumer_object, fs::Permissions::from_mode(FLEX_REGULAR_MODE))
         .map_err(|error| StagexFlexError::Materialization(format!("setting libfl consumer object mode: {error}")))?;
-    link_libfl_consumer(request, source_root, compiler, &consumer_object, &libfl, &consumer)?;
+    link_libfl_consumer(&build_context, &consumer_object, &libfl, &consumer)?;
     assert!(libfl.is_file());
     assert!(consumer.is_file());
     Ok((libfl, consumer))
 }
 
+struct FlexAuxBuildContext<'a> {
+    request: &'a FlexInventoryRequest<'a>,
+    source_root: &'a Path,
+    compiler: &'a Path,
+}
+
 fn compile_absolute_source(
-    request: &FlexInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
+    context: &FlexAuxBuildContext<'_>,
     source: &Path,
     object: &Path,
     label: &str,
 ) -> Result<(), StagexFlexError> {
     let args = vec![
         "-c".to_string(),
-        format!("-I{}", utf8_absolute(&request.musl_native_root.join("include"), "native musl include")?),
+        format!("-I{}", utf8_absolute(&context.request.musl_native_root.join("include"), "native musl include")?),
         source
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
@@ -1444,11 +1457,11 @@ fn compile_absolute_source(
             .to_string(),
     ];
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("{label}-compile.stderr.txt")),
+        &context.request.scratch_dir.join(format!("{label}-compile.stderr.txt")),
     )?;
     validate_nonempty_artifact(object, "Flex auxiliary object")?;
     assert!(source.is_file());
@@ -1501,9 +1514,7 @@ fn append_fixed_field(bytes: &mut Vec<u8>, value: &str, width: usize) -> Result<
 }
 
 fn link_libfl_consumer(
-    request: &FlexInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
+    context: &FlexAuxBuildContext<'_>,
     object: &Path,
     archive: &Path,
     output: &Path,
@@ -1513,21 +1524,21 @@ fn link_libfl_consumer(
         "-static".to_string(),
         "-o".to_string(),
         utf8_absolute(output, "libfl consumer")?.to_string(),
-        utf8_absolute(&request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
+        utf8_absolute(&context.request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
         object
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
             .ok_or_else(|| StagexFlexError::Materialization("libfl consumer object name is invalid".to_string()))?
             .to_string(),
         utf8_absolute(archive, "libfl archive")?.to_string(),
-        utf8_absolute(&request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string(),
+        utf8_absolute(&context.request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string(),
     ];
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join("libfl-consumer-link.stderr.txt"),
+        &context.request.scratch_dir.join("libfl-consumer-link.stderr.txt"),
     )?;
     fs::set_permissions(output, fs::Permissions::from_mode(FLEX_EXECUTABLE_MODE))
         .map_err(|error| StagexFlexError::Materialization(format!("setting libfl consumer mode: {error}")))?;
@@ -1552,14 +1563,14 @@ fn run_checked_smokes(
     fs::create_dir(&smoke)
         .map_err(|error| StagexFlexError::Materialization(format!("creating Flex smoke root: {error}")))?;
     let environment = flex_environment(request)?;
-    let consumer = run_flex_success(&products.consumer, &smoke, "libfl-consumer", &[], b"", &BTreeMap::new())?;
+    let consumer = run_flex_success(&products.consumer, &smoke, "libfl-consumer", &[], &BTreeMap::new())?;
     require_exact_bytes(&consumer, b"", "libfl consumer stdout")?;
-    let version = run_flex_success(&products.flex, &smoke, "version", &["--version"], b"", &environment)?;
+    let version = run_flex_success(&products.flex, &smoke, "version", &["--version"], &environment)?;
     require_contains(&version, b"flex 2.6.4", "Flex version observation")?;
     let positive_l = smoke.join("positive.l");
     crate::stagex_mes_lib::write_create_new(&positive_l, b"%%\nhello  ECHO;\n%%\nint yywrap(void) { return 1; }\n")?;
     let positive_stdout =
-        run_flex_success(&products.flex, &smoke, "positive", &["-o", "positive.c", "positive.l"], b"", &environment)?;
+        run_flex_success(&products.flex, &smoke, "positive", &["-o", "positive.c", "positive.l"], &environment)?;
     require_exact_bytes(&positive_stdout, b"", "Flex positive stdout")?;
     let positive_source = smoke.join("positive.c");
     validate_nonempty_artifact(&positive_source, "Flex positive scanner source")?;
@@ -1579,24 +1590,25 @@ fn run_flex_success(
     smoke: &Path,
     label: &str,
     arguments: &[&str],
-    stdin_bytes: &[u8],
     environment: &BTreeMap<String, String>,
 ) -> Result<PathBuf, StagexFlexError> {
     let stdin_path = smoke.join(format!("{label}.in"));
     let stdout_path = smoke.join(format!("{label}.out"));
     let stderr_path = smoke.join(format!("{label}.stderr.txt"));
-    crate::stagex_mes_lib::write_create_new(&stdin_path, stdin_bytes)?;
+    crate::stagex_mes_lib::write_create_new(&stdin_path, b"")?;
     let args = arguments.iter().map(|argument| (*argument).to_string()).collect::<Vec<_>>();
     crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout(
         executable,
         &args,
         smoke,
         environment,
-        &stdin_path,
-        FLEX_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        FLEX_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: FLEX_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: FLEX_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -1620,11 +1632,13 @@ fn run_negative_smoke(
         &args,
         smoke,
         environment,
-        &stdin_path,
-        FLEX_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        FLEX_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: FLEX_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: FLEX_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     let retained_bytes = smoke.join("negative.c").metadata().map(|value| value.len()).unwrap_or(0);
     if exit_code == 0 || retained_bytes != 0 {
@@ -1705,7 +1719,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
     if observed != expected {
         return Err(StagexFlexError::Materialization(format!("{label} bytes differ")));
     }
-    assert_eq!(u64::try_from(observed.len()).unwrap_or(u64::MAX), metadata.len());
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     assert_eq!(observed, expected);
     Ok(())
 }

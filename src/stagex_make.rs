@@ -76,7 +76,7 @@ struct MakeCompileSpec {
     flags: &'static [&'static str],
 }
 
-const MAKE_COMPILE_SPECS: [MakeCompileSpec; MAKE_SOURCE_COMPILE_COUNT as usize] = [
+const MAKE_COMPILE_SPECS: [MakeCompileSpec; 27] = [
     MakeCompileSpec {
         source: "getopt.c",
         output: "getopt.o",
@@ -481,7 +481,7 @@ fn build_make(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU Make 3.82")?;
-    assert_eq!(MAKE_COMPILE_SPECS.len(), usize::try_from(MAKE_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(MAKE_COMPILE_SPECS.len()), Ok(MAKE_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -750,9 +750,9 @@ fn validate_make_source_record(record: &SourceRecord) -> Result<(), StagexMakeEr
 }
 
 fn valid_source_file_entry(file: &SourceFileEntry) -> bool {
-    let content_shape_valid = file.content_hex.is_some() || file.chunk_count.is_some();
-    let path_valid = !file.path.is_empty() && !file.path.starts_with('/');
-    content_shape_valid && path_valid && !file.blake3.is_empty()
+    let is_content_shape_valid = file.content_hex.is_some() || file.chunk_count.is_some();
+    let is_path_valid = !file.path.is_empty() && !file.path.starts_with('/');
+    is_content_shape_valid && is_path_valid && !file.blake3.is_empty()
 }
 
 #[cfg(test)]

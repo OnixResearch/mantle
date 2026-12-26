@@ -68,7 +68,7 @@ const M4_COMMON_FLAGS: [&str; 6] = [
     "-c",
     "-o",
 ];
-const M4_LIB_SOURCES: [&str; M4_LIB_COMPILE_COUNT as usize] = [
+const M4_LIB_SOURCES: [&str; 18] = [
     "cloexec",
     "close-stream",
     "dup-safer",
@@ -88,7 +88,7 @@ const M4_LIB_SOURCES: [&str; M4_LIB_COMPILE_COUNT as usize] = [
     "xmalloc",
     "xvasprintf",
 ];
-const M4_APP_SOURCES: [&str; M4_APP_COMPILE_COUNT as usize] = [
+const M4_APP_SOURCES: [&str; 11] = [
     "m4", "builtin", "debug", "eval", "format", "freeze", "input", "macro", "output", "path", "symtab",
 ];
 const M4_MACRO_INPUT: &[u8] =
@@ -295,7 +295,9 @@ fn validate_native_musl_inputs(root: &Path) -> Result<(), StagexM4Error> {
         let expected = crate::stagex_musl_native::EXPECTED_OUTPUTS
             .iter()
             .find(|output| output.artifact_id == artifact_id)
-            .expect("native musl input identity is fixed")
+            .ok_or_else(|| {
+                StagexM4Error::Materialization(format!("missing fixed native musl output expectation: {artifact_id}"))
+            })?
             .digest_blake3;
         validate_file_digest(&root.join(relative), expected, artifact_id)?;
     }
@@ -360,7 +362,8 @@ fn has_builtin_table_entry(line: &str, name: &str) -> bool {
 fn validate_compile_source_set(source_root: &Path) -> Result<(), StagexM4Error> {
     let paths = compile_source_paths();
     let unique = paths.iter().collect::<BTreeSet<_>>();
-    if paths.len() != usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap() || unique.len() != paths.len() {
+    let expected_count = M4_LIB_SOURCES.len() + M4_APP_SOURCES.len();
+    if paths.len() != expected_count || unique.len() != paths.len() {
         return Err(StagexM4Error::Materialization(
             "GNU M4 compile source set is incomplete or contains duplicates".to_string(),
         ));
@@ -376,10 +379,11 @@ fn validate_compile_source_set(source_root: &Path) -> Result<(), StagexM4Error> 
 }
 
 fn compile_source_paths() -> Vec<String> {
-    let mut paths = Vec::with_capacity(usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    let expected_count = M4_LIB_SOURCES.len() + M4_APP_SOURCES.len();
+    let mut paths = Vec::with_capacity(expected_count);
     paths.extend(M4_LIB_SOURCES.iter().map(|name| format!("lib/{name}.c")));
     paths.extend(M4_APP_SOURCES.iter().map(|name| format!("src/{name}.c")));
-    assert_eq!(paths.len(), usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(paths.len(), expected_count);
     assert!(!paths.is_empty());
     paths
 }
@@ -402,7 +406,7 @@ fn build_m4(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU M4 1.4.7")?;
-    assert_eq!(object_paths.len(), usize::try_from(M4_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(object_paths.len()), Ok(M4_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -415,7 +419,10 @@ fn compile_m4_objects(
     let source_paths = compile_source_paths();
     let mut object_paths = Vec::with_capacity(source_paths.len());
     for (index, source) in source_paths.iter().enumerate() {
-        let object = source.strip_suffix(".c").expect("source suffix is fixed").to_string() + ".o";
+        let stem = source
+            .strip_suffix(".c")
+            .ok_or_else(|| StagexM4Error::Materialization(format!("GNU M4 source lacks .c suffix: {source}")))?;
+        let object = format!("{stem}.o");
         let args = compile_args(request.musl_native_root, source, &object)?;
         crate::stagex_mes_lib::run_bounded_process(
             compiler,
@@ -535,7 +542,16 @@ fn run_version_smoke(
     smoke_root: &Path,
 ) -> Result<PathBuf, StagexM4Error> {
     let stdout = smoke_root.join("version.txt");
-    run_capture(request, m4, &["--version"], source_root, &stdout, "version")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &stdout,
+            label: "version",
+        },
+        &["--version"],
+    )?;
     let bytes = read_bounded_file(&stdout, "GNU M4 version output")?;
     if !bytes.windows(b"GNU M4 1.4.7".len()).any(|window| window == b"GNU M4 1.4.7") {
         return Err(StagexM4Error::Materialization("GNU M4 version output mismatch".to_string()));
@@ -558,7 +574,7 @@ fn run_exact_smoke(
     smoke_root: &Path,
     kind: MacroSmokeKind,
 ) -> Result<PathBuf, StagexM4Error> {
-    let (name, input_bytes, expected, prefixed) = match kind {
+    let (name, input_bytes, expected, is_prefixed) = match kind {
         MacroSmokeKind::Ordinary => ("macro", M4_MACRO_INPUT, M4_MACRO_EXPECTED, false),
         MacroSmokeKind::Prefixed => ("prefix", M4_PREFIX_INPUT, M4_PREFIX_EXPECTED, true),
     };
@@ -566,11 +582,20 @@ fn run_exact_smoke(
     let output = smoke_root.join(format!("{name}.out"));
     crate::stagex_mes_lib::write_create_new(&input, input_bytes)?;
     let mut args = Vec::with_capacity(M4_INVOCATION_ARG_COUNT_MAX);
-    if prefixed {
+    if is_prefixed {
         args.push("-P");
     }
     args.push(crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 smoke input")?);
-    run_capture(request, m4, &args, source_root, &output, name)?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: name,
+        },
+        &args,
+    )?;
     require_exact_bytes(&output, expected, name)?;
     assert!(output.is_file());
     assert!(!args.is_empty());
@@ -587,7 +612,16 @@ fn run_prefix_negative_smoke(
     let output = smoke_root.join("prefix-negative.out");
     crate::stagex_mes_lib::write_create_new(&input, M4_PREFIX_NEGATIVE_INPUT)?;
     let input_arg = crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 prefix-negative input")?;
-    run_capture(request, m4, &["-P", input_arg], source_root, &output, "prefix-negative")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: "prefix-negative",
+        },
+        &["-P", input_arg],
+    )?;
     let observed = read_bounded_file(&output, "GNU M4 prefix-negative output")?;
     if observed == M4_PREFIX_NEGATIVE_FORBIDDEN {
         return Err(StagexM4Error::Materialization("GNU M4 -P accepted the unprefixed define builtin".to_string()));
@@ -607,7 +641,16 @@ fn run_malformed_smoke(
     let output = smoke_root.join("malformed.out");
     crate::stagex_mes_lib::write_create_new(&input, M4_MALFORMED_INPUT)?;
     let input_arg = crate::stagex_mes_lib::utf8_absolute(&input, "GNU M4 malformed input")?;
-    let result = run_capture(request, m4, &[input_arg], source_root, &output, "malformed");
+    let result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: m4,
+            current_dir: source_root,
+            stdout: &output,
+            label: "malformed",
+        },
+        &[input_arg],
+    );
     require_rejected_process(result)?;
     let receipt = smoke_root.join("malformed-rejection.json");
     crate::stagex_mes_lib::write_create_new(&receipt, M4_REJECTION_RECEIPT)?;
@@ -618,23 +661,23 @@ fn run_malformed_smoke(
 
 fn run_capture<S: AsRef<std::ffi::OsStr>>(
     request: &M4InventoryRequest<'_>,
-    executable: &Path,
+    spec: &crate::stagex_mes_lib::BoundedCapturedCommand<'_>,
     args: &[S],
-    current_dir: &Path,
-    stdout: &Path,
-    label: &str,
 ) -> Result<(), StagexM4Error> {
+    let stderr_path = request.scratch_dir.join(format!("m4-{}.stderr.txt", spec.label));
     crate::stagex_mes_lib::run_bounded_process_capturing_stdout(
-        executable,
+        spec.executable,
         args,
-        current_dir,
+        spec.current_dir,
         &BTreeMap::<String, String>::new(),
-        stdout,
-        M4_FILE_BYTES_MAX,
-        &request.scratch_dir.join(format!("m4-{label}.stderr.txt")),
+        &crate::stagex_mes_lib::BoundedStdoutCapture {
+            stdout_path: spec.stdout,
+            stdout_bytes_max: M4_FILE_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
-    assert!(executable.is_file());
-    assert!(stdout.is_file());
+    assert!(spec.executable.is_file());
+    assert!(spec.stdout.is_file());
     Ok(())
 }
 
@@ -760,11 +803,13 @@ fn read_bounded_file(path: &Path, label: &str) -> Result<Vec<u8>, StagexM4Error>
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexM4Error::Materialization(format!("reading {label} bytes: {error}")))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > M4_FILE_BYTES_MAX {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexM4Error::Materialization(format!("{label} length does not fit u64")))?;
+    if bytes_len > M4_FILE_BYTES_MAX {
         return Err(StagexM4Error::Materialization(format!("{label} exceeds {M4_FILE_BYTES_MAX} bytes")));
     }
     assert!(!bytes.is_empty());
-    assert!(u64::try_from(bytes.len()).unwrap() <= M4_FILE_BYTES_MAX);
+    assert!(bytes_len <= M4_FILE_BYTES_MAX);
     Ok(bytes)
 }
 

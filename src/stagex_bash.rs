@@ -117,7 +117,7 @@ const BASH_HELPERS: [BashHelperSpec; BASH_HELPER_COUNT] = [
     },
 ];
 
-pub(crate) const CORE_SOURCES: [&str; BASH_CORE_COMPILE_COUNT as usize] = [
+pub(crate) const CORE_SOURCES: [&str; 42] = [
     "shell",
     "eval",
     "y.tab",
@@ -161,9 +161,8 @@ pub(crate) const CORE_SOURCES: [&str; BASH_CORE_COMPILE_COUNT as usize] = [
     "xmalloc",
     "siglist",
 ];
-pub(crate) const GLOB_SOURCES: [&str; BASH_GLOB_COMPILE_COUNT as usize] =
-    ["lib/glob/glob", "lib/glob/strmatch", "lib/glob/smatch"];
-pub(crate) const SH_LIBRARY_SOURCES: [&str; BASH_SH_LIBRARY_COMPILE_COUNT as usize] = [
+pub(crate) const GLOB_SOURCES: [&str; 3] = ["lib/glob/glob", "lib/glob/strmatch", "lib/glob/smatch"];
+pub(crate) const SH_LIBRARY_SOURCES: [&str; 39] = [
     "lib/sh/clktck",
     "lib/sh/getcwd",
     "lib/sh/getenv",
@@ -204,7 +203,7 @@ pub(crate) const SH_LIBRARY_SOURCES: [&str; BASH_SH_LIBRARY_COMPILE_COUNT as usi
     "lib/sh/xstrchr",
     "lib/sh/zcatfd",
 ];
-const BUILTIN_SOURCES: [&str; BASH_BUILTIN_COMPILE_COUNT as usize] = [
+const BUILTIN_SOURCES: [&str; 5] = [
     "builtins/common",
     "builtins/evalstring",
     "builtins/evalfile",
@@ -318,7 +317,8 @@ pub(crate) fn derive_bash_inventory(request: BashInventoryRequest<'_>) -> Result
     let report = BashInventoryReport {
         format: BASH_REPORT_FORMAT,
         configured_source_digest_blake3,
-        helper_count: u32::try_from(BASH_HELPER_COUNT).unwrap(),
+        helper_count: u32::try_from(BASH_HELPER_COUNT)
+            .map_err(|_| StagexBashError::Materialization("bash helper count overflow".to_string()))?,
         source_compile_count: BASH_SOURCE_COMPILE_COUNT,
         build_command_count: BASH_BUILD_COMMAND_COUNT,
         smoke_command_count: BASH_SMOKE_COMMAND_COUNT,
@@ -420,7 +420,7 @@ fn extract_heredoc(source: &[u8], tag: &str) -> Result<Vec<u8>, StagexBashError>
 }
 
 fn validate_helper_digests() -> Result<(), StagexBashError> {
-    let mut mismatches = Vec::new();
+    let mut mismatches = Vec::with_capacity(BASH_HELPERS.len());
     for helper in BASH_HELPERS {
         let bytes = extract_heredoc(BASH_RECIPE_SOURCE, helper.tag)?;
         let observed = blake3::hash(&bytes).to_hex().to_string();
@@ -445,36 +445,47 @@ fn build_bash(
     output_root: &Path,
 ) -> Result<PathBuf, StagexBashError> {
     let compiler = request.tinycc27_root.join("bin/tcc");
-    let mut objects = Vec::with_capacity(usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
-    compile_source_group(request, &compiler, source_root, &mut objects, "core", &CORE_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "generated", &[
+    let expected_compile_count = usize::try_from(BASH_SOURCE_COMPILE_COUNT)
+        .map_err(|_| StagexBashError::Materialization("bash compile count does not fit usize".to_string()))?;
+    let mut objects = Vec::with_capacity(expected_compile_count);
+    let build_context = BashBuildContext {
+        request,
+        compiler: &compiler,
+        source_root,
+    };
+    compile_source_group(&build_context, &mut objects, "core", &CORE_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "generated", &[
         "builtins/bootstrap_stubs",
         "lib/readline/readline_stub",
     ])?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "glob", &GLOB_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "tilde", &["lib/tilde/tilde"])?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "sh", &SH_LIBRARY_SOURCES)?;
-    compile_source_group(request, &compiler, source_root, &mut objects, "builtin", &BUILTIN_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "glob", &GLOB_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "tilde", &["lib/tilde/tilde"])?;
+    compile_source_group(&build_context, &mut objects, "sh", &SH_LIBRARY_SOURCES)?;
+    compile_source_group(&build_context, &mut objects, "builtin", &BUILTIN_SOURCES)?;
     let bash = output_root.join("bash");
     link_bash(request, &compiler, source_root, &bash, &objects)?;
     crate::stagex_tinycc::set_owner_executable(&bash)?;
     validate_nonempty_file(&bash, "bash 2.05b")?;
-    assert_eq!(objects.len(), usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(objects.len(), expected_compile_count);
     assert!(bash.is_file());
     Ok(bash)
 }
 
+struct BashBuildContext<'a> {
+    request: &'a BashInventoryRequest<'a>,
+    compiler: &'a Path,
+    source_root: &'a Path,
+}
+
 fn compile_source_group(
-    request: &BashInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
+    context: &BashBuildContext<'_>,
     objects: &mut Vec<String>,
     group: &str,
     sources: &[&str],
 ) -> Result<(), StagexBashError> {
     for (source_index, source_name) in sources.iter().enumerate() {
         let object = format!("bash-{group}-{source_index:02}.o");
-        let mut args = compiler_prefix(request.tinycc27_root)?;
+        let mut args = compiler_prefix(context.request.tinycc27_root)?;
         args.extend([
             "-I.".to_string(),
             "-Iinclude".to_string(),
@@ -487,17 +498,19 @@ fn compile_source_group(
             object.clone(),
         ]);
         crate::stagex_mes_lib::run_bounded_process(
-            compiler,
+            context.compiler,
             &args,
-            source_root,
+            context.source_root,
             &BTreeMap::<String, String>::new(),
-            &request.scratch_dir.join(format!("bash-compile-{group}-{source_index:02}.stderr.txt")),
+            &context.request.scratch_dir.join(format!("bash-compile-{group}-{source_index:02}.stderr.txt")),
         )?;
-        validate_nonempty_file(&source_root.join(&object), &object)?;
+        validate_nonempty_file(&context.source_root.join(&object), &object)?;
         objects.push(object);
     }
     assert!(!sources.is_empty());
-    assert!(objects.len() <= usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    let observed_count = u32::try_from(objects.len())
+        .map_err(|_| StagexBashError::Materialization("bash object count overflow".to_string()))?;
+    assert!(observed_count <= BASH_SOURCE_COMPILE_COUNT);
     Ok(())
 }
 
@@ -532,7 +545,7 @@ fn link_bash(
         &BTreeMap::<String, String>::new(),
         &request.scratch_dir.join("bash-link.stderr.txt"),
     )?;
-    assert_eq!(objects.len(), usize::try_from(BASH_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(objects.len()), Ok(BASH_SOURCE_COMPILE_COUNT));
     assert!(args.iter().all(|argument| !argument.is_empty()));
     Ok(())
 }
@@ -683,7 +696,7 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexBashError> 
     }
     let bytes =
         fs::read(path).map_err(|error| StagexBashError::Materialization(format!("reading {label}: {error}")))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), metadata.len());
+    assert_eq!(u64::try_from(bytes.len()), Ok(metadata.len()));
     assert!(!bytes.is_empty());
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

@@ -45,7 +45,7 @@ const SED_COMMON_FLAGS: [&str; 9] = [
     "-Ilib",
     "-c",
 ];
-const SED_LIB_SOURCES: [&str; SED_LIB_COMPILE_COUNT as usize] = [
+const SED_LIB_SOURCES: [&str; 8] = [
     "getline",
     "getopt1",
     "getopt",
@@ -55,7 +55,7 @@ const SED_LIB_SOURCES: [&str; SED_LIB_COMPILE_COUNT as usize] = [
     "mkstemp",
     "regex",
 ];
-const SED_APP_SOURCES: [&str; SED_APP_COMPILE_COUNT as usize] = ["compile", "execute", "regexp", "fmt", "sed"];
+const SED_APP_SOURCES: [&str; 5] = ["compile", "execute", "regexp", "fmt", "sed"];
 
 pub(crate) type SedExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
@@ -221,7 +221,7 @@ fn build_sed(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU sed 4.0.9")?;
-    assert_eq!(object_names.len(), usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(object_names.len()), Ok(SED_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }
@@ -269,7 +269,8 @@ fn compile_args(tinycc27_root: &Path, output: &Path, source: &Path) -> Result<Ve
 }
 
 fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>, StagexSedError> {
-    let mut names = Vec::with_capacity(usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap());
+    let expected_count = SED_LIB_SOURCES.len() + SED_APP_SOURCES.len();
+    let mut names = Vec::with_capacity(expected_count);
     for (directory, sources) in [("lib", SED_LIB_SOURCES.as_slice()), ("sed", SED_APP_SOURCES.as_slice())] {
         for source_name in sources {
             let target_name = format!("{directory}-{source_name}.o");
@@ -284,7 +285,7 @@ fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>
     }
     names.sort();
     names.dedup();
-    if names.len() != usize::try_from(SED_SOURCE_COMPILE_COUNT).unwrap() {
+    if names.len() != expected_count {
         return Err(StagexSedError::Materialization("GNU sed object names collide or are incomplete".to_string()));
     }
     assert!(names.iter().all(|name| link_root.join(name).is_file()));
@@ -430,7 +431,8 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexSedError> {
     validate_nonempty_file(path, label)?;
     let bytes =
         fs::read(path).map_err(|error| StagexSedError::Materialization(format!("reading {label} bytes: {error}")))?;
-    let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexSedError::Materialization(format!("{label} length does not fit u64")))?;
     if bytes_len > SED_FILE_BYTES_MAX {
         return Err(StagexSedError::Materialization(format!("{label} exceeds {SED_FILE_BYTES_MAX} bytes")));
     }

@@ -255,11 +255,11 @@ const ELF_MAGIC_BYTES: usize = 4;
 const EXECUTABLE_MODE_BITS: u32 = 0o111;
 const PROVIDER_EXECUTABLE_MODE: u32 = 0o755;
 const PROVIDER_DATA_MODE: u32 = 0o644;
-const PROVIDER_DIRECTORY_MODE: u32 = 0o755;
 const PROVIDER_PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE_MASK: u32 = 0o777;
 const RUNTIME_SMOKE_EXPECTED_EXIT: i32 = 42;
 const PROVIDER_ROLE_COUNT: usize = 4;
+#[cfg(test)]
 const PROJECTED_BINUTILS_OUTPUT_COUNT: usize = 3;
 const BINUTILS_GENERATED_SOURCE_OUTPUT_COUNT: usize = 22;
 const PROVIDER_PAYLOAD_BASE_COUNT: usize = 9;
@@ -992,12 +992,12 @@ fn validate_allowed_audit_events(events: &[ProtectedSeccompAuditEvent]) -> Resul
 }
 
 fn is_allowed_protected_exec_event(event: &ProtectedSeccompAuditEvent) -> bool {
-    let allowed = event.policy_decision == "allowed";
-    let protected = event.phase == "protected";
-    let exec_syscall = PROTECTED_EXEC_SYSCALLS.contains(&event.syscall.as_str());
+    let is_allowed = event.policy_decision == "allowed";
+    let is_protected = event.phase == "protected";
+    let is_exec_syscall = PROTECTED_EXEC_SYSCALLS.contains(&event.syscall.as_str());
     assert_eq!(PROTECTED_EXEC_SYSCALLS.len(), PROTECTED_EXEC_SYSCALL_COUNT);
     assert!(!PROTECTED_EXEC_SYSCALLS.iter().any(|syscall| syscall.is_empty()));
-    allowed && protected && exec_syscall
+    is_allowed && is_protected && is_exec_syscall
 }
 
 fn reject_report_fallback_events(report: &Value) -> Result<(), StagexProviderError> {
@@ -1246,7 +1246,7 @@ fn validate_static_provider_payload(staging: &Path, evidence: &TransitionEvidenc
     let expected_tcc = evidence
         .observed_outputs
         .get(compiler.transition_artifact_id)
-        .expect("copied TCC has prior observation");
+        .ok_or_else(|| StagexProviderError::Provider("missing prior observation for selected TinyCC".to_string()))?;
     if tcc_digest != expected_tcc.digest_blake3 || tcc_digest != compiler.expected_digest_blake3 {
         return Err(StagexProviderError::Provider("relocated selected TinyCC digest changed".to_string()));
     }
@@ -1254,25 +1254,26 @@ fn validate_static_provider_payload(staging: &Path, evidence: &TransitionEvidenc
     let expected_selfhost = evidence
         .observed_outputs
         .get("tcc-musl-selfhost")
-        .expect("copied self-hosted TCC has prior observation");
+        .ok_or_else(|| StagexProviderError::Provider("missing prior observation for self-hosted TinyCC".to_string()))?;
     if selfhost_digest != expected_selfhost.digest_blake3 || selfhost_digest == tcc_digest {
         return Err(StagexProviderError::Provider(
             "relocated self-hosted TinyCC changed or replaced the selected compiler".to_string(),
         ));
     }
     let tcc26_digest = require_regular_executable_elf(&staging.join(PROVIDER_TCC26_RELATIVE_PATH))?;
-    let expected_tcc26 =
-        evidence.observed_outputs.get("tinycc-0.9.26").expect("copied TinyCC 0.9.26 has prior observation");
+    let expected_tcc26 = evidence
+        .observed_outputs
+        .get("tinycc-0.9.26")
+        .ok_or_else(|| StagexProviderError::Provider("missing prior observation for TinyCC 0.9.26".to_string()))?;
     if tcc26_digest != expected_tcc26.digest_blake3 || tcc26_digest != crate::stagex_tinycc::TINYCC_FINAL_BLAKE3 {
         return Err(StagexProviderError::Provider("relocated TinyCC 0.9.26 fallback changed".to_string()));
     }
     for tool in BINUTILS_TOOL_NAMES {
         let path = staging.join("bin").join(format!("{PROVIDER_TARGET}-{tool}"));
         let digest = require_regular_executable_elf(&path)?;
-        let expected = evidence
-            .observed_outputs
-            .get(&format!("binutils-installed-{tool}"))
-            .expect("copied binutils tool has prior observation");
+        let expected = evidence.observed_outputs.get(&format!("binutils-installed-{tool}")).ok_or_else(|| {
+            StagexProviderError::Provider(format!("missing prior observation for binutils tool {tool}"))
+        })?;
         if digest != expected.digest_blake3 || digest == tcc_digest {
             return Err(StagexProviderError::Provider(format!(
                 "relocated binutils tool {tool} changed or delegates to TinyCC"
@@ -1348,9 +1349,9 @@ fn validate_relocated_provider_runtime(
     let runtime_supplement_identity =
         materialize_tcc_runtime_supplement(staging, transition_root, &validation_root, &mut commands)?;
     run_tcc_positive_smoke(staging, &validation_root, &supervisor, &mut commands)?;
-    let negative_tcc_rejection = run_tcc_negative_smoke(staging, &validation_root, &mut commands)?;
+    let has_negative_tcc_rejection = run_tcc_negative_smoke(staging, &validation_root, &mut commands)?;
     run_binutils_positive_smoke(staging, &validation_root, &mut commands)?;
-    let negative_assembler_rejection = run_binutils_negative_smoke(staging, &validation_root, &mut commands)?;
+    let has_negative_assembler_rejection = run_binutils_negative_smoke(staging, &validation_root, &mut commands)?;
     let positive = validation_root.join("binutils-positive");
     let positive_digest = blake3_file_hex(&positive)
         .map_err(|error| StagexProviderError::Runtime(format!("hashing binutils positive smoke: {error}")))?;
@@ -1376,7 +1377,11 @@ fn validate_relocated_provider_runtime(
         commands,
         protected_exec_events,
     };
-    validate_runtime_smoke_results(positive_status, negative_tcc_rejection, negative_assembler_rejection)?;
+    validate_runtime_smoke_results(RuntimeSmokeCheck {
+        positive_status,
+        has_negative_tcc_rejection,
+        has_negative_assembler_rejection,
+    })?;
     stagex_capability(BootstrapEffect::WriteOutput, || remove_provider_validation_root(&validation_root))?;
     assert!(!validation_root.exists());
     assert!(!projected.is_empty());
@@ -1394,9 +1399,9 @@ fn validate_relocated_provider_runtime(
         runtime_supplement_transform_id: TCC_RUNTIME_SUPPLEMENT_TRANSFORM_ID.to_string(),
         runtime_supplement_transformed_source_digest_blake3: runtime_supplement_identity.transformed_digest_blake3,
         positive_tcc_compile: true,
-        negative_tcc_rejection,
+        negative_tcc_rejection: has_negative_tcc_rejection,
         positive_binutils_execution_status: positive_status,
-        negative_assembler_rejection,
+        negative_assembler_rejection: has_negative_assembler_rejection,
         fallback_events: Vec::new(),
     };
     validate_provider_validation_report(&report)?;
@@ -1425,27 +1430,29 @@ fn prepare_provider_validation_root(staging: &Path) -> Result<PathBuf, StagexPro
     Ok(validation_root)
 }
 
-fn validate_runtime_smoke_results(
+struct RuntimeSmokeCheck {
     positive_status: i32,
-    negative_tcc_rejection: bool,
-    negative_assembler_rejection: bool,
-) -> Result<(), StagexProviderError> {
-    if positive_status != RUNTIME_SMOKE_EXPECTED_EXIT {
-        return Err(StagexProviderError::Runtime(format!("provider binutils smoke exited {positive_status}")));
+    has_negative_tcc_rejection: bool,
+    has_negative_assembler_rejection: bool,
+}
+
+fn validate_runtime_smoke_results(check: RuntimeSmokeCheck) -> Result<(), StagexProviderError> {
+    if check.positive_status != RUNTIME_SMOKE_EXPECTED_EXIT {
+        return Err(StagexProviderError::Runtime(format!("provider binutils smoke exited {}", check.positive_status)));
     }
-    if !negative_tcc_rejection {
+    if !check.has_negative_tcc_rejection {
         return Err(StagexProviderError::Runtime(
             "provider TinyCC negative smoke did not reject its input".to_string(),
         ));
     }
-    if !negative_assembler_rejection {
+    if !check.has_negative_assembler_rejection {
         return Err(StagexProviderError::Runtime(
             "provider assembler negative smoke did not reject its input".to_string(),
         ));
     }
-    assert_eq!(positive_status, RUNTIME_SMOKE_EXPECTED_EXIT);
-    assert!(negative_tcc_rejection);
-    assert!(negative_assembler_rejection);
+    assert_eq!(check.positive_status, RUNTIME_SMOKE_EXPECTED_EXIT);
+    assert!(check.has_negative_tcc_rejection);
+    assert!(check.has_negative_assembler_rejection);
     Ok(())
 }
 
@@ -1716,7 +1723,7 @@ fn run_success<S: AsRef<std::ffi::OsStr>>(
     label: &str,
     observations: &mut Vec<StagexProviderCommandObservation>,
 ) -> Result<(), StagexProviderError> {
-    let started = stagex_capability(BootstrapEffect::ReadClock, || Ok(Instant::now()))?;
+    let started = stagex_capability(BootstrapEffect::ReadClock, || Ok(crate::host_environment::monotonic_now()))?;
     let (executable_digest, inputs) = stagex_capability(BootstrapEffect::ReadInput, || {
         let digest = blake3_file_hex(executable).map_err(|error| StagexProviderError::Runtime(error.to_string()))?;
         Ok((digest, observe_command_inputs(current_dir, label)?))
@@ -1756,7 +1763,7 @@ fn run_expected_status<S: AsRef<std::ffi::OsStr>>(
     label: &str,
     observations: &mut Vec<StagexProviderCommandObservation>,
 ) -> Result<i32, StagexProviderError> {
-    let started = stagex_capability(BootstrapEffect::ReadClock, || Ok(Instant::now()))?;
+    let started = stagex_capability(BootstrapEffect::ReadClock, || Ok(crate::host_environment::monotonic_now()))?;
     let (executable_digest, inputs) = stagex_capability(BootstrapEffect::ReadInput, || {
         let digest = blake3_file_hex(executable).map_err(|error| StagexProviderError::Runtime(error.to_string()))?;
         Ok((digest, observe_command_inputs(current_dir, label)?))
@@ -1770,11 +1777,13 @@ fn run_expected_status<S: AsRef<std::ffi::OsStr>>(
             arguments,
             current_dir,
             &BTreeMap::new(),
-            &stdin,
-            PROVIDER_FILE_BYTES_MAX,
-            &stdout,
-            PROVIDER_FILE_BYTES_MAX,
-            &stderr,
+            &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+                stdin_path: &stdin,
+                stdin_bytes_max: PROVIDER_FILE_BYTES_MAX,
+                stdout_path: &stdout,
+                stdout_bytes_max: PROVIDER_FILE_BYTES_MAX,
+                stderr_path: &stderr,
+            },
         )
         .map_err(|error| StagexProviderError::Runtime(error.to_string()))
     })?;
@@ -1810,9 +1819,13 @@ fn observe_completed_command<S: AsRef<std::ffi::OsStr>>(
         executable_digest_blake3,
         inputs,
     } = command;
-    let elapsed_ms =
-        u64::try_from(stagex_capability(BootstrapEffect::ReadClock, || Ok(started.elapsed()))?.as_millis())
-            .map_err(|_| StagexProviderError::Runtime("command elapsed milliseconds overflowed".to_string()))?;
+    let elapsed_ms = u64::try_from(
+        stagex_capability(BootstrapEffect::ReadClock, || {
+            Ok(crate::host_environment::monotonic_now().saturating_duration_since(started))
+        })?
+        .as_millis(),
+    )
+    .map_err(|_| StagexProviderError::Runtime("command elapsed milliseconds overflowed".to_string()))?;
     let arguments = arguments
         .iter()
         .map(|argument| {
@@ -2505,13 +2518,13 @@ fn validate_binutils_generated_executable_history(
             crate::stagex_transition::BINUTILS_GENERATOR_BUILD_STAGE_ID
         );
         let path = runtime.join(relative_path);
-        let observed = evidence.audit_events.iter().any(|event| {
+        let is_observed = evidence.audit_events.iter().any(|event| {
             event.inventory_entry_id.as_deref() == Some(authorization_id.as_str())
                 && event.resolved_host_path == path
                 && event.digest_hex == digest
                 && event.policy_decision == "allowed"
         });
-        if !observed {
+        if !is_observed {
             return Err(StagexProviderError::Receipt(format!(
                 "binutils generated executable {label} lacks exact audit evidence"
             )));
@@ -2656,6 +2669,7 @@ fn compute_receipt_payload_digest(receipt: &StagexProviderReceipt) -> Result<Str
     digest_serialized(PROVIDER_RECEIPT_PAYLOAD_DIGEST_DOMAIN, &payload)
 }
 
+#[cfg(test)]
 pub(crate) fn compute_lineage_receipt_payload_digest(bytes: &[u8]) -> Result<String, String> {
     let receipt = serde_json::from_slice::<StagexProviderReceipt>(bytes)
         .map_err(|error| format!("parse StageX lineage provider receipt: {error}"))?;
@@ -2957,8 +2971,10 @@ fn publish_no_replace(staging: &Path, output: &Path) -> Result<(), StagexProvide
 }
 
 fn remove_failed_staging(path: &Path) {
-    if path.is_dir() {
-        let _ = fs::remove_dir_all(path);
+    if path.is_dir()
+        && let Err(err) = fs::remove_dir_all(path)
+    {
+        tracing::debug!(%err, path = %path.display(), "removing failed StageX provider staging directory");
     }
 }
 
@@ -3039,7 +3055,9 @@ fn write_file_create_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Sta
 fn write_json_create_new(path: &Path, value: &impl Serialize) -> Result<(), StagexProviderError> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| StagexProviderError::Io(format!("serializing {}: {error}", path.display())))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > JSON_REPORT_BYTES_MAX {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| StagexProviderError::Io(format!("JSON output size does not fit u64: {}", path.display())))?;
+    if bytes_len > JSON_REPORT_BYTES_MAX {
         return Err(StagexProviderError::Io(format!("JSON output exceeds bound: {}", path.display())));
     }
     stagex_capability(BootstrapEffect::WriteOutput, || write_file_create_new(path, &bytes, PROVIDER_DATA_MODE))?;
@@ -3060,7 +3078,9 @@ fn observe_path_identity(path: &Path) -> Result<(u64, String), StagexProviderErr
     }
     if metadata.is_file() {
         let bytes = read_bounded_file(path, PROVIDER_FILE_BYTES_MAX, "identity file")?;
-        return Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX), blake3::hash(&bytes).to_hex().to_string()));
+        let bytes_len = u64::try_from(bytes.len())
+            .map_err(|_| StagexProviderError::Io(format!("identity file size does not fit u64: {}", path.display())))?;
+        return Ok((bytes_len, blake3::hash(&bytes).to_hex().to_string()));
     }
     if metadata.is_dir() {
         return crate::release_tree_copy::hash_directory_tree(path).map_err(|error| {
@@ -3073,9 +3093,11 @@ fn observe_path_identity(path: &Path) -> Result<(u64, String), StagexProviderErr
 fn reject_tree_symlinks(root: &Path) -> Result<(), StagexProviderError> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0_usize;
+    let max_entries = usize::try_from(crunch_release_core::TreeCopyLimits::RELEASE_BUNDLE.entries_count_max)
+        .map_err(|_| StagexProviderError::Provider("provider tree entry bound does not fit usize".to_string()))?;
     while let Some(path) = pending.pop() {
         count = count.saturating_add(1);
-        if count > crunch_release_core::TreeCopyLimits::RELEASE_BUNDLE.entries_count_max as usize {
+        if count > max_entries {
             return Err(StagexProviderError::Provider("provider tree exceeds entry bound".to_string()));
         }
         let metadata = fs::symlink_metadata(&path).map_err(|error| {
@@ -3135,11 +3157,13 @@ fn read_bounded_file(path: &Path, bytes_max: u64, label: &str) -> Result<Vec<u8>
         }
         let bytes = fs::read(path)
             .map_err(|error| StagexProviderError::Io(format!("reading {label} {}: {error}", path.display())))?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        let bytes_len = u64::try_from(bytes.len())
+            .map_err(|_| StagexProviderError::Io(format!("{label} size does not fit u64: {}", path.display())))?;
+        if bytes_len != metadata.len() {
             return Err(StagexProviderError::Io(format!("{label} changed while reading: {}", path.display())));
         }
         assert!(metadata.len() <= bytes_max);
-        assert_eq!(u64::try_from(bytes.len()).ok(), Some(metadata.len()));
+        assert_eq!(bytes_len, metadata.len());
         Ok(bytes)
     })
 }
@@ -3194,13 +3218,13 @@ fn require_json_string(value: &Value, field: &str, expected: &str) -> Result<(),
 }
 
 fn validate_blake3(value: &str, label: &str) -> Result<(), StagexProviderError> {
-    let valid = value.len() == blake3::OUT_LEN * HEX_CHARS_PER_BYTE
+    let is_valid = value.len() == blake3::OUT_LEN * HEX_CHARS_PER_BYTE
         && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !valid {
+    if !is_valid {
         return Err(StagexProviderError::Transition(format!("{label} is not lowercase BLAKE3: {value}")));
     }
     assert_eq!(value.len(), blake3::OUT_LEN * HEX_CHARS_PER_BYTE);
-    assert!(valid);
+    assert!(is_valid);
     Ok(())
 }
 
@@ -3221,7 +3245,7 @@ fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) -> Result<(),
         .map_err(|_| StagexProviderError::Receipt("digest input length exceeds u64".to_string()))?;
     hasher.update(&length.to_le_bytes());
     hasher.update(bytes);
-    assert_eq!(length, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    assert_eq!(u64::try_from(bytes.len()), Ok(length));
     assert_eq!(length.to_le_bytes().len(), std::mem::size_of::<u64>());
     Ok(())
 }
@@ -3321,10 +3345,38 @@ mod tests {
 
     #[test]
     fn runtime_smoke_results_accept_only_the_complete_boundary() {
-        assert!(validate_runtime_smoke_results(RUNTIME_SMOKE_EXPECTED_EXIT, true, true).is_ok());
-        assert!(validate_runtime_smoke_results(RUNTIME_SMOKE_EXPECTED_EXIT + 1, true, true).is_err());
-        assert!(validate_runtime_smoke_results(RUNTIME_SMOKE_EXPECTED_EXIT, false, true).is_err());
-        assert!(validate_runtime_smoke_results(RUNTIME_SMOKE_EXPECTED_EXIT, true, false).is_err());
+        assert!(
+            validate_runtime_smoke_results(RuntimeSmokeCheck {
+                positive_status: RUNTIME_SMOKE_EXPECTED_EXIT,
+                has_negative_tcc_rejection: true,
+                has_negative_assembler_rejection: true,
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_runtime_smoke_results(RuntimeSmokeCheck {
+                positive_status: RUNTIME_SMOKE_EXPECTED_EXIT + 1,
+                has_negative_tcc_rejection: true,
+                has_negative_assembler_rejection: true,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_runtime_smoke_results(RuntimeSmokeCheck {
+                positive_status: RUNTIME_SMOKE_EXPECTED_EXIT,
+                has_negative_tcc_rejection: false,
+                has_negative_assembler_rejection: true,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_runtime_smoke_results(RuntimeSmokeCheck {
+                positive_status: RUNTIME_SMOKE_EXPECTED_EXIT,
+                has_negative_tcc_rejection: true,
+                has_negative_assembler_rejection: false,
+            })
+            .is_err()
+        );
     }
 
     #[test]

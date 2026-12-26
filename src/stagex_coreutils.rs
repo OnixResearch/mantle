@@ -34,7 +34,7 @@ struct CoreutilsPatchSpec {
     bytes: &'static [u8],
 }
 
-const COREUTILS_PATCHES: [CoreutilsPatchSpec; COREUTILS_PATCH_COUNT as usize] = [
+const COREUTILS_PATCHES: [CoreutilsPatchSpec; 8] = [
     CoreutilsPatchSpec {
         artifact_id: "coreutils-modechange-patch-source",
         file_name: "coreutils-5.0-modechange.patch",
@@ -101,7 +101,7 @@ const COREUTILS_BUILD_COMMAND_COUNT: u32 = COREUTILS_LIBRARY_COMPILE_COUNT
 const COREUTILS_SMOKE_COMMAND_COUNT: u32 = 6;
 const COREUTILS_BINARY_COUNT: usize = 26;
 const COREUTILS_OUTPUT_COUNT: usize = COREUTILS_BINARY_COUNT + 1;
-const COREUTILS_SOURCE_ARTIFACT_COUNT: usize = 2 + COREUTILS_PATCH_COUNT as usize;
+const COREUTILS_SOURCE_ARTIFACT_COUNT: usize = 2 + 8;
 const COREUTILS_SMOKE_INPUT: &[u8] = b"coreutils-50-ok\n";
 pub(crate) const COREUTILS_CONFIGURED_SOURCE_BLAKE3: &str =
     "232ccf0c23c2e8a028c5ca42cbb46f3afa1aad664a5d5187e11fecdcb04334d4";
@@ -115,7 +115,7 @@ const COMMON_FLAGS: [&str; 6] = [
     "-c",
 ];
 const LINK_FLAGS: [&str; 5] = ["-I.", "-Ilib", "-Isrc", "-DHAVE_CONFIG_H", "-D_FILE_OFFSET_BITS=64"];
-const LIBRARY_SOURCES: [&str; COREUTILS_LIBRARY_COMPILE_COUNT as usize] = [
+const LIBRARY_SOURCES: [&str; 96] = [
     "lib/acl.c",
     "lib/posixtm.c",
     "lib/posixver.c",
@@ -220,7 +220,7 @@ struct UtilitySpec {
     sources: &'static [&'static str],
 }
 
-const UTILITY_SPECS: [UtilitySpec; COREUTILS_UTILITY_LINK_COUNT as usize] = [
+const UTILITY_SPECS: [UtilitySpec; 25] = [
     UtilitySpec {
         name: "cat",
         sources: &["src/cat.c"],
@@ -616,7 +616,7 @@ fn apply_source_patches(
             &request.scratch_dir.join(format!("coreutils-patch-{index:02}.stderr.txt")),
         )?;
     }
-    assert_eq!(COREUTILS_PATCHES.len(), usize::try_from(COREUTILS_PATCH_COUNT).unwrap());
+    assert_eq!(u32::try_from(COREUTILS_PATCHES.len()), Ok(COREUTILS_PATCH_COUNT));
     assert!(source_root.join("lib/mbstate_t.h").is_file());
     Ok(())
 }
@@ -648,15 +648,21 @@ fn build_coreutils(
     output_root: &Path,
 ) -> Result<(), StagexCoreutilsError> {
     let compiler = request.tinycc27_root.join("bin/tcc");
+    let build_context = CoreutilsBuildContext {
+        request,
+        compiler: &compiler,
+        source_root,
+        output_root,
+    };
     let mut objects = Vec::with_capacity(LIBRARY_SOURCES.len());
     for (index, source_name) in LIBRARY_SOURCES.iter().enumerate() {
         let object_name = source_name.trim_end_matches(".c").to_string() + ".o";
-        compile_library_source(request, &compiler, source_root, source_name, &object_name, index)?;
+        compile_library_source(&build_context, source_name, &object_name, index)?;
         objects.push(object_name);
     }
     archive_library(request, &compiler, source_root, &objects)?;
     for (index, utility) in UTILITY_SPECS.iter().enumerate() {
-        link_utility(request, &compiler, source_root, output_root, utility, index)?;
+        link_utility(&build_context, utility, index)?;
     }
     let test = output_root.join("test");
     let bracket = output_root.join("[");
@@ -669,25 +675,30 @@ fn build_coreutils(
     Ok(())
 }
 
+struct CoreutilsBuildContext<'a> {
+    request: &'a CoreutilsInventoryRequest<'a>,
+    compiler: &'a Path,
+    source_root: &'a Path,
+    output_root: &'a Path,
+}
+
 fn compile_library_source(
-    request: &CoreutilsInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
+    context: &CoreutilsBuildContext<'_>,
     source_name: &str,
     object_name: &str,
     index: usize,
 ) -> Result<(), StagexCoreutilsError> {
-    let mut args = compiler_prefix(request.tinycc27_root)?;
+    let mut args = compiler_prefix(context.request.tinycc27_root)?;
     args.extend(COMMON_FLAGS.iter().map(|flag| (*flag).to_string()));
     args.extend([source_name.to_string(), "-o".to_string(), object_name.to_string()]);
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("coreutils-library-{index:02}.stderr.txt")),
+        &context.request.scratch_dir.join(format!("coreutils-library-{index:02}.stderr.txt")),
     )?;
-    validate_nonempty_file(&source_root.join(object_name), object_name)?;
+    validate_nonempty_file(&context.source_root.join(object_name), object_name)?;
     assert!(source_name.starts_with("lib/"));
     assert!(object_name.ends_with(".o"));
     Ok(())
@@ -715,16 +726,13 @@ fn archive_library(
 }
 
 fn link_utility(
-    request: &CoreutilsInventoryRequest<'_>,
-    compiler: &Path,
-    source_root: &Path,
-    output_root: &Path,
+    context: &CoreutilsBuildContext<'_>,
     utility: &UtilitySpec,
     index: usize,
 ) -> Result<(), StagexCoreutilsError> {
-    let output = output_root.join(utility.name);
-    let objects = compile_utility_sources(request, compiler, source_root, utility, index)?;
-    let libdir = request.tinycc27_root.join("lib/mes");
+    let output = context.output_root.join(utility.name);
+    let objects = compile_utility_sources(context.request, context.compiler, context.source_root, utility, index)?;
+    let libdir = context.request.tinycc27_root.join("lib/mes");
     let runtime = libdir.join("tcc");
     let mut args = vec![
         "-static".to_string(),
@@ -732,7 +740,7 @@ fn link_utility(
         "-B".to_string(),
         crate::stagex_mes_lib::utf8_absolute(&runtime, "TinyCC runtime")?.to_string(),
     ];
-    args.extend(compiler_prefix(request.tinycc27_root)?);
+    args.extend(compiler_prefix(context.request.tinycc27_root)?);
     args.extend(LINK_FLAGS.iter().map(|flag| (*flag).to_string()));
     args.extend([
         "-o".to_string(),
@@ -747,11 +755,11 @@ fn link_utility(
         crate::stagex_mes_lib::utf8_absolute(&runtime.join("libtcc1.a"), "TinyCC libtcc1")?.to_string(),
     ]);
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("coreutils-link-{index:02}-{}.stderr.txt", utility.name)),
+        &context.request.scratch_dir.join(format!("coreutils-link-{index:02}-{}.stderr.txt", utility.name)),
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, utility.name)?;
@@ -837,7 +845,7 @@ fn run_coreutils_smokes(
             "coreutils positive or negative smoke observation mismatch".to_string(),
         ));
     }
-    assert_eq!(commands.len() + 1, usize::try_from(COREUTILS_SMOKE_COMMAND_COUNT).unwrap());
+    assert_eq!(u32::try_from(commands.len() + 1), Ok(COREUTILS_SMOKE_COMMAND_COUNT));
     assert_eq!(output, COREUTILS_SMOKE_INPUT);
     Ok(())
 }
@@ -945,7 +953,7 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexCoreutilsEr
     }
     let bytes =
         fs::read(path).map_err(|error| StagexCoreutilsError::Materialization(format!("reading {label}: {error}")))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), metadata.len());
+    assert_eq!(u64::try_from(bytes.len()), Ok(metadata.len()));
     assert!(!bytes.is_empty());
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

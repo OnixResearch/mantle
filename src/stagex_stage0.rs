@@ -11,7 +11,6 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Serialize;
 
@@ -182,16 +181,11 @@ pub(crate) struct Stage0MiniInventoryReport {
 }
 
 impl Stage0MiniInventoryReport {
-    pub(crate) fn sources_root(&self) -> &Path {
-        let first_source = self
-            .source_materialization
-            .sources
-            .first()
-            .expect("Stage0 materialization report has required sources");
-        let root = first_source.output_path.parent().expect("materialized Stage0 source has a parent root");
+    pub(crate) fn sources_root(&self) -> Option<&Path> {
+        let root = self.source_materialization.sources.first()?.output_path.parent()?;
         assert!(self.source_materialization.sources.iter().all(|source| source.output_path.parent() == Some(root)));
         assert!(root.is_absolute());
-        root
+        Some(root)
     }
 }
 
@@ -244,6 +238,7 @@ pub(crate) fn planned_stage0_executables(root: &Path) -> Vec<Stage0PlannedExecut
     planned
 }
 
+#[cfg(test)]
 pub(crate) fn derive_stage0_mini_inventory(
     request: Stage0MiniInventoryRequest<'_>,
 ) -> Result<Stage0MiniInventoryReport, Stage0MiniInventoryError> {
@@ -380,7 +375,10 @@ fn validate_empty_output_directory(directory: &Path, role: &str) -> Result<(), S
             )));
         }
     }
-    assert!(entries_seen <= u32::try_from(ALLOWED_PREEXISTING_OUTPUT_ENTRIES.len()).expect("entry count fits u32"));
+    let allowed_entries_max = u32::try_from(ALLOWED_PREEXISTING_OUTPUT_ENTRIES.len()).map_err(|_| {
+        Stage0MiniInventoryError::InvalidInput("allowed preexisting entry count does not fit u32".to_string())
+    })?;
+    assert!(entries_seen <= allowed_entries_max);
     assert!(directory.is_dir());
     Ok(())
 }
@@ -479,14 +477,20 @@ fn run_stage0_mini_chain(prepared: &PreparedStage0Mini) -> Result<(), Stage0Mini
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|source| io_error("spawning source-built kaem-0", source))?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for source-built kaem-0", source))? {
             return classify_stage0_status(status, &prepared.stderr);
         }
-        if started.elapsed() >= Duration::from_millis(STAGE0_TIMEOUT_MS) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now().saturating_duration_since(started)
+            >= Duration::from_millis(STAGE0_TIMEOUT_MS)
+        {
+            if let Err(err) = child.kill() {
+                tracing::debug!(%err, "killing timed-out Stage0 kaem-0");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(%err, "reaping timed-out Stage0 kaem-0");
+            }
             return Err(Stage0MiniInventoryError::ProcessTimeout {
                 timeout_ms: STAGE0_TIMEOUT_MS,
             });
@@ -504,8 +508,12 @@ fn classify_stage0_status(status: ExitStatus, stderr_path: &Path) -> Result<(), 
             stderr: stderr_text,
         });
     }
-    assert!(status.code().is_none() || status.code() == Some(0));
-    assert!(stderr.len() <= usize::try_from(STAGE0_STDERR_BYTES_MAX).expect("stderr limit fits usize"));
+    if let Some(code) = status.code() {
+        assert_eq!(code, 0);
+    }
+    let stderr_len = u64::try_from(stderr.len())
+        .map_err(|_| Stage0MiniInventoryError::InvalidInput("Stage0 stderr size does not fit u64".to_string()))?;
+    assert!(stderr_len <= STAGE0_STDERR_BYTES_MAX);
     Ok(())
 }
 
@@ -514,6 +522,9 @@ fn collect_stage0_executables(root: &Path) -> Result<Vec<Stage0ExecutableInvento
         root.join(STAGE0_ARTIFACT_DIR_RELATIVE_PATH),
         root.join(STAGE0_BIN_DIR_RELATIVE_PATH),
     ]);
+    let max_executables = usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).map_err(|_| {
+        Stage0MiniInventoryError::InvalidInput("Stage0 executable bound does not fit usize".to_string())
+    })?;
     let mut entries_seen = 0u32;
     let mut executables = Vec::new();
     while let Some(directory) = queue.pop_front() {
@@ -526,7 +537,7 @@ fn collect_stage0_executables(root: &Path) -> Result<Vec<Stage0ExecutableInvento
         ));
     }
     assert!(entries_seen <= STAGE0_DIRECTORY_ENTRIES_MAX);
-    assert!(executables.len() <= usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).expect("count fits usize"));
+    assert!(executables.len() <= max_executables);
     Ok(executables)
 }
 
@@ -537,6 +548,9 @@ fn collect_directory_entries(
     entries_seen: &mut u32,
     executables: &mut Vec<Stage0ExecutableInventoryEntry>,
 ) -> Result<(), Stage0MiniInventoryError> {
+    let max_executables = usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).map_err(|_| {
+        Stage0MiniInventoryError::InvalidInput("Stage0 executable bound does not fit usize".to_string())
+    })?;
     let entries = fs::read_dir(directory).map_err(|source| io_error("reading Stage0 output directory", source))?;
     for entry in entries {
         *entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
@@ -551,7 +565,7 @@ fn collect_directory_entries(
         classify_output_entry(root, entry.path(), queue, executables)?;
     }
     assert!(*entries_seen <= STAGE0_DIRECTORY_ENTRIES_MAX);
-    assert!(executables.len() <= usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).expect("count fits usize"));
+    assert!(executables.len() <= max_executables);
     Ok(())
 }
 
@@ -569,7 +583,10 @@ fn classify_output_entry(
     if !metadata.is_file() || metadata.permissions().mode() & EXECUTABLE_PERMISSION_MASK == 0 {
         return Ok(());
     }
-    if executables.len() >= usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).expect("count fits usize") {
+    let max_executables = usize::try_from(STAGE0_EXECUTABLE_COUNT_MAX).map_err(|_| {
+        Stage0MiniInventoryError::InvalidInput("Stage0 executable bound does not fit usize".to_string())
+    })?;
+    if executables.len() >= max_executables {
         return Err(Stage0MiniInventoryError::InvalidInput(format!(
             "Stage0 output exceeds {STAGE0_EXECUTABLE_COUNT_MAX} executable files"
         )));
@@ -664,9 +681,11 @@ fn copy_executable_create_new(source: &Path, destination: &Path) -> Result<(), S
     fs::set_permissions(destination, fs::Permissions::from_mode(OWNER_EXECUTABLE_MODE))
         .map_err(|source| io_error("setting bootstrap executable permissions", source))?;
     assert!(destination.is_file());
+    let expected_len = u64::try_from(bytes.len())
+        .map_err(|_| Stage0MiniInventoryError::InvalidInput("copied executable size does not fit u64".to_string()))?;
     assert_eq!(
         fs::metadata(destination).map_err(|source| io_error("reading copied executable", source))?.len(),
-        u64::try_from(bytes.len()).expect("copied executable size fits u64")
+        expected_len
     );
     Ok(())
 }
@@ -679,10 +698,9 @@ fn write_create_new(path: &Path, bytes: &[u8]) -> Result<(), Stage0MiniInventory
     file.write_all(bytes).map_err(|source| io_error("writing Stage0 output", source))?;
     file.sync_all().map_err(|source| io_error("syncing Stage0 output", source))?;
     assert!(path.is_file());
-    assert_eq!(
-        fs::metadata(path).map_err(|source| io_error("reading Stage0 output", source))?.len(),
-        u64::try_from(bytes.len()).expect("Stage0 output size fits u64")
-    );
+    let expected_len = u64::try_from(bytes.len())
+        .map_err(|_| Stage0MiniInventoryError::InvalidInput("Stage0 output size does not fit u64".to_string()))?;
+    assert_eq!(fs::metadata(path).map_err(|source| io_error("reading Stage0 output", source))?.len(), expected_len);
     Ok(())
 }
 
@@ -702,11 +720,13 @@ fn read_bounded_file(path: &Path, bytes_max: u64, role: &str) -> Result<Vec<u8>,
         .take(bytes_max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| io_error(format!("reading {role}"), source))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bytes_max {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| Stage0MiniInventoryError::InvalidInput(format!("{role} size does not fit u64")))?;
+    if bytes_len > bytes_max {
         return Err(Stage0MiniInventoryError::InvalidInput(format!("{role} exceeds {bytes_max} bytes")));
     }
     assert_eq!(bytes.len(), capacity);
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= bytes_max);
+    assert!(bytes_len <= bytes_max);
     Ok(bytes)
 }
 

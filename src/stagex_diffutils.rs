@@ -334,22 +334,32 @@ fn build_diffutils(
     let object_root = source_root.join("stagex-objects");
     fs::create_dir(&object_root)
         .map_err(|error| StagexDiffutilsError::Materialization(format!("creating diffutils object root: {error}")))?;
-    let cmp_objects =
-        compile_target_sources(request, source_root, &object_root, &compiler, "cmp", &DIFFUTILS_CMP_SOURCES)?;
-    let diff_objects =
-        compile_target_sources(request, source_root, &object_root, &compiler, "diff", &DIFFUTILS_DIFF_SOURCES)?;
-    let cmp = link_target(request, source_root, output_root, &compiler, "cmp", &cmp_objects)?;
-    let diff = link_target(request, source_root, output_root, &compiler, "diff", &diff_objects)?;
+    let build_context = DiffutilsBuildContext {
+        request,
+        source_root,
+        object_root: &object_root,
+        output_root,
+        compiler: &compiler,
+    };
+    let cmp_objects = compile_target_sources(&build_context, "cmp", &DIFFUTILS_CMP_SOURCES)?;
+    let diff_objects = compile_target_sources(&build_context, "diff", &DIFFUTILS_DIFF_SOURCES)?;
+    let cmp = link_target(&build_context, "cmp", &cmp_objects)?;
+    let diff = link_target(&build_context, "diff", &diff_objects)?;
     assert!(cmp.is_file());
     assert!(diff.is_file());
     Ok(DiffutilsBinaries { diff, cmp })
 }
 
+struct DiffutilsBuildContext<'a> {
+    request: &'a DiffutilsInventoryRequest<'a>,
+    source_root: &'a Path,
+    object_root: &'a Path,
+    output_root: &'a Path,
+    compiler: &'a Path,
+}
+
 fn compile_target_sources<const SOURCE_COUNT: usize>(
-    request: &DiffutilsInventoryRequest<'_>,
-    source_root: &Path,
-    object_root: &Path,
-    compiler: &Path,
+    context: &DiffutilsBuildContext<'_>,
     target: &str,
     sources: &[&str; SOURCE_COUNT],
 ) -> Result<Vec<String>, StagexDiffutilsError> {
@@ -357,14 +367,14 @@ fn compile_target_sources<const SOURCE_COUNT: usize>(
     for (index, source_name) in sources.iter().enumerate() {
         let source = format!("{source_name}.c");
         let object_relative = format!("stagex-objects/{target}-{source_name}.o");
-        let object = object_root.join(format!("{target}-{source_name}.o"));
-        let args = compile_args(request.musl_native_root, &source, &object_relative)?;
+        let object = context.object_root.join(format!("{target}-{source_name}.o"));
+        let args = compile_args(context.request.musl_native_root, &source, &object_relative)?;
         crate::stagex_mes_lib::run_bounded_process(
-            compiler,
+            context.compiler,
             &args,
-            source_root,
+            context.source_root,
             &BTreeMap::<String, String>::new(),
-            &request.scratch_dir.join(format!("diffutils-{target}-compile-{index:02}.stderr.txt")),
+            &context.request.scratch_dir.join(format!("diffutils-{target}-compile-{index:02}.stderr.txt")),
         )?;
         fs::set_permissions(&object, fs::Permissions::from_mode(DIFFUTILS_OBJECT_MODE)).map_err(|error| {
             StagexDiffutilsError::Materialization(format!(
@@ -393,29 +403,26 @@ fn compile_args(musl_native_root: &Path, source: &str, object: &str) -> Result<V
 }
 
 fn link_target(
-    request: &DiffutilsInventoryRequest<'_>,
-    source_root: &Path,
-    output_root: &Path,
-    compiler: &Path,
+    context: &DiffutilsBuildContext<'_>,
     target: &str,
     objects: &[String],
 ) -> Result<PathBuf, StagexDiffutilsError> {
-    let output = output_root.join(target);
+    let output = context.output_root.join(target);
     let mut args = vec![
         "-nostdlib".to_string(),
         "-static".to_string(),
         "-o".to_string(),
         utf8_path(&output, "diffutils output")?.to_string(),
-        utf8_path(&request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
+        utf8_path(&context.request.musl_native_root.join("lib/crt1.o"), "native musl crt1")?.to_string(),
     ];
     args.extend(objects.iter().cloned());
-    args.push(utf8_path(&request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string());
+    args.push(utf8_path(&context.request.musl_native_root.join("lib/libc.a"), "native musl libc")?.to_string());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("diffutils-{target}-link.stderr.txt")),
+        &context.request.scratch_dir.join(format!("diffutils-{target}-link.stderr.txt")),
     )?;
     validate_nonempty_file(&output, &format!("GNU {target} 2.7"))?;
     fs::set_permissions(&output, fs::Permissions::from_mode(DIFFUTILS_OUTPUT_MODE))
@@ -455,19 +462,52 @@ fn run_diffutils_smokes(
     fs::write(&second, DIFFUTILS_CHANGED_BYTES)
         .map_err(|error| StagexDiffutilsError::Materialization(format!("writing changed diffutils input: {error}")))?;
     let diff_changed = smoke_root.join("diff-changed.out");
-    let diff_result =
-        run_capture(request, &binaries.diff, &["first.txt", "second.txt"], &smoke_root, &diff_changed, "diff-changed");
+    let diff_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &diff_changed,
+            label: "diff-changed",
+        },
+        &["first.txt", "second.txt"],
+    );
     require_difference_process(diff_result)?;
     let cmp_changed = smoke_root.join("cmp-changed.out");
-    let cmp_result =
-        run_capture(request, &binaries.cmp, &["first.txt", "second.txt"], &smoke_root, &cmp_changed, "cmp-changed");
+    let cmp_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.cmp,
+            current_dir: &smoke_root,
+            stdout: &cmp_changed,
+            label: "cmp-changed",
+        },
+        &["first.txt", "second.txt"],
+    );
     require_difference_process(cmp_result)?;
     let version = smoke_root.join("version.txt");
-    run_capture(request, &binaries.diff, &["--version"], &smoke_root, &version, "version")?;
+    run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &version,
+            label: "version",
+        },
+        &["--version"],
+    )?;
     validate_version(&version)?;
     let malformed_stdout = smoke_root.join("malformed.out");
-    let malformed_result =
-        run_capture(request, &binaries.diff, &["--mantle-invalid-option"], &smoke_root, &malformed_stdout, "malformed");
+    let malformed_result = run_capture(
+        request,
+        &crate::stagex_mes_lib::BoundedCapturedCommand {
+            executable: &binaries.diff,
+            current_dir: &smoke_root,
+            stdout: &malformed_stdout,
+            label: "malformed",
+        },
+        &["--mantle-invalid-option"],
+    );
     require_rejected_process(malformed_result)?;
     require_exact_bytes(&malformed_stdout, b"", "diffutils malformed stdout")?;
     let rejection = smoke_root.join("malformed-rejection.json");
@@ -503,23 +543,23 @@ fn run_success<S: AsRef<std::ffi::OsStr>>(
 
 fn run_capture<S: AsRef<std::ffi::OsStr>>(
     request: &DiffutilsInventoryRequest<'_>,
-    executable: &Path,
+    spec: &crate::stagex_mes_lib::BoundedCapturedCommand<'_>,
     args: &[S],
-    current_dir: &Path,
-    stdout: &Path,
-    label: &str,
 ) -> Result<(), StagexDiffutilsError> {
+    let stderr_path = request.scratch_dir.join(format!("diffutils-{}.stderr.txt", spec.label));
     crate::stagex_mes_lib::run_bounded_process_capturing_stdout(
-        executable,
+        spec.executable,
         args,
-        current_dir,
+        spec.current_dir,
         &BTreeMap::<String, String>::new(),
-        stdout,
-        DIFFUTILS_FILE_BYTES_MAX,
-        &request.scratch_dir.join(format!("diffutils-{label}.stderr.txt")),
+        &crate::stagex_mes_lib::BoundedStdoutCapture {
+            stdout_path: spec.stdout,
+            stdout_bytes_max: DIFFUTILS_FILE_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
-    assert!(executable.is_file());
-    assert!(stdout.is_file());
+    assert!(spec.executable.is_file());
+    assert!(spec.stdout.is_file());
     Ok(())
 }
 

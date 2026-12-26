@@ -11,12 +11,12 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use crunch_bootstrap_core::StagexMaterializationPlan;
 use crunch_bootstrap_core::stagex_plan_digest_blake3;
 use serde::Serialize;
 
+use crate::host_environment::monotonic_now;
 use crate::protected_exec::OutputPromotionRecord;
 use crate::protected_exec::PromotedExecutable;
 use crate::protected_exec::ProtectedExecPolicy;
@@ -1657,7 +1657,8 @@ fn finalize_protected_transition(
         populate_late_audit_reports(&mut audit_reports, full);
     }
     validate_transition_audit(&prepared.staged, audit_reports, &completed.protected_exec_events)?;
-    let kaem_smoke_digest_blake3 = blake3_file_hex(&prepared.staged.kaem_smoke).map_err(protected_digest_error)?;
+    let kaem_smoke_digest_blake3 = blake3_file_hex(&prepared.staged.kaem_smoke)
+        .map_err(|error| StagexTransitionError::ProtectedExec(error.to_string()))?;
     let plan_digest_blake3 = stagex_plan_digest_blake3(&prepared.plan)
         .map_err(|error| StagexTransitionError::Plan(vec![error.to_string()]))?;
     let mut report = new_empty_transition_report(TransitionReportBase {
@@ -1938,8 +1939,7 @@ fn validate_optional_source_bundle(
 }
 
 fn load_transition_manifest_authority(path: &Path) -> Result<TransitionManifestAuthority, StagexTransitionError> {
-    let bytes = fs::read(path).map_err(|source| io_error("reading StageX transition manifest", source))?;
-    validate_size("transition manifest", bytes.len(), LINEAGE_MANIFEST_MAX_BYTES)?;
+    let bytes = read_checked_output(path, "transition manifest", LINEAGE_MANIFEST_MAX_BYTES)?;
     let manifest = crate::bootstrap_source_root::validate_stagex_lineage_manifest(&bytes).map_err(|diagnostics| {
         StagexTransitionError::InvalidInput(crate::bootstrap_source_root::format_diagnostics(&diagnostics))
     })?;
@@ -1994,56 +1994,63 @@ fn source_state_digest(
     staged: &StagedTransitionPaths,
     source_bundle_manifest_blake3: Option<&str>,
 ) -> Result<String, StagexTransitionError> {
-    let seed = fs::read(&staged.seed).map_err(|source| io_error("reading staged seed", source))?;
-    let hex0_source = fs::read(&staged.hex0_source).map_err(|source| io_error("reading staged hex0 source", source))?;
-    let kaem_source = fs::read(&staged.kaem_source).map_err(|source| io_error("reading staged kaem source", source))?;
-    let kaem_smoke_script =
-        fs::read(&staged.kaem_smoke_script).map_err(|source| io_error("reading staged kaem smoke script", source))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(SOURCE_STATE_DOMAIN);
-    update_length_bound_bytes(&mut hasher, &seed)?;
-    update_length_bound_bytes(&mut hasher, &hex0_source)?;
-    update_length_bound_bytes(&mut hasher, &kaem_source)?;
-    update_length_bound_bytes(&mut hasher, &kaem_smoke_script)?;
-    if let Some(source_bundle_manifest_blake3) = source_bundle_manifest_blake3 {
-        update_length_bound_bytes(&mut hasher, source_bundle_manifest_blake3.as_bytes())?;
+    for (path, label) in [
+        (&staged.seed, "reading staged seed"),
+        (&staged.hex0_source, "reading staged hex0 source"),
+        (&staged.kaem_source, "reading staged kaem source"),
+        (&staged.kaem_smoke_script, "reading staged kaem smoke script"),
+    ] {
+        update_length_bound_bytes(&mut hasher, &fs::read(path).map_err(|source| io_error(label, source))?)?;
+    }
+    if let Some(digest) = source_bundle_manifest_blake3 {
+        update_length_bound_bytes(&mut hasher, digest.as_bytes())?;
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn staged_scratch_dir(staged: &StagedTransitionPaths) -> Result<&Path, StagexTransitionError> {
+    staged
+        .seed
+        .parent()
+        .ok_or_else(|| StagexTransitionError::InvalidInput("staged seed lacks parent dir".to_string()))
 }
 
 fn run_hex0_reproduction(staged: &StagedTransitionPaths) -> Result<(), StagexTransitionError> {
     run_bounded_command(BoundedCommandRequest {
         executable: &staged.seed,
         args: &[staged.hex0_source.clone(), staged.reproduced_hex0.clone()],
-        current_dir: staged.seed.parent().expect("staged seed has parent"),
+        current_dir: staged_scratch_dir(staged)?,
         stderr_path: &staged.seed.with_extension("stderr"),
         retry_generated_etxtbsy: false,
     })?;
-    let reproduced = read_checked_output(&staged.reproduced_hex0, "reproduced hex0", GENERATED_EXECUTABLE_MAX_BYTES)?;
-    validate_bytes_digest("reproduced hex0", &reproduced, HEX0_SEED_BLAKE3)?;
-    set_executable_owner_only(&staged.reproduced_hex0)?;
-    Ok(())
+    let _reproduced = read_checked_input(
+        &staged.reproduced_hex0,
+        "reproduced hex0",
+        HEX0_SEED_BLAKE3,
+        GENERATED_EXECUTABLE_MAX_BYTES,
+    )?;
+    set_executable_owner_only(&staged.reproduced_hex0)
 }
 
 fn run_kaem_materialization(staged: &StagedTransitionPaths) -> Result<(), StagexTransitionError> {
     run_bounded_command(BoundedCommandRequest {
         executable: &staged.reproduced_hex0,
         args: &[staged.kaem_source.clone(), staged.kaem.clone()],
-        current_dir: staged.seed.parent().expect("staged seed has parent"),
+        current_dir: staged_scratch_dir(staged)?,
         stderr_path: &staged.reproduced_hex0.with_extension("stderr"),
         retry_generated_etxtbsy: true,
     })?;
-    let kaem = read_checked_output(&staged.kaem, "kaem-0", GENERATED_EXECUTABLE_MAX_BYTES)?;
-    validate_bytes_digest("kaem-0", &kaem, KAEM_OUTPUT_BLAKE3)?;
-    set_executable_owner_only(&staged.kaem)?;
-    Ok(())
+    let _kaem = read_checked_input(&staged.kaem, "kaem-0", KAEM_OUTPUT_BLAKE3, GENERATED_EXECUTABLE_MAX_BYTES)?;
+    set_executable_owner_only(&staged.kaem)
 }
 
 fn run_kaem_smoke(staged: &StagedTransitionPaths) -> Result<(), StagexTransitionError> {
     run_bounded_command(BoundedCommandRequest {
         executable: &staged.kaem,
         args: std::slice::from_ref(&staged.kaem_smoke_script),
-        current_dir: staged.seed.parent().expect("staged seed has parent"),
+        current_dir: staged_scratch_dir(staged)?,
         stderr_path: &staged.kaem.with_extension("stderr"),
         retry_generated_etxtbsy: true,
     })?;
@@ -2054,22 +2061,16 @@ fn run_bounded_command(request: BoundedCommandRequest<'_>) -> Result<ExitStatus,
     let mut attempt: u32 = 0;
     while attempt < GENERATED_LAUNCH_MAX_ATTEMPTS {
         attempt = attempt.saturating_add(1);
-        let result = run_bounded_command_once(&request);
-        match result {
+        match run_bounded_command_once(&request) {
             Err(StagexTransitionError::ProcessSpawn { source, .. })
-                if request.retry_generated_etxtbsy && source.raw_os_error() == Some(libc::ETXTBSY) =>
-            {
-                thread::sleep(Duration::from_millis(GENERATED_LAUNCH_RETRY_DELAY_MS));
-            }
+                if request.retry_generated_etxtbsy && source.raw_os_error() == Some(libc::ETXTBSY) => {}
             Err(StagexTransitionError::ProcessFailure { exit_code, stderr, .. })
                 if request.retry_generated_etxtbsy
                     && exit_code == Some(ETXTBSY_EXIT_CODE)
-                    && stderr.contains(ETXTBSY_STDERR_MARKER) =>
-            {
-                thread::sleep(Duration::from_millis(GENERATED_LAUNCH_RETRY_DELAY_MS));
-            }
+                    && stderr.contains(ETXTBSY_STDERR_MARKER) => {}
             result => return result,
         }
+        thread::sleep(Duration::from_millis(GENERATED_LAUNCH_RETRY_DELAY_MS));
     }
     Err(StagexTransitionError::ProcessSpawn {
         executable: request.executable.to_path_buf(),
@@ -2092,14 +2093,18 @@ fn run_bounded_command_once(request: &BoundedCommandRequest<'_>) -> Result<ExitS
         executable: request.executable.to_path_buf(),
         source,
     })?;
-    let started = Instant::now();
+    let started = monotonic_now();
     loop {
         if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for StageX process", source))? {
             return classify_process_status(request, status);
         }
-        if started.elapsed() >= Duration::from_millis(STAGE_TIMEOUT_MS) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if monotonic_now().saturating_duration_since(started) >= Duration::from_millis(STAGE_TIMEOUT_MS) {
+            if let Err(err) = child.kill() {
+                tracing::debug!(%err, "killing timed-out StageX process");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(%err, "reaping timed-out StageX process");
+            }
             return Err(StagexTransitionError::ProcessTimeout {
                 executable: request.executable.to_path_buf(),
                 timeout_ms: STAGE_TIMEOUT_MS,
@@ -2143,7 +2148,8 @@ fn promote_executable(
     path: &Path,
     expected_digest: &str,
 ) -> Result<OutputPromotionRecord, StagexTransitionError> {
-    let actual_digest = blake3_file_hex(path).map_err(protected_digest_error)?;
+    let actual_digest =
+        blake3_file_hex(path).map_err(|error| StagexTransitionError::ProtectedExec(error.to_string()))?;
     if actual_digest != expected_digest {
         return Err(StagexTransitionError::DigestMismatch {
             role: stage_id.to_string(),
@@ -2165,8 +2171,7 @@ fn read_checked_input(
     expected_digest: &str,
     max_bytes: u64,
 ) -> Result<Vec<u8>, StagexTransitionError> {
-    let bytes = fs::read(path).map_err(|source| io_error(&format!("reading StageX {role}"), source))?;
-    validate_size(role, bytes.len(), max_bytes)?;
+    let bytes = read_checked_output(path, role, max_bytes)?;
     validate_bytes_digest(role, &bytes, expected_digest)?;
     Ok(bytes)
 }
@@ -2210,8 +2215,7 @@ fn write_file_create_new(path: &Path, bytes: &[u8]) -> Result<(), StagexTransiti
         .open(path)
         .map_err(|source| io_error(&format!("creating {}", path.display()), source))?;
     file.write_all(bytes).map_err(|source| io_error(&format!("writing {}", path.display()), source))?;
-    file.sync_all().map_err(|source| io_error(&format!("syncing {}", path.display()), source))?;
-    Ok(())
+    file.sync_all().map_err(|source| io_error(&format!("syncing {}", path.display()), source))
 }
 
 fn write_json_create_new<T: Serialize>(path: &Path, value: &T) -> Result<(), StagexTransitionError> {
@@ -2236,8 +2240,4 @@ fn io_error(action: &str, source: io::Error) -> StagexTransitionError {
         action: action.to_string(),
         source,
     }
-}
-
-fn protected_digest_error(error: crate::protected_exec::Stage0InventoryGenerationError) -> StagexTransitionError {
-    StagexTransitionError::ProtectedExec(error.to_string())
 }

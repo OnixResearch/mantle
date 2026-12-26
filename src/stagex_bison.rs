@@ -600,12 +600,18 @@ fn build_bison(
         format!("-I{include}"),
         "-DHAVE_CONFIG_H".to_string(),
     ];
+    let compile_context = BisonCompileContext {
+        request,
+        source_root,
+        compiler: &compiler,
+        common_args: &common_args,
+    };
     let mut objects = Vec::with_capacity(BISON_OBJECT_COUNT);
     for source_name in BISON_LIBRARY_SOURCES {
-        objects.push(compile_bison_source(request, source_root, &compiler, &common_args, "lib", source_name)?);
+        objects.push(compile_bison_source(&compile_context, "lib", source_name)?);
     }
     for source_name in BISON_PROGRAM_SOURCES {
-        objects.push(compile_bison_source(request, source_root, &compiler, &common_args, "src", source_name)?);
+        objects.push(compile_bison_source(&compile_context, "src", source_name)?);
     }
     let bison = link_bison(request, source_root, output_bin, &compiler, &objects)?;
     assert_eq!(objects.len(), BISON_OBJECT_COUNT);
@@ -613,31 +619,35 @@ fn build_bison(
     Ok(bison)
 }
 
+struct BisonCompileContext<'a> {
+    request: &'a BisonInventoryRequest<'a>,
+    source_root: &'a Path,
+    compiler: &'a Path,
+    common_args: &'a [String],
+}
+
 fn compile_bison_source(
-    request: &BisonInventoryRequest<'_>,
-    source_root: &Path,
-    compiler: &Path,
-    common_args: &[String],
+    context: &BisonCompileContext<'_>,
     directory: &str,
     source_name: &str,
 ) -> Result<String, StagexBisonError> {
     let source = format!("{directory}/{source_name}.c");
     let object = format!("{directory}/{source_name}.o");
     let mut args = vec!["-c".to_string()];
-    args.extend_from_slice(common_args);
+    args.extend_from_slice(context.common_args);
     args.push(source.clone());
     args.push("-o".to_string());
     args.push(object.clone());
     crate::stagex_mes_lib::run_bounded_process(
-        compiler,
+        context.compiler,
         &args,
-        source_root,
+        context.source_root,
         &BTreeMap::<String, String>::new(),
-        &request.scratch_dir.join(format!("bison-{directory}-{source_name}-compile.stderr.txt")),
+        &context.request.scratch_dir.join(format!("bison-{directory}-{source_name}-compile.stderr.txt")),
     )?;
-    validate_nonempty_artifact(&source_root.join(&object), "Bison object")?;
-    assert!(source_root.join(source).is_file());
-    assert!(source_root.join(&object).is_file());
+    validate_nonempty_artifact(&context.source_root.join(&object), "Bison object")?;
+    assert!(context.source_root.join(source).is_file());
+    assert!(context.source_root.join(&object).is_file());
     Ok(object)
 }
 
@@ -697,12 +707,12 @@ fn run_checked_smokes(
     fs::create_dir(&smoke)
         .map_err(|error| StagexBisonError::Materialization(format!("creating Bison smoke root: {error}")))?;
     let environment = bison_environment(request, runtime_data)?;
-    let version = run_bison_success(bison, &smoke, "version", &["--version"], b"", &environment)?;
+    let version = run_bison_success(bison, &smoke, "version", &["--version"], &environment)?;
     require_contains(&version, b"bison", "Bison version observation")?;
     let positive_y = smoke.join("positive.y");
     crate::stagex_mes_lib::write_create_new(&positive_y, b"%token WORD\n%%\ninput: WORD ;\n%%\n")?;
     let positive_stdout =
-        run_bison_success(bison, &smoke, "positive", &["-d", "-o", "positive.c", "positive.y"], b"", &environment)?;
+        run_bison_success(bison, &smoke, "positive", &["-d", "-o", "positive.c", "positive.y"], &environment)?;
     require_exact_bytes(&positive_stdout, b"", "Bison positive stdout")?;
     let positive_c = smoke.join("positive.c");
     let positive_h = smoke.join("positive.h");
@@ -725,24 +735,25 @@ fn run_bison_success(
     smoke: &Path,
     label: &str,
     arguments: &[&str],
-    stdin_bytes: &[u8],
     environment: &BTreeMap<String, String>,
 ) -> Result<PathBuf, StagexBisonError> {
     let stdin_path = smoke.join(format!("{label}.in"));
     let stdout_path = smoke.join(format!("{label}.out"));
     let stderr_path = smoke.join(format!("{label}.stderr.txt"));
-    crate::stagex_mes_lib::write_create_new(&stdin_path, stdin_bytes)?;
+    crate::stagex_mes_lib::write_create_new(&stdin_path, b"")?;
     let args = arguments.iter().map(|argument| (*argument).to_string()).collect::<Vec<_>>();
     crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout(
         bison,
         &args,
         smoke,
         environment,
-        &stdin_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -766,11 +777,13 @@ fn run_negative_smoke(
         &args,
         smoke,
         environment,
-        &stdin_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        BISON_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: BISON_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     if exit_code == 0 || smoke.join("negative.c").exists() {
         return Err(StagexBisonError::Materialization(
@@ -865,7 +878,7 @@ fn require_exact_bytes(path: &Path, expected: &[u8], label: &str) -> Result<(), 
     if observed != expected {
         return Err(StagexBisonError::Materialization(format!("{label} bytes differ")));
     }
-    assert_eq!(u64::try_from(observed.len()).unwrap_or(u64::MAX), metadata.len());
+    assert_eq!(u64::try_from(observed.len()), Ok(metadata.len()));
     assert_eq!(observed, expected);
     Ok(())
 }

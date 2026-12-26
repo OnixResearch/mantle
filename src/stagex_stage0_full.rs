@@ -11,15 +11,16 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Serialize;
 
 use crate::protected_exec_seccomp::ProtectedSeccompSupervisor;
 use crate::stagex_stage0::Stage0MiniInventoryError;
 use crate::stagex_stage0::Stage0MiniInventoryReport;
+#[cfg(test)]
 use crate::stagex_stage0::Stage0MiniInventoryRequest;
 use crate::stagex_stage0::absolutize_current_dir_paths;
+#[cfg(test)]
 use crate::stagex_stage0::derive_stage0_mini_inventory;
 
 const STAGE0_FULL_ROOT_SCRIPT_SOURCE: &str = "AMD64/kaem.run";
@@ -184,6 +185,7 @@ pub(crate) const STAGE0_FULL_EXPECTED_EXECUTABLES: [Stage0FullExpectedExecutable
 
 pub(crate) type Stage0FullPlannedExecutable = crate::stagex_common::StagexPlannedExecutable;
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct Stage0FullInventoryRequest<'a> {
     pub mini: Stage0MiniInventoryRequest<'a>,
@@ -257,17 +259,15 @@ pub(crate) fn planned_stage0_full_executables(root: &Path) -> Vec<Stage0FullPlan
     ];
     let planned = PLANNED
         .iter()
-        .map(|(artifact_id, source_stage_id)| {
-            let expected = STAGE0_FULL_EXPECTED_EXECUTABLES
-                .iter()
-                .find(|expected| expected.artifact_id == *artifact_id)
-                .expect("planned full Stage0 executable has expected identity");
-            Stage0FullPlannedExecutable {
+        .filter_map(|(artifact_id, source_stage_id)| {
+            let expected =
+                STAGE0_FULL_EXPECTED_EXECUTABLES.iter().find(|expected| expected.artifact_id == *artifact_id)?;
+            Some(Stage0FullPlannedExecutable {
                 authorization_id: format!("exec:{artifact_id}"),
                 source_stage_id: (*source_stage_id).to_string(),
                 path: root.join(expected.relative_path),
                 digest_blake3: expected.digest_blake3.to_string(),
-            }
+            })
         })
         .collect::<Vec<_>>();
     assert_eq!(planned.len(), STAGE0_FULL_PLANNED_EXECUTABLE_COUNT);
@@ -275,6 +275,7 @@ pub(crate) fn planned_stage0_full_executables(root: &Path) -> Vec<Stage0FullPlan
     planned
 }
 
+#[cfg(test)]
 pub(crate) fn derive_stage0_full_inventory(
     request: Stage0FullInventoryRequest<'_>,
 ) -> Result<Stage0FullInventoryReport, Stage0FullInventoryError> {
@@ -296,7 +297,12 @@ fn derive_stage0_full_inventory_from_mini(
     supervisor: Option<&ProtectedSeccompSupervisor>,
 ) -> Result<Stage0FullInventoryReport, Stage0FullInventoryError> {
     let answers = read_bound_answers(answers_path)?;
-    let root = mini.sources_root().to_path_buf();
+    let root = mini
+        .sources_root()
+        .ok_or_else(|| {
+            Stage0FullInventoryError::InvalidInput("Stage0 materialization report lacks source root".to_string())
+        })?
+        .to_path_buf();
     let prepared = prepare_full_stage0(&root, &answers)?;
     let audit_events_before = supervisor.map_or(0, |installed| installed.audit_events().len());
     run_full_stage0(&root, &prepared)?;
@@ -471,14 +477,20 @@ fn run_full_stage0(root: &Path, prepared: &PreparedFullStage0) -> Result<(), Sta
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|source| io_error("spawning full source-built Stage0 kaem", source))?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for full Stage0 kaem", source))? {
             return classify_status(status, &prepared.stderr);
         }
-        if started.elapsed() >= Duration::from_millis(STAGE0_FULL_TIMEOUT_MS) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now().saturating_duration_since(started)
+            >= Duration::from_millis(STAGE0_FULL_TIMEOUT_MS)
+        {
+            if let Err(err) = child.kill() {
+                tracing::debug!(%err, "killing timed-out full Stage0 kaem");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(%err, "reaping timed-out full Stage0 kaem");
+            }
             return Err(Stage0FullInventoryError::ProcessTimeout {
                 timeout_ms: STAGE0_FULL_TIMEOUT_MS,
             });
@@ -495,8 +507,12 @@ fn classify_status(status: ExitStatus, stderr_path: &Path) -> Result<(), Stage0F
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         });
     }
-    assert!(status.code().is_none() || status.code() == Some(0));
-    assert!(u64::try_from(stderr.len()).unwrap_or(u64::MAX) <= STAGE0_FULL_STDERR_BYTES_MAX);
+    if let Some(code) = status.code() {
+        assert_eq!(code, 0);
+    }
+    let stderr_len = u64::try_from(stderr.len())
+        .map_err(|_| Stage0FullInventoryError::InvalidInput("full Stage0 stderr size does not fit u64".to_string()))?;
+    assert!(stderr_len <= STAGE0_FULL_STDERR_BYTES_MAX);
     Ok(())
 }
 
@@ -504,6 +520,9 @@ fn collect_full_stage0_executables(
     root: &Path,
 ) -> Result<Vec<Stage0FullExecutableInventoryEntry>, Stage0FullInventoryError> {
     let bin_dir = root.join(STAGE0_FULL_BIN_RELATIVE_PATH);
+    let max_executables = usize::try_from(STAGE0_FULL_EXECUTABLE_COUNT_MAX).map_err(|_| {
+        Stage0FullInventoryError::InvalidInput("full Stage0 executable bound does not fit usize".to_string())
+    })?;
     let mut executables = Vec::new();
     for entry in fs::read_dir(&bin_dir).map_err(|source| io_error("reading full Stage0 bin directory", source))? {
         let entry = entry.map_err(|source| io_error("reading full Stage0 bin entry", source))?;
@@ -512,7 +531,7 @@ fn collect_full_stage0_executables(
         if !metadata.is_file() || metadata.permissions().mode() & EXECUTABLE_PERMISSION_MASK == 0 {
             continue;
         }
-        if executables.len() >= usize::try_from(STAGE0_FULL_EXECUTABLE_COUNT_MAX).expect("count fits usize") {
+        if executables.len() >= max_executables {
             return Err(Stage0FullInventoryError::InvalidInput(format!(
                 "full Stage0 exceeds {STAGE0_FULL_EXECUTABLE_COUNT_MAX} executables"
             )));
@@ -523,7 +542,7 @@ fn collect_full_stage0_executables(
     if executables.is_empty() {
         return Err(Stage0FullInventoryError::InvalidInput("full Stage0 produced no executable outputs".to_string()));
     }
-    assert!(executables.len() <= usize::try_from(STAGE0_FULL_EXECUTABLE_COUNT_MAX).expect("count fits usize"));
+    assert!(executables.len() <= max_executables);
     assert!(executables.iter().all(|entry| entry.absolute_path.starts_with(root)));
     Ok(executables)
 }
@@ -639,9 +658,11 @@ fn write_create_new(path: &Path, bytes: &[u8]) -> Result<(), Stage0FullInventory
     file.write_all(bytes).map_err(|source| io_error("writing full Stage0 output", source))?;
     file.sync_all().map_err(|source| io_error("syncing full Stage0 output", source))?;
     assert!(path.is_file());
+    let expected_len = u64::try_from(bytes.len())
+        .map_err(|_| Stage0FullInventoryError::InvalidInput("full Stage0 output size does not fit u64".to_string()))?;
     assert_eq!(
         fs::metadata(path).map_err(|source| io_error("reading full Stage0 output", source))?.len(),
-        u64::try_from(bytes.len()).expect("full Stage0 output size fits u64")
+        expected_len
     );
     Ok(())
 }
@@ -662,11 +683,13 @@ fn read_bounded_file(path: &Path, bytes_max: u64, role: &str) -> Result<Vec<u8>,
         .take(bytes_max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|source| io_error(format!("reading {role}"), source))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bytes_max {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| Stage0FullInventoryError::InvalidInput(format!("{role} size does not fit u64")))?;
+    if bytes_len > bytes_max {
         return Err(Stage0FullInventoryError::InvalidInput(format!("{role} exceeds {bytes_max} bytes")));
     }
     assert_eq!(bytes.len(), capacity);
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= bytes_max);
+    assert!(bytes_len <= bytes_max);
     Ok(bytes)
 }
 

@@ -129,7 +129,7 @@ const GENERATED_SOURCE_REMOVALS: &[&str] = &[
 /// Recipe authors consume these descriptions rather than retaining a second
 /// set of repairs or substituting a configured source-tree snapshot.
 pub(crate) fn source_owned_normalization_rewrites() -> Vec<(&'static str, &'static str, &'static str, usize)> {
-    let mut rewrites = Vec::new();
+    let mut rewrites = Vec::with_capacity(64);
     for path in ["opcodes/Makefile.am", "opcodes/Makefile.in"] {
         rewrites.push((path, OPCODES_DEPENDENCY_OLD, OPCODES_DEPENDENCY_NEW, 1));
         rewrites.push((
@@ -169,8 +169,9 @@ pub(crate) fn source_owned_normalization_rewrites() -> Vec<(&'static str, &'stat
         rewrites.push((path, LEGACY_ABSOLUTE_HOST_PROBE_BLOCK, DISABLED_ABSOLUTE_HOST_PROBE_BLOCK, 1));
         rewrites.push((path, CONFIGURE_DYNAMIC_EXEC_OLD, CONFIGURE_DYNAMIC_EXEC_NEW, 1));
         rewrites.push((path, CONFIGURE_CONFTEST_EXEC_OLD, CONFIGURE_CONFTEST_EXEC_NEW, 1));
-        let class = path.split('/').next().expect("literal configure path");
-        if FILE_RELOCATION_CLASSES.contains(&class) {
+        if let Some(class) = path.split('/').next()
+            && FILE_RELOCATION_CLASSES.contains(&class)
+        {
             rewrites.push((
                 path,
                 CONFIGURE_LIBTOOL_EXEC_OLD,
@@ -323,6 +324,7 @@ fn validate_materialized_source(path: &Path) -> Result<(), StagexBinutilsError> 
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_recipe_digest() -> Result<(), StagexBinutilsError> {
     let observed = blake3::hash(BINUTILS_RECIPE).to_hex().to_string();
     if observed != BINUTILS_RECIPE_BLAKE3 {
@@ -439,6 +441,7 @@ struct ArchiveAuditEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdentityValidationMode {
     Enforce,
+    #[cfg(test)]
     Observe,
 }
 
@@ -460,14 +463,20 @@ const COREUTILS_TOOL_NAMES: &[&str] = &[
     "rm", "rmdir", "sort", "tail", "tee", "test", "touch", "tr", "true", "uniq", "wc",
 ];
 const COREUTILS_TOOL_COUNT: usize = 25;
+#[cfg(test)]
 const PROBE_TOOL_ALIAS_NAMES: &[&str] = &[
     "sh", "bash", "cc", "sed", "sleep", "file", "emit", "grep", "egrep", "fgrep", "diff", "cmp", "awk", "gawk", "m4",
     "bison", "flex", "make",
 ];
+#[cfg(test)]
 const PROBE_TOOL_ALIAS_COUNT: usize = 18;
+#[cfg(test)]
 const BINUTILS_DIAGNOSTIC_EXEC_PATH_COUNT_MAX: usize = 128;
+#[cfg(test)]
 const BINUTILS_DIAGNOSTIC_UNIQUE_EXECUTABLE_COUNT_MAX: usize = 512;
+#[cfg(test)]
 const BINUTILS_DIAGNOSTIC_EXEC_EVENT_COUNT_MAX: usize = 131_072;
+#[cfg(test)]
 const BINUTILS_EXEC_OBSERVATION_SCHEMA: &str = "mantle-stagex-binutils-exec-observation-v1";
 const CONFIGURE_OUTPUT_MEBIBYTES_MAX: u64 = 16;
 const KIBIBYTE_BYTES: u64 = 1_024;
@@ -887,6 +896,7 @@ const FILE_RELOCATION_OCCURRENCE_COUNT: usize = FILE_RELOCATION_CLASS_COUNT * FI
 const AMBIENT_FILE_PATH: &str = "/usr/bin/file";
 const DECLARED_FILE_PATH: &str = "$MANTLE_STAGE_X_FILE";
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct BinutilsObservedExecutable {
     resolved_path: PathBuf,
@@ -895,6 +905,7 @@ struct BinutilsObservedExecutable {
     tracee_paths: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct BinutilsExecObservationReport {
     schema_version: String,
@@ -908,6 +919,7 @@ struct BinutilsExecObservationReport {
     denied_events: Vec<crate::protected_exec::ProtectedSeccompAuditEvent>,
 }
 
+#[cfg(test)]
 fn diagnostic_exec_observation_paths(
     request: &BinutilsConfigureProbeRequest<'_>,
 ) -> std::collections::BTreeSet<PathBuf> {
@@ -920,6 +932,7 @@ fn diagnostic_exec_observation_paths(
     paths
 }
 
+#[cfg(test)]
 fn insert_diagnostic_tool_paths(
     request: &BinutilsConfigureProbeRequest<'_>,
     paths: &mut std::collections::BTreeSet<PathBuf>,
@@ -950,6 +963,7 @@ fn insert_diagnostic_tool_paths(
     assert_eq!(PROBE_TOOL_ALIAS_NAMES.len(), PROBE_TOOL_ALIAS_COUNT);
 }
 
+#[cfg(test)]
 fn insert_diagnostic_generated_paths(
     request: &BinutilsConfigureProbeRequest<'_>,
     paths: &mut std::collections::BTreeSet<PathBuf>,
@@ -980,6 +994,7 @@ fn insert_diagnostic_generated_paths(
     assert_eq!(BINUTILS_REQUIRED_TOOLS.len(), BINUTILS_REQUIRED_TOOL_COUNT);
 }
 
+#[cfg(test)]
 fn binutils_exec_observation_report(
     events: &[crate::protected_exec::ProtectedSeccompAuditEvent],
     execution_error: Option<String>,
@@ -990,7 +1005,7 @@ fn binutils_exec_observation_report(
         )));
     }
     let mut grouped = std::collections::BTreeMap::new();
-    let mut denied_events = Vec::new();
+    let mut denied_events = Vec::with_capacity(events.len());
     let mut observed_event_count = 0_u32;
     for event in events {
         if event.policy_decision != "diagnostic-observed" {
@@ -1044,12 +1059,13 @@ fn binutils_exec_observation_report(
     })
 }
 
+#[cfg(test)]
 fn validate_observed_exec_event(
     event: &crate::protected_exec::ProtectedSeccompAuditEvent,
 ) -> Result<(), StagexBinutilsError> {
-    let digest_valid = event.digest_hex.len() == BLAKE3_HEX_CHAR_COUNT
+    let is_digest_valid = event.digest_hex.len() == BLAKE3_HEX_CHAR_COUNT
         && event.digest_hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-    if event.phase != "diagnostic" || event.inventory_entry_id.is_some() || !digest_valid {
+    if event.phase != "diagnostic" || event.inventory_entry_id.is_some() || !is_digest_valid {
         return Err(StagexBinutilsError::Materialization(format!(
             "invalid diagnostic exec event for {}",
             event.resolved_host_path.display()
@@ -1063,6 +1079,7 @@ fn validate_observed_exec_event(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn probe_authenticated_intl_configure(
     request: BinutilsConfigureProbeRequest<'_>,
 ) -> Result<i32, StagexBinutilsError> {
@@ -1072,6 +1089,7 @@ pub(crate) fn probe_authenticated_intl_configure(
     Ok(outcomes[0].exit_code)
 }
 
+#[cfg(test)]
 pub(crate) fn probe_authenticated_configure_matrix(
     request: BinutilsConfigureProbeRequest<'_>,
 ) -> Result<Vec<ConfigureProbeOutcome>, StagexBinutilsError> {
@@ -1081,6 +1099,7 @@ pub(crate) fn probe_authenticated_configure_matrix(
     Ok(outcomes)
 }
 
+#[cfg(test)]
 fn probe_authenticated_generated_sources(
     request: BinutilsConfigureProbeRequest<'_>,
 ) -> Result<ConfigureProbeOutcome, StagexBinutilsError> {
@@ -1092,6 +1111,7 @@ fn probe_authenticated_generated_sources(
     Ok(second_bfd)
 }
 
+#[cfg(test)]
 fn prepare_generated_source_context(
     request: &BinutilsConfigureProbeRequest<'_>,
 ) -> Result<(ConfigureProbeContext, ConfigureProbeOutcome), StagexBinutilsError> {
@@ -1129,6 +1149,12 @@ pub(crate) fn derive_binutils_inventory(
     let build = probe_authenticated_component_builds_with_mode(request, IdentityValidationMode::Enforce)?;
     let component_outputs = component_output_reports(&build.component_outputs)?;
     let installed_tools = installed_tool_output_reports(&build.install_root)?;
+    let protected_exec_event_count_bounds = [
+        u32::try_from(BINUTILS_PROTECTED_EXEC_EVENT_COUNT_BOUNDS[0])
+            .map_err(|_| StagexBinutilsError::Materialization("protected exec min bound exceeds u32".to_string()))?,
+        u32::try_from(BINUTILS_PROTECTED_EXEC_EVENT_COUNT_BOUNDS[1])
+            .map_err(|_| StagexBinutilsError::Materialization("protected exec max bound exceeds u32".to_string()))?,
+    ];
     let report = BinutilsInventoryReport {
         format: BINUTILS_INVENTORY_FORMAT,
         configure_class_count: u32::try_from(CONFIGURE_CLASS_COUNT)
@@ -1140,8 +1166,7 @@ pub(crate) fn derive_binutils_inventory(
         archive_count: u32::try_from(BINUTILS_AR_EXPECTED_INVOCATION_COUNT)
             .map_err(|_| StagexBinutilsError::Materialization("archive count exceeds u32".to_string()))?,
         sed_invocation_count: build.sed_invocation_count,
-        protected_exec_event_count_bounds: BINUTILS_PROTECTED_EXEC_EVENT_COUNT_BOUNDS
-            .map(|count| u32::try_from(count).expect("bounded binutils protected exec event count fits u32")),
+        protected_exec_event_count_bounds,
         component_outputs,
         installed_tools,
         runtime_root: request.scratch_dir.to_path_buf(),
@@ -1160,13 +1185,11 @@ pub(crate) fn derive_binutils_inventory(
             .zip(BINUTILS_GENERATED_EXECUTABLE_EVENT_COUNTS.iter())
             .all(|((label, _, _), (count_label, count))| label == count_label && *count > 0)
     );
-    assert_eq!(
-        report.protected_exec_event_count_bounds,
-        BINUTILS_PROTECTED_EXEC_EVENT_COUNT_BOUNDS.map(|count| u32::try_from(count).unwrap())
-    );
+    assert_eq!(report.protected_exec_event_count_bounds, protected_exec_event_count_bounds);
     Ok(report)
 }
 
+#[cfg(test)]
 fn probe_authenticated_component_builds(
     request: BinutilsConfigureProbeRequest<'_>,
 ) -> Result<Vec<PathBuf>, StagexBinutilsError> {
@@ -1174,6 +1197,7 @@ fn probe_authenticated_component_builds(
     Ok(build.component_outputs)
 }
 
+#[cfg(test)]
 fn probe_authenticated_component_builds_observing_identities(
     request: BinutilsConfigureProbeRequest<'_>,
 ) -> Result<Vec<PathBuf>, StagexBinutilsError> {
@@ -1205,6 +1229,7 @@ fn probe_authenticated_component_builds_with_mode(
     })
 }
 
+#[cfg(test)]
 fn probe_authenticated_configures(
     request: BinutilsConfigureProbeRequest<'_>,
     configure_classes: &[&str],
@@ -1305,11 +1330,13 @@ fn run_config_sub_preflight(
         &arguments,
         &context.source,
         &environment,
-        &context.stdin_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &context.stdin_path,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let output = fs::read_to_string(&stdout).map_err(|error| {
@@ -1333,7 +1360,11 @@ fn run_initial_generated_source_targets(
     context: &ConfigureProbeContext,
 ) -> Result<(), StagexBinutilsError> {
     let environment = generated_source_environment(request, context)?;
-    run_make_generation_targets(request, context, &environment, "bfd", &["headers"], "make-bfd-headers")?;
+    run_make_generation_targets(request, context, &environment, &MakeGenerationTarget {
+        subdirectory: "bfd",
+        targets: &["headers"],
+        label: "make-bfd-headers",
+    })?;
     validate_generated_file(&context.source.join("bfd/bfd-in2.h"), BFD_HEADER_MARKER, "first BFD header")?;
     validate_generated_file(&context.source.join("bfd/libbfd.h"), BFD_LIBRARY_HEADER_MARKER, "BFD library header")?;
     validate_generated_file(&context.source.join("bfd/libcoff.h"), BFD_COFF_HEADER_MARKER, "BFD COFF header")?;
@@ -1346,7 +1377,11 @@ fn run_initial_generated_source_targets(
         return Err(StagexBinutilsError::Materialization("BFD chew generator is not executable".to_string()));
     }
     validate_file_digest(&chew, BINUTILS_BFD_CHEW_BLAKE3, "BFD chew generator")?;
-    run_make_generation_targets(request, context, &environment, "intl", &["plural.c"], "make-intl-plural")?;
+    run_make_generation_targets(request, context, &environment, &MakeGenerationTarget {
+        subdirectory: "intl",
+        targets: &["plural.c"],
+        label: "make-intl-plural",
+    })?;
     validate_generated_file(&context.source.join("intl/plural.c"), BISON_OUTPUT_MARKER, "intl plural parser")?;
     assert!(chew.is_file());
     assert!(context.source.join("intl/plural.c").is_file());
@@ -1358,15 +1393,16 @@ fn run_remaining_generated_source_targets(
     context: &ConfigureProbeContext,
 ) -> Result<(), StagexBinutilsError> {
     let environment = generated_source_environment(request, context)?;
-    run_make_generation_targets(
-        request,
-        context,
-        &environment,
-        "binutils",
-        &BINUTILS_GENERATED_TARGETS,
-        "make-binutils-generated",
-    )?;
-    run_make_generation_targets(request, context, &environment, "ld", &LD_GENERATED_TARGETS, "make-ld-generated")?;
+    run_make_generation_targets(request, context, &environment, &MakeGenerationTarget {
+        subdirectory: "binutils",
+        targets: &BINUTILS_GENERATED_TARGETS,
+        label: "make-binutils-generated",
+    })?;
+    run_make_generation_targets(request, context, &environment, &MakeGenerationTarget {
+        subdirectory: "ld",
+        targets: &LD_GENERATED_TARGETS,
+        label: "make-ld-generated",
+    })?;
     for relative in BISON_GENERATED_FILES {
         validate_generated_file(&context.source.join(relative), BISON_FILE_MARKER, relative)?;
     }
@@ -1423,13 +1459,17 @@ fn generated_source_environment(
     Ok(environment)
 }
 
+struct MakeGenerationTarget<'a> {
+    subdirectory: &'a str,
+    targets: &'a [&'a str],
+    label: &'a str,
+}
+
 fn run_make_generation_targets(
     request: &BinutilsConfigureProbeRequest<'_>,
     context: &ConfigureProbeContext,
     environment: &std::collections::BTreeMap<String, String>,
-    subdirectory: &str,
-    targets: &[&str],
-    label: &str,
+    target: &MakeGenerationTarget<'_>,
 ) -> Result<(), StagexBinutilsError> {
     let compiler = environment.get("CC").ok_or_else(|| {
         StagexBinutilsError::Materialization("generated-source compiler authority is missing".to_string())
@@ -1441,15 +1481,15 @@ fn run_make_generation_targets(
         StagexBinutilsError::Materialization("generated-source archive authority is missing".to_string())
     })?;
     let shell_assignment = make_shell_assignment(environment)?;
-    if targets.is_empty() {
-        return Err(StagexBinutilsError::Materialization(format!("{label} has no declared Make targets")));
+    if target.targets.is_empty() {
+        return Err(StagexBinutilsError::Materialization(format!("{} has no declared Make targets", target.label)));
     }
     let mut arguments = vec![
         format!("-j{MAKE_JOB_COUNT}"),
         "-C".to_string(),
-        shell_path(&context.source.join(subdirectory), "generated-source directory")?,
+        shell_path(&context.source.join(target.subdirectory), "generated-source directory")?,
     ];
-    arguments.extend(targets.iter().map(|target| (*target).to_string()));
+    arguments.extend(target.targets.iter().map(|item| (*item).to_string()));
     arguments.extend([
         format!("CC={compiler}"),
         format!("CC_FOR_BUILD={compiler}"),
@@ -1459,31 +1499,42 @@ fn run_make_generation_targets(
         "RANLIB=true".to_string(),
         "MAKEINFO=true".to_string(),
     ]);
-    let stdout = request.scratch_dir.join(format!("{label}.stdout.txt"));
-    let stderr = request.scratch_dir.join(format!("{label}.stderr.txt"));
+    let stdout = request.scratch_dir.join(format!("{}.stdout.txt", target.label));
+    let stderr = request.scratch_dir.join(format!("{}.stderr.txt", target.label));
     let status = crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout_status(
         request.make,
         &arguments,
         &context.source,
         environment,
-        &context.stdin_path,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stdout,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &context.stdin_path,
+            stdin_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
-    let diagnostic = fs::read_to_string(&stderr)
-        .map_err(|error| StagexBinutilsError::Materialization(format!("reading {label} diagnostic: {error}")))?;
+    let diagnostic = fs::read_to_string(&stderr).map_err(|error| {
+        StagexBinutilsError::Materialization(format!("reading {} diagnostic: {error}", target.label))
+    })?;
     if status != 0 || diagnostic.contains("No such file") || diagnostic.contains("include file 'assert.h' not found") {
         return Err(StagexBinutilsError::Materialization(format!(
-            "{label} failed: status {status}, diagnostic {diagnostic:?}"
+            "{} failed: status {status}, diagnostic {diagnostic:?}",
+            target.label
         )));
     }
-    assert!(!targets.is_empty());
+    assert!(!target.targets.is_empty());
     assert!(stdout.is_file());
     assert!(stderr.is_file());
     Ok(())
+}
+
+struct BinutilsComponentSpec<'a> {
+    subdirectory: &'a str,
+    expected_output: &'a str,
+    is_executable: bool,
+    expected_digest: &'a str,
 }
 
 fn run_component_builds(
@@ -1492,16 +1543,13 @@ fn run_component_builds(
 ) -> Result<Vec<PathBuf>, StagexBinutilsError> {
     let environment = generated_source_environment(request, context)?;
     let mut outputs = Vec::with_capacity(BINUTILS_COMPONENT_COUNT);
-    for (subdirectory, output, executable, expected_digest) in BINUTILS_COMPONENTS {
-        outputs.push(run_component_build(
-            request,
-            context,
-            &environment,
+    for (subdirectory, expected_output, is_executable, expected_digest) in BINUTILS_COMPONENTS {
+        outputs.push(run_component_build(request, context, &environment, &BinutilsComponentSpec {
             subdirectory,
-            output,
-            executable,
+            expected_output,
+            is_executable,
             expected_digest,
-        )?);
+        })?);
     }
     assert_eq!(outputs.len(), BINUTILS_COMPONENT_COUNT);
     assert!(outputs.iter().all(|output| output.is_file()));
@@ -1512,11 +1560,12 @@ fn run_component_build(
     request: &BinutilsConfigureProbeRequest<'_>,
     context: &ConfigureProbeContext,
     environment: &std::collections::BTreeMap<String, String>,
-    subdirectory: &str,
-    expected_output: &str,
-    executable: bool,
-    expected_digest: &str,
+    spec: &BinutilsComponentSpec<'_>,
 ) -> Result<PathBuf, StagexBinutilsError> {
+    let subdirectory = spec.subdirectory;
+    let expected_output = spec.expected_output;
+    let is_executable = spec.is_executable;
+    let expected_digest = spec.expected_digest;
     let compiler = environment
         .get("CC")
         .ok_or_else(|| StagexBinutilsError::Materialization("component compiler authority is missing".to_string()))?;
@@ -1548,11 +1597,13 @@ fn run_component_build(
         &argument_refs,
         &context.source,
         environment,
-        &context.stdin_path,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stdout,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &context.stdin_path,
+            stdin_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     if status != 0 {
@@ -1562,13 +1613,13 @@ fn run_component_build(
         )));
     }
     let output = context.source.join(subdirectory).join(expected_output);
-    if !executable {
+    if !is_executable {
         canonicalize_component_archive(&output, subdirectory)?;
     }
     validate_component_output_with_mode(
         &output,
         subdirectory,
-        executable,
+        is_executable,
         expected_digest,
         context.identity_validation_mode,
     )?;
@@ -1632,8 +1683,11 @@ fn publish_component_archive(
         })?;
         Ok(())
     })();
-    if write_result.is_err() && staged.exists() {
-        let _ = fs::remove_file(&staged);
+    if write_result.is_err()
+        && staged.exists()
+        && let Err(err) = fs::remove_file(&staged)
+    {
+        tracing::debug!(%err, path = %staged.display(), "removing staged canonical archive");
     }
     write_result?;
     assert!(!bytes.is_empty());
@@ -1659,19 +1713,28 @@ fn make_shell_assignment(
     Ok(assignment)
 }
 
+struct ComponentOutputFacts<'a> {
+    bytes: &'a [u8],
+    label: &'a str,
+    is_executable: bool,
+    mode: u32,
+    expected_digest: &'a str,
+}
+
+#[cfg(test)]
 fn validate_component_output(
     path: &Path,
     label: &str,
-    executable: bool,
+    is_executable: bool,
     expected_digest: &str,
 ) -> Result<(), StagexBinutilsError> {
-    validate_component_output_with_mode(path, label, executable, expected_digest, IdentityValidationMode::Enforce)
+    validate_component_output_with_mode(path, label, is_executable, expected_digest, IdentityValidationMode::Enforce)
 }
 
 fn validate_component_output_with_mode(
     path: &Path,
     label: &str,
-    executable: bool,
+    is_executable: bool,
     expected_digest: &str,
     identity_validation_mode: IdentityValidationMode,
 ) -> Result<(), StagexBinutilsError> {
@@ -1682,58 +1745,45 @@ fn validate_component_output_with_mode(
         .permissions()
         .mode();
     validate_component_output_facts_with_mode(
-        &bytes,
-        label,
-        executable,
-        mode,
-        expected_digest,
+        &ComponentOutputFacts {
+            bytes: &bytes,
+            label,
+            is_executable,
+            mode,
+            expected_digest,
+        },
         identity_validation_mode,
     )
 }
 
-fn validate_component_output_facts(
-    bytes: &[u8],
-    label: &str,
-    executable: bool,
-    mode: u32,
-    expected_digest: &str,
-) -> Result<(), StagexBinutilsError> {
-    validate_component_output_facts_with_mode(
-        bytes,
-        label,
-        executable,
-        mode,
-        expected_digest,
-        IdentityValidationMode::Enforce,
-    )
-}
-
 fn validate_component_output_facts_with_mode(
-    bytes: &[u8],
-    label: &str,
-    executable: bool,
-    mode: u32,
-    expected_digest: &str,
+    facts: &ComponentOutputFacts<'_>,
     identity_validation_mode: IdentityValidationMode,
 ) -> Result<(), StagexBinutilsError> {
-    if executable {
-        if bytes.len() < ELF_MAGIC.len() || &bytes[..ELF_MAGIC.len()] != ELF_MAGIC || mode & EXECUTABLE_MODE_BITS == 0 {
+    if facts.is_executable {
+        if facts.bytes.len() < ELF_MAGIC.len()
+            || &facts.bytes[..ELF_MAGIC.len()] != ELF_MAGIC
+            || facts.mode & EXECUTABLE_MODE_BITS == 0
+        {
             return Err(StagexBinutilsError::Materialization(format!(
-                "binutils component {label} lacks an executable ELF output"
+                "binutils component {} lacks an executable ELF output",
+                facts.label
             )));
         }
-    } else if !bytes.starts_with(b"!<arch>\n") {
+    } else if !facts.bytes.starts_with(b"!<arch>\n") {
         return Err(StagexBinutilsError::Materialization(format!(
-            "binutils component {label} lacks an archive output"
+            "binutils component {} lacks an archive output",
+            facts.label
         )));
     }
-    let observed_digest = blake3::hash(bytes).to_hex().to_string();
-    if identity_validation_mode == IdentityValidationMode::Enforce && observed_digest != expected_digest {
+    let observed_digest = blake3::hash(facts.bytes).to_hex().to_string();
+    if identity_validation_mode == IdentityValidationMode::Enforce && observed_digest != facts.expected_digest {
         return Err(StagexBinutilsError::Materialization(format!(
-            "binutils component {label} digest mismatch: expected {expected_digest}, observed {observed_digest}"
+            "binutils component {} digest mismatch: expected {}, observed {observed_digest}",
+            facts.label, facts.expected_digest
         )));
     }
-    assert!(!bytes.is_empty());
+    assert!(!facts.bytes.is_empty());
     assert_eq!(observed_digest.len(), BLAKE3_HEX_CHAR_COUNT);
     Ok(())
 }
@@ -1852,11 +1902,13 @@ fn run_component_install(
         &argument_refs,
         &context.source,
         environment,
-        &context.stdin_path,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stdout,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &context.stdin_path,
+            stdin_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     if status != 0 {
@@ -1870,6 +1922,7 @@ fn run_component_install(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_installed_tools(
     request: &BinutilsConfigureProbeRequest<'_>,
     install_root: &Path,
@@ -1893,12 +1946,14 @@ fn validate_installed_tools_with_mode(
         let bytes = crate::stagex_mes_lib::read_bounded_file(&path, CONFIGURE_OUTPUT_BYTES_MAX, tool)
             .map_err(StagexBinutilsError::from_runtime)?;
         validate_installed_tool_facts_with_mode(
-            tool,
-            &bytes,
-            metadata.file_type().is_file(),
-            metadata.permissions().mode(),
-            predecessor,
-            expected_digest,
+            &InstalledToolFacts {
+                tool,
+                bytes: &bytes,
+                is_regular: metadata.file_type().is_file(),
+                mode: metadata.permissions().mode(),
+                predecessor,
+                expected_digest,
+            },
             identity_validation_mode,
         )?;
     }
@@ -1946,54 +2001,49 @@ fn triplet_tool_link_plan(install_root: &Path) -> Vec<(&'static str, PathBuf, Pa
     plan
 }
 
-fn validate_installed_tool_facts(
-    tool: &str,
-    bytes: &[u8],
-    regular: bool,
+struct InstalledToolFacts<'a> {
+    tool: &'a str,
+    bytes: &'a [u8],
+    is_regular: bool,
     mode: u32,
-    predecessor: &[u8],
-    expected_digest: &str,
-) -> Result<(), StagexBinutilsError> {
-    validate_installed_tool_facts_with_mode(
-        tool,
-        bytes,
-        regular,
-        mode,
-        predecessor,
-        expected_digest,
-        IdentityValidationMode::Enforce,
-    )
+    predecessor: &'a [u8],
+    expected_digest: &'a str,
+}
+
+#[cfg(test)]
+fn validate_installed_tool_facts(facts: &InstalledToolFacts<'_>) -> Result<(), StagexBinutilsError> {
+    validate_installed_tool_facts_with_mode(facts, IdentityValidationMode::Enforce)
 }
 
 fn validate_installed_tool_facts_with_mode(
-    tool: &str,
-    bytes: &[u8],
-    regular: bool,
-    mode: u32,
-    predecessor: &[u8],
-    expected_digest: &str,
+    facts: &InstalledToolFacts<'_>,
     identity_validation_mode: IdentityValidationMode,
 ) -> Result<(), StagexBinutilsError> {
-    if predecessor.is_empty() {
+    if facts.predecessor.is_empty() {
         return Err(StagexBinutilsError::Materialization("installed tool predecessor identity is empty".to_string()));
     }
-    let is_elf = bytes.len() >= ELF_MAGIC.len() && &bytes[..ELF_MAGIC.len()] == ELF_MAGIC;
-    if !regular || !is_elf {
-        return Err(StagexBinutilsError::Materialization(format!("installed {tool} is not a regular ELF file")));
-    }
-    let delegates = bytes.windows(predecessor.len()).any(|window| window == predecessor);
-    if mode & EXECUTABLE_MODE_BITS == 0 || delegates {
+    let is_elf = facts.bytes.len() >= ELF_MAGIC.len() && &facts.bytes[..ELF_MAGIC.len()] == ELF_MAGIC;
+    if !facts.is_regular || !is_elf {
         return Err(StagexBinutilsError::Materialization(format!(
-            "installed {tool} is not executable or delegates to predecessor TinyCC"
+            "installed {} is not a regular ELF file",
+            facts.tool
         )));
     }
-    let observed_digest = blake3::hash(bytes).to_hex().to_string();
-    if identity_validation_mode == IdentityValidationMode::Enforce && observed_digest != expected_digest {
+    let is_delegating = facts.bytes.windows(facts.predecessor.len()).any(|window| window == facts.predecessor);
+    if facts.mode & EXECUTABLE_MODE_BITS == 0 || is_delegating {
         return Err(StagexBinutilsError::Materialization(format!(
-            "installed {tool} digest mismatch: expected {expected_digest}, observed {observed_digest}"
+            "installed {} is not executable or delegates to predecessor TinyCC",
+            facts.tool
         )));
     }
-    assert!(regular);
+    let observed_digest = blake3::hash(facts.bytes).to_hex().to_string();
+    if identity_validation_mode == IdentityValidationMode::Enforce && observed_digest != facts.expected_digest {
+        return Err(StagexBinutilsError::Materialization(format!(
+            "installed {} digest mismatch: expected {}, observed {observed_digest}",
+            facts.tool, facts.expected_digest
+        )));
+    }
+    assert!(facts.is_regular);
     assert_eq!(observed_digest.len(), BLAKE3_HEX_CHAR_COUNT);
     Ok(())
 }
@@ -2134,16 +2184,19 @@ fn run_binutils_smoke_process(
     let stdout = request.scratch_dir.join(format!("{label}.stdout.txt"));
     let stderr = request.scratch_dir.join(format!("{label}.stderr.txt"));
     let environment = std::collections::BTreeMap::new();
+    let stdin_path = smoke_root.join("empty.stdin");
     let status = crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout_status(
         executable,
         arguments,
         smoke_root,
         &environment,
-        &smoke_root.join("empty.stdin"),
-        BINUTILS_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout,
-        BINUTILS_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: BINUTILS_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: BINUTILS_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     assert!(stdout.is_file());
@@ -2248,11 +2301,13 @@ fn run_configure_class_named(
         &configure_arguments(),
         &configure_dir,
         &environment,
-        &context.stdin_path,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        CONFIGURE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &context.stdin_path,
+            stdin_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: CONFIGURE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     assert!(stdout_path.is_file());
@@ -2572,6 +2627,7 @@ fn relocate_configure_file_text(configure_class: &str, original: &str) -> Result
     Ok(relocated)
 }
 
+#[cfg(test)]
 fn validate_configure_classes(configure_classes: &[&str]) -> Result<(), StagexBinutilsError> {
     if configure_classes.is_empty() || configure_classes.len() > CONFIGURE_CLASS_COUNT {
         return Err(StagexBinutilsError::Materialization("configure class count is outside bounds".to_string()));
@@ -2933,9 +2989,8 @@ fn require_canonicalizer_rejection(
 
 fn configure_preprocess_negative_cases() -> [ConfigurePreprocessNegativeCase; CONFIGURE_PREPROCESS_NEGATIVE_CASE_COUNT]
 {
-    let oversized_source_bytes =
-        usize::try_from(CONFIGURE_PROBE_SOURCE_BYTES_MAX.checked_add(1).expect("probe bound overflow"))
-            .expect("probe bound fits usize");
+    const OVERSIZED_SOURCE_BYTES: usize = 64 * 1_024 + 1;
+    assert_eq!(u64::try_from(OVERSIZED_SOURCE_BYTES), Ok(CONFIGURE_PROBE_SOURCE_BYTES_MAX + 1));
     let mut missing_authority = configure_preprocess_negative_case("missing-authority", "missing-authority-directory");
     missing_authority.omit_authority = true;
     let mut wrong_directory = configure_preprocess_negative_case("wrong-directory", "current-directory-mismatch");
@@ -2945,7 +3000,7 @@ fn configure_preprocess_negative_cases() -> [ConfigurePreprocessNegativeCase; CO
     let mut unknown_class = configure_preprocess_negative_case("unknown-class", "unknown-configure-class");
     unknown_class.configure_class = "unknown";
     let mut oversized_source = configure_preprocess_negative_case("oversized-source", "source-too-large");
-    oversized_source.source_bytes_override = Some(oversized_source_bytes);
+    oversized_source.source_bytes_override = Some(OVERSIZED_SOURCE_BYTES);
     let mut exhausted_budget = configure_preprocess_negative_case("exhausted-budget", "invocation-budget-exhausted");
     exhausted_budget.count_override = Some(CONFIGURE_PROBE_INVOCATION_COUNT_MAX);
     [
@@ -3021,11 +3076,13 @@ fn run_tcc_wrapper_negative_smoke(
         &arguments,
         &root,
         &environment,
-        &empty_stdin,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &empty_stdin,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let diagnostic = fs::read_to_string(&stderr).map_err(|error| {
@@ -3105,19 +3162,21 @@ fn archive_runner_environment(
     request: &BinutilsConfigureProbeRequest<'_>,
     paths: &ArchiveRunnerPaths,
 ) -> Result<std::collections::BTreeMap<String, String>, StagexBinutilsError> {
-    let mut environment = std::collections::BTreeMap::new();
-    for (name, tool) in [
+    let mut environment = [
         ("BASENAME", "basename"),
         ("CAT", "cat"),
         ("MV", "mv"),
         ("RM", "rm"),
         ("WC", "wc"),
-    ] {
-        environment.insert(
+    ]
+    .into_iter()
+    .map(|(name, tool)| {
+        Ok((
             format!("MANTLE_STAGE_X_AR_{name}"),
             shell_path(&request.coreutils_bin.join(tool), "binutils ar utility")?,
-        );
-    }
+        ))
+    })
+    .collect::<Result<std::collections::BTreeMap<_, _>, StagexBinutilsError>>()?;
     environment.insert("MANTLE_STAGE_X_AR_AUDIT".to_string(), shell_path(&paths.audit, "binutils ar audit")?);
     environment.insert("MANTLE_STAGE_X_AR_COUNT".to_string(), shell_path(&paths.count, "binutils ar count")?);
     environment.insert("MANTLE_STAGE_X_AR_SCRATCH".to_string(), shell_path(&paths.scratch, "binutils ar scratch")?);
@@ -3157,7 +3216,7 @@ fn finalize_archive_runner_audit(paths: &ArchiveRunnerPaths) -> Result<(), Stage
 }
 
 fn parse_archive_runner_audit(text: &str) -> Result<Vec<ArchiveAuditEntry>, StagexBinutilsError> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(BINUTILS_AR_EXPECTED_INVOCATION_COUNT);
     for (index, line) in text.lines().enumerate() {
         let fields = line.split('\t').collect::<Vec<_>>();
         if fields.len() != BINUTILS_AR_AUDIT_FIELD_COUNT {
@@ -3204,30 +3263,36 @@ fn parse_archive_runner_audit(text: &str) -> Result<Vec<ArchiveAuditEntry>, Stag
     Ok(entries)
 }
 
+struct ArchiveRunnerContext<'a> {
+    request: &'a BinutilsConfigureProbeRequest<'a>,
+    paths: &'a ArchiveRunnerPaths,
+    current_dir: &'a Path,
+    environment: &'a std::collections::BTreeMap<String, String>,
+    stdin_path: &'a Path,
+}
+
 fn run_archive_runner_case(
-    request: &BinutilsConfigureProbeRequest<'_>,
-    paths: &ArchiveRunnerPaths,
-    current_dir: &Path,
+    context: &ArchiveRunnerContext<'_>,
     arguments: &[&str],
-    environment: &std::collections::BTreeMap<String, String>,
     label: &str,
-    stdin_path: &Path,
 ) -> Result<i32, StagexBinutilsError> {
-    let mut command_arguments = vec![shell_path(&paths.script, "binutils ar runner")?];
+    let mut command_arguments = vec![shell_path(&context.paths.script, "binutils ar runner")?];
     command_arguments.extend(arguments.iter().map(|argument| (*argument).to_string()));
     let argument_refs = command_arguments.iter().map(String::as_str).collect::<Vec<_>>();
-    let stdout = request.scratch_dir.join(format!("ar-{label}.stdout.txt"));
-    let stderr = request.scratch_dir.join(format!("ar-{label}.stderr.txt"));
+    let stdout = context.request.scratch_dir.join(format!("ar-{label}.stdout.txt"));
+    let stderr = context.request.scratch_dir.join(format!("ar-{label}.stderr.txt"));
     let status = crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout_status(
-        request.bash,
+        context.request.bash,
         &argument_refs,
-        current_dir,
-        environment,
-        stdin_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr,
+        context.current_dir,
+        context.environment,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: context.stdin_path,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     assert!(stdout.is_file());
@@ -3236,15 +3301,11 @@ fn run_archive_runner_case(
 }
 
 fn require_archive_runner_rejection(
-    request: &BinutilsConfigureProbeRequest<'_>,
-    paths: &ArchiveRunnerPaths,
-    current_dir: &Path,
+    context: &ArchiveRunnerContext<'_>,
     arguments: &[&str],
-    environment: &std::collections::BTreeMap<String, String>,
     label: &str,
-    stdin_path: &Path,
 ) -> Result<(), StagexBinutilsError> {
-    let status = run_archive_runner_case(request, paths, current_dir, arguments, environment, label, stdin_path)?;
+    let status = run_archive_runner_case(context, arguments, label)?;
     if status != BINUTILS_AR_AUTHORITY_FAILURE {
         return Err(StagexBinutilsError::Materialization(format!(
             "binutils ar {label} negative smoke mismatch: expected {BINUTILS_AR_AUTHORITY_FAILURE}, observed {status}"
@@ -3279,84 +3340,38 @@ fn run_archive_runner_smokes(
     crate::stagex_mes_lib::write_create_new(&root.join("a-very-long-member-name.o"), BINUTILS_AR_SMOKE_LONG_BYTES)
         .map_err(StagexBinutilsError::from_runtime)?;
     let environment = archive_runner_environment(request, &smoke_paths)?;
-    let status = run_archive_runner_case(
+    let runner_context = ArchiveRunnerContext {
         request,
-        &smoke_paths,
-        &root,
-        &["rc", "libtest.a", "a.o", "a-very-long-member-name.o"],
-        &environment,
-        "positive",
-        &stdin_path,
-    )?;
+        paths: &smoke_paths,
+        current_dir: &root,
+        environment: &environment,
+        stdin_path: &stdin_path,
+    };
+    let status =
+        run_archive_runner_case(&runner_context, &["rc", "libtest.a", "a.o", "a-very-long-member-name.o"], "positive")?;
     if status != 0 {
         return Err(StagexBinutilsError::Materialization(format!("binutils ar positive smoke failed: {status}")));
     }
     validate_file_digest(&root.join("libtest.a"), BINUTILS_AR_SMOKE_ARCHIVE_BLAKE3, "binutils ar smoke archive")?;
-    run_archive_runner_negative_smokes(request, &smoke_paths, &root, &environment, &stdin_path)?;
+    run_archive_runner_negative_smokes(&runner_context)?;
     assert!(root.join("libtest.a").is_file());
     assert!(smoke_paths.audit.is_file());
     Ok(())
 }
 
-fn run_archive_runner_negative_smokes(
-    request: &BinutilsConfigureProbeRequest<'_>,
-    paths: &ArchiveRunnerPaths,
-    root: &Path,
-    environment: &std::collections::BTreeMap<String, String>,
-    stdin_path: &Path,
-) -> Result<(), StagexBinutilsError> {
-    require_archive_runner_rejection(
-        request,
-        paths,
-        root,
-        &["rc", "empty.a"],
-        environment,
-        "empty-members",
-        stdin_path,
-    )?;
-    crate::stagex_mes_lib::write_create_new(&root.join("existing.a"), b"occupied")
+fn run_archive_runner_negative_smokes(context: &ArchiveRunnerContext<'_>) -> Result<(), StagexBinutilsError> {
+    require_archive_runner_rejection(context, &["rc", "empty.a"], "empty-members")?;
+    crate::stagex_mes_lib::write_create_new(&context.current_dir.join("existing.a"), b"occupied")
         .map_err(StagexBinutilsError::from_runtime)?;
-    require_archive_runner_rejection(
-        request,
-        paths,
-        root,
-        &["rc", "existing.a", "a.o"],
-        environment,
-        "existing-output",
-        stdin_path,
-    )?;
-    require_archive_runner_rejection(
-        request,
-        paths,
-        root,
-        &["t", "rejected.a", "a.o"],
-        environment,
-        "unsupported-mode",
-        stdin_path,
-    )?;
-    require_archive_runner_rejection(
-        request,
-        paths,
-        root,
-        &["rc", "../escape.a", "a.o"],
-        environment,
-        "path-escape",
-        stdin_path,
-    )?;
-    symlink("a.o", root.join("link.o")).map_err(|error| {
+    require_archive_runner_rejection(context, &["rc", "existing.a", "a.o"], "existing-output")?;
+    require_archive_runner_rejection(context, &["t", "rejected.a", "a.o"], "unsupported-mode")?;
+    require_archive_runner_rejection(context, &["rc", "../escape.a", "a.o"], "path-escape")?;
+    symlink("a.o", context.current_dir.join("link.o")).map_err(|error| {
         StagexBinutilsError::Materialization(format!("creating binutils ar symlink smoke: {error}"))
     })?;
-    require_archive_runner_rejection(
-        request,
-        paths,
-        root,
-        &["rc", "symlink.a", "link.o"],
-        environment,
-        "symlink",
-        stdin_path,
-    )?;
-    assert!(root.join("link.o").is_symlink());
-    assert!(stdin_path.is_file());
+    require_archive_runner_rejection(context, &["rc", "symlink.a", "link.o"], "symlink")?;
+    assert!(context.current_dir.join("link.o").is_symlink());
+    assert!(context.stdin_path.is_file());
     Ok(())
 }
 
@@ -3615,43 +3630,54 @@ fn ylwrap_sed_programs(parent: &Path) -> Result<[String; YLWRAP_SED_DYNAMIC_PROG
     Ok([path_program, names.to_string(), guards.to_string()])
 }
 
+struct YlwrapSedRunnerContext<'a> {
+    runner: &'a Path,
+    stdin_path: &'a Path,
+    scratch_dir: &'a Path,
+}
+
+struct YlwrapSedCase<'a> {
+    current_dir: &'a Path,
+    programs: &'a [String; YLWRAP_SED_DYNAMIC_PROGRAM_COUNT],
+    input_name: &'a str,
+    label: &'a str,
+}
+
 fn run_ylwrap_sed_runner_case(
-    runner: &Path,
-    current_dir: &Path,
-    programs: &[String; YLWRAP_SED_DYNAMIC_PROGRAM_COUNT],
-    input_name: &str,
-    label: &str,
-    stdin_path: &Path,
-    scratch_dir: &Path,
+    context: &YlwrapSedRunnerContext<'_>,
+    case: &YlwrapSedCase<'_>,
 ) -> Result<(i32, Vec<u8>), StagexBinutilsError> {
     let arguments = [
         "-e".to_string(),
         "/^#/!b".to_string(),
         "-e".to_string(),
-        programs[YLWRAP_SED_PATH_PROGRAM_INDEX].clone(),
+        case.programs[YLWRAP_SED_PATH_PROGRAM_INDEX].clone(),
         "-e".to_string(),
-        programs[YLWRAP_SED_NAME_PROGRAM_INDEX].clone(),
+        case.programs[YLWRAP_SED_NAME_PROGRAM_INDEX].clone(),
         "-e".to_string(),
-        programs[YLWRAP_SED_GUARD_PROGRAM_INDEX].clone(),
-        input_name.to_string(),
+        case.programs[YLWRAP_SED_GUARD_PROGRAM_INDEX].clone(),
+        case.input_name.to_string(),
     ];
     let argument_refs = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-    let stdout = scratch_dir.join(format!("ylwrap-sed-{label}.stdout.txt"));
-    let stderr = scratch_dir.join(format!("ylwrap-sed-{label}.stderr.txt"));
+    let stdout = context.scratch_dir.join(format!("ylwrap-sed-{}.stdout.txt", case.label));
+    let stderr = context.scratch_dir.join(format!("ylwrap-sed-{}.stderr.txt", case.label));
     let status = crate::stagex_mes_lib::run_bounded_process_with_stdin_capturing_stdout_status(
-        runner,
+        context.runner,
         &argument_refs,
-        current_dir,
+        case.current_dir,
         &std::collections::BTreeMap::new(),
-        stdin_path,
-        YLWRAP_SED_FILE_BYTES_MAX,
-        &stdout,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: context.stdin_path,
+            stdin_bytes_max: YLWRAP_SED_FILE_BYTES_MAX,
+            stdout_path: &stdout,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
-    let output = fs::read(&stdout)
-        .map_err(|error| StagexBinutilsError::Materialization(format!("reading ylwrap sed {label} output: {error}")))?;
+    let output = fs::read(&stdout).map_err(|error| {
+        StagexBinutilsError::Materialization(format!("reading ylwrap sed {} output: {error}", case.label))
+    })?;
     assert_eq!(arguments.len(), YLWRAP_SED_ARGUMENT_COUNT);
     assert!(stderr.is_file());
     Ok((status, output))
@@ -3677,15 +3703,17 @@ fn run_ylwrap_sed_runner_smokes(
     );
     crate::stagex_mes_lib::write_create_new(&current_dir.join("y.tab.c"), input.as_bytes())
         .map_err(StagexBinutilsError::from_runtime)?;
-    let (status, output) = run_ylwrap_sed_runner_case(
+    let runner_context = YlwrapSedRunnerContext {
         runner,
-        &current_dir,
-        &programs,
-        "y.tab.c",
-        "positive",
-        &stdin_path,
-        request.scratch_dir,
-    )?;
+        stdin_path: &stdin_path,
+        scratch_dir: request.scratch_dir,
+    };
+    let (status, output) = run_ylwrap_sed_runner_case(&runner_context, &YlwrapSedCase {
+        current_dir: &current_dir,
+        programs: &programs,
+        input_name: "y.tab.c",
+        label: "positive",
+    })?;
     let expected = b"#line 1 \"arparse.y\"\n#include \"arparse.h\"\n#ifndef ARPARSE_C\nbody y.tab.c\n";
     if status != 0 || output != expected {
         return Err(StagexBinutilsError::Materialization(format!(
@@ -3693,26 +3721,21 @@ fn run_ylwrap_sed_runner_smokes(
             String::from_utf8_lossy(&output)
         )));
     }
-    run_ylwrap_sed_runner_negative_smokes(request, runner, &parent, &current_dir, &programs, &stdin_path)?;
+    run_ylwrap_sed_runner_negative_smokes(&runner_context, &parent, &current_dir, &programs)?;
     assert_eq!(output, expected);
     assert!(runner.is_file());
     Ok(())
 }
 
 fn require_ylwrap_sed_rejection(
-    request: &BinutilsConfigureProbeRequest<'_>,
-    runner: &Path,
-    current_dir: &Path,
-    programs: &[String; YLWRAP_SED_DYNAMIC_PROGRAM_COUNT],
-    input_name: &str,
-    label: &str,
-    stdin_path: &Path,
+    context: &YlwrapSedRunnerContext<'_>,
+    case: &YlwrapSedCase<'_>,
 ) -> Result<(), StagexBinutilsError> {
-    let (status, output) =
-        run_ylwrap_sed_runner_case(runner, current_dir, programs, input_name, label, stdin_path, request.scratch_dir)?;
+    let (status, output) = run_ylwrap_sed_runner_case(context, case)?;
     if status != SED_BRIDGE_AUTHORITY_FAILURE || !output.is_empty() {
         return Err(StagexBinutilsError::Materialization(format!(
-            "ylwrap sed {label} negative smoke mismatch: status {status}, output bytes {}",
+            "ylwrap sed {} negative smoke mismatch: status {status}, output bytes {}",
+            case.label,
             output.len()
         )));
     }
@@ -3722,17 +3745,25 @@ fn require_ylwrap_sed_rejection(
 }
 
 fn run_ylwrap_sed_runner_negative_smokes(
-    request: &BinutilsConfigureProbeRequest<'_>,
-    runner: &Path,
+    context: &YlwrapSedRunnerContext<'_>,
     parent: &Path,
     current_dir: &Path,
     programs: &[String; YLWRAP_SED_DYNAMIC_PROGRAM_COUNT],
-    stdin_path: &Path,
 ) -> Result<(), StagexBinutilsError> {
     let mut wrong_path = programs.clone();
     wrong_path[YLWRAP_SED_PATH_PROGRAM_INDEX] = "s|/substituted/source/||".to_string();
-    require_ylwrap_sed_rejection(request, runner, current_dir, &wrong_path, "y.tab.c", "wrong-path", stdin_path)?;
-    require_ylwrap_sed_rejection(request, runner, parent, programs, "y.tab.c", "wrong-directory", stdin_path)?;
+    require_ylwrap_sed_rejection(context, &YlwrapSedCase {
+        current_dir,
+        programs: &wrong_path,
+        input_name: "y.tab.c",
+        label: "wrong-path",
+    })?;
+    require_ylwrap_sed_rejection(context, &YlwrapSedCase {
+        current_dir: parent,
+        programs,
+        input_name: "y.tab.c",
+        label: "wrong-directory",
+    })?;
     let scanner_programs = [
         programs[YLWRAP_SED_PATH_PROGRAM_INDEX].clone(),
         "s|lex\\.yy\\.c|arlex.c|g;".to_string(),
@@ -3740,7 +3771,12 @@ fn run_ylwrap_sed_runner_negative_smokes(
     ];
     symlink("y.tab.c", current_dir.join("lex.yy.c"))
         .map_err(|error| StagexBinutilsError::Materialization(format!("creating ylwrap sed symlink smoke: {error}")))?;
-    require_ylwrap_sed_rejection(request, runner, current_dir, &scanner_programs, "lex.yy.c", "symlink", stdin_path)?;
+    require_ylwrap_sed_rejection(context, &YlwrapSedCase {
+        current_dir,
+        programs: &scanner_programs,
+        input_name: "lex.yy.c",
+        label: "symlink",
+    })?;
     let oversized_dir = parent.join("ylwrap2");
     fs::create_dir(&oversized_dir).map_err(|error| {
         StagexBinutilsError::Materialization(format!("creating ylwrap sed oversized directory: {error}"))
@@ -3751,9 +3787,16 @@ fn run_ylwrap_sed_runner_negative_smokes(
         .ok_or_else(|| StagexBinutilsError::Materialization("ylwrap sed oversized fixture overflow".to_string()))?;
     crate::stagex_mes_lib::write_create_new(&oversized_dir.join("y.tab.c"), &vec![b'x'; oversized_len])
         .map_err(StagexBinutilsError::from_runtime)?;
-    require_ylwrap_sed_rejection(request, runner, &oversized_dir, programs, "y.tab.c", "oversized", stdin_path)?;
+    require_ylwrap_sed_rejection(context, &YlwrapSedCase {
+        current_dir: &oversized_dir,
+        programs,
+        input_name: "y.tab.c",
+        label: "oversized",
+    })?;
     assert!(current_dir.join("lex.yy.c").is_symlink());
-    assert!(oversized_len > usize::try_from(YLWRAP_SED_FILE_BYTES_MAX).unwrap());
+    let oversized_len_u64 = u64::try_from(oversized_len)
+        .map_err(|_| StagexBinutilsError::Materialization("ylwrap sed oversized length exceeds u64".to_string()))?;
+    assert!(oversized_len_u64 > YLWRAP_SED_FILE_BYTES_MAX);
     Ok(())
 }
 
@@ -3809,11 +3852,13 @@ fn run_configure_utility_file_smokes(
         &[CONFIGURE_UTILITY_OUTPUT_NAME],
         request.scratch_dir,
         &std::collections::BTreeMap::new(),
-        empty_stdin,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: empty_stdin,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let stdout = fs::read_to_string(&stdout_path)
@@ -3863,11 +3908,13 @@ fn run_configure_utility_negative_smoke(
         arguments,
         request.scratch_dir,
         &std::collections::BTreeMap::new(),
-        stdin_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     if status != SED_BRIDGE_AUTHORITY_FAILURE {
@@ -3893,11 +3940,13 @@ fn run_sed_bridge_launcher_missing_authority_test(
         &["s/x/y/"],
         request.scratch_dir,
         &std::collections::BTreeMap::new(),
-        &stdin_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let stderr = fs::read_to_string(&stderr_path).map_err(|error| {
@@ -4158,11 +4207,13 @@ fn run_positive_sed_bridge_smoke(
         &[shell_path(driver, "sed bridge smoke driver")?],
         smoke_root,
         environment,
-        stdin_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let observed = fs::read(&stdout_path)
@@ -4194,11 +4245,13 @@ fn run_negative_sed_bridge_smoke(
         ],
         smoke_root,
         environment,
-        input,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stdout_path,
-        SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: input,
+            stdin_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: SED_BRIDGE_SMOKE_OUTPUT_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )
     .map_err(StagexBinutilsError::from_runtime)?;
     let stderr = fs::read_to_string(&stderr_path).map_err(|error| {
@@ -4310,8 +4363,11 @@ fn canonical_sed_bridge_audit(text: &str, expected_count: u32) -> Result<String,
             "sed bridge invocation count is outside bounds: {expected_count}"
         )));
     }
+    let expected_count_usize = usize::try_from(expected_count).map_err(|_| {
+        StagexBinutilsError::Materialization("sed bridge expected count does not fit usize".to_string())
+    })?;
     let mut entries = text.lines().map(parse_sed_bridge_audit_line).collect::<Result<Vec<_>, _>>()?;
-    if entries.len() != usize::try_from(expected_count).unwrap() {
+    if entries.len() != expected_count_usize {
         return Err(StagexBinutilsError::Materialization(format!(
             "sed bridge audit count mismatch: expected {expected_count}, observed {}",
             entries.len()
@@ -4334,7 +4390,7 @@ fn canonical_sed_bridge_audit(text: &str, expected_count: u32) -> Result<String,
             entry.input_bytes, entry.output_bytes, entry.input_file_count, entry.status
         ));
     }
-    assert_eq!(entries.len(), usize::try_from(expected_count).unwrap());
+    assert_eq!(entries.len(), expected_count_usize);
     assert!(canonical.ends_with('\n'));
     Ok(canonical)
 }
@@ -4355,8 +4411,8 @@ fn parse_sed_bridge_audit_line(line: &str) -> Result<SedBridgeAuditEntry, Stagex
         })
     };
     let status = fields[4];
-    let accepted = status == "ok:protected-sed" || status == "ok:ylwrap-sed";
-    if !accepted && !status.starts_with("rejected:") {
+    let is_accepted = status == "ok:protected-sed" || status == "ok:ylwrap-sed";
+    if !is_accepted && !status.starts_with("rejected:") {
         return Err(StagexBinutilsError::Materialization(format!("invalid sed bridge status: {status:?}")));
     }
     Ok(SedBridgeAuditEntry {
@@ -4369,7 +4425,7 @@ fn parse_sed_bridge_audit_line(line: &str) -> Result<SedBridgeAuditEntry, Stagex
 }
 
 fn validate_sed_bridge_audit_entries(entries: &[SedBridgeAuditEntry]) -> Result<(), StagexBinutilsError> {
-    let mut mixed_input_rejection_seen = false;
+    let mut has_mixed_input_rejection = false;
     for (index, entry) in entries.iter().enumerate() {
         let expected_invocation = u32::try_from(index)
             .map_err(|error| StagexBinutilsError::Materialization(format!("sed audit index overflow: {error}")))?
@@ -4381,15 +4437,15 @@ fn validate_sed_bridge_audit_entries(entries: &[SedBridgeAuditEntry]) -> Result<
                 entry.invocation
             )));
         }
-        mixed_input_rejection_seen |= entry.status == "rejected:mixed-input-authority";
+        has_mixed_input_rejection |= entry.status == "rejected:mixed-input-authority";
     }
-    if !mixed_input_rejection_seen {
+    if !has_mixed_input_rejection {
         return Err(StagexBinutilsError::Materialization(
             "sed bridge audit lacks the mixed-input rejection smoke".to_string(),
         ));
     }
     assert!(!entries.is_empty());
-    assert!(mixed_input_rejection_seen);
+    assert!(has_mixed_input_rejection);
     Ok(())
 }
 
@@ -4761,34 +4817,49 @@ mod tests {
         const ELF_FIXTURE: &[u8] = b"\x7fELFfixture";
         const SUBSTITUTED_EXPECTED_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
         let digest = blake3::hash(ELF_FIXTURE).to_hex().to_string();
-        validate_installed_tool_facts("fixture", ELF_FIXTURE, true, EXECUTABLE_FILE_MODE, PREDECESSOR, &digest)
-            .unwrap();
-        let digest_error = validate_installed_tool_facts(
-            "fixture",
-            ELF_FIXTURE,
-            true,
-            EXECUTABLE_FILE_MODE,
-            PREDECESSOR,
-            SUBSTITUTED_EXPECTED_DIGEST,
-        )
+        validate_installed_tool_facts(&InstalledToolFacts {
+            tool: "fixture",
+            bytes: ELF_FIXTURE,
+            is_regular: true,
+            mode: EXECUTABLE_FILE_MODE,
+            predecessor: PREDECESSOR,
+            expected_digest: &digest,
+        })
+        .unwrap();
+        let digest_error = validate_installed_tool_facts(&InstalledToolFacts {
+            tool: "fixture",
+            bytes: ELF_FIXTURE,
+            is_regular: true,
+            mode: EXECUTABLE_FILE_MODE,
+            predecessor: PREDECESSOR,
+            expected_digest: SUBSTITUTED_EXPECTED_DIGEST,
+        })
         .unwrap_err()
         .to_string();
         assert!(digest_error.contains("digest mismatch"));
         let delegating = [ELF_MAGIC, PREDECESSOR].concat();
         let delegating_digest = blake3::hash(&delegating).to_hex().to_string();
-        let delegate_error = validate_installed_tool_facts(
-            "fixture",
-            &delegating,
-            true,
-            EXECUTABLE_FILE_MODE,
-            PREDECESSOR,
-            &delegating_digest,
-        )
+        let delegate_error = validate_installed_tool_facts(&InstalledToolFacts {
+            tool: "fixture",
+            bytes: &delegating,
+            is_regular: true,
+            mode: EXECUTABLE_FILE_MODE,
+            predecessor: PREDECESSOR,
+            expected_digest: &delegating_digest,
+        })
         .unwrap_err()
         .to_string();
         assert!(delegate_error.contains("delegates to predecessor TinyCC"));
         assert!(
-            validate_installed_tool_facts("fixture", ELF_FIXTURE, true, EXECUTABLE_FILE_MODE, b"", &digest).is_err()
+            validate_installed_tool_facts(&InstalledToolFacts {
+                tool: "fixture",
+                bytes: ELF_FIXTURE,
+                is_regular: true,
+                mode: EXECUTABLE_FILE_MODE,
+                predecessor: b"",
+                expected_digest: &digest,
+            })
+            .is_err()
         );
     }
 

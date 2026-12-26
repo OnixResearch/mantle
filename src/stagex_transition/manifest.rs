@@ -30,256 +30,16 @@ pub(super) fn validate_transition_manifest_fields(manifest: &LineageManifest) ->
         .iter()
         .map(|source| (source.id.as_str(), source.digest.hex_value.as_str()))
         .collect();
-    require_manifest_digest(&sources, "hex0-source", HEX0_SOURCE_BLAKE3)?;
-    require_manifest_digest(&sources, "kaem-minimal-source", KAEM_SOURCE_BLAKE3)?;
-    require_manifest_digest(&sources, "kaem-smoke-script", EMPTY_KAEM_SMOKE_SOURCE_BLAKE3)?;
-    require_manifest_digest(
-        &sources,
-        "stage0-source-bundle",
-        crate::stagex_sources::STAGEX_SOURCE_BUNDLE_MANIFEST_BLAKE3,
-    )?;
-    for (artifact_id, digest_blake3) in crate::stagex_sources::expected_stagex_source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    require_manifest_digest(&sources, "stage0-amd64-answers", crate::stagex_stage0_full::STAGE0_ANSWERS_BLAKE3)?;
-    require_manifest_digest(&sources, "stage0-after-script", EMPTY_KAEM_SMOKE_SOURCE_BLAKE3)?;
-    for (artifact_id, digest_blake3) in crate::stagex_mes_sources::expected_mes_source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tinycc::tinycc_source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    let (tinycc27_source_id, tinycc27_source_blake3) = crate::stagex_tinycc27::source_artifact_digest();
-    require_manifest_digest(&sources, tinycc27_source_id, tinycc27_source_blake3)?;
-    for (artifact_id, digest_blake3) in crate::stagex_make::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    let (gnu_patch_source_id, gnu_patch_source_blake3) = crate::stagex_gnu_patch::source_artifact_digest();
-    require_manifest_digest(&sources, gnu_patch_source_id, gnu_patch_source_blake3)?;
-    for (artifact_id, digest_blake3) in crate::stagex_gzip::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tar::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_sed::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_bzip2::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_coreutils::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_oyacc::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_bash::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tcc_musl_prep::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_musl::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tcc_musl::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_musl::pass2_source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tcc_musl_v2::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_tcc_selfhost::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_musl_native::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_m4::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_diffutils::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_grep::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_gawk::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
-    for (artifact_id, digest_blake3) in crate::stagex_bison::source_artifact_digests() {
-        require_manifest_digest(&sources, artifact_id, digest_blake3)?;
-    }
+    validate_early_source_digests(&sources)?;
+    validate_late_source_digests(&sources)?;
     let generated: BTreeMap<&str, &str> = manifest
         .generated_artifacts
         .iter()
         .map(|artifact| (artifact.id.as_str(), artifact.digest.hex_value.as_str()))
         .collect();
-    require_manifest_digest(&generated, "hex0-reproduced", HEX0_SEED_BLAKE3)?;
-    require_manifest_digest(&generated, "kaem-0", KAEM_OUTPUT_BLAKE3)?;
-    for expected in crate::stagex_stage0::STAGE0_EXPECTED_EXECUTABLES {
-        if expected.artifact_id == "stage0-hex0-copy" {
-            continue;
-        }
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_stage0_full::STAGE0_FULL_EXPECTED_EXECUTABLES {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "mes-m2", crate::stagex_mes::MES_M2_BLAKE3)?;
-    require_manifest_digest(&generated, "mes", crate::stagex_mes::MES_M2_BLAKE3)?;
-    for expected in crate::stagex_mes_lib::MES_RUNTIME_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_tinycc::TINYCC_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_tinycc27::TINYCC27_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_make::MAKE_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_gnu_patch::GNU_PATCH_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_gzip::GZIP_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_tar::TAR_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_sed::SED_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "bzip2-configured-source",
-        crate::stagex_bzip2::BZIP2_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_bzip2::BZIP2_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "coreutils-configured-source",
-        crate::stagex_coreutils::COREUTILS_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_coreutils::COREUTILS_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "oyacc-configured-source",
-        crate::stagex_oyacc::OYACC_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_oyacc::OYACC_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "bash-configured-source", crate::stagex_bash::BASH_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_bash::BASH_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "tcc-musl-prep-configured-source",
-        crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "musl-configured-source", crate::stagex_musl::MUSL_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_musl::MUSL_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "tcc-musl-configured-source",
-        crate::stagex_tcc_musl::TCC_MUSL_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_tcc_musl::TCC_MUSL_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "musl-pass2-configured-source",
-        crate::stagex_musl::MUSL_PASS2_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_musl::MUSL_PASS2_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "tcc-musl-v2-configured-source",
-        crate::stagex_tcc_musl_v2::CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_tcc_musl_v2::EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    for expected in crate::stagex_tcc_selfhost::EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "musl-native-configured-source",
-        crate::stagex_musl_native::CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_musl_native::EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "m4-configured-source", crate::stagex_m4::M4_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_m4::M4_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "diffutils-configured-source",
-        crate::stagex_diffutils::DIFFUTILS_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_diffutils::DIFFUTILS_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "grep-configured-source", crate::stagex_grep::GREP_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_grep::GREP_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "gawk-configured-source", crate::stagex_gawk::GAWK_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_gawk::GAWK_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        "bison-configured-source",
-        crate::stagex_bison::BISON_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_bison::BISON_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(&generated, "flex-configured-source", crate::stagex_flex::FLEX_CONFIGURED_SOURCE_BLAKE3)?;
-    for expected in crate::stagex_flex::FLEX_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
-    require_manifest_digest(
-        &generated,
-        crate::stagex_bash_full::BASH_FULL_GENERATOR_ARTIFACT_ID,
-        crate::stagex_bash_full::BASH_FULL_GENERATOR_BLAKE3,
-    )?;
-    require_manifest_digest(
-        &generated,
-        crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_ARTIFACT_ID,
-        crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_BLAKE3,
-    )?;
-    require_manifest_digest(
-        &generated,
-        crate::stagex_bash_full::BASH_FULL_CONFIGURED_SOURCE_ARTIFACT_ID,
-        crate::stagex_bash_full::BASH_FULL_CONFIGURED_SOURCE_BLAKE3,
-    )?;
-    for expected in crate::stagex_bash_full::BASH_FULL_EXPECTED_OUTPUTS {
-        require_manifest_digest(&generated, expected.artifact_id, expected.digest_blake3)?;
-    }
+    validate_early_generated_digests(&generated)?;
+    validate_mid_generated_digests(&generated)?;
+    validate_late_generated_digests(&generated)?;
     let patches: BTreeMap<&str, &str> =
         manifest.patches.iter().map(|patch| (patch.id.as_str(), patch.digest.hex_value.as_str())).collect();
     require_manifest_digest(&patches, "tinycc-0.9.27-stagex-patch", crate::stagex_tinycc27::TINYCC27_PATCH_BLAKE3)?;
@@ -291,6 +51,160 @@ pub(super) fn validate_transition_manifest_fields(manifest: &LineageManifest) ->
         ));
     }
     Ok(crate::stagex_sources::STAGEX_SOURCE_BUNDLE_MANIFEST_BLAKE3.to_string())
+}
+
+fn require_manifest_digest_pairs(
+    entries: &BTreeMap<&str, &str>,
+    pairs: &[(&str, &str)],
+) -> Result<(), StagexTransitionError> {
+    for &(artifact_id, digest_blake3) in pairs {
+        require_manifest_digest(entries, artifact_id, digest_blake3)?;
+    }
+    Ok(())
+}
+
+fn require_expected_outputs(
+    generated: &BTreeMap<&str, &str>,
+    outputs: &[crate::stagex_common::StagexExpectedOutput],
+) -> Result<(), StagexTransitionError> {
+    for expected in outputs {
+        require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+    }
+    Ok(())
+}
+
+fn validate_early_source_digests(sources: &BTreeMap<&str, &str>) -> Result<(), StagexTransitionError> {
+    require_manifest_digest_pairs(sources, &[
+        ("hex0-source", HEX0_SOURCE_BLAKE3),
+        ("kaem-minimal-source", KAEM_SOURCE_BLAKE3),
+        ("kaem-smoke-script", EMPTY_KAEM_SMOKE_SOURCE_BLAKE3),
+        ("stage0-source-bundle", crate::stagex_sources::STAGEX_SOURCE_BUNDLE_MANIFEST_BLAKE3),
+        ("stage0-amd64-answers", crate::stagex_stage0_full::STAGE0_ANSWERS_BLAKE3),
+        ("stage0-after-script", EMPTY_KAEM_SMOKE_SOURCE_BLAKE3),
+        crate::stagex_tinycc27::source_artifact_digest(),
+        crate::stagex_gnu_patch::source_artifact_digest(),
+    ])?;
+    require_manifest_digest_pairs(sources, &crate::stagex_sources::expected_stagex_source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_mes_sources::expected_mes_source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tinycc::tinycc_source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_make::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_gzip::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tar::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_sed::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_bzip2::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_coreutils::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_oyacc::source_artifact_digests())?;
+    Ok(())
+}
+
+fn validate_late_source_digests(sources: &BTreeMap<&str, &str>) -> Result<(), StagexTransitionError> {
+    require_manifest_digest_pairs(sources, &crate::stagex_bash::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tcc_musl_prep::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_musl::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tcc_musl::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_musl::pass2_source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tcc_musl_v2::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_tcc_selfhost::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_musl_native::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_m4::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_diffutils::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_grep::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_gawk::source_artifact_digests())?;
+    require_manifest_digest_pairs(sources, &crate::stagex_bison::source_artifact_digests())?;
+    Ok(())
+}
+
+fn validate_early_generated_digests(generated: &BTreeMap<&str, &str>) -> Result<(), StagexTransitionError> {
+    require_manifest_digest_pairs(generated, &[
+        ("hex0-reproduced", HEX0_SEED_BLAKE3),
+        ("kaem-0", KAEM_OUTPUT_BLAKE3),
+        ("mes-m2", crate::stagex_mes::MES_M2_BLAKE3),
+        ("mes", crate::stagex_mes::MES_M2_BLAKE3),
+    ])?;
+    for expected in crate::stagex_stage0::STAGE0_EXPECTED_EXECUTABLES {
+        if expected.artifact_id != "stage0-hex0-copy" {
+            require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+        }
+    }
+    for expected in crate::stagex_stage0_full::STAGE0_FULL_EXPECTED_EXECUTABLES {
+        require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+    }
+    for expected in crate::stagex_mes_lib::MES_RUNTIME_EXPECTED_OUTPUTS {
+        require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+    }
+    for expected in crate::stagex_tinycc::TINYCC_EXPECTED_OUTPUTS {
+        require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+    }
+    for expected in crate::stagex_tinycc27::TINYCC27_EXPECTED_OUTPUTS {
+        require_manifest_digest(generated, expected.artifact_id, expected.digest_blake3)?;
+    }
+    require_expected_outputs(generated, &crate::stagex_make::MAKE_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_gnu_patch::GNU_PATCH_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_gzip::GZIP_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_tar::TAR_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_sed::SED_EXPECTED_OUTPUTS)?;
+    Ok(())
+}
+
+fn validate_mid_generated_digests(generated: &BTreeMap<&str, &str>) -> Result<(), StagexTransitionError> {
+    require_manifest_digest_pairs(generated, &[
+        ("bzip2-configured-source", crate::stagex_bzip2::BZIP2_CONFIGURED_SOURCE_BLAKE3),
+        ("coreutils-configured-source", crate::stagex_coreutils::COREUTILS_CONFIGURED_SOURCE_BLAKE3),
+        ("oyacc-configured-source", crate::stagex_oyacc::OYACC_CONFIGURED_SOURCE_BLAKE3),
+        ("bash-configured-source", crate::stagex_bash::BASH_CONFIGURED_SOURCE_BLAKE3),
+        (
+            "tcc-musl-prep-configured-source",
+            crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_CONFIGURED_SOURCE_BLAKE3,
+        ),
+        ("musl-configured-source", crate::stagex_musl::MUSL_CONFIGURED_SOURCE_BLAKE3),
+        ("tcc-musl-configured-source", crate::stagex_tcc_musl::TCC_MUSL_CONFIGURED_SOURCE_BLAKE3),
+        ("musl-pass2-configured-source", crate::stagex_musl::MUSL_PASS2_CONFIGURED_SOURCE_BLAKE3),
+        ("tcc-musl-v2-configured-source", crate::stagex_tcc_musl_v2::CONFIGURED_SOURCE_BLAKE3),
+    ])?;
+    require_expected_outputs(generated, &crate::stagex_bzip2::BZIP2_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_coreutils::COREUTILS_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_oyacc::OYACC_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_bash::BASH_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_musl::MUSL_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_tcc_musl::TCC_MUSL_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_musl::MUSL_PASS2_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_tcc_musl_v2::EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_tcc_selfhost::EXPECTED_OUTPUTS)?;
+    Ok(())
+}
+
+fn validate_late_generated_digests(generated: &BTreeMap<&str, &str>) -> Result<(), StagexTransitionError> {
+    require_manifest_digest_pairs(generated, &[
+        ("musl-native-configured-source", crate::stagex_musl_native::CONFIGURED_SOURCE_BLAKE3),
+        ("m4-configured-source", crate::stagex_m4::M4_CONFIGURED_SOURCE_BLAKE3),
+        ("diffutils-configured-source", crate::stagex_diffutils::DIFFUTILS_CONFIGURED_SOURCE_BLAKE3),
+        ("grep-configured-source", crate::stagex_grep::GREP_CONFIGURED_SOURCE_BLAKE3),
+        ("gawk-configured-source", crate::stagex_gawk::GAWK_CONFIGURED_SOURCE_BLAKE3),
+        ("bison-configured-source", crate::stagex_bison::BISON_CONFIGURED_SOURCE_BLAKE3),
+        ("flex-configured-source", crate::stagex_flex::FLEX_CONFIGURED_SOURCE_BLAKE3),
+        (
+            crate::stagex_bash_full::BASH_FULL_GENERATOR_ARTIFACT_ID,
+            crate::stagex_bash_full::BASH_FULL_GENERATOR_BLAKE3,
+        ),
+        (
+            crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_ARTIFACT_ID,
+            crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_BLAKE3,
+        ),
+        (
+            crate::stagex_bash_full::BASH_FULL_CONFIGURED_SOURCE_ARTIFACT_ID,
+            crate::stagex_bash_full::BASH_FULL_CONFIGURED_SOURCE_BLAKE3,
+        ),
+    ])?;
+    require_expected_outputs(generated, &crate::stagex_musl_native::EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_m4::M4_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_diffutils::DIFFUTILS_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_grep::GREP_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_gawk::GAWK_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_bison::BISON_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_flex::FLEX_EXPECTED_OUTPUTS)?;
+    require_expected_outputs(generated, &crate::stagex_bash_full::BASH_FULL_EXPECTED_OUTPUTS)?;
+    Ok(())
 }
 
 fn require_manifest_digest(

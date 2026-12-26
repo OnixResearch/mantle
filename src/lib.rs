@@ -448,252 +448,40 @@ mod source_root_provider;
 mod source_root_provider_flow;
 mod source_toolchain_closure;
 mod stagex_archive_core;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_bash;
-// Retains compatibility-only StageX full bash helpers exercised by unit tests.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(dead_code, tigerstyle::bool_naming, tigerstyle::sentinel_fallback)]
 mod stagex_bash_full;
-// Retains compatibility-only StageX binutils helpers exercised by unit tests.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::bool_naming,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_binutils;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::sentinel_fallback, tigerstyle::too_many_parameters)]
 mod stagex_bison;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters
-)]
 mod stagex_bzip2;
 mod stagex_common;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters
-)]
 mod stagex_coreutils;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::too_many_parameters)]
 mod stagex_diffutils;
-// Retains compatibility-only StageX flex helpers exercised by unit tests.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::bool_naming,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters
-)]
 mod stagex_flex;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::sentinel_fallback, tigerstyle::too_many_parameters)]
 mod stagex_gawk;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap, tigerstyle::platform_dependent_cast)]
 mod stagex_gnu_patch;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod stagex_grep;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::no_unwrap, tigerstyle::platform_dependent_cast)]
 mod stagex_gzip;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters
-)]
 mod stagex_m4;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::no_unwrap, tigerstyle::platform_dependent_cast)]
 mod stagex_make;
-// Retains `NYACC_SOURCE_DIR` constant for StageX MES compatibility.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::ambient_clock,
-    tigerstyle::compound_assertion,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_mes;
-// Retains compatibility-only `stagex_command_capture` helpers loaded via `#[path]`.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_mes_lib;
 mod stagex_mes_sources;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_musl;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::compound_assertion,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_musl_native;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap, tigerstyle::platform_dependent_cast)]
 mod stagex_oyacc;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::compound_assertion,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_patch;
-// Retains compatibility-only StageX provider helpers exercised by unit tests.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback
-)]
 mod stagex_provider;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback
-)]
 mod stagex_sed;
 mod stagex_sources;
-// Retains `derive_stage0_mini_inventory` helper for StageX stage0 compatibility.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::ambient_clock,
-    tigerstyle::compound_assertion,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback
-)]
 mod stagex_stage0;
-// Retains compatibility-only StageX full stage0 helpers exercised by unit tests.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::ambient_clock,
-    tigerstyle::compound_assertion,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback
-)]
 mod stagex_stage0_full;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters
-)]
 mod stagex_tar;
 mod stagex_tcc_musl;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::unbounded_collection_growth)]
 mod stagex_tcc_musl_prep;
 mod stagex_tcc_musl_v2;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::platform_dependent_cast)]
 mod stagex_tcc_selfhost;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::compound_assertion,
-    tigerstyle::function_length,
-    tigerstyle::sentinel_fallback
-)]
 mod stagex_tinycc;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap)]
 mod stagex_tinycc27;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::ambient_clock,
-    tigerstyle::bool_naming,
-    tigerstyle::compound_assertion,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_unwrap,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 mod stagex_transition;
 pub mod stale_fuse_reaper;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root

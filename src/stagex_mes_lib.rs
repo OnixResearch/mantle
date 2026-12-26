@@ -15,7 +15,6 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use mantle_application_contract::bootstrap_effects::BootstrapEffect;
 use serde::Serialize;
@@ -174,9 +173,9 @@ pub(crate) struct MesRuntimeInventoryReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConditionFrame {
-    parent_active: bool,
-    condition_matches: bool,
-    in_else: bool,
+    is_parent_active: bool,
+    is_condition_matching: bool,
+    is_in_else: bool,
 }
 
 #[derive(Debug)]
@@ -470,6 +469,46 @@ fn patch_installed_mescc(output: &Path) -> Result<(), MesLibraryPlanError> {
     Ok(())
 }
 
+fn apply_condition_directive(
+    line: &str,
+    variables: &BTreeMap<String, String>,
+    conditions: &mut Vec<ConditionFrame>,
+    is_active: &mut bool,
+) -> Result<bool, MesLibraryPlanError> {
+    if line.starts_with("if ") && line.ends_with("; then") {
+        let is_condition_matching = evaluate_test_condition(line, variables)?;
+        if conditions.len() >= CONFIGURE_CONDITION_DEPTH_MAX {
+            return Err(MesLibraryPlanError::Limit(format!(
+                "condition nesting exceeds {CONFIGURE_CONDITION_DEPTH_MAX}"
+            )));
+        }
+        conditions.push(ConditionFrame {
+            is_parent_active: *is_active,
+            is_condition_matching,
+            is_in_else: false,
+        });
+        *is_active = *is_active && is_condition_matching;
+        return Ok(true);
+    }
+    if line == "else" {
+        let frame = conditions
+            .last_mut()
+            .ok_or_else(|| MesLibraryPlanError::Parse("else without matching if".to_string()))?;
+        if frame.is_in_else {
+            return Err(MesLibraryPlanError::Parse("duplicate else in condition".to_string()));
+        }
+        frame.is_in_else = true;
+        *is_active = frame.is_parent_active && !frame.is_condition_matching;
+        return Ok(true);
+    }
+    if line == "fi" {
+        let frame = conditions.pop().ok_or_else(|| MesLibraryPlanError::Parse("fi without matching if".to_string()))?;
+        *is_active = frame.is_parent_active;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn evaluate_configure_assignments(
     configure_lib: &str,
     variables: &mut BTreeMap<String, String>,
@@ -482,47 +521,16 @@ fn evaluate_configure_assignments(
         )));
     }
     let mut index = 0usize;
-    let mut active = true;
-    let mut conditions = Vec::<ConditionFrame>::new();
+    let mut is_active = true;
+    let mut conditions = Vec::<ConditionFrame>::with_capacity(CONFIGURE_CONDITION_DEPTH_MAX);
     while index < lines.len() {
         let line = lines[index].trim();
-        if line.starts_with("if ") && line.ends_with("; then") {
-            let condition_matches = evaluate_test_condition(line, variables)?;
-            if conditions.len() >= CONFIGURE_CONDITION_DEPTH_MAX {
-                return Err(MesLibraryPlanError::Limit(format!(
-                    "condition nesting exceeds {CONFIGURE_CONDITION_DEPTH_MAX}"
-                )));
-            }
-            conditions.push(ConditionFrame {
-                parent_active: active,
-                condition_matches,
-                in_else: false,
-            });
-            active = active && condition_matches;
-            index = index.saturating_add(1);
-            continue;
-        }
-        if line == "else" {
-            let frame = conditions
-                .last_mut()
-                .ok_or_else(|| MesLibraryPlanError::Parse("else without matching if".to_string()))?;
-            if frame.in_else {
-                return Err(MesLibraryPlanError::Parse("duplicate else in condition".to_string()));
-            }
-            frame.in_else = true;
-            active = frame.parent_active && !frame.condition_matches;
-            index = index.saturating_add(1);
-            continue;
-        }
-        if line == "fi" {
-            let frame =
-                conditions.pop().ok_or_else(|| MesLibraryPlanError::Parse("fi without matching if".to_string()))?;
-            active = frame.parent_active;
+        if apply_condition_directive(line, variables, &mut conditions, &mut is_active)? {
             index = index.saturating_add(1);
             continue;
         }
         if let Some((name, value, consumed_lines)) = parse_quoted_assignment(&lines, index)? {
-            if active {
+            if is_active {
                 let expanded = expand_variables(&value, variables)?;
                 if expanded.len() > CONFIGURE_VALUE_BYTES_MAX {
                     return Err(MesLibraryPlanError::Limit(format!(
@@ -716,104 +724,154 @@ pub(crate) fn derive_mes_unified_libc_sources(configure_lib: &str) -> Result<Vec
     Ok(paths)
 }
 
+struct MesRuntimeBuildContext<'a> {
+    request: &'a MesRuntimeInventoryRequest<'a>,
+    build_root: PathBuf,
+    mes: PathBuf,
+    mescc: PathBuf,
+    m1: PathBuf,
+    blood_elf: PathBuf,
+    load_path: String,
+}
+
+struct MesRuntimeBuildState {
+    compiled: BTreeMap<String, (PathBuf, PathBuf)>,
+    compile_count: u32,
+    archive_count: u32,
+}
+
+fn compile_mes_crt1(
+    context: &MesRuntimeBuildContext<'_>,
+    library: &MesLibrarySources,
+    state: &mut MesRuntimeBuildState,
+) -> Result<(), MesLibraryPlanError> {
+    let source = library
+        .source_paths
+        .first()
+        .ok_or_else(|| MesLibraryPlanError::Parse("crt1 source list is empty".to_string()))?;
+    let object = context.build_root.join("crt1.o");
+    compile_mes_source(MesCompileRequest {
+        mes: &context.mes,
+        mescc: &context.mescc,
+        m1: &context.m1,
+        blood_elf: &context.blood_elf,
+        source_root: context.request.mes_source_root,
+        build_root: &context.build_root,
+        source_relative: source,
+        object: &object,
+        load_path: &context.load_path,
+        compile_index: state.compile_count,
+    })?;
+    state.compile_count = state
+        .compile_count
+        .checked_add(1)
+        .ok_or_else(|| MesLibraryPlanError::Limit("Mes compile count overflow".to_string()))?;
+    copy_file_exact(&object, &context.request.output_root.join("lib/x86_64-mes/crt1.o"))?;
+    let assembly = object.with_extension("s");
+    if assembly.is_file() {
+        copy_file_exact(&assembly, &context.request.output_root.join("lib/x86_64-mes/crt1.s"))?;
+    }
+    Ok(())
+}
+
+fn compile_mes_library_archive(
+    context: &MesRuntimeBuildContext<'_>,
+    library: &MesLibrarySources,
+    state: &mut MesRuntimeBuildState,
+) -> Result<(), MesLibraryPlanError> {
+    let mut objects = Vec::with_capacity(library.source_paths.len());
+    for source in &library.source_paths {
+        let (object, assembly) = if let Some(paths) = state.compiled.get(source) {
+            paths.clone()
+        } else {
+            let object = context.build_root.join(object_name_for_source(source)?);
+            compile_mes_source(MesCompileRequest {
+                mes: &context.mes,
+                mescc: &context.mescc,
+                m1: &context.m1,
+                blood_elf: &context.blood_elf,
+                source_root: context.request.mes_source_root,
+                build_root: &context.build_root,
+                source_relative: source,
+                object: &object,
+                load_path: &context.load_path,
+                compile_index: state.compile_count,
+            })?;
+            let assembly = object.with_extension("s");
+            if !assembly.is_file() {
+                return Err(MesLibraryPlanError::Parse(format!(
+                    "mescc did not produce assembly for {source}: {}",
+                    assembly.display()
+                )));
+            }
+            state.compile_count = state
+                .compile_count
+                .checked_add(1)
+                .ok_or_else(|| MesLibraryPlanError::Limit("Mes compile count overflow".to_string()))?;
+            if state.compiled.len() >= LIBRARY_SOURCE_COUNT_MAX {
+                return Err(MesLibraryPlanError::Limit(format!(
+                    "compiled Mes source count exceeds {LIBRARY_SOURCE_COUNT_MAX}"
+                )));
+            }
+            state.compiled.insert(source.clone(), (object.clone(), assembly.clone()));
+            (object, assembly)
+        };
+        objects.push((object, assembly));
+    }
+    let archive = context.build_root.join(library.name);
+    let assembly_archive = archive.with_extension("s");
+    concatenate_files_create_new(&archive, objects.iter().map(|(object, _)| object.as_path()))?;
+    concatenate_files_create_new(&assembly_archive, objects.iter().map(|(_, assembly)| assembly.as_path()))?;
+    copy_file_exact(&archive, &context.request.output_root.join("lib/x86_64-mes").join(library.name))?;
+    let assembly_relative = Path::new(library.name).with_extension("s");
+    let assembly_file_name = assembly_relative
+        .file_name()
+        .ok_or_else(|| MesLibraryPlanError::Parse(format!("Mes archive assembly lacks file name: {}", library.name)))?;
+    copy_file_exact(&assembly_archive, &context.request.output_root.join("lib/x86_64-mes").join(assembly_file_name))?;
+    state.archive_count = state
+        .archive_count
+        .checked_add(1)
+        .ok_or_else(|| MesLibraryPlanError::Limit("Mes archive count overflow".to_string()))?;
+    Ok(())
+}
+
 fn build_mes_runtime_libraries(
     request: &MesRuntimeInventoryRequest<'_>,
     libraries: &[MesLibrarySources],
 ) -> Result<(u32, u32), MesLibraryPlanError> {
     let build_root = request.output_root.join("runtime-build");
     fs::create_dir(&build_root).map_err(|source| io_error("creating Mes runtime build directory", source))?;
-    let mes = request.mes_source_root.join("bin/mes-m2");
-    let mescc = request.output_root.join("bin/mescc.scm");
     copy_tree_bounded(&request.mes_source_root.join("include"), &build_root.join("include"))?;
-    let m1 = request.stage0_root.join(find_stage0_expected("stage0-m1")?.0);
-    let blood_elf = request.stage0_root.join(find_stage0_expected("stage0-full-blood-elf")?.0);
-    let load_path = format!("{}/mes/module", utf8_absolute(request.output_root, "Mes output root")?);
-    let mut compiled = BTreeMap::<String, (PathBuf, PathBuf)>::new();
-    let mut compile_count = 0u32;
-    let mut archive_count = 0u32;
+    let context = MesRuntimeBuildContext {
+        request,
+        build_root,
+        mes: request.mes_source_root.join("bin/mes-m2"),
+        mescc: request.output_root.join("bin/mescc.scm"),
+        m1: request.stage0_root.join(find_stage0_expected("stage0-m1")?.0),
+        blood_elf: request.stage0_root.join(find_stage0_expected("stage0-full-blood-elf")?.0),
+        load_path: format!("{}/mes/module", utf8_absolute(request.output_root, "Mes output root")?),
+    };
+    let mut state = MesRuntimeBuildState {
+        compiled: BTreeMap::new(),
+        compile_count: 0,
+        archive_count: 0,
+    };
     for library in libraries {
         if library.name == "crt1.o" {
-            let source = library.source_paths.first().expect("crt1 source is nonempty");
-            let object = build_root.join("crt1.o");
-            compile_mes_source(MesCompileRequest {
-                mes: &mes,
-                mescc: &mescc,
-                m1: &m1,
-                blood_elf: &blood_elf,
-                source_root: request.mes_source_root,
-                build_root: &build_root,
-                source_relative: source,
-                object: &object,
-                load_path: &load_path,
-                compile_index: compile_count,
-            })?;
-            compile_count = compile_count
-                .checked_add(1)
-                .ok_or_else(|| MesLibraryPlanError::Limit("Mes compile count overflow".to_string()))?;
-            copy_file_exact(&object, &request.output_root.join("lib/x86_64-mes/crt1.o"))?;
-            let assembly = object.with_extension("s");
-            if assembly.is_file() {
-                copy_file_exact(&assembly, &request.output_root.join("lib/x86_64-mes/crt1.s"))?;
-            }
-            continue;
+            compile_mes_crt1(&context, library, &mut state)?;
+        } else {
+            compile_mes_library_archive(&context, library, &mut state)?;
         }
-        let mut objects = Vec::with_capacity(library.source_paths.len());
-        for source in &library.source_paths {
-            let (object, assembly) = if let Some(paths) = compiled.get(source) {
-                paths.clone()
-            } else {
-                let object = build_root.join(object_name_for_source(source)?);
-                compile_mes_source(MesCompileRequest {
-                    mes: &mes,
-                    mescc: &mescc,
-                    m1: &m1,
-                    blood_elf: &blood_elf,
-                    source_root: request.mes_source_root,
-                    build_root: &build_root,
-                    source_relative: source,
-                    object: &object,
-                    load_path: &load_path,
-                    compile_index: compile_count,
-                })?;
-                let assembly = object.with_extension("s");
-                if !assembly.is_file() {
-                    return Err(MesLibraryPlanError::Parse(format!(
-                        "mescc did not produce assembly for {source}: {}",
-                        assembly.display()
-                    )));
-                }
-                compile_count = compile_count
-                    .checked_add(1)
-                    .ok_or_else(|| MesLibraryPlanError::Limit("Mes compile count overflow".to_string()))?;
-                compiled.insert(source.clone(), (object.clone(), assembly.clone()));
-                (object, assembly)
-            };
-            objects.push((object, assembly));
-        }
-        let archive = build_root.join(library.name);
-        let assembly_archive = archive.with_extension("s");
-        concatenate_files_create_new(&archive, objects.iter().map(|(object, _)| object.as_path()))?;
-        concatenate_files_create_new(&assembly_archive, objects.iter().map(|(_, assembly)| assembly.as_path()))?;
-        copy_file_exact(&archive, &request.output_root.join("lib/x86_64-mes").join(library.name))?;
-        copy_file_exact(
-            &assembly_archive,
-            &request
-                .output_root
-                .join("lib/x86_64-mes")
-                .join(Path::new(library.name).with_extension("s").file_name().expect("archive assembly has file name")),
-        )?;
-        archive_count = archive_count
-            .checked_add(1)
-            .ok_or_else(|| MesLibraryPlanError::Limit("Mes archive count overflow".to_string()))?;
     }
-    if usize::try_from(archive_count).ok() != Some(MES_RUNTIME_ARCHIVE_COUNT) {
+    if usize::try_from(state.archive_count).ok() != Some(MES_RUNTIME_ARCHIVE_COUNT) {
         return Err(MesLibraryPlanError::Parse(format!(
-            "expected {MES_RUNTIME_ARCHIVE_COUNT} Mes archives, produced {archive_count}"
+            "expected {MES_RUNTIME_ARCHIVE_COUNT} Mes archives, produced {}",
+            state.archive_count
         )));
     }
-    assert_eq!(usize::try_from(archive_count).ok(), Some(MES_RUNTIME_ARCHIVE_COUNT));
-    assert!(compile_count > 0);
-    Ok((compile_count, archive_count))
+    assert_eq!(usize::try_from(state.archive_count).ok(), Some(MES_RUNTIME_ARCHIVE_COUNT));
+    assert!(state.compile_count > 0);
+    Ok((state.compile_count, state.archive_count))
 }
 
 struct MesCompileRequest<'a> {
@@ -877,8 +935,12 @@ fn compile_mes_source(request: MesCompileRequest<'_>) -> Result<(), MesLibraryPl
         object_relative.to_string(),
         staged_source_text.to_string(),
     ];
+    let mescc_prefix = mescc
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| MesLibraryPlanError::Parse(format!("mescc output lacks prefix: {}", mescc.display())))?;
     let env = mes_environment(
-        utf8_absolute(mescc.parent().and_then(Path::parent).expect("mescc output has prefix"), "Mes output prefix")?,
+        utf8_absolute(mescc_prefix, "Mes output prefix")?,
         load_path,
         MES_ARENA_BYTES,
         Some(("M1", utf8_absolute(m1, "Stage0 M1")?)),
@@ -923,7 +985,10 @@ fn object_name_for_source(source: &str) -> Result<String, MesLibraryPlanError> {
     if source.starts_with('/') || source.contains("..") || !source.ends_with(".c") {
         return Err(MesLibraryPlanError::Parse(format!("unsafe Mes source path '{source}'")));
     }
-    let stem = source.trim_start_matches("./").strip_suffix(".c").expect("source suffix checked");
+    let stem = source
+        .trim_start_matches("./")
+        .strip_suffix(".c")
+        .ok_or_else(|| MesLibraryPlanError::Parse(format!("Mes source lacks .c suffix: '{source}'")))?;
     let name = format!("{}.o", stem.replace('/', "-"));
     if name.len() > 255 {
         return Err(MesLibraryPlanError::Limit(format!("Mes object name exceeds 255 bytes: {name}")));
@@ -950,8 +1015,10 @@ fn concatenate_files_create_new<'a>(
         source_count = source_count
             .checked_add(1)
             .ok_or_else(|| MesLibraryPlanError::Limit("Mes archive member count overflow".to_string()))?;
+        let bytes_len = u64::try_from(bytes.len())
+            .map_err(|_| MesLibraryPlanError::Limit("Mes archive member size does not fit u64".to_string()))?;
         total_bytes = total_bytes
-            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .checked_add(bytes_len)
             .ok_or_else(|| MesLibraryPlanError::Limit("Mes archive byte count overflow".to_string()))?;
         if total_bytes > MES_FILE_BYTES_MAX {
             return Err(MesLibraryPlanError::Limit(format!("Mes archive exceeds {MES_FILE_BYTES_MAX} bytes")));
@@ -966,6 +1033,34 @@ fn concatenate_files_create_new<'a>(
     Ok(())
 }
 
+pub(crate) struct BoundedCapturedCommand<'a> {
+    pub executable: &'a Path,
+    pub current_dir: &'a Path,
+    pub stdout: &'a Path,
+    pub label: &'a str,
+}
+
+pub(crate) struct BoundedStdoutCapture<'a> {
+    pub stdout_path: &'a Path,
+    pub stdout_bytes_max: u64,
+    pub stderr_path: &'a Path,
+}
+
+pub(crate) struct BoundedStdinStdoutCapture<'a> {
+    pub stdin_path: &'a Path,
+    pub stdin_bytes_max: u64,
+    pub stdout_path: &'a Path,
+    pub stdout_bytes_max: u64,
+    pub stderr_path: &'a Path,
+}
+
+struct BoundedProcessStdio<'a> {
+    stdin: Stdio,
+    stdout: Stdio,
+    stdout_limit: Option<(&'a Path, u64)>,
+    stderr_path: &'a Path,
+}
+
 pub(crate) fn run_bounded_process<S: AsRef<std::ffi::OsStr>>(
     executable: &Path,
     args: &[S],
@@ -973,16 +1068,12 @@ pub(crate) fn run_bounded_process<S: AsRef<std::ffi::OsStr>>(
     environment: &BTreeMap<String, String>,
     stderr_path: &Path,
 ) -> Result<(), MesLibraryPlanError> {
-    run_bounded_process_with_stdio(
-        executable,
-        args,
-        current_dir,
-        environment,
-        Stdio::null(),
-        Stdio::null(),
-        None,
+    run_bounded_process_with_stdio(executable, args, current_dir, environment, BoundedProcessStdio {
+        stdin: Stdio::null(),
+        stdout: Stdio::null(),
+        stdout_limit: None,
         stderr_path,
-    )
+    })
 }
 
 pub(crate) fn run_bounded_process_capturing_stdout<S: AsRef<std::ffi::OsStr>>(
@@ -990,25 +1081,19 @@ pub(crate) fn run_bounded_process_capturing_stdout<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdout_path: &Path,
-    stdout_bytes_max: u64,
-    stderr_path: &Path,
+    capture: &BoundedStdoutCapture<'_>,
 ) -> Result<(), MesLibraryPlanError> {
     let stdout_file = process_capability(BootstrapEffect::WriteOutput, || {
-        File::create(stdout_path).map_err(|source| io_error("creating process stdout", source))
+        File::create(capture.stdout_path).map_err(|source| io_error("creating process stdout", source))
     })?;
-    let result = run_bounded_process_with_stdio(
-        executable,
-        args,
-        current_dir,
-        environment,
-        Stdio::null(),
-        Stdio::from(stdout_file),
-        Some((stdout_path, stdout_bytes_max)),
-        stderr_path,
-    );
-    assert!(stdout_path.is_file());
-    assert!(stderr_path.is_file());
+    let result = run_bounded_process_with_stdio(executable, args, current_dir, environment, BoundedProcessStdio {
+        stdin: Stdio::null(),
+        stdout: Stdio::from(stdout_file),
+        stdout_limit: Some((capture.stdout_path, capture.stdout_bytes_max)),
+        stderr_path: capture.stderr_path,
+    });
+    assert!(capture.stdout_path.is_file());
+    assert!(capture.stderr_path.is_file());
     result
 }
 
@@ -1017,24 +1102,10 @@ pub(crate) fn run_bounded_process_with_stdin_capturing_stdout<S: AsRef<std::ffi:
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdin_path: &Path,
-    stdin_bytes_max: u64,
-    stdout_path: &Path,
-    stdout_bytes_max: u64,
-    stderr_path: &Path,
+    capture: &BoundedStdinStdoutCapture<'_>,
 ) -> Result<(), MesLibraryPlanError> {
-    let status = run_bounded_process_with_stdin_capturing_status(
-        executable,
-        args,
-        current_dir,
-        environment,
-        stdin_path,
-        stdin_bytes_max,
-        stdout_path,
-        stdout_bytes_max,
-        stderr_path,
-    )?;
-    classify_process_status(executable, status, stderr_path)
+    let status = run_bounded_process_with_stdin_capturing_status(executable, args, current_dir, environment, capture)?;
+    classify_process_status(executable, status, capture.stderr_path)
 }
 
 pub(crate) fn run_bounded_process_with_stdin_capturing_stdout_status<S: AsRef<std::ffi::OsStr>>(
@@ -1042,23 +1113,9 @@ pub(crate) fn run_bounded_process_with_stdin_capturing_stdout_status<S: AsRef<st
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdin_path: &Path,
-    stdin_bytes_max: u64,
-    stdout_path: &Path,
-    stdout_bytes_max: u64,
-    stderr_path: &Path,
+    capture: &BoundedStdinStdoutCapture<'_>,
 ) -> Result<i32, MesLibraryPlanError> {
-    let status = run_bounded_process_with_stdin_capturing_status(
-        executable,
-        args,
-        current_dir,
-        environment,
-        stdin_path,
-        stdin_bytes_max,
-        stdout_path,
-        stdout_bytes_max,
-        stderr_path,
-    )?;
+    let status = run_bounded_process_with_stdin_capturing_status(executable, args, current_dir, environment, capture)?;
     status.code().ok_or_else(|| {
         MesLibraryPlanError::Limit(format!("process terminated without an exit status: {}", executable.display()))
     })
@@ -1069,28 +1126,21 @@ fn run_bounded_process_with_stdin_capturing_status<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdin_path: &Path,
-    stdin_bytes_max: u64,
-    stdout_path: &Path,
-    stdout_bytes_max: u64,
-    stderr_path: &Path,
+    capture: &BoundedStdinStdoutCapture<'_>,
 ) -> Result<ExitStatus, MesLibraryPlanError> {
-    let stdin_file = open_bounded_process_stdin(stdin_path, stdin_bytes_max)?;
+    let stdin_file = open_bounded_process_stdin(capture.stdin_path, capture.stdin_bytes_max)?;
     let stdout_file = process_capability(BootstrapEffect::WriteOutput, || {
-        File::create(stdout_path).map_err(|source| io_error("creating process stdout", source))
+        File::create(capture.stdout_path).map_err(|source| io_error("creating process stdout", source))
     })?;
-    let status = run_bounded_process_with_stdio_status(
-        executable,
-        args,
-        current_dir,
-        environment,
-        Stdio::from(stdin_file),
-        Stdio::from(stdout_file),
-        Some((stdout_path, stdout_bytes_max)),
-        stderr_path,
-    )?;
-    assert!(stdin_path.is_file());
-    assert!(stdout_path.is_file());
+    let status =
+        run_bounded_process_with_stdio_status(executable, args, current_dir, environment, BoundedProcessStdio {
+            stdin: Stdio::from(stdin_file),
+            stdout: Stdio::from(stdout_file),
+            stdout_limit: Some((capture.stdout_path, capture.stdout_bytes_max)),
+            stderr_path: capture.stderr_path,
+        })?;
+    assert!(capture.stdin_path.is_file());
+    assert!(capture.stdout_path.is_file());
     Ok(status)
 }
 
@@ -1099,22 +1149,64 @@ fn run_bounded_process_with_stdio<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdin: Stdio,
-    stdout: Stdio,
-    stdout_limit: Option<(&Path, u64)>,
-    stderr_path: &Path,
+    io: BoundedProcessStdio<'_>,
 ) -> Result<(), MesLibraryPlanError> {
-    let status = run_bounded_process_with_stdio_status(
-        executable,
-        args,
-        current_dir,
-        environment,
-        stdin,
-        stdout,
-        stdout_limit,
-        stderr_path,
-    )?;
+    let stderr_path = io.stderr_path;
+    let status = run_bounded_process_with_stdio_status(executable, args, current_dir, environment, io)?;
     classify_process_status(executable, status, stderr_path)
+}
+
+fn terminate_bounded_child(child: &mut std::process::Child) {
+    if let Err(err) = child.kill() {
+        tracing::debug!(%err, "killing bounded StageX child process");
+    }
+    if let Err(err) = child.wait() {
+        tracing::debug!(%err, "reaping bounded StageX child process");
+    }
+}
+
+fn poll_bounded_child(
+    child: &mut std::process::Child,
+    executable: &Path,
+    stdout_limit: Option<(&Path, u64)>,
+) -> Result<ExitStatus, MesLibraryPlanError> {
+    // One admitted ledger is reused across polls; no allocation per clock
+    // or stdout metadata observation is necessary.
+    let poll_max = u32::try_from(MES_PROCESS_TIMEOUT_MS / MES_PROCESS_POLL_MS + 2)
+        .map_err(|_| MesLibraryPlanError::Limit("bounded process poll limit does not fit u32".to_string()))?;
+    let effects = [
+        (BootstrapEffect::ReadClock, poll_max),
+        (BootstrapEffect::ReadInput, poll_max),
+    ];
+    let mut polling =
+        crate::bootstrap_effect_port::BootstrapPort::new(&effects[..if stdout_limit.is_some() { 2 } else { 1 }])
+            .map_err(|error| MesLibraryPlanError::Limit(error.to_string()))?;
+    let result = (|| {
+        let started = polling.call(BootstrapEffect::ReadClock, || Ok(crate::host_environment::monotonic_now()))?;
+        loop {
+            if let Err(error) = enforce_optional_observation_file_limit(&mut polling, stdout_limit) {
+                terminate_bounded_child(child);
+                return Err(error);
+            }
+            if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for process", source))? {
+                return Ok(status);
+            }
+            let elapsed = polling.call(BootstrapEffect::ReadClock, || {
+                Ok(crate::host_environment::monotonic_now().saturating_duration_since(started))
+            })?;
+            if elapsed >= Duration::from_millis(MES_PROCESS_TIMEOUT_MS) {
+                terminate_bounded_child(child);
+                return Err(MesLibraryPlanError::ProcessTimeout {
+                    executable: executable.to_path_buf(),
+                    timeout_ms: MES_PROCESS_TIMEOUT_MS,
+                });
+            }
+            thread::sleep(Duration::from_millis(MES_PROCESS_POLL_MS));
+        }
+    })();
+    polling.finish_with(result, |outcome| {
+        MesLibraryPlanError::Limit(format!("process polling observations inconsistent: {outcome:?}"))
+    })
 }
 
 fn run_bounded_process_with_stdio_status<S: AsRef<std::ffi::OsStr>>(
@@ -1122,10 +1214,7 @@ fn run_bounded_process_with_stdio_status<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     current_dir: &Path,
     environment: &BTreeMap<String, String>,
-    stdin: Stdio,
-    stdout: Stdio,
-    stdout_limit: Option<(&Path, u64)>,
-    stderr_path: &Path,
+    io: BoundedProcessStdio<'_>,
 ) -> Result<ExitStatus, MesLibraryPlanError> {
     #[cfg(target_os = "linux")]
     let pending = command_capture::before_command(executable, args, current_dir, environment)?;
@@ -1134,19 +1223,19 @@ fn run_bounded_process_with_stdio_status<S: AsRef<std::ffi::OsStr>>(
     #[cfg(target_os = "linux")]
     let capture_started = pending
         .as_ref()
-        .map(|_| process_capability(BootstrapEffect::ReadClock, || Ok(Instant::now())))
+        .map(|_| process_capability(BootstrapEffect::ReadClock, || Ok(crate::host_environment::monotonic_now())))
         .transpose()?;
     let result = process_capability(BootstrapEffect::MaterializeProvider, || {
         let stderr_file = process_capability(BootstrapEffect::WriteOutput, || {
-            File::create(stderr_path).map_err(|source| io_error("creating process stderr", source))
+            File::create(io.stderr_path).map_err(|source| io_error("creating process stderr", source))
         })?;
         let mut child = Command::new(executable)
             .args(args)
             .current_dir(current_dir)
             .env_clear()
             .envs(environment)
-            .stdin(stdin)
-            .stdout(stdout)
+            .stdin(io.stdin)
+            .stdout(io.stdout)
             .stderr(Stdio::from(stderr_file))
             .spawn()
             .map_err(|source| io_error(format!("spawning {}", executable.display()), source))?;
@@ -1154,57 +1243,23 @@ fn run_bounded_process_with_stdio_status<S: AsRef<std::ffi::OsStr>>(
         {
             child_pid = Some(child.id());
         }
-        // One admitted ledger is reused across polls; no allocation per clock
-        // or stdout metadata observation is necessary.
-        let poll_max = u32::try_from(MES_PROCESS_TIMEOUT_MS / MES_PROCESS_POLL_MS + 2)
-            .expect("bounded process poll limit fits the effect envelope");
-        let effects = [
-            (BootstrapEffect::ReadClock, poll_max),
-            (BootstrapEffect::ReadInput, poll_max),
-        ];
-        let mut polling =
-            crate::bootstrap_effect_port::BootstrapPort::new(&effects[..if stdout_limit.is_some() { 2 } else { 1 }])
-                .map_err(|error| MesLibraryPlanError::Limit(error.to_string()))?;
-        let result = (|| {
-            let started = polling.call(BootstrapEffect::ReadClock, || Ok(Instant::now()))?;
-            loop {
-                if let Err(error) = enforce_optional_observation_file_limit(&mut polling, stdout_limit) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
-                }
-                if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for process", source))? {
-                    return Ok(status);
-                }
-                if polling.call(BootstrapEffect::ReadClock, || Ok(started.elapsed()))?
-                    >= Duration::from_millis(MES_PROCESS_TIMEOUT_MS)
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(MesLibraryPlanError::ProcessTimeout {
-                        executable: executable.to_path_buf(),
-                        timeout_ms: MES_PROCESS_TIMEOUT_MS,
-                    });
-                }
-                thread::sleep(Duration::from_millis(MES_PROCESS_POLL_MS));
-            }
-        })();
-        polling.finish_with(result, |outcome| {
-            MesLibraryPlanError::Limit(format!("process polling observations inconsistent: {outcome:?}"))
-        })
+        poll_bounded_child(&mut child, executable, io.stdout_limit)
     });
     #[cfg(target_os = "linux")]
     if let Some(pending) = pending {
+        let started = capture_started
+            .ok_or_else(|| MesLibraryPlanError::Limit("missing command capture start timestamp".to_string()))?;
+        let elapsed_ms = u64::try_from(
+            process_capability(BootstrapEffect::ReadClock, || {
+                Ok(crate::host_environment::monotonic_now().saturating_duration_since(started))
+            })?
+            .as_millis(),
+        )
+        .map_err(|_| MesLibraryPlanError::Limit("command capture elapsed milliseconds overflowed".to_string()))?;
         pending.complete(
             child_pid,
             result.as_ref().ok().and_then(ExitStatus::code),
-            u64::try_from(
-                process_capability(BootstrapEffect::ReadClock, || {
-                    Ok(capture_started.expect("capture start").elapsed())
-                })?
-                .as_millis(),
-            )
-            .unwrap_or(u64::MAX),
+            elapsed_ms,
             result.as_ref().err().map(ToString::to_string),
         )?;
     }
@@ -1352,7 +1407,9 @@ fn merge_directory_children(source: &Path, target: &Path) -> Result<(), MesLibra
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| io_error("reading Mes merge entry", error))?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
-    if entries.is_empty() || entries.len() > usize::try_from(MES_TREE_ENTRY_COUNT_MAX).unwrap_or(usize::MAX) {
+    let max_entries = usize::try_from(MES_TREE_ENTRY_COUNT_MAX)
+        .map_err(|_| MesLibraryPlanError::Limit("Mes tree entry bound does not fit usize".to_string()))?;
+    if entries.is_empty() || entries.len() > max_entries {
         return Err(MesLibraryPlanError::Limit("Mes merge child count is empty or excessive".to_string()));
     }
     for entry in entries {
@@ -1471,8 +1528,10 @@ fn validate_digest(path: &Path, expected: &str, label: &str) -> Result<(), MesLi
 
 fn validate_nonempty_output(path: &Path, max_bytes: u64, label: &str) -> Result<(), MesLibraryPlanError> {
     let bytes = read_bounded_file(path, max_bytes, label)?;
+    let bytes_len =
+        u64::try_from(bytes.len()).map_err(|_| MesLibraryPlanError::Limit(format!("{label} size does not fit u64")))?;
     assert!(!bytes.is_empty());
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max_bytes);
+    assert!(bytes_len <= max_bytes);
     Ok(())
 }
 
@@ -1492,10 +1551,12 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Res
     File::open(path)
         .and_then(|file| file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(|source| io_error(format!("reading {label}"), source))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+    let bytes_len =
+        u64::try_from(bytes.len()).map_err(|_| MesLibraryPlanError::Limit(format!("{label} size does not fit u64")))?;
+    if bytes_len > max_bytes {
         return Err(MesLibraryPlanError::Limit(format!("{label} exceeds {max_bytes} bytes")));
     }
-    assert_eq!(u64::try_from(bytes.len()).ok(), Some(metadata.len()));
+    assert_eq!(bytes_len, metadata.len());
     assert!(!bytes.is_empty());
     Ok(bytes)
 }
@@ -1509,8 +1570,10 @@ fn read_observation(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>,
         )));
     }
     let bytes = fs::read(path).map_err(|source| io_error(format!("reading {label}"), source))?;
-    assert_eq!(u64::try_from(bytes.len()).ok(), Some(metadata.len()));
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max_bytes);
+    let bytes_len =
+        u64::try_from(bytes.len()).map_err(|_| MesLibraryPlanError::Limit(format!("{label} size does not fit u64")))?;
+    assert_eq!(bytes_len, metadata.len());
+    assert!(bytes_len <= max_bytes);
     Ok(bytes)
 }
 

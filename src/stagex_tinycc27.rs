@@ -345,7 +345,10 @@ fn rebuild_tinycc27_runtime(
 
 fn write_tinycc27_stdarg_headers(mes_root: &Path, include: &Path) -> Result<(), Tinycc27Error> {
     let mes_config = mes_root.join("include/mes/config.h");
-    fs::create_dir_all(mes_config.parent().expect("Mes config has a parent")).map_err(|error| {
+    let mes_config_dir = mes_config.parent().ok_or_else(|| {
+        Tinycc27Error::Materialization("TinyCC 0.9.27 Mes config has no parent directory".to_string())
+    })?;
+    fs::create_dir_all(mes_config_dir).map_err(|error| {
         Tinycc27Error::Materialization(format!("creating TinyCC 0.9.27 Mes config directory: {error}"))
     })?;
     fs::write(&mes_config, b"#undef SYSTEM_LIBC\n#define MES_VERSION \"0.27.1\"\n")

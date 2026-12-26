@@ -320,11 +320,13 @@ fn run_smoke(
         &args,
         smoke,
         &BTreeMap::<String, String>::new(),
-        &stdin_path,
-        GREP_OBSERVATION_BYTES_MAX,
-        &stdout_path,
-        GREP_OBSERVATION_BYTES_MAX,
-        &stderr_path,
+        &crate::stagex_mes_lib::BoundedStdinStdoutCapture {
+            stdin_path: &stdin_path,
+            stdin_bytes_max: GREP_OBSERVATION_BYTES_MAX,
+            stdout_path: &stdout_path,
+            stdout_bytes_max: GREP_OBSERVATION_BYTES_MAX,
+            stderr_path: &stderr_path,
+        },
     )?;
     assert!(stdout_path.is_file());
     assert!(stderr_path.is_file());
@@ -409,13 +411,13 @@ fn validate_source_record(record: &SourceRecord) -> Result<(), StagexGrepError> 
         ("unpack", GREP_RECORD_UNPACK),
         ("url", GREP_RECORD_URL),
     ];
-    let metadata_matches = expected_metadata
+    let is_metadata_matching = expected_metadata
         .iter()
         .all(|(key, value)| record.metadata.get(*key).map(String::as_str) == Some(*value));
     if record.kind != SourceRecordKind::FixedUrl
         || record.identity != GREP_RECORD_IDENTITY
         || record.content_blake3 != GREP_SOURCE_CONTENT_BLAKE3
-        || !metadata_matches
+        || !is_metadata_matching
     {
         return Err(StagexGrepError::Materialization(format!(
             "grep source record {} has substituted authority",

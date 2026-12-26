@@ -11,7 +11,6 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Serialize;
 
@@ -19,7 +18,6 @@ use crate::stagex_mes_sources::MesSourceMaterializationReport;
 use crate::stagex_mes_sources::materialize_authenticated_mes_sources;
 
 const MES_SOURCE_DIR: &str = "mes-0.27.1";
-const NYACC_SOURCE_DIR: &str = "nyacc";
 const MES_KAEM_RUN: &str = "kaem.run";
 const MES_GENERATED_KAEM: &str = "stagex-mes-m2.kaem";
 const MES_STDERR: &str = "mes-m2.stderr.txt";
@@ -159,15 +157,17 @@ fn validate_stage0_tool_paths(root: &Path) -> Result<Stage0MesTools, MesM2Invent
                 .map(|name| (name, expected))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut tools = BTreeMap::new();
-    for name in required {
-        let expected = expected_by_name
-            .get(name)
-            .ok_or_else(|| MesM2InventoryError::InvalidInput(format!("full Stage0 inventory lacks {name}")))?;
-        let path = root.join(expected.relative_path);
-        validate_file_digest(&path, expected.digest_blake3, name)?;
-        tools.insert(name, path);
-    }
+    let tools = required
+        .iter()
+        .map(|&name| {
+            let expected = expected_by_name
+                .get(name)
+                .ok_or_else(|| MesM2InventoryError::InvalidInput(format!("full Stage0 inventory lacks {name}")))?;
+            let path = root.join(expected.relative_path);
+            validate_file_digest(&path, expected.digest_blake3, name)?;
+            Ok((name, path))
+        })
+        .collect::<Result<BTreeMap<_, _>, MesM2InventoryError>>()?;
     let kaem = tools
         .get("kaem")
         .cloned()
@@ -281,7 +281,10 @@ fn rewrite_command_line(
 }
 
 fn run_mes_m2_stage(mes_root: &Path, stage0: &Stage0MesTools, script_path: &Path) -> Result<(), MesM2InventoryError> {
-    let stderr_path = mes_root.parent().expect("Mes root has parent").join(MES_STDERR);
+    let stderr_path = mes_root
+        .parent()
+        .ok_or_else(|| MesM2InventoryError::InvalidInput("Mes root has no parent directory".to_string()))?
+        .join(MES_STDERR);
     let stderr_file = File::create(&stderr_path).map_err(|source| io_error("creating mes-m2 stderr", source))?;
     let mut child = Command::new(&stage0.kaem)
         .args(["--verbose", "--strict", "--file"])
@@ -296,14 +299,20 @@ fn run_mes_m2_stage(mes_root: &Path, stage0: &Stage0MesTools, script_path: &Path
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|source| io_error("spawning full Stage0 kaem for mes-m2", source))?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for mes-m2 stage", source))? {
             return classify_status(status, &stderr_path);
         }
-        if started.elapsed() >= Duration::from_millis(MES_TIMEOUT_MS) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now().saturating_duration_since(started)
+            >= Duration::from_millis(MES_TIMEOUT_MS)
+        {
+            if let Err(err) = child.kill() {
+                tracing::debug!(%err, "killing timed-out mes-m2 stage");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(%err, "reaping timed-out mes-m2 stage");
+            }
             return Err(MesM2InventoryError::ProcessTimeout {
                 timeout_ms: MES_TIMEOUT_MS,
             });
@@ -314,7 +323,10 @@ fn run_mes_m2_stage(mes_root: &Path, stage0: &Stage0MesTools, script_path: &Path
 
 fn run_mes_m2_smoke(mes_root: &Path) -> Result<(), MesM2InventoryError> {
     let executable = mes_root.join("bin/mes-m2");
-    let stderr_path = mes_root.parent().expect("Mes root has parent").join(MES_SMOKE_STDERR);
+    let stderr_path = mes_root
+        .parent()
+        .ok_or_else(|| MesM2InventoryError::InvalidInput("Mes root has no parent directory".to_string()))?
+        .join(MES_SMOKE_STDERR);
     let load_path = format!(
         "{}/mes/module:{}/module",
         absolute_utf8_path(mes_root, "Mes source root")?,
@@ -362,14 +374,20 @@ fn run_mes_m2_smoke_once(
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|source| io_error("spawning generated mes-m2 smoke", source))?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         if let Some(status) = child.try_wait().map_err(|source| io_error("waiting for mes-m2 smoke", source))? {
             return classify_status(status, stderr_path);
         }
-        if started.elapsed() >= Duration::from_millis(MES_TIMEOUT_MS) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now().saturating_duration_since(started)
+            >= Duration::from_millis(MES_TIMEOUT_MS)
+        {
+            if let Err(err) = child.kill() {
+                tracing::debug!(%err, "killing timed-out mes-m2 smoke");
+            }
+            if let Err(err) = child.wait() {
+                tracing::debug!(%err, "reaping timed-out mes-m2 smoke");
+            }
             return Err(MesM2InventoryError::ProcessTimeout {
                 timeout_ms: MES_TIMEOUT_MS,
             });
@@ -386,8 +404,12 @@ fn classify_status(status: ExitStatus, stderr_path: &Path) -> Result<(), MesM2In
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         });
     }
-    assert!(status.code().is_none() || status.code() == Some(0));
-    assert!(u64::try_from(stderr.len()).unwrap_or(u64::MAX) <= MES_STDERR_BYTES_MAX);
+    if let Some(code) = status.code() {
+        assert_eq!(code, 0);
+    }
+    let stderr_len = u64::try_from(stderr.len())
+        .map_err(|_| MesM2InventoryError::InvalidInput("mes-m2 stderr size does not fit u64".to_string()))?;
+    assert!(stderr_len <= MES_STDERR_BYTES_MAX);
     Ok(())
 }
 
@@ -466,8 +488,10 @@ fn replace_file_text(path: &Path, old: &str, new: &str, require_old: bool) -> Re
     }
     let replaced = text.replace(old, new);
     fs::write(path, replaced.as_bytes()).map_err(|source| io_error("writing Mes text patch", source))?;
-    assert!(!require_old || replaced.contains(new));
-    assert!(!require_old || !replaced.contains(old));
+    if require_old {
+        assert!(replaced.contains(new));
+        assert!(!replaced.contains(old));
+    }
     Ok(())
 }
 
@@ -544,11 +568,13 @@ fn read_bounded_observation(path: &Path, max_bytes: u64, label: &str) -> Result<
         )));
     }
     let bytes = fs::read(path).map_err(|source| io_error(format!("reading {label}"), source))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| MesM2InventoryError::InvalidInput(format!("{label} size does not fit u64")))?;
+    if bytes_len > max_bytes {
         return Err(MesM2InventoryError::InvalidInput(format!("{label} exceeds {max_bytes} bytes")));
     }
-    assert_eq!(u64::try_from(bytes.len()).ok(), Some(metadata.len()));
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max_bytes);
+    assert_eq!(bytes_len, metadata.len());
+    assert!(bytes_len <= max_bytes);
     Ok(bytes)
 }
 
@@ -567,10 +593,12 @@ fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>
     File::open(path)
         .and_then(|file| file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(|source| io_error(format!("reading {label}"), source))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+    let bytes_len = u64::try_from(bytes.len())
+        .map_err(|_| MesM2InventoryError::InvalidInput(format!("{label} size does not fit u64")))?;
+    if bytes_len > max_bytes {
         return Err(MesM2InventoryError::InvalidInput(format!("{label} exceeds {max_bytes} bytes")));
     }
-    assert_eq!(u64::try_from(bytes.len()).ok(), Some(metadata.len()));
+    assert_eq!(bytes_len, metadata.len());
     assert!(!bytes.is_empty());
     Ok(bytes)
 }

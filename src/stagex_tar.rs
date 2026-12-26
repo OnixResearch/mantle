@@ -44,7 +44,7 @@ const TAR_COMMON_FLAGS: [&str; 10] = [
     "-DSIZEOF_UNSIGNED_LONG=4",
     "-I.",
 ];
-const TAR_LIB_SOURCES: [&str; TAR_LIB_COMPILE_COUNT as usize] = [
+const TAR_LIB_SOURCES: [&str; 14] = [
     "argmatch",
     "backupfile",
     "error",
@@ -60,7 +60,7 @@ const TAR_LIB_SOURCES: [&str; TAR_LIB_COMPILE_COUNT as usize] = [
     "xmalloc",
     "xstrdup",
 ];
-const TAR_SRC_SOURCES: [&str; TAR_SRC_COMPILE_COUNT as usize] = [
+const TAR_SRC_SOURCES: [&str; 15] = [
     "arith", "buffer", "compare", "create", "delete", "extract", "incremen", "list", "mangle", "misc", "names",
     "open3", "rtapelib", "tar", "update",
 ];
@@ -216,8 +216,16 @@ fn build_tar(
     output_root: &Path,
 ) -> Result<PathBuf, StagexTarError> {
     let compiler = request.tinycc27_root.join("bin/tcc");
-    compile_source_set(request, &compiler, source_root, "lib", &TAR_LIB_SOURCES, &["-I..", "-I."])?;
-    compile_source_set(request, &compiler, source_root, "src", &TAR_SRC_SOURCES, &["-I..", "-I../lib"])?;
+    compile_source_set(request, &compiler, source_root, &TarSourceSet {
+        directory: "lib",
+        sources: &TAR_LIB_SOURCES,
+        include_flags: &["-I..", "-I."],
+    })?;
+    compile_source_set(request, &compiler, source_root, &TarSourceSet {
+        directory: "src",
+        sources: &TAR_SRC_SOURCES,
+        include_flags: &["-I..", "-I../lib"],
+    })?;
     let link_root = source_root.join("link");
     fs::create_dir(&link_root)
         .map_err(|error| StagexTarError::Materialization(format!("creating GNU tar link root: {error}")))?;
@@ -234,32 +242,36 @@ fn build_tar(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU tar 1.12")?;
-    assert_eq!(object_names.len(), usize::try_from(TAR_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(object_names.len()), Ok(TAR_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
+}
+
+struct TarSourceSet<'a> {
+    directory: &'a str,
+    sources: &'a [&'a str],
+    include_flags: &'a [&'a str],
 }
 
 fn compile_source_set(
     request: &TarInventoryRequest<'_>,
     compiler: &Path,
     source_root: &Path,
-    directory: &str,
-    sources: &[&str],
-    include_flags: &[&str],
+    set: &TarSourceSet<'_>,
 ) -> Result<(), StagexTarError> {
-    let current_dir = source_root.join(directory);
-    for (index, source_name) in sources.iter().enumerate() {
-        let args = compile_args(request.tinycc27_root, source_name, include_flags)?;
+    let current_dir = source_root.join(set.directory);
+    for (index, source_name) in set.sources.iter().enumerate() {
+        let args = compile_args(request.tinycc27_root, source_name, set.include_flags)?;
         crate::stagex_mes_lib::run_bounded_process(
             compiler,
             &args,
             &current_dir,
             &BTreeMap::<String, String>::new(),
-            &request.scratch_dir.join(format!("tar-{directory}-compile-{index:02}.stderr.txt")),
+            &request.scratch_dir.join(format!("tar-{}-compile-{index:02}.stderr.txt", set.directory)),
         )?;
         validate_nonempty_file(&current_dir.join(format!("{source_name}.o")), source_name)?;
     }
-    assert!(!sources.is_empty());
+    assert!(!set.sources.is_empty());
     assert!(current_dir.is_dir());
     Ok(())
 }
@@ -288,7 +300,8 @@ fn compile_args(
 }
 
 fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>, StagexTarError> {
-    let mut names = Vec::with_capacity(usize::try_from(TAR_SOURCE_COMPILE_COUNT).unwrap());
+    let expected_count = TAR_LIB_SOURCES.len() + TAR_SRC_SOURCES.len();
+    let mut names = Vec::with_capacity(expected_count);
     for (directory, sources) in [("lib", TAR_LIB_SOURCES.as_slice()), ("src", TAR_SRC_SOURCES.as_slice())] {
         for source_name in sources {
             let name = format!("{source_name}.o");
@@ -300,7 +313,7 @@ fn copy_link_objects(source_root: &Path, link_root: &Path) -> Result<Vec<String>
     }
     names.sort();
     names.dedup();
-    if names.len() != usize::try_from(TAR_SOURCE_COMPILE_COUNT).unwrap() {
+    if names.len() != expected_count {
         return Err(StagexTarError::Materialization("GNU tar object names collide or are incomplete".to_string()));
     }
     assert!(names.iter().all(|name| link_root.join(name).is_file()));

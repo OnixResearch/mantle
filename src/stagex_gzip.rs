@@ -35,7 +35,7 @@ pub(crate) const GZIP_MAKECRC_BLAKE3: &str = "dd10648de513f76a1ecdbfa23cc88953f8
 const GZIP_CRC_TABLE_BLAKE3: &str = "19a3f07c4b071fe898927d1da2c3b64d37e02b0e8cf309d2a9fc4d70ac9d8fa1";
 pub(crate) const GZIP_FINAL_BLAKE3: &str = "d2939461715a694222c1a612c0908754e599eb2d268fe012c525845367eff04a";
 const GZIP_SMOKE_BLAKE3: &str = "78abaccbae9efa7039ff82d80215d2fbd3c4cd0221dadd85dd9df731f15d8751";
-const GZIP_SOURCE_NAMES: [&str; GZIP_SOURCE_COMPILE_COUNT as usize] = [
+const GZIP_SOURCE_NAMES: [&str; 14] = [
     "gzip", "bits", "crypt", "deflate", "getopt", "inflate", "lzw", "trees", "unlzh", "unlzw", "unpack", "unzip",
     "util", "zip",
 ];
@@ -211,7 +211,10 @@ fn prepare_crc_source(request: &GzipInventoryRequest<'_>, source_root: &Path) ->
     let stripped = strip_crc_table(&util_bytes)?;
     crate::stagex_mes_lib::write_create_new(&source_root.join("makecrc.c"), GZIP_MAKECRC_SOURCE)?;
     let makecrc = request.scratch_dir.join("generated/bin/makecrc");
-    fs::create_dir_all(makecrc.parent().expect("makecrc has parent"))
+    let makecrc_dir = makecrc
+        .parent()
+        .ok_or_else(|| StagexGzipError::Materialization("gzip generator path has no parent directory".to_string()))?;
+    fs::create_dir_all(makecrc_dir)
         .map_err(|error| StagexGzipError::Materialization(format!("creating gzip generator output: {error}")))?;
     let args = static_link_args(request.tinycc27_root, &makecrc, &["makecrc.c"])?;
     crate::stagex_mes_lib::run_bounded_process(
@@ -244,23 +247,23 @@ fn strip_crc_table(input: &[u8]) -> Result<Vec<u8>, StagexGzipError> {
     let text = std::str::from_utf8(input)
         .map_err(|error| StagexGzipError::Materialization(format!("gzip util.c is not UTF-8: {error}")))?;
     let mut output = String::new();
-    let mut inside = false;
+    let mut is_inside = false;
     let mut range_count = 0_u32;
     for line in text.split_inclusive('\n') {
-        if !inside && line.trim_start().starts_with(GZIP_CRC_TABLE_START) {
-            inside = true;
+        if !is_inside && line.trim_start().starts_with(GZIP_CRC_TABLE_START) {
+            is_inside = true;
             range_count = range_count.saturating_add(1);
             continue;
         }
-        if inside {
+        if is_inside {
             if line.trim() == GZIP_CRC_TABLE_END {
-                inside = false;
+                is_inside = false;
             }
             continue;
         }
         output.push_str(line);
     }
-    if inside || range_count != 1 {
+    if is_inside || range_count != 1 {
         return Err(StagexGzipError::Materialization(format!(
             "gzip util.c CRC table range count is {range_count}; expected one closed range"
         )));
@@ -300,7 +303,7 @@ fn build_gzip(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "gzip 1.2.4")?;
-    assert_eq!(GZIP_SOURCE_NAMES.len(), usize::try_from(GZIP_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(GZIP_SOURCE_NAMES.len()), Ok(GZIP_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }

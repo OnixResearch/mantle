@@ -68,7 +68,7 @@ const GNU_PATCH_CONFIG_H: &[u8] = br#"#define PACKAGE_BUGREPORT ""
 #define mbstate_t void*
 #define RETSIGTYPE int
 "#;
-const GNU_PATCH_SOURCE_NAMES: [&str; GNU_PATCH_SOURCE_COMPILE_COUNT as usize] = [
+const GNU_PATCH_SOURCE_NAMES: [&str; 19] = [
     "error",
     "getopt",
     "getopt1",
@@ -274,7 +274,7 @@ fn build_gnu_patch(
     )?;
     crate::stagex_tinycc::set_owner_executable(&output)?;
     validate_nonempty_file(&output, "GNU patch 2.5.9")?;
-    assert_eq!(GNU_PATCH_SOURCE_NAMES.len(), usize::try_from(GNU_PATCH_SOURCE_COMPILE_COUNT).unwrap());
+    assert_eq!(u32::try_from(GNU_PATCH_SOURCE_NAMES.len()), Ok(GNU_PATCH_SOURCE_COMPILE_COUNT));
     assert!(output.is_file());
     Ok(output)
 }

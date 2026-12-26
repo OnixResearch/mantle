@@ -41,9 +41,8 @@ const MUSL_PASS2_CRTI_BLAKE3: &str = "ecf4006e5ea51c3ad49a243165909cd4f9eddfbe18
 const MUSL_PASS2_CRTN_BLAKE3: &str = "b3b3153225cc100b8c429f5916ae36b96ef4903169b86f841f86498c0fd7251d";
 const MUSL_PASS2_HEADERS_BLAKE3: &str = "4d5a63f48ef27c8377a5319d3d68cd1a2b724a974ee5d8281a67f8fb0b5dc1c7";
 const MUSL_PASS2_SMOKE_BINARY_BLAKE3: &str = "30c18329ab3981639dba0dbdef48cd01beae52abab89c8b732f8f6eb1248fc57";
-const MUSL_EMPTY_ARCHIVE_COUNT: u32 = 8;
 const MUSL_SMOKE_COMMAND_COUNT: u32 = 3;
-const MUSL_OUTPUT_COUNT: usize = 1 + 3 + MUSL_EMPTY_ARCHIVE_COUNT as usize + 1 + 1;
+const MUSL_OUTPUT_COUNT: usize = 1 + 3 + 8 + 1 + 1;
 const EMPTY_ARCHIVE_BYTES: &[u8] = b"!<arch>\n";
 const POSITIVE_SMOKE_SOURCE: &[u8] = b"#include <stddef.h>\nint main(void) { return sizeof(size_t) == 0; }\n";
 const MALFORMED_SMOKE_SOURCE: &[u8] = b"int broken( {\n";
@@ -703,7 +702,8 @@ pub(crate) fn derive_musl_inventory(request: MuslInventoryRequest<'_>) -> Result
     let report = MuslInventoryReport {
         format: request.profile.report_format(),
         configured_source_digest_blake3,
-        helper_count: u32::try_from(request.profile.helpers().len()).unwrap(),
+        helper_count: u32::try_from(request.profile.helpers().len())
+            .map_err(|_| StagexMuslError::Materialization("musl helper count overflow".to_string()))?,
         source_compile_count: u32::try_from(libc_sources.len())
             .map_err(|_| StagexMuslError::Materialization("musl source count overflow".to_string()))?,
         crt_compile_count: u32::try_from(crt_sources.len())
@@ -863,7 +863,7 @@ fn extract_helper(source: &[u8], target: &str) -> Result<Vec<u8>, StagexMuslErro
 
 fn validate_helper_digests(profile: MuslProfile) -> Result<(), StagexMuslError> {
     let helpers = profile.helpers();
-    let mut mismatches = Vec::new();
+    let mut mismatches = Vec::with_capacity(helpers.len());
     for helper in helpers {
         let observed = blake3::hash(&extract_helper(profile.recipe(), helper.target)?).to_hex().to_string();
         if observed != helper.digest_blake3 {
@@ -977,6 +977,11 @@ pub(crate) fn selected_sources(root: &Path) -> Result<Vec<String>, StagexMuslErr
             .to_str()
             .ok_or_else(|| StagexMuslError::Materialization("musl source path is not UTF-8".to_string()))?;
         if let Some((directory, leaf)) = relative.split_once("/x86_64/") {
+            if arch.len() >= MUSL_TREE_ENTRY_COUNT_MAX {
+                return Err(StagexMuslError::Materialization(format!(
+                    "musl arch source count exceeds {MUSL_TREE_ENTRY_COUNT_MAX}"
+                )));
+            }
             arch.insert(format!("{directory}/{leaf}"), format!("{source_prefix}/{relative}"));
         } else {
             let slash_count = relative.matches('/').count();
@@ -986,6 +991,11 @@ pub(crate) fn selected_sources(root: &Path) -> Result<Vec<String>, StagexMuslErr
                 slash_count == 0
             };
             if is_base_source {
+                if base.len() >= MUSL_TREE_ENTRY_COUNT_MAX {
+                    return Err(StagexMuslError::Materialization(format!(
+                        "musl base source count exceeds {MUSL_TREE_ENTRY_COUNT_MAX}"
+                    )));
+                }
                 base.insert(relative.to_string(), format!("{source_prefix}/{relative}"));
             }
         }
@@ -1347,7 +1357,7 @@ fn validate_bound_recipe_for_profile(profile: MuslProfile) -> Result<(), StagexM
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, StagexMuslError> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(MUSL_TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {

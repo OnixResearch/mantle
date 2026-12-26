@@ -45,7 +45,7 @@ pub(crate) const OYACC_CONFIGURED_SOURCE_BLAKE3: &str =
     "f4cde58315dcbfc49c47928f9258debd030140c54e249cb2a11beef1eba30296";
 pub(crate) const OYACC_FINAL_BLAKE3: &str = "0b073649ea023167a293495f25302cc3debc4dd6727d9214ce6be9361503aa50";
 const OYACC_SMOKE_OUTPUT_BLAKE3: &str = "6e719a5fc57aa5e8a06b7f7f37c6fdf672cd2ef2f91c27a7ca1daff128ac65a2";
-const OYACC_SOURCES: [&str; OYACC_SOURCE_COMPILE_COUNT as usize] = [
+const OYACC_SOURCES: [&str; 13] = [
     "closure", "error", "lalr", "lr0", "main", "mkpar", "output", "reader", "skeleton", "symtab", "verbose",
     "warshall", "portable",
 ];
@@ -436,7 +436,7 @@ fn blake3_file_hex(path: &Path, label: &str) -> Result<String, StagexOyaccError>
     }
     let bytes =
         fs::read(path).map_err(|error| StagexOyaccError::Materialization(format!("reading {label}: {error}")))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), metadata.len());
+    assert_eq!(u64::try_from(bytes.len()), Ok(metadata.len()));
     assert!(!bytes.is_empty());
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

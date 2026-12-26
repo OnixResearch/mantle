@@ -13,6 +13,32 @@ use crunch_bootstrap_core::validate_stagex_plan;
 use super::*;
 use crate::protected_exec::PlannedExecutable;
 
+struct StageSpec<'a> {
+    id: &'a str,
+    predecessors: &'a [&'a str],
+    sources: &'a [&'a str],
+    inputs: &'a [&'a str],
+    outputs: &'a [String],
+    authorizations: Vec<StagexExecutableAuthorization>,
+}
+
+struct StaticStageSpec<'a> {
+    id: &'a str,
+    predecessors: &'a [&'a str],
+    sources: &'a [&'a str],
+    inputs: &'a [&'a str],
+    outputs: &'a [&'a str],
+    authorizations: Vec<StagexExecutableAuthorization>,
+}
+
+struct BinutilsGeneratedSpec<'a> {
+    consumer_stage_id: &'a str,
+    source_stage_id: &'a str,
+    label: &'a str,
+    relative_path: &'a str,
+    digest: &'a str,
+}
+
 fn push_planned_executable(planned: &mut Vec<PlannedExecutable>, spec: PlannedExecutableSpec<'_>) {
     debug_assert!(!spec.authorization_id.is_empty());
     debug_assert!(!spec.digest_hex.is_empty());
@@ -316,104 +342,13 @@ pub(super) fn build_transition_plan(
     source_state_digest_blake3: &str,
     include_stage0_mini: bool,
 ) -> Result<StagexMaterializationPlan, StagexTransitionError> {
-    let mut stages = vec![
-        transition_stage_plan(
-            HEX0_REPRODUCTION_STAGE_ID,
-            &[],
-            &["hex0-source"],
-            &[],
-            &["hex0-reproduced"],
-            authorization("exec:hex0-seed", &staged.seed, STAGEX_SEED_SOURCE_STAGE_ID, HEX0_SEED_BLAKE3),
-        ),
-        transition_stage_plan(
-            KAEM_MATERIALIZATION_STAGE_ID,
-            &[HEX0_REPRODUCTION_STAGE_ID],
-            &["kaem-minimal-source"],
-            &["hex0-reproduced"],
-            &["kaem-0"],
-            authorization(
-                "exec:hex0-reproduced",
-                &staged.reproduced_hex0,
-                HEX0_REPRODUCTION_STAGE_ID,
-                HEX0_SEED_BLAKE3,
-            ),
-        ),
-        transition_stage_plan(
-            KAEM_SMOKE_STAGE_ID,
-            &[KAEM_MATERIALIZATION_STAGE_ID],
-            &["kaem-smoke-script"],
-            &["kaem-0"],
-            &["kaem-smoke-observation"],
-            authorization("exec:kaem-0", &staged.kaem, KAEM_MATERIALIZATION_STAGE_ID, KAEM_OUTPUT_BLAKE3),
-        ),
-    ];
+    let mut stages = seed_and_kaem_stages(staged);
     if include_stage0_mini {
-        let stage0_root = staged.seed.parent().expect("staged seed has parent").join("stage0-mini");
-        stages.extend(stage0_mini_stage_plans(&stage0_root));
-        stages.extend(stage0_full_stage_plans(&stage0_root));
-        let mes_root = staged.seed.parent().expect("staged seed has parent").join("mes-stage/mes-0.27.1");
-        stages.extend(mes_m2_stage_plans(&stage0_root, &mes_root));
-        stages.extend(mes_runtime_stage_plans(&stage0_root, &mes_root));
-        let tinycc_root = staged.seed.parent().expect("staged seed has parent").join("tinycc-stage/runtime");
-        stages.extend(tinycc_stage_plans(&stage0_root, &mes_root, &tinycc_root));
-        let tinycc27_root = staged.seed.parent().expect("staged seed has parent").join("tinycc27-stage/runtime");
-        stages.extend(tinycc27_stage_plans(&tinycc_root, &tinycc27_root));
-        let make_root = staged.seed.parent().expect("staged seed has parent").join("make-stage/runtime");
-        stages.extend(make_stage_plans(&tinycc27_root, &make_root));
-        let patch_root = staged.seed.parent().expect("staged seed has parent").join("gnu-patch-stage/runtime");
-        stages.extend(gnu_patch_stage_plans(&tinycc27_root, &patch_root));
-        let gzip_root = staged.seed.parent().expect("staged seed has parent").join("gzip-stage/runtime");
-        stages.extend(gzip_stage_plans(&tinycc27_root, &gzip_root));
-        let tar_root = staged.seed.parent().expect("staged seed has parent").join("tar-stage/runtime");
-        stages.extend(tar_stage_plans(&tinycc27_root, &tar_root));
-        let sed_root = staged.seed.parent().expect("staged seed has parent").join("sed-stage/runtime");
-        stages.extend(sed_stage_plans(&tinycc27_root, &sed_root));
-        let bzip2_root = staged.seed.parent().expect("staged seed has parent").join("bzip2-stage/runtime");
-        stages.extend(bzip2_stage_plans(&tinycc27_root, &sed_root, &bzip2_root));
-        let coreutils_root = staged.seed.parent().expect("staged seed has parent").join("coreutils-stage/runtime");
-        stages.extend(coreutils_stage_plans(&tinycc27_root, &patch_root, &coreutils_root));
-        let oyacc_root = staged.seed.parent().expect("staged seed has parent").join("oyacc-stage/runtime");
-        stages.extend(oyacc_stage_plans(&tinycc27_root, &patch_root, &oyacc_root));
-        let bash_root = staged.seed.parent().expect("staged seed has parent").join("bash-stage/runtime");
-        stages.extend(bash_stage_plans(&tinycc27_root, &bash_root));
-        let tcc_musl_prep_root =
-            staged.seed.parent().expect("staged seed has parent").join("tcc-musl-prep-stage/runtime");
-        stages.extend(tcc_musl_prep_stage_plans(&tinycc27_root, &tcc_musl_prep_root));
-        stages.extend(musl_stage_plans(&tcc_musl_prep_root));
-        let tcc_musl_root = staged.seed.parent().expect("staged seed has parent").join("tcc-musl-stage/runtime");
-        stages.extend(tcc_musl_stage_plans(&tcc_musl_prep_root, &tcc_musl_root));
-        stages.extend(musl_pass2_stage_plans(&tcc_musl_root));
-        let tinycc_root = staged.seed.parent().expect("staged seed has parent").join("tinycc-stage/runtime");
-        let tcc_musl_v2_root = staged.seed.parent().expect("staged seed has parent").join("tcc-musl-v2-stage/runtime");
-        stages.extend(tcc_musl_v2_stage_plans(&tinycc_root, &tcc_musl_v2_root));
-        let tcc_selfhost_root =
-            staged.seed.parent().expect("staged seed has parent").join("tcc-musl-selfhost-stage/runtime");
-        stages.extend(tcc_selfhost_stage_plans(&tinycc_root, &tcc_musl_v2_root, &tcc_selfhost_root));
-        let musl_native_root = staged.seed.parent().expect("staged seed has parent").join("musl-native-stage/runtime");
-        stages.extend(musl_native_stage_plans(&tcc_musl_v2_root, &tcc_selfhost_root, &musl_native_root));
-        let m4_root = staged.seed.parent().expect("staged seed has parent").join("m4-stage/runtime");
-        stages.extend(m4_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root));
-        let diffutils_root = staged.seed.parent().expect("staged seed has parent").join("diffutils-stage/runtime");
-        stages.extend(diffutils_stage_plans(&tcc_musl_v2_root, &musl_native_root, &diffutils_root));
-        let grep_root = staged.seed.parent().expect("staged seed has parent").join("grep-stage/runtime");
-        stages.extend(grep_stage_plans(&tcc_musl_v2_root, &musl_native_root, &grep_root));
-        let gawk_root = staged.seed.parent().expect("staged seed has parent").join("gawk-stage/runtime");
-        stages.extend(gawk_stage_plans(&tcc_musl_v2_root, &musl_native_root, &gawk_root));
-        let bison_root = staged.seed.parent().expect("staged seed has parent").join("bison-stage/runtime");
-        let m4_root = staged.seed.parent().expect("staged seed has parent").join("m4-stage/runtime");
-        stages.extend(bison_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root, &bison_root));
-        let flex_root = staged.seed.parent().expect("staged seed has parent").join("flex-stage/runtime");
-        stages.extend(flex_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root, &flex_root));
-        let bash_full_root = staged.seed.parent().expect("staged seed has parent").join("bash-full-stage/runtime");
-        stages.extend(bash_full_stage_plans(
-            &tcc_musl_v2_root,
-            &musl_native_root,
-            &make_root,
-            &bash_root,
-            &bash_full_root,
-        ));
-        let transition_root = staged.seed.parent().expect("staged seed has parent");
-        stages.extend(binutils_stage_plans(transition_root));
+        let transition_root = staged.seed.parent().ok_or_else(|| {
+            StagexTransitionError::InvalidInput("staged seed path must have a parent directory".to_string())
+        })?;
+        append_stage0_and_early_stages(&mut stages, transition_root)?;
+        append_musl_and_gnu_stages(&mut stages, transition_root)?;
     }
     let stage_count_max = if include_stage0_mini {
         TRANSITION_WITH_STAGE0_STAGE_COUNT_MAX
@@ -436,22 +371,151 @@ pub(super) fn build_transition_plan(
     Err(StagexTransitionError::Plan(validation.errors.into_iter().map(|error| error.to_string()).collect()))
 }
 
-fn tinycc_stage_plans(stage0_root: &Path, mes_root: &Path, tinycc_root: &Path) -> Vec<StagexStagePlan> {
-    let tcc_mes = tinycc_root.join("tinycc-0.9.26/tcc-mes");
-    let boot0 = tinycc_root.join("tinycc-0.9.26/tcc-boot0");
-    let final_tcc = tinycc_root.join("output/bin/tcc");
+fn seed_and_kaem_stages(staged: &StagedTransitionPaths) -> Vec<StagexStagePlan> {
     vec![
-        mes_stage_plan(
-            TINYCC_MES_STAGE_ID,
-            &[
+        transition_stage_plan(StaticStageSpec {
+            id: HEX0_REPRODUCTION_STAGE_ID,
+            predecessors: &[],
+            sources: &["hex0-source"],
+            inputs: &[],
+            outputs: &["hex0-reproduced"],
+            authorizations: vec![authorization(
+                "exec:hex0-seed",
+                &staged.seed,
+                STAGEX_SEED_SOURCE_STAGE_ID,
+                HEX0_SEED_BLAKE3,
+            )],
+        }),
+        transition_stage_plan(StaticStageSpec {
+            id: KAEM_MATERIALIZATION_STAGE_ID,
+            predecessors: &[HEX0_REPRODUCTION_STAGE_ID],
+            sources: &["kaem-minimal-source"],
+            inputs: &["hex0-reproduced"],
+            outputs: &["kaem-0"],
+            authorizations: vec![authorization(
+                "exec:hex0-reproduced",
+                &staged.reproduced_hex0,
+                HEX0_REPRODUCTION_STAGE_ID,
+                HEX0_SEED_BLAKE3,
+            )],
+        }),
+        transition_stage_plan(StaticStageSpec {
+            id: KAEM_SMOKE_STAGE_ID,
+            predecessors: &[KAEM_MATERIALIZATION_STAGE_ID],
+            sources: &["kaem-smoke-script"],
+            inputs: &["kaem-0"],
+            outputs: &["kaem-smoke-observation"],
+            authorizations: vec![authorization(
+                "exec:kaem-0",
+                &staged.kaem,
+                KAEM_MATERIALIZATION_STAGE_ID,
+                KAEM_OUTPUT_BLAKE3,
+            )],
+        }),
+    ]
+}
+
+fn append_stage0_and_early_stages(
+    stages: &mut Vec<StagexStagePlan>,
+    transition_root: &Path,
+) -> Result<(), StagexTransitionError> {
+    let stage0_root = transition_root.join("stage0-mini");
+    stages.extend(stage0_mini_stage_plans(transition_root, &stage0_root)?);
+    stages.extend(stage0_full_stage_plans(&stage0_root)?);
+    let mes_root = transition_root.join("mes-stage/mes-0.27.1");
+    stages.extend(mes_m2_stage_plans(&stage0_root, &mes_root)?);
+    stages.extend(mes_runtime_stage_plans(&stage0_root, &mes_root)?);
+    let tinycc_root = transition_root.join("tinycc-stage/runtime");
+    stages.extend(tinycc_stage_plans(&stage0_root, &mes_root, &tinycc_root)?);
+    let tinycc27_root = transition_root.join("tinycc27-stage/runtime");
+    stages.extend(tinycc27_stage_plans(&tinycc_root, &tinycc27_root));
+    let make_root = transition_root.join("make-stage/runtime");
+    stages.extend(make_stage_plans(&tinycc27_root, &make_root));
+    let patch_root = transition_root.join("gnu-patch-stage/runtime");
+    stages.extend(gnu_patch_stage_plans(&tinycc27_root, &patch_root));
+    let gzip_root = transition_root.join("gzip-stage/runtime");
+    stages.extend(gzip_stage_plans(&tinycc27_root, &gzip_root));
+    let tar_root = transition_root.join("tar-stage/runtime");
+    stages.extend(tar_stage_plans(&tinycc27_root, &tar_root));
+    let sed_root = transition_root.join("sed-stage/runtime");
+    stages.extend(sed_stage_plans(&tinycc27_root, &sed_root));
+    let bzip2_root = transition_root.join("bzip2-stage/runtime");
+    stages.extend(bzip2_stage_plans(&tinycc27_root, &sed_root, &bzip2_root));
+    let coreutils_root = transition_root.join("coreutils-stage/runtime");
+    stages.extend(coreutils_stage_plans(&tinycc27_root, &patch_root, &coreutils_root));
+    let oyacc_root = transition_root.join("oyacc-stage/runtime");
+    stages.extend(oyacc_stage_plans(&tinycc27_root, &patch_root, &oyacc_root));
+    let bash_root = transition_root.join("bash-stage/runtime");
+    stages.extend(bash_stage_plans(&tinycc27_root, &bash_root));
+    Ok(())
+}
+
+fn append_musl_and_gnu_stages(
+    stages: &mut Vec<StagexStagePlan>,
+    transition_root: &Path,
+) -> Result<(), StagexTransitionError> {
+    let tinycc_root = transition_root.join("tinycc-stage/runtime");
+    let tinycc27_root = transition_root.join("tinycc27-stage/runtime");
+    let make_root = transition_root.join("make-stage/runtime");
+    let bash_root = transition_root.join("bash-stage/runtime");
+    let tcc_musl_prep_root = transition_root.join("tcc-musl-prep-stage/runtime");
+    stages.extend(tcc_musl_prep_stage_plans(&tinycc27_root, &tcc_musl_prep_root));
+    stages.extend(musl_stage_plans(&tcc_musl_prep_root));
+    let tcc_musl_root = transition_root.join("tcc-musl-stage/runtime");
+    stages.extend(tcc_musl_stage_plans(&tcc_musl_prep_root, &tcc_musl_root));
+    stages.extend(musl_pass2_stage_plans(&tcc_musl_root));
+    let tcc_musl_v2_root = transition_root.join("tcc-musl-v2-stage/runtime");
+    stages.extend(tcc_musl_v2_stage_plans(&tinycc_root, &tcc_musl_v2_root));
+    let tcc_selfhost_root = transition_root.join("tcc-musl-selfhost-stage/runtime");
+    stages.extend(tcc_selfhost_stage_plans(&tinycc_root, &tcc_musl_v2_root, &tcc_selfhost_root));
+    let musl_native_root = transition_root.join("musl-native-stage/runtime");
+    stages.extend(musl_native_stage_plans(&tcc_musl_v2_root, &tcc_selfhost_root, &musl_native_root)?);
+    let m4_root = transition_root.join("m4-stage/runtime");
+    stages.extend(m4_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root));
+    let diffutils_root = transition_root.join("diffutils-stage/runtime");
+    stages.extend(diffutils_stage_plans(&tcc_musl_v2_root, &musl_native_root, &diffutils_root));
+    let grep_root = transition_root.join("grep-stage/runtime");
+    stages.extend(grep_stage_plans(&tcc_musl_v2_root, &musl_native_root, &grep_root));
+    let gawk_root = transition_root.join("gawk-stage/runtime");
+    stages.extend(gawk_stage_plans(&tcc_musl_v2_root, &musl_native_root, &gawk_root));
+    let bison_root = transition_root.join("bison-stage/runtime");
+    stages.extend(bison_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root, &bison_root));
+    let flex_root = transition_root.join("flex-stage/runtime");
+    stages.extend(flex_stage_plans(&tcc_musl_v2_root, &musl_native_root, &m4_root, &flex_root));
+    let bash_full_root = transition_root.join("bash-full-stage/runtime");
+    stages.extend(bash_full_stage_plans(&tcc_musl_v2_root, &musl_native_root, &make_root, &bash_root, &bash_full_root));
+    stages.extend(binutils_stage_plans(transition_root)?);
+    Ok(())
+}
+
+fn tinycc_stage_plans(
+    stage0_root: &Path,
+    mes_root: &Path,
+    tinycc_root: &Path,
+) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    let mut stages = tinycc_bootstrap_stages(stage0_root, mes_root, tinycc_root)?;
+    stages.extend(tinycc_final_stages(stage0_root, mes_root, tinycc_root)?);
+    Ok(stages)
+}
+
+fn tinycc_bootstrap_stages(
+    stage0_root: &Path,
+    mes_root: &Path,
+    tinycc_root: &Path,
+) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    let tcc_mes = tinycc_root.join("tinycc-0.9.26/tcc-mes");
+    Ok(vec![
+        mes_stage_plan(StageSpec {
+            id: TINYCC_MES_STAGE_ID,
+            predecessors: &[
                 MES_RUNTIME_STAGE_ID,
                 MES_M2_STAGE_ID,
                 "stage0-m1",
                 "stage0-hex2",
                 "stage0-full-blood-elf",
             ],
-            &["tinycc-0.9.26-source", "tinycc-mes-0.27.1-source"],
-            &[
+            sources: &["tinycc-0.9.26-source", "tinycc-mes-0.27.1-source"],
+            inputs: &[
                 "mes-m2",
                 "mescc-entrypoint",
                 "mes-libc-tcc",
@@ -459,61 +523,72 @@ fn tinycc_stage_plans(stage0_root: &Path, mes_root: &Path, tinycc_root: &Path) -
                 "stage0-hex2",
                 "stage0-full-blood-elf",
             ],
-            &["tcc-mes-assembly".to_string(), "tcc-mes".to_string()],
-            vec![
+            outputs: &["tcc-mes-assembly".to_string(), "tcc-mes".to_string()],
+            authorizations: vec![
                 mes_m2_authorization(TINYCC_MES_STAGE_ID, mes_root),
-                stage0_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-m1"),
-                stage0_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-hex2"),
-                stage0_full_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-full-blood-elf"),
+                stage0_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-m1")?,
+                stage0_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-hex2")?,
+                stage0_full_authorization(TINYCC_MES_STAGE_ID, stage0_root, "stage0-full-blood-elf")?,
             ],
-        ),
-        mes_stage_plan(
-            TINYCC_RUNTIME_STAGE_ID,
-            &[TINYCC_MES_STAGE_ID, MES_RUNTIME_STAGE_ID],
-            &[],
-            &["tcc-mes", "mes-crt1", "mes-libc-tcc"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC_RUNTIME_STAGE_ID,
+            predecessors: &[TINYCC_MES_STAGE_ID, MES_RUNTIME_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-mes", "mes-crt1", "mes-libc-tcc"],
+            outputs: &[
                 "tinycc-crt1".to_string(),
                 "tinycc-libc".to_string(),
                 "tinycc-libtcc1".to_string(),
                 "tinycc-libgetopt".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tinycc-runtime-refresh:tcc-mes",
                 &tcc_mes,
                 TINYCC_MES_STAGE_ID,
                 crate::stagex_tinycc::TCC_MES_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TINYCC_BOOT0_STAGE_ID,
-            &[TINYCC_RUNTIME_STAGE_ID, TINYCC_MES_STAGE_ID],
-            &[],
-            &["tcc-mes", "tinycc-crt1", "tinycc-libc", "tinycc-libtcc1"],
-            &["tcc-boot0".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC_BOOT0_STAGE_ID,
+            predecessors: &[TINYCC_RUNTIME_STAGE_ID, TINYCC_MES_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-mes", "tinycc-crt1", "tinycc-libc", "tinycc-libtcc1"],
+            outputs: &["tcc-boot0".to_string()],
+            authorizations: vec![authorization(
                 "exec:tinycc-boot0-materialization:tcc-mes",
                 &tcc_mes,
                 TINYCC_MES_STAGE_ID,
                 crate::stagex_tinycc::TCC_MES_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TINYCC_BOOT0_SMOKE_STAGE_ID,
-            &[TINYCC_BOOT0_STAGE_ID],
-            &[],
-            &["tcc-boot0"],
-            &["tcc-boot0-smoke-observation".to_string()],
-            vec![authorization(
+        }),
+    ])
+}
+
+fn tinycc_final_stages(
+    stage0_root: &Path,
+    mes_root: &Path,
+    tinycc_root: &Path,
+) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    let boot0 = tinycc_root.join("tinycc-0.9.26/tcc-boot0");
+    let final_tcc = tinycc_root.join("output/bin/tcc");
+    Ok(vec![
+        mes_stage_plan(StageSpec {
+            id: TINYCC_BOOT0_SMOKE_STAGE_ID,
+            predecessors: &[TINYCC_BOOT0_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-boot0"],
+            outputs: &["tcc-boot0-smoke-observation".to_string()],
+            authorizations: vec![authorization(
                 "exec:tinycc-boot0-smoke:tcc-boot0",
                 &boot0,
                 TINYCC_BOOT0_STAGE_ID,
                 crate::stagex_tinycc::TCC_BOOT0_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TINYCC_FINAL_STAGE_ID,
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC_FINAL_STAGE_ID,
+            predecessors: &[
                 TINYCC_BOOT0_SMOKE_STAGE_ID,
                 TINYCC_MES_STAGE_ID,
                 MES_M2_STAGE_ID,
@@ -521,8 +596,8 @@ fn tinycc_stage_plans(stage0_root: &Path, mes_root: &Path, tinycc_root: &Path) -
                 "stage0-hex2",
                 "stage0-full-blood-elf",
             ],
-            &[],
-            &[
+            sources: &[],
+            inputs: &[
                 "tcc-boot0-smoke-observation",
                 "mes-m2",
                 "tcc-mes",
@@ -530,94 +605,94 @@ fn tinycc_stage_plans(stage0_root: &Path, mes_root: &Path, tinycc_root: &Path) -
                 "stage0-hex2",
                 "stage0-full-blood-elf",
             ],
-            &["tcc-final-assembly".to_string(), "tinycc-0.9.26".to_string()],
-            vec![
+            outputs: &["tcc-final-assembly".to_string(), "tinycc-0.9.26".to_string()],
+            authorizations: vec![
                 mes_m2_authorization(TINYCC_FINAL_STAGE_ID, mes_root),
-                stage0_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-m1"),
-                stage0_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-hex2"),
-                stage0_full_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-full-blood-elf"),
+                stage0_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-m1")?,
+                stage0_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-hex2")?,
+                stage0_full_authorization(TINYCC_FINAL_STAGE_ID, stage0_root, "stage0-full-blood-elf")?,
             ],
-        ),
-        mes_stage_plan(
-            TINYCC_FINAL_SMOKE_STAGE_ID,
-            &[TINYCC_FINAL_STAGE_ID],
-            &[],
-            &["tinycc-0.9.26"],
-            &["tinycc-final-smoke-observation".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC_FINAL_SMOKE_STAGE_ID,
+            predecessors: &[TINYCC_FINAL_STAGE_ID],
+            sources: &[],
+            inputs: &["tinycc-0.9.26"],
+            outputs: &["tinycc-final-smoke-observation".to_string()],
+            authorizations: vec![authorization(
                 "exec:tinycc-final-smoke:tinycc",
                 &final_tcc,
                 TINYCC_FINAL_STAGE_ID,
                 crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
             )],
-        ),
-    ]
+        }),
+    ])
 }
 
 fn tinycc27_stage_plans(tinycc_root: &Path, tinycc27_root: &Path) -> Vec<StagexStagePlan> {
     let tinycc26 = tinycc_root.join("output/bin/tcc");
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     vec![
-        mes_stage_plan(
-            TINYCC27_RUNTIME_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: TINYCC27_RUNTIME_STAGE_ID,
+            predecessors: &[
                 TINYCC_FINAL_SMOKE_STAGE_ID,
                 TINYCC_FINAL_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[
+            sources: &[
                 crate::stagex_tinycc27::TINYCC27_SOURCE_ARTIFACT_ID,
                 "tinycc-mes-0.27.1-source",
             ],
-            &[
+            inputs: &[
                 "tinycc-0.9.26",
                 "tinycc-crt1",
                 "tinycc-libc",
                 "tinycc-libtcc1",
                 "tinycc-libgetopt",
             ],
-            &["tinycc27-va-list".to_string(), "tinycc27-libc".to_string()],
-            vec![authorization(
+            outputs: &["tinycc27-va-list".to_string(), "tinycc27-libc".to_string()],
+            authorizations: vec![authorization(
                 "exec:tinycc27-runtime-refresh:tinycc26",
                 &tinycc26,
                 TINYCC_FINAL_STAGE_ID,
                 crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TINYCC27_BUILD_STAGE_ID,
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC27_BUILD_STAGE_ID,
+            predecessors: &[
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_FINAL_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_tinycc27::TINYCC27_SOURCE_ARTIFACT_ID],
-            &["tinycc-0.9.26", "tinycc27-va-list", "tinycc27-libc", "tinycc-libtcc1"],
-            &["tinycc-0.9.27".to_string(), "tinycc27-alias".to_string()],
-            vec![authorization(
+            sources: &[crate::stagex_tinycc27::TINYCC27_SOURCE_ARTIFACT_ID],
+            inputs: &["tinycc-0.9.26", "tinycc27-va-list", "tinycc27-libc", "tinycc-libtcc1"],
+            outputs: &["tinycc-0.9.27".to_string(), "tinycc27-alias".to_string()],
+            authorizations: vec![authorization(
                 "exec:tinycc27-materialization:tinycc26",
                 &tinycc26,
                 TINYCC_FINAL_STAGE_ID,
                 crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TINYCC27_SMOKE_STAGE_ID,
-            &[TINYCC27_BUILD_STAGE_ID],
-            &[],
-            &["tinycc-0.9.27"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TINYCC27_SMOKE_STAGE_ID,
+            predecessors: &[TINYCC27_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["tinycc-0.9.27"],
+            outputs: &[
                 "tinycc27-positive-object".to_string(),
                 "tinycc27-version-observation".to_string(),
                 "tinycc27-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tinycc27-smoke:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -626,51 +701,51 @@ fn make_stage_plans(tinycc27_root: &Path, make_root: &Path) -> Vec<StagexStagePl
     let recipe_runner = make_root.join("output/bin/make-recipe-runner");
     let make = make_root.join("output/bin/make");
     vec![
-        mes_stage_plan(
-            MAKE_RECIPE_RUNNER_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: MAKE_RECIPE_RUNNER_STAGE_ID,
+            predecessors: &[
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_make::MAKE_RECIPE_RUNNER_SOURCE_ARTIFACT_ID],
-            &["tinycc-0.9.27", "tinycc27-libc", "tinycc-crt1", "tinycc-libtcc1"],
-            &["make-recipe-runner".to_string()],
-            vec![authorization(
+            sources: &[crate::stagex_make::MAKE_RECIPE_RUNNER_SOURCE_ARTIFACT_ID],
+            inputs: &["tinycc-0.9.27", "tinycc27-libc", "tinycc-crt1", "tinycc-libtcc1"],
+            outputs: &["make-recipe-runner".to_string()],
+            authorizations: vec![authorization(
                 "exec:make-recipe-runner-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            MAKE_BUILD_STAGE_ID,
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: MAKE_BUILD_STAGE_ID,
+            predecessors: &[
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_make::MAKE_SOURCE_ARTIFACT_ID],
-            &["tinycc-0.9.27", "tinycc27-libc", "tinycc-crt1", "tinycc-libtcc1"],
-            &["make-3.82".to_string()],
-            vec![authorization(
+            sources: &[crate::stagex_make::MAKE_SOURCE_ARTIFACT_ID],
+            inputs: &["tinycc-0.9.27", "tinycc27-libc", "tinycc-crt1", "tinycc-libtcc1"],
+            outputs: &["make-3.82".to_string()],
+            authorizations: vec![authorization(
                 "exec:make-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            MAKE_SMOKE_STAGE_ID,
-            &[MAKE_BUILD_STAGE_ID, MAKE_RECIPE_RUNNER_STAGE_ID],
-            &[],
-            &["make-3.82", "make-recipe-runner"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: MAKE_SMOKE_STAGE_ID,
+            predecessors: &[MAKE_BUILD_STAGE_ID, MAKE_RECIPE_RUNNER_STAGE_ID],
+            sources: &[],
+            inputs: &["make-3.82", "make-recipe-runner"],
+            outputs: &[
                 "make-recipe-smoke".to_string(),
                 "make-version-observation".to_string(),
                 "make-malformed-observation".to_string(),
             ],
-            vec![
+            authorizations: vec![
                 authorization(
                     "exec:make-smoke:make",
                     &make,
@@ -684,7 +759,7 @@ fn make_stage_plans(tinycc27_root: &Path, make_root: &Path) -> Vec<StagexStagePl
                     crate::stagex_make::MAKE_RECIPE_RUNNER_BLAKE3,
                 ),
             ],
-        ),
+        }),
     ]
 }
 
@@ -692,128 +767,139 @@ fn gnu_patch_stage_plans(tinycc27_root: &Path, patch_root: &Path) -> Vec<StagexS
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     let patch = patch_root.join("output/bin/patch");
     vec![
-        mes_stage_plan(
-            GNU_PATCH_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: GNU_PATCH_BUILD_STAGE_ID,
+            predecessors: &[
                 MAKE_SMOKE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_gnu_patch::GNU_PATCH_SOURCE_ARTIFACT_ID],
-            &[
+            sources: &[crate::stagex_gnu_patch::GNU_PATCH_SOURCE_ARTIFACT_ID],
+            inputs: &[
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
                 "make-recipe-smoke",
             ],
-            &["gnu-patch-2.5.9".to_string()],
-            vec![authorization(
+            outputs: &["gnu-patch-2.5.9".to_string()],
+            authorizations: vec![authorization(
                 "exec:gnu-patch-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            GNU_PATCH_SMOKE_STAGE_ID,
-            &[GNU_PATCH_BUILD_STAGE_ID],
-            &[],
-            &["gnu-patch-2.5.9"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: GNU_PATCH_SMOKE_STAGE_ID,
+            predecessors: &[GNU_PATCH_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["gnu-patch-2.5.9"],
+            outputs: &[
                 "gnu-patch-smoke".to_string(),
                 "gnu-patch-version-observation".to_string(),
                 "gnu-patch-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:gnu-patch-smoke:patch",
                 &patch,
                 GNU_PATCH_BUILD_STAGE_ID,
                 crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
 fn gzip_stage_plans(tinycc27_root: &Path, gzip_root: &Path) -> Vec<StagexStagePlan> {
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     let makecrc = gzip_root.join("generated/bin/makecrc");
-    let gzip = gzip_root.join("output/bin/gzip");
-    let gunzip = gzip_root.join("output/bin/gunzip");
+    let mut stages = gzip_generator_stages(&tinycc27, &makecrc);
+    stages.extend(gzip_build_and_smoke_stages(&tinycc27, gzip_root));
+    stages
+}
+
+fn gzip_generator_stages(tinycc27: &Path, makecrc: &Path) -> Vec<StagexStagePlan> {
     vec![
-        mes_stage_plan(
-            GZIP_GENERATOR_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: GZIP_GENERATOR_BUILD_STAGE_ID,
+            predecessors: &[
                 GNU_PATCH_SMOKE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_gzip::GZIP_MAKECRC_SOURCE_ARTIFACT_ID],
-            &[
+            sources: &[crate::stagex_gzip::GZIP_MAKECRC_SOURCE_ARTIFACT_ID],
+            inputs: &[
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
                 "gnu-patch-smoke",
             ],
-            &["gzip-makecrc".to_string()],
-            vec![authorization(
+            outputs: &["gzip-makecrc".to_string()],
+            authorizations: vec![authorization(
                 "exec:gzip-generator-materialization:tinycc27",
-                &tinycc27,
+                tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            GZIP_GENERATOR_RUN_STAGE_ID,
-            &[GZIP_GENERATOR_BUILD_STAGE_ID],
-            &[],
-            &["gzip-makecrc"],
-            &["gzip-crc-table".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: GZIP_GENERATOR_RUN_STAGE_ID,
+            predecessors: &[GZIP_GENERATOR_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["gzip-makecrc"],
+            outputs: &["gzip-crc-table".to_string()],
+            authorizations: vec![authorization(
                 "exec:gzip-generator-execution:makecrc",
-                &makecrc,
+                makecrc,
                 GZIP_GENERATOR_BUILD_STAGE_ID,
                 crate::stagex_gzip::GZIP_MAKECRC_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            GZIP_BUILD_STAGE_ID,
-            &[
+        }),
+    ]
+}
+
+fn gzip_build_and_smoke_stages(tinycc27: &Path, gzip_root: &Path) -> Vec<StagexStagePlan> {
+    let gzip = gzip_root.join("output/bin/gzip");
+    let gunzip = gzip_root.join("output/bin/gunzip");
+    vec![
+        mes_stage_plan(StageSpec {
+            id: GZIP_BUILD_STAGE_ID,
+            predecessors: &[
                 GZIP_GENERATOR_RUN_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_gzip::GZIP_SOURCE_ARTIFACT_ID],
-            &[
+            sources: &[crate::stagex_gzip::GZIP_SOURCE_ARTIFACT_ID],
+            inputs: &[
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
                 "gzip-crc-table",
             ],
-            &["gzip-1.2.4".to_string(), "gunzip-1.2.4".to_string()],
-            vec![authorization(
+            outputs: &["gzip-1.2.4".to_string(), "gunzip-1.2.4".to_string()],
+            authorizations: vec![authorization(
                 "exec:gzip-materialization:tinycc27",
-                &tinycc27,
+                tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            GZIP_SMOKE_STAGE_ID,
-            &[GZIP_BUILD_STAGE_ID],
-            &[],
-            &["gzip-1.2.4", "gunzip-1.2.4"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: GZIP_SMOKE_STAGE_ID,
+            predecessors: &[GZIP_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["gzip-1.2.4", "gunzip-1.2.4"],
+            outputs: &[
                 "gzip-smoke".to_string(),
                 "gzip-help-observation".to_string(),
                 "gzip-negative-observation".to_string(),
             ],
-            vec![
+            authorizations: vec![
                 authorization(
                     "exec:gzip-smoke:gzip",
                     &gzip,
@@ -827,7 +913,7 @@ fn gzip_stage_plans(tinycc27_root: &Path, gzip_root: &Path) -> Vec<StagexStagePl
                     crate::stagex_gzip::GZIP_FINAL_BLAKE3,
                 ),
             ],
-        ),
+        }),
     ]
 }
 
@@ -836,63 +922,63 @@ fn bzip2_stage_plans(tinycc27_root: &Path, sed_root: &Path, bzip2_root: &Path) -
     let sed = sed_root.join("output/bin/sed");
     let bzip2 = bzip2_root.join("output/bin/bzip2");
     vec![
-        mes_stage_plan(
-            BZIP2_REWRITE_STAGE_ID,
-            &[SED_BUILD_STAGE_ID, SED_SMOKE_STAGE_ID],
-            &[
+        mes_stage_plan(StageSpec {
+            id: BZIP2_REWRITE_STAGE_ID,
+            predecessors: &[SED_BUILD_STAGE_ID, SED_SMOKE_STAGE_ID],
+            sources: &[
                 crate::stagex_bzip2::BZIP2_SOURCE_ARTIFACT_ID,
                 crate::stagex_bzip2::BZIP2_UTIME_SOURCE_ARTIFACT_ID,
             ],
-            &["sed-4.0.9", "sed-smoke"],
-            &["bzip2-configured-source".to_string()],
-            vec![authorization(
+            inputs: &["sed-4.0.9", "sed-smoke"],
+            outputs: &["bzip2-configured-source".to_string()],
+            authorizations: vec![authorization(
                 "exec:bzip2-source-rewrite:sed",
                 &sed,
                 SED_BUILD_STAGE_ID,
                 crate::stagex_sed::SED_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            BZIP2_BUILD_STAGE_ID,
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: BZIP2_BUILD_STAGE_ID,
+            predecessors: &[
                 BZIP2_REWRITE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[],
-            &[
+            sources: &[],
+            inputs: &[
                 "bzip2-configured-source",
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
             ],
-            &["bzip2-1.0.8".to_string(), "bzip2recover-1.0.8".to_string()],
-            vec![authorization(
+            outputs: &["bzip2-1.0.8".to_string(), "bzip2recover-1.0.8".to_string()],
+            authorizations: vec![authorization(
                 "exec:bzip2-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            BZIP2_SMOKE_STAGE_ID,
-            &[BZIP2_BUILD_STAGE_ID],
-            &[],
-            &["bzip2-1.0.8"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: BZIP2_SMOKE_STAGE_ID,
+            predecessors: &[BZIP2_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["bzip2-1.0.8"],
+            outputs: &[
                 "bzip2-smoke".to_string(),
                 "bzip2-help-observation".to_string(),
                 "bzip2-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:bzip2-smoke:bzip2",
                 &bzip2,
                 BZIP2_BUILD_STAGE_ID,
                 crate::stagex_bzip2::BZIP2_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -901,71 +987,75 @@ fn oyacc_stage_plans(tinycc27_root: &Path, patch_root: &Path, oyacc_root: &Path)
     let patch = patch_root.join("output/bin/patch");
     let yacc = oyacc_root.join("output/bin/yacc");
     vec![
-        mes_stage_plan(
-            OYACC_PATCH_STAGE_ID,
-            &[
-                COREUTILS_BUILD_STAGE_ID,
-                COREUTILS_SMOKE_STAGE_ID,
-                GNU_PATCH_BUILD_STAGE_ID,
-            ],
-            &[
-                "oyacc-6.6-source",
-                "oyacc-smoke-grammar-source",
-                "oyacc-malformed-grammar-source",
-                "oyacc-empty-config-source",
-                "oyacc-meslibc-patch-source",
-                "oyacc-tcc-patch-source",
-            ],
-            &["gnu-patch-2.5.9", "coreutils-smoke"],
-            &["oyacc-configured-source".to_string()],
-            vec![authorization(
-                "exec:oyacc-source-patch:patch",
-                &patch,
-                GNU_PATCH_BUILD_STAGE_ID,
-                crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            OYACC_BUILD_STAGE_ID,
-            &[
+        oyacc_patch_stage(&patch),
+        mes_stage_plan(StageSpec {
+            id: OYACC_BUILD_STAGE_ID,
+            predecessors: &[
                 OYACC_PATCH_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[],
-            &[
+            sources: &[],
+            inputs: &[
                 "oyacc-configured-source",
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
             ],
-            &["oyacc-6.6".to_string()],
-            vec![authorization(
+            outputs: &["oyacc-6.6".to_string()],
+            authorizations: vec![authorization(
                 "exec:oyacc-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            OYACC_SMOKE_STAGE_ID,
-            &[OYACC_BUILD_STAGE_ID],
-            &[],
-            &["oyacc-6.6"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: OYACC_SMOKE_STAGE_ID,
+            predecessors: &[OYACC_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["oyacc-6.6"],
+            outputs: &[
                 "oyacc-smoke-output".to_string(),
                 "oyacc-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:oyacc-smoke:yacc",
                 &yacc,
                 OYACC_BUILD_STAGE_ID,
                 crate::stagex_oyacc::OYACC_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
+}
+
+fn oyacc_patch_stage(patch: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: OYACC_PATCH_STAGE_ID,
+        predecessors: &[
+            COREUTILS_BUILD_STAGE_ID,
+            COREUTILS_SMOKE_STAGE_ID,
+            GNU_PATCH_BUILD_STAGE_ID,
+        ],
+        sources: &[
+            "oyacc-6.6-source",
+            "oyacc-smoke-grammar-source",
+            "oyacc-malformed-grammar-source",
+            "oyacc-empty-config-source",
+            "oyacc-meslibc-patch-source",
+            "oyacc-tcc-patch-source",
+        ],
+        inputs: &["gnu-patch-2.5.9", "coreutils-smoke"],
+        outputs: &["oyacc-configured-source".to_string()],
+        authorizations: vec![authorization(
+            "exec:oyacc-source-patch:patch",
+            patch,
+            GNU_PATCH_BUILD_STAGE_ID,
+            crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
+        )],
+    })
 }
 
 fn tcc_musl_v2_stage_plans(tinycc_root: &Path, v2_root: &Path) -> Vec<StagexStagePlan> {
@@ -973,80 +1063,84 @@ fn tcc_musl_v2_stage_plans(tinycc_root: &Path, v2_root: &Path) -> Vec<StagexStag
     let compiler = v2_root.join("output/bin/tcc-0.9.27-musl-v2");
     let positive = v2_root.join("smoke/variadic-positive");
     vec![
-        mes_stage_plan(
-            TCC_MUSL_V2_BUILD_STAGE_ID,
-            &[
-                TINYCC_FINAL_STAGE_ID,
-                TINYCC_RUNTIME_STAGE_ID,
-                TCC_MUSL_PREP_BUILD_STAGE_ID,
-                MUSL_PASS2_BUILD_STAGE_ID,
-            ],
-            &[
-                "tinycc-0.9.27-source",
-                "tinycc-0.9.27-stagex-patch",
-                "tcc-musl-v2-recipe-source",
-                "tcc-musl-v2-stdarg-runtime-source",
-            ],
-            &[
-                "tinycc-0.9.26",
-                "tinycc-libtcc1",
-                "tcc-musl-prep-libtcc1",
-                "musl-pass2-libc",
-                "musl-pass2-crt1",
-                "musl-pass2-headers",
-            ],
-            &[
-                "tcc-musl-v2-configured-source".to_string(),
-                "tcc-musl-v2".to_string(),
-                "tcc-musl-v2-alias".to_string(),
-                "tcc-musl-v2-libtcc1".to_string(),
-                "tcc-musl-v2-source-tree".to_string(),
-                "tcc-musl-v2-header-tree".to_string(),
-            ],
-            vec![authorization(
-                "exec:tcc-musl-v2-materialization:tinycc26",
-                &tinycc,
-                TINYCC_FINAL_STAGE_ID,
-                crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            TCC_MUSL_V2_SMOKE_STAGE_ID,
-            &[TCC_MUSL_V2_BUILD_STAGE_ID, MUSL_PASS2_BUILD_STAGE_ID],
-            &[],
-            &[
+        tcc_musl_v2_build_stage(&tinycc),
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_V2_SMOKE_STAGE_ID,
+            predecessors: &[TCC_MUSL_V2_BUILD_STAGE_ID, MUSL_PASS2_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &[
                 "tcc-musl-v2",
                 "tcc-musl-v2-libtcc1",
                 "musl-pass2-libc",
                 "musl-pass2-crt1",
                 "musl-pass2-headers",
             ],
-            &[
+            outputs: &[
                 "tcc-musl-v2-positive-object".to_string(),
                 "tcc-musl-v2-positive-binary".to_string(),
                 "tcc-musl-v2-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tcc-musl-v2-smoke:tcc",
                 &compiler,
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TCC_MUSL_V2_EXECUTION_STAGE_ID,
-            &[TCC_MUSL_V2_SMOKE_STAGE_ID],
-            &[],
-            &["tcc-musl-v2-positive-binary"],
-            &["tcc-musl-v2-positive-execution".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_V2_EXECUTION_STAGE_ID,
+            predecessors: &[TCC_MUSL_V2_SMOKE_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-musl-v2-positive-binary"],
+            outputs: &["tcc-musl-v2-positive-execution".to_string()],
+            authorizations: vec![authorization(
                 "exec:tcc-musl-v2-execution:positive",
                 &positive,
                 TCC_MUSL_V2_SMOKE_STAGE_ID,
                 crate::stagex_tcc_musl_v2::POSITIVE_BINARY_BLAKE3,
             )],
-        ),
+        }),
     ]
+}
+
+fn tcc_musl_v2_build_stage(tinycc: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: TCC_MUSL_V2_BUILD_STAGE_ID,
+        predecessors: &[
+            TINYCC_FINAL_STAGE_ID,
+            TINYCC_RUNTIME_STAGE_ID,
+            TCC_MUSL_PREP_BUILD_STAGE_ID,
+            MUSL_PASS2_BUILD_STAGE_ID,
+        ],
+        sources: &[
+            "tinycc-0.9.27-source",
+            "tinycc-0.9.27-stagex-patch",
+            "tcc-musl-v2-recipe-source",
+            "tcc-musl-v2-stdarg-runtime-source",
+        ],
+        inputs: &[
+            "tinycc-0.9.26",
+            "tinycc-libtcc1",
+            "tcc-musl-prep-libtcc1",
+            "musl-pass2-libc",
+            "musl-pass2-crt1",
+            "musl-pass2-headers",
+        ],
+        outputs: &[
+            "tcc-musl-v2-configured-source".to_string(),
+            "tcc-musl-v2".to_string(),
+            "tcc-musl-v2-alias".to_string(),
+            "tcc-musl-v2-libtcc1".to_string(),
+            "tcc-musl-v2-source-tree".to_string(),
+            "tcc-musl-v2-header-tree".to_string(),
+        ],
+        authorizations: vec![authorization(
+            "exec:tcc-musl-v2-materialization:tinycc26",
+            tinycc,
+            TINYCC_FINAL_STAGE_ID,
+            crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
+        )],
+    })
 }
 
 fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &Path) -> Vec<StagexStagePlan> {
@@ -1054,9 +1148,9 @@ fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &
     let v2 = v2_root.join("output/bin/tcc-0.9.27-musl-v2");
     let selfhost = selfhost_root.join("output/bin/tcc-0.9.27-musl-selfhost");
     vec![
-        mes_stage_plan(
-            TCC_SELFHOST_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: TCC_SELFHOST_BUILD_STAGE_ID,
+            predecessors: &[
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 TCC_MUSL_V2_SMOKE_STAGE_ID,
                 TCC_MUSL_V2_EXECUTION_STAGE_ID,
@@ -1065,8 +1159,8 @@ fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &
                 MUSL_PASS2_BUILD_STAGE_ID,
                 MUSL_PASS2_SMOKE_STAGE_ID,
             ],
-            &["tcc-musl-selfhost-recipe-source"],
-            &[
+            sources: &["tcc-musl-selfhost-recipe-source"],
+            inputs: &[
                 "tcc-musl-v2",
                 "tcc-musl-v2-source-tree",
                 "tinycc-0.9.26",
@@ -1074,7 +1168,7 @@ fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &
                 "tinycc-libtcc1",
                 "musl-pass2-libc",
             ],
-            &[
+            outputs: &[
                 "tcc-musl-selfhost".to_string(),
                 "tcc-musl-selfhost-alias".to_string(),
                 "tcc-musl-selfhost-libtcc".to_string(),
@@ -1082,7 +1176,7 @@ fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &
                 "tcc-musl-selfhost-patched-source".to_string(),
                 "tcc-musl-selfhost-object-tree".to_string(),
             ],
-            vec![
+            authorizations: vec![
                 authorization(
                     "exec:tcc-musl-selfhost-build:tcc-v2",
                     &v2,
@@ -1096,95 +1190,63 @@ fn tcc_selfhost_stage_plans(tinycc_root: &Path, v2_root: &Path, selfhost_root: &
                     crate::stagex_tinycc::TINYCC_FINAL_BLAKE3,
                 ),
             ],
-        ),
-        mes_stage_plan(
-            TCC_SELFHOST_SMOKE_STAGE_ID,
-            &[TCC_SELFHOST_BUILD_STAGE_ID],
-            &[],
-            &["tcc-musl-selfhost"],
-            &["tcc-musl-selfhost-smoke-object".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: TCC_SELFHOST_SMOKE_STAGE_ID,
+            predecessors: &[TCC_SELFHOST_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-musl-selfhost"],
+            outputs: &["tcc-musl-selfhost-smoke-object".to_string()],
+            authorizations: vec![authorization(
                 "exec:tcc-musl-selfhost-smoke:tcc",
                 &selfhost,
                 TCC_SELFHOST_BUILD_STAGE_ID,
                 crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
-fn musl_native_stage_plans(tcc_musl_v2_root: &Path, selfhost_root: &Path, native_root: &Path) -> Vec<StagexStagePlan> {
+fn musl_native_stage_plans(
+    tcc_musl_v2_root: &Path,
+    selfhost_root: &Path,
+    native_root: &Path,
+) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
     let predecessor = tcc_musl_v2_root.join("output/bin/tcc-0.9.27-musl-v2");
     let selfhost = selfhost_root.join("output/bin/tcc-0.9.27-musl-selfhost");
     let smoke_binary = native_root.join("smoke/native-musl-smoke");
-    let build_outputs = std::iter::once("musl-native-configured-source".to_string())
-        .chain(
-            crate::stagex_musl_native::EXPECTED_OUTPUTS
-                .iter()
-                .filter(|output| {
-                    output.artifact_id != "musl-native-smoke-binary"
-                        && output.artifact_id != "musl-native-validation-receipt"
-                })
-                .map(|output| output.artifact_id.to_string()),
-        )
-        .collect::<Vec<_>>();
     let smoke_digest = crate::stagex_musl_native::EXPECTED_OUTPUTS
         .iter()
         .find(|output| output.artifact_id == "musl-native-smoke-binary")
-        .expect("native musl smoke output has a fixed identity")
+        .ok_or_else(|| StagexTransitionError::InvalidInput("missing native musl smoke identity".to_string()))?
         .digest_blake3;
-    vec![
-        mes_stage_plan(
-            MUSL_NATIVE_BUILD_STAGE_ID,
-            &[
-                TCC_SELFHOST_BUILD_STAGE_ID,
-                TCC_SELFHOST_SMOKE_STAGE_ID,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                TCC_MUSL_V2_SMOKE_STAGE_ID,
-            ],
-            &["musl-1.1.24-source", "musl-native-recipe-source"],
-            &["tcc-musl-selfhost", "tcc-musl-v2"],
-            &build_outputs,
-            vec![
-                authorization(
-                    "exec:musl-native-build:selfhost",
-                    &selfhost,
-                    TCC_SELFHOST_BUILD_STAGE_ID,
-                    crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
-                ),
-                authorization(
-                    "exec:musl-native-build:predecessor",
-                    &predecessor,
-                    TCC_MUSL_V2_BUILD_STAGE_ID,
-                    crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
-                ),
-            ],
-        ),
-        mes_stage_plan(
-            MUSL_NATIVE_SMOKE_STAGE_ID,
-            &[MUSL_NATIVE_BUILD_STAGE_ID, TCC_SELFHOST_BUILD_STAGE_ID],
-            &[],
-            &[
+    Ok(vec![
+        musl_native_build_stage(&selfhost, &predecessor),
+        mes_stage_plan(StageSpec {
+            id: MUSL_NATIVE_SMOKE_STAGE_ID,
+            predecessors: &[MUSL_NATIVE_BUILD_STAGE_ID, TCC_SELFHOST_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &[
                 "musl-native-libc",
                 "musl-native-crt1",
                 "musl-native-headers",
                 "tcc-musl-selfhost",
             ],
-            &["musl-native-smoke-binary".to_string()],
-            vec![authorization(
+            outputs: &["musl-native-smoke-binary".to_string()],
+            authorizations: vec![authorization(
                 "exec:musl-native-smoke:selfhost",
                 &selfhost,
                 TCC_SELFHOST_BUILD_STAGE_ID,
                 crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            MUSL_NATIVE_EXECUTION_STAGE_ID,
-            &[MUSL_NATIVE_SMOKE_STAGE_ID, TCC_MUSL_V2_BUILD_STAGE_ID],
-            &[],
-            &["musl-native-smoke-binary", "tcc-musl-v2"],
-            &["musl-native-validation-receipt".to_string()],
-            vec![
+        }),
+        mes_stage_plan(StageSpec {
+            id: MUSL_NATIVE_EXECUTION_STAGE_ID,
+            predecessors: &[MUSL_NATIVE_SMOKE_STAGE_ID, TCC_MUSL_V2_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["musl-native-smoke-binary", "tcc-musl-v2"],
+            outputs: &["musl-native-validation-receipt".to_string()],
+            authorizations: vec![
                 authorization(
                     "exec:musl-native-execution:binary",
                     &smoke_binary,
@@ -1198,8 +1260,48 @@ fn musl_native_stage_plans(tcc_musl_v2_root: &Path, selfhost_root: &Path, native
                     crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
                 ),
             ],
-        ),
-    ]
+        }),
+    ])
+}
+
+fn musl_native_build_stage(selfhost: &Path, predecessor: &Path) -> StagexStagePlan {
+    let build_outputs = std::iter::once("musl-native-configured-source".to_string())
+        .chain(
+            crate::stagex_musl_native::EXPECTED_OUTPUTS
+                .iter()
+                .filter(|output| {
+                    output.artifact_id != "musl-native-smoke-binary"
+                        && output.artifact_id != "musl-native-validation-receipt"
+                })
+                .map(|output| output.artifact_id.to_string()),
+        )
+        .collect::<Vec<_>>();
+    mes_stage_plan(StageSpec {
+        id: MUSL_NATIVE_BUILD_STAGE_ID,
+        predecessors: &[
+            TCC_SELFHOST_BUILD_STAGE_ID,
+            TCC_SELFHOST_SMOKE_STAGE_ID,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            TCC_MUSL_V2_SMOKE_STAGE_ID,
+        ],
+        sources: &["musl-1.1.24-source", "musl-native-recipe-source"],
+        inputs: &["tcc-musl-selfhost", "tcc-musl-v2"],
+        outputs: &build_outputs,
+        authorizations: vec![
+            authorization(
+                "exec:musl-native-build:selfhost",
+                selfhost,
+                TCC_SELFHOST_BUILD_STAGE_ID,
+                crate::stagex_tcc_selfhost::COMPILER_BLAKE3,
+            ),
+            authorization(
+                "exec:musl-native-build:predecessor",
+                predecessor,
+                TCC_MUSL_V2_BUILD_STAGE_ID,
+                crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
+            ),
+        ],
+    })
 }
 
 fn m4_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, m4_root: &Path) -> Vec<StagexStagePlan> {
@@ -1213,36 +1315,46 @@ fn m4_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, m4_root: &Pa
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), crate::stagex_m4::M4_EXPECTED_OUTPUTS.len() - 1);
     vec![
-        mes_stage_plan(
-            M4_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: M4_BUILD_STAGE_ID,
+            predecessors: &[
                 MUSL_NATIVE_BUILD_STAGE_ID,
                 MUSL_NATIVE_SMOKE_STAGE_ID,
                 MUSL_NATIVE_EXECUTION_STAGE_ID,
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 TCC_MUSL_V2_SMOKE_STAGE_ID,
             ],
-            &[
+            sources: &[
                 crate::stagex_m4::M4_SOURCE_ARTIFACT_ID,
                 crate::stagex_m4::M4_RECIPE_ARTIFACT_ID,
             ],
-            &[
+            inputs: &[
                 "tcc-musl-v2",
                 "musl-native-libc",
                 "musl-native-crt1",
                 "musl-native-headers",
             ],
-            &["m4-configured-source".to_string(), "m4-1.4.7".to_string()],
-            vec![authorization(
+            outputs: &["m4-configured-source".to_string(), "m4-1.4.7".to_string()],
+            authorizations: vec![authorization(
                 "exec:m4-materialization:tcc-musl-v2",
                 &compiler,
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
             )],
-        ),
-        mes_stage_plan(M4_SMOKE_STAGE_ID, &[M4_BUILD_STAGE_ID], &[], &["m4-1.4.7"], &smoke_outputs, vec![
-            authorization("exec:m4-smoke:m4", &m4, M4_BUILD_STAGE_ID, crate::stagex_m4::M4_FINAL_BLAKE3),
-        ]),
+        }),
+        mes_stage_plan(StageSpec {
+            id: M4_SMOKE_STAGE_ID,
+            predecessors: &[M4_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["m4-1.4.7"],
+            outputs: &smoke_outputs,
+            authorizations: vec![authorization(
+                "exec:m4-smoke:m4",
+                &m4,
+                M4_BUILD_STAGE_ID,
+                crate::stagex_m4::M4_FINAL_BLAKE3,
+            )],
+        }),
     ]
 }
 
@@ -1265,45 +1377,14 @@ fn diffutils_stage_plans(
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), DIFFUTILS_SMOKE_OUTPUT_COUNT);
     vec![
-        mes_stage_plan(
-            DIFFUTILS_BUILD_STAGE_ID,
-            &[
-                M4_SMOKE_STAGE_ID,
-                MUSL_NATIVE_BUILD_STAGE_ID,
-                MUSL_NATIVE_SMOKE_STAGE_ID,
-                MUSL_NATIVE_EXECUTION_STAGE_ID,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                TCC_MUSL_V2_SMOKE_STAGE_ID,
-            ],
-            &[
-                crate::stagex_diffutils::DIFFUTILS_SOURCE_ARTIFACT_ID,
-                crate::stagex_diffutils::DIFFUTILS_RECIPE_ARTIFACT_ID,
-            ],
-            &[
-                "tcc-musl-v2",
-                "musl-native-libc",
-                "musl-native-crt1",
-                "musl-native-headers",
-            ],
-            &[
-                "diffutils-configured-source".to_string(),
-                "diffutils-diff-2.7".to_string(),
-                "diffutils-cmp-2.7".to_string(),
-            ],
-            vec![authorization(
-                "exec:diffutils-materialization:tcc-musl-v2",
-                &compiler,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            DIFFUTILS_SMOKE_STAGE_ID,
-            &[DIFFUTILS_BUILD_STAGE_ID],
-            &[],
-            &["diffutils-diff-2.7", "diffutils-cmp-2.7"],
-            &smoke_outputs,
-            vec![
+        diffutils_build_stage(&compiler),
+        mes_stage_plan(StageSpec {
+            id: DIFFUTILS_SMOKE_STAGE_ID,
+            predecessors: &[DIFFUTILS_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["diffutils-diff-2.7", "diffutils-cmp-2.7"],
+            outputs: &smoke_outputs,
+            authorizations: vec![
                 authorization(
                     "exec:diffutils-smoke:diff",
                     &diff,
@@ -1317,8 +1398,43 @@ fn diffutils_stage_plans(
                     crate::stagex_diffutils::DIFFUTILS_CMP_BLAKE3,
                 ),
             ],
-        ),
+        }),
     ]
+}
+
+fn diffutils_build_stage(compiler: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: DIFFUTILS_BUILD_STAGE_ID,
+        predecessors: &[
+            M4_SMOKE_STAGE_ID,
+            MUSL_NATIVE_BUILD_STAGE_ID,
+            MUSL_NATIVE_SMOKE_STAGE_ID,
+            MUSL_NATIVE_EXECUTION_STAGE_ID,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            TCC_MUSL_V2_SMOKE_STAGE_ID,
+        ],
+        sources: &[
+            crate::stagex_diffutils::DIFFUTILS_SOURCE_ARTIFACT_ID,
+            crate::stagex_diffutils::DIFFUTILS_RECIPE_ARTIFACT_ID,
+        ],
+        inputs: &[
+            "tcc-musl-v2",
+            "musl-native-libc",
+            "musl-native-crt1",
+            "musl-native-headers",
+        ],
+        outputs: &[
+            "diffutils-configured-source".to_string(),
+            "diffutils-diff-2.7".to_string(),
+            "diffutils-cmp-2.7".to_string(),
+        ],
+        authorizations: vec![authorization(
+            "exec:diffutils-materialization:tcc-musl-v2",
+            compiler,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
+        )],
+    })
 }
 
 fn grep_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, grep_root: &Path) -> Vec<StagexStagePlan> {
@@ -1334,9 +1450,9 @@ fn grep_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, grep_root:
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), GREP_SMOKE_OUTPUT_COUNT);
     vec![
-        mes_stage_plan(
-            GREP_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: GREP_BUILD_STAGE_ID,
+            predecessors: &[
                 DIFFUTILS_SMOKE_STAGE_ID,
                 MUSL_NATIVE_BUILD_STAGE_ID,
                 MUSL_NATIVE_SMOKE_STAGE_ID,
@@ -1344,34 +1460,44 @@ fn grep_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, grep_root:
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 TCC_MUSL_V2_SMOKE_STAGE_ID,
             ],
-            &[
+            sources: &[
                 crate::stagex_grep::GREP_SOURCE_ARTIFACT_ID,
                 crate::stagex_grep::GREP_RECIPE_ARTIFACT_ID,
                 crate::stagex_grep::GREP_RUNNER_SOURCE_ARTIFACT_ID,
             ],
-            &[
+            inputs: &[
                 "tcc-musl-v2",
                 "musl-native-libc",
                 "musl-native-crt1",
                 "musl-native-headers",
             ],
-            &[
+            outputs: &[
                 "grep-configured-source".to_string(),
                 "grep-2.4-runner".to_string(),
                 "egrep-2.4-runner".to_string(),
                 "fgrep-2.4-runner".to_string(),
                 "grep-2.4-bridge-script".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:grep-materialization:tcc-musl-v2",
                 &compiler,
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
             )],
-        ),
-        mes_stage_plan(GREP_SMOKE_STAGE_ID, &[GREP_BUILD_STAGE_ID], &[], &["grep-2.4-runner"], &smoke_outputs, vec![
-            authorization("exec:grep-smoke:grep", &grep, GREP_BUILD_STAGE_ID, crate::stagex_grep::GREP_RUNNER_BLAKE3),
-        ]),
+        }),
+        mes_stage_plan(StageSpec {
+            id: GREP_SMOKE_STAGE_ID,
+            predecessors: &[GREP_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["grep-2.4-runner"],
+            outputs: &smoke_outputs,
+            authorizations: vec![authorization(
+                "exec:grep-smoke:grep",
+                &grep,
+                GREP_BUILD_STAGE_ID,
+                crate::stagex_grep::GREP_RUNNER_BLAKE3,
+            )],
+        }),
     ]
 }
 
@@ -1388,9 +1514,9 @@ fn gawk_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, gawk_root:
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), GAWK_SMOKE_OUTPUT_COUNT);
     vec![
-        mes_stage_plan(
-            GAWK_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: GAWK_BUILD_STAGE_ID,
+            predecessors: &[
                 GREP_SMOKE_STAGE_ID,
                 MUSL_NATIVE_BUILD_STAGE_ID,
                 MUSL_NATIVE_SMOKE_STAGE_ID,
@@ -1398,31 +1524,41 @@ fn gawk_stage_plans(tcc_musl_v2_root: &Path, musl_native_root: &Path, gawk_root:
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 TCC_MUSL_V2_SMOKE_STAGE_ID,
             ],
-            &[
+            sources: &[
                 crate::stagex_gawk::GAWK_SOURCE_ARTIFACT_ID,
                 crate::stagex_gawk::GAWK_RECIPE_ARTIFACT_ID,
             ],
-            &[
+            inputs: &[
                 "tcc-musl-v2",
                 "musl-native-libc",
                 "musl-native-crt1",
                 "musl-native-headers",
             ],
-            &[
+            outputs: &[
                 "gawk-configured-source".to_string(),
                 "gawk-3.0.4".to_string(),
                 "awk-3.0.4-alias".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:gawk-materialization:tcc-musl-v2",
                 &compiler,
                 TCC_MUSL_V2_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
             )],
-        ),
-        mes_stage_plan(GAWK_SMOKE_STAGE_ID, &[GAWK_BUILD_STAGE_ID], &[], &["gawk-3.0.4"], &smoke_outputs, vec![
-            authorization("exec:gawk-smoke:gawk", &gawk, GAWK_BUILD_STAGE_ID, crate::stagex_gawk::GAWK_BINARY_BLAKE3),
-        ]),
+        }),
+        mes_stage_plan(StageSpec {
+            id: GAWK_SMOKE_STAGE_ID,
+            predecessors: &[GAWK_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["gawk-3.0.4"],
+            outputs: &smoke_outputs,
+            authorizations: vec![authorization(
+                "exec:gawk-smoke:gawk",
+                &gawk,
+                GAWK_BUILD_STAGE_ID,
+                crate::stagex_gawk::GAWK_BINARY_BLAKE3,
+            )],
+        }),
     ]
 }
 
@@ -1446,47 +1582,14 @@ fn bison_stage_plans(
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), BISON_SMOKE_OUTPUT_COUNT);
     vec![
-        mes_stage_plan(
-            BISON_BUILD_STAGE_ID,
-            &[
-                GAWK_SMOKE_STAGE_ID,
-                M4_BUILD_STAGE_ID,
-                M4_SMOKE_STAGE_ID,
-                MUSL_NATIVE_BUILD_STAGE_ID,
-                MUSL_NATIVE_SMOKE_STAGE_ID,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                TCC_MUSL_V2_SMOKE_STAGE_ID,
-            ],
-            &[
-                crate::stagex_bison::BISON_SOURCE_ARTIFACT_ID,
-                crate::stagex_bison::BISON_RECIPE_ARTIFACT_ID,
-            ],
-            &[
-                "tcc-musl-v2",
-                "musl-native-libc",
-                "musl-native-crt1",
-                "musl-native-headers",
-                "m4-1.4.7",
-            ],
-            &[
-                "bison-configured-source".to_string(),
-                "bison-2.3".to_string(),
-                "bison-2.3-runtime-data".to_string(),
-            ],
-            vec![authorization(
-                "exec:bison-materialization:tcc-musl-v2",
-                &compiler,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            BISON_SMOKE_STAGE_ID,
-            &[BISON_BUILD_STAGE_ID, M4_BUILD_STAGE_ID],
-            &[],
-            &["bison-2.3", "bison-2.3-runtime-data", "m4-1.4.7"],
-            &smoke_outputs,
-            vec![
+        bison_build_stage(&compiler),
+        mes_stage_plan(StageSpec {
+            id: BISON_SMOKE_STAGE_ID,
+            predecessors: &[BISON_BUILD_STAGE_ID, M4_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["bison-2.3", "bison-2.3-runtime-data", "m4-1.4.7"],
+            outputs: &smoke_outputs,
+            authorizations: vec![
                 authorization(
                     "exec:bison-smoke:bison",
                     &bison,
@@ -1495,8 +1598,45 @@ fn bison_stage_plans(
                 ),
                 authorization("exec:bison-smoke:m4", &m4, M4_BUILD_STAGE_ID, crate::stagex_m4::M4_FINAL_BLAKE3),
             ],
-        ),
+        }),
     ]
+}
+
+fn bison_build_stage(compiler: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: BISON_BUILD_STAGE_ID,
+        predecessors: &[
+            GAWK_SMOKE_STAGE_ID,
+            M4_BUILD_STAGE_ID,
+            M4_SMOKE_STAGE_ID,
+            MUSL_NATIVE_BUILD_STAGE_ID,
+            MUSL_NATIVE_SMOKE_STAGE_ID,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            TCC_MUSL_V2_SMOKE_STAGE_ID,
+        ],
+        sources: &[
+            crate::stagex_bison::BISON_SOURCE_ARTIFACT_ID,
+            crate::stagex_bison::BISON_RECIPE_ARTIFACT_ID,
+        ],
+        inputs: &[
+            "tcc-musl-v2",
+            "musl-native-libc",
+            "musl-native-crt1",
+            "musl-native-headers",
+            "m4-1.4.7",
+        ],
+        outputs: &[
+            "bison-configured-source".to_string(),
+            "bison-2.3".to_string(),
+            "bison-2.3-runtime-data".to_string(),
+        ],
+        authorizations: vec![authorization(
+            "exec:bison-materialization:tcc-musl-v2",
+            compiler,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
+        )],
+    })
 }
 
 fn flex_stage_plans(
@@ -1521,49 +1661,14 @@ fn flex_stage_plans(
     assert!(musl_native_root.join("output/lib/libc.a").is_absolute());
     assert_eq!(smoke_outputs.len(), FLEX_SMOKE_OUTPUT_COUNT);
     vec![
-        mes_stage_plan(
-            FLEX_BUILD_STAGE_ID,
-            &[
-                BISON_SMOKE_STAGE_ID,
-                M4_BUILD_STAGE_ID,
-                M4_SMOKE_STAGE_ID,
-                MUSL_NATIVE_BUILD_STAGE_ID,
-                MUSL_NATIVE_SMOKE_STAGE_ID,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                TCC_MUSL_V2_SMOKE_STAGE_ID,
-            ],
-            &[
-                crate::stagex_flex::FLEX_SOURCE_ARTIFACT_ID,
-                crate::stagex_flex::FLEX_RECIPE_ARTIFACT_ID,
-            ],
-            &[
-                "tcc-musl-v2",
-                "musl-native-libc",
-                "musl-native-crt1",
-                "musl-native-headers",
-                "m4-1.4.7",
-            ],
-            &[
-                "flex-configured-source".to_string(),
-                "flex-2.6.4".to_string(),
-                "flex-libfl".to_string(),
-                "flex-cxx-header".to_string(),
-                "flex-libfl-consumer".to_string(),
-            ],
-            vec![authorization(
-                "exec:flex-materialization:tcc-musl-v2",
-                &compiler,
-                TCC_MUSL_V2_BUILD_STAGE_ID,
-                crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            FLEX_SMOKE_STAGE_ID,
-            &[FLEX_BUILD_STAGE_ID, M4_BUILD_STAGE_ID],
-            &[],
-            &["flex-2.6.4", "flex-libfl", "flex-libfl-consumer", "m4-1.4.7"],
-            &smoke_outputs,
-            vec![
+        flex_build_stage(&compiler),
+        mes_stage_plan(StageSpec {
+            id: FLEX_SMOKE_STAGE_ID,
+            predecessors: &[FLEX_BUILD_STAGE_ID, M4_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["flex-2.6.4", "flex-libfl", "flex-libfl-consumer", "m4-1.4.7"],
+            outputs: &smoke_outputs,
+            authorizations: vec![
                 authorization(
                     "exec:flex-smoke:flex",
                     &flex,
@@ -1578,8 +1683,47 @@ fn flex_stage_plans(
                 ),
                 authorization("exec:flex-smoke:m4", &m4, M4_BUILD_STAGE_ID, crate::stagex_m4::M4_FINAL_BLAKE3),
             ],
-        ),
+        }),
     ]
+}
+
+fn flex_build_stage(compiler: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: FLEX_BUILD_STAGE_ID,
+        predecessors: &[
+            BISON_SMOKE_STAGE_ID,
+            M4_BUILD_STAGE_ID,
+            M4_SMOKE_STAGE_ID,
+            MUSL_NATIVE_BUILD_STAGE_ID,
+            MUSL_NATIVE_SMOKE_STAGE_ID,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            TCC_MUSL_V2_SMOKE_STAGE_ID,
+        ],
+        sources: &[
+            crate::stagex_flex::FLEX_SOURCE_ARTIFACT_ID,
+            crate::stagex_flex::FLEX_RECIPE_ARTIFACT_ID,
+        ],
+        inputs: &[
+            "tcc-musl-v2",
+            "musl-native-libc",
+            "musl-native-crt1",
+            "musl-native-headers",
+            "m4-1.4.7",
+        ],
+        outputs: &[
+            "flex-configured-source".to_string(),
+            "flex-2.6.4".to_string(),
+            "flex-libfl".to_string(),
+            "flex-cxx-header".to_string(),
+            "flex-libfl-consumer".to_string(),
+        ],
+        authorizations: vec![authorization(
+            "exec:flex-materialization:tcc-musl-v2",
+            compiler,
+            TCC_MUSL_V2_BUILD_STAGE_ID,
+            crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
+        )],
+    })
 }
 
 fn musl_pass2_stage_plans(tcc_musl_root: &Path) -> Vec<StagexStagePlan> {
@@ -1590,12 +1734,12 @@ fn musl_pass2_stage_plans(tcc_musl_root: &Path) -> Vec<StagexStagePlan> {
         .chain(std::iter::once("musl-1.1.24-source"))
         .collect::<Vec<_>>();
     vec![
-        mes_stage_plan(
-            MUSL_PASS2_BUILD_STAGE_ID,
-            &[TCC_MUSL_BUILD_STAGE_ID, TCC_MUSL_SMOKE_STAGE_ID, MUSL_BUILD_STAGE_ID],
-            &source_artifact_ids,
-            &["tcc-musl", "tcc-musl-libtcc1", "musl-libc", "musl-crt1", "musl-headers"],
-            &[
+        mes_stage_plan(StageSpec {
+            id: MUSL_PASS2_BUILD_STAGE_ID,
+            predecessors: &[TCC_MUSL_BUILD_STAGE_ID, TCC_MUSL_SMOKE_STAGE_ID, MUSL_BUILD_STAGE_ID],
+            sources: &source_artifact_ids,
+            inputs: &["tcc-musl", "tcc-musl-libtcc1", "musl-libc", "musl-crt1", "musl-headers"],
+            outputs: &[
                 "musl-pass2-configured-source".to_string(),
                 "musl-pass2-libc".to_string(),
                 "musl-pass2-crt1".to_string(),
@@ -1611,34 +1755,34 @@ fn musl_pass2_stage_plans(tcc_musl_root: &Path) -> Vec<StagexStagePlan> {
                 "musl-pass2-libdl".to_string(),
                 "musl-pass2-headers".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:musl-pass2-materialization:tcc-musl",
                 &compiler,
                 TCC_MUSL_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl::TCC_MUSL_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            MUSL_PASS2_SMOKE_STAGE_ID,
-            &[MUSL_PASS2_BUILD_STAGE_ID, TCC_MUSL_BUILD_STAGE_ID],
-            &[],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: MUSL_PASS2_SMOKE_STAGE_ID,
+            predecessors: &[MUSL_PASS2_BUILD_STAGE_ID, TCC_MUSL_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &[
                 "musl-pass2-libc",
                 "musl-pass2-crt1",
                 "musl-pass2-headers",
                 "tcc-musl-libtcc1",
             ],
-            &[
+            outputs: &[
                 "musl-pass2-smoke-binary".to_string(),
                 "musl-pass2-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:musl-pass2-smoke:tcc-musl",
                 &compiler,
                 TCC_MUSL_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl::TCC_MUSL_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -1646,15 +1790,15 @@ fn tcc_musl_stage_plans(prep_root: &Path, tcc_musl_root: &Path) -> Vec<StagexSta
     let prep = prep_root.join("output/bin/tcc-musl-prep");
     let compiler = tcc_musl_root.join("output/bin/tcc-0.9.27-musl");
     vec![
-        mes_stage_plan(
-            TCC_MUSL_BUILD_STAGE_ID,
-            &[TCC_MUSL_PREP_BUILD_STAGE_ID, MUSL_BUILD_STAGE_ID, MUSL_SMOKE_STAGE_ID],
-            &[
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_BUILD_STAGE_ID,
+            predecessors: &[TCC_MUSL_PREP_BUILD_STAGE_ID, MUSL_BUILD_STAGE_ID, MUSL_SMOKE_STAGE_ID],
+            sources: &[
                 "tinycc-0.9.27-source",
                 "tinycc-0.9.27-stagex-patch",
                 "tcc-musl-recipe-source",
             ],
-            &[
+            inputs: &[
                 "tcc-musl-prep",
                 "tcc-musl-prep-libc",
                 "tcc-musl-prep-crt1",
@@ -1663,36 +1807,36 @@ fn tcc_musl_stage_plans(prep_root: &Path, tcc_musl_root: &Path) -> Vec<StagexSta
                 "musl-crt1",
                 "musl-headers",
             ],
-            &[
+            outputs: &[
                 "tcc-musl-configured-source".to_string(),
                 "tcc-musl".to_string(),
                 "tcc-musl-alias".to_string(),
                 "tcc-musl-libtcc1".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tcc-musl-materialization:tcc-musl-prep",
                 &prep,
                 TCC_MUSL_PREP_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TCC_MUSL_SMOKE_STAGE_ID,
-            &[TCC_MUSL_BUILD_STAGE_ID, MUSL_BUILD_STAGE_ID],
-            &[],
-            &["tcc-musl", "tcc-musl-libtcc1", "musl-libc", "musl-crt1"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_SMOKE_STAGE_ID,
+            predecessors: &[TCC_MUSL_BUILD_STAGE_ID, MUSL_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-musl", "tcc-musl-libtcc1", "musl-libc", "musl-crt1"],
+            outputs: &[
                 "tcc-musl-positive-object".to_string(),
                 "tcc-musl-positive-binary".to_string(),
                 "tcc-musl-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tcc-musl-smoke:tcc",
                 &compiler,
                 TCC_MUSL_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl::TCC_MUSL_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -1712,38 +1856,38 @@ fn musl_stage_plans(prep_root: &Path) -> Vec<StagexStagePlan> {
         }))
         .collect::<Vec<_>>();
     vec![
-        mes_stage_plan(
-            MUSL_BUILD_STAGE_ID,
-            &[TCC_MUSL_PREP_BUILD_STAGE_ID, TCC_MUSL_PREP_SMOKE_STAGE_ID],
-            &source_artifacts,
-            &[
+        mes_stage_plan(StageSpec {
+            id: MUSL_BUILD_STAGE_ID,
+            predecessors: &[TCC_MUSL_PREP_BUILD_STAGE_ID, TCC_MUSL_PREP_SMOKE_STAGE_ID],
+            sources: &source_artifacts,
+            inputs: &[
                 "tcc-musl-prep",
                 "tcc-musl-prep-libc",
                 "tcc-musl-prep-crt1",
                 "tcc-musl-prep-libtcc1",
                 "tcc-musl-prep-headers",
             ],
-            &build_outputs,
-            vec![authorization(
+            outputs: &build_outputs,
+            authorizations: vec![authorization(
                 "exec:musl-materialization:tcc-musl-prep",
                 &compiler,
                 TCC_MUSL_PREP_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            MUSL_SMOKE_STAGE_ID,
-            &[MUSL_BUILD_STAGE_ID, TCC_MUSL_PREP_BUILD_STAGE_ID],
-            &[],
-            &["musl-libc", "musl-crt1", "musl-headers", "tcc-musl-prep-libtcc1"],
-            &["musl-smoke-binary".to_string(), "musl-negative-observation".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: MUSL_SMOKE_STAGE_ID,
+            predecessors: &[MUSL_BUILD_STAGE_ID, TCC_MUSL_PREP_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["musl-libc", "musl-crt1", "musl-headers", "tcc-musl-prep-libtcc1"],
+            outputs: &["musl-smoke-binary".to_string(), "musl-negative-observation".to_string()],
+            authorizations: vec![authorization(
                 "exec:musl-smoke:tcc-musl-prep",
                 &compiler,
                 TCC_MUSL_PREP_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -1751,28 +1895,28 @@ fn tcc_musl_prep_stage_plans(tinycc27_root: &Path, prep_root: &Path) -> Vec<Stag
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     let prep = prep_root.join("output/bin/tcc-musl-prep");
     vec![
-        mes_stage_plan(
-            TCC_MUSL_PREP_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_PREP_BUILD_STAGE_ID,
+            predecessors: &[
                 BASH_BUILD_STAGE_ID,
                 BASH_SMOKE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[
+            sources: &[
                 "tinycc-0.9.27-source",
                 "tinycc-0.9.27-stagex-patch",
                 "tcc-musl-prep-recipe-source",
             ],
-            &[
+            inputs: &[
                 "bash-smoke-output",
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
             ],
-            &[
+            outputs: &[
                 "tcc-musl-prep-configured-source".to_string(),
                 "tcc-musl-prep".to_string(),
                 "tcc-musl-prep-alias".to_string(),
@@ -1781,29 +1925,29 @@ fn tcc_musl_prep_stage_plans(tinycc27_root: &Path, prep_root: &Path) -> Vec<Stag
                 "tcc-musl-prep-libtcc1".to_string(),
                 "tcc-musl-prep-headers".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tcc-musl-prep-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TCC_MUSL_PREP_SMOKE_STAGE_ID,
-            &[TCC_MUSL_PREP_BUILD_STAGE_ID],
-            &[],
-            &["tcc-musl-prep", "tcc-musl-prep-headers"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TCC_MUSL_PREP_SMOKE_STAGE_ID,
+            predecessors: &[TCC_MUSL_PREP_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["tcc-musl-prep", "tcc-musl-prep-headers"],
+            outputs: &[
                 "tcc-musl-prep-positive-object".to_string(),
                 "tcc-musl-prep-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tcc-musl-prep-smoke:tcc",
                 &prep,
                 TCC_MUSL_PREP_BUILD_STAGE_ID,
                 crate::stagex_tcc_musl_prep::TCC_MUSL_PREP_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -1815,9 +1959,9 @@ fn bash_stage_plans(tinycc27_root: &Path, bash_root: &Path) -> Vec<StagexStagePl
         .map(|(artifact_id, _)| artifact_id)
         .collect::<Vec<_>>();
     vec![
-        mes_stage_plan(
-            BASH_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: BASH_BUILD_STAGE_ID,
+            predecessors: &[
                 OYACC_BUILD_STAGE_ID,
                 OYACC_SMOKE_STAGE_ID,
                 COREUTILS_SMOKE_STAGE_ID,
@@ -1825,8 +1969,8 @@ fn bash_stage_plans(tinycc27_root: &Path, bash_root: &Path) -> Vec<StagexStagePl
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &source_artifacts,
-            &[
+            sources: &source_artifacts,
+            inputs: &[
                 "oyacc-smoke-output",
                 "coreutils-smoke",
                 "tinycc-0.9.27",
@@ -1834,31 +1978,31 @@ fn bash_stage_plans(tinycc27_root: &Path, bash_root: &Path) -> Vec<StagexStagePl
                 "tinycc-crt1",
                 "tinycc-libtcc1",
             ],
-            &[
+            outputs: &[
                 "bash-configured-source".to_string(),
                 "bash-2.05b".to_string(),
                 "sh-2.05b".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:bash-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            BASH_SMOKE_STAGE_ID,
-            &[BASH_BUILD_STAGE_ID],
-            &[],
-            &["bash-2.05b"],
-            &["bash-smoke-output".to_string(), "bash-negative-observation".to_string()],
-            vec![authorization(
+        }),
+        mes_stage_plan(StageSpec {
+            id: BASH_SMOKE_STAGE_ID,
+            predecessors: &[BASH_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["bash-2.05b"],
+            outputs: &["bash-smoke-output".to_string(), "bash-negative-observation".to_string()],
+            authorizations: vec![authorization(
                 "exec:bash-smoke:bash",
                 &bash,
                 BASH_BUILD_STAGE_ID,
                 crate::stagex_bash::BASH_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -1871,6 +2015,64 @@ fn coreutils_stage_plans(tinycc27_root: &Path, patch_root: &Path, coreutils_root
         .filter(|output| output.artifact_id != "coreutils-smoke")
         .map(|output| output.artifact_id.to_string())
         .collect::<Vec<_>>();
+    vec![
+        coreutils_patch_stage(&patch),
+        mes_stage_plan(StageSpec {
+            id: COREUTILS_BUILD_STAGE_ID,
+            predecessors: &[
+                COREUTILS_PATCH_STAGE_ID,
+                TINYCC27_BUILD_STAGE_ID,
+                TINYCC27_RUNTIME_STAGE_ID,
+                TINYCC_RUNTIME_STAGE_ID,
+            ],
+            sources: &[],
+            inputs: &[
+                "coreutils-configured-source",
+                "tinycc-0.9.27",
+                "tinycc27-libc",
+                "tinycc-crt1",
+                "tinycc-libtcc1",
+            ],
+            outputs: &build_outputs,
+            authorizations: vec![authorization(
+                "exec:coreutils-materialization:tinycc27",
+                &tinycc27,
+                TINYCC27_BUILD_STAGE_ID,
+                crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
+            )],
+        }),
+        coreutils_smoke_stage(&binary_root),
+    ]
+}
+
+fn coreutils_patch_stage(patch: &Path) -> StagexStagePlan {
+    mes_stage_plan(StageSpec {
+        id: COREUTILS_PATCH_STAGE_ID,
+        predecessors: &[BZIP2_BUILD_STAGE_ID, BZIP2_SMOKE_STAGE_ID, GNU_PATCH_BUILD_STAGE_ID],
+        sources: &[
+            "coreutils-5.0-source",
+            "coreutils-5.0-config-header-source",
+            "coreutils-modechange-patch-source",
+            "coreutils-mbstate-patch-source",
+            "coreutils-ls-strcmp-patch-source",
+            "coreutils-touch-getdate-patch-source",
+            "coreutils-tac-uint64-patch-source",
+            "coreutils-expr-strcmp-patch-source",
+            "coreutils-sort-locale-patch-source",
+            "coreutils-hash-tcc-patch-source",
+        ],
+        inputs: &["gnu-patch-2.5.9", "bzip2-smoke"],
+        outputs: &["coreutils-configured-source".to_string()],
+        authorizations: vec![authorization(
+            "exec:coreutils-source-patch:patch",
+            patch,
+            GNU_PATCH_BUILD_STAGE_ID,
+            crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
+        )],
+    })
+}
+
+fn coreutils_smoke_stage(binary_root: &Path) -> StagexStagePlan {
     let smoke_authorizations = coreutils_smoke_executables()
         .into_iter()
         .map(|(name, digest)| {
@@ -1882,73 +2084,23 @@ fn coreutils_stage_plans(tinycc27_root: &Path, patch_root: &Path, coreutils_root
             )
         })
         .collect::<Vec<_>>();
-    vec![
-        mes_stage_plan(
-            COREUTILS_PATCH_STAGE_ID,
-            &[BZIP2_BUILD_STAGE_ID, BZIP2_SMOKE_STAGE_ID, GNU_PATCH_BUILD_STAGE_ID],
-            &[
-                "coreutils-5.0-source",
-                "coreutils-5.0-config-header-source",
-                "coreutils-modechange-patch-source",
-                "coreutils-mbstate-patch-source",
-                "coreutils-ls-strcmp-patch-source",
-                "coreutils-touch-getdate-patch-source",
-                "coreutils-tac-uint64-patch-source",
-                "coreutils-expr-strcmp-patch-source",
-                "coreutils-sort-locale-patch-source",
-                "coreutils-hash-tcc-patch-source",
-            ],
-            &["gnu-patch-2.5.9", "bzip2-smoke"],
-            &["coreutils-configured-source".to_string()],
-            vec![authorization(
-                "exec:coreutils-source-patch:patch",
-                &patch,
-                GNU_PATCH_BUILD_STAGE_ID,
-                crate::stagex_gnu_patch::GNU_PATCH_FINAL_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            COREUTILS_BUILD_STAGE_ID,
-            &[
-                COREUTILS_PATCH_STAGE_ID,
-                TINYCC27_BUILD_STAGE_ID,
-                TINYCC27_RUNTIME_STAGE_ID,
-                TINYCC_RUNTIME_STAGE_ID,
-            ],
-            &[],
-            &[
-                "coreutils-configured-source",
-                "tinycc-0.9.27",
-                "tinycc27-libc",
-                "tinycc-crt1",
-                "tinycc-libtcc1",
-            ],
-            &build_outputs,
-            vec![authorization(
-                "exec:coreutils-materialization:tinycc27",
-                &tinycc27,
-                TINYCC27_BUILD_STAGE_ID,
-                crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
-            )],
-        ),
-        mes_stage_plan(
-            COREUTILS_SMOKE_STAGE_ID,
-            &[COREUTILS_BUILD_STAGE_ID],
-            &[],
-            &[
-                "coreutils-mkdir",
-                "coreutils-echo",
-                "coreutils-cp",
-                "coreutils-cat",
-                "coreutils-test",
-            ],
-            &[
-                "coreutils-smoke".to_string(),
-                "coreutils-negative-observation".to_string(),
-            ],
-            smoke_authorizations,
-        ),
-    ]
+    mes_stage_plan(StageSpec {
+        id: COREUTILS_SMOKE_STAGE_ID,
+        predecessors: &[COREUTILS_BUILD_STAGE_ID],
+        sources: &[],
+        inputs: &[
+            "coreutils-mkdir",
+            "coreutils-echo",
+            "coreutils-cp",
+            "coreutils-cat",
+            "coreutils-test",
+        ],
+        outputs: &[
+            "coreutils-smoke".to_string(),
+            "coreutils-negative-observation".to_string(),
+        ],
+        authorizations: smoke_authorizations,
+    })
 }
 
 fn coreutils_smoke_executables() -> [(&'static str, &'static str); 5] {
@@ -1965,47 +2117,47 @@ fn sed_stage_plans(tinycc27_root: &Path, sed_root: &Path) -> Vec<StagexStagePlan
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     let sed = sed_root.join("output/bin/sed");
     vec![
-        mes_stage_plan(
-            SED_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: SED_BUILD_STAGE_ID,
+            predecessors: &[
                 TAR_SMOKE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[crate::stagex_sed::SED_SOURCE_ARTIFACT_ID],
-            &[
+            sources: &[crate::stagex_sed::SED_SOURCE_ARTIFACT_ID],
+            inputs: &[
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
                 "tar-smoke",
             ],
-            &["sed-4.0.9".to_string()],
-            vec![authorization(
+            outputs: &["sed-4.0.9".to_string()],
+            authorizations: vec![authorization(
                 "exec:sed-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            SED_SMOKE_STAGE_ID,
-            &[SED_BUILD_STAGE_ID],
-            &[],
-            &["sed-4.0.9"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: SED_SMOKE_STAGE_ID,
+            predecessors: &[SED_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["sed-4.0.9"],
+            outputs: &[
                 "sed-smoke".to_string(),
                 "sed-version-observation".to_string(),
                 "sed-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:sed-smoke:sed",
                 &sed,
                 SED_BUILD_STAGE_ID,
                 crate::stagex_sed::SED_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
@@ -2013,103 +2165,96 @@ fn tar_stage_plans(tinycc27_root: &Path, tar_root: &Path) -> Vec<StagexStagePlan
     let tinycc27 = tinycc27_root.join("output/bin/tcc");
     let tar = tar_root.join("output/bin/tar");
     vec![
-        mes_stage_plan(
-            TAR_BUILD_STAGE_ID,
-            &[
+        mes_stage_plan(StageSpec {
+            id: TAR_BUILD_STAGE_ID,
+            predecessors: &[
                 GZIP_SMOKE_STAGE_ID,
                 TINYCC27_BUILD_STAGE_ID,
                 TINYCC27_RUNTIME_STAGE_ID,
                 TINYCC_RUNTIME_STAGE_ID,
             ],
-            &[
+            sources: &[
                 crate::stagex_tar::TAR_SOURCE_ARTIFACT_ID,
                 crate::stagex_tar::TAR_GETDATE_SOURCE_ARTIFACT_ID,
             ],
-            &[
+            inputs: &[
                 "tinycc-0.9.27",
                 "tinycc27-libc",
                 "tinycc-crt1",
                 "tinycc-libtcc1",
                 "gzip-smoke",
             ],
-            &["tar-1.12".to_string()],
-            vec![authorization(
+            outputs: &["tar-1.12".to_string()],
+            authorizations: vec![authorization(
                 "exec:tar-materialization:tinycc27",
                 &tinycc27,
                 TINYCC27_BUILD_STAGE_ID,
                 crate::stagex_tinycc27::TINYCC27_FINAL_BLAKE3,
             )],
-        ),
-        mes_stage_plan(
-            TAR_SMOKE_STAGE_ID,
-            &[TAR_BUILD_STAGE_ID],
-            &[],
-            &["tar-1.12"],
-            &[
+        }),
+        mes_stage_plan(StageSpec {
+            id: TAR_SMOKE_STAGE_ID,
+            predecessors: &[TAR_BUILD_STAGE_ID],
+            sources: &[],
+            inputs: &["tar-1.12"],
+            outputs: &[
                 "tar-smoke".to_string(),
                 "tar-version-observation".to_string(),
                 "tar-negative-observation".to_string(),
             ],
-            vec![authorization(
+            authorizations: vec![authorization(
                 "exec:tar-smoke:tar",
                 &tar,
                 TAR_BUILD_STAGE_ID,
                 crate::stagex_tar::TAR_FINAL_BLAKE3,
             )],
-        ),
+        }),
     ]
 }
 
-fn mes_runtime_stage_plans(stage0_root: &Path, mes_root: &Path) -> Vec<StagexStagePlan> {
+fn mes_runtime_stage_plans(stage0_root: &Path, mes_root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
     let runtime_outputs = crate::stagex_mes_lib::MES_RUNTIME_EXPECTED_OUTPUTS
         .iter()
         .filter(|expected| expected.artifact_id != "mes-m2")
         .map(|expected| expected.artifact_id.to_string())
         .collect::<Vec<_>>();
-    vec![
-        mes_stage_plan(
-            MES_NYACC_STAGE_ID,
-            &[MES_M2_STAGE_ID],
-            &["nyacc-1.00.2-source"],
-            &["mes-m2"],
-            &["nyacc-generated-tables".to_string()],
-            vec![mes_m2_authorization(MES_NYACC_STAGE_ID, mes_root)],
-        ),
-        mes_stage_plan(
-            MES_RUNTIME_STAGE_ID,
-            &[
+    Ok(vec![
+        mes_stage_plan(StageSpec {
+            id: MES_NYACC_STAGE_ID,
+            predecessors: &[MES_M2_STAGE_ID],
+            sources: &["nyacc-1.00.2-source"],
+            inputs: &["mes-m2"],
+            outputs: &["nyacc-generated-tables".to_string()],
+            authorizations: vec![mes_m2_authorization(MES_NYACC_STAGE_ID, mes_root)],
+        }),
+        mes_stage_plan(StageSpec {
+            id: MES_RUNTIME_STAGE_ID,
+            predecessors: &[
                 MES_NYACC_STAGE_ID,
                 MES_M2_STAGE_ID,
                 "stage0-m1",
                 "stage0-full-blood-elf",
             ],
-            &["mes-0.27.1-source", "nyacc-1.00.2-source"],
-            &["nyacc-generated-tables", "mes-m2", "stage0-m1", "stage0-full-blood-elf"],
-            &runtime_outputs,
-            vec![
+            sources: &["mes-0.27.1-source", "nyacc-1.00.2-source"],
+            inputs: &["nyacc-generated-tables", "mes-m2", "stage0-m1", "stage0-full-blood-elf"],
+            outputs: &runtime_outputs,
+            authorizations: vec![
                 mes_m2_authorization(MES_RUNTIME_STAGE_ID, mes_root),
-                stage0_authorization(MES_RUNTIME_STAGE_ID, stage0_root, "stage0-m1"),
-                stage0_full_authorization(MES_RUNTIME_STAGE_ID, stage0_root, "stage0-full-blood-elf"),
+                stage0_authorization(MES_RUNTIME_STAGE_ID, stage0_root, "stage0-m1")?,
+                stage0_full_authorization(MES_RUNTIME_STAGE_ID, stage0_root, "stage0-full-blood-elf")?,
             ],
-        ),
-    ]
+        }),
+    ])
 }
 
-fn mes_stage_plan(
-    stage_id: &str,
-    predecessors: &[&str],
-    sources: &[&str],
-    inputs: &[&str],
-    outputs: &[String],
-    executable_authorizations: Vec<StagexExecutableAuthorization>,
-) -> StagexStagePlan {
+fn mes_stage_plan(spec: StageSpec<'_>) -> StagexStagePlan {
     StagexStagePlan {
-        id: stage_id.to_string(),
-        immediate_predecessor_stage_ids: predecessors.iter().map(|value| (*value).to_string()).collect(),
-        source_artifact_ids: sources.iter().map(|value| (*value).to_string()).collect(),
-        input_artifact_ids: inputs.iter().map(|value| (*value).to_string()).collect(),
-        output_artifact_ids: outputs.to_vec(),
-        executable_authorizations,
+        id: spec.id.to_string(),
+        immediate_predecessor_stage_ids: spec.predecessors.iter().map(|value| (*value).to_string()).collect(),
+        source_artifact_ids: spec.sources.iter().map(|value| (*value).to_string()).collect(),
+        input_artifact_ids: spec.inputs.iter().map(|value| (*value).to_string()).collect(),
+        output_artifact_ids: spec.outputs.to_vec(),
+        executable_authorizations: spec.authorizations,
         timeout_ms_max: MES_STAGE_TIMEOUT_MS,
         output_bytes_max: MES_OUTPUT_MAX_BYTES,
         parallel_job_count_max: STAGE_JOB_COUNT,
@@ -2216,28 +2361,30 @@ pub(super) fn additional_planned_binutils_predecessor_executables(
 }
 
 pub(super) fn additional_mes_stage0_planned_executables(stage0_root: &Path) -> Vec<PlannedExecutable> {
-    ["stage0-full-mkdir", "stage0-full-cp"]
+    const MES_STAGE0_ARTIFACTS: [&str; 2] = ["stage0-full-mkdir", "stage0-full-cp"];
+    let planned = MES_STAGE0_ARTIFACTS
         .into_iter()
-        .map(|artifact_id| {
+        .filter_map(|artifact_id| {
             let expected = crate::stagex_stage0_full::STAGE0_FULL_EXPECTED_EXECUTABLES
                 .iter()
-                .find(|expected| expected.artifact_id == artifact_id)
-                .expect("Mes Stage0 tool has expected identity");
-            PlannedExecutable {
+                .find(|expected| expected.artifact_id == artifact_id)?;
+            Some(PlannedExecutable {
                 authorization_id: format!("exec:{artifact_id}"),
                 source_stage_id: "stage0-full-extras".to_string(),
                 path: stage0_root.join(expected.relative_path),
                 digest_hex: expected.digest_blake3.to_string(),
-            }
+            })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    assert_eq!(planned.len(), MES_STAGE0_ARTIFACTS.len());
+    planned
 }
 
-fn mes_m2_stage_plans(stage0_root: &Path, mes_root: &Path) -> Vec<StagexStagePlan> {
-    vec![
-        stage0_stage_plan(
-            MES_M2_STAGE_ID,
-            &[
+fn mes_m2_stage_plans(stage0_root: &Path, mes_root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    Ok(vec![
+        stage0_stage_plan(StaticStageSpec {
+            id: MES_M2_STAGE_ID,
+            predecessors: &[
                 "stage0-full-after-smoke",
                 "stage0-kaem",
                 "stage0-m1",
@@ -2246,8 +2393,8 @@ fn mes_m2_stage_plans(stage0_root: &Path, mes_root: &Path) -> Vec<StagexStagePla
                 "stage0-full-blood-elf",
                 "stage0-full-extras",
             ],
-            &["stage0-source-bundle", "mes-0.27.1-source", "nyacc-1.00.2-source"],
-            &[
+            sources: &["stage0-source-bundle", "mes-0.27.1-source", "nyacc-1.00.2-source"],
+            inputs: &[
                 "stage0-kaem",
                 "stage0-m1",
                 "stage0-hex2",
@@ -2256,158 +2403,179 @@ fn mes_m2_stage_plans(stage0_root: &Path, mes_root: &Path) -> Vec<StagexStagePla
                 "stage0-full-mkdir",
                 "stage0-full-cp",
             ],
-            &["mes-m2", "mes"],
-            vec![
-                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-kaem"),
-                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-m1"),
-                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-hex2"),
-                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-m2-planet"),
-                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-blood-elf"),
-                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-mkdir"),
-                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-cp"),
+            outputs: &["mes-m2", "mes"],
+            authorizations: vec![
+                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-kaem")?,
+                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-m1")?,
+                stage0_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-hex2")?,
+                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-m2-planet")?,
+                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-blood-elf")?,
+                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-mkdir")?,
+                stage0_full_authorization(MES_M2_STAGE_ID, stage0_root, "stage0-full-cp")?,
             ],
-        ),
-        stage0_stage_plan(
-            MES_M2_SMOKE_STAGE_ID,
-            &[MES_M2_STAGE_ID],
-            &[],
-            &["mes-m2"],
-            &["mes-m2-smoke-observation"],
-            vec![authorization(
+        }),
+        stage0_stage_plan(StaticStageSpec {
+            id: MES_M2_SMOKE_STAGE_ID,
+            predecessors: &[MES_M2_STAGE_ID],
+            sources: &[],
+            inputs: &["mes-m2"],
+            outputs: &["mes-m2-smoke-observation"],
+            authorizations: vec![authorization(
                 "exec:mes-m2-smoke:mes-m2",
                 &mes_root.join("bin/mes-m2"),
                 MES_M2_STAGE_ID,
                 crate::stagex_mes::MES_M2_BLAKE3,
             )],
-        ),
-    ]
+        }),
+    ])
 }
 
-fn stage0_full_stage_plans(root: &Path) -> Vec<StagexStagePlan> {
-    vec![
-        stage0_stage_plan(
-            "stage0-full-m2-mesoplanet",
-            &[
+fn stage0_full_stage_plans(root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    let mut stages = stage0_full_compiler_stages(root)?;
+    stages.extend(stage0_full_toolchain_stages(root)?);
+    stages.push(stage0_full_extras_stage(root)?);
+    stages.extend(stage0_full_verification_stages(root)?);
+    Ok(stages)
+}
+
+fn stage0_full_compiler_stages(root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    Ok(vec![
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-m2-mesoplanet",
+            predecessors: &[
                 "stage0-kaem",
                 "stage0-m2",
                 "stage0-blood-elf-bootstrap",
                 "stage0-m1",
                 "stage0-hex2",
             ],
-            &["stage0-amd64-answers", "stage0-after-script"],
-            &[
+            sources: &["stage0-amd64-answers", "stage0-after-script"],
+            inputs: &[
                 "stage0-kaem",
                 "stage0-m2",
                 "stage0-blood-elf-bootstrap",
                 "stage0-m1",
                 "stage0-hex2",
             ],
-            &["stage0-full-m2-mesoplanet"],
-            vec![
-                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-kaem"),
-                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-m2"),
-                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-blood-elf-bootstrap"),
-                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-m1"),
-                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-hex2"),
+            outputs: &["stage0-full-m2-mesoplanet"],
+            authorizations: vec![
+                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-kaem")?,
+                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-m2")?,
+                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-blood-elf-bootstrap")?,
+                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-m1")?,
+                stage0_authorization("stage0-full-m2-mesoplanet", root, "stage0-hex2")?,
             ],
-        ),
-        stage0_stage_plan(
-            "stage0-full-blood-elf",
-            &[
+        }),
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-blood-elf",
+            predecessors: &[
                 "stage0-full-m2-mesoplanet",
                 "stage0-m2",
                 "stage0-blood-elf-bootstrap",
                 "stage0-m1",
                 "stage0-hex2",
             ],
-            &[],
-            &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"],
-            &["stage0-full-blood-elf"],
-            vec![
-                stage0_authorization("stage0-full-blood-elf", root, "stage0-m2"),
-                stage0_authorization("stage0-full-blood-elf", root, "stage0-blood-elf-bootstrap"),
-                stage0_authorization("stage0-full-blood-elf", root, "stage0-m1"),
-                stage0_authorization("stage0-full-blood-elf", root, "stage0-hex2"),
+            sources: &[],
+            inputs: &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"],
+            outputs: &["stage0-full-blood-elf"],
+            authorizations: vec![
+                stage0_authorization("stage0-full-blood-elf", root, "stage0-m2")?,
+                stage0_authorization("stage0-full-blood-elf", root, "stage0-blood-elf-bootstrap")?,
+                stage0_authorization("stage0-full-blood-elf", root, "stage0-m1")?,
+                stage0_authorization("stage0-full-blood-elf", root, "stage0-hex2")?,
             ],
-        ),
-        stage0_stage_plan(
-            "stage0-full-get-machine",
-            &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
-            &[],
-            &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
-            &["stage0-full-get-machine"],
-            vec![
-                stage0_authorization("stage0-full-get-machine", root, "stage0-m2"),
-                stage0_full_authorization("stage0-full-get-machine", root, "stage0-full-blood-elf"),
-                stage0_authorization("stage0-full-get-machine", root, "stage0-m1"),
-                stage0_authorization("stage0-full-get-machine", root, "stage0-hex2"),
+        }),
+    ])
+}
+
+fn stage0_full_toolchain_stages(root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    Ok(vec![
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-get-machine",
+            predecessors: &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
+            sources: &[],
+            inputs: &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
+            outputs: &["stage0-full-get-machine"],
+            authorizations: vec![
+                stage0_authorization("stage0-full-get-machine", root, "stage0-m2")?,
+                stage0_full_authorization("stage0-full-get-machine", root, "stage0-full-blood-elf")?,
+                stage0_authorization("stage0-full-get-machine", root, "stage0-m1")?,
+                stage0_authorization("stage0-full-get-machine", root, "stage0-hex2")?,
             ],
-        ),
-        stage0_stage_plan(
-            "stage0-full-m2-planet",
-            &[
+        }),
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-m2-planet",
+            predecessors: &[
                 "stage0-full-get-machine",
                 "stage0-full-blood-elf",
                 "stage0-m2",
                 "stage0-m1",
                 "stage0-hex2",
             ],
-            &[],
-            &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
-            &["stage0-full-m2-planet"],
-            vec![
-                stage0_authorization("stage0-full-m2-planet", root, "stage0-m2"),
-                stage0_full_authorization("stage0-full-m2-planet", root, "stage0-full-blood-elf"),
-                stage0_authorization("stage0-full-m2-planet", root, "stage0-m1"),
-                stage0_authorization("stage0-full-m2-planet", root, "stage0-hex2"),
+            sources: &[],
+            inputs: &["stage0-full-blood-elf", "stage0-m2", "stage0-m1", "stage0-hex2"],
+            outputs: &["stage0-full-m2-planet"],
+            authorizations: vec![
+                stage0_authorization("stage0-full-m2-planet", root, "stage0-m2")?,
+                stage0_full_authorization("stage0-full-m2-planet", root, "stage0-full-blood-elf")?,
+                stage0_authorization("stage0-full-m2-planet", root, "stage0-m1")?,
+                stage0_authorization("stage0-full-m2-planet", root, "stage0-hex2")?,
             ],
-        ),
-        stage0_stage_plan(
-            "stage0-full-extras",
-            &[
-                "stage0-full-m2-planet",
-                "stage0-full-m2-mesoplanet",
-                "stage0-full-blood-elf",
-                "stage0-m1",
-                "stage0-hex2",
-                "stage0-kaem",
-            ],
-            &[],
-            &[
-                "stage0-full-m2-mesoplanet",
-                "stage0-full-m2-planet",
-                "stage0-full-blood-elf",
-                "stage0-m1",
-                "stage0-hex2",
-                "stage0-kaem",
-            ],
-            &[
-                "stage0-full-sha256sum",
-                "stage0-full-match",
-                "stage0-full-mkdir",
-                "stage0-full-untar",
-                "stage0-full-ungz",
-                "stage0-full-unbz2",
-                "stage0-full-unxz",
-                "stage0-full-catm",
-                "stage0-full-cp",
-                "stage0-full-chmod",
-                "stage0-full-rm",
-                "stage0-full-replace",
-                "stage0-full-wrap",
-            ],
-            vec![
-                stage0_authorization("stage0-full-extras", root, "stage0-kaem"),
-                stage0_full_authorization("stage0-full-extras", root, "stage0-full-m2-mesoplanet"),
-                stage0_full_authorization("stage0-full-extras", root, "stage0-full-m2-planet"),
-                stage0_full_authorization("stage0-full-extras", root, "stage0-full-blood-elf"),
-                stage0_authorization("stage0-full-extras", root, "stage0-m1"),
-                stage0_authorization("stage0-full-extras", root, "stage0-hex2"),
-            ],
-        ),
-        stage0_stage_plan(
-            "stage0-full-sha256-verify",
-            &[
+        }),
+    ])
+}
+
+fn stage0_full_extras_stage(root: &Path) -> Result<StagexStagePlan, StagexTransitionError> {
+    Ok(stage0_stage_plan(StaticStageSpec {
+        id: "stage0-full-extras",
+        predecessors: &[
+            "stage0-full-m2-planet",
+            "stage0-full-m2-mesoplanet",
+            "stage0-full-blood-elf",
+            "stage0-m1",
+            "stage0-hex2",
+            "stage0-kaem",
+        ],
+        sources: &[],
+        inputs: &[
+            "stage0-full-m2-mesoplanet",
+            "stage0-full-m2-planet",
+            "stage0-full-blood-elf",
+            "stage0-m1",
+            "stage0-hex2",
+            "stage0-kaem",
+        ],
+        outputs: &[
+            "stage0-full-sha256sum",
+            "stage0-full-match",
+            "stage0-full-mkdir",
+            "stage0-full-untar",
+            "stage0-full-ungz",
+            "stage0-full-unbz2",
+            "stage0-full-unxz",
+            "stage0-full-catm",
+            "stage0-full-cp",
+            "stage0-full-chmod",
+            "stage0-full-rm",
+            "stage0-full-replace",
+            "stage0-full-wrap",
+        ],
+        authorizations: vec![
+            stage0_authorization("stage0-full-extras", root, "stage0-kaem")?,
+            stage0_full_authorization("stage0-full-extras", root, "stage0-full-m2-mesoplanet")?,
+            stage0_full_authorization("stage0-full-extras", root, "stage0-full-m2-planet")?,
+            stage0_full_authorization("stage0-full-extras", root, "stage0-full-blood-elf")?,
+            stage0_authorization("stage0-full-extras", root, "stage0-m1")?,
+            stage0_authorization("stage0-full-extras", root, "stage0-hex2")?,
+        ],
+    }))
+}
+
+fn stage0_full_verification_stages(root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    Ok(vec![
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-sha256-verify",
+            predecessors: &[
                 "stage0-full-extras",
                 "stage0-full-m2-mesoplanet",
                 "stage0-full-m2-planet",
@@ -2417,8 +2585,8 @@ fn stage0_full_stage_plans(root: &Path) -> Vec<StagexStagePlan> {
                 "stage0-hex2",
                 "stage0-kaem",
             ],
-            &[],
-            &[
+            sources: &[],
+            inputs: &[
                 "stage0-full-sha256sum",
                 "stage0-full-blood-elf",
                 "stage0-full-catm",
@@ -2439,44 +2607,109 @@ fn stage0_full_stage_plans(root: &Path) -> Vec<StagexStagePlan> {
                 "stage0-full-unxz",
                 "stage0-full-untar",
             ],
-            &["stage0-full-sha256-verification"],
-            vec![stage0_full_authorization(
+            outputs: &["stage0-full-sha256-verification"],
+            authorizations: vec![stage0_full_authorization(
                 "stage0-full-sha256-verify",
                 root,
                 "stage0-full-sha256sum",
-            )],
-        ),
-        stage0_stage_plan(
-            "stage0-full-after-smoke",
-            &["stage0-full-sha256-verify", "stage0-kaem"],
-            &[],
-            &["stage0-full-sha256-verification", "stage0-kaem"],
-            &["stage0-full-after-observation"],
-            vec![stage0_authorization("stage0-full-after-smoke", root, "stage0-kaem")],
-        ),
-    ]
+            )?],
+        }),
+        stage0_stage_plan(StaticStageSpec {
+            id: "stage0-full-after-smoke",
+            predecessors: &["stage0-full-sha256-verify", "stage0-kaem"],
+            sources: &[],
+            inputs: &["stage0-full-sha256-verification", "stage0-kaem"],
+            outputs: &["stage0-full-after-observation"],
+            authorizations: vec![stage0_authorization("stage0-full-after-smoke", root, "stage0-kaem")?],
+        }),
+    ])
 }
 
-fn stage0_full_authorization(stage_id: &str, root: &Path, artifact_id: &str) -> StagexExecutableAuthorization {
+fn stage0_full_authorization(
+    stage_id: &str,
+    root: &Path,
+    artifact_id: &str,
+) -> Result<StagexExecutableAuthorization, StagexTransitionError> {
     let expected = crate::stagex_stage0_full::STAGE0_FULL_EXPECTED_EXECUTABLES
         .iter()
         .find(|expected| expected.artifact_id == artifact_id)
-        .expect("full Stage0 plan artifact has expected executable identity");
+        .ok_or_else(|| {
+            StagexTransitionError::InvalidInput(format!("missing full Stage0 executable identity for {artifact_id}"))
+        })?;
     let source_stage_id = match artifact_id {
         "stage0-full-m2-mesoplanet" => "stage0-full-m2-mesoplanet",
         "stage0-full-m2-planet" => "stage0-full-m2-planet",
         "stage0-full-blood-elf" => "stage0-full-blood-elf",
         _ => "stage0-full-extras",
     };
-    authorization(
+    Ok(authorization(
         &format!("exec:{stage_id}:{artifact_id}"),
         &root.join(expected.relative_path),
         source_stage_id,
         expected.digest_blake3,
-    )
+    ))
 }
 
-fn stage0_mini_stage_plans(root: &Path) -> Vec<StagexStagePlan> {
+fn stage0_mini_stage_plans(transition_root: &Path, root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
+    Ok(vec![
+        stage0_hex1_stage(transition_root, root)?,
+        stage0_stage("stage0-hex2-bootstrap", &["stage0-hex1"], root)?,
+        stage0_stage("stage0-catm", &["stage0-hex2-bootstrap"], root)?,
+        stage0_stage("stage0-m0", &["stage0-catm", "stage0-hex2-bootstrap"], root)?,
+        stage0_stage("stage0-cc-amd64", &["stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"], root)?,
+        stage0_stage("stage0-m2", &["stage0-cc-amd64", "stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"], root)?,
+        stage0_stage(
+            "stage0-blood-elf-bootstrap",
+            &["stage0-m2", "stage0-catm", "stage0-m0", "stage0-hex2-bootstrap"],
+            root,
+        )?,
+        stage0_stage(
+            "stage0-m1-bootstrap",
+            &[
+                "stage0-m2",
+                "stage0-blood-elf-bootstrap",
+                "stage0-m0",
+                "stage0-catm",
+                "stage0-hex2-bootstrap",
+            ],
+            root,
+        )?,
+        stage0_stage(
+            "stage0-hex2-intermediate",
+            &[
+                "stage0-m2",
+                "stage0-blood-elf-bootstrap",
+                "stage0-m1-bootstrap",
+                "stage0-catm",
+                "stage0-hex2-bootstrap",
+            ],
+            root,
+        )?,
+        stage0_stage(
+            "stage0-m1",
+            &[
+                "stage0-m2",
+                "stage0-blood-elf-bootstrap",
+                "stage0-m1-bootstrap",
+                "stage0-hex2-intermediate",
+            ],
+            root,
+        )?,
+        stage0_stage(
+            "stage0-hex2",
+            &[
+                "stage0-m2",
+                "stage0-blood-elf-bootstrap",
+                "stage0-m1",
+                "stage0-hex2-intermediate",
+            ],
+            root,
+        )?,
+        stage0_stage("stage0-kaem", &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"], root)?,
+    ])
+}
+
+fn stage0_hex1_stage(transition_root: &Path, root: &Path) -> Result<StagexStagePlan, StagexTransitionError> {
     let source_artifacts = [
         "stage0-source-bundle",
         "stage0-posix-amd64-source",
@@ -2487,217 +2720,70 @@ fn stage0_mini_stage_plans(root: &Path) -> Vec<StagexStagePlan> {
         "mescc-tools-extra-source",
         "m2-mesoplanet-source",
     ];
-    vec![
-        stage0_stage_plan(
-            "stage0-hex1",
-            &[KAEM_MATERIALIZATION_STAGE_ID, HEX0_REPRODUCTION_STAGE_ID],
-            &source_artifacts,
-            &["kaem-0", "hex0-reproduced"],
-            &["stage0-hex0-copy", "stage0-hex1"],
-            vec![
-                authorization(
-                    "exec:stage0-hex1:kaem-0",
-                    &root.parent().expect("Stage0 root has parent").join("kaem-0"),
-                    KAEM_MATERIALIZATION_STAGE_ID,
-                    KAEM_OUTPUT_BLAKE3,
-                ),
-                stage0_authorization("stage0-hex1", root, "stage0-hex0-copy"),
-            ],
-        ),
-        stage0_stage("stage0-hex2-bootstrap", &["stage0-hex1"], &["stage0-hex1"], &["stage0-hex2-bootstrap"], root, &[
-            "stage0-hex1",
-        ]),
-        stage0_stage("stage0-catm", &["stage0-hex2-bootstrap"], &["stage0-hex2-bootstrap"], &["stage0-catm"], root, &[
-            "stage0-hex2-bootstrap",
-        ]),
-        stage0_stage(
-            "stage0-m0",
-            &["stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-m0"],
-            root,
-            &["stage0-catm", "stage0-hex2-bootstrap"],
-        ),
-        stage0_stage(
-            "stage0-cc-amd64",
-            &["stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-cc-amd64"],
-            root,
-            &["stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-        ),
-        stage0_stage(
-            "stage0-m2",
-            &["stage0-cc-amd64", "stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-cc-amd64", "stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-            &["stage0-m2"],
-            root,
-            &["stage0-cc-amd64", "stage0-m0", "stage0-catm", "stage0-hex2-bootstrap"],
-        ),
-        stage0_stage(
-            "stage0-blood-elf-bootstrap",
-            &["stage0-m2", "stage0-catm", "stage0-m0", "stage0-hex2-bootstrap"],
-            &["stage0-m2", "stage0-catm", "stage0-m0", "stage0-hex2-bootstrap"],
-            &["stage0-blood-elf-bootstrap"],
-            root,
-            &["stage0-m2", "stage0-catm", "stage0-m0", "stage0-hex2-bootstrap"],
-        ),
-        stage0_stage(
-            "stage0-m1-bootstrap",
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m0",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m0",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-            &["stage0-m1-bootstrap"],
-            root,
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m0",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-        ),
-        stage0_stage(
-            "stage0-hex2-intermediate",
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-            &["stage0-hex2-intermediate"],
-            root,
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-catm",
-                "stage0-hex2-bootstrap",
-            ],
-        ),
-        stage0_stage(
-            "stage0-m1",
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-hex2-intermediate",
-            ],
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-hex2-intermediate",
-            ],
-            &["stage0-m1"],
-            root,
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1-bootstrap",
-                "stage0-hex2-intermediate",
-            ],
-        ),
-        stage0_stage(
-            "stage0-hex2",
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1",
-                "stage0-hex2-intermediate",
-            ],
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1",
-                "stage0-hex2-intermediate",
-            ],
-            &["stage0-hex2"],
-            root,
-            &[
-                "stage0-m2",
-                "stage0-blood-elf-bootstrap",
-                "stage0-m1",
-                "stage0-hex2-intermediate",
-            ],
-        ),
-        stage0_stage(
-            "stage0-kaem",
-            &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"],
-            &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"],
-            &["stage0-kaem"],
-            root,
-            &["stage0-m2", "stage0-blood-elf-bootstrap", "stage0-m1", "stage0-hex2"],
-        ),
-    ]
+    Ok(stage0_stage_plan(StaticStageSpec {
+        id: "stage0-hex1",
+        predecessors: &[KAEM_MATERIALIZATION_STAGE_ID, HEX0_REPRODUCTION_STAGE_ID],
+        sources: &source_artifacts,
+        inputs: &["kaem-0", "hex0-reproduced"],
+        outputs: &["stage0-hex0-copy", "stage0-hex1"],
+        authorizations: vec![
+            authorization(
+                "exec:stage0-hex1:kaem-0",
+                &transition_root.join("kaem-0"),
+                KAEM_MATERIALIZATION_STAGE_ID,
+                KAEM_OUTPUT_BLAKE3,
+            ),
+            stage0_authorization("stage0-hex1", root, "stage0-hex0-copy")?,
+        ],
+    }))
 }
 
-fn stage0_stage(
-    stage_id: &str,
-    predecessors: &[&str],
-    inputs: &[&str],
-    outputs: &[&str],
-    root: &Path,
-    executable_artifact_ids: &[&str],
-) -> StagexStagePlan {
-    let authorizations = executable_artifact_ids
+fn stage0_stage(stage_id: &str, dependencies: &[&str], root: &Path) -> Result<StagexStagePlan, StagexTransitionError> {
+    let authorizations = dependencies
         .iter()
         .map(|artifact_id| stage0_authorization(stage_id, root, artifact_id))
-        .collect();
-    stage0_stage_plan(stage_id, predecessors, &[], inputs, outputs, authorizations)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(stage0_stage_plan(StaticStageSpec {
+        id: stage_id,
+        predecessors: dependencies,
+        sources: &[],
+        inputs: dependencies,
+        outputs: &[stage_id],
+        authorizations,
+    }))
 }
 
-fn stage0_stage_plan(
-    stage_id: &str,
-    predecessors: &[&str],
-    sources: &[&str],
-    inputs: &[&str],
-    outputs: &[&str],
-    executable_authorizations: Vec<StagexExecutableAuthorization>,
-) -> StagexStagePlan {
+fn stage0_stage_plan(spec: StaticStageSpec<'_>) -> StagexStagePlan {
     StagexStagePlan {
-        id: stage_id.to_string(),
-        immediate_predecessor_stage_ids: predecessors.iter().map(|value| (*value).to_string()).collect(),
-        source_artifact_ids: sources.iter().map(|value| (*value).to_string()).collect(),
-        input_artifact_ids: inputs.iter().map(|value| (*value).to_string()).collect(),
-        output_artifact_ids: outputs.iter().map(|value| (*value).to_string()).collect(),
-        executable_authorizations,
+        id: spec.id.to_string(),
+        immediate_predecessor_stage_ids: spec.predecessors.iter().map(|value| (*value).to_string()).collect(),
+        source_artifact_ids: spec.sources.iter().map(|value| (*value).to_string()).collect(),
+        input_artifact_ids: spec.inputs.iter().map(|value| (*value).to_string()).collect(),
+        output_artifact_ids: spec.outputs.iter().map(|value| (*value).to_string()).collect(),
+        executable_authorizations: spec.authorizations,
         timeout_ms_max: STAGE0_STAGE_TIMEOUT_MS,
         output_bytes_max: GENERATED_EXECUTABLE_MAX_BYTES,
         parallel_job_count_max: STAGE_JOB_COUNT,
     }
 }
 
-fn stage0_authorization(stage_id: &str, root: &Path, artifact_id: &str) -> StagexExecutableAuthorization {
+fn stage0_authorization(
+    stage_id: &str,
+    root: &Path,
+    artifact_id: &str,
+) -> Result<StagexExecutableAuthorization, StagexTransitionError> {
     let expected = crate::stagex_stage0::STAGE0_EXPECTED_EXECUTABLES
         .iter()
         .find(|expected| expected.artifact_id == artifact_id)
-        .expect("Stage0 plan artifact has expected executable identity");
-    authorization(
+        .ok_or_else(|| {
+            StagexTransitionError::InvalidInput(format!("missing Stage0 executable identity for {artifact_id}"))
+        })?;
+    Ok(authorization(
         &format!("exec:{stage_id}:{artifact_id}"),
         &root.join(expected.relative_path),
         expected.source_stage_id,
         expected.digest_blake3,
-    )
+    ))
 }
 
 pub(super) fn promotion_stage_ids(plan: &StagexMaterializationPlan) -> Vec<String> {
@@ -2712,7 +2798,7 @@ pub(super) fn promotion_stage_ids(plan: &StagexMaterializationPlan) -> Vec<Strin
     source_stage_ids.into_iter().collect()
 }
 
-fn binutils_stage_plans(transition_root: &Path) -> Vec<StagexStagePlan> {
+fn binutils_stage_plans(transition_root: &Path) -> Result<Vec<StagexStagePlan>, StagexTransitionError> {
     let paths = BinutilsStagePaths::from_transition_root(transition_root);
     let source_artifacts = crate::stagex_binutils::source_artifact_digests()
         .into_iter()
@@ -2741,14 +2827,14 @@ fn binutils_stage_plans(transition_root: &Path) -> Vec<StagexStagePlan> {
     let smoke_outputs = vec!["binutils-runtime-smoke".to_string()];
     assert!(transition_root.is_absolute());
     assert_eq!(install_outputs.len(), crate::stagex_binutils::BINUTILS_REQUIRED_TOOLS.len() + 1);
-    vec![
+    Ok(vec![
         binutils_canonicalizer_stage(&paths, &source_artifacts, &canonicalizer_outputs),
-        binutils_helper_stage(&paths, &source_artifacts, &canonicalizer_outputs, &helper_outputs),
+        binutils_helper_stage(&paths, &source_artifacts, &canonicalizer_outputs, &helper_outputs)?,
         binutils_generator_stage(&paths, &source_artifacts, &helper_outputs, &generator_outputs),
         binutils_component_stage(&paths, &source_artifacts, &generator_outputs, &component_outputs),
         binutils_install_stage(&paths, &component_outputs, &install_outputs),
-        binutils_install_smoke_stage(&paths, &install_outputs, &smoke_outputs),
-    ]
+        binutils_install_smoke_stage(&paths, &install_outputs, &smoke_outputs)?,
+    ])
 }
 
 fn binutils_canonicalizer_stage(
@@ -2756,28 +2842,28 @@ fn binutils_canonicalizer_stage(
     source_artifacts: &[&str],
     canonicalizer_outputs: &[String],
 ) -> StagexStagePlan {
-    let stage = mes_stage_plan(
-        BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
-        &[
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
+        predecessors: &[
             TCC_MUSL_V2_BUILD_STAGE_ID,
             TCC_MUSL_V2_SMOKE_STAGE_ID,
             MUSL_NATIVE_BUILD_STAGE_ID,
         ],
-        source_artifacts,
-        &[
+        sources: source_artifacts,
+        inputs: &[
             "tcc-musl-v2",
             "musl-native-libc",
             "musl-native-crt1",
             "musl-native-headers",
         ],
-        canonicalizer_outputs,
-        vec![authorization(
+        outputs: canonicalizer_outputs,
+        authorizations: vec![authorization(
             "exec:binutils-canonicalizer:tcc-musl-v2",
             &paths.tcc,
             TCC_MUSL_V2_BUILD_STAGE_ID,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
         )],
-    );
+    });
     assert_eq!(stage.id, BINUTILS_CANONICALIZER_BUILD_STAGE_ID);
     assert_eq!(stage.executable_authorizations.len(), 1);
     stage
@@ -2788,7 +2874,7 @@ fn binutils_helper_stage(
     source_artifacts: &[&str],
     canonicalizer_outputs: &[String],
     helper_outputs: &[String],
-) -> StagexStagePlan {
+) -> Result<StagexStagePlan, StagexTransitionError> {
     let mut authorizations = vec![
         authorization(
             "exec:binutils-helper:tcc-musl-v2",
@@ -2804,19 +2890,19 @@ fn binutils_helper_stage(
         ),
     ];
     for tool in ["cat", "chmod", "mkdir", "rm", "wc"] {
-        authorizations.push(binutils_coreutils_authorization(paths, BINUTILS_HELPER_BUILD_STAGE_ID, tool));
+        let digest = binutils_coreutils_digest(tool)?;
+        authorizations.push(binutils_coreutils_authorization(paths, BINUTILS_HELPER_BUILD_STAGE_ID, tool, digest));
     }
-    authorizations.push(binutils_generated_authorization(
-        paths,
-        BINUTILS_HELPER_BUILD_STAGE_ID,
-        BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
-        "elf-canonicalizer",
-        "stagex-elf-local-symbol-canonicalizer",
-        crate::stagex_binutils::ELF_SYMBOL_CANONICALIZER_BLAKE3,
-    ));
-    let stage = mes_stage_plan(
-        BINUTILS_HELPER_BUILD_STAGE_ID,
-        &[
+    authorizations.push(binutils_generated_authorization(paths, BinutilsGeneratedSpec {
+        consumer_stage_id: BINUTILS_HELPER_BUILD_STAGE_ID,
+        source_stage_id: BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
+        label: "elf-canonicalizer",
+        relative_path: "stagex-elf-local-symbol-canonicalizer",
+        digest: crate::stagex_binutils::ELF_SYMBOL_CANONICALIZER_BLAKE3,
+    }));
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_HELPER_BUILD_STAGE_ID,
+        predecessors: &[
             BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
             BASH_FULL_BUILD_STAGE_ID,
             BASH_FULL_SMOKE_STAGE_ID,
@@ -2825,14 +2911,14 @@ fn binutils_helper_stage(
             COREUTILS_BUILD_STAGE_ID,
             COREUTILS_SMOKE_STAGE_ID,
         ],
-        source_artifacts,
-        &binutils_helper_inputs(canonicalizer_outputs),
-        helper_outputs,
+        sources: source_artifacts,
+        inputs: &binutils_helper_inputs(canonicalizer_outputs),
+        outputs: helper_outputs,
         authorizations,
-    );
+    });
     assert_eq!(stage.id, BINUTILS_HELPER_BUILD_STAGE_ID);
     assert!(!stage.executable_authorizations.is_empty());
-    stage
+    Ok(stage)
 }
 
 fn binutils_helper_inputs(canonicalizer_outputs: &[String]) -> Vec<&str> {
@@ -2856,38 +2942,34 @@ fn binutils_helper_executable_authorizations(
     consumer_stage_id: &str,
 ) -> Vec<StagexExecutableAuthorization> {
     let authorizations = vec![
-        binutils_generated_authorization(
-            paths,
+        binutils_generated_authorization(paths, BinutilsGeneratedSpec {
             consumer_stage_id,
-            BINUTILS_HELPER_BUILD_STAGE_ID,
-            "sed-launcher",
-            "stagex-sed-bridge-launcher",
-            crate::stagex_binutils::SED_BRIDGE_LAUNCHER_BLAKE3,
-        ),
-        binutils_generated_authorization(
-            paths,
+            source_stage_id: BINUTILS_HELPER_BUILD_STAGE_ID,
+            label: "sed-launcher",
+            relative_path: "stagex-sed-bridge-launcher",
+            digest: crate::stagex_binutils::SED_BRIDGE_LAUNCHER_BLAKE3,
+        }),
+        binutils_generated_authorization(paths, BinutilsGeneratedSpec {
             consumer_stage_id,
-            BINUTILS_HELPER_BUILD_STAGE_ID,
-            "configure-utility",
-            "stagex-configure-utility",
-            crate::stagex_binutils::CONFIGURE_UTILITY_BLAKE3,
-        ),
-        binutils_generated_authorization(
-            paths,
+            source_stage_id: BINUTILS_HELPER_BUILD_STAGE_ID,
+            label: "configure-utility",
+            relative_path: "stagex-configure-utility",
+            digest: crate::stagex_binutils::CONFIGURE_UTILITY_BLAKE3,
+        }),
+        binutils_generated_authorization(paths, BinutilsGeneratedSpec {
             consumer_stage_id,
-            BINUTILS_HELPER_BUILD_STAGE_ID,
-            "ylwrap-runner",
-            "stagex-ylwrap-sed-runner",
-            crate::stagex_binutils::YLWRAP_SED_RUNNER_BLAKE3,
-        ),
-        binutils_generated_authorization(
-            paths,
+            source_stage_id: BINUTILS_HELPER_BUILD_STAGE_ID,
+            label: "ylwrap-runner",
+            relative_path: "stagex-ylwrap-sed-runner",
+            digest: crate::stagex_binutils::YLWRAP_SED_RUNNER_BLAKE3,
+        }),
+        binutils_generated_authorization(paths, BinutilsGeneratedSpec {
             consumer_stage_id,
-            BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
-            "elf-canonicalizer",
-            "stagex-elf-local-symbol-canonicalizer",
-            crate::stagex_binutils::ELF_SYMBOL_CANONICALIZER_BLAKE3,
-        ),
+            source_stage_id: BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
+            label: "elf-canonicalizer",
+            relative_path: "stagex-elf-local-symbol-canonicalizer",
+            digest: crate::stagex_binutils::ELF_SYMBOL_CANONICALIZER_BLAKE3,
+        }),
     ];
     assert!(!authorizations.is_empty());
     assert!(authorizations.iter().all(|authorization| authorization.id.contains(consumer_stage_id)));
@@ -2924,9 +3006,9 @@ fn binutils_generator_stage(
 ) -> StagexStagePlan {
     let mut authorizations = binutils_component_authorizations(paths, BINUTILS_GENERATOR_BUILD_STAGE_ID);
     authorizations.extend(binutils_helper_executable_authorizations(paths, BINUTILS_GENERATOR_BUILD_STAGE_ID));
-    let stage = mes_stage_plan(
-        BINUTILS_GENERATOR_BUILD_STAGE_ID,
-        &[
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_GENERATOR_BUILD_STAGE_ID,
+        predecessors: &[
             BINUTILS_CANONICALIZER_BUILD_STAGE_ID,
             BINUTILS_HELPER_BUILD_STAGE_ID,
             BASH_FULL_BUILD_STAGE_ID,
@@ -2942,11 +3024,11 @@ fn binutils_generator_stage(
             COREUTILS_BUILD_STAGE_ID,
             COREUTILS_SMOKE_STAGE_ID,
         ],
-        source_artifacts,
-        &binutils_component_inputs(helper_outputs),
-        generator_outputs,
+        sources: source_artifacts,
+        inputs: &binutils_component_inputs(helper_outputs),
+        outputs: generator_outputs,
         authorizations,
-    );
+    });
     assert_eq!(stage.id, BINUTILS_GENERATOR_BUILD_STAGE_ID);
     assert!(!stage.executable_authorizations.is_empty());
     stage
@@ -2959,25 +3041,24 @@ fn binutils_component_stage(
     component_outputs: &[String],
 ) -> StagexStagePlan {
     let mut authorizations = binutils_component_authorizations(paths, BINUTILS_COMPONENT_BUILD_STAGE_ID);
-    authorizations.push(binutils_generated_authorization(
-        paths,
-        BINUTILS_COMPONENT_BUILD_STAGE_ID,
-        BINUTILS_GENERATOR_BUILD_STAGE_ID,
-        "bfd-chew",
-        "source/bfd/doc/chew",
-        crate::stagex_binutils::BINUTILS_BFD_CHEW_BLAKE3,
-    ));
+    authorizations.push(binutils_generated_authorization(paths, BinutilsGeneratedSpec {
+        consumer_stage_id: BINUTILS_COMPONENT_BUILD_STAGE_ID,
+        source_stage_id: BINUTILS_GENERATOR_BUILD_STAGE_ID,
+        label: "bfd-chew",
+        relative_path: "source/bfd/doc/chew",
+        digest: crate::stagex_binutils::BINUTILS_BFD_CHEW_BLAKE3,
+    }));
     authorizations.extend(binutils_helper_executable_authorizations(paths, BINUTILS_COMPONENT_BUILD_STAGE_ID));
     authorizations.extend(binutils_generated_executable_authorizations(paths, BINUTILS_COMPONENT_BUILD_STAGE_ID));
     let generator_inputs = generator_outputs.iter().map(String::as_str).collect::<Vec<_>>();
-    let stage = mes_stage_plan(
-        BINUTILS_COMPONENT_BUILD_STAGE_ID,
-        &[BINUTILS_GENERATOR_BUILD_STAGE_ID],
-        source_artifacts,
-        &generator_inputs,
-        component_outputs,
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_COMPONENT_BUILD_STAGE_ID,
+        predecessors: &[BINUTILS_GENERATOR_BUILD_STAGE_ID],
+        sources: source_artifacts,
+        inputs: &generator_inputs,
+        outputs: component_outputs,
         authorizations,
-    );
+    });
     assert_eq!(stage.id, BINUTILS_COMPONENT_BUILD_STAGE_ID);
     assert!(!stage.executable_authorizations.is_empty());
     stage
@@ -2991,14 +3072,14 @@ fn binutils_install_stage(
     let mut authorizations = binutils_component_authorizations(paths, BINUTILS_INSTALL_STAGE_ID);
     authorizations.extend(binutils_helper_executable_authorizations(paths, BINUTILS_INSTALL_STAGE_ID));
     let component_inputs = component_outputs.iter().map(String::as_str).collect::<Vec<_>>();
-    let stage = mes_stage_plan(
-        BINUTILS_INSTALL_STAGE_ID,
-        &[BINUTILS_COMPONENT_BUILD_STAGE_ID],
-        &[],
-        &component_inputs,
-        install_outputs,
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_INSTALL_STAGE_ID,
+        predecessors: &[BINUTILS_COMPONENT_BUILD_STAGE_ID],
+        sources: &[],
+        inputs: &component_inputs,
+        outputs: install_outputs,
         authorizations,
-    );
+    });
     assert_eq!(stage.id, BINUTILS_INSTALL_STAGE_ID);
     assert!(!stage.executable_authorizations.is_empty());
     stage
@@ -3008,7 +3089,7 @@ fn binutils_install_smoke_stage(
     paths: &BinutilsStagePaths,
     install_outputs: &[String],
     smoke_outputs: &[String],
-) -> StagexStagePlan {
+) -> Result<StagexStagePlan, StagexTransitionError> {
     let install_bin = paths.runtime.join("install-destdir/mantle/stagex/binutils-probe-output/bin");
     let mut authorizations = BINUTILS_INSTALL_SMOKE_EXECUTED_TOOL_NAMES
         .iter()
@@ -3017,35 +3098,36 @@ fn binutils_install_smoke_stage(
                 .iter()
                 .find(|(required, _)| required == tool)
                 .map(|(_, digest)| *digest)
-                .expect("executed binutils smoke tool has a required identity");
-            authorization(
+                .ok_or_else(|| {
+                    StagexTransitionError::InvalidInput(format!("missing binutils smoke tool identity for {tool}"))
+                })?;
+            Ok(authorization(
                 &format!("exec:{BINUTILS_INSTALL_SMOKE_STAGE_ID}:{tool}"),
                 &install_bin.join(tool),
                 BINUTILS_INSTALL_STAGE_ID,
                 digest,
-            )
+            ))
         })
-        .collect::<Vec<_>>();
-    authorizations.push(binutils_generated_authorization(
-        paths,
-        BINUTILS_INSTALL_SMOKE_STAGE_ID,
-        BINUTILS_INSTALL_STAGE_ID,
-        "positive",
-        "binutils-runtime-smoke/positive",
-        crate::stagex_binutils::BINUTILS_POSITIVE_SMOKE_BLAKE3,
-    ));
+        .collect::<Result<Vec<_>, StagexTransitionError>>()?;
+    authorizations.push(binutils_generated_authorization(paths, BinutilsGeneratedSpec {
+        consumer_stage_id: BINUTILS_INSTALL_SMOKE_STAGE_ID,
+        source_stage_id: BINUTILS_INSTALL_STAGE_ID,
+        label: "positive",
+        relative_path: "binutils-runtime-smoke/positive",
+        digest: crate::stagex_binutils::BINUTILS_POSITIVE_SMOKE_BLAKE3,
+    }));
     let install_inputs = install_outputs.iter().map(String::as_str).collect::<Vec<_>>();
-    let stage = mes_stage_plan(
-        BINUTILS_INSTALL_SMOKE_STAGE_ID,
-        &[BINUTILS_INSTALL_STAGE_ID],
-        &[],
-        &install_inputs,
-        smoke_outputs,
+    let stage = mes_stage_plan(StageSpec {
+        id: BINUTILS_INSTALL_SMOKE_STAGE_ID,
+        predecessors: &[BINUTILS_INSTALL_STAGE_ID],
+        sources: &[],
+        inputs: &install_inputs,
+        outputs: smoke_outputs,
         authorizations,
-    );
+    });
     assert_eq!(stage.id, BINUTILS_INSTALL_SMOKE_STAGE_ID);
     assert!(!stage.executable_authorizations.is_empty());
-    stage
+    Ok(stage)
 }
 
 fn binutils_generated_executable_authorizations(
@@ -3055,14 +3137,13 @@ fn binutils_generated_executable_authorizations(
     let authorizations = crate::stagex_binutils::BINUTILS_GENERATED_EXECUTABLES
         .iter()
         .map(|(label, relative, digest)| {
-            binutils_generated_authorization(
-                paths,
+            binutils_generated_authorization(paths, BinutilsGeneratedSpec {
                 consumer_stage_id,
-                BINUTILS_GENERATOR_BUILD_STAGE_ID,
+                source_stage_id: BINUTILS_GENERATOR_BUILD_STAGE_ID,
                 label,
-                relative,
+                relative_path: relative,
                 digest,
-            )
+            })
         })
         .collect::<Vec<_>>();
     assert_eq!(authorizations.len(), crate::stagex_binutils::BINUTILS_GENERATED_EXECUTABLE_COUNT);
@@ -3078,78 +3159,44 @@ pub(super) fn binutils_component_authorizations(
     paths: &BinutilsStagePaths,
     consumer_stage_id: &str,
 ) -> Vec<StagexExecutableAuthorization> {
-    let mut authorizations = vec![
-        authorization(
-            &format!("exec:{consumer_stage_id}:tcc-musl-v2"),
-            &paths.tcc,
+    let tool_specs = [
+        (
+            "tcc-musl-v2",
+            paths.tcc.as_path(),
             TCC_MUSL_V2_BUILD_STAGE_ID,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
         ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:bash-full"),
-            &paths.bash,
+        (
+            "bash-full",
+            paths.bash.as_path(),
             BASH_FULL_BUILD_STAGE_ID,
             crate::stagex_bash_full::BASH_FULL_BINARY_BLAKE3,
         ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:sed"),
-            &paths.sed,
-            SED_BUILD_STAGE_ID,
-            crate::stagex_sed::SED_FINAL_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:grep"),
-            &paths.grep,
-            GREP_BUILD_STAGE_ID,
-            crate::stagex_grep::GREP_RUNNER_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:diff"),
-            &paths.diff,
+        ("sed", paths.sed.as_path(), SED_BUILD_STAGE_ID, crate::stagex_sed::SED_FINAL_BLAKE3),
+        ("grep", paths.grep.as_path(), GREP_BUILD_STAGE_ID, crate::stagex_grep::GREP_RUNNER_BLAKE3),
+        (
+            "diff",
+            paths.diff.as_path(),
             DIFFUTILS_BUILD_STAGE_ID,
             crate::stagex_diffutils::DIFFUTILS_DIFF_BLAKE3,
         ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:cmp"),
-            &paths.cmp,
-            DIFFUTILS_BUILD_STAGE_ID,
-            crate::stagex_diffutils::DIFFUTILS_CMP_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:gawk"),
-            &paths.gawk,
-            GAWK_BUILD_STAGE_ID,
-            crate::stagex_gawk::GAWK_BINARY_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:m4"),
-            &paths.m4,
-            M4_BUILD_STAGE_ID,
-            crate::stagex_m4::M4_FINAL_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:bison"),
-            &paths.bison,
-            BISON_BUILD_STAGE_ID,
-            crate::stagex_bison::BISON_BINARY_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:flex"),
-            &paths.flex,
-            FLEX_BUILD_STAGE_ID,
-            crate::stagex_flex::FLEX_BINARY_BLAKE3,
-        ),
-        authorization(
-            &format!("exec:{consumer_stage_id}:make"),
-            &paths.make,
-            MAKE_BUILD_STAGE_ID,
-            crate::stagex_make::MAKE_FINAL_BLAKE3,
-        ),
+        ("cmp", paths.cmp.as_path(), DIFFUTILS_BUILD_STAGE_ID, crate::stagex_diffutils::DIFFUTILS_CMP_BLAKE3),
+        ("gawk", paths.gawk.as_path(), GAWK_BUILD_STAGE_ID, crate::stagex_gawk::GAWK_BINARY_BLAKE3),
+        ("m4", paths.m4.as_path(), M4_BUILD_STAGE_ID, crate::stagex_m4::M4_FINAL_BLAKE3),
+        ("bison", paths.bison.as_path(), BISON_BUILD_STAGE_ID, crate::stagex_bison::BISON_BINARY_BLAKE3),
+        ("flex", paths.flex.as_path(), FLEX_BUILD_STAGE_ID, crate::stagex_flex::FLEX_BINARY_BLAKE3),
+        ("make", paths.make.as_path(), MAKE_BUILD_STAGE_ID, crate::stagex_make::MAKE_FINAL_BLAKE3),
     ];
+    let mut authorizations = tool_specs
+        .into_iter()
+        .map(|(name, path, stage_id, digest)| {
+            authorization(&format!("exec:{consumer_stage_id}:{name}"), path, stage_id, digest)
+        })
+        .collect::<Vec<_>>();
     authorizations.extend(
         binutils_coreutils_tool_digests()
             .into_iter()
-            .map(|(tool, _)| binutils_coreutils_authorization(paths, consumer_stage_id, tool)),
+            .map(|(tool, digest)| binutils_coreutils_authorization(paths, consumer_stage_id, tool, digest)),
     );
     assert!(!authorizations.is_empty());
     assert!(authorizations.iter().all(|entry| Path::new(&entry.absolute_path).is_absolute()));
@@ -3159,29 +3206,33 @@ pub(super) fn binutils_component_authorizations(
 fn binutils_coreutils_tool_digests() -> Vec<(&'static str, &'static str)> {
     let tools = BINUTILS_EXECUTED_COREUTILS_TOOL_NAMES
         .iter()
-        .map(|tool| {
+        .filter_map(|tool| {
             let expected = crate::stagex_coreutils::COREUTILS_EXPECTED_OUTPUTS
                 .iter()
-                .find(|expected| expected.artifact_id.strip_prefix("coreutils-") == Some(*tool))
-                .expect("executed coreutils tool has a protected identity");
-            (*tool, expected.digest_blake3)
+                .find(|expected| expected.artifact_id.strip_prefix("coreutils-") == Some(*tool))?;
+            Some((*tool, expected.digest_blake3))
         })
         .collect::<Vec<_>>();
     assert_eq!(tools.len(), BINUTILS_EXECUTED_COREUTILS_TOOL_NAMES.len());
-    assert!(tools.iter().all(|(tool, digest)| !tool.is_empty() && !digest.is_empty()));
+    assert!(tools.iter().all(|(tool, _)| !tool.is_empty()));
+    assert!(tools.iter().all(|(_, digest)| !digest.is_empty()));
     tools
+}
+
+fn binutils_coreutils_digest(tool: &str) -> Result<&'static str, StagexTransitionError> {
+    binutils_coreutils_tool_digests()
+        .into_iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, digest)| digest)
+        .ok_or_else(|| StagexTransitionError::InvalidInput(format!("missing binutils coreutils identity for {tool}")))
 }
 
 fn binutils_coreutils_authorization(
     paths: &BinutilsStagePaths,
     consumer_stage_id: &str,
     tool: &str,
+    digest: &str,
 ) -> StagexExecutableAuthorization {
-    let digest = binutils_coreutils_tool_digests()
-        .into_iter()
-        .find(|(name, _)| *name == tool)
-        .map(|(_, digest)| digest)
-        .expect("binutils coreutils tool has a protected identity");
     authorization(
         &format!("exec:{consumer_stage_id}:coreutils-{tool}"),
         &paths.coreutils_bin.join(tool),
@@ -3192,17 +3243,13 @@ fn binutils_coreutils_authorization(
 
 fn binutils_generated_authorization(
     paths: &BinutilsStagePaths,
-    consumer_stage_id: &str,
-    source_stage_id: &str,
-    label: &str,
-    relative_path: &str,
-    digest: &str,
+    spec: BinutilsGeneratedSpec<'_>,
 ) -> StagexExecutableAuthorization {
     authorization(
-        &format!("exec:{consumer_stage_id}:{label}"),
-        &paths.runtime.join(relative_path),
-        source_stage_id,
-        digest,
+        &format!("exec:{}:{}", spec.consumer_stage_id, spec.label),
+        &paths.runtime.join(spec.relative_path),
+        spec.source_stage_id,
+        spec.digest,
     )
 }
 
@@ -3233,9 +3280,9 @@ fn bash_full_stage_plans(
 }
 
 fn bash_full_generator_build_stage(compiler: &Path) -> StagexStagePlan {
-    let stage = mes_stage_plan(
-        BASH_FULL_GENERATOR_BUILD_STAGE_ID,
-        &[
+    let stage = mes_stage_plan(StageSpec {
+        id: BASH_FULL_GENERATOR_BUILD_STAGE_ID,
+        predecessors: &[
             FLEX_SMOKE_STAGE_ID,
             BASH_BUILD_STAGE_ID,
             BASH_SMOKE_STAGE_ID,
@@ -3244,52 +3291,52 @@ fn bash_full_generator_build_stage(compiler: &Path) -> StagexStagePlan {
             TCC_MUSL_V2_BUILD_STAGE_ID,
             TCC_MUSL_V2_SMOKE_STAGE_ID,
         ],
-        &[],
-        &[
+        sources: &[],
+        inputs: &[
             "bash-configured-source",
             "tcc-musl-v2",
             "musl-native-libc",
             "musl-native-headers",
         ],
-        &[crate::stagex_bash_full::BASH_FULL_GENERATOR_ARTIFACT_ID.to_string()],
-        vec![authorization(
+        outputs: &[crate::stagex_bash_full::BASH_FULL_GENERATOR_ARTIFACT_ID.to_string()],
+        authorizations: vec![authorization(
             "exec:bash-full-generator-materialization:tcc-musl-v2",
             compiler,
             TCC_MUSL_V2_BUILD_STAGE_ID,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
         )],
-    );
+    });
     assert_eq!(stage.id, BASH_FULL_GENERATOR_BUILD_STAGE_ID);
     assert_eq!(stage.executable_authorizations.len(), 1);
     stage
 }
 
 fn bash_full_generator_run_stage(generator: &Path) -> StagexStagePlan {
-    let stage = mes_stage_plan(
-        BASH_FULL_GENERATOR_RUN_STAGE_ID,
-        &[BASH_FULL_GENERATOR_BUILD_STAGE_ID, BASH_BUILD_STAGE_ID],
-        &[],
-        &[
+    let stage = mes_stage_plan(StageSpec {
+        id: BASH_FULL_GENERATOR_RUN_STAGE_ID,
+        predecessors: &[BASH_FULL_GENERATOR_BUILD_STAGE_ID, BASH_BUILD_STAGE_ID],
+        sources: &[],
+        inputs: &[
             crate::stagex_bash_full::BASH_FULL_GENERATOR_ARTIFACT_ID,
             "bash-configured-source",
         ],
-        &[crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_ARTIFACT_ID.to_string()],
-        vec![authorization(
+        outputs: &[crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_ARTIFACT_ID.to_string()],
+        authorizations: vec![authorization(
             "exec:bash-full-generator-execution:mkbuiltins",
             generator,
             BASH_FULL_GENERATOR_BUILD_STAGE_ID,
             crate::stagex_bash_full::BASH_FULL_GENERATOR_BLAKE3,
         )],
-    );
+    });
     assert_eq!(stage.id, BASH_FULL_GENERATOR_RUN_STAGE_ID);
     assert_eq!(stage.executable_authorizations.len(), 1);
     stage
 }
 
 fn bash_full_build_stage(compiler: &Path) -> StagexStagePlan {
-    let stage = mes_stage_plan(
-        BASH_FULL_BUILD_STAGE_ID,
-        &[
+    let stage = mes_stage_plan(StageSpec {
+        id: BASH_FULL_BUILD_STAGE_ID,
+        predecessors: &[
             BASH_FULL_GENERATOR_RUN_STAGE_ID,
             BASH_BUILD_STAGE_ID,
             MUSL_NATIVE_BUILD_STAGE_ID,
@@ -3297,8 +3344,8 @@ fn bash_full_build_stage(compiler: &Path) -> StagexStagePlan {
             TCC_MUSL_V2_BUILD_STAGE_ID,
             TCC_MUSL_V2_SMOKE_STAGE_ID,
         ],
-        &[],
-        &[
+        sources: &[],
+        inputs: &[
             crate::stagex_bash_full::BASH_FULL_GENERATED_TREE_ARTIFACT_ID,
             "bash-configured-source",
             "tcc-musl-v2",
@@ -3306,17 +3353,17 @@ fn bash_full_build_stage(compiler: &Path) -> StagexStagePlan {
             "musl-native-headers",
             "musl-native-crt1",
         ],
-        &[
+        outputs: &[
             crate::stagex_bash_full::BASH_FULL_CONFIGURED_SOURCE_ARTIFACT_ID.to_string(),
             "bash-2.05b-full".to_string(),
         ],
-        vec![authorization(
+        authorizations: vec![authorization(
             "exec:bash-full-materialization:tcc-musl-v2",
             compiler,
             TCC_MUSL_V2_BUILD_STAGE_ID,
             crate::stagex_tcc_musl_v2::COMPILER_BLAKE3,
         )],
-    );
+    });
     assert_eq!(stage.id, BASH_FULL_BUILD_STAGE_ID);
     assert_eq!(stage.executable_authorizations.len(), 1);
     stage
@@ -3324,13 +3371,13 @@ fn bash_full_build_stage(compiler: &Path) -> StagexStagePlan {
 
 fn bash_full_smoke_stage(bash: &Path, make: &Path, smoke_outputs: &[String]) -> StagexStagePlan {
     const EXPECTED_AUTHORIZATION_COUNT: usize = 2;
-    let stage = mes_stage_plan(
-        BASH_FULL_SMOKE_STAGE_ID,
-        &[BASH_FULL_BUILD_STAGE_ID, MAKE_BUILD_STAGE_ID, MAKE_SMOKE_STAGE_ID],
-        &[],
-        &["bash-2.05b-full", "make-3.82"],
-        smoke_outputs,
-        vec![
+    let stage = mes_stage_plan(StageSpec {
+        id: BASH_FULL_SMOKE_STAGE_ID,
+        predecessors: &[BASH_FULL_BUILD_STAGE_ID, MAKE_BUILD_STAGE_ID, MAKE_SMOKE_STAGE_ID],
+        sources: &[],
+        inputs: &["bash-2.05b-full", "make-3.82"],
+        outputs: smoke_outputs,
+        authorizations: vec![
             authorization(
                 "exec:bash-full-smoke:bash-full",
                 bash,
@@ -3344,27 +3391,20 @@ fn bash_full_smoke_stage(bash: &Path, make: &Path, smoke_outputs: &[String]) -> 
                 crate::stagex_make::MAKE_FINAL_BLAKE3,
             ),
         ],
-    );
+    });
     assert_eq!(stage.id, BASH_FULL_SMOKE_STAGE_ID);
     assert_eq!(stage.executable_authorizations.len(), EXPECTED_AUTHORIZATION_COUNT);
     stage
 }
 
-fn transition_stage_plan(
-    id: &str,
-    predecessors: &[&str],
-    sources: &[&str],
-    inputs: &[&str],
-    outputs: &[&str],
-    authorization: StagexExecutableAuthorization,
-) -> StagexStagePlan {
+fn transition_stage_plan(spec: StaticStageSpec<'_>) -> StagexStagePlan {
     StagexStagePlan {
-        id: id.to_string(),
-        immediate_predecessor_stage_ids: predecessors.iter().map(|value| (*value).to_string()).collect(),
-        source_artifact_ids: sources.iter().map(|value| (*value).to_string()).collect(),
-        input_artifact_ids: inputs.iter().map(|value| (*value).to_string()).collect(),
-        output_artifact_ids: outputs.iter().map(|value| (*value).to_string()).collect(),
-        executable_authorizations: vec![authorization],
+        id: spec.id.to_string(),
+        immediate_predecessor_stage_ids: spec.predecessors.iter().map(|value| (*value).to_string()).collect(),
+        source_artifact_ids: spec.sources.iter().map(|value| (*value).to_string()).collect(),
+        input_artifact_ids: spec.inputs.iter().map(|value| (*value).to_string()).collect(),
+        output_artifact_ids: spec.outputs.iter().map(|value| (*value).to_string()).collect(),
+        executable_authorizations: spec.authorizations,
         timeout_ms_max: STAGE_TIMEOUT_MS,
         output_bytes_max: GENERATED_EXECUTABLE_MAX_BYTES,
         parallel_job_count_max: STAGE_JOB_COUNT,

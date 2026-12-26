@@ -671,8 +671,9 @@ fn remove_glob_sources(root: &Path) -> Result<(), Error> {
 }
 
 fn should_remove_glob_source(relative: &str) -> bool {
-    let matched = REMOVED_GLOB_PREFIXES.iter().any(|prefix| relative.starts_with(prefix) && relative.ends_with(".c"));
-    let direct_thread = matches!(
+    let is_matched =
+        REMOVED_GLOB_PREFIXES.iter().any(|prefix| relative.starts_with(prefix) && relative.ends_with(".c"));
+    let is_direct_thread = matches!(
         relative,
         "src/thread/pthread_create.c"
             | "src/thread/pthread_join.c"
@@ -682,8 +683,10 @@ fn should_remove_glob_source(relative: &str) -> bool {
             | "src/thread/pthread_setspecific.c"
     );
     assert!(!relative.is_empty());
-    assert!(!direct_thread || relative.ends_with(".c"));
-    matched || direct_thread
+    if is_direct_thread {
+        assert!(relative.ends_with(".c"));
+    }
+    is_matched || is_direct_thread
 }
 
 fn rewrite_native_alltypes(path: &Path) -> Result<(), Error> {
@@ -886,11 +889,11 @@ fn compile_source_closure(
 }
 
 fn compiler_route(relative: &str) -> CompilerRoute {
-    let predecessor_assembly =
+    let is_predecessor_assembly =
         relative.starts_with("src/") && relative.contains("/x86_64/") && relative.ends_with(".s");
-    let predecessor_math = relative.starts_with("src/math/") && relative.ends_with(".c");
-    let predecessor_crt1 = relative == "crt/crt1.c";
-    if predecessor_assembly || predecessor_math || predecessor_crt1 {
+    let is_predecessor_math = relative.starts_with("src/math/") && relative.ends_with(".c");
+    let is_predecessor_crt1 = relative == "crt/crt1.c";
+    if is_predecessor_assembly || is_predecessor_math || is_predecessor_crt1 {
         CompilerRoute::Predecessor
     } else {
         CompilerRoute::SelfHosted
@@ -1265,7 +1268,7 @@ fn validate_nonempty_file(path: &Path, label: &str) -> Result<(), Error> {
 
 fn bounded_tree_paths(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut pending = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(TREE_ENTRY_COUNT_MAX.min(256));
     while let Some(directory) = pending.pop() {
         let mut children = fs::read_dir(&directory)
             .map_err(|error| {
