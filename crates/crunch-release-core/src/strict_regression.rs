@@ -44,12 +44,6 @@ struct StringField<'a> {
     name: &'a str,
 }
 
-struct SchemaRequirement<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
-}
-
 struct GauntletBlockerInput<'a> {
     evidence_class: &'a str,
     message: &'a str,
@@ -149,7 +143,7 @@ pub fn strict_hermeticity_regression_required_axes() -> Vec<String> {
 pub fn canonical_strict_hermeticity_regression_suite_plan(
     mut plan: StrictHermeticityRegressionSuitePlan,
 ) -> Result<StrictHermeticityRegressionSuitePlan, ReleaseEvidenceError> {
-    require_schema(SchemaRequirement {
+    require_schema(crate::ExpectedLiteralField {
         actual: &plan.schema,
         expected: STRICT_HERMETICITY_REGRESSION_SUITE_PLAN_SCHEMA,
         field_name: "strict hermeticity regression plan schema",
@@ -239,7 +233,7 @@ pub fn evaluate_strict_hermeticity_regression_suite(
 pub fn canonical_strict_hermeticity_regression_suite_report(
     mut report: StrictHermeticityRegressionSuiteReport,
 ) -> Result<StrictHermeticityRegressionSuiteReport, ReleaseEvidenceError> {
-    require_schema(SchemaRequirement {
+    require_schema(crate::ExpectedLiteralField {
         actual: &report.schema,
         expected: STRICT_HERMETICITY_REGRESSION_SUITE_REPORT_SCHEMA,
         field_name: "strict hermeticity regression report schema",
@@ -763,7 +757,7 @@ fn validate_non_empty_string(field: StringField<'_>) -> Result<(), ReleaseEviden
     Ok(())
 }
 
-fn require_schema(requirement: SchemaRequirement<'_>) -> Result<(), ReleaseEvidenceError> {
+fn require_schema(requirement: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
     if requirement.actual != requirement.expected {
         return Err(validation_error(format!(
             "{} must be {}, got {}",

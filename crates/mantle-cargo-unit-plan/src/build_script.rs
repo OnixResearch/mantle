@@ -86,7 +86,6 @@ type EffectsById<'a> = BTreeMap<&'a str, &'a ExistingUnitEffect>;
 
 /// Kahn order over unit edges with `(execution_order, unit id)` tie-break, so
 /// ranks are independent of the order effects were supplied in.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; MAX_PLAN_UNITS bounds entries.
 fn topological_ranks<'a>(
     effects: &'a [ExistingUnitEffect],
     by_id: &EffectsById<'a>,
@@ -112,6 +111,9 @@ fn topological_ranks<'a>(
         .collect::<BTreeSet<_>>();
     let mut ranks = BTreeMap::new();
     while let Some((_, id)) = ready.pop_first() {
+        if ranks.len() >= effects.len() {
+            return Err(blocked("unit-plan-limit", id, "unit rank count exceeds effect count"));
+        }
         let rank = u32::try_from(ranks.len()).map_err(|_| blocked("unit-plan-limit", id, "unit rank overflow"))?;
         ranks.insert(id, rank);
         for consumer in consumers.get(id).map(Vec::as_slice).unwrap_or_default() {
@@ -135,7 +137,6 @@ fn topological_ranks<'a>(
 /// their previous shape exactly.
 // r[impl mantle.rust_unit_plan.build_scripts.run_units]
 // r[impl mantle.rust_unit_plan.build_scripts.directive_propagation]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; effect count was checked.
 pub(crate) fn build_script_graph<'a>(
     effects: &'a [ExistingUnitEffect],
     bindings: &BTreeMap<&'a str, &'a UnitBinding>,

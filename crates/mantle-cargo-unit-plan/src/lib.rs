@@ -56,24 +56,13 @@ pub struct ExternBinding {
 
 /// Producer-resolved facts of one build-script execution unit. Native inputs
 /// are whole store roots already resolved from `{{role:<name>}}` markers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildScriptRunBinding {
     /// The package's Cargo `links` key, if any.
     pub links: Option<String>,
     pub native_inputs: Vec<String>,
     pub native_env: BTreeMap<String, String>,
     pub native_path: Vec<String>,
-}
-
-impl Default for BuildScriptRunBinding {
-    fn default() -> Self {
-        Self {
-            links: None,
-            native_inputs: Vec::new(),
-            native_env: BTreeMap::new(),
-            native_path: Vec::new(),
-        }
-    }
 }
 
 /// Side-effect facts not claimed by the pure core: reviewed toolchain and source
@@ -215,7 +204,6 @@ struct UnitPolicy {
     host_paths: &'static str,
 }
 
-#[allow(tigerstyle::ambiguous_params)] // stable code vs subject vs detail: distinct blocker fields
 fn blocked(code: &'static str, subject: &str, detail: &str) -> Vec<Blocker> {
     vec![Blocker::new(code, subject, detail)]
 }
@@ -447,7 +435,6 @@ type UnitInputs<'a> = (Vec<Input>, BTreeSet<&'a str>);
 /// Direct inputs only: declared tool roots, the owning source slice, and the
 /// outputs of direct dependency units. Transitive reachability is carried by
 /// dependency manifests, not by additional unit inputs.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree sets cannot reserve; MAX_INPUTS_PER_UNIT bounds the result.
 fn unit_inputs<'a>(
     effect: &'a ExistingUnitEffect,
     binding: &UnitBinding,
@@ -468,11 +455,13 @@ fn unit_inputs<'a>(
     if effect.execution_kind == "target"
         && let Some(linker) = &context.plan.target_linker
     {
+        let mut linker_roots = Vec::with_capacity(linker.inputs.len().saturating_add(1));
         for path in core::iter::once(&linker.executable).chain(linker.inputs.iter()) {
             let root = validated_store_root(path, StorePrefix(&context.plan.store_prefix))
                 .ok_or_else(|| blocked("unit-plan-host-path", id, path))?;
-            inputs.insert(Input::StorePath { path: root.to_string() });
+            linker_roots.push(root);
         }
+        inputs.extend(linker_roots.into_iter().map(|root| Input::StorePath { path: root.to_string() }));
     }
     let mut deps = BTreeSet::new();
     for dep in &effect.dependency_unit_ids {
@@ -499,7 +488,6 @@ fn unit_inputs<'a>(
     Ok((inputs, deps))
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; extern names are unique direct edges.
 fn unit_externs(binding: &UnitBinding, deps: &BTreeSet<&str>) -> Result<BTreeMap<String, String>, Vec<Blocker>> {
     let mut externs = BTreeMap::new();
     for ext in &binding.externs {
@@ -648,16 +636,21 @@ fn wait_provenance(plan: &PlanBindings) -> BTreeMap<String, String> {
     if table.len() > MAX_PLAN_BYTES {
         return BTreeMap::new();
     }
-    let mut provenance = BTreeMap::new();
-    for (index, chunk) in table.chunks(WAIT_PROVENANCE_CHUNK_BYTES).enumerate() {
-        if provenance.len() >= MAX_WAIT_PROVENANCE_CHUNKS {
-            return BTreeMap::new();
-        }
-        let Ok(text) = core::str::from_utf8(chunk) else {
-            return BTreeMap::new();
-        };
-        provenance.insert(format!("mantle-rust-wait-units-v1.{index:04}"), text.to_string());
+    let chunks = table
+        .chunks(WAIT_PROVENANCE_CHUNK_BYTES)
+        .take(MAX_WAIT_PROVENANCE_CHUNKS.saturating_add(1))
+        .collect::<Vec<_>>();
+    if chunks.len() > MAX_WAIT_PROVENANCE_CHUNKS {
+        return BTreeMap::new();
     }
+    let Ok(texts) = chunks.into_iter().map(core::str::from_utf8).collect::<Result<Vec<_>, _>>() else {
+        return BTreeMap::new();
+    };
+    let provenance = texts
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| (format!("mantle-rust-wait-units-v1.{index:04}"), text.to_string()))
+        .collect::<BTreeMap<_, _>>();
     debug_assert!(provenance.len() <= MAX_WAIT_PROVENANCE_CHUNKS);
     debug_assert!(!provenance.values().any(|chunk| chunk.is_empty() || chunk.len() > WAIT_PROVENANCE_CHUNK_BYTES));
     provenance
@@ -712,7 +705,6 @@ fn check_execution_root(plan: &PlanBindings, root: &str) -> Result<(), Vec<Block
     Ok(())
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree sets cannot reserve; slice and unit counts were checked.
 fn lowering_context<'a>(
     effects: &'a [ExistingUnitEffect],
     plan: &'a PlanBindings,
@@ -823,7 +815,6 @@ fn validate_target_linker(plan: &PlanBindings) -> Result<(), Vec<Blocker>> {
     Ok(())
 }
 
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; the binding count must equal effects.
 fn unit_bindings<'a>(
     effects: &[ExistingUnitEffect],
     plan: &'a PlanBindings,

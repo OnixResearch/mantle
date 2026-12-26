@@ -1,8 +1,3 @@
-#![allow(
-    tigerstyle::explicit_defaults,
-    reason = "closed serde DTOs use explicit additive defaults to preserve the documented v1 wire rollout"
-)]
-
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -311,11 +306,11 @@ pub struct ContentBoundMeasuredEvidenceRowV1 {
     pub size_bytes: u64,
     pub content_identity: ContentBoundDigestV1,
     // Wire compatibility: absent optional fields remain readable during additive rollout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::none_option", skip_serializing_if = "Option::is_none")]
     pub span: Option<ContentBoundEvidenceSpanV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::none_option", skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::none_option", skip_serializing_if = "Option::is_none")]
     pub producer_receipt_row_identity: Option<ContentBoundDigestV1>,
     pub non_claims: Vec<String>,
     pub row_identity: ContentBoundDigestV1,
@@ -483,7 +478,7 @@ pub struct ContentBoundRequirementVerificationV1 {
     pub valid: bool,
     pub disposition: String,
     // Wire compatibility: absence has an explicit bounded rollout disposition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::none_option", skip_serializing_if = "Option::is_none")]
     pub evidence_identity: Option<ContentBoundDigestV1>,
     pub requirement_count: usize,
     pub evidence_row_count: usize,
@@ -2668,7 +2663,6 @@ fn issue(spec: IssueSpec<'_>) -> ContentBoundRequirementIssueV1 {
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 fn push_issue(
     issues: &mut Vec<ContentBoundRequirementIssueV1>,
     code: ContentBoundRequirementIssueCodeV1,

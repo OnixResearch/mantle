@@ -133,8 +133,10 @@ impl fmt::Display for TreeCopyBlocker {
 ///
 /// Returns Mantle-compatible blockers when a retained limit is zero.
 pub fn bounded_tree_limits(limits: TreeCopyLimits) -> Result<TreeCopyLimitValues, Vec<TreeCopyBlocker>> {
-    debug_assert!(FILE_BYTES_COMPATIBILITY_LIMIT > 0);
-    debug_assert!(TOTAL_BYTES_COMPATIBILITY_LIMIT >= FILE_BYTES_COMPATIBILITY_LIMIT);
+    const {
+        assert!(FILE_BYTES_COMPATIBILITY_LIMIT > 0);
+        assert!(TOTAL_BYTES_COMPATIBILITY_LIMIT == FILE_BYTES_COMPATIBILITY_LIMIT);
+    }
     let mut blockers = Vec::new();
     if limits.entries_count_max == 0 {
         blockers.push(blocker(TreeCopyBlockerKind::InvalidEntryLimit, None, "tree copy entry limit must be positive"));
@@ -148,6 +150,8 @@ pub fn bounded_tree_limits(limits: TreeCopyLimits) -> Result<TreeCopyLimitValues
     if !blockers.is_empty() {
         return Err(blockers);
     }
+    debug_assert!(limits.entries_count_max > 0);
+    debug_assert!(limits.depth_count_max > 0);
     Ok(TreeCopyLimitValues {
         entries: u64::from(limits.entries_count_max),
         depth: u64::from(limits.depth_count_max),

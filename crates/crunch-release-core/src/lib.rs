@@ -12,6 +12,26 @@ fn default_false() -> bool {
     false
 }
 
+pub(crate) fn none_option<T>() -> Option<T> {
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedLiteralField<'a> {
+    pub(crate) actual: &'a str,
+    pub(crate) expected: &'a str,
+    pub(crate) field_name: &'a str,
+}
+
+pub(crate) fn push_literal_diagnostic(
+    field: ExpectedLiteralField<'_>,
+    diagnostics: &mut alloc::vec::Vec<alloc::string::String>,
+) {
+    if field.actual != field.expected {
+        diagnostics.push(alloc::format!("{} must be {}, got {}", field.field_name, field.expected, field.actual));
+    }
+}
+
 mod ast_grep;
 mod cairn_handoff;
 mod chapter_transport;

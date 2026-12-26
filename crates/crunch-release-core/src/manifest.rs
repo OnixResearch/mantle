@@ -913,7 +913,6 @@ fn validate_opaque_evidence_sidecar_bindings(manifest: &ReleaseEvidenceManifest)
     Ok(())
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 pub fn stack_provenance_mode_for_release_profile(
     release_profile: String,
     requested_mode: String,
@@ -1020,7 +1019,6 @@ fn present_stack_provenance_verification(
     verification
 }
 
-#[allow(tigerstyle::ambiguous_params)]
 pub fn function_address_evidence_mode_for_release_profile(
     release_profile: String,
     requested_mode: String,
@@ -1193,13 +1191,6 @@ struct DiagnosticField<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LiteralDiagnosticField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct ExternalEvidenceLink<'a> {
     role: &'a str,
     schema: &'a str,
@@ -1207,13 +1198,6 @@ struct ExternalEvidenceLink<'a> {
     relative_path: &'a str,
     digest_blake3: &'a str,
     label: &'a str,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RequiredLiteralField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1366,40 +1350,34 @@ fn validate_stack_provenance_literals(evidence: &StackProvenanceReleaseEvidence,
     debug_assert_ne!(STACK_PROVENANCE_EVIDENCE_ROLE, VALENCE_STACK_PROVENANCE_RECEIPT_ROLE);
     debug_assert_ne!(STACK_PROVENANCE_SIDECAR_SCHEMA, STACK_PROVENANCE_GRAPH_REPORT_SCHEMA);
     let fields = [
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_role,
             expected: STACK_PROVENANCE_EVIDENCE_ROLE,
             field_name: "stack_provenance.sidecar_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_schema,
             expected: STACK_PROVENANCE_SIDECAR_SCHEMA,
             field_name: "stack_provenance.sidecar_schema",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_claim_scope,
             expected: STACK_PROVENANCE_CLAIM_SCOPE,
             field_name: "stack_provenance.sidecar_claim_scope",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_role,
             expected: VALENCE_STACK_PROVENANCE_RECEIPT_ROLE,
             field_name: "stack_provenance.valence_receipt_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_schema,
             expected: STACK_PROVENANCE_GRAPH_REPORT_SCHEMA,
             field_name: "stack_provenance.valence_receipt_schema",
         },
     ];
     for field in fields {
-        push_literal_diagnostic(field, diagnostics);
-    }
-}
-
-fn push_literal_diagnostic(field: LiteralDiagnosticField<'_>, diagnostics: &mut Vec<String>) {
-    if field.actual != field.expected {
-        diagnostics.push(format!("{} must be {}, got {}", field.field_name, field.expected, field.actual));
+        crate::push_literal_diagnostic(field, diagnostics);
     }
 }
 
@@ -1574,34 +1552,34 @@ fn validate_function_address_literals(evidence: &FunctionAddressReleaseEvidence,
     debug_assert_ne!(FUNCTION_ADDRESS_EVIDENCE_ROLE, VALENCE_FUNCTION_ADDRESS_RECEIPT_ROLE);
     debug_assert_ne!(FUNCTION_ADDRESS_EVIDENCE_SCHEMA, VALENCE_FUNCTION_ADDRESS_RECEIPT_SCHEMA);
     let fields = [
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_role,
             expected: FUNCTION_ADDRESS_EVIDENCE_ROLE,
             field_name: "function_address_evidence.sidecar_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_schema,
             expected: FUNCTION_ADDRESS_EVIDENCE_SCHEMA,
             field_name: "function_address_evidence.sidecar_schema",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.sidecar_claim_scope,
             expected: FUNCTION_ADDRESS_CLAIM_SCOPE,
             field_name: "function_address_evidence.sidecar_claim_scope",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_role,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_ROLE,
             field_name: "function_address_evidence.valence_receipt_role",
         },
-        LiteralDiagnosticField {
+        crate::ExpectedLiteralField {
             actual: &evidence.valence_receipt_schema,
             expected: VALENCE_FUNCTION_ADDRESS_RECEIPT_SCHEMA,
             field_name: "function_address_evidence.valence_receipt_schema",
         },
     ];
     for field in fields {
-        push_literal_diagnostic(field, diagnostics);
+        crate::push_literal_diagnostic(field, diagnostics);
     }
 }
 
@@ -1722,16 +1700,16 @@ fn validate_optional_kamacite_function_address_external_link(
     ) {
         (None, None, None, None) => {}
         (Some(role), Some(schema), Some(relative_path), Some(digest_blake3)) => {
-            push_literal_diagnostic(
-                LiteralDiagnosticField {
+            crate::push_literal_diagnostic(
+                crate::ExpectedLiteralField {
                     actual: role,
                     expected: KAMACITE_FUNCTION_ADDRESS_RECEIPT_ROLE,
                     field_name: "function_address_evidence.kamacite_receipt_role",
                 },
                 diagnostics,
             );
-            push_literal_diagnostic(
-                LiteralDiagnosticField {
+            crate::push_literal_diagnostic(
+                crate::ExpectedLiteralField {
                     actual: schema,
                     expected: KAMACITE_FUNCTION_ADDRESS_RECEIPT_SCHEMA,
                     field_name: "function_address_evidence.kamacite_receipt_schema",
@@ -1869,7 +1847,7 @@ fn validate_kani_toolchain_entry(
     evidence: &KaniToolchainEvidence,
     field_name: &str,
 ) -> Result<(), ReleaseEvidenceError> {
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.schema,
         expected: KANI_TOOLCHAIN_EVIDENCE_SCHEMA,
         field_name: &format!("{field_name}.schema"),
@@ -1907,12 +1885,12 @@ fn validate_kani_toolchain_entry(
             "release evidence {field_name}.closure_identity_blake3 is stale or does not match expected_closure_identity_blake3"
         )));
     }
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.valence_semantic_role,
         expected: KANI_VALENCE_SEMANTIC_ROLE,
         field_name: &format!("{field_name}.valence_semantic_role"),
     })?;
-    validate_required_literal_string(RequiredLiteralField {
+    validate_required_literal_string(crate::ExpectedLiteralField {
         actual: &evidence.claim_scope,
         expected: KANI_EVIDENCE_CLAIM_SCOPE,
         field_name: &format!("{field_name}.claim_scope"),
@@ -2006,7 +1984,7 @@ fn validate_non_empty_string(field: DiagnosticField<'_>) -> Result<(), ReleaseEv
     Ok(())
 }
 
-fn validate_required_literal_string(field: RequiredLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
+fn validate_required_literal_string(field: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
     validate_non_empty_string(DiagnosticField {
         value: field.actual,
         field_name: field.field_name,

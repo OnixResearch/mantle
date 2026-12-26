@@ -1,17 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::explicit_defaults,
-    tigerstyle::raw_arithmetic_overflow,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::numeric_units,
-    tigerstyle::unbounded_collection_growth
-)]
-
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -98,7 +84,7 @@ pub struct ChapterTransportMember {
     pub kind: ChapterTransportEntryKind,
     pub mode: u32,
     pub size_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "crate::none_option", skip_serializing_if = "Option::is_none")]
     pub symlink_target: Option<String>,
 }
 
@@ -231,7 +217,7 @@ pub fn plan_chapter_transport(
         total_uncompressed_file_bytes: totals.file_bytes,
         chapters,
     };
-    debug_assert_eq!(index.chapter_count, u32::try_from(index.chapters.len()).unwrap_or(u32::MAX));
+    debug_assert_eq!(usize::try_from(index.chapter_count), Ok(index.chapters.len()));
     debug_assert!(index.chapters.first().is_some_and(|chapter| chapter.ordinal == 0));
     Ok(index)
 }
@@ -267,7 +253,7 @@ fn validate_plan_header(entries: &[ChapterTransportEntryInput], digest: &str) ->
 }
 
 fn validate_input_shapes(entries: &[ChapterTransportEntryInput]) -> Vec<ChapterTransportBlocker> {
-    let mut blockers = Vec::new();
+    let mut blockers = Vec::with_capacity(entries.len().saturating_add(1));
     let mut manifest_count = 0_u32;
     for entry in entries {
         if entry.relative_path == CHAPTER_TRANSPORT_RESERVED_INDEX_PATH {
@@ -320,13 +306,13 @@ fn validate_entry_shape(entry: &ChapterTransportEntryInput, blockers: &mut Vec<C
             ),
         ));
     }
-    let shape_is_valid = match entry.kind {
+    let is_valid_shape = match entry.kind {
         ChapterTransportEntryKind::File => entry.symlink_target.is_none(),
         ChapterTransportEntryKind::Directory => entry.size_bytes == 0 && entry.symlink_target.is_none(),
         ChapterTransportEntryKind::Symlink => entry.size_bytes == 0 && entry.symlink_target.is_some(),
         ChapterTransportEntryKind::Unsupported => false,
     };
-    if !shape_is_valid {
+    if !is_valid_shape {
         blockers.push(blocker(
             ChapterTransportBlockerKind::InvalidEntryShape,
             Some(entry.relative_path.clone()),
@@ -426,7 +412,7 @@ fn group_for_path(path: &str) -> GroupKey {
         };
     }
     let mut components = path.split('/');
-    let first = components.next().unwrap_or_default();
+    let first = components.next().unwrap_or("");
     if first == SOURCE_GROUP {
         return GroupKey {
             role: ChapterTransportRole::Source,

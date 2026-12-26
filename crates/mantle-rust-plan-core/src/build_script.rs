@@ -659,20 +659,17 @@ fn bounded_lines(file: &str) -> Result<Vec<&str>, BuildScriptDirectiveError> {
 /// Merge the `flags/links` files of a script's direct `links` dependencies into
 /// `DEP_*` environment entries. Within one file the last value wins; the same
 /// key from two dependencies is a `links` conflict.
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; MAX_LINKS_DEPENDENCIES bounds the files.
 pub fn merge_links_env(files: &[&str]) -> Result<BTreeMap<String, String>, BuildScriptDirectiveError> {
     if files.len() > MAX_LINKS_DEPENDENCIES {
         return Err(output_limit("links dependencies exceed 256"));
     }
     let mut merged = BTreeMap::new();
     for (index, file) in files.iter().enumerate() {
-        let mut own = BTreeMap::new();
-        for (key, value) in parse_flags_env(file)? {
-            if !key.starts_with("DEP_") {
-                return Err(output_limit("links file admits only DEP_* keys"));
-            }
-            own.insert(key, value);
+        let entries = parse_flags_env(file)?;
+        if entries.iter().any(|(key, _)| !key.starts_with("DEP_")) {
+            return Err(output_limit("links file admits only DEP_* keys"));
         }
+        let own = entries.into_iter().collect::<BTreeMap<_, _>>();
         for (key, value) in own {
             if merged.insert(key.clone(), value).is_some() {
                 return Err(BuildScriptDirectiveError::LinksConflict {
@@ -739,8 +736,6 @@ pub fn check_link_search_roots(
 /// join repeated cfg names with `,` in rustc order. `debug_assertions` is a
 /// profile fact and `feature` a package fact, so neither is a target fact.
 // r[impl mantle.rust_unit_plan.build_scripts.target_facts]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree maps cannot reserve; MAX_TARGET_FACT_LINES bounds entries.
-#[allow(tigerstyle::ambiguous_params)] // rustc cfg output vs target triple vs host triple: distinct domains
 pub fn render_target_facts(cfg_output: &str, target: &str, host: &str) -> Result<String, BuildScriptDirectiveError> {
     if !is_safe_token(target) || !is_safe_token(host) {
         return Err(target_facts_error("target and host must be triple tokens"));
@@ -869,7 +864,6 @@ fn native_invalid(reason: &str) -> NativeInputError {
 /// Resolve every marker of one declaration. Store-prefix admission of the role
 /// paths themselves belongs to the adapter that knows the store.
 // r[impl mantle.rust_unit_plan.build_scripts.native_inputs]
-#[allow(tigerstyle::unbounded_collection_growth)] // BTree collections cannot reserve; MAX_NATIVE_INPUT_ENTRIES was checked.
 pub fn resolve_native_inputs(declaration: &NativeInputDeclaration) -> Result<ResolvedNativeInputs, NativeInputError> {
     let counts = [declaration.inputs.len(), declaration.env.len(), declaration.path.len()];
     if counts.iter().any(|count| *count > MAX_NATIVE_INPUT_ENTRIES) {
@@ -886,11 +880,12 @@ pub fn resolve_native_inputs(declaration: &NativeInputDeclaration) -> Result<Res
             return Err(NativeInputError::HostPath { value: path.clone() });
         }
     }
-    let mut env = BTreeMap::new();
+    let mut env_entries = Vec::with_capacity(declaration.env.len());
     for (key, template) in &declaration.env {
         check_native_env_key(key)?;
-        env.insert(key.clone(), resolve_native_value(template, &declaration.inputs)?);
+        env_entries.push((key.clone(), resolve_native_value(template, &declaration.inputs)?));
     }
+    let env = env_entries.into_iter().collect::<BTreeMap<_, _>>();
     let mut path = Vec::with_capacity(declaration.path.len());
     for template in &declaration.path {
         let resolved = resolve_native_value(template, &declaration.inputs)?;

@@ -149,17 +149,17 @@ pub fn validate_release_reproducibility_report_linkage(
     expected: ReleaseReproducibilityReportLinkage,
 ) -> Result<ReleaseReproducibilityReport, ReleaseEvidenceError> {
     let validated = canonical_release_reproducibility_report(report)?;
-    validate_linkage_field(LinkageField {
+    validate_linkage_field(crate::ExpectedLiteralField {
         actual: &validated.release_id,
         expected: &expected.release_id,
         field_name: "release_id",
     })?;
-    validate_linkage_field(LinkageField {
+    validate_linkage_field(crate::ExpectedLiteralField {
         actual: &validated.source_archive_digest_blake3,
         expected: &expected.source_archive_digest_blake3,
         field_name: "source_archive_digest_blake3",
     })?;
-    validate_linkage_field(LinkageField {
+    validate_linkage_field(crate::ExpectedLiteralField {
         actual: &validated.proof_bundle_digest_blake3,
         expected: &expected.proof_bundle_digest_blake3,
         field_name: "proof_bundle_digest_blake3",
@@ -182,13 +182,7 @@ pub fn validate_release_reproducibility_report_artifact_names(
     Ok(validated)
 }
 
-struct LinkageField<'a> {
-    actual: &'a str,
-    expected: &'a str,
-    field_name: &'a str,
-}
-
-fn validate_linkage_field(field: LinkageField<'_>) -> Result<(), ReleaseEvidenceError> {
+fn validate_linkage_field(field: crate::ExpectedLiteralField<'_>) -> Result<(), ReleaseEvidenceError> {
     if field.actual != field.expected {
         return Err(validation_error(format!(
             "release reproducibility report {} linkage mismatch: expected {}, got {}",
