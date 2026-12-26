@@ -2360,9 +2360,11 @@ pub async fn execute_sync_with_store_import(
             endpoint_id_hex,
         } => {
             execute_sync_quic(
-                peer_sock,
-                expected_endpoint_id,
-                endpoint_id_hex,
+                QuicSyncPeer {
+                    peer_sock,
+                    expected_endpoint_id,
+                    endpoint_id_hex,
+                },
                 &entries,
                 catalog_meta,
                 negotiator,
@@ -3204,17 +3206,25 @@ fn read_and_validate_sync_manifest(manifest_path: &Path) -> Result<Vec<Validated
     Ok(validated)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_sync_quic(
+struct QuicSyncPeer {
     peer_sock: SocketAddr,
     expected_endpoint_id: [u8; 32],
     endpoint_id_hex: String,
+}
+
+async fn execute_sync_quic(
+    peer: QuicSyncPeer,
     entries: &[ValidatedSyncEntry],
     catalog_meta: CatalogSyncMetadata,
     negotiator: FastCdcPeerDeltaNegotiator,
     min_savings_bps: u16,
     concurrency: usize,
 ) -> Result<StoreDeltaSyncReport, RunError> {
+    let QuicSyncPeer {
+        peer_sock,
+        expected_endpoint_id,
+        endpoint_id_hex,
+    } = peer;
     assert!(!entries.is_empty());
     assert!((1..=MAX_SYNC_CONCURRENCY).contains(&concurrency));
     assert!(min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);

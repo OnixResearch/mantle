@@ -217,11 +217,7 @@ pub(super) fn populate(
 }
 
 fn process_module(extra: &str) -> String {
-    format!(
-        "\n#[allow(dead_code)]\nmod mantle_cairn_script_process {{\n{}\n{}\n}}\n",
-        native::CC_PROCESS_SOURCE,
-        extra
-    )
+    format!("\nmod mantle_cairn_script_process {{\n{}\n{}\n}}\n", native::CC_PROCESS_SOURCE, extra)
 }
 
 // This is the exact common boundary in the original rustix, cap-* and io-*

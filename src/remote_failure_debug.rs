@@ -288,10 +288,6 @@ pub fn load_remote_failure_replay_request(bundle_dir: &Path) -> Result<ConcreteB
 
 // Public lease API preserves the established timestamp/duration ordering used
 // by the CLI and tests; units are explicit in both parameter names.
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "public compatibility boundary uses explicit unix-second and duration-second names"
-)]
 pub fn acquire_remote_failure_debug_lease(
     bundle_dir: &Path,
     now_unix_s: u64,

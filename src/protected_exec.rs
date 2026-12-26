@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::assertion_density, tigerstyle::sentinel_fallback)]
-
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -447,7 +442,7 @@ impl ProtectedExecPolicy {
 
     fn executable_entry_count(&self) -> usize {
         let count = self.executables_by_path.values().map(BTreeMap::len).sum::<usize>();
-        assert!(count <= usize::try_from(MAX_SEED_EXECUTABLES).unwrap_or(usize::MAX));
+        assert!(u32::try_from(count).is_ok_and(|value| value <= MAX_SEED_EXECUTABLES));
         assert!(count >= self.executables_by_path.len());
         count
     }
@@ -817,8 +812,12 @@ fn validate_extraction_rules(entry_id: &str, rules: &[String]) -> Result<(), Pro
 
 fn parse_extraction_rule(input: ExtractionRuleInput<'_>) -> Result<(&str, &str), ProtectedExecError> {
     let mut parts = input.rule.split(EXTRACTION_RULE_SEPARATOR);
-    let key = parts.next().unwrap_or_default();
-    let value = parts.next().unwrap_or_default();
+    let Some(key) = parts.next() else {
+        return invalid_extraction_rule(input, "empty key".to_string());
+    };
+    let Some(value) = parts.next() else {
+        return invalid_extraction_rule(input, "empty value".to_string());
+    };
     if parts.next().is_some() {
         return invalid_extraction_rule(input, "multiple separators".to_string());
     }
@@ -1249,7 +1248,12 @@ pub fn plan_protected_launch(
         path: executable_path.to_path_buf(),
         digest_hex: digest_hex.clone(),
     })?;
-    let entry_id = decision.entry_id.unwrap_or_default();
+    let Some(entry_id) = decision.entry_id else {
+        return Err(Stage0InventoryGenerationError::Policy(ProtectedExecError::EmptyField {
+            entry_id: executable_path.display().to_string(),
+            field: "entry_id",
+        }));
+    };
     assert!(!entry_id.is_empty(), "allowed protected launch must name inventory entry");
     Ok(ProtectedLaunchPlan {
         executable_path: executable_path.to_path_buf(),
@@ -1811,7 +1815,10 @@ fn changed_file_error(path: &Path, message: &'static str) -> Stage0InventoryGene
 }
 
 fn seed_id_for_path(prefix: &str, root: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = match path.strip_prefix(root) {
+        Ok(stripped) => stripped,
+        Err(_) => path,
+    };
     let normalized = normalized_path_id(relative);
     let safe = normalized
         .chars()

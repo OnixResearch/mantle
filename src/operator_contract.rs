@@ -1,14 +1,4 @@
 // machine-artifact-public: operator.command-contract-reports
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::explicit_defaults,
-    tigerstyle::function_length
-)]
 
 use std::collections::BTreeMap;
 
@@ -76,23 +66,27 @@ pub enum CompatibilityState {
     HistoricalOnly,
 }
 
+const fn empty_strings() -> Vec<String> {
+    Vec::new()
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OperatorSurface {
     pub kind: SurfaceKind,
     pub canonical: String,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub compatibility_spellings: Vec<String>,
     pub owner: String,
     pub role: String,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub supported_operations: Vec<String>,
     pub support_tier: SupportTier,
     pub mutation: MutationClass,
     pub network: NetworkClass,
     pub compatibility_state: CompatibilityState,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub flags: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub exit_classes: Vec<String>,
     pub machine_schema: Option<String>,
     pub migration_reference: Option<String>,
@@ -129,9 +123,9 @@ pub struct OperatorInventory {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CommandDescriptor {
     pub path: String,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub aliases: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "empty_strings")]
     pub flags: Vec<String>,
     pub help: String,
     pub supports_json: bool,

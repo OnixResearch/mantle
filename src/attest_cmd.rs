@@ -558,10 +558,6 @@ fn attest_request_for_action(action: &crate::AttestAction, context: AttestComman
 
 // Stable CLI dispatch compatibility: `main.rs` supplies these independently
 // typed fields positionally, while the implementation immediately names them.
-#[allow(
-    tigerstyle::too_many_parameters,
-    reason = "stable CLI shell preserved while the internal command uses AttestCommandContext"
-)]
 pub fn cmd_attest(
     action: crate::AttestAction,
     current_dir: &Path,

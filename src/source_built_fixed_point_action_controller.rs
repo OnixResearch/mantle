@@ -1,8 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::explicit_defaults)]
 //! Pure compact controller authority. Only observed positions are materialized.
 use super::*;
 
@@ -68,6 +63,10 @@ pub(crate) struct ActionControllerTemplate {
     pub(crate) action: ActionSpec,
     pub(crate) references: BTreeMap<String, ActionControllerRef>,
 }
+const fn default_none_guard() -> Option<ActionGuard> {
+    None
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActionControllerSpec {
@@ -75,7 +74,7 @@ pub(crate) struct ActionControllerSpec {
     pub(crate) commands_max: u32,
     pub(crate) slots: Vec<String>,
     pub(crate) templates: Vec<ActionControllerTemplate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_none_guard", skip_serializing_if = "Option::is_none")]
     pub(crate) guard: Option<ActionGuard>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -242,7 +241,6 @@ pub(crate) fn controller_action_position(
     Ok(Some(p))
 }
 
-#[derive(Default)]
 pub(super) struct ControllerObservation {
     cursor: usize,
     turn: u32,
@@ -251,6 +249,20 @@ pub(super) struct ControllerObservation {
     finished: bool,
     skipped: bool,
     pub(super) outcome: Option<ActionControllerOutcome>,
+}
+
+impl ControllerObservation {
+    const fn empty() -> Self {
+        Self {
+            cursor: 0,
+            turn: 0,
+            selected: None,
+            done: false,
+            finished: false,
+            skipped: false,
+            outcome: None,
+        }
+    }
 }
 struct ControllerPhaseCursor {
     is_done: bool,
@@ -332,7 +344,7 @@ impl ActionObservationState {
                     let is_skipped = self.guard_outcomes.get(&controller.id) == Some(&GuardOutcome::Skipped);
                     self.controllers.insert(controller.id.clone(), ControllerObservation {
                         skipped: is_skipped,
-                        ..ControllerObservation::default()
+                        ..ControllerObservation::empty()
                     });
                     self.resolved.insert(control.id.clone(), control);
                     return Ok(());
@@ -345,7 +357,8 @@ impl ActionObservationState {
                     return Err("controller entry lacks active outer guard".into());
                 }
                 if let Some(mut p) = parsed {
-                    let state = self.controllers.entry(controller.id.clone()).or_default();
+                    let state =
+                        self.controllers.entry(controller.id.clone()).or_insert_with(ControllerObservation::empty);
                     if state.finished || state.skipped {
                         return Err("controller finish repeated or skipped controller executed".into());
                     }

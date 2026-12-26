@@ -3366,7 +3366,7 @@ pub(crate) enum BootstrapAction {
         file: PathBuf,
         /// Number of parent directories beneath that output's root.
         #[arg(long)]
-        depth: usize,
+        depth: u32,
         /// Exact NEEDED string, dependency member, member-relative library path (repeat).
         #[arg(long, num_args = 3)]
         needed: Vec<String>,

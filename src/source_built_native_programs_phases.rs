@@ -2,7 +2,6 @@
 //! The GCC driver executes only `-###`; its original specs, not a replacement
 //! flag table, choose the phase arguments. No process-launching driver is used
 //! to compile, assemble or link an object.
-#![allow(dead_code)] // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -11,7 +10,6 @@ use crate::source_built_recipe::ArtifactKind;
 use crate::source_built_recipe::ArtifactRef;
 use crate::source_built_recipe::RecipeExitPolicy;
 use crate::source_built_recipe::RecipeGuard;
-use crate::source_built_recipe::RecipeGuardCondition;
 use crate::source_built_recipe::RecipeOperation;
 use crate::source_built_recipe::RecipeOutput;
 use crate::source_built_recipe::RecipeStep;
@@ -80,23 +78,7 @@ pub(crate) struct GccResponseInvocation {
 }
 
 pub(crate) struct GccExpansion {
-    /// Assign these exact steps to the owning original native derivation.
-    pub step_ids: BTreeSet<String>,
     pub phase_outputs: Vec<BTreeMap<String, ArtifactRef>>,
-}
-
-/// Probe outcomes retain the real specs-driver status and every actual phase
-/// envelope. A rejected option can fail before cc1 exists; later phases then
-/// skip without manufacturing assembly, objects, binaries or execution records.
-pub(crate) struct GccProbeExpansion {
-    pub expansion: GccExpansion,
-    pub specs_status: ArtifactRef,
-    pub specs_outcome: ArtifactRef,
-    pub phase_outcomes: Vec<ArtifactRef>,
-    /// Bind these exact real status inputs and ordered predicates when the
-    /// original probe next invokes collect2's actual linker or runs its binary.
-    pub success_inputs: BTreeMap<String, ArtifactRef>,
-    pub success_guard: RecipeGuard,
 }
 
 fn error(message: impl Into<String>) -> RunError {
@@ -394,24 +376,6 @@ fn append_gcc_invocation_inner(
     append_response_steps(program, response, steps, environment_source)
 }
 
-/// Run the same original specs selection for a compiler feature probe, allowing
-/// its normal rejection exit. The first rejecting actual command short-circuits
-/// every subsequent child, matching GCC's original execute boundary.
-pub(crate) fn append_gcc_probe_invocation(
-    program: &mut SourceRecipe,
-    invocation: GccInvocation,
-) -> Result<GccProbeExpansion, RunError> {
-    append_gcc_probe_invocation_inner(program, invocation, None)
-}
-
-pub(crate) fn append_gcc_probe_request_invocation(
-    program: &mut SourceRecipe,
-    invocation: GccInvocation,
-    request_input: String,
-) -> Result<GccProbeExpansion, RunError> {
-    append_gcc_probe_invocation_inner(program, invocation, Some(request_input))
-}
-
 fn validate_specs_request(invocation: &GccInvocation, request: Option<&str>) -> Result<(), RunError> {
     if let Some(request) = request {
         if !invocation.arguments.is_empty() || !invocation.environment.is_empty() {
@@ -427,190 +391,11 @@ fn validate_specs_request(invocation: &GccInvocation, request: Option<&str>) -> 
     Ok(())
 }
 
-fn append_gcc_probe_invocation_inner(
-    program: &mut SourceRecipe,
-    mut invocation: GccInvocation,
-    request_input: Option<String>,
-) -> Result<GccProbeExpansion, RunError> {
-    validate_specs_request(&invocation, request_input.as_deref())?;
-    require_produced(&invocation.driver)?;
-    if invocation.phases.is_empty() || invocation.phases.len() > 64 {
-        return Err(error("GCC probe phase count must be 1..=64"));
-    }
-    let base_guard = invocation.phases[0].guard.clone();
-    if invocation.phases.iter().any(|phase| phase.guard != base_guard) {
-        return Err(error("probe phases must share their original outer guard"));
-    }
-    let specs_id = format!("{}.specs", invocation.id);
-    inherit_guard_inputs(&mut invocation.inputs, &invocation.phases[0], base_guard.as_ref())?;
-    let mut query_inputs = invocation.inputs.clone();
-    insert_input(&mut query_inputs, "gcc-specs-driver".into(), invocation.driver)?;
-    if request_input.is_none() {
-        invocation.arguments.push(literal("-###"));
-    }
-    let query = RecipeStep {
-        id: specs_id.clone(),
-        inputs: query_inputs,
-        outputs: BTreeMap::from([
-            ("stdout".into(), text_output(LOG_BYTES_MAX)),
-            ("stderr".into(), text_output(LOG_BYTES_MAX)),
-            ("exit-status".into(), text_output(16)),
-        ]),
-        operation: RecipeOperation::Exec {
-            executable_input: "gcc-specs-driver".into(),
-            arguments: invocation.arguments,
-            environment: invocation.environment.clone(),
-            runtime_mounts: invocation.runtime_mounts,
-            cwd_input: invocation.cwd_input.clone(),
-            cwd_output: None,
-            output_seeds: BTreeMap::new(),
-            command_state: None,
-            guard: base_guard.clone(),
-            stdin_input: None,
-            exit_policy: RecipeExitPolicy::Normal,
-            merge_stderr: false,
-            invocation_input: request_input.clone(),
-        },
-    };
-    let environment_source = request_input.as_ref().map(|name| invocation.inputs[name].clone());
-    if let Some(request) = &request_input {
-        invocation.inputs.remove(request);
-    }
-    let specs_status = produced(&program.stage_id, &specs_id, "exit-status");
-    let status_name = "gcc-probe-specs-status";
-    insert_input(&mut invocation.inputs, status_name.into(), specs_status.clone())?;
-    let mut conditions = base_guard.map(|guard| guard.conditions).unwrap_or_default();
-    conditions.push(RecipeGuardCondition {
-        status_input: status_name.into(),
-        accepted_codes: vec![0],
-    });
-    let split_guard = RecipeGuard {
-        conditions: conditions.clone(),
-    };
-    let mut prior_statuses = BTreeMap::<String, ArtifactRef>::new();
-    for (ordinal, phase) in invocation.phases.iter_mut().enumerate() {
-        for (name, reference) in &prior_statuses {
-            insert_input(&mut phase.inputs, name.clone(), reference.clone())?;
-        }
-        phase.guard = Some(RecipeGuard {
-            conditions: conditions.clone(),
-        });
-        phase.exit_policy = RecipeExitPolicy::OneOf { codes: vec![0, 1] };
-        for (name, limit) in [
-            ("stdout", LOG_BYTES_MAX),
-            ("stderr", LOG_BYTES_MAX),
-            ("exit-status", 16),
-        ] {
-            if let Some(existing) = phase.outputs.get(name) {
-                if existing.kind != ArtifactKind::Text {
-                    return Err(error(format!("probe reserved output {name} is not text")));
-                }
-            } else {
-                phase.outputs.insert(name.into(), text_output(limit));
-            }
-        }
-        let name = format!("gcc-probe-phase-{ordinal}-status");
-        let status = gcc_phase_output(&program.stage_id, &invocation.id, ordinal, "exit-status");
-        prior_statuses.insert(name.clone(), status);
-        conditions.push(RecipeGuardCondition {
-            status_input: name,
-            accepted_codes: vec![0],
-        });
-    }
-    let success_inputs = conditions
-        .iter()
-        .map(|condition| {
-            let reference = invocation
-                .inputs
-                .get(&condition.status_input)
-                .or_else(|| prior_statuses.get(&condition.status_input))
-                .ok_or_else(|| error("unbound original probe success predicate"))?;
-            Ok((condition.status_input.clone(), reference.clone()))
-        })
-        .collect::<Result<BTreeMap<_, _>, RunError>>()?;
-    let success_guard = RecipeGuard { conditions };
-    let mut observations = Vec::with_capacity(invocation.phases.len() + 1);
-    let mut phase_outcomes = Vec::with_capacity(invocation.phases.len());
-    let mut specs_outcome = None;
-    let observed_phases = std::iter::once((specs_id.clone(), &query.outputs)).chain(
-        invocation
-            .phases
-            .iter()
-            .enumerate()
-            .map(|(ordinal, phase)| (format!("{}.phase-{ordinal}", invocation.id), &phase.outputs)),
-    );
-    for (index, (phase, outputs)) in observed_phases.enumerate() {
-        let id = format!("{phase}.observed");
-        if program.steps.iter().any(|step| step.id == id) {
-            return Err(error("GCC probe observation identity collision"));
-        }
-        let bytes_max = outputs.values().try_fold(64 * 1024u64, |sum, output| {
-            sum.checked_add(output.bytes_max).ok_or_else(|| error("probe observation bound overflow"))
-        })?;
-        let reference = produced(&program.stage_id, &id, "outcome");
-        observations.push(RecipeStep {
-            id,
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::from([("outcome".into(), RecipeOutput {
-                kind: ArtifactKind::Tree,
-                bytes_max,
-            })]),
-            operation: RecipeOperation::ObservePhase {
-                phase,
-                output: "outcome".into(),
-                state: None,
-            },
-        });
-        if index == 0 {
-            specs_outcome = Some(reference);
-        } else {
-            phase_outcomes.push(reference);
-        }
-    }
-    let log = produced(&program.stage_id, &specs_id, "stderr");
-    let mut expansion = append_response_steps_guarded(
-        program,
-        GccResponseInvocation {
-            authored_inputs: std::collections::BTreeSet::new(),
-            id: invocation.id,
-            splitter: invocation.splitter,
-            inputs: invocation.inputs,
-            log,
-            environment: invocation.environment,
-            cwd_input: invocation.cwd_input,
-            phases: invocation.phases,
-        },
-        vec![query],
-        Some(split_guard),
-        environment_source,
-    )?;
-    expansion.step_ids.extend(observations.iter().map(|step| step.id.clone()));
-    program.steps.extend(observations);
-    Ok(GccProbeExpansion {
-        expansion,
-        specs_status,
-        specs_outcome: specs_outcome.expect("specs observation"),
-        phase_outcomes,
-        success_inputs,
-        success_guard,
-    })
-}
-
 pub(crate) fn append_gcc_response_phases(
     program: &mut SourceRecipe,
     invocation: GccResponseInvocation,
 ) -> Result<GccExpansion, RunError> {
     append_response_steps(program, invocation, Vec::new(), None)
-}
-
-/// Expand an actual source-owned collect2 query while retaining the original
-/// invocation's typed environment, mutable workspace and descriptor scope.
-pub(crate) fn append_gcc_request_response_phases(
-    program: &mut SourceRecipe,
-    invocation: GccResponseInvocation,
-    environment_source: ArtifactRef,
-) -> Result<GccExpansion, RunError> {
-    append_response_steps(program, invocation, Vec::new(), Some(environment_source))
 }
 
 fn append_response_steps(
@@ -1038,10 +823,7 @@ fn append_response_steps_guarded(
         return Err(error("GCC invocation collides with an existing step identity"));
     }
     program.steps.extend(steps);
-    Ok(GccExpansion {
-        step_ids,
-        phase_outputs,
-    })
+    Ok(GccExpansion { phase_outputs })
 }
 
 #[cfg(test)]

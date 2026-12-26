@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 // r[impl foreign_derivation_import.prefix_aware_aterm]
 // r[verify foreign_derivation_import.prefix_aware_aterm]
 
@@ -24,6 +22,7 @@ use crate::nix_derivation_adapter::parse_derivation as parse_reviewed_nix_deriva
 const GRAPH_SCHEMA: &str = "foreign-derivation-graph-v1";
 const PACKAGE_INDEX_SCHEMA: &str = "foreign-package-index-v1";
 const IMPORT_RECEIPT_SCHEMA: &str = "foreign-derivation-import-receipt-v1";
+#[cfg(test)]
 const MANTLE_ADAPTER_SCHEMA: &str = "mantle-foreign-derivation-adapter-plan-v1";
 const DIGEST_ALGORITHM: &str = "blake3";
 const SHA256_ALGORITHM: &str = "sha256";
@@ -32,8 +31,11 @@ pub(crate) const RECOMPUTE_BLAKE3_MODE: &str = "recompute-blake3-v1";
 pub(crate) const PRESERVE_CACHE_PATHS_MODE: &str = "preserve-cache-paths-v1";
 const SOURCE_REF_FIELD: &str = "source-ref";
 const OUT_OUTPUT_NAME: &str = "out";
+#[cfg(test)]
 const HELLO_PACKAGE_NAME: &str = "hello";
+#[cfg(test)]
 const HELLO_SYSTEM: &str = "x86_64-linux";
+#[cfg(test)]
 const DEFAULT_TARGET_PREFIX: &str = "/mantle/store";
 const GUIX_SOURCE_PREFIX: &str = "/gnu/store";
 pub(crate) const NIX_SOURCE_PREFIX: &str = "/nix/store";
@@ -58,9 +60,12 @@ const NIX_STRUCTURED_ATTRS_ENV: &str = "__json";
 const NIX_URL_ENV: &str = "url";
 const NIX_URLS_ENV: &str = "urls";
 const UNKNOWN_FOREIGN_PREFIX: &str = "/foreign/store";
+#[cfg(test)]
 const GUIX_HELLO_NODE_ID: &str = "guix:hello";
+#[cfg(test)]
 const NIX_HELLO_NODE_ID: &str = "nix:hello";
 const NIXPKGS_PRODUCER_KIND: &str = "nixpkgs";
+#[cfg(test)]
 const NIX_DERIVATION_BUILTIN: &str = "nix.derivation";
 const FIXED_OUTPUT_FETCH_BUILTIN: &str = "fixed-output-fetch";
 const OUTPUT_HASH_MODE_ENV: &str = "outputHashMode";
@@ -69,8 +74,11 @@ const NAR_OUTPUT_HASH_METHOD: &str = "nar";
 const FLAT_OUTPUT_HASH_METHOD: &str = "flat";
 const RECURSIVE_OUTPUT_HASH_MODE: &str = "recursive";
 const FLAT_OUTPUT_HASH_MODE: &str = "flat";
+#[cfg(test)]
 const CHMOD_SETUID_CAPABILITY: &str = "chmod-setuid";
+#[cfg(test)]
 const TRUSTED_CACHE_SCOPE: &str = "trusted-binary-cache";
+#[cfg(test)]
 const CACHE_NIXOS_ORG_URL: &str = "https://cache.nixos.org";
 const NIX_COMPATIBLE_HASH_DOMAIN: &str = "nix-compatible";
 const MANTLE_RECEIPT_HASH_DOMAIN: &str = "mantle-receipt";
@@ -78,9 +86,11 @@ const DERIVATION_STORE_PATH_HASH_KIND: &str = "derivation-store-path";
 const RAW_GRAPH_HASH_KIND: &str = "raw-graph";
 const TRANSLATION_POLICY_HASH_KIND: &str = "translation-policy";
 const TRANSLATED_GRAPH_HASH_KIND: &str = "translated-graph";
+#[cfg(test)]
 const SUBSTITUTION_POLICY_CLASSIFICATION: &str = "cache-hint-policy-data-store-admission-required";
 const OUTPUT_HASH_HEX_CHARS: usize = 32;
 const SOURCE_PAYLOAD_HASH_HEX_CHARS: usize = 32;
+#[cfg(test)]
 const SHA256_HEX_CHARS: usize = 64;
 pub(crate) const NIX_STORE_BASENAME_HASH_CHARS: usize = 32;
 pub(crate) const NIX_BASE32_ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -109,6 +119,7 @@ const MAX_UNSUPPORTED_FEATURES: usize = 32;
 const HASH_DOMAIN_RECORDS_PER_NODE: usize = 1;
 const MAX_HASH_DOMAIN_RECORDS: usize = MAX_GRAPH_NODES.saturating_mul(HASH_DOMAIN_RECORDS_PER_NODE);
 const EMPTY_OUTPUT_COUNT: usize = 0;
+#[cfg(test)]
 const EMPTY_COMMAND_INVOCATION_COUNT: usize = 0;
 const REQUIRED_HELLO_ROOT_COUNT: usize = 1;
 const RECEIPT_HASH_DOMAIN_ADDITIONS: usize = 3;
@@ -117,6 +128,7 @@ fn empty_hash_domain_records() -> Vec<HashDomainRecord> {
     Vec::new()
 }
 
+#[cfg(test)]
 fn empty_substitution_audit_events() -> Vec<SubstitutionAuditEvent> {
     Vec::new()
 }
@@ -318,6 +330,7 @@ pub(crate) struct ImportReceipt {
     pub(crate) non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MantleForeignPlan {
     pub(crate) schema: String,
@@ -330,6 +343,7 @@ pub(crate) struct MantleForeignPlan {
     pub(crate) non_claims: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MantleForeignRoot {
     pub(crate) package_name: String,
@@ -494,6 +508,7 @@ pub(crate) fn translate_foreign_graph(
     Ok((translated_graph, receipt))
 }
 
+#[cfg(test)]
 pub(crate) fn plan_mantle_foreign_import(
     translated_graph: &TranslatedGraph,
     package_index: &PackageIndex,
@@ -546,6 +561,7 @@ pub(crate) fn plan_mantle_foreign_import(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn lookup_package<'a>(
     index: &'a PackageIndex,
     package_name: &str,
@@ -1397,6 +1413,7 @@ fn build_aterm_producer_artifacts(
     NixProducerArtifacts { graph, package_index }
 }
 
+#[cfg(test)]
 pub(crate) fn guix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex) {
     hello_fixture(HelloFixtureSpec {
         producer_kind: "guix",
@@ -1406,6 +1423,7 @@ pub(crate) fn guix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex
     })
 }
 
+#[cfg(test)]
 pub(crate) fn nix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex) {
     hello_fixture(HelloFixtureSpec {
         producer_kind: "nix",
@@ -1415,6 +1433,7 @@ pub(crate) fn nix_like_hello_fixture() -> (ForeignDerivationGraph, PackageIndex)
     })
 }
 
+#[cfg(test)]
 struct HelloFixtureSpec<'a> {
     producer_kind: &'a str,
     source_prefix: &'a str,
@@ -1422,6 +1441,7 @@ struct HelloFixtureSpec<'a> {
     producer_identity: &'a str,
 }
 
+#[cfg(test)]
 fn hello_fixture(spec: HelloFixtureSpec<'_>) -> (ForeignDerivationGraph, PackageIndex) {
     let graph = hello_fixture_graph(&spec);
     let index = hello_fixture_index(&spec);
@@ -1430,6 +1450,7 @@ fn hello_fixture(spec: HelloFixtureSpec<'_>) -> (ForeignDerivationGraph, Package
     (graph, index)
 }
 
+#[cfg(test)]
 fn hello_fixture_graph(spec: &HelloFixtureSpec<'_>) -> ForeignDerivationGraph {
     let payload_id = format!("{}-hello-source", spec.producer_kind);
     let store_source = format!("{}/00000000000000000000000000000000-hello-source", spec.source_prefix);
@@ -1496,6 +1517,7 @@ fn hello_fixture_graph(spec: &HelloFixtureSpec<'_>) -> ForeignDerivationGraph {
     graph
 }
 
+#[cfg(test)]
 fn hello_fixture_index(spec: &HelloFixtureSpec<'_>) -> PackageIndex {
     PackageIndex {
         schema: PACKAGE_INDEX_SCHEMA.to_string(),

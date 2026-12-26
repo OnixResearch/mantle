@@ -1,12 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::usize_in_public_api
-)]
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::BTreeSet;
@@ -443,7 +434,7 @@ mod linux {
                 Ok(mut events) => events.push(decision.audit_event),
                 Err(poisoned) => poisoned.into_inner().push(decision.audit_event),
             }
-            if send_response(listener_fd, notif.id, decision.allowed).is_err() {
+            if send_response(listener_fd, notif.id, decision.is_allowed).is_err() {
                 continue;
             }
         }
@@ -517,7 +508,7 @@ mod linux {
             }
             #[cfg(test)]
             wait_seccomp_test_race_window(&race_path);
-            if send_response(listener_fd, notif.id, decision.allowed).is_err() {
+            if send_response(listener_fd, notif.id, decision.is_allowed).is_err() {
                 continue;
             }
         }
@@ -567,7 +558,7 @@ mod linux {
     }
 
     struct SupervisorDecision {
-        allowed: bool,
+        is_allowed: bool,
         audit_event: ProtectedSeccompAuditEvent,
     }
 
@@ -636,7 +627,7 @@ mod linux {
             }
         };
         SupervisorDecision {
-            allowed: true,
+            is_allowed: true,
             audit_event: ProtectedSeccompAuditEvent {
                 pid,
                 syscall: syscall_name.to_string(),
@@ -710,7 +701,7 @@ mod linux {
             digest_hex: digest_hex.clone(),
         }) {
             Ok(decision) => SupervisorDecision {
-                allowed: true,
+                is_allowed: true,
                 audit_event: ProtectedSeccompAuditEvent {
                     pid,
                     syscall: syscall_name.to_string(),
@@ -748,7 +739,7 @@ mod linux {
 
     fn denied_event(input: DeniedEventInput) -> SupervisorDecision {
         SupervisorDecision {
-            allowed: false,
+            is_allowed: false,
             audit_event: ProtectedSeccompAuditEvent {
                 pid: input.pid,
                 syscall: input.syscall_name.to_string(),
@@ -947,10 +938,10 @@ mod linux {
         Err(last_os_error("SECCOMP_IOCTL_NOTIF_ID_VALID"))
     }
 
-    fn send_response(listener_fd: RawFd, id: u64, allowed: bool) -> Result<(), String> {
+    fn send_response(listener_fd: RawFd, id: u64, is_allowed: bool) -> Result<(), String> {
         let mut resp: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
         resp.id = id;
-        if allowed {
+        if is_allowed {
             resp.flags = u32::try_from(libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE)
                 .map_err(|_| "seccomp continue flag exceeds u32".to_string())?;
         } else {
@@ -1011,7 +1002,7 @@ mod linux {
             ProtectedExecPolicy::from_inventory(inventory).unwrap()
         }
 
-        fn seed_entry(id: &str, role: &str, path: &Path, digest_hex: String, required: bool) -> ExecutableSeedEntry {
+        fn seed_entry(id: &str, role: &str, path: &Path, digest_hex: String, is_required: bool) -> ExecutableSeedEntry {
             ExecutableSeedEntry {
                 schema_version: "host-tool-free-stage0-v1".to_string(),
                 id: id.to_string(),
@@ -1032,7 +1023,7 @@ mod linux {
                 provenance: "seccomp unit test".to_string(),
                 allowed_reason: format!("allow {id}"),
                 owner: "bootstrap".to_string(),
-                required,
+                required: is_required,
             }
         }
 
@@ -1087,10 +1078,10 @@ mod linux {
             };
             let admitted =
                 classify_path(&current_exe_policy(guest_digest.clone()), std::process::id(), "execve", target());
-            assert!(admitted.allowed);
+            assert!(admitted.is_allowed);
             assert_eq!(admitted.audit_event.digest_hex, guest_digest);
             let refused = classify_path(&current_exe_policy(host_digest), std::process::id(), "execve", target());
-            assert!(!refused.allowed);
+            assert!(!refused.is_allowed);
             assert_eq!(refused.audit_event.digest_hex, guest_digest);
             let diagnostic =
                 classify_diagnostic_path(&BTreeSet::from([host_path.clone()]), std::process::id(), "execve", target());

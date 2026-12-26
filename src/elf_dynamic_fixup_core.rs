@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::usize_in_public_api)]
-
 //! Pure, bounded planning of in-place ELF64 dynamic-string rewrites.
 //! The caller owns file IO and publication; a plan never changes its input.
 
@@ -369,7 +363,7 @@ fn string_at(bytes: &[u8], table: Section, offset_bytes: usize) -> Result<(&[u8]
     Ok((&bytes[start..text_end], start))
 }
 
-fn replacement(rewrite: &DependencyRewrite<'_>, depth: usize) -> Result<String, Refusal> {
+fn replacement(rewrite: &DependencyRewrite<'_>, depth: u32) -> Result<String, Refusal> {
     let member = rewrite.dependency.as_bytes();
     if member.len() < 34 || member[32] != b'-' || !member[..32].iter().all(|b| HASH_ALPHABET.contains(b)) {
         return Err(Refusal::InvalidDependency);
@@ -496,7 +490,7 @@ fn admit_rewrite(
     bytes: &[u8],
     layout: &DynamicLayout<'_>,
     rewrite: &DependencyRewrite<'_>,
-    depth: usize,
+    depth: u32,
     seen: &mut BTreeSet<usize>,
 ) -> Result<StringPatch, Refusal> {
     if rewrite.current.is_empty() || rewrite.current.as_bytes().contains(&0) {
@@ -607,7 +601,7 @@ fn check_image_header(bytes: &[u8], rewrite_count: usize) -> Result<(), Refusal>
 // r[impl mantle.relocatable_outputs.origin_relative_needed]
 pub fn plan_dynamic_relocation(
     bytes: &[u8],
-    depth: usize,
+    depth: u32,
     rewrites: &[DependencyRewrite<'_>],
 ) -> Result<FixupPlan, Refusal> {
     check_image_header(bytes, rewrites.len())?;

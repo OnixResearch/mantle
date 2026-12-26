@@ -704,7 +704,6 @@ pub fn projection_identity(projection: &OciProjection) -> Result<String, String>
 }
 
 /// Canonicalize and seal a draft projection for frontend adapter use.
-#[allow(dead_code)] // Public through the library; the binary only verifies sealed input.
 pub fn seal_projection(projection: &mut OciProjection) -> Result<String, String> {
     projection.layers.sort_by(|left, right| left.role.cmp(&right.role));
     for layer in &mut projection.layers {

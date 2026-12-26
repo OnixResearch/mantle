@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::usize_in_public_api)]
-
 //! Host-effects adapter for bounded ELF relocation. Planning is entirely pure.
 
 use std::fs;
@@ -71,10 +65,10 @@ fn declared_rewrites<'a>(needed: &'a [String], runpath: &'a [String]) -> Vec<Dep
 /// member-relative library (NEEDED) or directory (RUNPATH) path, in that order.
 pub fn relocate_declared_file(
     path: &Path,
-    depth: usize,
+    depth: u32,
     needed: &[String],
     runpath: &[String],
-) -> Result<usize, FileFixupError> {
+) -> Result<u64, FileFixupError> {
     let declaration_total = needed.len().saturating_add(runpath.len());
     let has_needed_misaligned = !needed.len().is_multiple_of(DECLARATION_FIELDS);
     let has_runpath_misaligned = !runpath.len().is_multiple_of(DECLARATION_FIELDS);
@@ -167,9 +161,9 @@ fn verify_published_bytes(effects: &mut BootstrapPort, path: &Path, output: &[u8
 // r[impl mantle.relocatable_outputs.bounded_fixup_admission]
 pub fn relocate_dynamic_file(
     path: &Path,
-    depth: usize,
+    depth: u32,
     rewrites: &[DependencyRewrite<'_>],
-) -> Result<usize, FileFixupError> {
+) -> Result<u64, FileFixupError> {
     let mut effects = BootstrapPort::new(&[(ReadInput, 2), (WriteOutput, 2), (VerifyOutput, 1)])
         .map_err(|error| FileFixupError::Input(error.to_string()))?;
     let result = (|| {
@@ -184,7 +178,7 @@ pub fn relocate_dynamic_file(
         assert_eq!(source.len(), output.len());
         publish_relocated_file(&mut effects, path, &metadata, &output)?;
         verify_published_bytes(&mut effects, path, &output)?;
-        Ok(plan.patches.len())
+        u64::try_from(plan.patches.len()).map_err(|_| FileFixupError::Input("patch count overflowed u64".into()))
     })();
     effects.finish_with(result, |outcome| {
         FileFixupError::Publication(format!("ELF effect observations inconsistent: {outcome:?}"))

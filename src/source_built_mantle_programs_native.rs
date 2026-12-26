@@ -1,19 +1,16 @@
 //! Direct native archive leaves and original-cc process continuation support.
 //! This module does not synthesize Cargo metadata. The original build script
 //! must complete with these products before its stdout can authorize metadata.
-#![allow(dead_code)] // Pending wiring in the source-only preparation path (Cairn prove-source-built-mantle-fixed-point I3).
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::input;
 use super::literal as lit;
 use super::output_root as output;
-use super::prefixed;
 use super::runtime_word;
 use crate::errors::RunError;
 use crate::source_built_native_programs::phases::GccInvocation;
 use crate::source_built_native_programs::phases::GccPhase;
-use crate::source_built_native_programs::phases::append_gcc_invocation;
 use crate::source_built_native_programs::phases::append_gcc_request_invocation;
 use crate::source_built_native_programs::phases::gcc_phase_output;
 use crate::source_built_recipe::ArtifactKind;
@@ -48,43 +45,6 @@ pub(crate) struct NativeToolchain {
     pub environment: BTreeMap<String, RecipeWord>,
     pub runtime_mounts: BTreeMap<String, String>,
     pub assembler_arguments: Vec<RecipeWord>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum NativeLanguage {
-    C,
-    AssemblyWithCpp,
-    Assembly,
-}
-
-pub(crate) struct NativeTranslationUnit {
-    /// Exact original source or an original generator's Produced source tree.
-    pub source: ArtifactRef,
-    pub path: String,
-    /// Exact original cc object basename, including its source-directory hash.
-    pub object_name: String,
-    pub language: NativeLanguage,
-    /// Resolved original cc::Build arguments, with filesystem operands typed.
-    pub arguments: Vec<RecipeWord>,
-    /// Original per-file assembler options (for example --noexecstack).
-    pub assembler_arguments: Vec<RecipeWord>,
-    pub inputs: BTreeMap<String, ArtifactRef>,
-}
-
-pub(crate) struct NativeArchive {
-    pub id: String,
-    /// A compiled original script or its emitted source phase. This is not a
-    /// substitute for executing that script to obtain its final metadata.
-    pub generator: ArtifactRef,
-    pub units: Vec<NativeTranslationUnit>,
-    /// Original archive member basename and its exact Produced object.
-    pub additional_objects: Vec<(String, ArtifactRef)>,
-}
-
-pub(crate) struct NativeExpansion {
-    pub step_ids: BTreeSet<String>,
-    pub objects: Vec<ArtifactRef>,
-    pub archive: ArtifactRef,
 }
 
 fn product(stage: &str, step: &str, name: &str) -> ArtifactRef {
@@ -122,259 +82,6 @@ fn merge(inputs: &mut BTreeMap<String, ArtifactRef>, name: &str, value: Artifact
         return Err(error(format!("duplicate native input {name}")));
     }
     Ok(())
-}
-
-/// Lower an original source-selected archive batch. The compiler driver only
-/// interprets its genuine specs with -###; exactly one cc1 phase then executes.
-/// Assembling and archive indexing are individual no-child native leaves.
-///
-/// `-S`/`-E` changes the stopping point, not the selected original language or
-/// compiler defaults. Its query-only output path is under a declared read-only
-/// input, because -### does not write it; the strict splitter remaps that path
-/// into the direct cc1 leaf's declared assembly output.
-pub(crate) fn append_native_archive(
-    program: &mut SourceRecipe,
-    tools: &NativeToolchain,
-    archive: NativeArchive,
-) -> Result<NativeExpansion, RunError> {
-    for tool in [
-        &tools.driver,
-        &tools.splitter,
-        &tools.cc1,
-        &tools.assembler,
-        &tools.archiver,
-        &archive.generator,
-    ] {
-        produced(tool)?;
-    }
-    relative(&archive.id, false)?;
-    if archive.id.contains('/') || archive.units.is_empty() && archive.additional_objects.is_empty() {
-        return Err(error("native archive needs a label and original source/object members"));
-    }
-    let mut member_names = BTreeSet::new();
-    for unit in &archive.units {
-        relative(&unit.path, false)?;
-        relative(&unit.object_name, false)?;
-        if unit.object_name.contains('/') || !member_names.insert(unit.object_name.clone()) {
-            return Err(error("native archive has duplicate or non-basename object members"));
-        }
-    }
-    for (name, object) in &archive.additional_objects {
-        relative(name, false)?;
-        if name.contains('/') || !member_names.insert(name.clone()) {
-            return Err(error("native archive has duplicate or non-basename object members"));
-        }
-        produced(object)?;
-    }
-    // Build off to the side: a failed expansion must not leave half a program.
-    let mut fragment = SourceRecipe {
-        schema: program.schema.clone(),
-        stage_id: program.stage_id.clone(),
-        preparation: program.preparation.clone(),
-        steps: Vec::new(),
-        roots: Vec::new(),
-        exports: BTreeMap::new(),
-        semantic_roots: BTreeMap::new(),
-        timeout_groups: Vec::new(),
-    };
-    let mut objects = Vec::with_capacity(archive.units.len() + archive.additional_objects.len());
-    let mut object_names = Vec::with_capacity(objects.capacity());
-    for (ordinal, unit) in archive.units.into_iter().enumerate() {
-        let id = format!("{}.unit-{ordinal}", archive.id);
-        let mut inputs = tools.inputs.clone();
-        for (name, reference) in unit.inputs {
-            merge(&mut inputs, &name, reference)?;
-        }
-        merge(&mut inputs, "native-source", unit.source)?;
-        merge(&mut inputs, "native-generator", archive.generator.clone())?;
-        let assembly = match unit.language {
-            NativeLanguage::Assembly => None,
-            NativeLanguage::C | NativeLanguage::AssemblyWithCpp => {
-                let virtual_output = "mantle-native-query.s";
-                let mut arguments = tools.arguments.clone();
-                arguments.extend(unit.arguments);
-                arguments.extend([
-                    lit("-x"),
-                    lit(match unit.language {
-                        NativeLanguage::C => "c",
-                        _ => "assembler-with-cpp",
-                    }),
-                    lit(match unit.language {
-                        NativeLanguage::C => "-S",
-                        _ => "-E",
-                    }),
-                    input("native-source", &unit.path),
-                    lit("-o"),
-                    input("native-source", virtual_output),
-                ]);
-                let mut mappings = inputs
-                    .keys()
-                    .map(|name| {
-                        let path = format!("/inputs/{name}");
-                        (path.clone(), path)
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                mappings.insert(format!("/inputs/native-source/{virtual_output}"), "/outputs/assembly".into());
-                let expansion = append_gcc_invocation(&mut fragment, GccInvocation {
-                    id: format!("{id}.compile"),
-                    driver: tools.driver.clone(),
-                    splitter: tools.splitter.clone(),
-                    inputs: inputs.clone(),
-                    arguments,
-                    environment: tools.environment.clone(),
-                    runtime_mounts: tools.runtime_mounts.clone(),
-                    cwd_input: Some("native-source".into()),
-                    phases: vec![GccPhase {
-                        invocation_input: None,
-                        merge_stderr: false,
-                        executable: tools.cc1.clone(),
-                        expected_image: tools.cc1_image.clone(),
-                        inputs: BTreeMap::new(),
-                        outputs: outputs("assembly", ArtifactKind::Text, BYTES_MAX),
-                        path_mappings: mappings,
-                        runtime_mounts: tools.runtime_mounts.clone(),
-                        output_seeds: BTreeMap::new(),
-                        cwd_output: None,
-                        guard: None,
-                        environment: BTreeMap::new(),
-                        exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                    }],
-                })?;
-                Some(expansion.phase_outputs[0]["assembly"].clone())
-            }
-        };
-        let mut arguments = tools.assembler_arguments.clone();
-        arguments.extend(unit.assembler_arguments);
-        if let Some(assembly) = assembly {
-            merge(&mut inputs, "native-assembly", assembly)?;
-            arguments.push(input("native-assembly", ""));
-        } else {
-            arguments.push(input("native-source", &unit.path));
-        }
-        arguments.extend([lit("-o"), output("object")]);
-        merge(&mut inputs, "native-assembler", tools.assembler.clone())?;
-        let assemble_id = format!("{id}.assemble");
-        fragment.steps.push(RecipeStep {
-            id: assemble_id.clone(),
-            inputs,
-            outputs: outputs("object", ArtifactKind::Object, BYTES_MAX),
-            operation: RecipeOperation::Exec {
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "native-assembler".into(),
-                invocation_input: None,
-                arguments,
-                environment: tools.environment.clone(),
-                runtime_mounts: tools.runtime_mounts.clone(),
-                cwd_input: Some("native-source".into()),
-                cwd_output: None,
-                output_seeds: BTreeMap::new(),
-                stdin_input: None,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                guard: None,
-            },
-        });
-        objects.push(product(&program.stage_id, &assemble_id, "object"));
-        object_names.push(unit.object_name);
-    }
-    for (name, object) in archive.additional_objects {
-        object_names.push(name);
-        objects.push(object);
-    }
-    let archive_id = format!("{}.archive", archive.id);
-    let mut inputs = BTreeMap::from([
-        ("native-archiver".into(), tools.archiver.clone()),
-        ("native-generator".into(), archive.generator),
-    ]);
-    let mut arguments = vec![lit("crsD"), output("archive")];
-    for (name, object) in object_names.iter().zip(&objects) {
-        merge(&mut inputs, name, object.clone())?;
-        arguments.push(input(name, ""));
-    }
-    fragment.steps.push(RecipeStep {
-        id: archive_id.clone(),
-        inputs,
-        outputs: outputs("archive", ArtifactKind::Archive, BYTES_MAX),
-        operation: RecipeOperation::Exec {
-            command_state: None,
-            merge_stderr: false,
-            executable_input: "native-archiver".into(),
-            invocation_input: None,
-            arguments,
-            environment: tools.environment.clone(),
-            runtime_mounts: tools.runtime_mounts.clone(),
-            cwd_input: None,
-            cwd_output: None,
-            output_seeds: BTreeMap::new(),
-            stdin_input: None,
-            exit_policy: RecipeExitPolicy::Exact { code: 0 },
-            guard: None,
-        },
-    });
-    let step_ids = fragment.steps.iter().map(|step| step.id.clone()).collect::<BTreeSet<_>>();
-    if step_ids.len() != fragment.steps.len() || program.steps.iter().any(|step| step_ids.contains(&step.id)) {
-        return Err(error("native expansion collides with existing action IDs"));
-    }
-    program.steps.extend(fragment.steps);
-    program.timeout_groups.extend(fragment.timeout_groups);
-    Ok(NativeExpansion {
-        step_ids,
-        objects,
-        archive: product(&program.stage_id, &archive_id, "archive"),
-    })
-}
-
-/// Pack one actual completed original-script command into the continuation ABI.
-/// `request`, stdout, stderr, actual exit status and every installed file must
-/// be Produced products of the original command's direct recipe action. No
-/// bytes are copied from an earlier build or inferred from a filename.
-pub(crate) fn append_cc_reply(
-    program: &mut SourceRecipe,
-    id: &str,
-    request: ArtifactRef,
-    stdout: ArtifactRef,
-    stderr: ArtifactRef,
-    status: ArtifactRef,
-    files: BTreeMap<String, ArtifactRef>,
-) -> Result<ArtifactRef, RunError> {
-    for reference in [&request, &stdout, &stderr, &status].into_iter().chain(files.values()) {
-        produced(reference)?;
-    }
-    let reply_id = format!("{id}.reply");
-    if program.steps.iter().any(|step| step.id == reply_id) {
-        return Err(error("cc reply collides with an existing action ID"));
-    }
-    let mut inputs = BTreeMap::from([
-        ("request".into(), request),
-        ("stdout".into(), stdout),
-        ("stderr".into(), stderr),
-        ("status".into(), status),
-    ]);
-    let mut entries = BTreeMap::from([
-        ("request".into(), "request".into()),
-        ("stdout".into(), "stdout".into()),
-        ("stderr".into(), "stderr".into()),
-        ("status".into(), "status".into()),
-    ]);
-    for (ordinal, (path, reference)) in files.into_iter().enumerate() {
-        relative(&path, false)?;
-        let name = format!("file-{ordinal}");
-        inputs.insert(name.clone(), reference);
-        entries.insert(format!("files/{path}"), name);
-    }
-    program.steps.push(RecipeStep {
-        id: reply_id.clone(),
-        inputs,
-        outputs: BTreeMap::from([("reply".into(), RecipeOutput {
-            kind: ArtifactKind::Tree,
-            bytes_max: BYTES_MAX,
-        })]),
-        operation: RecipeOperation::AssembleTree {
-            output: "reply".into(),
-            entries,
-        },
-    });
-    Ok(product(&program.stage_id, &reply_id, "reply"))
 }
 
 /// A source-owned, pure-I/O boundary for cc's original Command values. The
@@ -546,8 +253,6 @@ pub(crate) fn cc_library_overlays(
                 "if objs.len() > 1 && std::env::var_os(\"MANTLE_CC_REPLIES\").is_none() {".into()),
         ], vec![format!("\nmod mantle_process {{\n{CC_PROCESS_SOURCE}\n}}\n")])?,
         overlay("src/command_helpers.rs", vec![
-            ("//! Miscellaneous helpers for running commands".into(),
-                "//! Miscellaneous helpers for running commands\n#![allow(dead_code)]".into()),
             ("    let mut child = spawn(cmd, cargo_output)?;\n    wait_on_child(cmd, &mut child, cargo_output)".into(),
                 r#"    cargo_output.print_debug(&format_args!("running: {cmd:?}"));
     let result = crate::mantle_process::output(cmd)
@@ -723,90 +428,6 @@ pub(crate) fn append_x86_64_perlasm(
     });
     program.steps.extend(steps);
     Ok(product(&program.stage_id, &translate_id, "assembly"))
-}
-
-/// Execute an original compiler runtime guard (not a precomputed guard result).
-/// The linker response must be emitted by a genuine source-owned linker-plan
-/// phase, and all response paths must address the supplied immutable inputs or
-/// the declared `/outputs/executable`. No GCC/cc child-launching linker driver
-/// is run here and no collect2-to-ld substitution is performed.
-pub(crate) fn append_native_link_and_run(
-    program: &mut SourceRecipe,
-    id: &str,
-    linker: ArtifactRef,
-    response: ArtifactRef,
-    mut inputs: BTreeMap<String, ArtifactRef>,
-    environment: BTreeMap<String, RecipeWord>,
-    runtime_mounts: BTreeMap<String, String>,
-) -> Result<(ArtifactRef, ArtifactRef), RunError> {
-    produced(&linker)?;
-    produced(&response)?;
-    let link_id = format!("{id}.link");
-    let run_id = format!("{id}.run");
-    if program.steps.iter().any(|step| step.id == link_id || step.id == run_id) {
-        return Err(error("native guard collides with existing source steps"));
-    }
-    merge(&mut inputs, "native-linker", linker)?;
-    merge(&mut inputs, "native-link-response", response)?;
-    let executable = product(&program.stage_id, &link_id, "executable");
-    let mut run_inputs = inputs.clone();
-    merge(&mut run_inputs, "native-guard", executable.clone())?;
-    program.steps.extend([
-        RecipeStep {
-            id: link_id,
-            inputs,
-            outputs: outputs("executable", ArtifactKind::Executable, BYTES_MAX),
-            operation: RecipeOperation::Exec {
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "native-linker".into(),
-                invocation_input: None,
-                arguments: vec![prefixed("@", input("native-link-response", ""))],
-                environment: environment.clone(),
-                runtime_mounts: runtime_mounts.clone(),
-                cwd_input: None,
-                cwd_output: None,
-                output_seeds: BTreeMap::new(),
-                stdin_input: None,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                guard: None,
-            },
-        },
-        RecipeStep {
-            id: run_id.clone(),
-            inputs: run_inputs,
-            outputs: BTreeMap::from([
-                ("stdout".into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: BYTES_MAX,
-                }),
-                ("stderr".into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: BYTES_MAX,
-                }),
-                ("exit-status".into(), RecipeOutput {
-                    kind: ArtifactKind::Text,
-                    bytes_max: 4,
-                }),
-            ]),
-            operation: RecipeOperation::Exec {
-                command_state: None,
-                merge_stderr: false,
-                executable_input: "native-guard".into(),
-                invocation_input: None,
-                arguments: Vec::new(),
-                environment,
-                runtime_mounts,
-                cwd_input: None,
-                cwd_output: None,
-                output_seeds: BTreeMap::new(),
-                stdin_input: None,
-                exit_policy: RecipeExitPolicy::Exact { code: 0 },
-                guard: None,
-            },
-        },
-    ]);
-    Ok((executable, product(&program.stage_id, &run_id, "stdout")))
 }
 
 #[derive(Clone, Copy, Debug)]
