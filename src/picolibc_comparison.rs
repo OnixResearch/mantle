@@ -29,6 +29,7 @@ const MAX_BEHAVIOR_FAILURES: usize = 256;
 const MAX_REASONS: usize = 64;
 const MAX_FIELD_CHARS: usize = 4_096;
 const MAX_EVIDENCE_DIGESTS: usize = 64;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 
 const ROLE_MESON: &str = "meson";
@@ -134,10 +135,6 @@ pub(crate) fn comparison_non_claims() -> Vec<String> {
     .collect()
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn field_bounded(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
@@ -195,7 +192,9 @@ fn blocked_reasons(facts: &ComparisonFacts) -> Vec<String> {
     if facts.behavior.positive_total == 0 || facts.behavior.negative_total == 0 {
         reasons.push("missing behavior matrix evidence".to_string());
     }
-    if !is_blake3_hex(&facts.identity.first_build_digest) || !is_blake3_hex(&facts.identity.second_build_digest) {
+    if !crate::is_lower_hex_64(&facts.identity.first_build_digest)
+        || !crate::is_lower_hex_64(&facts.identity.second_build_digest)
+    {
         reasons.push("missing or malformed isolated-build identity digests".to_string());
     }
     debug_assert!(reasons.len() <= MAX_REASONS, "reasons stay bounded");

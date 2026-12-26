@@ -273,7 +273,7 @@ fn validate_named_digests(digests: &[NixFreeDemoNamedDigest], code: &str) -> Res
         if digest.name.trim().is_empty() {
             return Err(diagnostic(code, "digest name is required"));
         }
-        if !is_blake3_hex(&digest.digest_blake3) {
+        if !crate::is_lower_hex_64(&digest.digest_blake3) {
             return Err(diagnostic(code, "digest value is not a BLAKE3 hex digest"));
         }
     }
@@ -288,7 +288,7 @@ fn validate_evidence_refs(refs: &[NixFreeDemoEvidenceRef]) -> Result<(), NixFree
         if reference.bundle_path.trim().is_empty() {
             return Err(diagnostic("transcript-path", "transcript bundle path is required"));
         }
-        if !is_blake3_hex(&reference.digest_blake3) {
+        if !crate::is_lower_hex_64(&reference.digest_blake3) {
             return Err(diagnostic("transcript-digest", "transcript digest is not a BLAKE3 hex digest"));
         }
     }
@@ -300,7 +300,7 @@ fn has_matching_stage_digests(input: &NixFreeDemoManifestInput) -> bool {
         input.stage1_binary_blake3.as_deref(),
         input.stage2_binary_blake3.as_deref(),
     ];
-    let valid = stage_digests.iter().flatten().filter(|digest| is_blake3_hex(digest)).count();
+    let valid = stage_digests.iter().flatten().filter(|digest| crate::is_lower_hex_64(digest)).count();
     valid == SUCCESS_STAGE_DIGEST_COUNT && input.stage1_binary_blake3 == input.stage2_binary_blake3
 }
 
@@ -371,7 +371,7 @@ fn validate_fixed_point(summary: &NixFreeDemoMachineSummary, diagnostics: &mut V
         diagnostics.push(diagnostic(MISSING_FIXED_POINT_EVIDENCE, "stage2 binary digest is missing"));
         return;
     };
-    if stage1 != stage2 || !is_blake3_hex(stage1) {
+    if stage1 != stage2 || !crate::is_lower_hex_64(stage1) {
         diagnostics.push(diagnostic(
             MISSING_FIXED_POINT_EVIDENCE,
             "stage1/stage2 binary digests are absent, invalid, or different",
@@ -383,7 +383,7 @@ fn validate_source_root(summary: &NixFreeDemoMachineSummary, diagnostics: &mut V
     if summary.source_root_identity.trim().is_empty() {
         diagnostics.push(diagnostic(INVALID_SOURCE_ROOT_IDENTITY, "source-root identity is missing"));
     }
-    if !is_blake3_hex(&summary.toolchain_policy_digest_blake3) {
+    if !crate::is_lower_hex_64(&summary.toolchain_policy_digest_blake3) {
         diagnostics
             .push(diagnostic(INVALID_TOOLCHAIN_POLICY_DIGEST, "toolchain policy digest is not a BLAKE3 hex digest"));
     }
@@ -423,9 +423,7 @@ fn diagnostic(code: &str, message: impl AsRef<str>) -> NixFreeDemoDiagnostic {
     }
 }
 
-pub(crate) fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LEN && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
+pub(crate) use crate::is_lower_hex_64 as is_blake3_hex;
 
 #[cfg(test)]
 mod tests {

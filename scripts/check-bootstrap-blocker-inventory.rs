@@ -1091,7 +1091,7 @@ fn full_source_fixed_point_report_is_valid(fixed_point: &str) -> bool {
     let Some(source_state_blake3) = json_string_field(fixed_point, "source_state_blake3") else {
         return false;
     };
-    if !is_blake3_hex(source_state_blake3) {
+    if parse_blake3_hex(source_state_blake3).is_none() {
         return false;
     }
     let Some(stage1_blake3) = json_string_field(fixed_point, "stage1_binary_blake3") else {
@@ -1100,10 +1100,13 @@ fn full_source_fixed_point_report_is_valid(fixed_point: &str) -> bool {
     let Some(stage2_blake3) = json_string_field(fixed_point, "stage2_binary_blake3") else {
         return false;
     };
-    if !is_blake3_hex(stage1_blake3) {
+    let Some(stage1_bytes) = parse_blake3_hex(stage1_blake3) else {
         return false;
-    }
-    if stage1_blake3 != stage2_blake3 {
+    };
+    let Some(stage2_bytes) = parse_blake3_hex(stage2_blake3) else {
+        return false;
+    };
+    if stage1_bytes != stage2_bytes {
         return false;
     }
     let override_needle = format!("\"source_override_count\": {FULL_SOURCE_OVERRIDE_COUNT}");
@@ -1135,18 +1138,26 @@ fn json_string_field<'a>(content: &'a str, field: &str) -> Option<&'a str> {
     value_tail.get(..value_bytes)
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    if value.len() != BLAKE3_HEX_BYTES {
-        return false;
+fn parse_blake3_hex(value: &str) -> Option<[u8; 32]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != BLAKE3_HEX_BYTES {
+        return None;
     }
-    value.bytes().all(is_lower_hex_byte)
+    let mut digest = [0u8; 32];
+    for (slot, pair) in digest.iter_mut().zip(bytes.chunks_exact(2)) {
+        let high = decode_lower_hex_nibble(pair[0])?;
+        let low = decode_lower_hex_nibble(pair[1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(digest)
 }
 
-fn is_lower_hex_byte(byte: u8) -> bool {
-    if byte.is_ascii_digit() {
-        return true;
+fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(byte.wrapping_sub(b'a').wrapping_add(10)),
+        _ => None,
     }
-    (b'a'..=b'f').contains(&byte)
 }
 
 fn checked_binutils_tcc_tool_smoke() -> bool {

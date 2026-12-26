@@ -24,6 +24,7 @@ const MAX_BINDINGS: usize = 64;
 const MAX_EVIDENCE_DIGESTS: usize = 64;
 const MAX_REASONS: usize = 64;
 const MAX_FIELD_CHARS: usize = 4_096;
+#[cfg(test)]
 const BLAKE3_HEX_CHARS: usize = 64;
 
 const SEAM_EMBEDDED_EVALUATOR: &str = "embedded-evaluator";
@@ -180,10 +181,6 @@ pub(crate) fn required_seam_names() -> BTreeSet<&'static str> {
     ])
 }
 
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_CHARS && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn field_bounded(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
@@ -218,7 +215,7 @@ pub(crate) fn validate_facts(facts: &AssessmentFacts) -> Result<(), String> {
             return Err(format!("evidence digests exceed {MAX_EVIDENCE_DIGESTS}"));
         }
         for digest in &route_facts.evidence_digests {
-            if !is_blake3_hex(digest) {
+            if !crate::is_lower_hex_64(digest) {
                 return Err(format!("malformed evidence digest for route {}", route_name(&route_facts.route)));
             }
         }

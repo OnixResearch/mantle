@@ -7,13 +7,10 @@ use crate::errors::RunError;
 const MAX_VENDOR_ROWS: usize = 128;
 const MAX_VENDOR_FILES: usize = 100_000;
 const VENDOR_NON_CLAIM_FRAGMENT: &str = "identity/freshness only";
+#[cfg(test)]
 const BLAKE3_HEX_LENGTH: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VendorFileIdentity {
-    pub path: String,
-    pub digest_blake3: String,
-}
+pub(crate) type VendorFileIdentity = crate::nickel_export::ExportSourceRef;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VendorManifestRow {
@@ -27,11 +24,7 @@ pub(crate) struct VendorManifestRow {
     pub non_claims: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MeasuredVendorFile {
-    pub path: String,
-    pub digest_blake3: String,
-}
+pub(crate) type MeasuredVendorFile = crate::nickel_export::ExportSourceRef;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VendorManifestValidationInput {
@@ -39,31 +32,17 @@ pub(crate) struct VendorManifestValidationInput {
     pub measured_files: Vec<MeasuredVendorFile>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VendorManifestValidationReport {
-    pub valid: bool,
-    pub diagnostics: Vec<String>,
-}
+pub(crate) type VendorManifestValidationReport = crunch_release_core::CairnReleaseEvidenceReport;
 
 // r[impl mantle.source_transports.vendor_source_manifests.validation]
 pub(crate) fn validate_vendor_manifest(input: &VendorManifestValidationInput) -> VendorManifestValidationReport {
     let mut diagnostics = Vec::new();
-    validate_count(
-        CountBound {
-            field_name: "rows",
-            actual_count: input.rows.len(),
-            maximum_count: MAX_VENDOR_ROWS,
-        },
-        &mut diagnostics,
-    );
-    validate_count(
-        CountBound {
-            field_name: "measured_files",
-            actual_count: input.measured_files.len(),
-            maximum_count: MAX_VENDOR_FILES,
-        },
-        &mut diagnostics,
-    );
+    if input.rows.len() > MAX_VENDOR_ROWS {
+        diagnostics.push(format!("vendor manifest rows exceeds maximum count {MAX_VENDOR_ROWS}"));
+    }
+    if input.measured_files.len() > MAX_VENDOR_FILES {
+        diagnostics.push(format!("vendor manifest measured_files exceeds maximum count {MAX_VENDOR_FILES}"));
+    }
     let measured = measured_file_map(&input.measured_files, &mut diagnostics);
     for row in &input.rows {
         validate_vendor_row(row, &measured, &mut diagnostics);
@@ -98,25 +77,13 @@ pub(crate) fn measure_vendor_files(
     Ok(measured)
 }
 
-struct CountBound<'a> {
-    field_name: &'a str,
-    actual_count: usize,
-    maximum_count: usize,
-}
-
-fn validate_count(bound: CountBound<'_>, diagnostics: &mut Vec<String>) {
-    if bound.actual_count > bound.maximum_count {
-        diagnostics.push(format!("vendor manifest {} exceeds maximum count {}", bound.field_name, bound.maximum_count));
-    }
-}
-
 fn measured_file_map(measured_files: &[MeasuredVendorFile], diagnostics: &mut Vec<String>) -> BTreeMap<String, String> {
     let mut measured = BTreeMap::new();
     for file in measured_files {
         if !is_safe_relative_path(&file.path) {
             diagnostics.push(format!("measured file path is unsafe: {}", file.path));
         }
-        if !is_blake3_hex(&file.digest_blake3) {
+        if !crate::is_lower_hex_64(&file.digest_blake3) {
             diagnostics.push(format!("measured file digest is not BLAKE3 hex: {}", file.path));
         }
         if measured.insert(file.path.clone(), file.digest_blake3.clone()).is_some() {
@@ -173,7 +140,7 @@ fn validate_expected_files(
     }
     for expected in &row.expected_files {
         validate_expected_file_path(row, expected, diagnostics);
-        if !is_blake3_hex(&expected.digest_blake3) {
+        if !crate::is_lower_hex_64(&expected.digest_blake3) {
             diagnostics.push(format!("expected file digest is not BLAKE3 hex: {}", expected.path));
         }
         match measured.get(&expected.path) {
@@ -226,10 +193,6 @@ fn is_safe_relative_path(value: &str) -> bool {
 fn path_is_under(path: &str, selected: impl AsRef<str>) -> bool {
     let selected = selected.as_ref();
     path == selected || path.strip_prefix(selected).is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

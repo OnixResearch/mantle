@@ -110,10 +110,6 @@ pub struct BinaryVerifyReport {
     pub failure_reasons: Vec<String>,
 }
 
-fn is_valid_blake3_hex(hex: &str) -> bool {
-    hex.len() == 64 && HEXLOWER.decode(hex.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
-}
-
 fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
@@ -431,7 +427,7 @@ fn validate_claims_for_signing(claims: &MantleProvenanceClaims) -> Result<(), Ru
             claims.schema
         )));
     }
-    if !is_valid_blake3_hex(&claims.elf_load_segments_blake3) {
+    if !crate::is_lower_hex_64(&claims.elf_load_segments_blake3) {
         return Err(RunError::Internal(format!(
             "invalid elf_load_segments_blake3 `{}` (expected 64 lowercase hex characters)",
             claims.elf_load_segments_blake3
@@ -569,7 +565,7 @@ pub fn verify_elf_provenance_offline_with_options(
 
     match provenance.claims.schema.as_str() {
         SLSA_PROVENANCE_SCHEMA_V2 => {
-            if !is_valid_blake3_hex(&provenance.claims.elf_load_segments_blake3) {
+            if !crate::is_lower_hex_64(&provenance.claims.elf_load_segments_blake3) {
                 failure_reasons.push(format!(
                     "invalid elf_load_segments_blake3 `{}` (expected 64 lowercase hex characters)",
                     provenance.claims.elf_load_segments_blake3

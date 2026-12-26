@@ -27,8 +27,6 @@ pub const FRONTEND_ARTIFACT_EXPORT_DIAG_DIGEST_MISMATCH: &str = "frontend-artifa
 pub const FRONTEND_ARTIFACT_EXPORT_DIAG_CONTENT_UNAVAILABLE: &str = "frontend-artifact-export-content-unavailable";
 pub const FRONTEND_ARTIFACT_EXPORT_DIAG_HIDDEN_FALLBACK: &str = "frontend-artifact-export-hidden-fallback";
 
-const HEX_CHARS_PER_BYTE: usize = 2;
-const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN.saturating_mul(HEX_CHARS_PER_BYTE);
 const RECEIPT_PREIMAGE_VERSION: &str = "mantle-frontend-artifact-export-receipt-preimage-v1";
 const RECEIPT_FIELD_SEPARATOR: &str = "\u{0}";
 const RECEIPT_RECORD_SEPARATOR: &str = "\n";
@@ -464,7 +462,7 @@ fn validate_expected_spec_digest(
     let Some(digest) = digest else {
         return;
     };
-    if !is_blake3_hex(digest) {
+    if !crate::is_lower_hex_64(digest) {
         diagnostics.push(diagnostic(
             FRONTEND_ARTIFACT_EXPORT_DIAG_INVALID_DIGEST,
             path,
@@ -503,11 +501,7 @@ fn is_blake3_prefixed_digest(value: &str) -> bool {
     let Some(hex) = value.strip_prefix(FRONTEND_ARTIFACT_EXPORT_DIGEST_PREFIX_BLAKE3) else {
         return false;
     };
-    is_blake3_hex(hex)
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH && value.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    crate::is_lower_hex_64(hex)
 }
 
 fn diagnostic(
@@ -641,7 +635,7 @@ mod tests {
         assert_eq!(receipt.artifact_kind, SAMPLE_ARTIFACT_KIND);
         assert_eq!(receipt.content_provenance[SAMPLE_PROVENANCE_KEY], SAMPLE_PROVENANCE_VALUE);
         assert_eq!(receipt.receipt_hash_algorithm, FRONTEND_ARTIFACT_EXPORT_HASH_ALGORITHM_BLAKE3);
-        assert!(is_blake3_hex(&receipt.receipt_hash));
+        assert!(crate::is_lower_hex_64(&receipt.receipt_hash));
         assert!(receipt.no_hidden_fallback);
     }
 

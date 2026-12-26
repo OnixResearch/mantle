@@ -251,7 +251,7 @@ fn validate_surface(surface: &Surface, path: &str, issues: &mut Vec<Issue>) {
         require_list(surface, &surface.artifacts.positive_fixtures, "artifacts/positive_fixtures", path, issues);
         require_list(surface, &surface.fixture_coverage, "fixture_coverage", path, issues);
         for (name, digest) in freshness_fields(&surface.freshness) {
-            if !is_blake3_hex(digest) {
+            if parse_blake3_hex(digest).is_none() {
                 push_issue(
                     issues,
                     Issue::surface(
@@ -651,8 +651,18 @@ pub fn freshness_fields(freshness: &Freshness) -> Vec<(&'static str, &str)> {
     ]
 }
 
-pub fn is_blake3_hex(value: &str) -> bool {
+pub fn parse_blake3_hex(value: &str) -> Option<[u8; 32]> {
     let byte_count = u32::try_from(value.len()).unwrap_or(u32::MAX);
-    byte_count == BLAKE3_HEX_LENGTH_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    if byte_count != BLAKE3_HEX_LENGTH_CHARS || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    blake3::Hash::from_hex(value).ok().map(|hash| *hash.as_bytes())
 }
+
+mod digest_compat {
+    pub fn parsed_hex_present(value: &str) -> bool {
+        super::parse_blake3_hex(value).is_some()
+    }
+}
+
+pub use self::digest_compat::parsed_hex_present as is_blake3_hex;

@@ -66,6 +66,7 @@ pub(crate) const FRONTEND_SPEC_HASH_ANNOTATION: &str = "org.mantle.frontend.spec
 
 const HEX_CHARS_PER_BYTE: usize = 2;
 const SHA256_DIGEST_BYTES: usize = 32;
+#[cfg(test)]
 const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN.saturating_mul(HEX_CHARS_PER_BYTE);
 const SHA256_HEX_LENGTH: usize = SHA256_DIGEST_BYTES.saturating_mul(HEX_CHARS_PER_BYTE);
 pub(crate) const OCI_LAYER_MAX_COUNT: usize = 64;
@@ -527,9 +528,7 @@ fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-pub fn is_blake3_hex(value: &str) -> bool {
-    lower_hex(value, BLAKE3_HEX_LENGTH)
-}
+pub use crunch_store::is_canonical_blake3_hex as is_blake3_hex;
 
 pub fn is_sha256_digest(value: &str) -> bool {
     value.strip_prefix(SHA256_PREFIX).is_some_and(|digest| lower_hex(digest, SHA256_HEX_LENGTH))
