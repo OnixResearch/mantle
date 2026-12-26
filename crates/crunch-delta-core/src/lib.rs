@@ -19,6 +19,7 @@ mod model;
 mod negotiation;
 mod planner;
 pub mod quic_mesh_sync;
+pub mod unified_cas_chunk;
 
 pub use early_cutoff::EARLY_CUTOFF_DIGEST_HEX_BYTES;
 pub use early_cutoff::EarlyCutoffDecision;
