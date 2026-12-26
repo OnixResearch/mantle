@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::ReleaseEvidenceError;
 use crate::manifest::BundledArtifact;
+use crate::manifest::DiagnosticField;
 use crate::manifest::ExternalEvidence;
+use crate::manifest::ProviderFixedPointReleaseArtifactBinding;
 use crate::manifest::u32_count;
 use crate::manifest::validate_blake3_hex;
 use crate::manifest::validate_relative_member_path;
@@ -127,17 +129,9 @@ pub struct OpaqueEvidenceUpstreamValidationLink {
     pub receipt_hash_blake3: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueEvidenceSourceArtifactLink {
-    pub relative_path: String,
-    pub digest_blake3: String,
-}
+pub type OpaqueEvidenceSourceArtifactLink = ProviderFixedPointReleaseArtifactBinding;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpaqueEvidenceReleaseBinaryLink {
-    pub relative_path: String,
-    pub digest_blake3: String,
-}
+pub type OpaqueEvidenceReleaseBinaryLink = ProviderFixedPointReleaseArtifactBinding;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpaqueEvidencePolicyHash {
@@ -187,11 +181,6 @@ pub struct OpaqueEvidenceSidecarBindingReceipt {
     pub schema: String,
     pub binding_digest_blake3: String,
     pub binding: OpaqueEvidenceSidecarBinding,
-}
-
-struct DiagnosticField<'a> {
-    value: &'a str,
-    field_name: &'a str,
 }
 
 struct ExternalArtifactFields<'a> {

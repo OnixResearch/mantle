@@ -161,7 +161,7 @@ pub struct BuilderBuildReceipt {
     pub action_digest_blake3: DigestBytes,
     pub output_digest_blake3: DigestBytes,
     pub abi_digest_blake3: Option<DigestBytes>,
-    #[serde(with = "signature_hex")]
+    #[serde(with = "fixed_hex")]
     pub signature_bytes: SignatureBytes,
 }
 
@@ -463,33 +463,34 @@ fn check_digest_agreement(
 
 const _: () = assert!(usize::BITS <= 64, "quorum length prefix assumes <= 64-bit usize");
 
-fn update_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn update_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     let len_u64 = bytes.len() as u64;
     hasher.update(&len_u64.to_le_bytes());
     hasher.update(bytes);
 }
 
-fn is_valid_identifier(value: &str) -> bool {
+pub(crate) fn is_valid_identifier(value: &str) -> bool {
     let Ok(len_u32) = u32::try_from(value.len()) else {
         return false;
     };
     !value.is_empty() && len_u32 <= MAX_QUORUM_ID_BYTES && !value.chars().any(char::is_control)
 }
 
-mod signature_hex {
+pub(crate) mod fixed_hex {
     use super::*;
 
-    pub fn serialize<S>(bytes: &SignatureBytes, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<const N: usize, S>(bytes: &[u8; N], serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        let encoded = HEXLOWER.encode(bytes);
-        serializer.serialize_str(&encoded)
+        serializer.serialize_str(&HEXLOWER.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<SignatureBytes, D::Error>
+    pub fn deserialize<'de, const N: usize, D>(deserializer: D) -> Result<[u8; N], D::Error>
     where D: Deserializer<'de> {
         let encoded = String::deserialize(deserializer)?;
         let decoded = HEXLOWER.decode(encoded.as_bytes()).map_err(serde::de::Error::custom)?;
-        decoded.try_into().map_err(|_| serde::de::Error::custom("signature hex must decode to 64 bytes"))
+        decoded
+            .try_into()
+            .map_err(|_| serde::de::Error::custom(alloc::format!("expected {N}-byte lowercase hex value")))
     }
 }
 

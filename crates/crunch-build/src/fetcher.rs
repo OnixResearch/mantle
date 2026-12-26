@@ -350,61 +350,15 @@ pub fn verify_flat_hash_with_limit(
     verify_hash_bytes(out_path, expected, name, &actual_bytes)
 }
 
-enum FlatHasher {
-    Sha256(sha2::Sha256),
-    Sha512(sha2::Sha512),
-    Sha1(sha1::Sha1),
-    Md5(md5::Md5),
-    Blake3(Box<blake3::Hasher>),
-}
-
-impl FlatHasher {
-    fn new(algo: HashAlgo) -> Self {
-        use sha2::Digest;
-        match algo {
-            HashAlgo::Sha256 => Self::Sha256(sha2::Sha256::new()),
-            HashAlgo::Sha512 => Self::Sha512(sha2::Sha512::new()),
-            HashAlgo::Sha1 => Self::Sha1(sha1::Sha1::new()),
-            HashAlgo::Md5 => Self::Md5(md5::Md5::new()),
-            HashAlgo::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
-        }
-    }
-
-    fn update(&mut self, chunk: &[u8]) {
-        use sha2::Digest;
-        match self {
-            Self::Sha256(hasher) => hasher.update(chunk),
-            Self::Sha512(hasher) => hasher.update(chunk),
-            Self::Sha1(hasher) => hasher.update(chunk),
-            Self::Md5(hasher) => hasher.update(chunk),
-            Self::Blake3(hasher) => {
-                hasher.update(chunk);
-            }
-        }
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        use sha2::Digest;
-        match self {
-            Self::Sha256(hasher) => hasher.finalize().to_vec(),
-            Self::Sha512(hasher) => hasher.finalize().to_vec(),
-            Self::Sha1(hasher) => hasher.finalize().to_vec(),
-            Self::Md5(hasher) => hasher.finalize().to_vec(),
-            Self::Blake3(hasher) => hasher.finalize().as_bytes().to_vec(),
-        }
-    }
-}
-
-fn hash_reader_bounded(
+fn hash_reader_with_sink(
     reader: &mut impl io::Read,
-    algo: HashAlgo,
     limit_bytes: u64,
     resource: &str,
-) -> Result<Vec<u8>, FetchError> {
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), FetchError> {
     assert!(limit_bytes > 0, "hash byte limit must be positive");
     assert!(!resource.is_empty(), "resource label must not be empty");
 
-    let mut hasher = FlatHasher::new(algo);
     let mut buffer = vec![0u8; FLAT_HASH_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
 
@@ -413,7 +367,7 @@ fn hash_reader_bounded(
         let read_bytes = match reader.read(&mut buffer) {
             Ok(0) => {
                 debug_assert!(total_bytes <= limit_bytes, "hashed bytes must stay within limit");
-                return Ok(hasher.finalize());
+                return Ok(());
             }
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -426,11 +380,42 @@ fn hash_reader_bounded(
                 limit_bytes,
             });
         }
-        hasher.update(&buffer[..read_bytes]);
+        update(&buffer[..read_bytes]);
         total_bytes = next_total;
     }
 
     Err(FetchError::Io(io::Error::other("hash reader exceeded iteration bound")))
+}
+
+fn hash_digest_reader<D: sha2::Digest>(
+    reader: &mut impl io::Read,
+    limit_bytes: u64,
+    resource: &str,
+) -> Result<Vec<u8>, FetchError> {
+    let mut hasher = D::new();
+    hash_reader_with_sink(reader, limit_bytes, resource, |chunk| hasher.update(chunk))?;
+    Ok(hasher.finalize().to_vec())
+}
+
+fn hash_reader_bounded(
+    reader: &mut impl io::Read,
+    algo: HashAlgo,
+    limit_bytes: u64,
+    resource: &str,
+) -> Result<Vec<u8>, FetchError> {
+    match algo {
+        HashAlgo::Sha256 => hash_digest_reader::<sha2::Sha256>(reader, limit_bytes, resource),
+        HashAlgo::Sha512 => hash_digest_reader::<sha2::Sha512>(reader, limit_bytes, resource),
+        HashAlgo::Sha1 => hash_digest_reader::<sha1::Sha1>(reader, limit_bytes, resource),
+        HashAlgo::Md5 => hash_digest_reader::<md5::Md5>(reader, limit_bytes, resource),
+        HashAlgo::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            hash_reader_with_sink(reader, limit_bytes, resource, |chunk| {
+                hasher.update(chunk);
+            })?;
+            Ok(hasher.finalize().as_bytes().to_vec())
+        }
+    }
 }
 
 pub fn verify_recursive_hash(out_path: &Path, expected: &NixHash, name: &str) -> Result<(), FetchError> {

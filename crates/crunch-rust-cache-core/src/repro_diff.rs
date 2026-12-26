@@ -20,6 +20,9 @@ use core::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::canonical_ar::trim_ascii_spaces;
+use crate::canonical_elf::align_up;
+
 /// Schema identifier for canonical JSON structural reproducibility diff reports.
 pub const REPRO_DIFF_REPORT_SCHEMA: &str = "mantle.rust-repro-diff-report.v1";
 
@@ -676,9 +679,9 @@ fn parse_gnu_build_id_note_aligned(data: &[u8], note_align: usize) -> Option<Str
         if header_end > data.len() {
             return None;
         }
-        let namesz = usize::try_from(read_u32_le(data, offset)?).ok()?;
-        let descsz = usize::try_from(read_u32_le(data, offset.checked_add(4)?)?).ok()?;
-        let note_type = read_u32_le(data, offset.checked_add(8)?)?;
+        let namesz = usize::try_from(read_le_bytes(data, offset).map(u32::from_le_bytes)?).ok()?;
+        let descsz = usize::try_from(read_le_bytes(data, offset.checked_add(4)?).map(u32::from_le_bytes)?).ok()?;
+        let note_type = read_le_bytes(data, offset.checked_add(8)?).map(u32::from_le_bytes)?;
 
         let name_end = header_end.checked_add(namesz)?;
         if name_end > data.len() {
@@ -1287,16 +1290,6 @@ fn resolve_ar_extended_name(extended_names: Option<&[u8]>, offset_bytes: &[u8], 
     }
 }
 
-fn trim_ascii_spaces(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&b' ', rest)) = bytes.split_first() {
-        bytes = rest;
-    }
-    while let Some((&b' ', rest)) = bytes.split_last() {
-        bytes = rest;
-    }
-    bytes
-}
-
 fn ascii_field_string(bytes: &[u8]) -> Option<String> {
     let trimmed = trim_ascii_spaces(bytes);
     let text = core::str::from_utf8(trimmed).ok()?;
@@ -1311,10 +1304,10 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
         return None;
     }
 
-    let e_shoff = read_u64_le(bytes, 40)?;
-    let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
-    let e_shnum = usize::from(read_u16_le(bytes, 60)?);
-    let e_shstrndx = usize::from(read_u16_le(bytes, 62)?);
+    let e_shoff = read_le_bytes(bytes, 40).map(u64::from_le_bytes)?;
+    let e_shentsize = usize::from(read_le_bytes(bytes, 58).map(u16::from_le_bytes)?);
+    let e_shnum = usize::from(read_le_bytes(bytes, 60).map(u16::from_le_bytes)?);
+    let e_shstrndx = usize::from(read_le_bytes(bytes, 62).map(u16::from_le_bytes)?);
 
     if e_shoff == 0 || e_shentsize < ELF64_SHDR_MIN_BYTES || e_shnum == 0 || e_shnum > MAX_ELF_SECTIONS {
         return None;
@@ -1330,8 +1323,10 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
     }
 
     let strtab_hdr_off = shoff_usize.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
-    let strtab_offset = usize::try_from(read_u64_le(bytes, strtab_hdr_off.checked_add(24)?)?).ok()?;
-    let strtab_size = usize::try_from(read_u64_le(bytes, strtab_hdr_off.checked_add(32)?)?).ok()?;
+    let strtab_offset =
+        usize::try_from(read_le_bytes(bytes, strtab_hdr_off.checked_add(24)?).map(u64::from_le_bytes)?).ok()?;
+    let strtab_size =
+        usize::try_from(read_le_bytes(bytes, strtab_hdr_off.checked_add(32)?).map(u64::from_le_bytes)?).ok()?;
     let strtab_end = strtab_offset.checked_add(strtab_size)?;
     if strtab_end > bytes.len() {
         return None;
@@ -1341,11 +1336,11 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
     let mut sections = Vec::with_capacity(e_shnum);
     for idx in 0..e_shnum {
         let hdr_off = shoff_usize.checked_add(idx.checked_mul(e_shentsize)?)?;
-        let sh_name = usize::try_from(read_u32_le(bytes, hdr_off)?).ok()?;
-        let sh_type = read_u32_le(bytes, hdr_off.checked_add(4)?)?;
-        let sh_flags = read_u64_le(bytes, hdr_off.checked_add(8)?)?;
-        let sh_offset = read_u64_le(bytes, hdr_off.checked_add(24)?)?;
-        let sh_size = read_u64_le(bytes, hdr_off.checked_add(32)?)?;
+        let sh_name = usize::try_from(read_le_bytes(bytes, hdr_off).map(u32::from_le_bytes)?).ok()?;
+        let sh_type = read_le_bytes(bytes, hdr_off.checked_add(4)?).map(u32::from_le_bytes)?;
+        let sh_flags = read_le_bytes(bytes, hdr_off.checked_add(8)?).map(u64::from_le_bytes)?;
+        let sh_offset = read_le_bytes(bytes, hdr_off.checked_add(24)?).map(u64::from_le_bytes)?;
+        let sh_size = read_le_bytes(bytes, hdr_off.checked_add(32)?).map(u64::from_le_bytes)?;
 
         let name = read_cstr_bounded(shstrtab, sh_name, MAX_SECTION_NAME_BYTES)?;
         let data: &[u8] = if sh_type == SHT_NOBITS || sh_type == SHT_NULL {
@@ -1378,22 +1373,9 @@ fn parse_elf64_le_internal(bytes: &[u8]) -> Option<Vec<ParsedElfSection<'_>>> {
     Some(sections)
 }
 
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let slice: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
-    Some(u16::from_le_bytes(slice))
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let slice: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
-    Some(u32::from_le_bytes(slice))
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
-    let end = offset.checked_add(8)?;
-    let slice: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
-    Some(u64::from_le_bytes(slice))
+fn read_le_bytes<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+    let end = offset.checked_add(N)?;
+    bytes.get(offset..end)?.try_into().ok()
 }
 
 fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<String> {
@@ -1406,16 +1388,6 @@ fn read_cstr_bounded(table: &[u8], offset: usize, max_len: usize) -> Option<Stri
         end = end.saturating_add(1);
     }
     Some(String::from_utf8_lossy(&slice[..end]).into_owned())
-}
-
-fn align_up(value: usize, align: usize) -> Option<usize> {
-    assert!(align == 4 || align == 8);
-    let rem = value % align;
-    if rem == 0 {
-        Some(value)
-    } else {
-        value.checked_add(align - rem)
-    }
 }
 
 fn decode_dwarf_printable_str(raw: &[u8]) -> Option<String> {
@@ -1525,23 +1497,23 @@ fn extract_build_id_from_elf_phdrs(bytes: &[u8]) -> Option<String> {
     if &bytes[0..4] != ELF_MAGIC || bytes[4] != ELF_CLASS_64 || bytes[5] != ELF_DATA_LSB || bytes[6] != 1 {
         return None;
     }
-    let e_ehsize = usize::from(read_u16_le(bytes, 52)?);
+    let e_ehsize = usize::from(read_le_bytes(bytes, 52).map(u16::from_le_bytes)?);
     if e_ehsize != ELF64_EHDR_MIN_BYTES {
         return None;
     }
 
     // Strict stripped-section guard: only fall back to PT_NOTE when section headers are cleanly absent.
-    let e_shoff = read_u64_le(bytes, 40)?;
-    let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
-    let e_shnum = usize::from(read_u16_le(bytes, 60)?);
-    let e_shstrndx = usize::from(read_u16_le(bytes, 62)?);
+    let e_shoff = read_le_bytes(bytes, 40).map(u64::from_le_bytes)?;
+    let e_shentsize = usize::from(read_le_bytes(bytes, 58).map(u16::from_le_bytes)?);
+    let e_shnum = usize::from(read_le_bytes(bytes, 60).map(u16::from_le_bytes)?);
+    let e_shstrndx = usize::from(read_le_bytes(bytes, 62).map(u16::from_le_bytes)?);
     if e_shoff != 0 || e_shnum != 0 || e_shstrndx != 0 || (e_shentsize != 0 && e_shentsize != ELF64_SHDR_MIN_BYTES) {
         return None;
     }
 
-    let e_phoff = read_u64_le(bytes, 32)?;
-    let e_phentsize = usize::from(read_u16_le(bytes, 54)?);
-    let e_phnum = usize::from(read_u16_le(bytes, 56)?);
+    let e_phoff = read_le_bytes(bytes, 32).map(u64::from_le_bytes)?;
+    let e_phentsize = usize::from(read_le_bytes(bytes, 54).map(u16::from_le_bytes)?);
+    let e_phnum = usize::from(read_le_bytes(bytes, 56).map(u16::from_le_bytes)?);
     if e_phoff == 0 || e_phentsize != ELF64_PHDR_MIN_BYTES || e_phnum == 0 || e_phnum > MAX_ELF_PROGRAM_HEADERS {
         return None;
     }
@@ -1557,13 +1529,13 @@ fn extract_build_id_from_elf_phdrs(bytes: &[u8]) -> Option<String> {
 
     for idx in 0..e_phnum {
         let hdr_off = phoff_usize.checked_add(idx.checked_mul(e_phentsize)?)?;
-        let p_type = read_u32_le(bytes, hdr_off)?;
+        let p_type = read_le_bytes(bytes, hdr_off).map(u32::from_le_bytes)?;
         if p_type != PT_NOTE {
             continue;
         }
-        let p_offset = usize::try_from(read_u64_le(bytes, hdr_off.checked_add(8)?)?).ok()?;
-        let p_filesz = usize::try_from(read_u64_le(bytes, hdr_off.checked_add(32)?)?).ok()?;
-        let p_align = read_u64_le(bytes, hdr_off.checked_add(48)?)?;
+        let p_offset = usize::try_from(read_le_bytes(bytes, hdr_off.checked_add(8)?).map(u64::from_le_bytes)?).ok()?;
+        let p_filesz = usize::try_from(read_le_bytes(bytes, hdr_off.checked_add(32)?).map(u64::from_le_bytes)?).ok()?;
+        let p_align = read_le_bytes(bytes, hdr_off.checked_add(48)?).map(u64::from_le_bytes)?;
         let note_align = match p_align {
             0 | 1 | 4 => 4usize,
             8 => 8usize,

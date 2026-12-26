@@ -833,18 +833,17 @@ impl IncrementalEvalGraph {
     }
 }
 
-struct BoundSocketGuard {
+struct BoundUnixSocket {
+    listener: UnixListener,
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    dev_ino: (u64, u64),
 }
 
-impl Drop for BoundSocketGuard {
+impl Drop for BoundUnixSocket {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
-            && meta.dev() == self.dev
-            && meta.ino() == self.ino
+            && (meta.dev(), meta.ino()) == self.dev_ino
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -865,7 +864,7 @@ impl HotEvalDaemon {
     pub fn bind(socket_path: impl AsRef<Path>, config: HotDaemonConfig) -> Result<Self, HotDaemonError> {
         config.validate()?;
         let socket_path = socket_path.as_ref().to_path_buf();
-        let (listener, guard) = bind_safe_unix_socket(&socket_path)?;
+        let bound = bind_safe_unix_socket(&socket_path)?;
 
         let graph = Arc::new(Mutex::new(IncrementalEvalGraph::with_config(config.clone())?));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -873,11 +872,10 @@ impl HotEvalDaemon {
 
         let accept_graph = Arc::clone(&graph);
         let accept_shutdown = Arc::clone(&shutdown_flag);
-        let accept_socket_path = socket_path.clone();
         let accept_conns = Arc::clone(&active_conns);
 
         let accept_thread = thread::Builder::new().name("mantle-hot-eval-daemon".to_string()).spawn(move || {
-            run_accept_loop(listener, guard, accept_socket_path, config, accept_graph, accept_shutdown, accept_conns);
+            run_accept_loop(bound, config, accept_graph, accept_shutdown, accept_conns);
         })?;
 
         Ok(Self {
@@ -1055,9 +1053,7 @@ impl HotEvalClient {
 }
 
 fn run_accept_loop(
-    listener: UnixListener,
-    _guard: BoundSocketGuard,
-    socket_path: PathBuf,
+    bound: BoundUnixSocket,
     config: HotDaemonConfig,
     graph: Arc<Mutex<IncrementalEvalGraph>>,
     shutdown_flag: Arc<AtomicBool>,
@@ -1068,7 +1064,7 @@ fn run_accept_loop(
     while !shutdown_flag.load(Ordering::Acquire) {
         workers.retain(|h| !h.is_finished());
 
-        let (stream, _) = match listener.accept() {
+        let (stream, _) = match bound.listener.accept() {
             Ok(pair) => pair,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -1100,7 +1096,7 @@ fn run_accept_loop(
         let conn_graph = Arc::clone(&graph);
         let conn_shutdown = Arc::clone(&shutdown_flag);
         let conn_config = config.clone();
-        let conn_socket = socket_path.clone();
+        let conn_socket = bound.path.clone();
         let conn_counter = Arc::clone(&active_conns);
 
         if let Ok(handle) = thread::Builder::new().name("mantle-hot-eval-conn".to_string()).spawn(move || {
@@ -1325,7 +1321,7 @@ fn validate_socket_parent(socket_path: &Path) -> Result<&Path, HotDaemonError> {
     Ok(parent)
 }
 
-fn bind_safe_unix_socket(socket_path: &Path) -> Result<(UnixListener, BoundSocketGuard), HotDaemonError> {
+fn bind_safe_unix_socket(socket_path: &Path) -> Result<BoundUnixSocket, HotDaemonError> {
     let _parent = validate_socket_parent(socket_path)?;
 
     match fs::symlink_metadata(socket_path) {
@@ -1385,12 +1381,11 @@ fn bind_safe_unix_socket(socket_path: &Path) -> Result<(UnixListener, BoundSocke
         return Err(HotDaemonError::Io(err));
     }
 
-    let guard = BoundSocketGuard {
+    Ok(BoundUnixSocket {
+        listener,
         path: socket_path.to_path_buf(),
-        dev: bound_meta.dev(),
-        ino: bound_meta.ino(),
-    };
-    Ok((listener, guard))
+        dev_ino: (bound_meta.dev(), bound_meta.ino()),
+    })
 }
 
 fn validate_client_socket_path(socket_path: &Path) -> Result<(), HotDaemonError> {
@@ -1940,14 +1935,9 @@ fn extract_shell_export(canonical_json: &str) -> Result<ShellExportPayload, HotD
 }
 
 fn is_valid_env_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !key.is_empty()
+        && !key.as_bytes()[0].is_ascii_digit()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn validate_env_key(key: &str) -> Result<(), HotDaemonError> {
@@ -1975,17 +1965,7 @@ fn render_env_scalar(key: &str, value: &serde_json::Value) -> Result<String, Hot
 }
 
 fn shell_single_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len().saturating_add(2));
-    out.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn estimate_entry_bytes(

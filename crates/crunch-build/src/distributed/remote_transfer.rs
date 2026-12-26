@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
 use crunch_remote_core::attempt::RemoteAttemptId;
 use crunch_remote_core::attempt::RemoteFenceGeneration;
@@ -95,9 +96,28 @@ const INITIAL_CHUNK_INDEX: u32 = 0;
 const INITIAL_CHUNK_OFFSET_BYTES: u64 = 0;
 const INITIAL_CHUNK_SEQUENCE: u64 = 0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferDigestTag;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferSessionIdTag;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteTransferArtifactIdTag;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferDigest(String);
+#[serde(transparent, bound = "")]
+pub struct RemoteTransferToken<Tag>(String, PhantomData<Tag>);
+
+impl<Tag> RemoteTransferToken<Tag> {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub type RemoteTransferDigest = RemoteTransferToken<RemoteTransferDigestTag>;
+pub type RemoteTransferSessionId = RemoteTransferToken<RemoteTransferSessionIdTag>;
+pub type RemoteTransferArtifactId = RemoteTransferToken<RemoteTransferArtifactIdTag>;
 
 impl RemoteTransferDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -105,17 +125,9 @@ impl RemoteTransferDigest {
         if !crunch_remote_core::output::is_blake3_hex_digest(&value) {
             return Err(RemoteTransferReasonCode::DigestInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferSessionId(String);
 
 impl RemoteTransferSessionId {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -123,17 +135,9 @@ impl RemoteTransferSessionId {
         if !crunch_remote_core::output::is_blake3_hex_digest(&value) {
             return Err(RemoteTransferReasonCode::SessionIdentityInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteTransferArtifactId(String);
 
 impl RemoteTransferArtifactId {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteTransferReasonCode> {
@@ -141,11 +145,7 @@ impl RemoteTransferArtifactId {
         if !is_transfer_artifact_id_valid(&value) {
             return Err(RemoteTransferReasonCode::ArtifactIdentityInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self(value, PhantomData))
     }
 }
 
@@ -502,19 +502,17 @@ impl RemoteTransferReasonCode {
     }
 }
 
+fn domain_transfer_digest(domain: &str, bytes: &[u8]) -> Result<RemoteTransferDigest, RemoteTransferReasonCode> {
+    let raw = transfer_domain_digest(domain, bytes).map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?;
+    Ok(RemoteTransferToken(blake3::Hash::from_bytes(raw).to_hex().to_string(), PhantomData))
+}
+
 pub fn canonical_remote_transfer_policy_digest(
     policy: RemoteTransferPolicy,
 ) -> Result<RemoteTransferDigest, RemoteTransferReasonCode> {
     policy.validate()?;
     let bytes = serde_json::to_vec(&policy).map_err(|_| RemoteTransferReasonCode::PolicySerializationFailed)?;
-    let digest = RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_POLICY_DOMAIN, &bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    );
+    let digest = domain_transfer_digest(TRANSFER_POLICY_DOMAIN, &bytes)?;
     debug_assert!(!bytes.is_empty());
     Ok(digest)
 }
@@ -555,14 +553,7 @@ pub fn canonicalize_remote_transfer_manifest(
     if canonical_bytes.len() > u32_to_usize(policy.control_bytes_max)? {
         return Err(RemoteTransferReasonCode::ManifestBoundsExceeded);
     }
-    let digest_blake3 = RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_MANIFEST_DOMAIN, &canonical_bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    );
+    let digest_blake3 = domain_transfer_digest(TRANSFER_MANIFEST_DOMAIN, &canonical_bytes)?;
     let artifact_count =
         u32::try_from(manifest.artifacts.len()).map_err(|_| RemoteTransferReasonCode::ManifestBoundsExceeded)?;
     debug_assert_eq!(artifact_count, totals.artifact_count);
@@ -1076,14 +1067,7 @@ fn checkpoint_payload_digest(
         reused_bytes: checkpoint.reused_bytes,
     };
     let bytes = serde_json::to_vec(&payload).map_err(|_| RemoteTransferReasonCode::CheckpointSerializationFailed)?;
-    Ok(RemoteTransferDigest(
-        blake3::Hash::from_bytes(
-            transfer_domain_digest(TRANSFER_CHECKPOINT_DOMAIN, &bytes)
-                .map_err(|_| RemoteTransferReasonCode::ArithmeticOverflow)?,
-        )
-        .to_hex()
-        .to_string(),
-    ))
+    domain_transfer_digest(TRANSFER_CHECKPOINT_DOMAIN, &bytes)
 }
 
 fn validate_checkpoint_counters(

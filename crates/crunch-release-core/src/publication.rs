@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use serde::Serialize;
 
 use crate::manifest::BLAKE3_HEX_LENGTH_CHARS;
-use crate::manifest::BundledArtifactKind;
+use crate::manifest::BundledArtifact;
 
 pub const RELEASE_PUBLICATION_PLAN_SCHEMA: &str = "mantle-release-publication-plan-v1";
 pub const RELEASE_PUBLICATION_ARTIFACTS_COUNT_MAX: u32 = 256;
@@ -47,13 +47,7 @@ pub enum PublicationDestinationObservation {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PublicationArtifactInput {
-    pub relative_path: String,
-    pub kind: BundledArtifactKind,
-    pub size_bytes: u64,
-    pub digest_blake3: String,
-}
+pub type PublicationArtifactInput = BundledArtifact;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PublicationPolicyFact {
@@ -597,6 +591,7 @@ pub fn publication_commit_eligible(phase: PublicationPhase, has_failures: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::BundledArtifactKind;
 
     const RELEASE_ID: &str = "mantle-test-release";
     const SOURCE_PATH: &str = "source/mantle-src.tar";

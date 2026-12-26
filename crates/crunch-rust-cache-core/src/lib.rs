@@ -219,13 +219,7 @@ const FILE_MODE_EXECUTABLE: u32 = 0o755;
 const FILE_MODE_REGULAR: u32 = 0o644;
 
 #[derive(Clone, Copy)]
-struct ValidationCode<'a>(&'a str);
-
-#[derive(Clone, Copy)]
-struct TypedRefRule<'a> {
-    prefix: &'a str,
-    code: ValidationCode<'a>,
-}
+pub(crate) struct ValidationCode<'a>(pub(crate) &'a str);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -462,10 +456,7 @@ pub fn validate_rust_result(result: &RustUnitResult) -> Result<(), RustCacheErro
 }
 
 pub fn canonical_result_index(action_ref: String, result_refs: Vec<String>) -> Result<RustResultIndex, RustCacheError> {
-    validate_typed_ref(&action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-index-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-index-action-ref-invalid"))?;
     let result_refs = sorted_unique(result_refs);
     validate_result_refs(&result_refs)?;
     let hashable = RustIndexHashable {
@@ -490,10 +481,7 @@ pub fn validate_result_index(index: &RustResultIndex) -> Result<(), RustCacheErr
     if index.schema != RUST_RESULT_INDEX_SCHEMA {
         return Err(RustCacheError::new("rust-result-index-schema-unsupported".to_string()));
     }
-    validate_typed_ref(&index.action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-index-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&index.action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-index-action-ref-invalid"))?;
     validate_result_refs(&index.result_refs)?;
     if index.result_refs != sorted_unique(index.result_refs.clone()) {
         return Err(RustCacheError::new("rust-result-index-not-canonical".to_string()));
@@ -550,10 +538,7 @@ pub fn plan_local_reuse(
     policy: &LocalCachePolicy,
     candidates: Vec<LocalCandidateFacts>,
 ) -> Result<LocalReusePlan, RustCacheError> {
-    validate_typed_ref(action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-local-action-ref-invalid"),
-    })?;
+    validate_typed_ref(action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-local-action-ref-invalid"))?;
     validate_local_cache_policy(policy)?;
     let max_candidates = usize::try_from(policy.max_candidates)
         .map_err(|_| RustCacheError::new("rust-local-candidate-limit-invalid"))?;
@@ -700,10 +685,7 @@ fn validate_build_facts(facts: &[RustBuildFact], limit: usize, code: &str) -> Re
 }
 
 fn validate_result_input(input: &RustUnitResultInput) -> Result<(), RustCacheError> {
-    validate_typed_ref(&input.action_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("rust-result-action-ref-invalid"),
-    })?;
+    validate_typed_ref(&input.action_ref, RUST_ACTION_REF_PREFIX, ValidationCode("rust-result-action-ref-invalid"))?;
     validate_castore_node(&input.root_node)?;
     if input.artifacts.is_empty() || input.artifacts.len() > MAX_RESULT_ARTIFACTS {
         return Err(RustCacheError::new("rust-result-artifact-count-invalid".to_string()));
@@ -733,10 +715,7 @@ fn validate_result_receipt_ref(receipt_ref: &str) -> Result<(), RustCacheError> 
     } else {
         "mantle-rust-receipt://blake3/"
     };
-    validate_typed_ref(receipt_ref, TypedRefRule {
-        prefix,
-        code: ValidationCode("rust-result-receipt-ref-invalid"),
-    })?;
+    validate_typed_ref(receipt_ref, prefix, ValidationCode("rust-result-receipt-ref-invalid"))?;
     assert!(receipt_ref.starts_with(prefix));
     assert!(!receipt_ref.is_empty());
     Ok(())
@@ -798,10 +777,7 @@ fn validate_result_refs(result_refs: &[String]) -> Result<(), RustCacheError> {
         return Err(RustCacheError::new("rust-result-index-count-invalid".to_string()));
     }
     for result_ref in result_refs {
-        validate_typed_ref(result_ref, TypedRefRule {
-            prefix: RUST_RESULT_REF_PREFIX,
-            code: ValidationCode("rust-result-index-ref-invalid"),
-        })?;
+        validate_typed_ref(result_ref, RUST_RESULT_REF_PREFIX, ValidationCode("rust-result-index-ref-invalid"))?;
     }
     assert!(!result_refs.is_empty());
     assert!(result_refs.len() <= MAX_RESULT_CANDIDATES);
@@ -937,7 +913,7 @@ pub fn is_valid_lower_hex64(value: &str) -> bool {
     decode_lower_hex32(value).is_some()
 }
 
-fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
+pub(crate) fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
     if !is_valid_lower_hex64(value) {
         return Err(RustCacheError::new(code.0.to_string()));
     }
@@ -946,12 +922,12 @@ fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCach
     Ok(())
 }
 
-fn validate_typed_ref(value: &str, rule: TypedRefRule<'_>) -> Result<(), RustCacheError> {
-    let Some(digest) = value.strip_prefix(rule.prefix) else {
-        return Err(RustCacheError::new(rule.code.0.to_string()));
+pub(crate) fn validate_typed_ref(value: &str, prefix: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
+    let Some(digest) = value.strip_prefix(prefix) else {
+        return Err(RustCacheError::new(code.0.to_string()));
     };
-    validate_blake3(digest, rule.code)?;
-    assert!(value.starts_with(rule.prefix));
+    validate_blake3(digest, code)?;
+    assert!(value.starts_with(prefix));
     assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
     Ok(())
 }
@@ -976,7 +952,7 @@ fn digest_ref(prefix: &str, domain: &[u8], value: &impl Serialize) -> Result<Str
     Ok(reference)
 }
 
-fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
+pub(crate) fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[DOMAIN_SEPARATOR]);
@@ -987,7 +963,7 @@ fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
     digest
 }
 
-fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
+pub(crate) fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
     let set = values.into_iter().collect::<BTreeSet<_>>();
     let values = set.into_iter().collect::<Vec<_>>();
     assert!(values.windows(2).all(|pair| pair[0] < pair[1]));

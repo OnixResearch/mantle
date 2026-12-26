@@ -79,9 +79,12 @@ use core::fmt;
 
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
-use serde::Serializer;
+
+use crate::quorum::MAX_QUORUM_ID_BYTES;
+use crate::quorum::fixed_hex;
+use crate::quorum::is_valid_identifier;
+use crate::quorum::update_length_prefixed;
 
 /// Canonical schema identifier for multi-OS build reproducibility quorum attestations.
 pub const CROSS_OS_QUORUM_SCHEMA_V1: &str = "mantle.cross-os-quorum.v1";
@@ -225,7 +228,7 @@ pub struct TrustedBuilderEntry {
     pub key_id: String,
     pub os_family: HostOsFamily,
     pub arch: HostArch,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     pub verifying_key: CrossOsKeyBytes,
 }
 
@@ -469,11 +472,11 @@ pub struct CrossOsBuildAttestation {
     pub os_family: HostOsFamily,
     pub arch: HostArch,
     pub build_recipe_id: String,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     pub input_tree_digest: CrossOsDigestBytes,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     pub output_artifact_digest: CrossOsDigestBytes,
-    #[serde(with = "bytes_64_hex")]
+    #[serde(with = "fixed_hex")]
     pub signature: CrossOsSignatureBytes,
 }
 
@@ -534,11 +537,11 @@ pub struct VerifiedBuilderSummary {
 pub struct VerifiedCrossOsQuorum {
     schema: String,
     build_recipe_id: String,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     input_tree_digest: CrossOsDigestBytes,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     output_artifact_digest: CrossOsDigestBytes,
-    #[serde(with = "bytes_32_hex")]
+    #[serde(with = "fixed_hex")]
     quorum_transcript_digest: CrossOsDigestBytes,
     distinct_os_families: Vec<HostOsFamily>,
     attesting_builders: Vec<VerifiedBuilderSummary>,
@@ -1239,52 +1242,7 @@ fn ct_eq_64(a: &CrossOsSignatureBytes, b: &CrossOsSignatureBytes) -> bool {
     diff == 0
 }
 
-fn update_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len_u64 = bytes.len() as u64;
-    hasher.update(&len_u64.to_le_bytes());
-    hasher.update(bytes);
-}
-
-fn is_valid_identifier(value: &str) -> bool {
-    let Ok(len_u32) = u32::try_from(value.len()) else {
-        return false;
-    };
-    !value.is_empty() && len_u32 <= MAX_CROSS_OS_ID_BYTES && !value.chars().any(char::is_control)
-}
-
-mod bytes_32_hex {
-    use super::*;
-
-    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.serialize_str(&HEXLOWER.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
-    where D: Deserializer<'de> {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = HEXLOWER.decode(encoded.as_bytes()).map_err(serde::de::Error::custom)?;
-        decoded
-            .try_into()
-            .map_err(|_| serde::de::Error::custom("expected 32-byte lowercase hex digest/key"))
-    }
-}
-
-mod bytes_64_hex {
-    use super::*;
-
-    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.serialize_str(&HEXLOWER.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
-    where D: Deserializer<'de> {
-        let encoded = String::deserialize(deserializer)?;
-        let decoded = HEXLOWER.decode(encoded.as_bytes()).map_err(serde::de::Error::custom)?;
-        decoded.try_into().map_err(|_| serde::de::Error::custom("expected 64-byte lowercase hex signature"))
-    }
-}
+const _: () = assert!(MAX_CROSS_OS_ID_BYTES == MAX_QUORUM_ID_BYTES);
 
 #[cfg(test)]
 mod tests {

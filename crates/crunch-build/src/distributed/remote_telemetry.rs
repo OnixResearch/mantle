@@ -251,11 +251,7 @@ pub struct RemoteMetricDescriptor {
     pub value: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteMetricLabelCandidate {
-    pub key: String,
-    pub value: String,
-}
+pub type RemoteMetricLabelCandidate = RemoteMetricLabel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -505,10 +501,7 @@ fn validate_metric_label_candidate(candidate: &RemoteMetricLabelCandidate) -> Re
     if !is_supported_label_key(&candidate.key) {
         return Err(RemoteTelemetryReasonCode::LabelKeyUnsupported);
     }
-    if !is_supported_label_value(RemoteMetricLabelRef {
-        key: &candidate.key,
-        value: &candidate.value,
-    }) {
+    if !is_supported_label_value(candidate) {
         return Err(RemoteTelemetryReasonCode::LabelValueUnsupported);
     }
     debug_assert!(!candidate.key.is_empty());
@@ -537,21 +530,16 @@ fn is_supported_label_key(value: &str) -> bool {
     matches!(value, "category" | "phase" | "result" | "route" | "retry" | "transfer" | "reason" | "capability")
 }
 
-struct RemoteMetricLabelRef<'a> {
-    key: &'a str,
-    value: &'a str,
-}
-
-fn is_supported_label_value(label: RemoteMetricLabelRef<'_>) -> bool {
-    match label.key {
-        "category" => enum_values::<RemoteTelemetryCategory>().contains(&label.value),
-        "phase" => enum_values::<RemoteTelemetryPhaseClass>().contains(&label.value),
-        "result" => enum_values::<RemoteTelemetryResultClass>().contains(&label.value),
-        "route" => enum_values::<RemoteTelemetryRouteClass>().contains(&label.value),
-        "retry" => enum_values::<RemoteTelemetryRetryClass>().contains(&label.value),
-        "transfer" => enum_values::<RemoteTelemetryTransferClass>().contains(&label.value),
-        "reason" => enum_values::<RemoteTelemetryReasonClass>().contains(&label.value),
-        "capability" => enum_values::<RemoteTelemetryCapabilityClass>().contains(&label.value),
+fn is_supported_label_value(label: &RemoteMetricLabel) -> bool {
+    match label.key.as_str() {
+        "category" => enum_values::<RemoteTelemetryCategory>().contains(&label.value.as_str()),
+        "phase" => enum_values::<RemoteTelemetryPhaseClass>().contains(&label.value.as_str()),
+        "result" => enum_values::<RemoteTelemetryResultClass>().contains(&label.value.as_str()),
+        "route" => enum_values::<RemoteTelemetryRouteClass>().contains(&label.value.as_str()),
+        "retry" => enum_values::<RemoteTelemetryRetryClass>().contains(&label.value.as_str()),
+        "transfer" => enum_values::<RemoteTelemetryTransferClass>().contains(&label.value.as_str()),
+        "reason" => enum_values::<RemoteTelemetryReasonClass>().contains(&label.value.as_str()),
+        "capability" => enum_values::<RemoteTelemetryCapabilityClass>().contains(&label.value.as_str()),
         _ => false,
     }
 }

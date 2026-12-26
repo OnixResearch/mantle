@@ -119,13 +119,7 @@ pub struct FilesystemNarEvidence {
     pub disposition: &'static str,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExpectedNarFacts {
-    pub algorithm: HashAlgo,
-    pub case_hack: CaseHackPolicy,
-    pub nar_size: u64,
-    pub digest: NixHash,
-}
+pub type ExpectedNarFacts = FilesystemNarObservation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NarFactMismatch {

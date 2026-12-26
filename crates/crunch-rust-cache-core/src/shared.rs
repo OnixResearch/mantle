@@ -17,11 +17,16 @@ use crate::MAX_RECORD_BYTES;
 use crate::MAX_STRING_BYTES;
 use crate::RUST_ACTION_REF_PREFIX;
 use crate::RustUnitResult;
+use crate::ValidationCode;
 use crate::abi_cutoff::AbiDependencyKey;
 use crate::abi_cutoff::VerifiedAbiCutoffHit;
 use crate::abi_cutoff::canonical_abi_dependency_frontier_digest;
+use crate::domain_digest;
 use crate::error::RustCacheError;
+use crate::sorted_unique;
+use crate::validate_blake3;
 use crate::validate_rust_result;
+use crate::validate_typed_ref;
 
 pub const SHARED_RUST_ENVELOPE_SCHEMA: &str = "mantle-shared-rust-unit-result-envelope-v1";
 pub const SHARED_RUST_TRUST_POLICY_SCHEMA: &str = "mantle-shared-rust-unit-trust-policy-v1";
@@ -44,15 +49,6 @@ const SIGNATURE_DOMAIN: &[u8] = b"mantle.shared-rust-unit.signature.v1";
 /// Domain separator for shared-cache early-cutoff ABI lookup keys.
 pub const SHARED_ABI_CUTOFF_KEY_DOMAIN: &[u8] = b"mantle.shared-rust-unit.abi-cutoff-key.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
-
-#[derive(Clone, Copy)]
-struct ValidationCode<'a>(&'a str);
-
-#[derive(Clone, Copy)]
-struct TypedRefRule<'a> {
-    prefix: &'a str,
-    code: ValidationCode<'a>,
-}
 
 #[derive(Clone, Copy)]
 struct EnvelopeSignerFacts<'a> {
@@ -335,10 +331,7 @@ pub fn shared_abi_cutoff_lookup_key(
     trust_policy_id: &str,
     dependency_keys: &[AbiDependencyKey],
 ) -> Result<String, RustCacheError> {
-    validate_typed_ref(action_abi_ref, TypedRefRule {
-        prefix: RUST_ACTION_REF_PREFIX,
-        code: ValidationCode("shared-rust-abi-action-ref-invalid"),
-    })?;
+    validate_typed_ref(action_abi_ref, RUST_ACTION_REF_PREFIX, ValidationCode("shared-rust-abi-action-ref-invalid"))?;
     validate_identifier(trust_policy_id, ValidationCode("shared-rust-trust-policy-id-invalid"))?;
     let frontier_hex = canonical_abi_dependency_frontier_digest(dependency_keys)
         .map_err(|error| RustCacheError::new(format!("shared-rust-abi-deps:{error}")))?;
@@ -420,25 +413,16 @@ fn envelope_reference(
 }
 
 fn validate_object_identity(object: &RustResultObjectIdentity) -> Result<(), RustCacheError> {
-    validate_typed_ref(&object.object_ref, TypedRefRule {
-        prefix: SHARED_RUST_OBJECT_REF_PREFIX,
-        code: ValidationCode("shared-rust-object-ref-invalid"),
-    })?;
+    validate_typed_ref(
+        &object.object_ref,
+        SHARED_RUST_OBJECT_REF_PREFIX,
+        ValidationCode("shared-rust-object-ref-invalid"),
+    )?;
     if object.size_bytes == 0 || object.size_bytes > crate::MAX_TREE_BYTES {
         return Err(RustCacheError::new("shared-rust-object-size-invalid".to_string()));
     }
     assert!(object.object_ref.starts_with(SHARED_RUST_OBJECT_REF_PREFIX));
     assert!(object.size_bytes <= crate::MAX_TREE_BYTES);
-    Ok(())
-}
-
-fn validate_typed_ref(value: &str, rule: TypedRefRule<'_>) -> Result<(), RustCacheError> {
-    let Some(digest) = value.strip_prefix(rule.prefix) else {
-        return Err(RustCacheError::new(rule.code.0.to_string()));
-    };
-    validate_blake3(digest, rule.code)?;
-    assert_eq!(value.len(), rule.prefix.len().saturating_add(BLAKE3_HEX_CHARS));
-    assert!(value.starts_with(rule.prefix));
     Ok(())
 }
 
@@ -508,36 +492,6 @@ fn validate_identifier(value: &str, code: ValidationCode<'_>) -> Result<(), Rust
     assert!(!value.is_empty());
     assert!(value.len() <= MAX_STRING_BYTES);
     Ok(())
-}
-
-fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
-    if value.len() != BLAKE3_HEX_CHARS
-        || !value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return Err(RustCacheError::new(code.0.to_string()));
-    }
-    assert_eq!(value.len(), BLAKE3_HEX_CHARS);
-    assert!(value.bytes().all(|byte| !byte.is_ascii_uppercase()));
-    Ok(())
-}
-
-fn domain_digest(domain: &[u8], bytes: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&[DOMAIN_SEPARATOR]);
-    hasher.update(bytes);
-    let digest = hasher.finalize().to_hex().to_string();
-    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
-    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    digest
-}
-
-fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
-    let set = values.into_iter().collect::<BTreeSet<_>>();
-    let values = set.into_iter().collect::<Vec<_>>();
-    assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(values.len() <= values.capacity());
-    values
 }
 
 #[cfg(test)]

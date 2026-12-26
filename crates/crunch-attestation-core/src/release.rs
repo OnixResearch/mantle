@@ -681,7 +681,7 @@ fn validate_env_field(field: NamedField<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn count_with_overflow_marker(value_count: usize, overflow_floor: u32) -> u32 {
+pub(crate) fn count_with_overflow_marker(value_count: usize, overflow_floor: u32) -> u32 {
     match u32::try_from(value_count) {
         Ok(value) => value,
         Err(_) => overflow_floor.saturating_add(1),

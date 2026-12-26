@@ -188,7 +188,7 @@ pub struct ReleaseWorkflowIdentity {
 
 pub type ProviderFixedPointProofArtifact = RoleBoundedReleaseArtifact;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderFixedPointReleaseArtifactBinding {
     pub relative_path: String,
     pub digest_blake3: String,

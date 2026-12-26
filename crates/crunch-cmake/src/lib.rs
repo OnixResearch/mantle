@@ -36,19 +36,14 @@ const INSTALL_TASKS: usize = 64;
 /// Pending provenance scan steps kept reserved on the work stack.
 const ARTIFACT_TASKS: usize = 64;
 
-fn invalid(message: impl Into<String>) -> Box<dyn std::error::Error> {
-    std::io::Error::other(message.into()).into()
+fn invalid(message: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    std::io::Error::other(message.to_string()).into()
 }
 struct Plan(Admission);
 impl std::ops::Deref for Plan {
     type Target = WirePlan;
     fn deref(&self) -> &WirePlan {
         &self.0.plan
-    }
-}
-impl Serialize for Plan {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.plan.serialize(serializer)
     }
 }
 impl Plan {
@@ -84,10 +79,10 @@ impl Plan {
     }
 }
 fn checked(plan: WirePlan) -> Result<Plan> {
-    crunch_cmake_core::admit(plan).map(Plan).map_err(|e| invalid(e.to_string()))
+    crunch_cmake_core::admit(plan).map(Plan).map_err(invalid)
 }
 fn executable(plan: &Plan, tool: &Tool) -> Result<PathBuf> {
-    let path = PathBuf::from(plan.tool(tool).map_err(|e| invalid(e.to_string()))?);
+    let path = PathBuf::from(plan.tool(tool).map_err(invalid)?);
     bound_member(plan, &path)?;
     let meta = fs::metadata(&path)?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
@@ -123,7 +118,7 @@ fn environment(plan: &Plan) -> Result<BTreeMap<String, String>> {
         ("TZ".into(), "UTC".into()),
         ("SOURCE_DATE_EPOCH".into(), plan.source_date_epoch.to_string()),
         ("ZERO_AR_DATE".into(), "1".into()),
-        ("MANTLE_CMAKE_PLAN".into(), serde_json::to_string(plan)?),
+        ("MANTLE_CMAKE_PLAN".into(), serde_json::to_string(&plan.0.plan)?),
     ]);
     // Some declared tools use a build-host runtime. No ambient LD_LIBRARY_PATH,
     // CPATH, CFLAGS, CMAKE_PREFIX_PATH, pkg-config registry or user config survives.
@@ -146,8 +141,15 @@ fn command(program: &Path, env: &BTreeMap<String, String>) -> Command {
     command.env_clear().envs(env).current_dir(WORK).stdin(Stdio::null());
     command
 }
-fn run(command: &mut Command, phase: &str) -> Result<()> {
-    let status = command.status()?;
+fn run_phase(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    phase: &str,
+    configure: impl FnOnce(&mut Command),
+) -> Result<()> {
+    let mut cmd = command(program, env);
+    configure(&mut cmd);
+    let status = cmd.status()?;
     if !status.success() {
         return Err(invalid(format!(
             "cmake-{phase}-failed: {status}; dependencies must be separately admitted; network acquisition is forbidden"
@@ -243,7 +245,7 @@ pub struct Derivation {
 }
 pub fn lower(plan: WirePlan, runner: Tool) -> Result<Derivation> {
     let RunnerAdmission { plan, builder } =
-        crunch_cmake_core::admit_runner(RunnerRequest { plan, runner }).map_err(|e| invalid(e.to_string()))?;
+        crunch_cmake_core::admit_runner(RunnerRequest { plan, runner }).map_err(invalid)?;
     let json = serde_json::to_string(&plan)?;
     Ok(Derivation {
         name: plan.name,
@@ -288,7 +290,7 @@ pub fn native_input(request: NativeInputRequest) -> Result<NativeInputDeclaratio
         env: BTreeMap::from([(root_env.clone(), format!("{{{{role:{role}}}}}"))]),
         path: Vec::new(),
     };
-    mantle_rust_plan_core::resolve_native_inputs(&declaration).map_err(|e| invalid(e.to_string()))?;
+    mantle_rust_plan_core::resolve_native_inputs(&declaration).map_err(invalid)?;
     debug_assert!(declaration.inputs.contains_key(&role));
     debug_assert!(declaration.env.contains_key(&root_env));
     Ok(declaration)
@@ -298,7 +300,7 @@ pub fn build(plan: WirePlan, out: &Path) -> Result<()> {
         plan,
         output: out.display().to_string(),
     })
-    .map_err(|e| invalid(e.to_string()))?;
+    .map_err(invalid)?;
     let lowered = lowering.lowered;
     let admitted = Plan(lowering.admission);
     let plan = &admitted;
@@ -313,7 +315,7 @@ pub fn build(plan: WirePlan, out: &Path) -> Result<()> {
     let cmakelists = source.join("CMakeLists.txt");
     bound_member(plan, &cmakelists)?;
     for member in plan.c_includes.iter().chain(&plan.cxx_includes).chain(plan.toolchain_file.iter()) {
-        bound_member(plan, Path::new(plan.member(member).map_err(|e| invalid(e.to_string()))?))?;
+        bound_member(plan, Path::new(plan.member(member).map_err(invalid)?))?;
     }
     let runner = std::env::current_exe()?;
     for name in ["mantle-cc", "mantle-cxx"] {
@@ -329,10 +331,16 @@ pub fn build(plan: WirePlan, out: &Path) -> Result<()> {
     let env = environment(plan)?;
     let versions = versions(plan, &env)?;
     let cmake = executable(plan, &plan.tools.cmake)?;
-    run(command(&cmake, &env).args(lowered.configure_args), "configure")?;
-    run(command(&cmake, &env).args(lowered.build_args), "build")?;
+    run_phase(&cmake, &env, "configure", |cmd| {
+        cmd.args(&lowered.configure_args);
+    })?;
+    run_phase(&cmake, &env, "build", |cmd| {
+        cmd.args(&lowered.build_args);
+    })?;
     let stage = Path::new(WORK).join("stage");
-    run(command(&cmake, &env).env("DESTDIR", &stage).args(lowered.install_args), "install")?;
+    run_phase(&cmake, &env, "install", |cmd| {
+        cmd.env("DESTDIR", &stage).args(&lowered.install_args);
+    })?;
     let installed = stage.join(out.strip_prefix("/")?);
     validate_stage(&stage, &installed)?;
     fs::create_dir(out)?;
@@ -671,7 +679,7 @@ fn symlink_artifact(root: &Path, path: &Path) -> Result<Artifact> {
 fn write_provenance(plan: &Plan, out: &Path, versions: BTreeMap<String, String>) -> Result<()> {
     let mut installed = Vec::new();
     artifacts(out, out, &mut installed)?;
-    let identity = blake3::hash(&serde_json::to_vec(plan)?).to_hex().to_string();
+    let identity = blake3::hash(&serde_json::to_vec(&plan.0.plan)?).to_hex().to_string();
     debug_assert!(identity.len() == 64);
     let dir = out.join("share/mantle");
     debug_assert!(dir.starts_with(out));
@@ -683,7 +691,7 @@ fn write_provenance(plan: &Plan, out: &Path, versions: BTreeMap<String, String>)
     fs::write(
         path,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema": "mantle-cmake-provenance-v1", "plan_blake3": identity, "plan": plan,
+            "schema": "mantle-cmake-provenance-v1", "plan_blake3": identity, "plan": &plan.0.plan,
             "observed_tools": versions, "artifacts": installed,
             "non_claims": ["not-compiler-correctness", "not-universal-cmake-compatibility", "not-global-reproducibility"],
         }))?,
@@ -708,13 +716,13 @@ pub fn compile(plan: WirePlan, cxx: bool, args: &[std::ffi::OsString]) -> Result
         compiler.arg("-nostdinc++");
     }
     for member in (if cxx { plan.cxx_includes.iter() } else { [].iter() }).chain(&plan.c_includes) {
-        let path = plan.member(member).map_err(|e| invalid(e.to_string()))?;
+        let path = plan.member(member).map_err(invalid)?;
         bound_member(plan, Path::new(path))?;
         compiler.arg("-isystem").arg(path);
     }
     compiler.arg(format!("-B{WORK}/wrappers/"));
     if plan.compiler == Compiler::Clang {
-        compiler.arg(format!("-fuse-ld={}", plan.tool(&plan.tools.linker).map_err(|e| invalid(e.to_string()))?));
+        compiler.arg(format!("-fuse-ld={}", plan.tool(&plan.tools.linker).map_err(invalid)?));
     }
     compiler
         .arg(format!("-ffile-prefix-map={}=./source", plan.roles[&plan.source]))

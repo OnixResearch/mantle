@@ -795,7 +795,7 @@ const fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usiz
     a_start < b_end && b_start < a_end
 }
 
-fn align_up(value: usize, align: usize) -> Option<usize> {
+pub(crate) fn align_up(value: usize, align: usize) -> Option<usize> {
     assert!(align == 4 || align == 8);
     let rem = value % align;
     if rem == 0 {

@@ -70,7 +70,6 @@ const KIBIBYTE_BYTES: usize = 1_024;
 const MAX_STRUCTURED_ATTRS_KIBIBYTES: usize = 1_024;
 const MAX_STRUCTURED_ATTRS_BYTES: usize = MAX_STRUCTURED_ATTRS_KIBIBYTES * KIBIBYTE_BYTES;
 const STRUCTURED_ATTRS_FILE_COUNT: usize = 2;
-const SHELL_QUOTE_COUNT: usize = 2;
 const NIX_PROTOCOL_ENV_VARS: [(&str, &str); 3] = [
     ("NIX_BUILD_TOP", NIX_BUILD_DIRECTORY),
     ("NIX_LOG_FD", NIX_LOG_FILE_DESCRIPTOR),
@@ -144,13 +143,7 @@ pub struct NormalizedBuildEnvironment {
 }
 
 #[derive(Debug)]
-struct PassAsFileExpansion {
-    environment_vars: BTreeMap<String, Vec<u8>>,
-    additional_files: Vec<AdditionalFile>,
-}
-
-#[derive(Debug)]
-struct StructuredAttrsExpansion {
+struct EnvFileExpansion {
     environment_vars: BTreeMap<String, Vec<u8>>,
     additional_files: Vec<AdditionalFile>,
 }
@@ -581,9 +574,9 @@ fn materialize_structured_attrs(
     mut environment_vars: BTreeMap<String, Vec<u8>>,
     outputs: &BTreeMap<String, Output>,
     store_dir: &str,
-) -> Result<StructuredAttrsExpansion, crate::Error> {
+) -> Result<EnvFileExpansion, crate::Error> {
     let Some(raw_attrs) = environment_vars.remove(NIX_STRUCTURED_ATTRS_ENV) else {
-        return Ok(StructuredAttrsExpansion {
+        return Ok(EnvFileExpansion {
             environment_vars,
             additional_files: Vec::new(),
         });
@@ -640,7 +633,7 @@ fn materialize_structured_attrs(
         },
     ];
     debug_assert_eq!(additional_files.len(), STRUCTURED_ATTRS_FILE_COUNT);
-    Ok(StructuredAttrsExpansion {
+    Ok(EnvFileExpansion {
         environment_vars,
         additional_files,
     })
@@ -791,7 +784,10 @@ fn render_structured_attrs_shell(attrs: &serde_json::Value) -> Result<Vec<u8>, c
     let ordered = object.iter().collect::<BTreeMap<_, _>>();
     let mut rendered = String::new();
     for (name, value) in ordered {
-        if !is_shell_identifier(name) {
+        if name.is_empty()
+            || name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
             continue;
         }
         if let Some(scalar) = shell_scalar(value) {
@@ -835,17 +831,6 @@ fn render_structured_attrs_shell(attrs: &serde_json::Value) -> Result<Vec<u8>, c
     Ok(rendered.into_bytes())
 }
 
-fn is_shell_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 fn shell_scalar(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Null => Some("''".to_string()),
@@ -858,17 +843,7 @@ fn shell_scalar(value: &serde_json::Value) -> Option<String> {
 }
 
 fn shell_quote(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len().saturating_add(SHELL_QUOTE_COUNT));
-    quoted.push('\'');
-    for character in value.chars() {
-        if character == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(character);
-        }
-    }
-    quoted.push('\'');
-    quoted
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn merge_additional_files(
@@ -891,9 +866,9 @@ fn merge_additional_files(
 ///
 /// The file name uses Nix's SHA-256 and nixbase32 protocol. This SHA-256 use is
 /// required for Nix interoperability; Mantle identities continue to use BLAKE3.
-fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Result<PassAsFileExpansion, crate::Error> {
+fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Result<EnvFileExpansion, crate::Error> {
     let Some(raw_names) = environment_vars.get(PASS_AS_FILE_ENV) else {
-        return Ok(PassAsFileExpansion {
+        return Ok(EnvFileExpansion {
             environment_vars,
             additional_files: Vec::new(),
         });
@@ -924,7 +899,7 @@ fn expand_pass_as_file(mut environment_vars: BTreeMap<String, Vec<u8>>) -> Resul
         additional_files.into_iter().map(|(path, contents)| AdditionalFile { path, contents }).collect();
     debug_assert_eq!(additional_files.len(), names.len());
     debug_assert!(environment_vars.contains_key(PASS_AS_FILE_ENV));
-    Ok(PassAsFileExpansion {
+    Ok(EnvFileExpansion {
         environment_vars,
         additional_files,
     })
@@ -1749,7 +1724,7 @@ mod tests {
         };
         let normalized = expand_pass_as_file(declared("bar baz")).unwrap();
         let messy = expand_pass_as_file(declared("  bar\tbaz\nbar  baz ")).unwrap();
-        let project = |expansion: &PassAsFileExpansion| {
+        let project = |expansion: &EnvFileExpansion| {
             expansion
                 .additional_files
                 .iter()

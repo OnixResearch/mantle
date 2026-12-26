@@ -182,10 +182,7 @@ fn admit_plan_v2_with_bytes(
     let slice_count = wire.sources.iter().filter(|source| matches!(source, WireSourceV2::Slice(_))).count();
     validate_len_limit("slice count", slice_count, MAX_PLAN_SLICES)?;
     let mut plan = DynamicPlanV2 {
-        producer: PlanProducer {
-            logical_name: wire.producer.logical_name,
-            goal_hint: wire.producer.goal_hint,
-        },
+        producer: wire.producer,
         sources: wire.sources.into_iter().map(|source| admit_source(source, prefix)).collect::<Result<_, _>>()?,
         units: wire.units.into_iter().map(|unit| wire::admit_unit(unit, prefix)).collect::<Result<_, _>>()?,
         roots: wire.roots.into_iter().map(UnitId::new).collect::<Result<_, _>>()?,
@@ -235,7 +232,7 @@ pub fn canonical_plan_v2_bytes(plan: &DynamicPlanV2) -> Result<Vec<u8>, DynamicP
     roots.sort();
     let wire = WireDynamicPlanV2 {
         schema: MANTLE_PLAN_V2_SCHEMA.to_owned(),
-        producer: WirePlanProducer::from(&plan.producer),
+        producer: plan.producer.clone(),
         sources: sources.into_iter().map(project_source).collect(),
         units: units.iter().map(WireDynamicUnit::from).collect(),
         roots,

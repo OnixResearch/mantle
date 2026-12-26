@@ -732,7 +732,7 @@ fn estimate_output_capacity(members: &[ParsedMember<'_>]) -> usize {
     total
 }
 
-fn trim_ascii_spaces(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn trim_ascii_spaces(mut bytes: &[u8]) -> &[u8] {
     while let Some((&b' ', rest)) = bytes.split_first() {
         bytes = rest;
     }

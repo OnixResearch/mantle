@@ -18,6 +18,7 @@ use crate::release::TechnicalClass;
 use crate::release::TrustTier;
 use crate::release::WitnessAttestation;
 use crate::release::binary_digests_match;
+use crate::release::count_with_overflow_marker;
 use crate::release::release_attestation_canonical_digest;
 
 pub const RELEASE_POLICY_SCHEMA: &str = "mantle-release-policy-v1";
@@ -590,13 +591,6 @@ fn validate_signer_list(signers: &[String]) -> Result<(), Error> {
         });
     }
     Ok(())
-}
-
-fn count_with_overflow_marker(value_count: usize, overflow_floor: u32) -> u32 {
-    match u32::try_from(value_count) {
-        Ok(value) => value,
-        Err(_) => overflow_floor.saturating_add(1),
-    }
 }
 
 fn normalize_for_comparison(digests: Vec<BinaryDigest>) -> Vec<BinaryDigest> {

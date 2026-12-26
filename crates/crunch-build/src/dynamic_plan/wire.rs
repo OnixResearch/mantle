@@ -5,7 +5,6 @@ use super::DynamicInput;
 use super::DynamicPlanError;
 use super::DynamicPlanV1;
 use super::DynamicUnit;
-use super::DynamicUnitPolicy;
 use super::FixedOutputSpec;
 use super::MAX_DYNAMIC_PLAN_DEPENDENCIES_PER_UNIT;
 use super::MAX_DYNAMIC_PLAN_ENV_ENTRIES_PER_UNIT;
@@ -13,7 +12,6 @@ use super::MAX_DYNAMIC_PLAN_OUTPUTS_PER_UNIT;
 use super::MAX_DYNAMIC_PLAN_UNITS;
 use super::NarDigest;
 use super::OutputName;
-use super::PlanProducer;
 use super::SourceId;
 use super::StorePathString;
 use super::UnitId;
@@ -22,9 +20,7 @@ use super::WireDynamicDerivation;
 use super::WireDynamicInput;
 use super::WireDynamicPlanV1;
 use super::WireDynamicUnit;
-use super::WireDynamicUnitPolicy;
 use super::WireFixedOutputSpec;
-use super::WirePlanProducer;
 use super::validate_len_limit;
 use super::validate_plan_v1;
 use super::validate_store_prefix;
@@ -36,7 +32,7 @@ pub fn admit_plan_v1(wire: WireDynamicPlanV1, store_prefix: &str) -> Result<Dyna
 
     let plan = DynamicPlanV1 {
         schema: wire.schema,
-        producer: admit_producer(wire.producer),
+        producer: wire.producer,
         sources: wire
             .sources
             .into_iter()
@@ -66,13 +62,6 @@ fn validate_wire_limits(wire: &WireDynamicPlanV1) -> Result<(), DynamicPlanError
     Ok(())
 }
 
-fn admit_producer(wire: WirePlanProducer) -> PlanProducer {
-    PlanProducer {
-        logical_name: wire.logical_name,
-        goal_hint: wire.goal_hint,
-    }
-}
-
 fn admit_source(wire: WireDeclaredSourceInput, store_prefix: &str) -> Result<DeclaredSourceInput, DynamicPlanError> {
     Ok(DeclaredSourceInput {
         id: SourceId::new(wire.id)?,
@@ -89,17 +78,8 @@ pub(in crate::dynamic_plan) fn admit_unit(
         id: UnitId::new(wire.id)?,
         derivation: admit_derivation(wire.derivation, store_prefix)?,
         requested_outputs: wire.requested_outputs.into_iter().map(OutputName::new).collect::<Result<Vec<_>, _>>()?,
-        policy: admit_policy(wire.policy),
+        policy: wire.policy,
     })
-}
-
-fn admit_policy(wire: WireDynamicUnitPolicy) -> DynamicUnitPolicy {
-    DynamicUnitPolicy {
-        sandbox: wire.sandbox,
-        substitutions: wire.substitutions,
-        store_prefix: wire.store_prefix,
-        host_paths: wire.host_paths,
-    }
 }
 
 fn admit_derivation(wire: WireDynamicDerivation, store_prefix: &str) -> Result<DynamicDerivation, DynamicPlanError> {
@@ -157,20 +137,11 @@ impl From<&DynamicPlanV1> for WireDynamicPlanV1 {
     fn from(plan: &DynamicPlanV1) -> Self {
         Self {
             schema: plan.schema.clone(),
-            producer: WirePlanProducer::from(&plan.producer),
+            producer: plan.producer.clone(),
             sources: plan.sources.iter().map(WireDeclaredSourceInput::from).collect(),
             units: plan.units.iter().map(WireDynamicUnit::from).collect(),
             roots: plan.roots.iter().map(|root| root.as_str().to_owned()).collect(),
             provenance: plan.provenance.clone(),
-        }
-    }
-}
-
-impl From<&PlanProducer> for WirePlanProducer {
-    fn from(producer: &PlanProducer) -> Self {
-        Self {
-            logical_name: producer.logical_name.clone(),
-            goal_hint: producer.goal_hint.clone(),
         }
     }
 }
@@ -191,18 +162,7 @@ impl From<&DynamicUnit> for WireDynamicUnit {
             id: unit.id.as_str().to_owned(),
             derivation: WireDynamicDerivation::from(&unit.derivation),
             requested_outputs: unit.requested_outputs.iter().map(|output| output.as_str().to_owned()).collect(),
-            policy: WireDynamicUnitPolicy::from(&unit.policy),
-        }
-    }
-}
-
-impl From<&DynamicUnitPolicy> for WireDynamicUnitPolicy {
-    fn from(policy: &DynamicUnitPolicy) -> Self {
-        Self {
-            sandbox: policy.sandbox.clone(),
-            substitutions: policy.substitutions.clone(),
-            store_prefix: policy.store_prefix.clone(),
-            host_paths: policy.host_paths.clone(),
+            policy: unit.policy.clone(),
         }
     }
 }

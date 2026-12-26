@@ -15,9 +15,11 @@ use crate::RustArtifactIdentity;
 use crate::RustBuildFact;
 use crate::RustUnitAction;
 use crate::RustUnitActionInput;
+use crate::ValidationCode;
 use crate::abi_cutoff::AbiDependencyKey;
 use crate::abi_cutoff::canonical_abi_dependency_frontier_digest;
 use crate::canonical_rust_action;
+use crate::domain_digest;
 use crate::error::RustCacheError;
 pub use crate::rustc_argv::CANONICAL_SANDBOX_STAGE_ROOT;
 pub use crate::rustc_argv::ParsedExternArg;
@@ -31,7 +33,10 @@ pub use crate::rustc_argv::relocalize_dep_info_bytes;
 pub use crate::rustc_argv::resolve_normalized_path;
 pub use crate::rustc_argv::synthesize_cargo_output_contracts;
 pub use crate::rustc_argv::synthesize_rustc_output_contracts;
+use crate::sorted_unique;
+use crate::validate_blake3;
 use crate::validate_rust_action;
+use crate::validate_typed_ref;
 
 pub const WRAPPER_MANIFEST_SCHEMA: &str = "mantle-rustc-wrapper-manifest-v1";
 pub const WRAPPER_REQUEST_SCHEMA: &str = "mantle-rustc-wrapper-request-v1";
@@ -84,16 +89,6 @@ const ENVIRONMENT_DOMAIN: &[u8] = b"mantle.rustc-wrapper.environment.v1";
 const DECLARED_INPUTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.declared-inputs.v1";
 const OUTPUT_CONTRACTS_DOMAIN: &[u8] = b"mantle.rustc-wrapper.output-contracts.v1";
 const ABI_CUTOFF_KEY_DOMAIN: &[u8] = b"mantle.rustc-wrapper.abi-cutoff-key.v1";
-const DOMAIN_SEPARATOR: u8 = 0;
-
-#[derive(Clone, Copy)]
-struct ValidationCode<'a>(&'a str);
-
-#[derive(Clone, Copy)]
-struct TypedRefRule<'a> {
-    prefix: &'a str,
-    code: ValidationCode<'a>,
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -491,10 +486,11 @@ pub fn validate_wrapper_response(response: &WrapperResponse, max_response_bytes:
     if response.schema != WRAPPER_RESPONSE_SCHEMA {
         return Err(RustCacheError::new("rustc-wrapper-response-schema-unsupported".to_string()));
     }
-    validate_typed_ref(&response.request_ref, TypedRefRule {
-        prefix: WRAPPER_REQUEST_REF_PREFIX,
-        code: ValidationCode("rustc-wrapper-response-request-invalid"),
-    })?;
+    validate_typed_ref(
+        &response.request_ref,
+        WRAPPER_REQUEST_REF_PREFIX,
+        ValidationCode("rustc-wrapper-response-request-invalid"),
+    )?;
     validate_reason_codes(&response.reason_codes)?;
     let stdout_bytes = u64::try_from(response.stdout.len())
         .map_err(|_| RustCacheError::new("rustc-wrapper-response-stdout-unrepresentable"))?;
@@ -512,10 +508,11 @@ pub fn validate_wrapper_response(response: &WrapperResponse, max_response_bytes:
         return Err(RustCacheError::new("rustc-wrapper-response-receipt-missing".to_string()));
     }
     if let Some(receipt_ref) = &response.receipt_ref {
-        validate_typed_ref(receipt_ref, TypedRefRule {
-            prefix: WRAPPER_RECEIPT_REF_PREFIX,
-            code: ValidationCode("rustc-wrapper-response-receipt-invalid"),
-        })?;
+        validate_typed_ref(
+            receipt_ref,
+            WRAPPER_RECEIPT_REF_PREFIX,
+            ValidationCode("rustc-wrapper-response-receipt-invalid"),
+        )?;
     }
     ensure_record_bound(response, max_response_bytes, "rustc-wrapper-response-too-large")?;
     assert!(stdout_bytes <= MAX_WRAPPER_STREAM_BYTES);
@@ -883,10 +880,11 @@ fn validate_request_input(input: &WrapperRequestInput) -> Result<(), RustCacheEr
     match (&input.manifest_path, &input.expected_manifest_ref) {
         (Some(path), Some(reference)) => {
             validate_absolute_path(path, ValidationCode("rustc-wrapper-request-manifest-path-invalid"))?;
-            validate_typed_ref(reference, TypedRefRule {
-                prefix: WRAPPER_MANIFEST_REF_PREFIX,
-                code: ValidationCode("rustc-wrapper-request-manifest-ref-invalid"),
-            })?;
+            validate_typed_ref(
+                reference,
+                WRAPPER_MANIFEST_REF_PREFIX,
+                ValidationCode("rustc-wrapper-request-manifest-ref-invalid"),
+            )?;
         }
         (None, None) => {}
         _ => return Err(RustCacheError::new("rustc-wrapper-request-manifest-pair-invalid".to_string())),
@@ -1234,29 +1232,33 @@ fn validate_environment(environment: &BTreeMap<String, String>) -> Result<(), Ru
 }
 
 fn validate_receipt_input(input: &WrapperReceiptInput) -> Result<(), RustCacheError> {
-    validate_typed_ref(&input.request_ref, TypedRefRule {
-        prefix: WRAPPER_REQUEST_REF_PREFIX,
-        code: ValidationCode("rustc-wrapper-receipt-request-invalid"),
-    })?;
+    validate_typed_ref(
+        &input.request_ref,
+        WRAPPER_REQUEST_REF_PREFIX,
+        ValidationCode("rustc-wrapper-receipt-request-invalid"),
+    )?;
     validate_identifier(&input.policy_id, ValidationCode("rustc-wrapper-receipt-policy-invalid"))?;
     validate_reason_codes(&input.reason_codes)?;
     if let Some(manifest_ref) = &input.manifest_ref {
-        validate_typed_ref(manifest_ref, TypedRefRule {
-            prefix: WRAPPER_MANIFEST_REF_PREFIX,
-            code: ValidationCode("rustc-wrapper-receipt-manifest-invalid"),
-        })?;
+        validate_typed_ref(
+            manifest_ref,
+            WRAPPER_MANIFEST_REF_PREFIX,
+            ValidationCode("rustc-wrapper-receipt-manifest-invalid"),
+        )?;
     }
     if let Some(action_ref) = &input.action_ref {
-        validate_typed_ref(action_ref, TypedRefRule {
-            prefix: crate::RUST_ACTION_REF_PREFIX,
-            code: ValidationCode("rustc-wrapper-receipt-action-invalid"),
-        })?;
+        validate_typed_ref(
+            action_ref,
+            crate::RUST_ACTION_REF_PREFIX,
+            ValidationCode("rustc-wrapper-receipt-action-invalid"),
+        )?;
     }
     if let Some(result_ref) = &input.result_ref {
-        validate_typed_ref(result_ref, TypedRefRule {
-            prefix: crate::RUST_RESULT_REF_PREFIX,
-            code: ValidationCode("rustc-wrapper-receipt-result-invalid"),
-        })?;
+        validate_typed_ref(
+            result_ref,
+            crate::RUST_RESULT_REF_PREFIX,
+            ValidationCode("rustc-wrapper-receipt-result-invalid"),
+        )?;
     }
     if input.artifact_digests_blake3.len() > MAX_WRAPPER_OUTPUTS {
         return Err(RustCacheError::new("rustc-wrapper-receipt-artifact-count-invalid".to_string()));
@@ -1416,27 +1418,6 @@ fn validate_string(value: &str, code: ValidationCode<'_>) -> Result<(), RustCach
     Ok(())
 }
 
-fn validate_blake3(value: &str, code: ValidationCode<'_>) -> Result<(), RustCacheError> {
-    let is_valid = value.len() == BLAKE3_HEX_CHARS
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-    if !is_valid {
-        return Err(RustCacheError::new(code.0.to_string()));
-    }
-    assert_eq!(value.len(), BLAKE3_HEX_CHARS);
-    assert!(value.bytes().all(|byte| !byte.is_ascii_uppercase()));
-    Ok(())
-}
-
-fn validate_typed_ref(value: &str, rule: TypedRefRule<'_>) -> Result<(), RustCacheError> {
-    let Some(digest) = value.strip_prefix(rule.prefix) else {
-        return Err(RustCacheError::new(rule.code.0.to_string()));
-    };
-    validate_blake3(digest, rule.code)?;
-    assert!(value.starts_with(rule.prefix));
-    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
-    Ok(())
-}
-
 fn ensure_record_bound(value: &impl Serialize, limit_bytes: u64, code: &str) -> Result<(), RustCacheError> {
     let bytes =
         serde_json::to_vec(value).map_err(|error| RustCacheError::new(format!("rustc-wrapper-json:{error}")))?;
@@ -1460,21 +1441,7 @@ fn digest_ref(prefix: &str, domain: &[u8], value: &impl Serialize) -> Result<Str
 fn canonical_digest(domain: &[u8], value: &(impl Serialize + ?Sized)) -> Result<String, RustCacheError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| RustCacheError::new(format!("rustc-wrapper-canonical-json:{error}")))?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&[DOMAIN_SEPARATOR]);
-    hasher.update(&bytes);
-    let digest = hasher.finalize().to_hex().to_string();
-    assert_eq!(digest.len(), BLAKE3_HEX_CHARS);
-    assert!(digest.bytes().all(|byte| !byte.is_ascii_uppercase()));
-    Ok(digest)
-}
-
-fn sorted_unique<T: Ord>(values: Vec<T>) -> Vec<T> {
-    let values = values.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-    assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(values.len() <= values.capacity());
-    values
+    Ok(domain_digest(domain, &bytes))
 }
 
 #[cfg(test)]
