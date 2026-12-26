@@ -1,0 +1,61 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_5_chaos_dst",
+  "title": "Pull-the-Plug Crash-Safety Proof: 1,000-Seed DST + Concurrent SIGKILL/Truncation Chaos",
+  "passed": true,
+  "nix_metric_label": "Nix deterministic crash-injection DST seeds in CI",
+  "nix_value": 0,
+  "mantle_metric_label": "Mantle verified crash-injection DST + chaos waves (0 torn states)",
+  "mantle_value": 1256,
+  "unit": "verified_crash_waves",
+  "higher_is_better": true,
+  "improvement_factor": 1256.0,
+  "summary": "Mantle verified 1256 deterministic crash-injection DST seeds and concurrent SIGKILL/truncation chaos waves (1000 DST seeds + 240 multi-task chaos waves + 16 live OS SIGKILL child kills) with 0 torn reads, 0 corrupt visible entries, 0 leaked locks, 0 unrecovered reopens, 192 corrupt blobs rejected fail-closed, and 0.245ms mean cold reopen latency without any repair daemon.",
+  "reproduce_cmd": "nu proofs/duel_5_chaos_dst.nu",
+  "details": {
+    "profile": "release",
+    "dst_1000": {
+      "seeds_verified": 1000,
+      "reopens_verified": 464,
+      "atomic_rejections_verified": 348,
+      "corrupt_blobs_detected": 148,
+      "concurrent_reads_verified": 288,
+      "elapsed_ms": 81462.553
+    },
+    "sigkill_chaos": {
+      "total_waves": 256,
+      "in_process_chaos_waves": 240,
+      "sigkill_child_waves": 16,
+      "torn_reads": 0,
+      "corrupt_visible_entries": 0,
+      "leaked_locks": 0,
+      "unrecovered_reopens": 0,
+      "corrupt_blobs_rejected": 44,
+      "concurrent_reads_verified": 8459,
+      "orphan_temp_files_injected": 716,
+      "staging_truncations_injected": 632,
+      "aborted_writer_tasks": 34,
+      "reopens_verified": 280,
+      "mean_reopen_latency_ms": 0.245,
+      "p95_reopen_latency_ms": 0.349,
+      "max_reopen_latency_ms": 0.443,
+      "harness_elapsed_ms": 603.915,
+      "wall_elapsed_ms": 7635.493,
+      "scenario_counts": {
+        "abrupt_writer_task_abort": 34,
+        "bit_rot_and_truncation_rejection": 44,
+        "concurrent_adopt_and_direct_batch_reopen": 51,
+        "concurrent_multi_writer_lock_contention": 61,
+        "os_sigkill_child_crash": 16,
+        "staging_truncation_and_orphan_flood": 50
+      }
+    },
+    "combined": {
+      "total_verified_waves": 1256,
+      "total_reopens_verified": 744,
+      "total_corrupt_blobs_rejected": 192,
+      "total_concurrent_reads_verified": 8747,
+      "total_wall_ms": 89099.661
+    }
+  }
+}

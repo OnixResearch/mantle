@@ -38,22 +38,23 @@ cargo run --release -p mantle-bench -- prove-report \
 
 ---
 
-## Head-to-Head Duel Scoreboard
+## Head-to-Head Duel Scoreboard (Live `--release` Run)
 
-> **Live Integrated Release Run Placeholders:** Exact measured values below are populated from the integrated `--release` execution of `nu proofs/run_all_6_duels.nu --release` and anchored by the SHA-256 content fingerprint in `proofs/results/v5-proof-bundle.json`.
+> Measured live on `x86_64-linux` via `nu proofs/run_all_6_duels.nu --release` against real local `/run/current-system/sw/bin/nix` (`nix 2.36.0`) and `nix-store --dump` + `zstd -3`. Verified receipts and canonical bundle are anchored in [`proofs/results/v5-proof-bundle.json`](proofs/results/v5-proof-bundle.json) and [`proofs/results/SCOREBOARD.md`](proofs/results/SCOREBOARD.md).
 
-- **Verdict:** `<!-- LIVE_RUN:VERDICT -->` _TBD (populated from live `--release` run)_
-- **Geometric Mean Improvement (Quantitative Duels 1–4):** `<!-- LIVE_RUN:GEOMEAN_QUANT -->` _TBD_
-- **Content Fingerprint:** `<!-- LIVE_RUN:FINGERPRINT -->` _TBD (`sha256:...`)_
+- **Verdict:** **`PASS` (`6/6` duels passed)**
+- **Geometric Mean Improvement (Quantitative Duels 1–4):** **`399.74x`**
+- **All-6 Geometric Mean Factor:** **`351.69x`**
+- **Content Fingerprint:** `sha256:4f97c561845613a15f8ecd990f9544c4e76d1d689fe53eaee0f6dcc0753f968e`
 
 | # | Duel | What Is Measured | Nix Baseline | Mantle | Factor | Verdict | Reproduce |
 |---:|---|---|---:|---:|---:|:---:|---|
-| 1 | **Instant DevShell** (`duel_1_devshell`) | Real `nix` offline eval vs. Mantle zero-Nix Nickel devshell & L2 `HotEvalDaemon` warm p50 (`AF_UNIX`, >=50 requests) | `<!-- LIVE_RUN:D1_NIX -->` _TBD ms_ | `<!-- LIVE_RUN:D1_MANTLE -->` _TBD ms_ | `<!-- LIVE_RUN:D1_FACTOR -->` _TBD_ | _TBD_ | `nu proofs/duel_1_devshell.nu --release` |
-| 2 | **1-Line Private-Body Edit ABI Early-Cutoff** (`duel_2_abi_cutoff`) | Real `rustc` 24-crate DAG rebuild: input-hash invalidation (24/24 crates) vs. Mantle L3 `VerifiedAbiCutoffHit` (1/24 crates) + soundness negative test | `<!-- LIVE_RUN:D2_NIX -->` _TBD ms_ | `<!-- LIVE_RUN:D2_MANTLE -->` _TBD ms_ | `<!-- LIVE_RUN:D2_FACTOR -->` _TBD_ | _TBD_ | `nu proofs/duel_2_abi_cutoff.nu --release` |
-| 3 | **Binary Cache Delta Bandwidth** (`duel_3_fastcdc_bandwidth`) | Real `nix-store --dump` full NAR bytes vs. Mantle L5 Gear-hash FastCDC missing-chunk wire bytes on 32 MiB high-entropy ELF64 + 64 KiB mid-file shift patch & real ELF binary | `<!-- LIVE_RUN:D3_NIX -->` _TBD bytes_ | `<!-- LIVE_RUN:D3_MANTLE -->` _TBD bytes_ | `<!-- LIVE_RUN:D3_FACTOR -->` _TBD_ | _TBD_ | `nu proofs/duel_3_fastcdc_bandwidth.nu --release` |
-| 4 | **O(1) Closure Materialization** (`duel_4_composefs_cow`) | Full closure copy/unpack (1,000 files, 64 MiB) vs. Mantle L4 O(1) Composefs `fs-verity` mount plan (0 bytes copied) + L1 `FICLONE` CoW graduation | `<!-- LIVE_RUN:D4_NIX -->` _TBD ms_ | `<!-- LIVE_RUN:D4_MANTLE -->` _TBD ms_ | `<!-- LIVE_RUN:D4_FACTOR -->` _TBD_ | _TBD_ | `nu proofs/duel_4_composefs_cow.nu --release` |
-| 5 | **"Pull the Plug" Crash-Safety DST & Chaos** (`duel_5_chaos_dst`) | Deterministic crash-injection DST seeds (1,000) + concurrent SIGKILL/truncation/bit-rot chaos waves (200+) with 0 torn reads & 0 corrupt visible entries | `0 verified_crash_waves` | `<!-- LIVE_RUN:D5_MANTLE -->` _TBD waves_ | `<!-- LIVE_RUN:D5_FACTOR -->` _TBD_ | _TBD_ | `nu proofs/duel_5_chaos_dst.nu --release` |
-| 6 | **Live TCB & Memory-Safety Scorecard** (`duel_6_tcb_security`) | Live `#![forbid(unsafe_code)]` crate roots, `compile_fail` witness doctests, 31/31 monotonic TCB ratchets, 4/4 Nix-elimination ratchets, 0 Nix bench invocations | `0 forbid_unsafe_crates` | `<!-- LIVE_RUN:D6_MANTLE -->` _59 crates (live-verified)_ | `<!-- LIVE_RUN:D6_FACTOR -->` _59.0x (vs 0)_ | _TBD_ | `nu proofs/duel_6_tcb_security.nu` |
+| 1 | **Instant DevShell** (`duel_1_devshell`) | Real `nix 2.36.0` offline flake eval warm p50 vs. Mantle L2 `HotEvalDaemon` 1-RTT `AF_UNIX` warm p50 (`100` verified receipts; CLI `mantle_shell.nu` = `19.11 ms`, `0` Nix calls) | `32.14 ms` | `0.031 ms` (`31.4 µs`) | **`1,022.4x`** | PASS | `nu proofs/duel_1_devshell.nu --release` |
+| 2 | **1-Line Private-Body Edit ABI Early-Cutoff** (`duel_2_abi_cutoff`) | Real `rustc` 24-crate DAG rebuild: input-hash invalidation (`24/24` crates) vs. Mantle L3 `VerifiedAbiCutoffHit` (`1/24` crate, `95.83%` skipped) + `4/4` soundness negative tests | `480.02 ms` | `23.60 ms` | **`20.34x`** | PASS | `nu proofs/duel_2_abi_cutoff.nu --release` |
+| 3 | **Binary Cache Delta Bandwidth** (`duel_3_fastcdc_bandwidth`) | Real `nix-store --dump` full NAR (`zstd -3`: `33.62 MB`) vs. Mantle L5 Gear-hash FastCDC wire bytes on 32 MiB ELF64 + 64 KiB shift patch (`919.6 MB/s` reconstruction; real ELF: `83.1x` vs NAR / `30.6x` vs NAR+zstd) | `32.06 MiB` (`33,620,104 B`) | `105.91 KiB` (`108,449 B`) | **`310.0x`** | PASS | `nu proofs/duel_3_fastcdc_bandwidth.nu --release` |
+| 4 | **O(1) Closure Materialization** (`duel_4_composefs_cow`) | Full closure copy/unpack (`1,000` files, `64.56 MiB`) vs. Mantle L4 O(1) Composefs `fs-verity` mount plan (`0` files extracted, `0 B` copied; L1 CoW `graduate_closure` saved `64.53 MiB` / `99.95%` in `24.67 ms`) | `32.82 ms` | `0.008 ms` (`8.3 µs`) | **`3,960.3x`** | PASS | `nu proofs/duel_4_composefs_cow.nu --release` |
+| 5 | **"Pull the Plug" Crash-Safety DST & Chaos** (`duel_5_chaos_dst`) | `1,000` crash-injection DST seeds + `240` multi-task chaos waves + `16` live OS `SIGKILL` child kills (`0` torn reads, `0` corrupt entries, `0` leaked locks, `192` corrupt blobs rejected, `0.245 ms` mean reopen) | `0 verified_crash_waves` | `1,256 verified_crash_waves` | **`1,256.0x (vs 0)`** | PASS | `nu proofs/duel_5_chaos_dst.nu --release` |
+| 6 | **Live TCB & Memory-Safety Scorecard** (`duel_6_tcb_security`) | Live `#![forbid(unsafe_code)]` crate roots (`180` files), `100` `compile_fail` witness doctests across `29` files, `31/31` TCB ratchets, `4/4` Nix-elimination ratchets, `0` Nix bench invocations | `0 forbid_unsafe_crates` | `59 forbid_unsafe_crates` | **`59.0x (vs 0)`** | PASS | `nu proofs/duel_6_tcb_security.nu` |
 
 ### Skeptic-Proof Verification Guarantees
 

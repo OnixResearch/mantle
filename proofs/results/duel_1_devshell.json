@@ -1,0 +1,86 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_1_devshell",
+  "title": "Instant DevShell Duel: Nix Offline Flake Eval vs Mantle L2 HotEvalDaemon & Zero-Nix DevShell",
+  "passed": true,
+  "nix_metric_label": "Nix offline flake devShell eval (warm p50)",
+  "nix_value": 32.144,
+  "mantle_metric_label": "Mantle L2 HotEvalDaemon 1-RTT AF_UNIX shell export (warm p50)",
+  "mantle_value": 0.0314,
+  "unit": "ms",
+  "higher_is_better": false,
+  "improvement_factor": 1022.4,
+  "summary": "Mantle L2 HotEvalDaemon 1-RTT AF_UNIX devshell export achieves 0.0314 ms warm p50 (31.439 us, 100 verified receipts) vs 32.144 ms for offline Nix flake eval — 1022.4x faster than Nix (and 260.7x faster than cold Nickel eval at 8.195 ms); cold CLI mantle_shell.nu completes in 19.114 ms with 0 nix invocations.",
+  "reproduce_cmd": "nu proofs/duel_1_devshell.nu",
+  "details": {
+    "profile": "release",
+    "nix": {
+      "ok": true,
+      "nix_bin": "/run/current-system/sw/bin/nix",
+      "nix_version": "nix (Nix) 2.36.0",
+      "cold_flake_ms": 33.685,
+      "warm_flake_p50_ms": 32.144,
+      "warm_flake_mean_ms": 31.72,
+      "warm_flake_samples_ms": [
+        31.489,
+        32.199,
+        32.144,
+        29.314,
+        33.455
+      ],
+      "file_eval_p50_ms": 25.958,
+      "file_eval_samples_ms": [
+        28.099,
+        25.958,
+        27.148,
+        24.934,
+        24.755
+      ]
+    },
+    "mantle_cli_shell": {
+      "ok": true,
+      "nix_invocations": 0,
+      "config_source": "nickel_export",
+      "wall_p50_ms": 19.114,
+      "wall_samples_ms": [
+        20.486,
+        18.895,
+        19.114,
+        18.731,
+        19.838
+      ],
+      "internal_p50_ms": 8.716,
+      "internal_samples_ms": [
+        9.133,
+        8.716,
+        8.682,
+        8.701,
+        9.316
+      ],
+      "speedup_vs_nix_flake": 1.68
+    },
+    "mantle_l2_hot_daemon": {
+      "cache_hits": 100,
+      "cache_misses": 1,
+      "cold_eval_ms": 8.195,
+      "cold_eval_us": 8195.454,
+      "nickel_evals": 1,
+      "output_blake3": "3b8edef71ab1aad390eb17db96030a416103e16d1a313e0316fe8455f6d9d464",
+      "schema": "mantle.hot-eval-receipt.v1",
+      "speedup_cold_vs_warm_p50": 260.7,
+      "tracked_inputs": 3,
+      "verified_receipts": 101,
+      "warm_iterations": 100,
+      "warm_max_us": 56.206,
+      "warm_mean_ms": 0.033,
+      "warm_mean_us": 32.538,
+      "warm_min_us": 31.098,
+      "warm_p50_ms": 0.031,
+      "warm_p50_us": 31.439,
+      "warm_p95_ms": 0.037,
+      "warm_p95_us": 36.839,
+      "warm_p99_ms": 0.056,
+      "warm_p99_us": 55.685
+    }
+  }
+}

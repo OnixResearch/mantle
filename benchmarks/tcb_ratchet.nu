@@ -834,5 +834,91 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 31: 1,000-seed deterministic store crash DST locked (#![forbid(unsafe_code)], zero #[allow])'
 
-    print "[tcb-ratchet] ALL 31 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 32: Reproducible 6-Duel Mantle vs. Nix Proof Pack & Sealed `VerifiedFlakeMigration`
+    print "[tcb-ratchet] Gate 32: 6-Duel Proof Pack & VerifiedFlakeMigration Witness"
+    let mig_rs = ($repo_root | path join "crates/crunch-shell-core/src/flake_migrate.rs")
+    if not ($mig_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 32 module: ($mig_rs)" }
+    }
+    let mig_raw = (open --raw $mig_rs)
+    let mig_prod = ($mig_raw | split row "#[cfg(test)]" | first)
+    let mig_code = ($mig_prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+    if not ($mig_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: flake_migrate.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for banned in ["#[allow(" "#![allow("] {
+        if ($mig_code | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in flake_migrate.rs" }
+        }
+    }
+    let mig_lines = ($mig_prod | lines)
+    mut mig_idx = -1
+    for i in 0..(($mig_lines | length) - 1) {
+        if (($mig_lines | get $i) | str contains "pub struct VerifiedFlakeMigration") {
+            $mig_idx = $i
+            break
+        }
+    }
+    if $mig_idx < 0 {
+        error make { msg: "[tcb-ratchet] FAIL: flake_migrate.rs missing `pub struct VerifiedFlakeMigration`" }
+    }
+    mut mig_attrs = []
+    mut mig_cur = ($mig_idx - 1)
+    while $mig_cur >= 0 {
+        let t = ($mig_lines | get $mig_cur | str trim)
+        if ($t | is-empty) {
+            $mig_cur = ($mig_cur - 1)
+            continue
+        }
+        if ($t | str starts-with "#[") {
+            $mig_attrs = ($mig_attrs | append $t)
+            $mig_cur = ($mig_cur - 1)
+        } else {
+            break
+        }
+    }
+    let mig_attr_str = ($mig_attrs | str join "\n")
+    for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+        if ($mig_attr_str | str contains $banned_derive) {
+            error make { msg: $"[tcb-ratchet] FAIL: VerifiedFlakeMigration must not derive `($banned_derive)`" }
+        }
+    }
+    let report_rs = ($repo_root | path join "crates/mantle-bench/src/vs_nix_report.rs")
+    if not ($report_rs | path exists) {
+        error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 32 report verifier: ($report_rs)" }
+    }
+    let report_raw = (open --raw $report_rs)
+    if not ($report_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: vs_nix_report.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for proof_file in [
+        "PROOF.md"
+        "proofs/run_all_6_duels.nu"
+        "proofs/duel_1_devshell.nu"
+        "proofs/duel_2_abi_cutoff.nu"
+        "proofs/duel_3_fastcdc_bandwidth.nu"
+        "proofs/duel_4_composefs_cow.nu"
+        "proofs/duel_5_chaos_dst.nu"
+        "proofs/duel_6_tcb_security.nu"
+        "proofs/results/v5-proof-bundle.json"
+        "proofs/results/SCOREBOARD.md"
+    ] {
+        let fp = ($repo_root | path join $proof_file)
+        if not ($fp | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 32 proof artifact: ($proof_file)" }
+        }
+    }
+    let bundle = (open ($repo_root | path join "proofs/results/v5-proof-bundle.json"))
+    if ($bundle.schema? | default "") != "mantle.vs-nix-proof-bundle.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: v5-proof-bundle.json schema mismatch" }
+    }
+    if not ($bundle.passed? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: v5-proof-bundle.json passed != true" }
+    }
+    if ($bundle.duels_passed? | default 0) != 6 or ($bundle.duels_total? | default 0) != 6 {
+        error make { msg: "[tcb-ratchet] FAIL: v5-proof-bundle.json must record 6/6 passed duels" }
+    }
+    print '  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, schema=mantle.vs-nix-proof-bundle.v1, #![forbid(unsafe_code)]]'
+
+    print "[tcb-ratchet] ALL 32 MONOTONIC TCB RATCHETS PASSED."
 }

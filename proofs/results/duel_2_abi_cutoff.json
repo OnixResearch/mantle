@@ -1,0 +1,31 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_2_abi_cutoff",
+  "title": "1-Line Private-Body Edit Rust Workspace ABI Early-Cutoff Duel (24-Crate DAG)",
+  "passed": true,
+  "nix_metric_label": "Nix input-hash rebuild (24/24 crates)",
+  "nix_value": 480.021,
+  "mantle_metric_label": "Mantle L3 ABI early-cutoff (1/24 crates)",
+  "mantle_value": 23.599,
+  "unit": "ms",
+  "higher_is_better": false,
+  "improvement_factor": 20.341,
+  "summary": "1-line private-body edit in core_0 across 24-crate DAG: Nix input-hash rebuilt 24/24 crates in 480.021 ms vs Mantle L3 ABI early-cutoff 1/24 crate in 23.599 ms (20.341x faster, 95.833% downstream skipped; 4/4 soundness negative cases invalidated 23/23 downstream crates).",
+  "reproduce_cmd": "nu proofs/duel_2_abi_cutoff.nu --release",
+  "details": {
+    "profile": "release",
+    "crates_total": 24,
+    "nix_recompiled_crates": 24,
+    "mantle_recompiled_crates": 1,
+    "downstream_crates_skipped": 23,
+    "crates_skipped_pct": 95.833,
+    "nix_wall_ms": 480.021,
+    "mantle_wall_ms": 23.599,
+    "speedup_factor": 20.341,
+    "soundness_negative_passed": true,
+    "soundness_cases_verified": 4,
+    "core_rlib_changed": true,
+    "core_abi_digest_hex": "2b03dfd1691debfd00da4479c1c274c8f35dd743f8207f7a77bafa3e8fb0167a",
+    "cutoff_witness_digest_hex": "8fb94a8d22e5294fbdc614c5519c40e5fc057d559c57257a0fd6fcdb151c37e6"
+  }
+}
