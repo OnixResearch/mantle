@@ -48,6 +48,19 @@ pub struct Tools {
     pub ranlib: Tool,
     pub linker: Tool,
 }
+impl Tools {
+    pub fn fixed(&self) -> [&Tool; 7] {
+        [
+            &self.cmake,
+            &self.ninja,
+            &self.cc,
+            &self.cxx,
+            &self.ar,
+            &self.ranlib,
+            &self.linker,
+        ]
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Compiler {
@@ -105,6 +118,7 @@ impl core::fmt::Display for Rejection {
         write!(f, "{}: {}", self.code, self.detail)
     }
 }
+impl core::error::Error for Rejection {}
 /// A rejection code. The newtype keeps the code distinct from the detail text
 /// so the two arguments of [`reject`] cannot be swapped by accident.
 struct RejectCode(&'static str);
@@ -114,20 +128,20 @@ fn reject(code: RejectCode, detail: &str) -> Rejection {
         detail: detail.to_string(),
     }
 }
-fn identifier_ref(value: &str) -> bool {
+pub fn identifier_ref(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b))
         && value != "."
         && value != ".."
 }
-fn relative_ref(value: &str) -> bool {
+pub fn relative_ref(value: &str) -> bool {
     value.len() <= 1024 && !value.is_empty() && value.split('/').all(identifier_ref)
 }
 /// An admitted store prefix. The newtype keeps it distinct from a candidate
 /// path so the two arguments of [`store_root_ref`] cannot be swapped.
-struct StorePrefix<'a>(&'a str);
-fn store_root_ref(value: &str, prefix: StorePrefix<'_>) -> bool {
+pub struct StorePrefix<'a>(pub &'a str);
+pub fn store_root_ref(value: &str, prefix: StorePrefix<'_>) -> bool {
     let StorePrefix(prefix) = prefix;
     if !prefix.starts_with('/') || !prefix[1..].split('/').all(identifier_ref) {
         return false;
@@ -175,12 +189,8 @@ impl Plan {
         self.check_tool(tool)?;
         Ok(format!("{}/{}", self.roles[&tool.role], tool.member))
     }
-    fn tool_list(&self) -> impl Iterator<Item = &Tool> {
-        let t = &self.tools;
-        [&t.cmake, &t.ninja, &t.cc, &t.cxx, &t.ar, &t.ranlib, &t.linker]
-            .into_iter()
-            .chain(&self.host_tools)
-            .chain(&self.emulator)
+    pub fn tool_list(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.fixed().into_iter().chain(&self.host_tools).chain(&self.emulator)
     }
     fn elf_machine(&self) -> u16 {
         if self.target.processor == "x86_64" { 62 } else { 183 }
@@ -334,13 +344,13 @@ pub fn cmake_literal(value: String) -> String {
 
 /// Owned runner resolution preserves the unchanged authoring wire plan.
 #[derive(Debug)]
-pub struct RunnerRequest {
-    pub plan: Plan,
+pub struct RunnerRequest<P = Plan> {
+    pub plan: P,
     pub runner: Tool,
 }
 #[derive(Debug)]
-pub struct RunnerAdmission {
-    pub plan: Plan,
+pub struct RunnerAdmission<P = Plan> {
+    pub plan: P,
     pub builder: String,
 }
 /// Admission preserves the wire plan and returns its resolved, ordered paths.
@@ -356,11 +366,18 @@ pub fn validate(plan: Plan) -> Result<Plan, Rejection> {
     validate_ref(&plan)?;
     Ok(plan)
 }
-pub fn admit_runner(request: RunnerRequest) -> Result<RunnerAdmission, Rejection> {
+pub fn admit_runner_with<P>(
+    request: RunnerRequest<P>,
+    validate_plan: impl FnOnce(&P) -> Result<(), Rejection>,
+    resolve_tool: impl FnOnce(&P, &Tool) -> Result<String, Rejection>,
+) -> Result<RunnerAdmission<P>, Rejection> {
     let RunnerRequest { plan, runner } = request;
-    validate_ref(&plan)?;
-    let builder = plan.tool(&runner)?;
+    validate_plan(&plan)?;
+    let builder = resolve_tool(&plan, &runner)?;
     Ok(RunnerAdmission { plan, builder })
+}
+pub fn admit_runner(request: RunnerRequest) -> Result<RunnerAdmission, Rejection> {
+    admit_runner_with(request, validate_ref, Plan::tool)
 }
 pub fn admit(plan: Plan) -> Result<Admission, Rejection> {
     validate_ref(&plan)?;

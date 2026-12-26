@@ -79,7 +79,7 @@ pub struct ReproducibilityPolicy {
     pub timezone: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
     Aapt2Compile,
@@ -138,10 +138,18 @@ pub enum PlanRejection {
     InvalidAssetInput,
 }
 
-fn valid_record_blake3(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && value.bytes().any(|byte| byte != b'0')
+fn valid_nonzero_hex_64(value: &str) -> bool {
+    if value.len() != 64 {
+        return false;
+    }
+    let mut non_zero = false;
+    for byte in value.bytes() {
+        if !(byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) {
+            return false;
+        }
+        non_zero |= byte != b'0';
+    }
+    non_zero
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -157,7 +165,7 @@ fn valid_sha256(value: &str) -> bool {
 }
 
 fn bound_record(identity: &ToolchainIdentity, component: &str) -> bool {
-    identity.component == component && valid_record_blake3(&identity.record_blake3) && valid_sha256(&identity.sha256)
+    identity.component == component && valid_nonzero_hex_64(&identity.record_blake3) && valid_sha256(&identity.sha256)
 }
 
 // Require a normalized, relative source member. Neither lexical `..` nor an
@@ -178,12 +186,12 @@ fn safe_store_input(input: &str) -> bool {
     let Some(first) = parts.next() else {
         return false;
     };
-    if !safe_store_part(first) || matches!(first, "etc" | "run") {
+    if !is_safe_path_segment(first, b"+._?=-") || matches!(first, "etc" | "run") {
         return false;
     }
     let mut has_store_root = false;
     for part in parts {
-        if !safe_store_part(part) {
+        if !is_safe_path_segment(part, b"+._?=-") {
             return false;
         }
         has_store_root = has_store_root || is_store_root_part(part);
@@ -207,11 +215,11 @@ fn is_store_root_part(part: &str) -> bool {
     hash.bytes().all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
 }
 
-fn safe_store_part(part: &str) -> bool {
+fn is_safe_path_segment(part: &str, extra_allowed: &[u8]) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
-        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+._?=-".contains(&byte))
+        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || extra_allowed.contains(&byte))
 }
 
 fn all_safe_members(members: &[String]) -> bool {
@@ -642,12 +650,8 @@ pub mod reviewed {
         // separately declared password file via the adapter's explicit input.
     }
 
-    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-    pub struct Reproducibility {
-        pub entry_timestamp_epoch: u64,
-        pub locale: String,
-        pub timezone: String,
-    }
+    pub use super::ReproducibilityPolicy as Reproducibility;
+    pub use super::StepKind;
 
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
     pub struct ApkPlan {
@@ -657,23 +661,13 @@ pub mod reviewed {
         pub manifest_member: String,
         pub resources: Vec<String>,
         pub java_sources: Vec<String>,
-        #[serde(default = "default_assets")]
+        #[serde(default)]
         pub assets: Vec<super::native::Asset>,
-        #[serde(default = "default_native_package")]
+        #[serde(default)]
         pub native: Option<super::native::Package>,
         pub toolchain: Toolchain,
         pub signing: Option<Signing>,
         pub reproducibility: Reproducibility,
-    }
-
-    /// Serde default for a reviewed plan that declares no assets.
-    fn default_assets() -> Vec<super::native::Asset> {
-        Vec::new()
-    }
-
-    /// Serde default for a reviewed plan that declares no native package.
-    fn default_native_package() -> Option<super::native::Package> {
-        None
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -692,17 +686,6 @@ pub mod reviewed {
         TooManyMembers,
         InvalidNativeInput,
         InvalidAssetInput,
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum StepKind {
-        Aapt2Compile,
-        Aapt2Link,
-        Javac,
-        D8,
-        Zipalign,
-        Apksigner,
     }
 
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -730,14 +713,7 @@ pub mod reviewed {
     fn safe_member(value: &str) -> bool {
         !value.is_empty()
             && value.len() <= MAX_PATH_BYTES
-            && value.split('/').all(|part| {
-                !part.is_empty()
-                    && part != "."
-                    && part != ".."
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
-            })
+            && value.split('/').all(|part| super::is_safe_path_segment(part, b"._-+"))
     }
 
     fn identity_bound(identity: &SourceIdentity, component: &str) -> bool {
@@ -750,15 +726,8 @@ pub mod reviewed {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'_' | b'-'))
             && (identity.url.starts_with("https://") || identity.url.starts_with("file:///"))
             && identity.url.len() <= MAX_PATH_BYTES
-            && identity.sha256.len() == 64
-            && identity.sha256.bytes().any(|byte| byte != b'0')
-            && identity.sha256.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            && identity.record_identity_blake3.len() == 64
-            && identity.record_identity_blake3.bytes().any(|byte| byte != b'0')
-            && identity
-                .record_identity_blake3
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && super::valid_nonzero_hex_64(&identity.sha256)
+            && super::valid_nonzero_hex_64(&identity.record_identity_blake3)
             && (identity.unpack_shape.archive == "zip" || identity.unpack_shape.archive == "tar-gz")
             && identity.unpack_shape.root.len() <= 256
             && identity.unpack_shape.root.ends_with('/')

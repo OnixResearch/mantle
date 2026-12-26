@@ -289,19 +289,21 @@ impl InputKind {
     fn validate(&self, input_name: &str) -> Vec<String> {
         match self {
             Self::File { .. } | Self::Tarball { .. } => Vec::new(),
-            Self::Git { repository, .. } => validate_repository(input_name, "git", repository),
+            Self::Git { repository, .. } => {
+                validate_repository_url(RepositoryOwner::Manifest, input_name, "git", repository)
+            }
             Self::Darcs { repository, selector } => {
-                let mut problems = validate_repository(input_name, "darcs", repository);
+                let mut problems = validate_repository_url(RepositoryOwner::Manifest, input_name, "darcs", repository);
                 problems.extend(selector.validate(input_name));
                 problems
             }
             Self::Pijul { repository, selector } => {
-                let mut problems = validate_repository(input_name, "pijul", repository);
+                let mut problems = validate_repository_url(RepositoryOwner::Manifest, input_name, "pijul", repository);
                 problems.extend(selector.validate(input_name));
                 problems
             }
             Self::Fossil { repository, selector } => {
-                let mut problems = validate_repository(input_name, "fossil", repository);
+                let mut problems = validate_repository_url(RepositoryOwner::Manifest, input_name, "fossil", repository);
                 problems.extend(selector.validate(input_name));
                 problems
             }
@@ -309,15 +311,34 @@ impl InputKind {
     }
 }
 
-fn validate_repository(input_name: &str, kind: impl AsRef<str>, repository: &str) -> Vec<String> {
-    let kind = kind.as_ref();
+pub(crate) enum RepositoryOwner {
+    Manifest,
+    Lock,
+}
+
+impl RepositoryOwner {
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Manifest => ("input", "must not be empty"),
+            Self::Lock => ("lock entry", "is empty"),
+        }
+    }
+}
+
+pub(crate) fn validate_repository_url(
+    owner: RepositoryOwner,
+    input_name: &str,
+    kind: &str,
+    repository: &str,
+) -> Vec<String> {
+    let (prefix, empty_reason) = owner.labels();
     let mut problems = Vec::new();
     if repository.is_empty() {
-        problems.push(format!("input '{input_name}': {kind} repository must not be empty"));
+        problems.push(format!("{prefix} '{input_name}': {kind} repository {empty_reason}"));
     }
     if is_forge_shortcut(repository) {
         problems.push(format!(
-            "input '{input_name}': {kind} repository must be an explicit URL, not forge shorthand '{repository}'"
+            "{prefix} '{input_name}': {kind} repository must be an explicit URL, not forge shorthand '{repository}'"
         ));
     }
     problems
@@ -328,12 +349,12 @@ fn is_forge_shortcut(repository: &str) -> bool {
     FORGE_SHORTCUT_PREFIXES.iter().any(|prefix| repository.starts_with(prefix))
 }
 
-fn validate_selector_value(input_name: &str, selector: impl AsRef<str>, value: &str) -> Vec<String> {
-    let selector = selector.as_ref();
-    if value.is_empty() {
-        return vec![format!("input '{input_name}': {selector} selector must not be empty")];
-    }
-    Vec::new()
+pub(crate) fn require_non_empty(value: &str, message: impl FnOnce() -> String) -> Vec<String> {
+    if value.is_empty() { vec![message()] } else { Vec::new() }
+}
+
+fn validate_selector_value(input_name: &str, selector: &str, value: &str) -> Vec<String> {
+    require_non_empty(value, || format!("input '{input_name}': {selector} selector must not be empty"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,30 +515,11 @@ impl<'de> Deserialize<'de> for HashSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchDef {
     pub name: String,
     pub source: PatchSource,
     pub trust: Option<InputTrustPolicy>,
-}
-
-#[derive(Deserialize)]
-struct RawPatchDef {
-    name: String,
-    source: PatchSource,
-    trust: Option<InputTrustPolicy>,
-}
-
-impl<'de> Deserialize<'de> for PatchDef {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        let raw = RawPatchDef::deserialize(deserializer)?;
-        Ok(Self {
-            name: raw.name,
-            source: raw.source,
-            trust: raw.trust,
-        })
-    }
 }
 
 impl PatchDef {

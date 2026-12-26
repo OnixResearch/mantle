@@ -126,7 +126,7 @@ impl GraphBuilder {
             edge_keys: BTreeSet::new(),
         };
         let project_node = project_node(&builder.project_node_id, manifest, lock);
-        push_unique_node(&mut builder.nodes, &mut builder.node_ids, project_node);
+        builder.add_node(project_node);
         builder
     }
 
@@ -139,7 +139,7 @@ impl GraphBuilder {
     ) -> Result<(), Error> {
         let source = source_node(input_name, manifest_input, entry)?;
         let source_node_id = source.node_id.clone();
-        push_unique_node(&mut self.nodes, &mut self.node_ids, source);
+        self.add_node(source);
         self.add_declared_by_project_edge(&source_node_id);
 
         for patch_name in &entry.patches {
@@ -148,7 +148,7 @@ impl GraphBuilder {
             })?;
             let patch_node = patch_node(patch_name, patch);
             let patch_node_id = patch_node.node_id.clone();
-            push_unique_node(&mut self.nodes, &mut self.node_ids, patch_node);
+            self.add_node(patch_node);
             self.add_edge(Edge {
                 from_node_id: source_node_id.clone(),
                 kind: EdgeKind::PatchedBy,
@@ -161,9 +161,12 @@ impl GraphBuilder {
     }
 
     fn add_selected_root(&mut self, root: &ArtifactReference) {
-        let root_node = artifact_node(&root.logical_path);
-        let root_node_id = root_node.node_id.clone();
-        push_unique_node(&mut self.nodes, &mut self.node_ids, root_node);
+        let root_node_id = artifact_node_id(&root.logical_path);
+        self.add_node(Node {
+            node_id: root_node_id.clone(),
+            kind: NodeKind::Artifact,
+            attributes: BTreeMap::from([("logical_path".to_string(), root.logical_path.clone())]),
+        });
         self.add_declared_by_project_edge(&root_node_id);
     }
 
@@ -175,8 +178,16 @@ impl GraphBuilder {
         });
     }
 
+    fn add_node(&mut self, node: Node) {
+        if self.node_ids.insert(node.node_id.clone()) {
+            self.nodes.push(node);
+        }
+    }
+
     fn add_edge(&mut self, edge: Edge) {
-        push_unique_edge(&mut self.edges, &mut self.edge_keys, edge);
+        if self.edge_keys.insert((edge.from_node_id.clone(), edge.kind, edge.to_node_id.clone())) {
+            self.edges.push(edge);
+        }
     }
 
     fn finish(self) -> (Vec<Node>, Vec<Edge>) {
@@ -313,16 +324,6 @@ fn patch_node(patch_name: &str, patch: &LockedPatch) -> Node {
     }
 }
 
-fn artifact_node(logical_path: &str) -> Node {
-    let mut attributes = BTreeMap::new();
-    attributes.insert("logical_path".to_string(), logical_path.to_string());
-    Node {
-        node_id: artifact_node_id(logical_path),
-        kind: NodeKind::Artifact,
-        attributes,
-    }
-}
-
 fn project_node_id(digests: &ProjectDigests) -> String {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(digests.manifest_digest.as_bytes());
@@ -355,19 +356,6 @@ fn json_string_array_sorted(values: &[String]) -> Result<String, Error> {
     let mut sorted = values.to_vec();
     sorted.sort();
     json_string_array(&sorted)
-}
-
-fn push_unique_node(nodes: &mut Vec<Node>, seen: &mut BTreeSet<String>, node: Node) {
-    if seen.insert(node.node_id.clone()) {
-        nodes.push(node);
-    }
-}
-
-fn push_unique_edge(edges: &mut Vec<Edge>, seen: &mut BTreeSet<(String, EdgeKind, String)>, edge: Edge) {
-    let key = (edge.from_node_id.clone(), edge.kind, edge.to_node_id.clone());
-    if seen.insert(key) {
-        edges.push(edge);
-    }
 }
 
 #[cfg(test)]

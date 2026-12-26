@@ -246,24 +246,23 @@ pub enum CatalogSystem {
 }
 
 impl CatalogSystem {
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::X86_64Linux => ("x86_64-linux", "X86_64Linux"),
+            Self::Aarch64Linux => ("aarch64-linux", "Aarch64Linux"),
+            Self::Aarch64Darwin => ("aarch64-darwin", "Aarch64Darwin"),
+            Self::X86_64Darwin => ("x86_64-darwin", "X86_64Darwin"),
+        }
+    }
+
     /// Return the Nix/Mantle platform triple for this architecture.
     pub fn as_triple(self) -> &'static str {
-        match self {
-            Self::X86_64Linux => "x86_64-linux",
-            Self::Aarch64Linux => "aarch64-linux",
-            Self::Aarch64Darwin => "aarch64-darwin",
-            Self::X86_64Darwin => "x86_64-darwin",
-        }
+        self.labels().0
     }
 
     /// Return the canonical Nickel/OnixOS enum tag name.
     pub fn as_tag(self) -> &'static str {
-        match self {
-            Self::X86_64Linux => "X86_64Linux",
-            Self::Aarch64Linux => "Aarch64Linux",
-            Self::Aarch64Darwin => "Aarch64Darwin",
-            Self::X86_64Darwin => "X86_64Darwin",
-        }
+        self.labels().1
     }
 
     /// Parse either a canonical Nickel enum tag (`X86_64Linux`, `Aarch64Linux`,

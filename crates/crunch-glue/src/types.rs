@@ -117,55 +117,12 @@ pub struct WorkspaceConfig {
     pub workspace_id: Option<String>,
     pub snapshot_ref: Option<String>,
     pub guest_path: String,
-    pub compatibility: WorkspaceCompatibilityConfig,
-    pub quota: WorkspaceQuotaConfig,
-    pub retention: WorkspaceRetentionConfig,
-    pub scrub: WorkspaceScrubConfig,
-    pub snapshot: WorkspaceSnapshotConfig,
-    pub clean_rebuild: WorkspaceCleanRebuildConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceCompatibilityConfig {
-    pub authority_class: String,
-    pub action_class: String,
-    pub toolchain_refs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceQuotaConfig {
-    pub bytes_max: u64,
-    pub files_max: u32,
-    pub snapshots_max: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceRetentionConfig {
-    pub workspace_count_max: u32,
-    pub idle_generations_max: u64,
-    pub age_generations_max: u64,
-    pub quarantine_count_max: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceScrubConfig {
-    pub sensitive_paths: Vec<String>,
-    pub secret_markers: Vec<String>,
-    pub scan_depth_max: u32,
-    pub path_bytes_max: u32,
-    pub reject_host_paths: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceSnapshotConfig {
-    pub enabled: bool,
-    pub require_clean_scrub: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceCleanRebuildConfig {
-    pub enabled: bool,
-    pub require_declared_inputs: bool,
+    pub compatibility: serde_json::Map<String, serde_json::Value>,
+    pub quota: serde_json::Map<String, serde_json::Value>,
+    pub retention: serde_json::Map<String, serde_json::Value>,
+    pub scrub: serde_json::Map<String, serde_json::Value>,
+    pub snapshot: serde_json::Map<String, serde_json::Value>,
+    pub clean_rebuild: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]

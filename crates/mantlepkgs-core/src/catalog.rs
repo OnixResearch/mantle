@@ -168,14 +168,7 @@ pub struct CatalogPlan {
     pub non_claims: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactBinding {
-    pub role: String,
-    pub path: String,
-    pub digest_blake3: String,
-    pub bytes: u64,
-}
+pub use crate::domains::CorpusArtifact as ArtifactBinding;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1049,33 +1042,34 @@ struct CatalogCounts {
     source_requirement_count: u32,
 }
 
+#[derive(Serialize)]
+struct CatalogIdentityPreimage<'a> {
+    schema: &'a str,
+    plan_identity_blake3: &'a str,
+    manifest_digest_blake3: &'a str,
+    source_lock: &'a NixpkgsSourceLock,
+    systems: &'a [String],
+    target_store_prefix: &'a str,
+    packages: &'a [PlannedPackage],
+    artifacts: &'a [ArtifactBinding],
+    producer_receipt_digest_blake3: &'a str,
+    shared_node_count: u32,
+    source_requirement_count: u32,
+    max_artifact_bytes: u64,
+    non_claims: &'a [String],
+}
+
 fn catalog_identity(
     plan: &CatalogPlan,
     producer_receipt_digest: &str,
     artifacts: &[ArtifactBinding],
     counts: CatalogCounts,
 ) -> Result<String, CoreFailure> {
-    #[derive(Serialize)]
-    struct Preimage<'a> {
-        schema: &'a str,
-        plan_identity_blake3: &'a str,
-        manifest_digest_blake3: &'a str,
-        source_lock: &'a NixpkgsSourceLock,
-        systems: &'a [String],
-        target_store_prefix: &'a str,
-        packages: &'a [PlannedPackage],
-        artifacts: &'a [ArtifactBinding],
-        producer_receipt_digest_blake3: &'a str,
-        shared_node_count: u32,
-        source_requirement_count: u32,
-        max_artifact_bytes: u64,
-        non_claims: &'a [String],
-    }
     debug_assert_eq!(usize::try_from(counts.shared_node_count), Ok(plan.shared_nodes.len()));
     debug_assert_eq!(usize::try_from(counts.source_requirement_count), Ok(plan.source_requirements.len()));
     digest_serializable(
         CATALOG_DOMAIN,
-        &Preimage {
+        &CatalogIdentityPreimage {
             schema: CATALOG_SCHEMA,
             plan_identity_blake3: &plan.plan_identity_blake3,
             manifest_digest_blake3: &plan.manifest_digest_blake3,
@@ -1097,25 +1091,9 @@ fn catalog_identity(
 fn standalone_catalog_identity(catalog: &MantlepkgsCatalog) -> Result<String, CoreFailure> {
     debug_assert_eq!(catalog.schema, CATALOG_SCHEMA);
     debug_assert!(is_digest(&catalog.producer_receipt_digest_blake3));
-    #[derive(Serialize)]
-    struct Preimage<'a> {
-        schema: &'a str,
-        plan_identity_blake3: &'a str,
-        manifest_digest_blake3: &'a str,
-        source_lock: &'a NixpkgsSourceLock,
-        systems: &'a [String],
-        target_store_prefix: &'a str,
-        packages: &'a [PlannedPackage],
-        artifacts: &'a [ArtifactBinding],
-        producer_receipt_digest_blake3: &'a str,
-        shared_node_count: u32,
-        source_requirement_count: u32,
-        max_artifact_bytes: u64,
-        non_claims: &'a [String],
-    }
     digest_serializable(
         CATALOG_DOMAIN,
-        &Preimage {
+        &CatalogIdentityPreimage {
             schema: &catalog.schema,
             plan_identity_blake3: &catalog.plan_identity_blake3,
             manifest_digest_blake3: &catalog.manifest_digest_blake3,

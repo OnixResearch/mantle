@@ -6,19 +6,14 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Member {
-    pub role: String,
-    pub member: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tool {
-    pub role: String,
-    pub member: String,
-    pub version: String,
-}
+
+pub use crunch_cmake_core::Member;
+pub use crunch_cmake_core::Rejection;
+use crunch_cmake_core::StorePrefix;
+pub use crunch_cmake_core::Tool;
+use crunch_cmake_core::identifier_ref as identifier;
+use crunch_cmake_core::relative_ref as relative;
+use crunch_cmake_core::store_root_ref as store_root;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -92,16 +87,6 @@ pub struct Plan {
     pub source_date_epoch: u64,
     pub jobs: u32,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rejection {
-    pub code: String,
-    pub detail: String,
-}
-impl core::fmt::Display for Rejection {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}: {}", self.code, self.detail)
-    }
-}
 /// Rejection code and detail carried together so the two cannot be swapped.
 struct RejectionRequest<'a> {
     code: &'a str,
@@ -131,7 +116,6 @@ fn parse_tree_digest(value: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
-impl core::error::Error for Rejection {}
 impl Plan {
     fn root(&self, role: &str) -> Result<&str, Rejection> {
         self.roles.get(role).map(|input| input.root.as_str()).ok_or_else(|| {
@@ -345,46 +329,9 @@ fn validate_west(plan: &Plan) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b))
-        && value != "."
-        && value != ".."
-}
-fn relative(value: &str) -> bool {
-    value.len() <= 1024 && !value.is_empty() && value.split('/').all(identifier)
-}
-/// Store prefix namespace; wrapped so a prefix cannot be swapped with a root path.
-struct StorePrefix<'a>(&'a str);
+pub type RunnerRequest = crunch_cmake_core::RunnerRequest<Plan>;
+pub type RunnerAdmission = crunch_cmake_core::RunnerAdmission<Plan>;
 
-fn store_root(value: &str, prefix: StorePrefix<'_>) -> bool {
-    let StorePrefix(prefix) = prefix;
-    if !prefix.starts_with('/') || !prefix[1..].split('/').all(identifier) {
-        return false;
-    }
-    let Some(rest) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
-        return false;
-    };
-    let Some((hash, name)) = rest.split_once('-') else {
-        return false;
-    };
-    hash.len() == 32
-        && hash.bytes().all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
-        && identifier(name)
-        && !rest.contains('/')
-}
-
-#[derive(Debug)]
-pub struct RunnerRequest {
-    pub plan: Plan,
-    pub runner: Tool,
-}
-#[derive(Debug)]
-pub struct RunnerAdmission {
-    pub plan: Plan,
-    pub builder: String,
-}
 #[derive(Debug)]
 pub struct Admission {
     pub plan: Plan,
@@ -400,10 +347,7 @@ pub fn validate(plan: Plan) -> Result<Plan, Rejection> {
     Ok(plan)
 }
 pub fn admit_runner(request: RunnerRequest) -> Result<RunnerAdmission, Rejection> {
-    let RunnerRequest { plan, runner } = request;
-    validate_ref(&plan)?;
-    let builder = plan.tool(&runner)?;
-    Ok(RunnerAdmission { plan, builder })
+    crunch_cmake_core::admit_runner_with(request, validate_ref, Plan::tool)
 }
 pub fn admit(plan: Plan) -> Result<Admission, Rejection> {
     validate_ref(&plan)?;

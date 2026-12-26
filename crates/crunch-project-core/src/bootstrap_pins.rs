@@ -289,10 +289,13 @@ fn valid_sri_ref(hash: &str) -> bool {
         && encoded[..43].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-fn valid_source(value: &str) -> bool {
+fn valid_token(value: &str, max_bytes: usize) -> bool {
     !value.is_empty()
-        && value.len() <= 128
+        && value.len() <= max_bytes
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+}
+fn valid_source(value: &str) -> bool {
+    valid_token(value, 128)
 }
 fn valid_date(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -306,9 +309,7 @@ fn valid_date(value: &str) -> bool {
         && &value[8..] <= "31"
 }
 fn valid_version(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_VERSION_BYTES
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    valid_token(value, MAX_VERSION_BYTES)
 }
 
 /// Current and candidate release versions, named so call sites cannot swap them.

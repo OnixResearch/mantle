@@ -96,13 +96,7 @@ pub enum UpdateSourceKind {
     EcosystemRegistry,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ObservationStatus {
-    Success,
-    Unavailable,
-    Failed,
-}
+pub use crate::versions::VersionObservationStatus as ObservationStatus;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -412,21 +406,12 @@ pub struct UpdatePlanInput<'a> {
     pub mutation_documents: &'a [MutationDocument],
 }
 
-struct TextField<'a> {
-    value: &'a str,
-    path: &'a str,
-}
+use crate::catalog::DigestField as TextField;
 
 struct TextExpectation<'a> {
     actual: &'a str,
     expected: &'a str,
     path: &'a str,
-}
-
-struct IdentityExpectation<'a> {
-    path: &'a str,
-    expected: &'a str,
-    actual: &'a str,
 }
 
 struct DiagnosticInput<'a> {
@@ -579,13 +564,13 @@ pub fn advisory_observation_identity_blake3(observation: &AdvisoryObservation) -
 
 pub fn build_update_plan(input: UpdatePlanInput<'_>) -> Result<UpdatePlan, CoreFailure> {
     let policy = seal_update_policy(input.policy)?;
-    require_identity_equal(IdentityExpectation {
+    require_identity_equal(TextExpectation {
         path: "policy.policy_identity_blake3",
         expected: &policy.policy_identity_blake3,
         actual: &input.policy.policy_identity_blake3,
     })?;
     let source = seal_source_observation(&policy, input.source_observation)?;
-    require_identity_equal(IdentityExpectation {
+    require_identity_equal(TextExpectation {
         path: "source_observation.observation_identity_blake3",
         expected: &source.observation_identity_blake3,
         actual: &input.source_observation.observation_identity_blake3,
@@ -1560,7 +1545,7 @@ fn normalize_advisory_observations(
     let mut repology = None;
     for observation in observations {
         let sealed = seal_advisory_observation(policy, observation)?;
-        require_identity_equal(IdentityExpectation {
+        require_identity_equal(TextExpectation {
             path: "advisory_observation.observation_identity_blake3",
             expected: &sealed.observation_identity_blake3,
             actual: &observation.observation_identity_blake3,
@@ -2301,7 +2286,7 @@ fn validate_plan_identity(plan: &UpdatePlan) -> Result<(), CoreFailure> {
         }));
     }
     let expected = update_plan_identity_blake3(plan)?;
-    require_identity_equal(IdentityExpectation {
+    require_identity_equal(TextExpectation {
         path: "plan.plan_identity_blake3",
         expected: &expected,
         actual: &plan.plan_identity_blake3,
@@ -2418,7 +2403,7 @@ fn response_schema_for_source(kind: UpdateSourceKind) -> &'static str {
     }
 }
 
-fn require_identity_equal(input: IdentityExpectation<'_>) -> Result<(), CoreFailure> {
+fn require_identity_equal(input: TextExpectation<'_>) -> Result<(), CoreFailure> {
     if input.expected != input.actual {
         return Err(single_failure(DiagnosticInput {
             code: "update-identity-mismatch",

@@ -1,7 +1,6 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use serde::Deserialize;
@@ -15,6 +14,9 @@ use crate::manifest::DarcsSelector;
 use crate::manifest::FossilSelector;
 use crate::manifest::HashAlgo;
 use crate::manifest::PijulSelector;
+use crate::manifest::RepositoryOwner;
+use crate::manifest::require_non_empty;
+use crate::manifest::validate_repository_url;
 use crate::trust::LockedTrust;
 use crate::trust::TrustSubject;
 use crate::trust::validate_locked_trust_borrowed;
@@ -182,7 +184,7 @@ impl<'de> Deserialize<'de> for LockEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LockedKind {
     #[serde(rename = "file")]
@@ -217,97 +219,13 @@ pub enum LockedKind {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum RawLockedKind {
-    #[serde(rename = "file")]
-    File { url: String },
-    #[serde(rename = "tarball")]
-    Tarball { url: String },
-    #[serde(rename = "git")]
-    Git {
-        repository: String,
-        rev: String,
-        ref_name: Option<String>,
-    },
-    #[serde(rename = "darcs")]
-    Darcs {
-        repository: String,
-        selector: DarcsSelector,
-        context: Option<String>,
-        weak_hash: Option<String>,
-    },
-    #[serde(rename = "pijul")]
-    Pijul {
-        repository: String,
-        selector: PijulSelector,
-        state: String,
-        change: Option<String>,
-    },
-    #[serde(rename = "fossil")]
-    Fossil {
-        repository: String,
-        selector: FossilSelector,
-        checkin: String,
-    },
-}
-
-impl<'de> Deserialize<'de> for LockedKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        let raw = RawLockedKind::deserialize(deserializer)?;
-        Ok(match raw {
-            RawLockedKind::File { url } => Self::File { url },
-            RawLockedKind::Tarball { url } => Self::Tarball { url },
-            RawLockedKind::Git {
-                repository,
-                rev,
-                ref_name,
-            } => Self::Git {
-                repository,
-                rev,
-                ref_name,
-            },
-            RawLockedKind::Darcs {
-                repository,
-                selector,
-                context,
-                weak_hash,
-            } => Self::Darcs {
-                repository,
-                selector,
-                context,
-                weak_hash,
-            },
-            RawLockedKind::Pijul {
-                repository,
-                selector,
-                state,
-                change,
-            } => Self::Pijul {
-                repository,
-                selector,
-                state,
-                change,
-            },
-            RawLockedKind::Fossil {
-                repository,
-                selector,
-                checkin,
-            } => Self::Fossil {
-                repository,
-                selector,
-                checkin,
-            },
-        })
-    }
-}
-
 impl LockedKind {
     fn validate(&self, input_name: &str) -> Vec<String> {
         match self {
-            Self::File { url } => validate_locked_url(input_name, "file", url),
-            Self::Tarball { url } => validate_locked_url(input_name, "tarball", url),
+            Self::File { url } => require_non_empty(url, || format!("lock entry '{input_name}': file URL is empty")),
+            Self::Tarball { url } => {
+                require_non_empty(url, || format!("lock entry '{input_name}': tarball URL is empty"))
+            }
             Self::Git { repository, rev, .. } => validate_locked_git(input_name, repository, rev),
             Self::Darcs {
                 repository,
@@ -330,18 +248,10 @@ impl LockedKind {
     }
 }
 
-fn validate_locked_url(input_name: &str, kind: impl AsRef<str>, url: &str) -> Vec<String> {
-    let kind = kind.as_ref();
-    if url.is_empty() {
-        return vec![format!("lock entry '{input_name}': {kind} URL is empty")];
-    }
-    Vec::new()
-}
-
 fn validate_locked_git(input_name: impl AsRef<str>, repository: &str, rev: impl AsRef<str>) -> Vec<String> {
     let input_name = input_name.as_ref();
     let rev = rev.as_ref();
-    let mut problems = validate_locked_repository(input_name, "git", repository);
+    let mut problems = validate_repository_url(RepositoryOwner::Lock, input_name, "git", repository);
     if rev.is_empty() {
         problems.push(format!("lock entry '{input_name}': git rev is empty"));
     }
@@ -356,7 +266,7 @@ fn validate_locked_darcs(
     weak_hash: &Option<String>,
 ) -> Vec<String> {
     let input_name = input_name.as_ref();
-    let mut problems = validate_locked_repository(input_name, "darcs", repository);
+    let mut problems = validate_repository_url(RepositoryOwner::Lock, input_name, "darcs", repository);
     problems.extend(selector.validate(input_name));
     validate_optional_identity(input_name, "darcs context", context, &mut problems);
     validate_optional_identity(input_name, "darcs weak hash", weak_hash, &mut problems);
@@ -374,7 +284,7 @@ fn validate_locked_pijul(
     change: &Option<String>,
 ) -> Vec<String> {
     let input_name = input_name.as_ref();
-    let mut problems = validate_locked_repository(input_name, "pijul", repository);
+    let mut problems = validate_repository_url(RepositoryOwner::Lock, input_name, "pijul", repository);
     problems.extend(selector.validate(input_name));
     if state.is_empty() {
         problems.push(format!("lock entry '{input_name}': pijul state is empty"));
@@ -390,24 +300,10 @@ fn validate_locked_fossil(
     checkin: &str,
 ) -> Vec<String> {
     let input_name = input_name.as_ref();
-    let mut problems = validate_locked_repository(input_name, "fossil", repository);
+    let mut problems = validate_repository_url(RepositoryOwner::Lock, input_name, "fossil", repository);
     problems.extend(selector.validate(input_name));
     if checkin.is_empty() {
         problems.push(format!("lock entry '{input_name}': fossil check-in is empty"));
-    }
-    problems
-}
-
-fn validate_locked_repository(input_name: &str, kind: impl AsRef<str>, repository: &str) -> Vec<String> {
-    let kind = kind.as_ref();
-    let mut problems = Vec::new();
-    if repository.is_empty() {
-        problems.push(format!("lock entry '{input_name}': {kind} repository is empty"));
-    }
-    if is_locked_forge_shortcut(repository) {
-        problems.push(format!(
-            "lock entry '{input_name}': {kind} repository must be an explicit URL, not forge shorthand '{repository}'"
-        ));
     }
     problems
 }
@@ -422,11 +318,6 @@ fn validate_optional_identity(
     if matches!(value, Some(text) if text.is_empty()) {
         problems.push(format!("lock entry '{input_name}': {label} is empty"));
     }
-}
-
-fn is_locked_forge_shortcut(repository: &str) -> bool {
-    const FORGE_SHORTCUT_PREFIXES: &[&str] = &["github:", "gitlab:", "codeberg:", "sourcehut:", "pijul:", "fossil:"];
-    FORGE_SHORTCUT_PREFIXES.iter().any(|prefix| repository.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
