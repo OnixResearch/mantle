@@ -29,8 +29,8 @@ pub(crate) fn read_bounded_project_retention_fact(path: &Path) -> Result<Vec<u8>
     }
     let bytes = std::fs::read(path)
         .map_err(|error| RunError::Internal(format!("reading project retention fact {}: {error}", path.display())))?;
-    debug_assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_PROJECT_RETENTION_FACT_BYTES);
-    debug_assert_eq!(bytes.len(), usize::try_from(metadata.len()).unwrap_or(bytes.len()));
+    debug_assert!(u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_PROJECT_RETENTION_FACT_BYTES));
+    debug_assert!(u64::try_from(bytes.len()).is_ok_and(|len| len == metadata.len()));
     Ok(bytes)
 }
 

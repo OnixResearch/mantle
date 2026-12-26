@@ -495,16 +495,11 @@ fn verify_planning_evidence(
         fs::copy(directory.join(&artifact.file), stage.path().join(filename)).map_err(adapter)?;
     }
     verify_signed_path(stage.path(), m, archive, &m.producer_outputs["out"])?;
-    let load = |name: &str| -> Result<serde_json::Value, RunError> {
-        let artifact = m.provenance.evidence.get(name).ok_or_else(|| fail("cargo-bundle-evidence-missing"))?;
-        serde_json::from_slice(&read_bounded(&directory.join(&artifact.file), MAX_SMALL_ARTIFACT_BYTES)?)
-            .map_err(adapter)
-    };
-    let graph = load("cargo-unit-graph")?;
+    let graph = load_planning_evidence_json(directory, m, "cargo-unit-graph")?;
     if graph.get("version").and_then(|v| v.as_u64()) != Some(1) {
         return Err(fail("cargo-bundle-planning-version-unsupported"));
     }
-    let receipt = load("rust-plan-receipt")?;
+    let receipt = load_planning_evidence_json(directory, m, "rust-plan-receipt")?;
     let graph_digest = mantle_cargo_build_bundle_core::digest(&serde_json::to_vec(&graph).map_err(adapter)?);
     if receipt.pointer("/schema_version").and_then(|v| v.as_u64()) != Some(1)
         || receipt.pointer("/unit_derivation_graph/ready").and_then(|v| v.as_bool()) != Some(true)
@@ -514,7 +509,17 @@ fn verify_planning_evidence(
     {
         return Err(fail("cargo-bundle-planning-provenance-mismatch"));
     }
-    let bindings = load("cargo-unit-bindings")?;
+    verify_unit_bindings_evidence(directory, m)?;
+    verify_summary_and_metadata_evidence(directory, m, &graph_digest)
+}
+
+fn load_planning_evidence_json(directory: &Path, m: &Manifest, name: &str) -> Result<serde_json::Value, RunError> {
+    let artifact = m.provenance.evidence.get(name).ok_or_else(|| fail("cargo-bundle-evidence-missing"))?;
+    serde_json::from_slice(&read_bounded(&directory.join(&artifact.file), MAX_SMALL_ARTIFACT_BYTES)?).map_err(adapter)
+}
+
+fn verify_unit_bindings_evidence(directory: &Path, m: &Manifest) -> Result<(), RunError> {
+    let bindings = load_planning_evidence_json(directory, m, "cargo-unit-bindings")?;
     if bindings.get("schema").and_then(|v| v.as_str()) != Some("mantle-cargo-unit-bindings-v1") {
         return Err(fail("cargo-bundle-unit-bindings-schema-unsupported"));
     }
@@ -537,15 +542,22 @@ fn verify_planning_evidence(
             return Err(fail("cargo-bundle-auxiliary-unit-binding-invalid"));
         }
     }
-    let summary = load("cargo-unit-plan-evidence")?;
+    if units.keys().any(|id| !m.units.contains_key(id)) {
+        return Err(fail("cargo-bundle-unit-binding-extra"));
+    }
+    Ok(())
+}
+
+fn verify_summary_and_metadata_evidence(directory: &Path, m: &Manifest, graph_digest: &str) -> Result<(), RunError> {
+    let summary = load_planning_evidence_json(directory, m, "cargo-unit-plan-evidence")?;
     if summary.get("schema").and_then(|v| v.as_str()) != Some("mantle-cargo-unit-plan-evidence-v1")
         || summary.get("lock_blake3").and_then(|v| v.as_str()) != Some(m.lock_blake3.as_str())
-        || summary.get("unit_graph_blake3").and_then(|v| v.as_str()) != Some(graph_digest.as_str())
+        || summary.get("unit_graph_blake3").and_then(|v| v.as_str()) != Some(graph_digest)
         || summary.get("plan_blake3").and_then(|v| v.as_str()) != Some(m.artifacts["plan"].blake3.as_str())
     {
         return Err(fail("cargo-bundle-producer-summary-mismatch"));
     }
-    let metadata = load("cargo-metadata")?;
+    let metadata = load_planning_evidence_json(directory, m, "cargo-metadata")?;
     let packages = metadata
         .get("packages")
         .and_then(|v| v.as_array())
@@ -561,9 +573,6 @@ fn verify_planning_evidence(
         {
             return Err(fail("cargo-bundle-registry-git-source-binding-missing"));
         }
-    }
-    if units.keys().any(|id| !m.units.contains_key(id)) {
-        return Err(fail("cargo-bundle-unit-binding-extra"));
     }
     Ok(())
 }

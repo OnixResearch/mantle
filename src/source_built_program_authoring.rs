@@ -103,7 +103,8 @@ pub(crate) fn read_continuation_policy(source_root: &Path) -> Result<Continuatio
         return Err(author_error("invalid source continuation reservation policy"));
     }
     assert!(!policy.schema.is_empty());
-    assert!(policy.macro_base_slots > 0 && policy.native_base_slots > 0);
+    assert!(policy.macro_base_slots > 0);
+    assert!(policy.native_base_slots > 0);
     Ok(policy)
 }
 

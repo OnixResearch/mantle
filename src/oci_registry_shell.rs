@@ -304,11 +304,18 @@ fn checked_add_bytes(total: &mut u64, amount: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn usize_to_u64(value: usize) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| "OCI byte length exceeds u64".to_string())
+}
+
 fn ping(client: &RegistryHttpClient, target: &RegistryTarget) -> Result<(), String> {
     let response = client.get(&registry_v2_url(target), OCI_BLOB_CONTENT_TYPE, OCI_DOCUMENT_MAX_BYTES)?;
     expect_status(&response, HTTP_STATUS_OK, "API preflight")?;
     assert!(response.location.is_none(), "registry preflight must not return an upload location");
-    assert!(response.body.len() as u64 <= OCI_DOCUMENT_MAX_BYTES, "registry preflight body must stay bounded");
+    assert!(
+        u64::try_from(response.body.len()).is_ok_and(|len| len <= OCI_DOCUMENT_MAX_BYTES),
+        "registry preflight body must stay bounded"
+    );
     Ok(())
 }
 
@@ -389,7 +396,10 @@ fn get_manifest(
         return Err("registry manifest tag resolved to an unexpected digest".to_string());
     }
     assert!(!response.body.is_empty(), "verified registry manifest body must not be empty");
-    assert!(response.body.len() as u64 <= OCI_DOCUMENT_MAX_BYTES, "verified manifest must stay bounded");
+    assert!(
+        u64::try_from(response.body.len()).is_ok_and(|len| len <= OCI_DOCUMENT_MAX_BYTES),
+        "verified manifest must stay bounded"
+    );
     Ok(ManifestResponse {
         media_type: media_type.to_string(),
         digest,
@@ -411,11 +421,12 @@ fn get_blob(
     if response.digest.as_deref().is_some_and(|value| value != descriptor.digest) {
         return Err("registry blob response returned another digest".to_string());
     }
-    if descriptor.digest != sha256_digest(&response.body) || descriptor.size != response.body.len() as u64 {
+    let body_len = usize_to_u64(response.body.len())?;
+    if descriptor.digest != sha256_digest(&response.body) || descriptor.size != body_len {
         return Err("registry blob response bytes do not match their descriptor".to_string());
     }
     assert!(!response.body.is_empty(), "verified registry blob must not be empty");
-    assert_eq!(descriptor.size, response.body.len() as u64, "verified registry blob size must match");
+    assert_eq!(descriptor.size, body_len, "verified registry blob size must match");
     Ok(response.body)
 }
 
@@ -448,14 +459,11 @@ fn publish_blobs(
         }
         upload_blob(client, target, &blob.digest, &blob.bytes)?;
         accounting.uploaded_blobs = accounting.uploaded_blobs.saturating_add(1);
-        checked_add_bytes(&mut accounting.transferred_bytes, blob.bytes.len() as u64)?;
+        checked_add_bytes(&mut accounting.transferred_bytes, usize_to_u64(blob.bytes.len())?)?;
     }
-    assert_eq!(
-        accounting.uploaded_blobs.saturating_add(accounting.reused_blobs) as usize,
-        blobs.len(),
-        "push accounting must cover every planned blob"
-    );
-    assert!(accounting.uploaded_blobs > 0 || accounting.reused_blobs > 0, "push accounting must not be empty");
+    let total_blobs = accounting.uploaded_blobs.saturating_add(accounting.reused_blobs);
+    assert_eq!(u32::try_from(blobs.len()), Ok(total_blobs), "push accounting must cover every planned blob");
+    assert!(total_blobs > 0, "push accounting must not be empty");
     Ok(accounting)
 }
 
@@ -501,7 +509,8 @@ fn signed_push_blobs(
     plan: &crate::oci_registry::RegistryPushPlan,
     signature_plan: &crate::oci_registry::RegistrySignaturePlan,
 ) -> Vec<crate::oci_registry::RegistryBlob> {
-    let mut blobs = plan.blobs.clone();
+    let mut blobs = Vec::with_capacity(plan.blobs.len().saturating_add(1));
+    blobs.extend(plan.blobs.iter().cloned());
     blobs.push(crate::oci_registry::RegistryBlob {
         digest: signature_plan.document_descriptor.digest.clone(),
         bytes: signature_plan.document_bytes.clone(),
@@ -530,7 +539,7 @@ pub fn push_registry_layout(request: RegistryPushRequest<'_>) -> Result<OciRegis
     if metadata_digest != plan.metadata_manifest_descriptor.digest {
         return Err("published Mantle metadata manifest identity drifted".to_string());
     }
-    checked_add_bytes(&mut accounting.transferred_bytes, plan.metadata_manifest_bytes.len() as u64)?;
+    checked_add_bytes(&mut accounting.transferred_bytes, usize_to_u64(plan.metadata_manifest_bytes.len())?)?;
     let signature_digest = publish_manifest(
         &client,
         request.target,
@@ -541,7 +550,7 @@ pub fn push_registry_layout(request: RegistryPushRequest<'_>) -> Result<OciRegis
     if signature_digest != signature_plan.manifest_descriptor.digest {
         return Err("published Mantle signature manifest identity drifted".to_string());
     }
-    checked_add_bytes(&mut accounting.transferred_bytes, signature_plan.manifest_bytes.len() as u64)?;
+    checked_add_bytes(&mut accounting.transferred_bytes, usize_to_u64(signature_plan.manifest_bytes.len())?)?;
     let main_digest = publish_manifest(
         &client,
         request.target,
@@ -552,7 +561,7 @@ pub fn push_registry_layout(request: RegistryPushRequest<'_>) -> Result<OciRegis
     if main_digest != plan.main_manifest_descriptor.digest {
         return Err("published OCI image manifest identity drifted".to_string());
     }
-    checked_add_bytes(&mut accounting.transferred_bytes, plan.main_manifest_bytes.len() as u64)?;
+    checked_add_bytes(&mut accounting.transferred_bytes, usize_to_u64(plan.main_manifest_bytes.len())?)?;
     verify_published_manifests(&client, request.target, &plan, &signature_plan)?;
     build_push_report(PushReportFacts {
         target: request.target,
@@ -595,16 +604,16 @@ fn pull_manifests(
     Ok((main, metadata, signature))
 }
 
-fn response_descriptor(response: &ManifestResponse) -> OciDescriptor {
+fn response_descriptor(response: &ManifestResponse) -> Result<OciDescriptor, String> {
     assert!(!response.bytes.is_empty(), "manifest response bytes must not be empty");
     assert_eq!(response.digest, sha256_digest(&response.bytes), "manifest response digest must match bytes");
-    OciDescriptor {
+    Ok(OciDescriptor {
         media_type: response.media_type.clone(),
         digest: response.digest.clone(),
-        size: response.bytes.len() as u64,
+        size: usize_to_u64(response.bytes.len())?,
         annotations: BTreeMap::new(),
         platform: None,
-    }
+    })
 }
 
 struct TrustedPullManifests {
@@ -623,7 +632,7 @@ fn verify_pull_trust(
     metadata: ManifestResponse,
     signature: ManifestResponse,
 ) -> Result<TrustedPullManifests, String> {
-    let main_descriptor = response_descriptor(&main);
+    let main_descriptor = response_descriptor(&main)?;
     let (metadata_document, _) =
         inspect_metadata_manifest(&metadata.bytes, request.expected_metadata_manifest_digest, &main_descriptor)?;
     let (_, signature_manifest_descriptor, document_descriptor) = inspect_signature_manifest(
@@ -661,23 +670,25 @@ fn download_pull_blobs(
     initial_bytes: u64,
     initial_blobs: u32,
 ) -> Result<(BTreeMap<String, Vec<u8>>, PullAccounting), String> {
-    let mut output = BTreeMap::new();
     let mut accounting = PullAccounting {
         downloaded_blobs: initial_blobs,
         downloaded_bytes: initial_bytes,
     };
-    for descriptor in descriptors {
-        let bytes = get_blob(client, target, descriptor)?;
-        checked_add_bytes(&mut accounting.downloaded_bytes, bytes.len() as u64)?;
-        accounting.downloaded_blobs = accounting.downloaded_blobs.saturating_add(1);
-        output.insert(descriptor.digest.clone(), bytes);
-    }
+    let output = descriptors
+        .iter()
+        .map(|descriptor| {
+            let bytes = get_blob(client, target, descriptor)?;
+            checked_add_bytes(&mut accounting.downloaded_bytes, usize_to_u64(bytes.len())?)?;
+            accounting.downloaded_blobs = accounting.downloaded_blobs.saturating_add(1);
+            Ok((descriptor.digest.clone(), bytes))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
     if output.len() != descriptors.len() {
         return Err("registry pull descriptor list contained duplicate digests".to_string());
     }
     assert_eq!(
-        accounting.downloaded_blobs as usize,
-        output.len().saturating_add(initial_blobs as usize),
+        u32::try_from(output.len()).map(|count| count.saturating_add(initial_blobs)),
+        Ok(accounting.downloaded_blobs),
         "pull accounting must cover each blob"
     );
     assert!(accounting.downloaded_bytes >= initial_bytes, "pull byte accounting must be monotonic");
@@ -698,11 +709,11 @@ pub fn pull_registry_layout(request: RegistryPullRequest<'_>) -> Result<OciRegis
     let client = RegistryHttpClient::new(&credentials);
     ping(&client, request.target)?;
     let (main, metadata, signature) = pull_manifests(&client, &request)?;
-    let signature_manifest_bytes = signature.bytes.len() as u64;
+    let signature_manifest_bytes = usize_to_u64(signature.bytes.len())?;
     let trusted = verify_pull_trust(&client, &request, main, metadata, signature)?;
     let descriptors = pull_blob_descriptors(&trusted.main.bytes, &trusted.metadata_document)?;
-    let mut initial_bytes = (trusted.main.bytes.len() as u64)
-        .checked_add(trusted.metadata.bytes.len() as u64)
+    let mut initial_bytes = usize_to_u64(trusted.main.bytes.len())?
+        .checked_add(usize_to_u64(trusted.metadata.bytes.len())?)
         .and_then(|total| total.checked_add(signature_manifest_bytes))
         .ok_or_else(|| "registry manifest byte accounting overflowed".to_string())?;
     checked_add_bytes(&mut initial_bytes, trusted.signature_document_bytes)?;

@@ -337,12 +337,7 @@ fn shared_relative_path(components: &[Vec<u8>]) -> Result<String, String> {
 }
 
 fn blake3_hex(bytes: &[u8; blake3::OUT_LEN]) -> String {
-    let mut hex = String::with_capacity(BLAKE3_HEX_LENGTH);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    hex
+    blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
 fn frontend_tree_error(action: &str, error: &bounded_tree_cap::ShellError) -> String {

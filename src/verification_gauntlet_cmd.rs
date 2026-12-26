@@ -77,6 +77,22 @@ pub(crate) fn selected_gauntlet_output(action: &ReleaseGauntletAction, current_d
     }
 }
 
+struct CanonicalizeGauntletCommand<'a> {
+    current_dir: &'a Path,
+    json: bool,
+    kind: GauntletReportKind,
+    input: PathBuf,
+    output: Option<PathBuf>,
+}
+
+struct ContinuousGauntletCommand<'a> {
+    current_dir: &'a Path,
+    json: bool,
+    context: PathBuf,
+    track_paths: Vec<PathBuf>,
+    report_path: Option<PathBuf>,
+}
+
 pub(crate) fn cmd_release_gauntlet(
     action: ReleaseGauntletAction,
     current_dir: &Path,
@@ -84,14 +100,30 @@ pub(crate) fn cmd_release_gauntlet(
     observe: impl FnOnce(GauntletEffectFacts<'_>) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
     match action {
-        ReleaseGauntletAction::Canonicalize { kind, input, output } => {
-            cmd_gauntlet_canonicalize(current_dir, json, kind, input, output, observe)
-        }
+        ReleaseGauntletAction::Canonicalize { kind, input, output } => cmd_gauntlet_canonicalize(
+            CanonicalizeGauntletCommand {
+                current_dir,
+                json,
+                kind,
+                input,
+                output,
+            },
+            observe,
+        ),
         ReleaseGauntletAction::Continuous {
             context,
             track,
             report_path,
-        } => cmd_gauntlet_continuous(current_dir, json, context, track, report_path, observe),
+        } => cmd_gauntlet_continuous(
+            ContinuousGauntletCommand {
+                current_dir,
+                json,
+                context,
+                track_paths: track,
+                report_path,
+            },
+            observe,
+        ),
         ReleaseGauntletAction::StrictHermeticityRegression {
             run_id,
             plan,
@@ -112,17 +144,13 @@ pub(crate) fn cmd_release_gauntlet(
 }
 
 fn cmd_gauntlet_canonicalize(
-    current_dir: &Path,
-    json: bool,
-    kind: GauntletReportKind,
-    input: PathBuf,
-    output: Option<PathBuf>,
+    command: CanonicalizeGauntletCommand<'_>,
     observe: impl FnOnce(GauntletEffectFacts<'_>) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
-    let input_path = resolve_input_path(current_dir, input);
-    let output_path = output.map(|path| resolve_input_path(current_dir, path));
+    let input_path = resolve_input_path(command.current_dir, command.input);
+    let output_path = command.output.map(|path| resolve_input_path(command.current_dir, path));
     let input_bytes = read_file(&input_path)?;
-    let canonical = canonicalize_report_bytes(kind, &input_bytes)?;
+    let canonical = canonicalize_report_bytes(command.kind, &input_bytes)?;
     let digest_blake3 = blake3::hash(&canonical).to_hex().to_string();
     if output_path.is_some() {
         write_or_print_json(output_path.as_deref(), &canonical)?;
@@ -134,23 +162,23 @@ fn cmd_gauntlet_canonicalize(
     if output_path.is_none() {
         write_or_print_json(None, &canonical)?;
     }
-    print_canonicalize_summary(json, kind, &input_path, output_path.as_deref(), &digest_blake3)
+    print_canonicalize_summary(command.json, command.kind, &input_path, output_path.as_deref(), &digest_blake3)
 }
 
 fn cmd_gauntlet_continuous(
-    current_dir: &Path,
-    json: bool,
-    context: PathBuf,
-    track_paths: Vec<PathBuf>,
-    report_path: Option<PathBuf>,
+    command: ContinuousGauntletCommand<'_>,
     observe: impl FnOnce(GauntletEffectFacts<'_>) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
-    let context_path = resolve_input_path(current_dir, context);
-    let resolved_track_paths =
-        track_paths.into_iter().map(|path| resolve_input_path(current_dir, path)).collect::<Vec<_>>();
-    let output_path = report_path
-        .map(|path| resolve_input_path(current_dir, path))
-        .unwrap_or_else(|| current_dir.join(DEFAULT_CONTINUOUS_REPORT_PATH));
+    let context_path = resolve_input_path(command.current_dir, command.context);
+    let resolved_track_paths = command
+        .track_paths
+        .into_iter()
+        .map(|path| resolve_input_path(command.current_dir, path))
+        .collect::<Vec<_>>();
+    let output_path = command
+        .report_path
+        .map(|path| resolve_input_path(command.current_dir, path))
+        .unwrap_or_else(|| command.current_dir.join(DEFAULT_CONTINUOUS_REPORT_PATH));
     let context = read_json_file::<ContinuousGauntletContext>(&context_path)?;
     let tracks = read_track_evidence_files(&resolved_track_paths)?;
     let outcome = evaluate_continuous_reproducibility_gauntlet(context, tracks)
@@ -164,7 +192,7 @@ fn cmd_gauntlet_continuous(
         output_path: Some(&output_path),
         output_bytes: observed_gauntlet_size(Some(&output_path), &canonical)?,
     })?;
-    print_continuous_summary(json, &outcome, &output_path, &digest_blake3)
+    print_continuous_summary(command.json, &outcome, &output_path, &digest_blake3)
 }
 
 fn cmd_strict_hermeticity_regression(

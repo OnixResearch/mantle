@@ -212,6 +212,16 @@ fn validate_expansion(
     let program = prepared.source_recipe();
     let dependencies = RecipeDependencyIndex::new(program);
     validate_partition(&dependencies, index.stages.values())?;
+    validate_route_archives(route, index, root)?;
+    validate_route_stages(route, index, prepared, &dependencies)?;
+    validate_final_exports(route, index, prepared, native, &dependencies)
+}
+
+fn validate_route_archives(
+    route: &RustSourceProviderBootstrapPlan,
+    index: &RustExpansionIndex,
+    root: &Path,
+) -> Result<(), RunError> {
     for source in &route.sources {
         let ArtifactRef::Source {
             role: SourceAuthorityRole::RustSourceArchiveSet,
@@ -225,6 +235,16 @@ fn validate_expansion(
             return Err(error(format!("original Rust source archive identity drift: {}", source.id)));
         }
     }
+    Ok(())
+}
+
+fn validate_route_stages(
+    route: &RustSourceProviderBootstrapPlan,
+    index: &RustExpansionIndex,
+    prepared: &PreparedRecipe,
+    dependencies: &RecipeDependencyIndex<'_>,
+) -> Result<(), RunError> {
+    let program = prepared.source_recipe();
     for stage in &route.stages {
         let node = &index.stages[&stage.id];
         let expected = stage.outputs.iter().map(|role| role_name(*role).to_string()).collect::<BTreeSet<_>>();
@@ -232,7 +252,7 @@ fn validate_expansion(
             return Err(error(format!("original Rust stage output inventory changed: {}", stage.id)));
         }
         for source in &stage.source_ids {
-            require_node_input(&dependencies, node, &index.archives[source])?;
+            require_node_input(dependencies, node, &index.archives[source])?;
         }
         if !stage.bootstrap_stage_id.is_empty() {
             let previous = index
@@ -240,7 +260,7 @@ fn validate_expansion(
                 .get(&stage.bootstrap_stage_id)
                 .ok_or_else(|| error("missing original bootstrap predecessor"))?;
             for reference in previous.outputs.values() {
-                require_node_input(&dependencies, node, reference)?;
+                require_node_input(dependencies, node, reference)?;
             }
             let compiler = previous.outputs.get("rustc").ok_or_else(|| error("bootstrap predecessor lacks rustc"))?;
             if !node.step_ids.iter().filter_map(|id| dependencies.step(id)).any(|step| {
@@ -266,6 +286,16 @@ fn validate_expansion(
             return Err(error("Cargo execution is forbidden even when Cargo was genuinely source-built"));
         }
     }
+    Ok(())
+}
+
+fn validate_final_exports(
+    route: &RustSourceProviderBootstrapPlan,
+    index: &RustExpansionIndex,
+    prepared: &PreparedRecipe,
+    native: &PreparedRecipe,
+    dependencies: &RecipeDependencyIndex<'_>,
+) -> Result<(), RunError> {
     let product = &prepared.export(STAGE)?.reference;
     // The provider export is the stage's own assembled `tree` output; its
     // output label is authored by the successor graph, not forced to equal the
@@ -280,7 +310,7 @@ fn validate_expansion(
             .outputs
             .get(name)
             .ok_or_else(|| error("final stage omits original provider role"))?;
-        if prepared.export(name)?.reference != *reference || !depends_on(&dependencies, product, reference) {
+        if prepared.export(name)?.reference != *reference || !depends_on(dependencies, product, reference) {
             return Err(error(format!("published Rust provider drops or substitutes original final product {name}")));
         }
     }
@@ -292,11 +322,8 @@ fn validate_expansion(
             return Err(error(format!("Rust expansion omits source-built native role {role}")));
         }
     }
-    if !depends_on(
-        &dependencies,
-        &prepared.export("toolchain-closure")?.reference,
-        &prepared.export("rustc")?.reference,
-    ) {
+    if !depends_on(dependencies, &prepared.export("toolchain-closure")?.reference, &prepared.export("rustc")?.reference)
+    {
         return Err(error("toolchain closure text is not derived from the actual produced Rust compiler"));
     }
     Ok(())

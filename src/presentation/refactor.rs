@@ -17,11 +17,13 @@ pub(crate) fn render_refactor_plan(
         debug_assert!(rendered.starts_with('{'));
         return Ok(rendered);
     }
-    let mut lines = vec![
-        format!("refactor session: {}", plan.session_id),
-        format!("root: {}", plan.root),
-        format!("dry-run: {}", plan.dry_run),
-    ];
+    let line_capacity = 4usize
+        .saturating_add(plan.operations.len())
+        .saturating_add(plan.diagnostics.len().saturating_mul(2));
+    let mut lines = Vec::with_capacity(line_capacity);
+    lines.push(format!("refactor session: {}", plan.session_id));
+    lines.push(format!("root: {}", plan.root));
+    lines.push(format!("dry-run: {}", plan.dry_run));
     if plan.operations.is_empty() {
         lines.push(String::from("operations: none"));
     } else {

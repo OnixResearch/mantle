@@ -3119,8 +3119,8 @@ fn prepare_self_build_shared(
     })
 }
 
-fn verify_self_build_output(output_binary: &Path, no_verify: bool) -> Result<Option<i32>, RunError> {
-    if no_verify {
+fn verify_self_build_output(output_binary: &Path, is_verify_skipped: bool) -> Result<Option<i32>, RunError> {
+    if is_verify_skipped {
         eprintln!("\n[4/{SELF_BUILD_STEP_COUNT}] Verification skipped (--no-verify).");
         return Ok(None);
     }
@@ -3255,7 +3255,7 @@ pub struct SelfBuildCommandOptions<'a> {
 fn execute_self_build(options: SelfBuildCommandOptions<'_>) -> Result<SelfBuildReport, RunError> {
     use mantle_application_contract::rust_operations::RustEvidence;
     use mantle_application_contract::rust_operations::RustOperation;
-    let smoke_required = !options.no_verify;
+    let is_smoke_required = !options.no_verify;
     let (report, _, _) = crate::rust_plan_execution::through_rust_port(
         RustOperation::SelfBuild,
         || execute_self_build_port(options),
@@ -3263,10 +3263,10 @@ fn execute_self_build(options: SelfBuildCommandOptions<'_>) -> Result<SelfBuildR
             path: report.output_binary.as_os_str().as_encoded_bytes(),
             digest,
             smoke_exit: *smoke_exit,
-            smoke_required,
+            smoke_required: is_smoke_required,
         },
     )?;
-    if smoke_required {
+    if is_smoke_required {
         eprintln!("  binary OK");
     }
     emit_self_build_completion(&report);

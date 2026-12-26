@@ -115,7 +115,8 @@ pub(crate) fn merge_buildable_packages(
     let mut unsupported = BTreeSet::<UnsupportedFeature>::new();
     let mut frontend = BTreeSet::<FrontendMetadata>::new();
     let mut hash_domains = BTreeSet::<HashDomainRecord>::new();
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(packages.len());
+    let mut first_header = None;
     for package in packages {
         let graph = package.graph.as_ref().ok_or_else(|| {
             CatalogBlocker::new("missing-producer-graph", &package.selector_name, "the producer graph is missing")
@@ -123,6 +124,9 @@ pub(crate) fn merge_buildable_packages(
         let index = package.package_index.as_ref().ok_or_else(|| {
             CatalogBlocker::new("missing-producer-index", &package.selector_name, "the producer index is missing")
         })?;
+        if first_header.is_none() {
+            first_header = Some((graph.schema.as_str(), &graph.producer, index.schema.as_str()));
+        }
         let selector = selector_map
             .get(&(package.system.as_str(), package.selector_name.as_str()))
             .copied()
@@ -143,10 +147,17 @@ pub(crate) fn merge_buildable_packages(
         })?;
         entries.push(merged_index_entry(index, selector)?);
     }
+    let Some((graph_schema, producer, index_schema)) = first_header else {
+        return Err(CatalogBlocker::new(
+            "empty-buildable-package-batch",
+            "mantlepkgs",
+            "a buildable package batch must not be empty",
+        ));
+    };
     entries.sort();
     let graph = ForeignDerivationGraph {
-        schema: packages[0].graph.as_ref().expect("first buildable graph exists").schema.clone(),
-        producer: packages[0].graph.as_ref().expect("first buildable graph exists").producer.clone(),
+        schema: graph_schema.to_string(),
+        producer: producer.clone(),
         source_store_prefixes: vec![crate::foreign_derivation_import::NIX_SOURCE_PREFIX.into()],
         target_store_prefix: None,
         root_derivation_ids: roots.into_iter().collect(),
@@ -157,7 +168,7 @@ pub(crate) fn merge_buildable_packages(
         hash_domains: hash_domains.into_iter().collect(),
     };
     let package_index = PackageIndex {
-        schema: packages[0].package_index.as_ref().expect("first buildable index exists").schema.clone(),
+        schema: index_schema.to_string(),
         entries,
     };
     Ok(MergedForeignArtifacts { graph, package_index })

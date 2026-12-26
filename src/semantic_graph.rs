@@ -155,8 +155,33 @@ pub struct SemanticGraph {
     #[serde(default = "empty_semantic_aliases")]
     pub aliases: Vec<SemanticAlias>,
     /// Absent in legacy v1 files: absence means partial, never complete.
-    #[serde(default)]
+    #[serde(default = "empty_inspection_facts")]
     pub inspection: InspectionFacts,
+}
+
+fn empty_inspection_facts() -> InspectionFacts {
+    InspectionFacts {
+        state: EvaluationState::Partial,
+        configured: BTreeMap::new(),
+        actions: BTreeMap::new(),
+        authoring: mantle_application_contract::inspection::AuthoringFacts {
+            templates: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            references: Vec::new(),
+            selected_outputs: BTreeMap::new(),
+            diagnostics: Vec::new(),
+        },
+        observed_execution: BTreeMap::new(),
+    }
+}
+
+fn standard_query_limits() -> QueryLimits {
+    QueryLimits {
+        nodes: mantle_application_contract::inspection::MAX_GRAPH_NODES,
+        edges: mantle_application_contract::inspection::MAX_GRAPH_EDGES,
+        steps: mantle_application_contract::inspection::MAX_GRAPH_STEPS,
+        depth: mantle_application_contract::inspection::MAX_GRAPH_DEPTH,
+    }
 }
 
 fn no_semantic_digest() -> Option<String> {
@@ -177,6 +202,10 @@ fn empty_semantic_edges() -> Vec<SemanticEdge> {
 
 fn empty_semantic_aliases() -> Vec<SemanticAlias> {
     Vec::new()
+}
+
+fn exceeds_u32_limit(len: usize, limit: u32) -> bool {
+    !u32::try_from(len).is_ok_and(|count| count <= limit)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -305,7 +334,7 @@ impl SemanticGraph {
             nodes: Vec::new(),
             edges: Vec::new(),
             aliases: Vec::new(),
-            inspection: InspectionFacts::default(),
+            inspection: empty_inspection_facts(),
         }
     }
 
@@ -324,7 +353,7 @@ impl SemanticGraph {
         file.take(MAX_GRAPH_BYTES + 1)
             .read_to_string(&mut content)
             .map_err(|err| SemanticGraphError::Io(path.display().to_string(), err.to_string()))?;
-        if content.len() as u64 > MAX_GRAPH_BYTES {
+        if !u64::try_from(content.len()).is_ok_and(|len| len <= MAX_GRAPH_BYTES) {
             return Err(SemanticGraphError::Invalid("graph read exceeds byte bound".to_string()));
         }
         let graph: Self = serde_json::from_str(&content).map_err(|err| SemanticGraphError::Parse(err.to_string()))?;
@@ -344,15 +373,15 @@ impl SemanticGraph {
     }
 
     pub fn validate(&self) -> Result<(), SemanticGraphError> {
-        let limits = QueryLimits::default();
-        if self.nodes.len() > limits.nodes as usize
-            || self.edges.len() > limits.edges as usize
-            || self.aliases.len() > limits.nodes as usize
+        let limits = standard_query_limits();
+        if exceeds_u32_limit(self.nodes.len(), limits.nodes)
+            || exceeds_u32_limit(self.edges.len(), limits.edges)
+            || exceeds_u32_limit(self.aliases.len(), limits.nodes)
         {
             return Err(SemanticGraphError::Invalid("graph exceeds admission bound".to_string()));
         }
-        if self.inspection.configured.len() > limits.nodes as usize
-            || self.inspection.actions.len() > limits.nodes as usize
+        if exceeds_u32_limit(self.inspection.configured.len(), limits.nodes)
+            || exceeds_u32_limit(self.inspection.actions.len(), limits.nodes)
         {
             return Err(SemanticGraphError::Invalid("graph exceeds inspection fact bound".to_string()));
         }
@@ -405,16 +434,16 @@ impl SemanticGraph {
                 )));
             }
         }
-        self.dependency_index(QueryLimits::default())?;
+        self.dependency_index(standard_query_limits())?;
         self.validate_inspection()?;
         Ok(())
     }
 
     pub fn admit_query_limits(&self, limits: QueryLimits) -> Result<(), SemanticGraphError> {
         limits.validate().map_err(SemanticGraphError::Invalid)?;
-        if self.nodes.len() > limits.nodes as usize
-            || self.aliases.len() > limits.nodes as usize
-            || self.edges.len() > limits.edges as usize
+        if exceeds_u32_limit(self.nodes.len(), limits.nodes)
+            || exceeds_u32_limit(self.aliases.len(), limits.nodes)
+            || exceeds_u32_limit(self.edges.len(), limits.edges)
         {
             return Err(SemanticGraphError::Invalid("graph exceeds requested admission bound".to_string()));
         }
@@ -434,7 +463,7 @@ impl SemanticGraph {
     }
 
     pub fn graph_for_root(&self, query: &str) -> Result<GraphQueryResult<'_>, SemanticGraphError> {
-        self.graph_for_root_bounded(query, QueryLimits::default())
+        self.graph_for_root_bounded(query, standard_query_limits())
     }
 
     pub fn graph_for_root_bounded(
@@ -898,7 +927,7 @@ impl SemanticGraph {
         let authoring = &self.inspection.authoring;
         let record_count = authoring.record_count().map_err(SemanticGraphError::Invalid)?;
         if record_count > MAX_AUTHORING_RECORDS
-            || self.inspection.observed_execution.len() > QueryLimits::default().nodes as usize
+            || exceeds_u32_limit(self.inspection.observed_execution.len(), standard_query_limits().nodes)
         {
             return Err(invalid("authoring or execution inspection exceeds bound"));
         }
@@ -907,11 +936,10 @@ impl SemanticGraph {
                 || template
                     .name
                     .as_ref()
-                    .is_some_and(|n| n.trim().is_empty() || n.len() > MAX_DIAGNOSTIC_TEXT_BYTES as usize)
-                || template
-                    .origin
-                    .as_ref()
-                    .is_some_and(|o| o.file.trim().is_empty() || o.file.len() > MAX_DIAGNOSTIC_TEXT_BYTES as usize)
+                    .is_some_and(|n| n.trim().is_empty() || exceeds_u32_limit(n.len(), MAX_DIAGNOSTIC_TEXT_BYTES))
+                || template.origin.as_ref().is_some_and(|o| {
+                    o.file.trim().is_empty() || exceeds_u32_limit(o.file.len(), MAX_DIAGNOSTIC_TEXT_BYTES)
+                })
             {
                 return Err(invalid("template fact identity or origin is invalid"));
             }
@@ -919,7 +947,7 @@ impl SemanticGraph {
         for (id, instance) in &authoring.instances {
             if instance.identity().map_err(SemanticGraphError::Invalid)? != *id
                 || instance.recipe_id.trim().is_empty()
-                || instance.constructor_path.len() > MAX_CONSTRUCTOR_PATH_LEN as usize
+                || exceeds_u32_limit(instance.constructor_path.len(), MAX_CONSTRUCTOR_PATH_LEN)
                 || instance.constructor_path.iter().any(|segment| segment.trim().is_empty())
                 || instance.template_id.as_ref().is_some_and(|tid| !authoring.templates.contains_key(tid))
                 || nodes.get(instance.recipe_id.as_str()).is_some_and(|kind| **kind != SemanticNodeKind::Recipe)
@@ -946,7 +974,9 @@ impl SemanticGraph {
             }
         }
         for diagnostic in &authoring.diagnostics {
-            if diagnostic.message.trim().is_empty() || diagnostic.message.len() > MAX_DIAGNOSTIC_TEXT_BYTES as usize {
+            if diagnostic.message.trim().is_empty()
+                || exceeds_u32_limit(diagnostic.message.len(), MAX_DIAGNOSTIC_TEXT_BYTES)
+            {
                 return Err(invalid("authoring diagnostic message is empty or exceeds bound"));
             }
         }

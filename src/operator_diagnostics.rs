@@ -266,13 +266,6 @@ pub(crate) fn collect_doctor_report_with_env(
 
     use mantle_application_contract::ApplicationOutcome;
     use mantle_application_contract::CapabilityError;
-    use mantle_application_contract::EffectId;
-    use mantle_application_contract::EffectKind;
-    use mantle_application_contract::EffectMeasure;
-    use mantle_application_contract::EffectOutput;
-    use mantle_application_contract::Observation;
-    use mantle_application_contract::ObservationStatus;
-    use mantle_application_contract::diagnostics::DOCTOR_ENVIRONMENT_EFFECT;
     use mantle_application_contract::diagnostics::classify_doctor;
     use mantle_application_contract::diagnostics::doctor_probes;
     use mantle_application_contract::diagnostics::plan_doctor;
@@ -288,9 +281,43 @@ pub(crate) fn collect_doctor_report_with_env(
         },
     };
     let probes = doctor_probes(needs_nightly);
+    let (checks, observations) = run_doctor_probes(&mut port, &probes, plan.effects.len());
+    let is_ok = checks.iter().all(|check| check.status == PreflightStatus::Ok);
+    match classify_doctor(&plan, &observations, is_ok) {
+        ApplicationOutcome::Completed | ApplicationOutcome::Failed { .. } => {}
+        _ => {
+            return Err(CapabilityError::new(
+                "doctor-observation-mismatch",
+                "doctor probes contradicted their admitted profile",
+            ));
+        }
+    }
+    Ok(PreflightReport {
+        schema: "crunch-doctor-report-v1",
+        command: "doctor",
+        profile: request.profile,
+        ok: is_ok,
+        checks,
+        stale_fuse_repair: None,
+    })
+}
+
+fn run_doctor_probes<E: DoctorEnvironmentReader>(
+    port: &mut HostDoctorProbePort<'_, E>,
+    probes: &[mantle_application_contract::diagnostics::DoctorProbe],
+    effect_count: usize,
+) -> (Vec<PreflightCheck>, Vec<mantle_application_contract::Observation>) {
+    use mantle_application_contract::EffectId;
+    use mantle_application_contract::EffectKind;
+    use mantle_application_contract::EffectMeasure;
+    use mantle_application_contract::EffectOutput;
+    use mantle_application_contract::Observation;
+    use mantle_application_contract::ObservationStatus;
+    use mantle_application_contract::diagnostics::DOCTOR_ENVIRONMENT_EFFECT;
+
     let mut checks = Vec::with_capacity(probes.len());
-    let mut observations = Vec::with_capacity(plan.effects.len());
-    for probe in probes {
+    let mut observations = Vec::with_capacity(effect_count);
+    for &probe in probes {
         let check = port.probe(probe);
         let is_valid = check.id == probe.id();
         observations.push(Observation {
@@ -316,24 +343,7 @@ pub(crate) fn collect_doctor_report_with_env(
         usage: EffectMeasure::Calls(port.environment.reads),
         diagnostics_code: None,
     });
-    let is_ok = checks.iter().all(|check| check.status == PreflightStatus::Ok);
-    match classify_doctor(&plan, &observations, is_ok) {
-        ApplicationOutcome::Completed | ApplicationOutcome::Failed { .. } => {}
-        _ => {
-            return Err(CapabilityError::new(
-                "doctor-observation-mismatch",
-                "doctor probes contradicted their admitted profile",
-            ));
-        }
-    }
-    Ok(PreflightReport {
-        schema: "crunch-doctor-report-v1",
-        command: "doctor",
-        profile: request.profile,
-        ok: is_ok,
-        checks,
-        stale_fuse_repair: None,
-    })
+    (checks, observations)
 }
 
 struct CountingDoctorEnvironment<'a, E> {

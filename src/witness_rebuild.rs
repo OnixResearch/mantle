@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use crunch_attestation::ReleaseAttestation;
 use serde::Deserialize;
@@ -1930,8 +1928,7 @@ fn collect_matching_excerpt_lines(text: &str, excerpts: &mut Vec<String>) {
 }
 
 fn unix_time_ms_now() -> Result<u64, RunError> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let elapsed = crate::host_environment::unix_time_now()
         .map_err(|err| RunError::Internal(format!("system time before Unix epoch: {err}")))?;
     duration_to_unix_time_ms(elapsed)
 }

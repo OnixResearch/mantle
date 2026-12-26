@@ -551,25 +551,25 @@ pub struct RemoteBuildFarmConfig {
 }
 
 fn validate_remote_pool_session(session: &RemotePoolSessionPolicy, pool_id: &str) -> Result<(), String> {
-    let concurrency_bounded =
+    let is_concurrency_bounded =
         session.max_concurrency >= 1 && session.max_concurrency <= crunch_remote_core::pool::MAX_POOL_CONCURRENCY;
-    if !concurrency_bounded {
+    if !is_concurrency_bounded {
         return Err(format!(
             "pool '{pool_id}' max_concurrency must be within 1..={}",
             crunch_remote_core::pool::MAX_POOL_CONCURRENCY
         ));
     }
-    let jobs_bounded =
+    let is_jobs_bounded =
         session.job_count_max >= 1 && session.job_count_max <= crunch_remote_core::pool::MAX_SESSION_JOBS;
-    if !jobs_bounded {
+    if !is_jobs_bounded {
         return Err(format!(
             "pool '{pool_id}' job_count_max must be within 1..={}",
             crunch_remote_core::pool::MAX_SESSION_JOBS
         ));
     }
-    let bytes_bounded =
+    let is_bytes_bounded =
         session.session_bytes_max >= 1 && session.session_bytes_max <= crunch_remote_core::pool::MAX_SESSION_BYTES;
-    if !bytes_bounded {
+    if !is_bytes_bounded {
         return Err(format!(
             "pool '{pool_id}' session_bytes_max must be within 1..={}",
             crunch_remote_core::pool::MAX_SESSION_BYTES

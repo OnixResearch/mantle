@@ -35,13 +35,7 @@ mod bootstrap_parity;
 )]
 mod bootstrap_pin_cmd;
 mod bootstrap_source_root;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_panic, tigerstyle::no_unwrap, tigerstyle::too_many_parameters)]
 mod bootstrap_validate;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ambient_clock, tigerstyle::bool_naming)]
 mod build_application;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -57,14 +51,8 @@ mod build_cmd;
 #[allow(dead_code)]
 pub mod build_correctness;
 mod build_failure;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_panic)]
 mod build_interchange;
 mod build_log;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod build_observation;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -98,13 +86,7 @@ mod cairn_release_handoff;
     tigerstyle::no_unwrap
 )]
 mod cargo_acquisition;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length)]
 mod cargo_build_bundle;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length)]
 mod cargo_build_bundle_cmd;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -112,9 +94,6 @@ mod cargo_build_bundle_cmd;
 mod cargo_free_self_build;
 mod cargo_import;
 mod cargo_import_cli;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::explicit_defaults)]
 mod cargo_profile;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -128,14 +107,8 @@ pub mod catalog_cmd;
 mod causal_trace_diagnostic;
 mod child_exec;
 mod cli;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod command_input;
 pub mod compat_shims;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::explicit_defaults)]
 mod content_bound_requirement_evidence;
 pub mod devenv_bridge;
 pub mod devshell_realise;
@@ -147,13 +120,7 @@ pub mod direnv_fast;
 // consolidation; scheduled for standalone hardening pass.
 #[allow(dead_code, tigerstyle::bool_naming, tigerstyle::unbounded_collection_growth)]
 mod distributed_eval_assessment;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::too_many_parameters)]
 mod early_native_row_receipt;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::unbounded_collection_growth)]
 mod early_native_row_receipt_shell;
 pub mod elf_dynamic_fixup_core;
 pub mod elf_dynamic_fixup_shell;
@@ -165,9 +132,6 @@ pub mod elf_dynamic_fixup_shell;
     tigerstyle::unbounded_collection_growth
 )]
 mod elf_local_symbol_core;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ignored_result)]
 mod elf_local_symbol_shell;
 pub mod errors;
 pub mod eval_daemon_cmd;
@@ -189,9 +153,6 @@ mod expression_scratch;
 // Retains compatibility-only batch dispatch surfaces pending full caller wiring.
 #[allow(dead_code)]
 mod external_batch_dispatch;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod filegen_cmd;
 mod final_native_row_receipt_shell;
 mod fix;
@@ -274,9 +235,6 @@ mod foreign_realization_shell;
 pub mod fresh_clone_fixed_point;
 mod frontend_artifact_export;
 mod frontend_artifact_spec;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap)]
 mod frontend_artifact_store;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -311,13 +269,7 @@ mod full_source_rust_binding;
 )]
 mod full_source_rust_binding_shell;
 mod function_address_binding_cmd;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod generated_file_check;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::sentinel_fallback)]
 mod generated_file_write;
 mod global_reproducibility_cmd;
 mod global_reproducibility_release;
@@ -327,15 +279,9 @@ mod global_reproducibility_release;
 mod host_environment;
 pub mod iets_bridge;
 mod linux_rename;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap)]
 mod log_cmd;
 #[cfg(test)]
 mod machine_contract_producer_tests;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::no_unwrap, tigerstyle::unbounded_collection_growth)]
 mod mantlepkgs_adapter;
 // Mantlepkgs command enum preserves unboxed CLI payloads and existing dispatch adapter arguments.
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
@@ -366,9 +312,6 @@ mod mantlepkgs_minify_cmd;
 )]
 mod mantlepkgs_version_cmd;
 mod native_toolchain_closure;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::function_length)]
 mod nickel_export;
 mod nickel_export_core_adapter;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
@@ -386,7 +329,6 @@ mod nix_evidence_core;
 // Retains compatibility-only demo bundle fields exercised by unit tests.
 #[allow(dead_code)]
 mod nix_free_demo_bundle;
-#[allow(tigerstyle::explicit_defaults)]
 mod nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
@@ -405,9 +347,6 @@ mod nix_free_demo_cmd;
 )]
 mod nix_gateway;
 mod nix_onramp_cmd;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::explicit_defaults)]
 mod nix_producer;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -423,19 +362,9 @@ pub mod nixpkgs_adhoc;
 pub mod oci_projection;
 mod oci_projection_shell;
 pub mod oci_registry;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::compound_assertion,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::unbounded_collection_growth
-)]
 mod oci_registry_shell;
 mod offline_cargo;
 pub mod operator_contract;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length)]
 mod operator_diagnostics;
 pub mod p2p_pool_offload;
 // The comparison report shell lands in task I5 of
@@ -465,9 +394,6 @@ mod pin_import;
     tigerstyle::too_many_parameters
 )]
 mod portable_receipt;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::unbounded_collection_growth)]
 mod presentation;
 // Preserves carrier types intentionally encode the full external evidence graph and optional
 // compatibility surfaces.
@@ -477,17 +403,8 @@ mod preserves_release_carrier;
 mod process_env;
 mod profile_cli;
 mod project_build;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length, tigerstyle::no_unwrap)]
 mod project_cmd;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod project_resolve;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::sentinel_fallback)]
 mod project_retention_fact;
 mod proof_clock_seccomp;
 pub mod protected_exec;
@@ -574,21 +491,12 @@ mod remote_attempt_log_store;
     tigerstyle::unchecked_narrowing
 )]
 mod remote_build;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ambient_clock, tigerstyle::no_recursion)]
 mod remote_credential_state;
 pub mod remote_credentials;
 mod remote_failure_debug;
 mod remote_failure_replay_identity;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod remote_farm_config;
 pub mod remote_nominal;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ambient_clock, tigerstyle::bool_naming)]
 mod remote_service_secrets;
 mod remote_telemetry_export;
 mod remote_test_interruption;
@@ -641,13 +549,7 @@ mod rust_source_provider_scratch;
 // structurally complex.
 #[allow(dead_code)]
 mod rustc_dev_guide;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod self_build;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::explicit_defaults, tigerstyle::platform_dependent_cast)]
 mod semantic_graph;
 mod semantic_graph_cmd;
 mod shared_rust_signing_key;
@@ -676,9 +578,6 @@ mod source_built_fixed_point_mantle_actions;
     tigerstyle::unbounded_collection_growth
 )]
 mod source_built_fixed_point_native_actions;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::platform_dependent_cast)]
 mod source_built_fixed_point_planning;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -692,13 +591,7 @@ mod source_built_fixed_point_receipt;
     tigerstyle::unbounded_collection_growth
 )]
 mod source_built_fixed_point_resume;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::too_many_parameters)]
 mod source_built_fixed_point_resume_bundle;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length)]
 mod source_built_fixed_point_rust_actions;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -751,9 +644,6 @@ mod source_built_mantle_programs;
     tigerstyle::unbounded_collection_growth
 )]
 mod source_built_native_programs;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::compound_assertion)]
 mod source_built_program_authoring;
 // HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
 // consolidation; scheduled for standalone hardening pass.
@@ -826,22 +716,10 @@ mod source_built_stagex_programs;
     tigerstyle::unbounded_collection_growth
 )]
 mod source_bundle;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::explicit_defaults, tigerstyle::function_length)]
 mod source_observation;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod source_root_capability;
 mod source_root_manifest;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::function_length, tigerstyle::no_unwrap)]
 mod source_root_provider;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming)]
 mod source_root_provider_flow;
 mod source_toolchain_closure;
 mod stagex_archive_core;
@@ -1106,15 +984,9 @@ pub mod stale_fuse_reaper;
 )]
 mod store_cmd;
 pub mod store_delta_cmd;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::catch_all_on_enum, tigerstyle::function_length)]
 mod structured_refactor;
 mod test_cli;
 mod test_sentinel;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::bool_naming, tigerstyle::function_length)]
 mod transcript_cmd;
 mod trusted_keys;
 mod ucan_cmd;
@@ -1123,22 +995,9 @@ pub mod user_profile_cmd;
 // branches.
 #[allow(dead_code)]
 mod vendor_source_manifest;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::too_many_parameters)]
 mod verification_gauntlet_cmd;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    tigerstyle::bool_naming,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::too_many_parameters
-)]
 mod wasm_component_cmd;
 mod witness_handoff;
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-#[allow(tigerstyle::ambient_clock)]
 mod witness_rebuild;
 
 #[cfg(test)]

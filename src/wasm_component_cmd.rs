@@ -33,25 +33,29 @@ pub(crate) struct WasmComponentBuildOptions<'a> {
 }
 
 pub(crate) fn cmd_wasm_component_build(options: WasmComponentBuildOptions<'_>) -> Result<(), RunError> {
-    let json = options.json;
+    let is_json = options.json;
     let plan = planned_component_build()?;
     let mut observations = Vec::with_capacity(plan.effects.len());
     let port = LocalComponentPort;
     let prepared = component_step(
         &plan,
         &mut observations,
-        "prepare-component",
-        EffectKind::ReadFiles,
-        EffectMeasure::Calls(1),
+        ComponentStepSpec {
+            effect_id: "prepare-component",
+            kind: EffectKind::ReadFiles,
+            usage: EffectMeasure::Calls(1),
+        },
         port.prepare(options),
     )?;
     let output_dir = prepared.output_dir.clone();
     let execution_result = component_step(
         &plan,
         &mut observations,
-        "run-component-pipeline",
-        EffectKind::RunProcess,
-        EffectMeasure::Calls(1),
+        ComponentStepSpec {
+            effect_id: "run-component-pipeline",
+            kind: EffectKind::RunProcess,
+            usage: EffectMeasure::Calls(1),
+        },
         port.execute(prepared),
     )?;
     let (readback, bytes_read) = port.observe_report(&execution_result, &output_dir);
@@ -69,9 +73,11 @@ pub(crate) fn cmd_wasm_component_build(options: WasmComponentBuildOptions<'_>) -
     let published = component_step(
         &plan,
         &mut observations,
-        "read-component-report",
-        EffectKind::ReadFiles,
-        EffectMeasure::Bytes(bytes_read),
+        ComponentStepSpec {
+            effect_id: "read-component-report",
+            kind: EffectKind::ReadFiles,
+            usage: EffectMeasure::Bytes(bytes_read),
+        },
         readback,
     )?;
     if execution_result.final_status != "succeeded" {
@@ -79,7 +85,7 @@ pub(crate) fn cmd_wasm_component_build(options: WasmComponentBuildOptions<'_>) -
         observations[1].output = EffectOutput::None;
         observations[1].diagnostics_code = Some("component-pipeline-blocked".to_string());
     }
-    finish_component_report(&plan, &observations, &published, &output_dir, json)
+    finish_component_report(&plan, &observations, &published, &output_dir, is_json)
 }
 
 fn planned_component_build() -> Result<EffectPlan, RunError> {
@@ -104,15 +110,15 @@ fn finish_component_report(
     observations: &[Observation],
     published: &crunch_wasm_component::PipelineExecutionReport,
     output_dir: &Path,
-    json: bool,
+    is_json: bool,
 ) -> Result<(), RunError> {
     match classify_observations(plan, observations) {
         ApplicationOutcome::Completed => {
-            render_report(published, output_dir, json)?;
+            render_report(published, output_dir, is_json)?;
             Ok(())
         }
         ApplicationOutcome::Failed { .. } if published.final_status != "succeeded" => {
-            render_report(published, output_dir, json)?;
+            render_report(published, output_dir, is_json)?;
             Err(RunError::Internal(format!(
                 "Wasm component pipeline stopped at an authoritative blocker; report: {}",
                 output_dir.join("execution-report.json").display()
@@ -147,21 +153,30 @@ fn component_observation(
     }
 }
 
+struct ComponentStepSpec<'a> {
+    effect_id: &'a str,
+    kind: EffectKind,
+    usage: EffectMeasure,
+}
+
 fn component_step<T>(
     plan: &EffectPlan,
     observations: &mut Vec<Observation>,
-    effect_id: &str,
-    kind: EffectKind,
-    usage: EffectMeasure,
+    spec: ComponentStepSpec<'_>,
     result: Result<T, RunError>,
 ) -> Result<T, RunError> {
     match result {
         Ok(value) => {
-            observations.push(component_observation(effect_id, kind, ObservationStatus::Succeeded, usage));
+            observations.push(component_observation(
+                spec.effect_id,
+                spec.kind,
+                ObservationStatus::Succeeded,
+                spec.usage,
+            ));
             Ok(value)
         }
         Err(error) => {
-            observations.push(component_observation(effect_id, kind, ObservationStatus::Failed, usage));
+            observations.push(component_observation(spec.effect_id, spec.kind, ObservationStatus::Failed, spec.usage));
             for remaining in plan.effects.iter().skip(observations.len()) {
                 let usage = match remaining.limit {
                     EffectMeasure::Calls(_) => EffectMeasure::Calls(0),
@@ -251,7 +266,18 @@ impl ComponentExecutionPort for LocalComponentPort {
         };
         let mut bytes = Vec::new();
         let read_result = file.take(MAX_COMPONENT_REPORT_BYTES + 1).read_to_end(&mut bytes);
-        let bytes_read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let bytes_read = match u64::try_from(bytes.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                return (
+                    Err(RunError::Internal(format!(
+                        "Wasm component report exceeds {} bytes",
+                        MAX_COMPONENT_REPORT_BYTES
+                    ))),
+                    MAX_COMPONENT_REPORT_BYTES.saturating_add(1),
+                );
+            }
+        };
         if let Err(error) = read_result {
             return (
                 Err(RunError::Internal(format!("reading Wasm component report {}: {error}", path.display()))),
@@ -305,9 +331,9 @@ fn evaluation_import_paths(request_path: &Path, explicit: &[PathBuf]) -> Result<
 fn render_report(
     execution_result: &crunch_wasm_component::PipelineExecutionReport,
     output_dir: &Path,
-    json: bool,
+    is_json: bool,
 ) -> Result<(), RunError> {
-    if json {
+    if is_json {
         let rendered = serde_json::to_string(execution_result)
             .map_err(|error| RunError::Internal(format!("serializing Wasm component report: {error}")))?;
         println!("{rendered}");

@@ -14,7 +14,7 @@ pub(crate) fn materialize_source_root_provider(
     output: &Path,
     manifest_path: &Path,
     store_dir: &Path,
-    verbose: bool,
+    is_verbose: bool,
 ) -> Result<(), RunError> {
     debug_assert!(!output.as_os_str().is_empty());
     debug_assert!(!manifest_path.as_os_str().is_empty());
@@ -22,8 +22,8 @@ pub(crate) fn materialize_source_root_provider(
     let mut port =
         crate::bootstrap_effect_port::BootstrapPort::new(&[(ReadInput, 2), (WriteOutput, 3), (VerifyOutput, 2)])?;
     let result = (|| {
-        let store_exists = port.call(ReadInput, || Ok::<_, RunError>(store_dir.exists()))?;
-        if !store_exists {
+        let has_store = port.call(ReadInput, || Ok::<_, RunError>(store_dir.exists()))?;
+        if !has_store {
             return Err(RunError::Internal(format!(
                 "store directory {} does not exist.\nCreate it with: sudo mkdir -p {0} && sudo chown $USER {0}",
                 store_dir.display()
@@ -41,7 +41,7 @@ pub(crate) fn materialize_source_root_provider(
             &checked.manifest_bytes,
             &provisional_output,
             scratch.path(),
-            verbose,
+            is_verbose,
         )
         .map_err(|err| RunError::Build(format!("source-root provider materialization failed: {err}")))?;
         if materialized.manifest_digest != checked.manifest_digest {

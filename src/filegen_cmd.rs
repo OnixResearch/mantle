@@ -137,17 +137,17 @@ struct FilegenPortError {
     capability: CapabilityError,
     effect_id: &'static str,
     kind: EffectKind,
-    eval: bool,
+    is_eval: bool,
 }
 
 impl FilegenPortError {
     fn from_run(effect_id: &'static str, kind: EffectKind, code: &str, error: RunError) -> Self {
-        let eval = matches!(error, RunError::Eval(_));
+        let is_eval = matches!(error, RunError::Eval(_));
         Self {
             capability: CapabilityError::new(code, error.message()),
             effect_id,
             kind,
-            eval,
+            is_eval,
         }
     }
 
@@ -156,7 +156,7 @@ impl FilegenPortError {
             capability,
             effect_id,
             kind,
-            eval,
+            is_eval,
         } = self;
         let CapabilityError { code, detail } = capability;
         let observation = Observation {
@@ -167,7 +167,7 @@ impl FilegenPortError {
             usage: EffectMeasure::Calls(1),
             diagnostics_code: Some(code),
         };
-        let error = if eval {
+        let error = if is_eval {
             RunError::Eval(detail)
         } else {
             RunError::Internal(detail)
@@ -608,7 +608,7 @@ fn verify_filegen_readback(root: &Path, plan: &FilegenPlan) -> Result<String, Ru
             continue;
         }
         let fact = current_file_fact(root, &operation.target, &state)?;
-        let matches_plan = match (operation.materialization, fact.state) {
+        let is_matching_plan = match (operation.materialization, fact.state) {
             (GeneratedFileMaterialization::Copy, CurrentFileState::Managed { digest_blake3 }) => {
                 digest_blake3 == operation.desired_digest_blake3
             }
@@ -617,7 +617,7 @@ fn verify_filegen_readback(root: &Path, plan: &FilegenPlan) -> Result<String, Ru
             }
             _ => false,
         };
-        if !matches_plan {
+        if !is_matching_plan {
             return Err(mismatch());
         }
     }
@@ -668,10 +668,10 @@ fn load_filegen_state(root: &Path) -> Result<FilegenState, RunError> {
     Ok(state)
 }
 
-fn render_filegen_plan(plan: &FilegenPlan, json: bool) -> Result<(), RunError> {
+fn render_filegen_plan(plan: &FilegenPlan, is_json: bool) -> Result<(), RunError> {
     debug_assert!(plan.operations.len() <= MAX_FILEGEN_FACTS);
     debug_assert!(!plan.non_claim.is_empty());
-    if json {
+    if is_json {
         let rendered = serde_json::to_string_pretty(plan)
             .map_err(|err| RunError::Internal(format!("rendering filegen JSON: {err}")))?;
         println!("{rendered}");
@@ -695,8 +695,8 @@ fn render_filegen_plan(plan: &FilegenPlan, json: bool) -> Result<(), RunError> {
     Ok(())
 }
 
-fn render_filegen_blockers(blockers: &[FilegenBlocker], json: bool) -> Result<(), RunError> {
-    if json {
+fn render_filegen_blockers(blockers: &[FilegenBlocker], is_json: bool) -> Result<(), RunError> {
+    if is_json {
         let rendered = serde_json::to_string_pretty(blockers)
             .map_err(|err| RunError::Internal(format!("rendering filegen blockers JSON: {err}")))?;
         println!("{rendered}");

@@ -8,7 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use fs2::FileExt as _;
 use rand::RngCore as _;
@@ -82,12 +81,12 @@ fn acquire_ticket_state_mutation_guard_with_wait(
     let file = open_private_state_lock(&lock_path).map_err(|_| state_error("lock-open-failed"))?;
     let metadata = file.metadata().map_err(|_| state_error("lock-metadata-failed"))?;
     validate_private_state_file_metadata(&metadata)?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(TicketStateMutationGuard { file }),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if started.elapsed() >= wait_timeout {
+                if crate::host_environment::monotonic_now().saturating_duration_since(started) >= wait_timeout {
                     return Err(state_error("lock-timeout"));
                 }
                 thread::sleep(poll_interval);
@@ -311,32 +310,87 @@ impl Drop for ZeroizingJsonValue {
 }
 
 fn zeroize_json_value(value: &mut serde_json::Value) {
+    const MAX_JSON_ZEROIZE_NODES: usize = 65_536;
+    let mut stack = Vec::with_capacity(64);
     match value {
         serde_json::Value::String(string) => string.zeroize(),
         serde_json::Value::Array(values) => {
             for nested in values {
-                zeroize_json_value(nested);
+                if stack.len() < MAX_JSON_ZEROIZE_NODES {
+                    stack.push(std::mem::take(nested));
+                }
             }
         }
         serde_json::Value::Object(fields) => {
             let owned_fields = std::mem::take(fields);
-            for (mut key, mut nested) in owned_fields {
+            for (mut key, nested) in owned_fields {
                 key.zeroize();
-                zeroize_json_value(&mut nested);
+                if stack.len() < MAX_JSON_ZEROIZE_NODES {
+                    stack.push(nested);
+                }
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
+    for _ in 0..MAX_JSON_ZEROIZE_NODES {
+        let Some(current) = stack.pop() else {
+            break;
+        };
+        match current {
+            serde_json::Value::String(mut string) => string.zeroize(),
+            serde_json::Value::Array(values) => {
+                for nested in values {
+                    if stack.len() < MAX_JSON_ZEROIZE_NODES {
+                        stack.push(nested);
+                    }
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for (mut key, nested) in fields {
+                    key.zeroize();
+                    if stack.len() < MAX_JSON_ZEROIZE_NODES {
+                        stack.push(nested);
+                    }
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        }
+    }
 }
 
 fn json_contains_field(value: &serde_json::Value, field: &str) -> bool {
-    match value {
-        serde_json::Value::Array(values) => values.iter().any(|nested| json_contains_field(nested, field)),
-        serde_json::Value::Object(fields) => {
-            fields.contains_key(field) || fields.values().any(|nested| json_contains_field(nested, field))
+    const MAX_JSON_SCAN_NODES: usize = 65_536;
+    let mut stack = Vec::with_capacity(64);
+    stack.push(value);
+    for _ in 0..MAX_JSON_SCAN_NODES {
+        let Some(current) = stack.pop() else {
+            break;
+        };
+        match current {
+            serde_json::Value::Array(values) => {
+                for nested in values {
+                    if stack.len() < MAX_JSON_SCAN_NODES {
+                        stack.push(nested);
+                    }
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                if fields.contains_key(field) {
+                    return true;
+                }
+                for nested in fields.values() {
+                    if stack.len() < MAX_JSON_SCAN_NODES {
+                        stack.push(nested);
+                    }
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
-        _ => false,
     }
+    false
 }
 
 fn state_schema_version(value: &serde_json::Value) -> Result<u32, RunError> {

@@ -58,15 +58,15 @@ impl HostCompilerProbeObserver for LocalSourceRootHost {
 
 impl SourceRootHostPort for LocalSourceRootHost {
     fn probe(&mut self) -> SourceRootCapabilityObservations {
-        let host_c_compiler_available = crate::source_root_provider::host_compiler_available_for_source_root(self);
-        let host_make_available = command_available("make", &mut self.process_count);
-        let host_tar_available = command_available("tar", &mut self.process_count);
+        let has_host_c_compiler = crate::source_root_provider::host_compiler_available_for_source_root(self);
+        let has_host_make = is_command_available("make", &mut self.process_count);
+        let has_host_tar = is_command_available("tar", &mut self.process_count);
         debug_assert!(self.failed_compiler_processes <= self.process_count);
         SourceRootCapabilityObservations {
             platform_supported: cfg!(target_os = "linux"),
-            host_c_compiler_available,
-            host_make_available,
-            host_tar_available,
+            host_c_compiler_available: has_host_c_compiler,
+            host_make_available: has_host_make,
+            host_tar_available: has_host_tar,
         }
     }
 
@@ -81,7 +81,7 @@ impl SourceRootHostPort for LocalSourceRootHost {
 
 // r[impl mantle.build_correctness.source_root_capability]
 // r[impl mantle.build_correctness.source_root_capability.boundary]
-pub fn cmd_source_root_capabilities(json: bool) -> Result<(), RunError> {
+pub fn cmd_source_root_capabilities(is_json: bool) -> Result<(), RunError> {
     let plan = plan_effects(CommandFamily::Bootstrap, &[
         EffectSpec {
             effect_id: HOST_PROCESS_EFFECT,
@@ -122,7 +122,7 @@ pub fn cmd_source_root_capabilities(json: bool) -> Result<(), RunError> {
     }
     debug_assert!(!capability_result.schema.is_empty());
     debug_assert!(!capability_result.operations.is_empty());
-    if json {
+    if is_json {
         let rendered = serde_json::to_string(&capability_result)
             .map_err(|error| RunError::Internal(format!("serializing source-root capability report: {error}")))?;
         println!("{rendered}");
@@ -132,7 +132,7 @@ pub fn cmd_source_root_capabilities(json: bool) -> Result<(), RunError> {
     Ok(())
 }
 
-fn command_available(command: &str, attempts: &mut u32) -> bool {
+fn is_command_available(command: &str, attempts: &mut u32) -> bool {
     debug_assert!(!VERSION_ARGUMENT.is_empty());
     debug_assert!(VERSION_ARGUMENT.starts_with('-'));
     let status = Command::new(command)
@@ -175,8 +175,8 @@ mod tests {
     #[test]
     fn missing_command_probe_is_false() {
         let mut attempts = 0;
-        assert!(!command_available("mantle-command-that-must-not-exist", &mut attempts));
-        assert!(!command_available("", &mut attempts));
+        assert!(!is_command_available("mantle-command-that-must-not-exist", &mut attempts));
+        assert!(!is_command_available("", &mut attempts));
         assert_eq!(attempts, 2);
     }
 
@@ -191,7 +191,7 @@ mod tests {
             let command = root.path().join(name);
             std::fs::write(&command, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
             std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(command_available(command.to_str().unwrap(), &mut attempts), available);
+            assert_eq!(is_command_available(command.to_str().unwrap(), &mut attempts), available);
         }
         assert_eq!(attempts, 2);
     }

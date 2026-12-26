@@ -121,7 +121,7 @@ impl LogReadPort for FsLogReadPort {
         }
         entries.retain(|entry| entry.path().extension().is_some_and(|ext| ext == "log"));
         entries.sort_by_key(fs::DirEntry::file_name);
-        if list || query.is_none() {
+        let Some(query) = query.filter(|_| !list) else {
             if entries.is_empty() {
                 return Ok(LogReadFact::succeeded(LogReadResult::Empty, 0));
             }
@@ -131,7 +131,7 @@ impl LogReadPort for FsLogReadPort {
                 let path = entry.path();
                 let content = read_log(&path, MAX_LOG_READ_BYTES - bytes_read)
                     .map_err(|error| error.with_prior_bytes(bytes_read))?;
-                bytes_read += u64::try_from(content.len()).expect("bounded log size fits u64");
+                bytes_read += log_len_u64(content.len(), bytes_read)?;
                 let status = content
                     .lines()
                     .find(|line| line.starts_with("# status:"))
@@ -149,8 +149,7 @@ impl LogReadPort for FsLogReadPort {
                 });
             }
             return Ok(LogReadFact::succeeded(LogReadResult::Listing(listing), bytes_read));
-        }
-        let query = query.expect("query was checked above");
+        };
         let matched = entries
             .into_iter()
             .find(|entry| entry.file_name().to_string_lossy().contains(query))
@@ -158,9 +157,13 @@ impl LogReadPort for FsLogReadPort {
                 LogReadFailure::new("log-not-found", &format!("no log matching '{query}' in {}", dir.display()), 0)
             })?;
         let content = read_log(&matched.path(), MAX_LOG_READ_BYTES)?;
-        let bytes_read = u64::try_from(content.len()).expect("bounded log size fits u64");
+        let bytes_read = log_len_u64(content.len(), 0)?;
         Ok(LogReadFact::succeeded(LogReadResult::Matched(content), bytes_read))
     }
+}
+
+fn log_len_u64(len: usize, prior_bytes: u64) -> Result<u64, LogReadFailure> {
+    u64::try_from(len).map_err(|_| LogReadFailure::new("log-byte-limit", "log length exceeds u64", prior_bytes))
 }
 
 fn read_log(path: &Path, remaining_bytes: u64) -> Result<String, LogReadFailure> {
@@ -168,13 +171,14 @@ fn read_log(path: &Path, remaining_bytes: u64) -> Result<String, LogReadFailure>
     let file = fs::File::open(path).map_err(error)?;
     let mut bytes = Vec::new();
     if let Err(err) = file.take(remaining_bytes + 1).read_to_end(&mut bytes) {
+        let partial_bytes = u64::try_from(bytes.len()).unwrap_or(MAX_LOG_READ_BYTES);
         return Err(LogReadFailure::new(
             "log-file-read",
             &format!("reading log {}: {err}", path.display()),
-            u64::try_from(bytes.len()).expect("bounded log size fits u64"),
+            partial_bytes,
         ));
     }
-    let bytes_read = u64::try_from(bytes.len()).expect("bounded log size fits u64");
+    let bytes_read = log_len_u64(bytes.len(), 0)?;
     if bytes_read > remaining_bytes {
         return Err(LogReadFailure::new(
             "log-byte-limit",

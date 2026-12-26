@@ -63,18 +63,18 @@ pub(crate) fn check_generated_file(path: &Path, expected: &str) -> Result<(), Ru
     }])
     .map_err(|error| RunError::Internal(error.code().to_string()))?;
     let (consumed_bytes, result) = FileSystemGeneratedFilePort.read(path, bytes_max);
-    let matches = result.as_ref().is_ok_and(|actual| actual == expected);
+    let is_matching = result.as_ref().is_ok_and(|actual| actual == expected);
     let observation = Observation {
         effect_id: EffectId(READ_EFFECT.to_string()),
         kind: EffectKind::ReadFiles,
-        status: if matches {
+        status: if is_matching {
             ObservationStatus::Succeeded
         } else {
             ObservationStatus::Failed
         },
         output: EffectOutput::None,
         usage: EffectMeasure::Bytes(consumed_bytes),
-        diagnostics_code: (!matches).then(|| "operator-generated-file-mismatch".to_string()),
+        diagnostics_code: (!is_matching).then(|| "operator-generated-file-mismatch".to_string()),
     };
     let outcome = classify_observations(&plan, &[observation]);
     result

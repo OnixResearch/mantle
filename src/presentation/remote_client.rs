@@ -28,7 +28,8 @@ pub(crate) fn render_remote_client_build_report(
             Ok(rendered)
         }
         BuildOutputMode::Human => {
-            let mut lines: Vec<String> = Vec::new();
+            let output_count: usize = report.imported.iter().map(|build| build.imported.outputs.len()).sum();
+            let mut lines: Vec<String> = Vec::with_capacity(output_count);
             for build in &report.imported {
                 for output in &build.imported.outputs {
                     lines.push(output.logical_path.clone());

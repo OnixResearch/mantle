@@ -129,7 +129,7 @@ pub(crate) fn admit_store_action(action: &StoreAction) -> StoreCommandAdmission 
 }
 
 /// Build one typed store command with exact selectors.
-fn store_command(operation: StoreOperation, selectors: Vec<String>, dry_run: bool) -> StoreAdministrationCommand {
+fn store_command(operation: StoreOperation, selectors: Vec<String>, is_dry_run: bool) -> StoreAdministrationCommand {
     debug_assert!(
         operation == StoreOperation::Gc || operation == StoreOperation::Verify || operation == StoreOperation::Sign
     );
@@ -137,7 +137,7 @@ fn store_command(operation: StoreOperation, selectors: Vec<String>, dry_run: boo
         root: String::from(STORE_COMMAND_ROOT),
         operation,
         selectors,
-        dry_run,
+        dry_run: is_dry_run,
     }
 }
 
@@ -550,9 +550,9 @@ pub(crate) fn project_lifecycle_command(
 
 /// Whether one project operation rewrites the lockfile.
 fn writes_project_lock(operation: ProjectOperation) -> bool {
-    let writes_lock = matches!(operation, ProjectOperation::Refresh | ProjectOperation::Upgrade);
-    debug_assert!(!writes_lock || ProjectOperation::all().contains(&operation));
-    writes_lock
+    let is_lock_writer = matches!(operation, ProjectOperation::Refresh | ProjectOperation::Upgrade);
+    debug_assert!(!is_lock_writer || ProjectOperation::all().contains(&operation));
+    is_lock_writer
 }
 
 /// Reject one project-lifecycle command the contract refuses.
@@ -1028,14 +1028,14 @@ pub(crate) fn admit_filegen_action(action: &FilegenCommandAction) -> Result<Real
 }
 
 /// Build one realization command for a filegen action.
-fn realize_command(manifest: &Path, dry_run: bool) -> RealizeCommand {
+fn realize_command(manifest: &Path, is_dry_run: bool) -> RealizeCommand {
     debug_assert!(!FILEGEN_COMMAND_ROOT.is_empty());
     RealizeCommand {
         root: String::from(FILEGEN_COMMAND_ROOT),
         roots: vec![manifest.display().to_string()],
         profile: None,
         requested_jobs: None,
-        dry_run,
+        dry_run: is_dry_run,
     }
 }
 

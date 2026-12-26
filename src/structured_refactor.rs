@@ -139,6 +139,27 @@ pub fn plan_crunch_to_mantle(root: &Path, configured_store_prefixes: &[String]) 
         }
     }
 
+    collect_store_prefix_refactor(&session, configured_store_prefixes, &mut operations, &mut diagnostics);
+
+    debug_assert!(operations.len() <= REFACTOR_PLAN_ENTRY_CAPACITY_COUNT);
+    debug_assert!(diagnostics.len() <= REFACTOR_PLAN_ENTRY_CAPACITY_COUNT);
+    classify_refactor_inspection(&effect_plan, port.reads, true)?;
+    Ok(RefactorPlan {
+        schema: "mantle-refactor-plan-v1",
+        session_id: session.id,
+        root: root.display().to_string(),
+        dry_run: true,
+        operations,
+        diagnostics,
+    })
+}
+
+fn collect_store_prefix_refactor(
+    session: &RefactorSession,
+    configured_store_prefixes: &[String],
+    operations: &mut Vec<RefactorOperation>,
+    diagnostics: &mut Vec<RefactorDiagnostic>,
+) {
     let has_canonical = configured_store_prefixes.iter().any(|prefix| prefix == session.canonical_store_prefix);
     let has_legacy = configured_store_prefixes
         .iter()
@@ -164,18 +185,6 @@ pub fn plan_crunch_to_mantle(root: &Path, configured_store_prefixes: &[String]) 
             apply_supported: false,
         });
     }
-
-    debug_assert!(operations.len() <= REFACTOR_PLAN_ENTRY_CAPACITY_COUNT);
-    debug_assert!(diagnostics.len() <= REFACTOR_PLAN_ENTRY_CAPACITY_COUNT);
-    classify_refactor_inspection(&effect_plan, port.reads, true)?;
-    Ok(RefactorPlan {
-        schema: "mantle-refactor-plan-v1",
-        session_id: session.id,
-        root: root.display().to_string(),
-        dry_run: true,
-        operations,
-        diagnostics,
-    })
 }
 
 pub fn apply_crunch_to_mantle(
@@ -238,23 +247,28 @@ impl RefactorPort for HostRefactorPort {
 fn classify_refactor_inspection(
     plan: &mantle_application_contract::EffectPlan,
     calls: u32,
-    succeeded: bool,
+    has_succeeded: bool,
 ) -> Result<(), RefactorError> {
     let observation = Observation {
         effect_id: EffectId(REFACTOR_READ_EFFECT.to_string()),
         kind: EffectKind::ReadFiles,
-        status: if succeeded {
+        status: if has_succeeded {
             ObservationStatus::Succeeded
         } else {
             ObservationStatus::Failed
         },
         output: EffectOutput::None,
         usage: EffectMeasure::Calls(calls),
-        diagnostics_code: (!succeeded).then(|| "refactor-inspection-failed".to_string()),
+        diagnostics_code: (!has_succeeded).then(|| "refactor-inspection-failed".to_string()),
     };
     match classify_observations(plan, &[observation]) {
         ApplicationOutcome::Completed => Ok(()),
-        _ => Err(RefactorError::Observation("refactor-inspection-failed".to_string())),
+        ApplicationOutcome::Blocked { .. }
+        | ApplicationOutcome::Failed { .. }
+        | ApplicationOutcome::Rejected { .. }
+        | ApplicationOutcome::Contradicted { .. } => {
+            Err(RefactorError::Observation("refactor-inspection-failed".to_string()))
+        }
     }
 }
 
@@ -274,13 +288,13 @@ fn rename_refactor_path(from: &Path, to: &Path) -> Result<(), RefactorError> {
         let is_source_absent = source.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         Ok(is_same_object && is_source_absent)
     })();
-    let observed = result.as_ref().is_ok_and(|matched| *matched);
-    let output = if observed {
+    let is_observed = result.as_ref().is_ok_and(|matched| *matched);
+    let output = if is_observed {
         EffectOutput::Identity(destination)
     } else {
         EffectOutput::None
     };
-    let status = if observed {
+    let status = if is_observed {
         ObservationStatus::Succeeded
     } else {
         ObservationStatus::Failed
@@ -295,7 +309,7 @@ fn rename_refactor_path(from: &Path, to: &Path) -> Result<(), RefactorError> {
                 status
             },
             output: output.clone(),
-            diagnostics_code: (!observed).then(|| "refactor-rename-mismatch".to_string()),
+            diagnostics_code: (!is_observed).then(|| "refactor-rename-mismatch".to_string()),
             usage: EffectMeasure::Calls(port.writes),
         },
         Observation {
@@ -303,7 +317,7 @@ fn rename_refactor_path(from: &Path, to: &Path) -> Result<(), RefactorError> {
             kind: EffectKind::ReadFiles,
             status,
             output,
-            diagnostics_code: (!observed).then(|| "refactor-rename-mismatch".to_string()),
+            diagnostics_code: (!is_observed).then(|| "refactor-rename-mismatch".to_string()),
             usage: EffectMeasure::Calls(port.reads),
         },
     ];

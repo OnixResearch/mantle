@@ -12,6 +12,7 @@ use crate::early_native_row_receipt::EarlyNativeRowReceipt;
 use crate::early_native_row_receipt::FallbackRecord;
 use crate::early_native_row_receipt::ObservedAcceptance;
 use crate::early_native_row_receipt::ObservedArtifact;
+use crate::early_native_row_receipt::ObservedEarlyNativeRow;
 use crate::early_native_row_receipt::ObservedPredecessor;
 use crate::early_native_row_receipt::RowExpectation;
 use crate::early_native_row_receipt::SourcePolicyExpectation;
@@ -222,14 +223,12 @@ pub(crate) fn validate_row(
     let observed_acceptance = observe_acceptance(project_root, expectation)?;
     let observed_artifact =
         observe_artifact(project_root, &receipt.output.artifact_evidence_path, expectation.artifact_evidence_schema)?;
-    validate_receipt(
-        &receipt,
-        expectation,
-        &observed_sources,
-        &observed_predecessors,
-        &observed_acceptance,
-        &observed_artifact,
-    )?;
+    validate_receipt(&receipt, expectation, &ObservedEarlyNativeRow {
+        sources: &observed_sources,
+        predecessors: &observed_predecessors,
+        acceptance: &observed_acceptance,
+        artifact: &observed_artifact,
+    })?;
     assert_eq!(receipt.row_id, expectation.row_id);
     assert_eq!(observed_sources.len(), expectation.source_paths.len());
     assert_eq!(observed_predecessors.len(), expectation.predecessor_roles.len());
@@ -263,11 +262,14 @@ fn observe_sources(
     if actual != expected {
         return Err("receipt source paths do not match the row contract".to_string());
     }
-    let mut observed = BTreeMap::new();
-    for source_path in expectation.source_paths {
-        let bytes = read_relative_bytes(project_root, source_path, "row source")?;
-        observed.insert((*source_path).to_string(), blake3::hash(&bytes).to_hex().to_string());
-    }
+    let observed = expectation
+        .source_paths
+        .iter()
+        .map(|source_path| {
+            let bytes = read_relative_bytes(project_root, source_path, "row source")?;
+            Ok(((*source_path).to_string(), blake3::hash(&bytes).to_hex().to_string()))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
     assert_eq!(observed.len(), expectation.source_paths.len());
     assert!(expectation.source_paths.iter().all(|path| observed.contains_key(*path)));
     Ok(observed)
@@ -280,6 +282,7 @@ fn observe_predecessors(
     if expectation.predecessor_roles.len() != expectation.predecessor_evidence_paths.len() {
         return Err("predecessor role and evidence path contracts have different lengths".to_string());
     }
+    let max_predecessors = expectation.predecessor_roles.len();
     let mut observed = BTreeMap::new();
     for (role, path) in expectation.predecessor_roles.iter().zip(expectation.predecessor_evidence_paths) {
         let text = read_relative(project_root, path, "predecessor artifact evidence")?;
@@ -307,6 +310,9 @@ fn observe_predecessors(
             logical_path: envelope.attestation.facts.logical_path,
             artifact_attestation_blake3: computed_digest,
         };
+        if observed.len() >= max_predecessors {
+            return Err(format!("observed predecessors exceeded contract bound ({max_predecessors})"));
+        }
         if observed.insert((*role).to_string(), predecessor).is_some() {
             return Err(format!("duplicate observed predecessor role `{role}`"));
         }
@@ -423,11 +429,11 @@ fn read_relative_bytes(project_root: &Path, path: &str, label: &str) -> Result<V
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
     let candidate = Path::new(path);
-    let invalid = candidate.is_absolute()
+    let is_invalid = candidate.is_absolute()
         || candidate
             .components()
             .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)));
-    if invalid || path.trim().is_empty() {
+    if is_invalid || path.trim().is_empty() {
         return Err(format!("evidence path `{path}` must be a non-empty project-relative path without traversal"));
     }
     assert!(!candidate.is_absolute());

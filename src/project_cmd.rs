@@ -365,7 +365,11 @@ pub fn cmd_init(dir: &Path) -> Result<(), RunError> {
         ProjectEffectStatus::Failed
     };
     run.record(ProjectEffect::Readback, ProjectAuthority::ReadFiles, ProjectObservationKind::FileReadback, status)?;
-    run.observed.last_mut().expect("readback observation recorded").readback_matches = readback.as_ref().ok().copied();
+    let last_observation = run
+        .observed
+        .last_mut()
+        .ok_or_else(|| RunError::Internal("readback observation was not recorded".to_string()))?;
+    last_observation.readback_matches = readback.as_ref().ok().copied();
     let _ = run.classify()?;
     readback?;
     if status == ProjectEffectStatus::Failed {
@@ -404,31 +408,18 @@ where
     assert_ne!(INPUTS_FILE, RETENTION_STATE_FILE, "generated inputs and retention state names must differ");
     // Legacy conflicts remain a hard blocker rather than a soundness report.
     if let Err(error) = port.inspect_legacy() {
-        run.record(
-            ProjectEffect::Inspect,
-            ProjectAuthority::ReadFiles,
-            ProjectObservationKind::CallResult,
-            ProjectEffectStatus::Failed,
-        )?;
+        record_failed_inspect(&mut run)?;
         let _ = run.classify()?;
         return Err(error);
     }
     let manifest = match port.inspect_manifest() {
         Ok(manifest) => manifest,
         Err(error) => {
-            run.record(
-                ProjectEffect::Inspect,
-                ProjectAuthority::ReadFiles,
-                ProjectObservationKind::CallResult,
-                ProjectEffectStatus::Failed,
-            )?;
-            return finish_check_report(
+            return finish_check_parse_error(
                 &mut run,
-                project_soundness_parse_error(
-                    ProjectSoundnessClass::ManifestParseError,
-                    ProjectSoundnessSubject::file(MANIFEST_FILE.into()),
-                    error.message().to_string(),
-                ),
+                ProjectSoundnessClass::ManifestParseError,
+                MANIFEST_FILE,
+                error.message(),
                 output,
             );
         }
@@ -436,19 +427,11 @@ where
     let lock = match port.inspect_lock() {
         Ok(lock) => lock,
         Err(error) => {
-            run.record(
-                ProjectEffect::Inspect,
-                ProjectAuthority::ReadFiles,
-                ProjectObservationKind::CallResult,
-                ProjectEffectStatus::Failed,
-            )?;
-            return finish_check_report(
+            return finish_check_parse_error(
                 &mut run,
-                project_soundness_parse_error(
-                    ProjectSoundnessClass::LockfileParseError,
-                    ProjectSoundnessSubject::file(LOCK_FILE.into()),
-                    error.message().to_string(),
-                ),
+                ProjectSoundnessClass::LockfileParseError,
+                LOCK_FILE,
+                error.message(),
                 output,
             );
         }
@@ -476,6 +459,30 @@ where
         mode: ProjectSoundnessMode::from_dynamic_requests(should_run_probes, should_validate_trust),
     });
     finish_check_report(&mut run, soundness, output)
+}
+
+fn record_failed_inspect(run: &mut ProjectRun) -> Result<(), RunError> {
+    run.record(
+        ProjectEffect::Inspect,
+        ProjectAuthority::ReadFiles,
+        ProjectObservationKind::CallResult,
+        ProjectEffectStatus::Failed,
+    )
+}
+
+fn finish_check_parse_error(
+    run: &mut ProjectRun,
+    class: ProjectSoundnessClass,
+    file: &str,
+    message: &str,
+    output: ProjectCheckOutput,
+) -> Result<(), RunError> {
+    record_failed_inspect(run)?;
+    finish_check_report(
+        run,
+        project_soundness_parse_error(class, ProjectSoundnessSubject::file(file.into()), message.to_string()),
+        output,
+    )
 }
 
 fn finish_check_report(
@@ -656,24 +663,10 @@ pub fn cmd_refresh(dir: &Path, selected: &[String], no_network: bool) -> Result<
     let result = port.apply_refresh(&manifest, &lock, &outcomes);
     let input_failures = collect_outcome_failures(&outcomes);
     let Some(failure_count) = input_failures.len().checked_add(result.failures.len()) else {
-        run.record(
-            ProjectEffect::Resolve,
-            resolve_authority,
-            ProjectObservationKind::CallResult,
-            ProjectEffectStatus::Failed,
-        )?;
-        let _ = run.classify()?;
-        return Err(RunError::Internal("refresh failure count overflowed usize".to_string()));
+        return fail_project_resolve(&mut run, resolve_authority, "refresh failure count overflowed usize");
     };
     let Ok(resolved_items) = u32::try_from(outcomes.len()) else {
-        run.record(
-            ProjectEffect::Resolve,
-            resolve_authority,
-            ProjectObservationKind::CallResult,
-            ProjectEffectStatus::Failed,
-        )?;
-        let _ = run.classify()?;
-        return Err(RunError::Internal("refresh outcome count overflowed u32".to_string()));
+        return fail_project_resolve(&mut run, resolve_authority, "refresh outcome count overflowed u32");
     };
     run.record_items(
         ProjectEffect::Resolve,
@@ -690,29 +683,60 @@ pub fn cmd_refresh(dir: &Path, selected: &[String], no_network: bool) -> Result<
         let _ = run.classify()?;
         return Err(RunError::Internal(format!("refresh observed {resolved_items} inputs beyond its plan limit")));
     }
-    let problems = if result.has_changes {
-        result.lock.clone().validate()
-    } else {
-        Vec::new()
-    };
-    if result.has_changes {
-        run.call(ProjectEffect::LockWrite, ProjectAuthority::WriteFiles, ProjectObservationKind::CallResult, || {
-            port.write_lock(&result.lock)
-        })?;
-        run.call(ProjectEffect::InputsWrite, ProjectAuthority::WriteFiles, ProjectObservationKind::CallResult, || {
-            port.write_inputs(&result.lock)
-        })?;
-        run.call(
-            ProjectEffect::RetentionWrite,
-            ProjectAuthority::WriteFiles,
-            ProjectObservationKind::CallResult,
-            || port.write_retention(&manifest, &result.lock),
-        )?;
-    }
+    let problems = persist_refresh_changes(&mut run, &mut port, &manifest, &result)?;
     let _ = run.classify()?;
-    print_refresh_outcomes(&outcomes);
+    render_refresh_result(&outcomes, &result, &problems, failure_count)
+}
+
+fn fail_project_resolve(
+    run: &mut ProjectRun,
+    resolve_authority: ProjectAuthority,
+    message: &str,
+) -> Result<(), RunError> {
+    run.record(
+        ProjectEffect::Resolve,
+        resolve_authority,
+        ProjectObservationKind::CallResult,
+        ProjectEffectStatus::Failed,
+    )?;
+    let _ = run.classify()?;
+    Err(RunError::Internal(message.to_string()))
+}
+
+fn persist_refresh_changes(
+    run: &mut ProjectRun,
+    port: &mut ProjectFiles<'_>,
+    manifest: &ProjectManifest,
+    result: &crunch_project::ApplyResult,
+) -> Result<Vec<String>, RunError> {
+    if !result.has_changes {
+        return Ok(Vec::new());
+    }
+    let problems = result.lock.clone().validate();
+    run.call(ProjectEffect::LockWrite, ProjectAuthority::WriteFiles, ProjectObservationKind::CallResult, || {
+        port.write_lock(&result.lock)
+    })?;
+    run.call(ProjectEffect::InputsWrite, ProjectAuthority::WriteFiles, ProjectObservationKind::CallResult, || {
+        port.write_inputs(&result.lock)
+    })?;
+    run.call(
+        ProjectEffect::RetentionWrite,
+        ProjectAuthority::WriteFiles,
+        ProjectObservationKind::CallResult,
+        || port.write_retention(manifest, &result.lock),
+    )?;
+    Ok(problems)
+}
+
+fn render_refresh_result(
+    outcomes: &[RefreshOutcome],
+    result: &crunch_project::ApplyResult,
+    problems: &[String],
+    failure_count: usize,
+) -> Result<(), RunError> {
+    print_refresh_outcomes(outcomes);
     print_patch_failures(&result.failures);
-    for problem in &problems {
+    for problem in problems {
         eprintln!("lockfile warning: {problem}");
     }
     if result.has_changes {
@@ -756,14 +780,7 @@ pub fn cmd_list_stale(dir: &Path, no_network: bool) -> Result<(), RunError> {
     run.check_next(ProjectEffect::Resolve, resolve_authority, ProjectObservationKind::CallResult)?;
     let outcome = port.stale(&manifest, &lock);
     let Some(blocker_count) = outcome.failed.len().checked_add(outcome.network_required.len()) else {
-        run.record(
-            ProjectEffect::Resolve,
-            resolve_authority,
-            ProjectObservationKind::CallResult,
-            ProjectEffectStatus::Failed,
-        )?;
-        let _ = run.classify()?;
-        return Err(RunError::Internal("stale-check blocker count overflowed usize".to_string()));
+        return fail_project_resolve(&mut run, resolve_authority, "stale-check blocker count overflowed usize");
     };
     let observed_items = [
         outcome.stale.len(),
@@ -775,14 +792,7 @@ pub fn cmd_list_stale(dir: &Path, no_network: bool) -> Result<(), RunError> {
     .into_iter()
     .try_fold(0_u32, |count, len| u32::try_from(len).ok().and_then(|items| count.checked_add(items)));
     let Some(observed_items) = observed_items else {
-        run.record(
-            ProjectEffect::Resolve,
-            resolve_authority,
-            ProjectObservationKind::CallResult,
-            ProjectEffectStatus::Failed,
-        )?;
-        let _ = run.classify()?;
-        return Err(RunError::Internal("stale-check observation count overflowed u32".to_string()));
+        return fail_project_resolve(&mut run, resolve_authority, "stale-check observation count overflowed u32");
     };
     run.record_items(
         ProjectEffect::Resolve,
@@ -796,6 +806,10 @@ pub fn cmd_list_stale(dir: &Path, no_network: bool) -> Result<(), RunError> {
         observed_items,
     )?;
     let _ = run.classify()?;
+    render_stale_report(&outcome, blocker_count)
+}
+
+fn render_stale_report(outcome: &crunch_project::StaleReport, blocker_count: usize) -> Result<(), RunError> {
     for name in &outcome.stale {
         println!("{name}");
     }
@@ -850,7 +864,8 @@ pub fn cmd_upgrade(dir: &Path) -> Result<(), RunError> {
         return Ok(());
     }
     let upgraded = upgrade_lockfile(lock.clone()).map_err(|e| RunError::Internal(format!("upgrade: {e}")))?;
-    let manifest = manifest.expect("an outdated lock requires the manifest read");
+    let manifest = manifest
+        .ok_or_else(|| RunError::Internal("an outdated lock requires the project manifest to be loaded".to_string()))?;
     run.call(ProjectEffect::LockWrite, ProjectAuthority::WriteFiles, ProjectObservationKind::CallResult, || {
         port.write_lock(&upgraded)
     })?;

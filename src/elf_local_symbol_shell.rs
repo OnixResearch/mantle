@@ -47,10 +47,15 @@ fn publish_canonical_bytes(path: &Path, metadata: &fs::Metadata, bytes: &[u8]) -
         fs::rename(&staged, path).map_err(|error| format!("publishing canonical ELF output: {error}"))?;
         Ok(())
     })();
-    if write_result.is_err() && staged.exists() {
-        let _ = fs::remove_file(&staged);
+    if let Err(err) = write_result {
+        if !staged.exists() {
+            return Err(err);
+        }
+        return match fs::remove_file(&staged) {
+            Ok(()) => Err(err),
+            Err(cleanup_err) => Err(format!("{err} (cleanup failed for {}: {cleanup_err})", staged.display())),
+        };
     }
-    write_result?;
     assert!(!bytes.is_empty());
     debug_assert!(!staged.exists());
     Ok(())

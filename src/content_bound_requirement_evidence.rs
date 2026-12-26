@@ -42,11 +42,11 @@ pub(crate) struct ContentBoundEvidenceFileInputV1 {
     pub repository_relative_path: String,
     pub bundle_relative_path: String,
     pub role: ContentBoundEvidenceRoleV1,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<ContentBoundEvidenceSpanV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub producer_receipt_repository_path: Option<String>,
     pub non_claims: Vec<String>,
 }

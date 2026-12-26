@@ -104,8 +104,8 @@ pub(crate) fn plan_source_built_fixed_point(
     };
     plan.plan_digest_blake3 = plan_digest_blake3(&plan)?;
     validate_source_built_fixed_point_plan(&plan)?;
-    debug_assert_eq!(plan.stages.len(), EXPECTED_STAGE_COUNT as usize);
-    debug_assert_eq!(plan.receipt_contract.run_ids.len(), EXPECTED_RUN_COUNT as usize);
+    debug_assert_eq!(u32::try_from(plan.stages.len()), Ok(EXPECTED_STAGE_COUNT));
+    debug_assert_eq!(u32::try_from(plan.receipt_contract.run_ids.len()), Ok(EXPECTED_RUN_COUNT));
     Ok(plan)
 }
 fn validate_initial_output_authority(

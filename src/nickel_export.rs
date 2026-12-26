@@ -245,24 +245,24 @@ impl ExportEffects {
         output: EffectOutput,
         result: Result<T, E>,
     ) -> Result<Result<T, E>, RunError> {
-        let success = result.is_ok();
+        let has_succeeded = result.is_ok();
         self.observations.push(Observation {
             effect_id: EffectId(effect_id.to_string()),
             kind,
-            status: if success {
+            status: if has_succeeded {
                 ObservationStatus::Succeeded
             } else {
                 ObservationStatus::Failed
             },
-            output: if success { output } else { EffectOutput::None },
+            output: if has_succeeded { output } else { EffectOutput::None },
             usage,
-            diagnostics_code: if success {
+            diagnostics_code: if has_succeeded {
                 None
             } else {
                 Some(format!("{effect_id}-failed"))
             },
         });
-        if !success {
+        if !has_succeeded {
             for remaining in self.plan.effects.iter().skip(self.observations.len()) {
                 self.observations.push(Observation {
                     effect_id: remaining.effect_id.clone(),
@@ -282,10 +282,10 @@ impl ExportEffects {
         Ok(result)
     }
 
-    fn classify(&self, success: bool) -> Result<(), RunError> {
+    fn classify(&self, is_succeeded: bool) -> Result<(), RunError> {
         let outcome = classify_observations(&self.plan, &self.observations);
         if matches!(
-            (&outcome, success),
+            (&outcome, is_succeeded),
             (ApplicationOutcome::Completed, true) | (ApplicationOutcome::Failed { .. }, false)
         ) {
             Ok(())
@@ -408,65 +408,86 @@ fn run_export_with_port(
         EffectOutput::None,
         port.recheck(options.root, &captured),
     )? {
-        let report = failed_report(&normalized.format, normalized.output_target.clone(), "source-changed", diagnostics);
-        render_report(&report, options.json)?;
-        return Err(RunError::Reported(EXPORT_FAILURE_EXIT_CODE));
+        return emit_export_failure(&normalized, "source-changed", diagnostics, options.json);
     }
     effects.classify(true)?;
 
-    let legacy_receipt = build_legacy_export_receipt(&normalized, &captured, output.as_bytes());
-    let canonical_result = canonical_admission(&normalized, &captured, output.as_bytes(), &legacy_receipt);
-    let receipt = match select_authoritative_receipt(active_cutover_authority(), &legacy_receipt, canonical_result) {
-        Ok(receipt) => receipt,
-        Err(failure) => {
-            let report = failed_report(
-                &normalized.format,
-                normalized.output_target.clone(),
-                &failure.class,
-                failure.diagnostics,
-            );
-            render_report(&report, options.json)?;
-            return Err(RunError::Reported(EXPORT_FAILURE_EXIT_CODE));
-        }
-    };
+    let receipt = select_export_receipt(&normalized, &captured, output.as_bytes(), options.json)?;
     let receipt_digest = crate::nickel_export_core_adapter::mantle_receipt_digest(&receipt)
         .map_err(|failure| RunError::Internal(adapter_failure_message(&failure)))?;
     if normalized.output_target != OUTPUT_TARGET_STDOUT {
-        let out = Path::new(&normalized.output_target);
-        // The receipt's digest is decided from captured evaluator bytes, before publishing.
-        let mut publication = publication_effects(&receipt.output_digest_blake3)?;
-        publication.record(
-            PUBLISH_EFFECT,
-            EffectKind::WriteFiles,
-            EffectMeasure::Calls(1),
-            EffectOutput::None,
-            port.publish(options.root, out, output.as_bytes()),
-        )??;
-        let (identity, observed_bytes) = match port.readback(options.root, out) {
-            Ok(fact) => fact,
-            Err(error) => {
-                let usage = EffectMeasure::Bytes(error.observed_bytes);
-                let observed = publication.record(
-                    READBACK_EFFECT,
-                    EffectKind::ReadFiles,
-                    usage,
-                    EffectOutput::None,
-                    Err::<(), _>(error),
-                )?;
-                return Err(observed.expect_err("readback failure must remain a capability error").into_run());
-            }
-        };
-        publication.record(
-            READBACK_EFFECT,
-            EffectKind::ReadFiles,
-            EffectMeasure::Bytes(observed_bytes),
-            EffectOutput::Identity(identity),
-            Ok::<(), RunError>(()),
-        )??;
-        publication.classify(true)?;
+        publish_export_output(port, options.root, Path::new(&normalized.output_target), &receipt, output.as_bytes())?;
     }
     let report = success_report(normalized, receipt, receipt_digest, output);
     render_success(&report, options.json)
+}
+
+fn emit_export_failure(
+    normalized: &NormalizedExportRequest,
+    failure_class: &str,
+    diagnostics: Vec<NickelExportDiagnostic>,
+    is_json: bool,
+) -> Result<(), RunError> {
+    let report = failed_report(&normalized.format, normalized.output_target.clone(), failure_class, diagnostics);
+    render_report(&report, is_json)?;
+    Err(RunError::Reported(EXPORT_FAILURE_EXIT_CODE))
+}
+
+fn select_export_receipt(
+    normalized: &NormalizedExportRequest,
+    captured: &CapturedSources,
+    output_bytes: &[u8],
+    is_json: bool,
+) -> Result<NickelExportReceipt, RunError> {
+    let legacy_receipt = build_legacy_export_receipt(normalized, captured, output_bytes);
+    let canonical_result = canonical_admission(normalized, captured, output_bytes, &legacy_receipt);
+    match select_authoritative_receipt(active_cutover_authority(), &legacy_receipt, canonical_result) {
+        Ok(receipt) => Ok(receipt),
+        Err(failure) => {
+            emit_export_failure(normalized, &failure.class, failure.diagnostics, is_json)?;
+            Err(RunError::Reported(EXPORT_FAILURE_EXIT_CODE))
+        }
+    }
+}
+
+fn publish_export_output(
+    port: &impl ExportPort,
+    root: &Path,
+    out: &Path,
+    receipt: &NickelExportReceipt,
+    output_bytes: &[u8],
+) -> Result<(), RunError> {
+    // The receipt's digest is decided from captured evaluator bytes, before publishing.
+    let mut publication = publication_effects(&receipt.output_digest_blake3)?;
+    publication.record(
+        PUBLISH_EFFECT,
+        EffectKind::WriteFiles,
+        EffectMeasure::Calls(1),
+        EffectOutput::None,
+        port.publish(root, out, output_bytes),
+    )??;
+    let (identity, observed_bytes) = match port.readback(root, out) {
+        Ok(fact) => fact,
+        Err(error) => {
+            let usage = EffectMeasure::Bytes(error.observed_bytes);
+            let observed = publication.record(
+                READBACK_EFFECT,
+                EffectKind::ReadFiles,
+                usage,
+                EffectOutput::None,
+                Err::<(), _>(error),
+            )?;
+            return Err(observed.expect_err("readback failure must remain a capability error").into_run());
+        }
+    };
+    publication.record(
+        READBACK_EFFECT,
+        EffectKind::ReadFiles,
+        EffectMeasure::Bytes(observed_bytes),
+        EffectOutput::Identity(identity),
+        Ok::<(), RunError>(()),
+    )??;
+    publication.classify(true)
 }
 
 fn normalize_export_options(
@@ -669,7 +690,7 @@ fn handle_evaluator_failure(
     request: &NormalizedExportRequest,
     captured: &CapturedSources,
     message: String,
-    json: bool,
+    is_json: bool,
 ) -> Result<(), RunError> {
     debug_assert_eq!(request.format, FORMAT_JSON);
     debug_assert!(!captured.root_source.source_ref.path.is_empty());
@@ -705,7 +726,7 @@ fn handle_evaluator_failure(
     };
     let failure_summary =
         failed_report(&request.format, request.output_target.clone(), &failure_class, report_diagnostics);
-    render_report(&failure_summary, json)?;
+    render_report(&failure_summary, is_json)?;
     Err(RunError::Reported(EXPORT_FAILURE_EXIT_CODE))
 }
 
@@ -830,10 +851,10 @@ fn failed_report(
     }
 }
 
-fn render_success(report: &NickelExportReport, json: bool) -> Result<(), RunError> {
+fn render_success(report: &NickelExportReport, is_json: bool) -> Result<(), RunError> {
     debug_assert!(report.success);
     debug_assert!(report.receipt.is_some());
-    if json {
+    if is_json {
         render_report(report, true)?;
         return Ok(());
     }
@@ -854,8 +875,8 @@ fn render_success(report: &NickelExportReport, json: bool) -> Result<(), RunErro
     Ok(())
 }
 
-fn render_report(report: &NickelExportReport, json: bool) -> Result<(), RunError> {
-    if json {
+fn render_report(report: &NickelExportReport, is_json: bool) -> Result<(), RunError> {
+    if is_json {
         let rendered = serde_json::to_string_pretty(report)
             .map_err(|error| RunError::Internal(format!("rendering Nickel export JSON: {error}")))?;
         println!("{rendered}");
@@ -976,7 +997,7 @@ fn reject_existing_output_kind(path: &Path) -> Result<(), RunError> {
     }
 }
 
-fn reject_symlink_components(root: &Path, relative: &Path, allow_missing: bool) -> Result<(), String> {
+fn reject_symlink_components(root: &Path, relative: &Path, can_be_missing: bool) -> Result<(), String> {
     let root_metadata =
         fs::symlink_metadata(root).map_err(|error| format!("inspect export root {}: {error}", root.display()))?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
@@ -995,7 +1016,7 @@ fn reject_symlink_components(root: &Path, relative: &Path, allow_missing: bool) 
                 return Err(format!("symlink path component is not admitted: {}", cursor.display()));
             }
             Ok(_) => {}
-            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if can_be_missing && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("inspect path component {}: {error}", cursor.display())),
         }
     }

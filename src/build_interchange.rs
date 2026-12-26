@@ -117,19 +117,17 @@ impl From<std::io::Error> for Error {
 }
 
 /// Domain-separated identity over explicit text parts.
-#[must_use]
-pub fn identity(domain: &str, parts: &[&str]) -> Identity {
+pub fn identity(domain: &str, parts: &[&str]) -> Result<Identity, Error> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain.as_bytes());
     for part in parts {
         hasher.update(b"|");
         hasher.update(part.as_bytes());
     }
-    Identity::new(format!("b3:{}", hasher.finalize().to_hex()))
-        .unwrap_or_else(|_error| unreachable!("a blake3 digest always formats as a canonical identity"))
+    Ok(Identity::new(format!("b3:{}", hasher.finalize().to_hex()))?)
 }
 
-fn artifact_identity(domain: &str, bytes: [u8; 32]) -> Identity {
+fn artifact_identity(domain: &str, bytes: [u8; 32]) -> Result<Identity, Error> {
     let hash = blake3::Hash::from_bytes(bytes);
     identity(domain, &[hash.to_hex().as_str()])
 }
@@ -138,10 +136,9 @@ fn artifact_identity(domain: &str, bytes: [u8; 32]) -> Identity {
 ///
 /// A consumer that hashes the same bytes derives exactly this value, so this is
 /// the only form used for products a consumer can measure itself.
-fn byte_identity(bytes: [u8; 32]) -> Identity {
+fn byte_identity(bytes: [u8; 32]) -> Result<Identity, Error> {
     let hash = blake3::Hash::from_bytes(bytes);
-    Identity::new(format!("b3:{}", hash.to_hex()))
-        .unwrap_or_else(|_error| unreachable!("a blake3 digest is a canonical identity"))
+    Ok(Identity::new(format!("b3:{}", hash.to_hex()))?)
 }
 
 fn strict_labels(names: &[String]) -> Result<Vec<Label>, Error> {
@@ -166,8 +163,8 @@ fn strict_labels(names: &[String]) -> Result<Vec<Label>, Error> {
 pub fn request(facts: &Facts<'_>) -> Result<BuildRequest, Error> {
     let required_products =
         strict_labels(&facts.products.iter().map(|product| product.name.clone()).collect::<Vec<_>>())?;
-    let plan = identity(PLAN_DOMAIN, &[facts.derivation_key]);
-    let store = identity(STORE_DOMAIN, &[facts.store_dir]);
+    let plan = identity(PLAN_DOMAIN, &[facts.derivation_key])?;
+    let store = identity(STORE_DOMAIN, &[facts.store_dir])?;
     let substitution = if facts.substitution_allowed {
         "substitute"
     } else {
@@ -178,13 +175,13 @@ pub fn request(facts: &Facts<'_>) -> Result<BuildRequest, Error> {
     let mut request = BuildRequest {
         schema: REQUEST_SCHEMA.to_owned(),
         identity: plan.clone(),
-        idempotency_key: identity(IDEMPOTENCY_DOMAIN, &[plan.as_str(), store.as_str()]),
-        effect_identity: identity(EFFECT_DOMAIN, &[plan.as_str()]),
-        attempt_identity: identity(ATTEMPT_DOMAIN, &[plan.as_str(), attempt.as_str()]),
-        candidate_identity: identity(CANDIDATE_DOMAIN, &[plan.as_str()]),
-        pipeline_revision_identity: identity(PIPELINE_DOMAIN, &[facts.engine_revision]),
+        idempotency_key: identity(IDEMPOTENCY_DOMAIN, &[plan.as_str(), store.as_str()])?,
+        effect_identity: identity(EFFECT_DOMAIN, &[plan.as_str()])?,
+        attempt_identity: identity(ATTEMPT_DOMAIN, &[plan.as_str(), attempt.as_str()])?,
+        candidate_identity: identity(CANDIDATE_DOMAIN, &[plan.as_str()])?,
+        pipeline_revision_identity: identity(PIPELINE_DOMAIN, &[facts.engine_revision])?,
         plan_identity: plan,
-        policy_identity: identity(POLICY_DOMAIN, &[facts.hermeticity_mode, substitution, jobs.as_str()]),
+        policy_identity: identity(POLICY_DOMAIN, &[facts.hermeticity_mode, substitution, jobs.as_str()])?,
         platform: Label::new(facts.platform.to_owned())?,
         required_products,
     };
@@ -203,9 +200,9 @@ pub fn request(facts: &Facts<'_>) -> Result<BuildRequest, Error> {
 /// source; fresh builds name none.
 pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObservation, Error> {
     validate_request(request)?;
-    let builder = identity(ENGINE_DOMAIN, &[facts.engine_revision]);
-    let worker = identity(WORKER_DOMAIN, &[facts.platform]);
-    let store = identity(STORE_DOMAIN, &[facts.store_dir]);
+    let builder = identity(ENGINE_DOMAIN, &[facts.engine_revision])?;
+    let worker = identity(WORKER_DOMAIN, &[facts.platform])?;
+    let store = identity(STORE_DOMAIN, &[facts.store_dir])?;
     let products = match facts.outcome {
         BuildOutcome::Success => {
             let mut products = facts
@@ -214,7 +211,7 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
                 .map(|product| {
                     Ok(ProductObservation {
                         name: Label::new(product.name.clone())?,
-                        artifact_identity: byte_identity(product.bytes),
+                        artifact_identity: byte_identity(product.bytes)?,
                         store_identity: store.clone(),
                     })
                 })
@@ -227,7 +224,7 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
     let cache_source = match (facts.cache_kind, facts.cache_source_leaf) {
         (CacheKind::None, None) => None,
         (CacheKind::Local | CacheKind::Substitution, Some(leaf)) => {
-            Some(identity(CACHE_SOURCE_DOMAIN, &[facts.store_dir, leaf]))
+            Some(identity(CACHE_SOURCE_DOMAIN, &[facts.store_dir, leaf])?)
         }
         (CacheKind::None, Some(_)) | (CacheKind::Local | CacheKind::Substitution, None) => {
             return Err(Error::Facts("cache kind and cache source disagree"));
@@ -250,7 +247,7 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
                     .collect::<Vec<_>>()
             };
             let parts = digests.iter().map(String::as_str).collect::<Vec<_>>();
-            Some(identity(RECEIPT_DOMAIN, &parts))
+            Some(identity(RECEIPT_DOMAIN, &parts)?)
         }
         BuildOutcome::Failed | BuildOutcome::Cancelled | BuildOutcome::TimedOut => {
             let digests = facts
@@ -259,7 +256,7 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
                 .map(|digest| blake3::Hash::from_bytes(*digest).to_hex().to_string())
                 .collect::<Vec<_>>();
             let parts = digests.iter().map(String::as_str).collect::<Vec<_>>();
-            Some(identity(RECEIPT_DOMAIN, &parts))
+            Some(identity(RECEIPT_DOMAIN, &parts)?)
         }
     };
     let mut observation = BuildObservation {
@@ -275,7 +272,11 @@ pub fn observation(facts: &Facts<'_>, request: &BuildRequest) -> Result<BuildObs
             kind: facts.cache_kind,
             source_identity: cache_source,
         },
-        logs: facts.logs.iter().map(|digest| artifact_identity(LOG_DOMAIN, *digest)).collect(),
+        logs: facts
+            .logs
+            .iter()
+            .map(|digest| artifact_identity(LOG_DOMAIN, *digest))
+            .collect::<Result<Vec<_>, _>>()?,
         metrics: Vec::new(),
         receipt_identity,
         non_claims: REQUIRED_NON_CLAIMS.iter().map(|value| (*value).to_owned()).collect(),

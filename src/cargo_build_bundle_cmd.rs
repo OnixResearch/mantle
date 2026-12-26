@@ -244,31 +244,18 @@ fn replay(
         "--state-dir".to_string(),
         state.to_string_lossy().into_owned(),
     ];
-    let artifact = |key: &str| directory.join(&manifest.artifacts[key].file).to_string_lossy().into_owned();
     let keys = args.trusted_public_keys.join(",");
-    run(
-        &exe,
-        &base,
-        &[
-            "store",
-            "archive",
-            "import",
-            "--from",
-            &artifact("store"),
-            "--trusted-public-keys",
-            &keys,
-        ],
-        client,
-    )?;
-    crate::source_bundle::import_source_bundle(&verified.sources, &state, true)?;
-    let outputs = manifest.required_store_paths.clone();
-    let (_, trust) = verification_context(args)?;
-    crate::portable_receipt::import_verified_receipt_bundle(
-        &verified.receipts,
-        &state,
-        &manifest.compatibility.store_prefix,
-        &trust,
-        &outputs,
+    import_replay_inputs(
+        &ReplayImportContext {
+            directory,
+            client,
+            exe: &exe,
+            base: &base,
+            state: &state,
+            keys: &keys,
+        },
+        verified,
+        args,
     )?;
     base.extend([
         "build".to_string(),
@@ -282,7 +269,61 @@ fn replay(
     let build: serde_json::Value = serde_json::from_slice(&bytes).map_err(adapter)?;
     std::fs::write(client.join("build-report.json"), &bytes).map_err(adapter)?;
     verify_replay_observation(manifest, &build)?;
-    let report = BundleReport {
+    let report = build_replay_report(verified, &build);
+    // Keep the manifest alongside the report, not a resultDB or a replacement receipt.
+    std::fs::copy(directory.join(MANIFEST_FILE), client.join(MANIFEST_FILE)).map_err(adapter)?;
+    Ok(report)
+}
+
+struct ReplayImportContext<'a> {
+    directory: &'a Path,
+    client: &'a Path,
+    exe: &'a Path,
+    base: &'a [String],
+    state: &'a Path,
+    keys: &'a str,
+}
+
+fn import_replay_inputs(
+    ctx: &ReplayImportContext<'_>,
+    verified: &crate::cargo_build_bundle::VerifiedBundle,
+    args: &BundleVerificationArgs,
+) -> Result<(), RunError> {
+    let manifest = verified.manifest();
+    let store_archive = ctx.directory.join(&manifest.artifacts["store"].file).to_string_lossy().into_owned();
+    run(
+        ctx.exe,
+        ctx.base,
+        &[
+            "store",
+            "archive",
+            "import",
+            "--from",
+            &store_archive,
+            "--trusted-public-keys",
+            ctx.keys,
+        ],
+        ctx.client,
+    )?;
+    crate::source_bundle::import_source_bundle(&verified.sources, ctx.state, true)?;
+    let outputs = manifest.required_store_paths.clone();
+    let (_, trust) = verification_context(args)?;
+    crate::portable_receipt::import_verified_receipt_bundle(
+        &verified.receipts,
+        ctx.state,
+        &manifest.compatibility.store_prefix,
+        &trust,
+        &outputs,
+    )?;
+    Ok(())
+}
+
+fn build_replay_report(
+    verified: &crate::cargo_build_bundle::VerifiedBundle,
+    build: &serde_json::Value,
+) -> BundleReport {
+    let manifest = verified.manifest();
+    BundleReport {
         schema: verified.report().schema,
         bundle_blake3: manifest.bundle_blake3.clone(),
         canonical_plan_blake3: manifest.canonical_plan_blake3.clone(),
@@ -298,10 +339,7 @@ fn replay(
         planner_rerun: false,
         receipt_evidence_complete: verified.report().receipt_evidence_complete,
         non_claim: verified.report().non_claim,
-    };
-    // Keep the manifest alongside the report, not a resultDB or a replacement receipt.
-    std::fs::copy(directory.join(MANIFEST_FILE), client.join(MANIFEST_FILE)).map_err(adapter)?;
-    Ok(report)
+    }
 }
 
 fn run(exe: &Path, base: &[String], args: &[&str], client: &Path) -> Result<Vec<u8>, RunError> {

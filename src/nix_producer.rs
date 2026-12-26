@@ -100,13 +100,13 @@ pub(crate) enum ProducerTarget {
     /// Evaluate a Nix file, optionally at an attribute path.
     File {
         path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         attribute: Option<String>,
     },
     /// Evaluate inline expression text, optionally at an attribute path.
     Expr {
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         attribute: Option<String>,
     },
 }
@@ -130,13 +130,21 @@ pub(crate) struct ProducerBudget {
 
 impl Default for ProducerBudget {
     fn default() -> Self {
-        Self {
-            wall_time_ms_max: 300_000,
-            // Disabled by default: RLIMIT_AS breaks arena-reserving backends.
-            memory_bytes_max: 0,
-            output_bytes_max: MAX_DRV_DIR_TOTAL_BYTES,
-            drv_file_count_max: MAX_DRV_DIR_ENTRY_COUNT,
-        }
+        default_producer_budget()
+    }
+}
+
+fn default_eval_args() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+fn default_producer_budget() -> ProducerBudget {
+    ProducerBudget {
+        wall_time_ms_max: 300_000,
+        // Disabled by default: RLIMIT_AS breaks arena-reserving backends.
+        memory_bytes_max: 0,
+        output_bytes_max: MAX_DRV_DIR_TOTAL_BYTES,
+        drv_file_count_max: MAX_DRV_DIR_ENTRY_COUNT,
     }
 }
 
@@ -146,10 +154,10 @@ pub(crate) struct NixProducerRequest {
     pub(crate) schema: String,
     pub(crate) backend: ProducerBackendKind,
     pub(crate) target: ProducerTarget,
-    #[serde(default)]
+    #[serde(default = "default_eval_args")]
     pub(crate) eval_args: BTreeMap<String, String>,
     pub(crate) system: String,
-    #[serde(default)]
+    #[serde(default = "default_producer_budget")]
     pub(crate) budget: ProducerBudget,
 }
 

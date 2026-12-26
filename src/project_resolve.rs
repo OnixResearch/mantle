@@ -166,12 +166,12 @@ impl RefreshResolver for LiveResolver {
     fn observe_freshness(
         &self,
         input: &ManifestInput,
-        no_network: bool,
+        is_offline: bool,
     ) -> Result<Option<FreshnessObservation>, crunch_project::Error> {
         let Some(probe) = input.freshness.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(observe_freshness_probe(&self.project_root, &input.name, probe, no_network)))
+        Ok(Some(observe_freshness_probe(&self.project_root, &input.name, probe, is_offline)))
     }
 
     fn verify_input_trust(
@@ -285,7 +285,7 @@ fn observe_freshness_probe(
     project_root: &Path,
     input_name: &str,
     probe: &FreshnessProbe,
-    no_network: bool,
+    is_offline: bool,
 ) -> FreshnessObservation {
     assert!(!input_name.is_empty(), "freshness input name must not be empty");
     assert!(project_root.components().next().is_some(), "project root must not be empty");
@@ -308,7 +308,7 @@ fn observe_freshness_probe(
             });
         }
     };
-    if no_network && is_network_required {
+    if is_offline && is_network_required {
         return freshness_status(FreshnessStatusRequest {
             input_name,
             probe_kind: kind,
@@ -1000,7 +1000,7 @@ fn hash_observed_url(
     .map_err(|error| crunch_project::Error::Manifest(format!("planning project hash stream: {}", error.code())))?;
     let usage = std::sync::Arc::new(HashDownloadUsage::default());
     let opened = open_url_reader(url);
-    let open_failed = opened.is_err();
+    let has_open_failed = opened.is_err();
     let result = opened.and_then(|inner| {
         let observed = HashDownloadReader {
             inner,
@@ -1008,18 +1008,18 @@ fn hash_observed_url(
         };
         hash(Box::new(BoundedReader::new(observed, MAX_DOWNLOAD_BYTES, url.to_string())))
     });
-    let failed = open_failed || usage.failed.load(std::sync::atomic::Ordering::Relaxed);
+    let has_failed = has_open_failed || usage.failed.load(std::sync::atomic::Ordering::Relaxed);
     let observation = Observation {
         effect_id: EffectId("project-hash-source-stream".into()),
         kind,
-        status: if failed {
+        status: if has_failed {
             ObservationStatus::Failed
         } else {
             ObservationStatus::Succeeded
         },
         output: EffectOutput::None,
         usage: EffectMeasure::Bytes(usage.bytes.load(std::sync::atomic::Ordering::Relaxed)),
-        diagnostics_code: failed.then(|| "project-hash-source-stream-failed".into()),
+        diagnostics_code: has_failed.then(|| "project-hash-source-stream-failed".into()),
     };
     match (classify_observations(&plan, &[observation]), result) {
         (ApplicationOutcome::Completed, result) => result,

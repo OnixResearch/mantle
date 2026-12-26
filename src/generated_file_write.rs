@@ -16,9 +16,11 @@ pub(crate) fn write_generated_text(path: &Path, text: &str) -> Result<(), RunErr
     debug_assert!(!path.as_os_str().is_empty());
     fs::write(path, text).map_err(|error| RunError::Internal(format!("writing {}: {error}", path.display())))?;
     debug_assert!(path.is_file());
-    debug_assert_eq!(
-        fs::metadata(path).map(|meta| meta.len()).unwrap_or(u64::MAX),
-        u64::try_from(text.len()).unwrap_or(u64::MAX)
+    debug_assert!(
+        fs::metadata(path)
+            .ok()
+            .zip(u64::try_from(text.len()).ok())
+            .is_some_and(|(meta, expected)| meta.len() == expected)
     );
     Ok(())
 }

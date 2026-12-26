@@ -95,6 +95,16 @@ fn observe_location(
     Ok(path)
 }
 
+/// Capture one explicit wall-clock duration since Unix epoch via the host port.
+pub(crate) fn unix_time_now() -> Result<std::time::Duration, std::time::SystemTimeError> {
+    ProcessLocationPort.unix_time()
+}
+
+/// Capture one explicit monotonic instant via the host port.
+pub(crate) fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 /// Capture one explicit wall-clock input before time-dependent policy runs.
 pub(crate) fn unix_time_now_s() -> Result<u64, RunError> {
     let plan = plan_effects(CommandFamily::Planning, &[EffectSpec {

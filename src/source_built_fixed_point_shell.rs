@@ -62,6 +62,7 @@ use crate::source_built_fixed_point_resume::ResumePlan;
 use crate::source_built_fixed_point_resume::plan_stage_resume;
 use crate::source_built_fixed_point_resume_bundle::BLAKE3_DIGEST_HEX_LEN;
 use crate::source_built_fixed_point_resume_bundle::RESUME_BUNDLES_SUBDIR;
+use crate::source_built_fixed_point_resume_bundle::StageBundlePublishInput;
 use crate::source_built_fixed_point_resume_bundle::publish_stage_bundle;
 use crate::source_built_fixed_point_resume_bundle::read_stage_bundles;
 use crate::source_built_fixed_point_resume_bundle::restore_stage_bundle;
@@ -1733,16 +1734,14 @@ fn publish_dev_stage_bundle(
         RunError::Internal(format!("creating resume bundles root {}: {error}", bundles_root.display()))
     })?;
     let policies = DevCachePolicies::from_plan(&prepared.plan);
-    let reference = publish_stage_bundle(
-        &bundles_root,
-        &prepared.plan.plan_digest_blake3,
+    let reference = publish_stage_bundle(&bundles_root, payload_dir, &StageBundlePublishInput {
+        plan_digest_blake3: &prepared.plan.plan_digest_blake3,
         stage_id,
-        &prepared.plan.source_authority_digest_blake3,
-        &prepared.plan.policies.expected_native_provider_digest_blake3,
-        &policies,
-        payload_dir,
+        source_authority_digest_blake3: &prepared.plan.source_authority_digest_blake3,
+        producer_identity_digest_blake3: &prepared.plan.policies.expected_native_provider_digest_blake3,
+        policies: &policies,
         required_outputs,
-    )?;
+    })?;
     debug_assert_eq!(reference.bundle_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
     debug_assert!(bundles_root.is_dir());
     Ok(())

@@ -424,80 +424,7 @@ fn fetch_and_verify(url: &str, expected_digest: &DigestSpec, dest: &Path) -> Res
     assert!(!url.is_empty());
     assert!(!expected_digest.value.is_empty());
 
-    let body = source_capability(BootstrapEffect::FetchSources, || {
-        let agent = ureq::Agent::new_with_config(
-            ureq::config::Config::builder()
-                .timeout_global(Some(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS)))
-                .build(),
-        );
-
-        let mut last_err = String::new();
-        for attempt in 0..=FETCH_MAX_RETRIES {
-            if attempt > 0 {
-                let prior_attempt = attempt.saturating_sub(1).min(FETCH_RETRY_EXPONENT_MAX);
-                let retry_factor = 1u64
-                    .checked_shl(prior_attempt)
-                    .ok_or_else(|| MaterializationError::Fetch(format!("retry factor overflow for {url}")))?;
-                let delay_ms = FETCH_RETRY_BASE_DELAY_MS
-                    .checked_mul(retry_factor)
-                    .ok_or_else(|| MaterializationError::Fetch(format!("retry delay overflow for {url}")))?;
-                eprintln!("  [fetch] retry {attempt}/{FETCH_MAX_RETRIES} for {url} after {delay_ms}ms");
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-
-            let response = match agent.get(url).call() {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("{url}: {e}");
-                    if is_transient_fetch_error(&last_err) && attempt < FETCH_MAX_RETRIES {
-                        continue;
-                    }
-                    return Err(MaterializationError::Fetch(last_err));
-                }
-            };
-
-            let mut body = Vec::new();
-            match response.into_body().with_config().limit(FETCH_MAX_BYTES).reader().read_to_end(&mut body) {
-                Ok(_) => {}
-                Err(e) => {
-                    last_err = format!("{url}: reading body: {e}");
-                    if is_transient_fetch_error(&last_err) && attempt < FETCH_MAX_RETRIES {
-                        continue;
-                    }
-                    return Err(MaterializationError::Fetch(last_err));
-                }
-            }
-
-            if body.is_empty() {
-                last_err = format!("{url}: empty response body");
-                if attempt < FETCH_MAX_RETRIES {
-                    continue;
-                }
-                return Err(MaterializationError::Fetch(last_err));
-            }
-
-            let actual_digest = if expected_digest.algorithm == DIGEST_ALGORITHM_BLAKE3 {
-                blake3::hash(&body).to_hex().to_string()
-            } else {
-                return Err(MaterializationError::Fetch(format!(
-                    "{url}: only BLAKE3 digest verification is implemented, got {}",
-                    expected_digest.algorithm
-                )));
-            };
-
-            if actual_digest != expected_digest.value {
-                return Err(MaterializationError::DigestMismatch {
-                    artifact: url.to_string(),
-                    expected: expected_digest.value.clone(),
-                    actual: actual_digest,
-                });
-            }
-
-            return Ok(body);
-        }
-
-        Err(MaterializationError::Fetch(last_err))
-    })?;
+    let body = source_capability(BootstrapEffect::FetchSources, || fetch_bytes_with_retries(url, expected_digest))?;
     source_capability(BootstrapEffect::WriteOutput, || {
         fs::write(dest, &body).map_err(|e| MaterializationError::Fetch(format!("writing {}: {e}", dest.display())))
     })?;
@@ -506,6 +433,86 @@ fn fetch_and_verify(url: &str, expected_digest: &DigestSpec, dest: &Path) -> Res
             .map_err(|error| MaterializationError::Fetch(error.to_string()))
     })?;
     Ok(dest.to_path_buf())
+}
+
+fn fetch_bytes_with_retries(url: &str, expected_digest: &DigestSpec) -> Result<Vec<u8>, MaterializationError> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS)))
+            .build(),
+    );
+
+    let mut last_err = String::new();
+    for attempt in 0..=FETCH_MAX_RETRIES {
+        if attempt > 0 {
+            sleep_for_fetch_retry(url, attempt)?;
+        }
+        let body = match fetch_body_once(&agent, url) {
+            Ok(body) => body,
+            Err(err) => {
+                last_err = err;
+                if is_transient_fetch_error(&last_err) && attempt < FETCH_MAX_RETRIES {
+                    continue;
+                }
+                return Err(MaterializationError::Fetch(last_err));
+            }
+        };
+        if body.is_empty() {
+            last_err = format!("{url}: empty response body");
+            if attempt < FETCH_MAX_RETRIES {
+                continue;
+            }
+            return Err(MaterializationError::Fetch(last_err));
+        }
+        verify_fetched_digest(url, &body, expected_digest)?;
+        return Ok(body);
+    }
+
+    Err(MaterializationError::Fetch(last_err))
+}
+
+fn sleep_for_fetch_retry(url: &str, attempt: u32) -> Result<(), MaterializationError> {
+    let prior_attempt = attempt.saturating_sub(1).min(FETCH_RETRY_EXPONENT_MAX);
+    let retry_factor = 1u64
+        .checked_shl(prior_attempt)
+        .ok_or_else(|| MaterializationError::Fetch(format!("retry factor overflow for {url}")))?;
+    let delay_ms = FETCH_RETRY_BASE_DELAY_MS
+        .checked_mul(retry_factor)
+        .ok_or_else(|| MaterializationError::Fetch(format!("retry delay overflow for {url}")))?;
+    eprintln!("  [fetch] retry {attempt}/{FETCH_MAX_RETRIES} for {url} after {delay_ms}ms");
+    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    Ok(())
+}
+
+fn fetch_body_once(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let response = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .with_config()
+        .limit(FETCH_MAX_BYTES)
+        .reader()
+        .read_to_end(&mut body)
+        .map_err(|e| format!("{url}: reading body: {e}"))?;
+    Ok(body)
+}
+
+fn verify_fetched_digest(url: &str, body: &[u8], expected_digest: &DigestSpec) -> Result<(), MaterializationError> {
+    if expected_digest.algorithm != DIGEST_ALGORITHM_BLAKE3 {
+        return Err(MaterializationError::Fetch(format!(
+            "{url}: only BLAKE3 digest verification is implemented, got {}",
+            expected_digest.algorithm
+        )));
+    }
+    let actual_digest = blake3::hash(body).to_hex().to_string();
+    if actual_digest != expected_digest.value {
+        return Err(MaterializationError::DigestMismatch {
+            artifact: url.to_string(),
+            expected: expected_digest.value.clone(),
+            actual: actual_digest,
+        });
+    }
+    Ok(())
 }
 
 fn extract_archive(
@@ -595,7 +602,8 @@ struct UnobservedHostCompilerProbes;
 impl HostCompilerProbeObserver for UnobservedHostCompilerProbes {
     fn path(&mut self) -> Option<OsString> {
         source_io_capability(BootstrapEffect::ReadEnvironment, || Ok::<_, std::io::Error>(std::env::var_os("PATH")))
-            .expect("infallible source-root PATH observation")
+            .ok()
+            .flatten()
     }
 
     fn process(&mut self, _program: &Path, _status: HostCompilerProcessStatus) {}
@@ -1135,6 +1143,19 @@ fn normalize_into_seed_contract(prefix: &Path, sysroot: &Path, staging: &Path) -
         copy_tree(&src_lib, &staging_sysroot_lib)?;
     }
 
+    ensure_seed_contract_runtime_libs(prefix, &staging_lib, &staging_sysroot_lib)?;
+
+    // Drop components not needed by the bootstrap chain.
+    drop_unwanted_components(staging)?;
+
+    validate_seed_contract_layout(staging)
+}
+
+fn ensure_seed_contract_runtime_libs(
+    prefix: &Path,
+    staging_lib: &Path,
+    staging_sysroot_lib: &Path,
+) -> Result<(), MaterializationError> {
     // Ensure key contract libraries are in the sysroot lib.
     // GCC installs libgcc_s/libstdc++ into deep subdirs like
     // lib/gcc/<target>/<version>/ — search recursively.
@@ -1148,18 +1169,14 @@ fn normalize_into_seed_contract(prefix: &Path, sysroot: &Path, staging: &Path) -
     ] {
         let in_sysroot = staging_sysroot_lib.join(lib);
         if !in_sysroot.exists() {
-            if let Some(found) = find_file_recursive(&staging_lib, lib) {
+            if let Some(found) = find_file_recursive(staging_lib, lib) {
                 copy_file_or_link(&found, &in_sysroot)?;
             } else if let Some(found) = find_file_recursive(prefix, lib) {
                 copy_file_or_link(&found, &in_sysroot)?;
             }
         }
     }
-
-    // Drop components not needed by the bootstrap chain.
-    drop_unwanted_components(staging)?;
-
-    validate_seed_contract_layout(staging)
+    Ok(())
 }
 
 fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {

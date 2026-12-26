@@ -110,11 +110,10 @@ impl BootstrapPort {
     }
 
     fn observe(&mut self, effect_id: &str, succeeded: bool) {
-        let observation = self
-            .observations
-            .iter_mut()
-            .find(|item| item.effect_id.0 == effect_id)
-            .expect("bootstrap effect is declared before execution");
+        let Some(observation) = self.observations.iter_mut().find(|item| item.effect_id.0 == effect_id) else {
+            debug_assert!(false, "bootstrap effect is declared before execution: {effect_id}");
+            return;
+        };
         if let EffectMeasure::Calls(count) = &mut observation.usage {
             *count += 1;
         }
@@ -155,7 +154,7 @@ impl BootstrapPort {
                 .observations
                 .iter_mut()
                 .find(|item| item.effect_id.0 == EFFECT_DOCTOR_ENV)
-                .expect("doctor environment effect planned");
+                .ok_or_else(|| RunError::Internal("doctor environment effect not planned".to_string()))?;
             observation.status = ObservationStatus::Failed;
             observation.diagnostics_code = Some("unexpected-doctor-environment-reads".to_string());
         }
@@ -209,7 +208,7 @@ impl BootstrapPort {
                 .observations
                 .iter_mut()
                 .find(|item| item.effect_id.0 == EFFECT_SUMMARY_READ)
-                .expect("readback effect planned");
+                .ok_or_else(|| RunError::Internal("readback effect not planned".to_string()))?;
             observation.status = ObservationStatus::Failed;
             observation.diagnostics_code = Some("summary-readback-mismatch".to_string());
             self.classify(true)?;
@@ -227,7 +226,10 @@ impl DoctorEnvironmentReader for BootstrapPort {
             operator_diagnostics::BWRAP_PATH_ENV => (0, 1),
             "SNIX_BUILD_SANDBOX_SHELL" => (1, 1),
             "PATH" => (2, 2),
-            unexpected => panic!("unplanned doctor environment read: {unexpected}"),
+            _ => {
+                self.observe(EFFECT_DOCTOR_ENV, false);
+                return None;
+            }
         };
         assert!(self.doctor_env_reads[index] < maximum, "doctor environment key read above admitted bound: {key}");
         let value = std::env::var_os(key);
@@ -360,7 +362,16 @@ fn run_bootstrap_validate(
     port.observe(EFFECT_IMPORT_PATHS, evaluation_search_paths.is_ok());
     let evaluation_search_paths = evaluation_search_paths?;
     let warmup_summaries = run_warmup_builds(ctx, opts, &evidence_dir, &evaluation_search_paths, port)?;
-    run_primary_build(ctx, opts, &evidence_dir, &evaluation_search_paths, warmup_summaries, port)
+    run_primary_build(
+        PrimaryBuildContext {
+            ctx,
+            opts,
+            evidence_dir: &evidence_dir,
+            evaluation_search_paths: &evaluation_search_paths,
+        },
+        warmup_summaries,
+        port,
+    )
 }
 
 fn run_warmup_builds(
@@ -427,14 +438,24 @@ fn run_warmup_builds(
     Ok(warmup_summaries)
 }
 
+struct PrimaryBuildContext<'a> {
+    ctx: &'a RunContext,
+    opts: &'a BootstrapValidateOptions,
+    evidence_dir: &'a Path,
+    evaluation_search_paths: &'a [std::ffi::OsString],
+}
+
 fn run_primary_build(
-    ctx: &RunContext,
-    opts: &BootstrapValidateOptions,
-    evidence_dir: &Path,
-    evaluation_search_paths: &[std::ffi::OsString],
+    build: PrimaryBuildContext<'_>,
     warmup_summaries: Vec<WarmupSummary>,
     port: &mut BootstrapPort,
 ) -> Result<(), RunError> {
+    let PrimaryBuildContext {
+        ctx,
+        opts,
+        evidence_dir,
+        evaluation_search_paths,
+    } = build;
     debug_assert!(!BUILD_STDOUT_FILE.is_empty());
     debug_assert!(!BUILD_STDERR_FILE.is_empty());
     let stdout_path = evidence_dir.join(BUILD_STDOUT_FILE);

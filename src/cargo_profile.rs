@@ -55,7 +55,7 @@ pub(crate) struct CargoProfilePolicy {
     pub(crate) selected_profile: String,
     pub(crate) settings: CargoProfileSettings,
     pub(crate) incremental: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) build_override: Option<CargoBuildOverridePolicy>,
 }
 

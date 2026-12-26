@@ -45,7 +45,7 @@ trait TranscriptPort {
     fn current_executable(&mut self) -> Result<PathBuf, RunError>;
     fn prepare_scratch(
         &mut self,
-        in_place: bool,
+        is_in_place: bool,
         backend: crunch_store::StoreBackend,
         state_dir: &Path,
     ) -> Result<TranscriptScratch, RunError>;
@@ -82,11 +82,11 @@ impl TranscriptPort for LocalTranscriptPort {
 
     fn prepare_scratch(
         &mut self,
-        in_place: bool,
+        is_in_place: bool,
         backend: crunch_store::StoreBackend,
         state_dir: &Path,
     ) -> Result<TranscriptScratch, RunError> {
-        TranscriptScratch::new(in_place, backend, state_dir)
+        TranscriptScratch::new(is_in_place, backend, state_dir)
     }
 
     fn execute(
@@ -332,45 +332,11 @@ fn run_transcript_with_port(
     port: &mut impl TranscriptPort,
     observed: &mut [Observation; 4],
 ) -> Result<TranscriptRunSummary, RunError> {
-    let text = port.read_input(&options.transcript);
-    observed[0].status = if text.is_ok() {
-        ObservationStatus::Succeeded
-    } else {
-        ObservationStatus::Failed
-    };
-    observed[0].usage = EffectMeasure::Calls(1);
-    observed[0].diagnostics_code = text.is_err().then(|| format!("{TRANSCRIPT_INPUT_EFFECT}-failed"));
-    let transcript = parse_transcript(&text?)?;
-    if transcript.options.in_place && !options.allow_in_place {
-        return Err(RunError::Internal(
-            "transcript requests in_place=true; rerun with --allow-in-place to execute it".to_string(),
-        ));
-    }
-    debug_assert!(!transcript.blocks.is_empty());
-    debug_assert!(transcript.blocks.len() <= MAX_TRANSCRIPT_BLOCKS);
-    let output_path = options.output.unwrap_or_else(|| default_output_path(&options.transcript));
+    let transcript = load_and_check_transcript(&options, port, &mut observed[0])?;
+    let output_path = options.output.clone().unwrap_or_else(|| default_output_path(&options.transcript));
     let work_dir = transcript_work_dir(&options.transcript);
-    let mantle_bin = match options.mantle_bin {
-        Some(path) => path,
-        None => {
-            let executable = port.current_executable();
-            observed[0].usage = EffectMeasure::Calls(2);
-            if executable.is_err() {
-                observed[0].status = ObservationStatus::Failed;
-                observed[0].diagnostics_code = Some("transcript-executable-resolution-failed".into());
-            }
-            executable?
-        }
-    };
-    let scratch = port.prepare_scratch(transcript.options.in_place, options.backend, options.state_dir);
-    observed[1].status = if scratch.is_ok() {
-        ObservationStatus::Succeeded
-    } else {
-        ObservationStatus::Failed
-    };
-    observed[1].usage = EffectMeasure::Calls(1);
-    observed[1].diagnostics_code = scratch.is_err().then(|| format!("{TRANSCRIPT_WRITE_EFFECT}-failed"));
-    let scratch = scratch?;
+    let mantle_bin = resolve_transcript_binary(options.mantle_bin.as_deref(), port, &mut observed[0])?;
+    let scratch = prepare_transcript_scratch(&options, transcript.options.in_place, port, &mut observed[1])?;
     let execution = port.execute(&transcript, &mantle_bin, &scratch, &work_dir);
     observed[2].status = if execution.result.is_ok() {
         ObservationStatus::Succeeded
@@ -382,16 +348,94 @@ fn run_transcript_with_port(
     debug_assert!(execution.result.is_err() || !execution.visible_runs.is_empty());
     debug_assert!(execution.visible_runs.len() <= transcript.blocks.len());
     let visible_steps = execution.visible_runs.len();
-    let published = port.publish(&output_path, TranscriptEvidence {
-        schema: TRANSCRIPT_EVIDENCE_SCHEMA,
-        transcript: options.transcript.display().to_string(),
-        in_place: transcript.options.in_place,
+    let publication = publish_transcript_evidence(
+        port,
+        &output_path,
+        TranscriptEvidence {
+            schema: TRANSCRIPT_EVIDENCE_SCHEMA,
+            transcript: options.transcript.display().to_string(),
+            in_place: transcript.options.in_place,
+            visible_steps,
+            hidden_setups: execution.hidden_setups.iter().map(HiddenRunEvidence::from).collect(),
+            hidden_cleanups: execution.hidden_cleanups.iter().map(HiddenRunEvidence::from).collect(),
+            runs: execution.visible_runs.iter().map(RunEvidence::from).collect(),
+            cleanup_failures: execution.cleanup_failures,
+        },
+        observed,
+    )?;
+    verify_transcript_readback(port, &output_path, &publication, observed)?;
+    execution.result?;
+    Ok(TranscriptRunSummary {
         visible_steps,
-        hidden_setups: execution.hidden_setups.iter().map(HiddenRunEvidence::from).collect(),
-        hidden_cleanups: execution.hidden_cleanups.iter().map(HiddenRunEvidence::from).collect(),
-        runs: execution.visible_runs.iter().map(RunEvidence::from).collect(),
-        cleanup_failures: execution.cleanup_failures,
-    });
+        output: output_path,
+    })
+}
+
+fn load_and_check_transcript(
+    options: &TranscriptRunOptions<'_>,
+    port: &mut impl TranscriptPort,
+    input_obs: &mut Observation,
+) -> Result<Transcript, RunError> {
+    let text = port.read_input(&options.transcript);
+    input_obs.status = if text.is_ok() {
+        ObservationStatus::Succeeded
+    } else {
+        ObservationStatus::Failed
+    };
+    input_obs.usage = EffectMeasure::Calls(1);
+    input_obs.diagnostics_code = text.is_err().then(|| format!("{TRANSCRIPT_INPUT_EFFECT}-failed"));
+    let transcript = parse_transcript(&text?)?;
+    if transcript.options.in_place && !options.allow_in_place {
+        return Err(RunError::Internal(
+            "transcript requests in_place=true; rerun with --allow-in-place to execute it".to_string(),
+        ));
+    }
+    debug_assert!(!transcript.blocks.is_empty());
+    debug_assert!(transcript.blocks.len() <= MAX_TRANSCRIPT_BLOCKS);
+    Ok(transcript)
+}
+
+fn resolve_transcript_binary(
+    mantle_bin: Option<&Path>,
+    port: &mut impl TranscriptPort,
+    input_obs: &mut Observation,
+) -> Result<PathBuf, RunError> {
+    if let Some(path) = mantle_bin {
+        return Ok(path.to_path_buf());
+    }
+    let executable = port.current_executable();
+    input_obs.usage = EffectMeasure::Calls(2);
+    if executable.is_err() {
+        input_obs.status = ObservationStatus::Failed;
+        input_obs.diagnostics_code = Some("transcript-executable-resolution-failed".into());
+    }
+    executable
+}
+
+fn prepare_transcript_scratch(
+    options: &TranscriptRunOptions<'_>,
+    is_in_place: bool,
+    port: &mut impl TranscriptPort,
+    write_obs: &mut Observation,
+) -> Result<TranscriptScratch, RunError> {
+    let scratch = port.prepare_scratch(is_in_place, options.backend, options.state_dir);
+    write_obs.status = if scratch.is_ok() {
+        ObservationStatus::Succeeded
+    } else {
+        ObservationStatus::Failed
+    };
+    write_obs.usage = EffectMeasure::Calls(1);
+    write_obs.diagnostics_code = scratch.is_err().then(|| format!("{TRANSCRIPT_WRITE_EFFECT}-failed"));
+    scratch
+}
+
+fn publish_transcript_evidence(
+    port: &mut impl TranscriptPort,
+    output_path: &Path,
+    evidence: TranscriptEvidence,
+    observed: &mut [Observation; 4],
+) -> Result<PublishedTranscript, RunError> {
+    let published = port.publish(output_path, evidence);
     observed[1].status = if published.is_ok() {
         ObservationStatus::Succeeded
     } else {
@@ -399,36 +443,40 @@ fn run_transcript_with_port(
     };
     observed[1].usage = EffectMeasure::Calls(2);
     observed[1].diagnostics_code = published.is_err().then(|| format!("{TRANSCRIPT_WRITE_EFFECT}-failed"));
-    let publication = published?;
-    let persisted = port.readback(&output_path, &publication);
+    published
+}
+
+fn verify_transcript_readback(
+    port: &mut impl TranscriptPort,
+    output_path: &Path,
+    publication: &PublishedTranscript,
+    observed: &mut [Observation; 4],
+) -> Result<(), RunError> {
+    let persisted = port.readback(output_path, publication);
     observed[3].usage = EffectMeasure::Calls(1);
     match persisted {
         Ok(actual_digest) => {
-            let matches = actual_digest == publication.digest;
-            observed[3].status = if matches {
+            let is_matching = actual_digest == publication.digest;
+            observed[3].status = if is_matching {
                 ObservationStatus::Succeeded
             } else {
                 ObservationStatus::Failed
             };
-            observed[3].diagnostics_code = (!matches).then(|| format!("{TRANSCRIPT_READBACK_EFFECT}-failed"));
-            if !matches {
+            observed[3].diagnostics_code = (!is_matching).then(|| format!("{TRANSCRIPT_READBACK_EFFECT}-failed"));
+            if !is_matching {
                 return Err(RunError::Internal(format!(
                     "transcript output artifact `{}` does not match observed runs",
                     output_path.display()
                 )));
             }
+            Ok(())
         }
         Err(error) => {
             observed[3].status = ObservationStatus::Failed;
             observed[3].diagnostics_code = Some(format!("{TRANSCRIPT_READBACK_EFFECT}-failed"));
-            return Err(error);
+            Err(error)
         }
     }
-    execution.result?;
-    Ok(TranscriptRunSummary {
-        visible_steps,
-        output: output_path,
-    })
 }
 
 fn transcript_work_dir(transcript_path: &Path) -> PathBuf {
@@ -688,17 +736,21 @@ struct TranscriptScratch {
 }
 
 impl TranscriptScratch {
-    fn new(in_place: bool, backend: crunch_store::StoreBackend, admitted_state_dir: &Path) -> Result<Self, RunError> {
+    fn new(
+        is_in_place: bool,
+        backend: crunch_store::StoreBackend,
+        admitted_state_dir: &Path,
+    ) -> Result<Self, RunError> {
         let tmp = tempfile::Builder::new()
             .prefix("mantle-transcript-")
             .tempdir()
             .map_err(|err| RunError::Internal(format!("creating transcript tempdir: {err}")))?;
-        let store = if in_place {
+        let store = if is_in_place {
             PathBuf::from("/mantle/store")
         } else {
             tmp.path().join("store")
         };
-        let state_dir = if in_place {
+        let state_dir = if is_in_place {
             admitted_state_dir.to_path_buf()
         } else {
             tmp.path().join("state")

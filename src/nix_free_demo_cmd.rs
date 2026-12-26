@@ -279,7 +279,11 @@ fn run_generate(options: GenerateOptions<'_>, json: bool) -> Result<(), RunError
         out: options.out,
         transcripts: &options.transcripts,
     };
-    let mut inputs = NixFreeDemoInputFacts::default();
+    let mut inputs = NixFreeDemoInputFacts {
+        output_free: false,
+        transcripts_read: 0,
+        input_unavailable: false,
+    };
     let prepared = match prepare_generate_bundle(&options, &mut port, &mut inputs) {
         Ok(prepared) => prepared,
         Err(diagnostic) => {

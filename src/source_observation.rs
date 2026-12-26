@@ -14,8 +14,6 @@ use crate::source_bundle::SourceRecordKind;
 pub fn observation_for_record(
     record: &SourceRecord,
 ) -> Result<Option<crunch_source_core::SourceObservation>, RunError> {
-    use crunch_source_core::LocatorClass;
-    use crunch_source_core::SourceKind;
     let metadata = &record.metadata;
     let (Some(projection), Some(profile), Some(version)) = (
         metadata.get("projection"),
@@ -24,49 +22,11 @@ pub fn observation_for_record(
     ) else {
         return Ok(None);
     };
-    let (kind, locator) = match record.kind {
-        SourceRecordKind::FixedUrl | SourceRecordKind::BootstrapArchive => {
-            let Some(url) = metadata.get("url") else {
-                return Ok(None);
-            };
-            (SourceKind::FixedUrl, LocatorClass::FixedUrl { url: url.clone() })
-        }
-        SourceRecordKind::VcsSnapshot => {
-            let Some(remote) = metadata.get("url") else {
-                return Ok(None);
-            };
-            (SourceKind::Git, LocatorClass::GitRemote { remote: remote.clone() })
-        }
-        SourceRecordKind::LocalPath => (SourceKind::LocalLogical, LocatorClass::LocalLogical {
-            path: record.identity.clone(),
-        }),
-        SourceRecordKind::PackageMirror => {
-            let Some(mirror) = metadata.get("url") else {
-                return Ok(None);
-            };
-            (SourceKind::PackageMirror, LocatorClass::PackageMirror { mirror: mirror.clone() })
-        }
-        SourceRecordKind::ProviderManifest | SourceRecordKind::ToolchainSourceRoot | SourceRecordKind::ProofInput => {
-            (SourceKind::Opaque, LocatorClass::Opaque {
-                label: record.identity.clone(),
-            })
-        }
+    let Some((kind, locator)) = extract_kind_and_locator(record) else {
+        return Ok(None);
     };
-    let (git_object_format, git_revision) = if kind == SourceKind::Git {
-        let (Some(format), Some(revision)) = (metadata.get("git_object_format"), metadata.get("rev")) else {
-            return Ok(None);
-        };
-        let format = match format.as_str() {
-            "sha1" => crunch_source_core::GitObjectFormat::Sha1,
-            "sha256" => crunch_source_core::GitObjectFormat::Sha256,
-            _ => return Err(observation_error("unsupported Git object format")),
-        };
-        (Some(format), Some(revision.clone()))
-    } else {
-        if metadata.contains_key("git_object_format") || metadata.contains_key("rev") {
-            return Err(observation_error("Git facts require a Git source record"));
-        }
-        (None, None)
+    let Some((git_object_format, git_revision)) = extract_git_facts(kind, metadata)? else {
+        return Ok(None);
     };
     let request = crunch_source_core::SourceObservationRequest {
         kind,
@@ -83,11 +43,63 @@ pub fn observation_for_record(
         payload_blake3: crunch_source_core::Blake3Digest::parse(record.content_blake3.clone())
             .map_err(|_| observation_error("invalid source content identity"))?,
     };
-    let admission = crunch_source_core::admit_source_observation(&request, &Default::default());
+    let policy = crunch_source_core::LocatorBoundaryPolicy {
+        allowed_query_fields: Vec::new(),
+    };
+    let admission = crunch_source_core::admit_source_observation(&request, &policy);
     admission
         .observation
         .map(Some)
         .ok_or_else(|| observation_error("source facts failed observation admission"))
+}
+
+fn extract_kind_and_locator(
+    record: &SourceRecord,
+) -> Option<(crunch_source_core::SourceKind, crunch_source_core::LocatorClass)> {
+    use crunch_source_core::LocatorClass;
+    use crunch_source_core::SourceKind;
+    let metadata = &record.metadata;
+    match record.kind {
+        SourceRecordKind::FixedUrl | SourceRecordKind::BootstrapArchive => {
+            metadata.get("url").map(|url| (SourceKind::FixedUrl, LocatorClass::FixedUrl { url: url.clone() }))
+        }
+        SourceRecordKind::VcsSnapshot => metadata
+            .get("url")
+            .map(|remote| (SourceKind::Git, LocatorClass::GitRemote { remote: remote.clone() })),
+        SourceRecordKind::LocalPath => Some((SourceKind::LocalLogical, LocatorClass::LocalLogical {
+            path: record.identity.clone(),
+        })),
+        SourceRecordKind::PackageMirror => metadata
+            .get("url")
+            .map(|mirror| (SourceKind::PackageMirror, LocatorClass::PackageMirror { mirror: mirror.clone() })),
+        SourceRecordKind::ProviderManifest | SourceRecordKind::ToolchainSourceRoot | SourceRecordKind::ProofInput => {
+            Some((SourceKind::Opaque, LocatorClass::Opaque {
+                label: record.identity.clone(),
+            }))
+        }
+    }
+}
+
+fn extract_git_facts(
+    kind: crunch_source_core::SourceKind,
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<(Option<crunch_source_core::GitObjectFormat>, Option<String>)>, RunError> {
+    if kind == crunch_source_core::SourceKind::Git {
+        let (Some(format), Some(revision)) = (metadata.get("git_object_format"), metadata.get("rev")) else {
+            return Ok(None);
+        };
+        let format = match format.as_str() {
+            "sha1" => crunch_source_core::GitObjectFormat::Sha1,
+            "sha256" => crunch_source_core::GitObjectFormat::Sha256,
+            _ => return Err(observation_error("unsupported Git object format")),
+        };
+        Ok(Some((Some(format), Some(revision.clone()))))
+    } else {
+        if metadata.contains_key("git_object_format") || metadata.contains_key("rev") {
+            return Err(observation_error("Git facts require a Git source record"));
+        }
+        Ok(Some((None, None)))
+    }
 }
 
 fn observation_error(message: &str) -> RunError {

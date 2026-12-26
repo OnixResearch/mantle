@@ -7,7 +7,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -184,10 +183,10 @@ pub fn resolve_remote_service_keys_bounded(
     configure_secret_worker_limits(&mut command);
     let child = command.spawn().map_err(|_| secret_error("worker-spawn-failed"))?;
     let output = collect_secret_worker_output(child)?;
-    if output.stdout_exceeded || output.stderr_exceeded {
+    if output.has_stdout_exceeded || output.has_stderr_exceeded {
         return Err(secret_error("worker-output-limit-exceeded"));
     }
-    if !output.status_success {
+    if !output.has_status_succeeded {
         return Err(secret_error("worker-provider-failed"));
     }
     let wire: RemoteServiceKeyWire =
@@ -301,13 +300,13 @@ fn parse_remote_service_keys(wire: &RemoteServiceKeyWire) -> Result<RemoteServic
 }
 
 fn validate_remote_secret_request(request: &RemoteServiceSecretRequest) -> Result<(), &'static str> {
-    let valid_profile = [
+    let is_valid_profile = [
         REMOTE_SECRET_PRODUCTION_PROFILE,
         REMOTE_SECRET_BOOTSTRAP_PROFILE,
         REMOTE_SECRET_ROTATION_PROFILE,
     ]
     .contains(&request.profile.as_str());
-    if !valid_profile {
+    if !is_valid_profile {
         return Err("profile-not-allowed");
     }
     if request.provider == REMOTE_SYSTEMD_CREDENTIAL_PROVIDER {
@@ -384,9 +383,9 @@ fn validate_selected_secret_declarations(selected: &toml::map::Map<String, toml:
 fn contains_forbidden_secret_storage_field(value: &toml::Value, parent_key: Option<&str>) -> bool {
     match value {
         toml::Value::Table(table) => table.iter().any(|(key, nested)| {
-            let forbidden = matches!(key.as_str(), "default" | "generate" | "as_path" | "cache" | "credentials");
-            let provider_cache = parent_key == Some("providers") && key == "cache";
-            forbidden || provider_cache || contains_forbidden_secret_storage_field(nested, Some(key))
+            let is_forbidden = matches!(key.as_str(), "default" | "generate" | "as_path" | "cache" | "credentials");
+            let is_provider_cache = parent_key == Some("providers") && key == "cache";
+            is_forbidden || is_provider_cache || contains_forbidden_secret_storage_field(nested, Some(key))
         }),
         toml::Value::Array(values) => {
             values.iter().any(|nested| contains_forbidden_secret_storage_field(nested, parent_key))
@@ -397,9 +396,9 @@ fn contains_forbidden_secret_storage_field(value: &toml::Value, parent_key: Opti
 
 struct SecretWorkerOutput {
     stdout: zeroize::Zeroizing<Vec<u8>>,
-    stdout_exceeded: bool,
-    stderr_exceeded: bool,
-    status_success: bool,
+    has_stdout_exceeded: bool,
+    has_stderr_exceeded: bool,
+    has_status_succeeded: bool,
 }
 
 impl SecretWorkerOutput {
@@ -419,14 +418,14 @@ fn collect_secret_worker_output(mut child: std::process::Child) -> Result<Secret
     let stderr = child.stderr.take().ok_or_else(|| secret_error("worker-stderr-missing"))?;
     let stdout_reader = thread::spawn(move || drain_bounded_pipe(stdout, REMOTE_SECRET_WORKER_STDOUT_BYTES_MAX));
     let stderr_reader = thread::spawn(move || drain_bounded_pipe(stderr, REMOTE_SECRET_WORKER_STDERR_BYTES_MAX));
-    let deadline = Instant::now()
+    let deadline = crate::host_environment::monotonic_now()
         .checked_add(Duration::from_secs(REMOTE_SECRET_WORKER_TIMEOUT_SECS))
         .ok_or_else(|| secret_error("worker-deadline-overflow"))?;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|_| secret_error("worker-wait-failed"))? {
             break status;
         }
-        if Instant::now() >= deadline {
+        if crate::host_environment::monotonic_now() >= deadline {
             terminate_secret_worker_tree(&mut child)?;
             return Err(secret_error("worker-timeout"));
         }
@@ -434,19 +433,19 @@ fn collect_secret_worker_output(mut child: std::process::Child) -> Result<Secret
     };
     terminate_secret_worker_descendants(child.id())?;
     let _reaped_status = child.wait().map_err(|_| secret_error("worker-reap-failed"))?;
-    let (stdout, stdout_exceeded) = stdout_reader
+    let (stdout, has_stdout_exceeded) = stdout_reader
         .join()
         .map_err(|_| secret_error("worker-stdout-reader-failed"))?
         .map_err(|_| secret_error("worker-stdout-read-failed"))?;
-    let (_stderr, stderr_exceeded) = stderr_reader
+    let (_stderr, has_stderr_exceeded) = stderr_reader
         .join()
         .map_err(|_| secret_error("worker-stderr-reader-failed"))?
         .map_err(|_| secret_error("worker-stderr-read-failed"))?;
     Ok(SecretWorkerOutput {
         stdout,
-        stdout_exceeded,
-        stderr_exceeded,
-        status_success: status.success(),
+        has_stdout_exceeded,
+        has_stderr_exceeded,
+        has_status_succeeded: status.success(),
     })
 }
 
@@ -455,7 +454,7 @@ fn drain_bounded_pipe(
     retained_bytes_max: usize,
 ) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, bool)> {
     let mut retained = zeroize::Zeroizing::new(Vec::with_capacity(retained_bytes_max));
-    let mut exceeded = false;
+    let mut is_exceeded = false;
     let mut buffer = zeroize::Zeroizing::new([0_u8; PIPE_BUFFER_BYTES]);
     loop {
         let read_bytes = reader.read(&mut *buffer)?;
@@ -465,9 +464,9 @@ fn drain_bounded_pipe(
         let remaining = retained_bytes_max.saturating_sub(retained.len());
         let retained_now = remaining.min(read_bytes);
         retained.extend_from_slice(&buffer[..retained_now]);
-        exceeded |= retained_now < read_bytes;
+        is_exceeded |= retained_now < read_bytes;
     }
-    Ok((retained, exceeded))
+    Ok((retained, is_exceeded))
 }
 
 #[cfg(unix)]
@@ -754,16 +753,16 @@ secrets = ["{TICKET_VERIFIER_KEY_SECRET}", "{RESULT_SIGNING_KEY_SECRET}"]
         assert!(!secret_json.is_empty());
         let mut output = SecretWorkerOutput {
             stdout: zeroize::Zeroizing::new(secret_json),
-            stdout_exceeded: false,
-            stderr_exceeded: false,
-            status_success: true,
+            has_stdout_exceeded: false,
+            has_stderr_exceeded: false,
+            has_status_succeeded: true,
         };
 
         output.zeroize_retained_stdout();
 
         assert!(output.stdout.is_empty());
-        assert!(!output.stdout_exceeded);
-        assert!(!output.stderr_exceeded);
+        assert!(!output.has_stdout_exceeded);
+        assert!(!output.has_stderr_exceeded);
     }
 
     #[test]

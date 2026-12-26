@@ -143,17 +143,21 @@ pub(crate) fn parse_receipt(text: &str) -> Result<EarlyNativeRowReceipt, String>
     Ok(receipt)
 }
 
+pub(crate) struct ObservedEarlyNativeRow<'a> {
+    pub(crate) sources: &'a BTreeMap<String, String>,
+    pub(crate) predecessors: &'a BTreeMap<String, ObservedPredecessor>,
+    pub(crate) acceptance: &'a ObservedAcceptance,
+    pub(crate) artifact: &'a ObservedArtifact,
+}
+
 pub(crate) fn validate_receipt(
     receipt: &EarlyNativeRowReceipt,
     expectation: &RowExpectation,
-    observed_sources: &BTreeMap<String, String>,
-    observed_predecessors: &BTreeMap<String, ObservedPredecessor>,
-    observed_acceptance: &ObservedAcceptance,
-    observed_artifact: &ObservedArtifact,
+    observed: &ObservedEarlyNativeRow<'_>,
 ) -> Result<(), String> {
     validate_identity(receipt, expectation)?;
-    validate_sources(receipt, expectation, observed_sources)?;
-    validate_predecessors(receipt, expectation, observed_predecessors)?;
+    validate_sources(receipt, expectation, observed.sources)?;
+    validate_predecessors(receipt, expectation, observed.predecessors)?;
     validate_status_records(
         "generated_artifacts",
         &receipt.generated_artifacts,
@@ -161,7 +165,7 @@ pub(crate) fn validate_receipt(
         REGENERATED_STATUS,
         MAX_GENERATED_ARTIFACT_COUNT,
     )?;
-    validate_output(receipt, expectation, observed_artifact)?;
+    validate_output(receipt, expectation, observed.artifact)?;
     validate_status_records(
         "behavior.positive",
         &receipt.behavior.positive,
@@ -176,10 +180,10 @@ pub(crate) fn validate_receipt(
         PASSED_STATUS,
         MAX_MATRIX_ITEM_COUNT,
     )?;
-    validate_acceptance(receipt, expectation, observed_acceptance)?;
+    validate_acceptance(receipt, expectation, observed.acceptance)?;
     validate_claims(receipt, expectation)?;
     assert_eq!(receipt.row_id, expectation.row_id);
-    assert_eq!(receipt.output.logical_path, observed_artifact.logical_path);
+    assert_eq!(receipt.output.logical_path, observed.artifact.logical_path);
     Ok(())
 }
 
@@ -533,14 +537,16 @@ mod tests {
 
     #[test]
     fn valid_receipt_accepts_independently_observed_inputs() {
-        validate_receipt(
-            &receipt(),
-            &expectation(),
-            &observed_sources(),
-            &observed_predecessors(),
-            &observed_acceptance(),
-            &observed_artifact(),
-        )
+        let sources = observed_sources();
+        let predecessors = observed_predecessors();
+        let acceptance = observed_acceptance();
+        let artifact = observed_artifact();
+        validate_receipt(&receipt(), &expectation(), &ObservedEarlyNativeRow {
+            sources: &sources,
+            predecessors: &predecessors,
+            acceptance: &acceptance,
+            artifact: &artifact,
+        })
         .unwrap();
     }
 
@@ -548,14 +554,16 @@ mod tests {
     fn cross_row_receipt_is_rejected() {
         let mut expected = expectation();
         expected.row_id = "row-b";
-        let error = validate_receipt(
-            &receipt(),
-            &expected,
-            &observed_sources(),
-            &observed_predecessors(),
-            &observed_acceptance(),
-            &observed_artifact(),
-        )
+        let sources = observed_sources();
+        let predecessors = observed_predecessors();
+        let acceptance = observed_acceptance();
+        let artifact = observed_artifact();
+        let error = validate_receipt(&receipt(), &expected, &ObservedEarlyNativeRow {
+            sources: &sources,
+            predecessors: &predecessors,
+            acceptance: &acceptance,
+            artifact: &artifact,
+        })
         .unwrap_err();
         assert!(error.contains("row_id"));
     }
@@ -563,14 +571,15 @@ mod tests {
     #[test]
     fn source_digest_mismatch_is_rejected() {
         let observed = BTreeMap::from([("bootstrap/root.ncl".to_string(), NAR_DIGEST.to_string())]);
-        let error = validate_receipt(
-            &receipt(),
-            &expectation(),
-            &observed,
-            &observed_predecessors(),
-            &observed_acceptance(),
-            &observed_artifact(),
-        )
+        let predecessors = observed_predecessors();
+        let acceptance = observed_acceptance();
+        let artifact = observed_artifact();
+        let error = validate_receipt(&receipt(), &expectation(), &ObservedEarlyNativeRow {
+            sources: &observed,
+            predecessors: &predecessors,
+            acceptance: &acceptance,
+            artifact: &artifact,
+        })
         .unwrap_err();
         assert!(error.contains("source record BLAKE3"));
     }
@@ -579,48 +588,51 @@ mod tests {
     fn forbidden_fallback_is_rejected() {
         let mut candidate = receipt();
         candidate.fallback.predecessor_delegation = true;
+        let sources = observed_sources();
+        let predecessors = observed_predecessors();
         let mut observed = observed_acceptance();
         observed.fallback.predecessor_delegation = true;
-        let error = validate_receipt(
-            &candidate,
-            &expectation(),
-            &observed_sources(),
-            &observed_predecessors(),
-            &observed,
-            &observed_artifact(),
-        )
+        let artifact = observed_artifact();
+        let error = validate_receipt(&candidate, &expectation(), &ObservedEarlyNativeRow {
+            sources: &sources,
+            predecessors: &predecessors,
+            acceptance: &observed,
+            artifact: &artifact,
+        })
         .unwrap_err();
         assert!(error.contains("forbidden fallback"));
     }
 
     #[test]
     fn predecessor_digest_mismatch_is_rejected() {
+        let sources = observed_sources();
         let mut observed = observed_predecessors();
         observed.get_mut("compiler").unwrap().artifact_attestation_blake3 = NAR_DIGEST.to_string();
-        let error = validate_receipt(
-            &receipt(),
-            &expectation(),
-            &observed_sources(),
-            &observed,
-            &observed_acceptance(),
-            &observed_artifact(),
-        )
+        let acceptance = observed_acceptance();
+        let artifact = observed_artifact();
+        let error = validate_receipt(&receipt(), &expectation(), &ObservedEarlyNativeRow {
+            sources: &sources,
+            predecessors: &observed,
+            acceptance: &acceptance,
+            artifact: &artifact,
+        })
         .unwrap_err();
         assert!(error.contains("predecessor artifact attestation BLAKE3"));
     }
 
     #[test]
     fn runtime_trust_fingerprint_mismatch_is_rejected() {
+        let sources = observed_sources();
+        let predecessors = observed_predecessors();
         let mut observed = observed_acceptance();
         observed.trust.trust_unsigned = true;
-        let error = validate_receipt(
-            &receipt(),
-            &expectation(),
-            &observed_sources(),
-            &observed_predecessors(),
-            &observed,
-            &observed_artifact(),
-        )
+        let artifact = observed_artifact();
+        let error = validate_receipt(&receipt(), &expectation(), &ObservedEarlyNativeRow {
+            sources: &sources,
+            predecessors: &predecessors,
+            acceptance: &observed,
+            artifact: &artifact,
+        })
         .unwrap_err();
         assert!(error.contains("runtime trust fingerprint"));
     }
