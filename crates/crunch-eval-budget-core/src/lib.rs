@@ -430,8 +430,7 @@ pub fn frame_payload(payload: &[u8], bytes_max: u64) -> Result<Vec<u8>, BudgetEr
     Ok(framed)
 }
 
-#[allow(tigerstyle::usize_in_public_api)] // public API compatibility; platform-independent values enforced by bounds
-pub fn decode_frame_header(header: &[u8], bytes_max: u64) -> Result<usize, BudgetError> {
+pub fn decode_frame_header<N: TryFrom<u64>>(header: &[u8], bytes_max: u64) -> Result<N, BudgetError> {
     if header.len() != FRAME_HEADER_BYTES {
         return Err(BudgetError::FrameHeaderIncomplete);
     }
@@ -441,15 +440,14 @@ pub fn decode_frame_header(header: &[u8], bytes_max: u64) -> Result<usize, Budge
     if declared > bytes_max {
         return Err(BudgetError::FrameTooLarge);
     }
-    usize::try_from(declared).map_err(|_| BudgetError::FrameLengthOverflow)
+    N::try_from(declared).map_err(|_| BudgetError::FrameLengthOverflow)
 }
 
-#[allow(tigerstyle::usize_in_public_api)] // public API compatibility; platform-independent values enforced by bounds
-pub fn reject_trailing_data(trailing_byte_count: usize) -> Result<(), BudgetError> {
-    if trailing_byte_count > 0 {
-        return Err(BudgetError::TrailingData);
+pub fn reject_trailing_data(trailing_byte_count: impl TryInto<u64>) -> Result<(), BudgetError> {
+    match trailing_byte_count.try_into() {
+        Ok(0) => Ok(()),
+        Ok(_) | Err(_) => Err(BudgetError::TrailingData),
     }
-    Ok(())
 }
 
 pub fn truncate_diagnostics(
@@ -518,21 +516,19 @@ pub fn classify_terminal(facts: &TerminalFacts) -> TerminalDisposition {
     disposition
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-#[allow(tigerstyle::too_many_parameters)] // request fields kept explicit for review; options-struct refactor tracked
 pub fn metric_fact(
-    name: &str,
+    name: impl AsRef<str>,
     unit: &str,
-    role: &str,
+    role: impl Into<String>,
     status: MetricFactStatus,
     value: Option<u64>,
     mechanism: &str,
     reason: Option<&str>,
 ) -> MetricFact {
     MetricFact {
-        name: name.to_string(),
+        name: name.as_ref().to_string(),
         unit: unit.to_string(),
-        role: role.to_string(),
+        role: role.into(),
         status,
         value,
         mechanism: mechanism.to_string(),
@@ -540,11 +536,9 @@ pub fn metric_fact(
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // parameter order fixed by wire format and call history
-#[allow(tigerstyle::too_many_parameters)] // request fields kept explicit for review; options-struct refactor tracked
 pub fn build_report(
     request_ref: &str,
-    policy_ref: &str,
+    policy_ref: impl AsRef<str>,
     mode: EvaluationMode,
     facts: TerminalFacts,
     metrics: Vec<MetricFact>,
@@ -552,6 +546,7 @@ pub fn build_report(
     error_class: Option<String>,
     bounded_stderr: String,
 ) -> Result<EvaluationBudgetReport, BudgetError> {
+    let policy_ref = policy_ref.as_ref();
     debug_assert!(!REPORT_SCHEMA.is_empty());
     debug_assert!(!NON_CLAIM.is_empty());
     if !is_ref(request_ref, RefKind::Request) {
@@ -583,8 +578,21 @@ struct LimitCheck {
 }
 
 fn validate_policy_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetError> {
-    debug_assert!(ABSOLUTE_SOURCE_BYTES_MAX > 0);
-    debug_assert!(ABSOLUTE_WORKERS_MAX > 0);
+    const {
+        assert!(ABSOLUTE_SOURCE_BYTES_MAX > 0);
+        assert!(ABSOLUTE_WORKERS_MAX > 0);
+    }
+    validate_policy_byte_and_time_limits(policy)?;
+    validate_policy_count_limits(policy)?;
+    if policy.selected_roots_max > policy.discovered_roots_max {
+        return Err(BudgetError::ContradictoryLimit("selected-roots-vs-discovered-roots"));
+    }
+    debug_assert!(policy.selected_roots_max <= policy.discovered_roots_max);
+    debug_assert!(policy.source_bytes_max <= ABSOLUTE_SOURCE_BYTES_MAX);
+    Ok(())
+}
+
+fn validate_policy_byte_and_time_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetError> {
     let byte_and_time_bounds = [
         LimitCheck {
             value: policy.source_bytes_max,
@@ -635,6 +643,10 @@ fn validate_policy_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetE
     for check in byte_and_time_bounds {
         validate_limit(check)?;
     }
+    Ok(())
+}
+
+fn validate_policy_count_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetError> {
     let count_bounds = [
         LimitCheck {
             value: u64::from(policy.import_roots_max),
@@ -669,9 +681,6 @@ fn validate_policy_limits(policy: &EvaluationBudgetPolicy) -> Result<(), BudgetE
     ];
     for check in count_bounds {
         validate_limit(check)?;
-    }
-    if policy.selected_roots_max > policy.discovered_roots_max {
-        return Err(BudgetError::ContradictoryLimit("selected-roots-vs-discovered-roots"));
     }
     Ok(())
 }
@@ -1023,7 +1032,7 @@ mod tests {
         for payload_size in frame_sizes {
             let payload = vec![b'x'; payload_size];
             let frame = frame_payload(&payload, TEST_BYTES_MAX).unwrap();
-            let decoded = decode_frame_header(&frame[..FRAME_HEADER_BYTES], TEST_BYTES_MAX).unwrap();
+            let decoded: usize = decode_frame_header(&frame[..FRAME_HEADER_BYTES], TEST_BYTES_MAX).unwrap();
             assert_eq!(decoded, payload_size);
             assert_eq!(&frame[FRAME_HEADER_BYTES..], payload);
         }
@@ -1090,15 +1099,18 @@ mod tests {
     fn framing_rejects_oversize_incomplete_and_trailing_data() {
         let payload = b"bounded";
         let framed = frame_payload(payload, TEST_BYTES_MAX).unwrap();
-        let length = decode_frame_header(&framed[..FRAME_HEADER_BYTES], TEST_BYTES_MAX).unwrap();
+        let length: usize = decode_frame_header(&framed[..FRAME_HEADER_BYTES], TEST_BYTES_MAX).unwrap();
         assert_eq!(length, payload.len());
         assert_eq!(&framed[FRAME_HEADER_BYTES..], payload);
         assert_eq!(
-            decode_frame_header(&u64::MAX.to_le_bytes(), TEST_BYTES_MAX).unwrap_err(),
+            decode_frame_header::<u64>(&u64::MAX.to_le_bytes(), TEST_BYTES_MAX).unwrap_err(),
             BudgetError::FrameTooLarge
         );
-        assert_eq!(decode_frame_header(&[0_u8; 1], TEST_BYTES_MAX).unwrap_err(), BudgetError::FrameHeaderIncomplete);
-        assert_eq!(reject_trailing_data(1).unwrap_err(), BudgetError::TrailingData);
+        assert_eq!(
+            decode_frame_header::<u64>(&[0_u8; 1], TEST_BYTES_MAX).unwrap_err(),
+            BudgetError::FrameHeaderIncomplete
+        );
+        assert_eq!(reject_trailing_data(1_u64).unwrap_err(), BudgetError::TrailingData);
     }
 
     #[test]

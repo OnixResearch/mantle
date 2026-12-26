@@ -2,11 +2,6 @@
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::ambiguous_params)]
 
 //! Cargo handoff identity and compatibility, without source, plan, or trust authority.
 extern crate alloc;
@@ -706,7 +701,8 @@ fn require_covered(path: &str, m: &Manifest) -> Result<(), BundleError> {
     Ok(())
 }
 
-pub fn store_root<'a>(path: &'a str, prefix: &str) -> Result<&'a str, BundleError> {
+pub fn store_root(path: &str, prefix: impl AsRef<str>) -> Result<&str, BundleError> {
+    let prefix = prefix.as_ref();
     let tail = path
         .strip_prefix(prefix)
         .and_then(|tail| tail.strip_prefix('/'))

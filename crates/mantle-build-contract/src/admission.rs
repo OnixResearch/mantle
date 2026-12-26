@@ -1,9 +1,3 @@
-#![allow(
-    unknown_lints,
-    non_trait_imports,
-    reason = "the closed interchange admission module keeps contract owner names together"
-)]
-
 use alloc::string::ToString;
 
 use crate::BuildObservation;
@@ -39,7 +33,6 @@ pub fn validate_request(request: &BuildRequest) -> Result<(), ContractError> {
     Ok(())
 }
 
-#[cfg_attr(feature = "tigerstyle", allow(tigerstyle::assertion_density))] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 pub fn validate_observation(
     request: &BuildRequest,
     expected_builder: &Identity,
@@ -97,6 +90,8 @@ pub fn validate_observation(
     if observation.identity != observation_identity(observation) {
         return Err(ContractError::ObservationIdentityMismatch);
     }
+    debug_assert_eq!(observation.schema, OBSERVATION_SCHEMA);
+    debug_assert_eq!(observation.request_identity, request.identity);
     Ok(())
 }
 

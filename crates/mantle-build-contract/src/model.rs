@@ -1,9 +1,3 @@
-#![allow(
-    unknown_lints,
-    non_trait_imports,
-    reason = "the closed wire model keeps owned interchange types in one reviewable module"
-)]
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -32,13 +26,12 @@ pub const REQUIRED_NON_CLAIMS: [&str; 6] = [
 pub struct Identity(String);
 
 impl Identity {
-    #[cfg_attr(feature = "tigerstyle", allow(tigerstyle::raw_arithmetic_overflow))] // inputs are bounded by policy validation before this arithmetic
     pub fn new(value: String) -> Result<Self, ValueError> {
-        let digest = value.strip_prefix(BLAKE3_PREFIX);
-        if value.len() == BLAKE3_PREFIX.len() + BLAKE3_HEX_LENGTH
-            && digest
-                .is_some_and(|digest| digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        {
+        let is_valid = value.strip_prefix(BLAKE3_PREFIX).is_some_and(|digest| {
+            digest.len() == BLAKE3_HEX_LENGTH
+                && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+        if is_valid {
             Ok(Self(value))
         } else {
             Err(ValueError::InvalidIdentity)
@@ -76,25 +69,25 @@ impl<'de> serde::Deserialize<'de> for Identity {
 pub struct Label(String);
 
 impl Label {
-    #[cfg_attr(feature = "tigerstyle", allow(tigerstyle::compound_condition))] // clauses kept inline for review; decomposition tracked separately
     pub fn new(value: String) -> Result<Self, ValueError> {
-        if !value.is_empty()
-            && value.len() <= MAXIMUM_LABEL_BYTES
-            && value.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b':' | b'-')
-            })
-            && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        {
-            Ok(Self(value))
-        } else {
-            Err(ValueError::InvalidLabel)
+        if value.is_empty() || value.len() > MAXIMUM_LABEL_BYTES {
+            return Err(ValueError::InvalidLabel);
         }
+        let is_leading_lowercase = value.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+        if !is_leading_lowercase || !value.bytes().all(is_valid_label_byte) {
+            return Err(ValueError::InvalidLabel);
+        }
+        Ok(Self(value))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn is_valid_label_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b':' | b'-')
 }
 
 impl serde::Serialize for Label {

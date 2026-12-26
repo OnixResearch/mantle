@@ -1,10 +1,3 @@
-#![allow(
-    unknown_lints,
-    non_trait_imports,
-    path_segment_repetition,
-    reason = "commit derivation wire types and canonical framing labels mirror the versioned contract"
-)]
-
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -28,7 +21,18 @@ pub const MAXIMUM_FOD_SAMPLER_PARAMS: usize = 64;
 pub const MAXIMUM_FOD_SAMPLER_PARAM_BYTES: usize = 256;
 
 /// Execution mode for a commit derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CommitDerivationMode {
     HermeticRecipe,
@@ -87,7 +91,8 @@ impl CommitDerivationV1 {
         validate_commit_derivation(self)
     }
 
-    /// Compute the deterministic canonical `drv_id` (64-char lowercase BLAKE3 hex) after validation.
+    /// Compute the deterministic canonical `drv_id` (64-char lowercase BLAKE3 hex) after
+    /// validation.
     pub fn drv_id(&self) -> Result<String, CommitDerivationError> {
         commit_derivation_id(self)
     }
@@ -132,13 +137,17 @@ impl core::fmt::Display for CommitDerivationError {
             Self::UnsortedParentTreeIds => "commit derivation parent_tree_ids must be sorted ascending",
             Self::InvalidRecipeDigest => "recipe_digest is not a canonical lowercase 64-hex BLAKE3 digest",
             Self::InvalidToolClosureDigest => "tool_closure_digest is not a canonical lowercase 64-hex BLAKE3 digest",
-            Self::UnpinnedFodInference => "fod_inference derivation requires pinned fod_provenance with expected_tree_id",
+            Self::UnpinnedFodInference => {
+                "fod_inference derivation requires pinned fod_provenance with expected_tree_id"
+            }
             Self::UnexpectedFodProvenance => "fod_provenance is only valid for fod_inference derivations",
             Self::InvalidExpectedTreeId => "expected_tree_id is not a canonical lowercase 64-hex BLAKE3 digest",
             Self::InvalidPromptDigest => "prompt_digest is not a canonical lowercase 64-hex BLAKE3 digest",
             Self::InvalidModelWeightsBlake3 => "model_weights_blake3 is not a canonical lowercase 64-hex BLAKE3 digest",
             Self::SamplerParamLimitExceeded => "fod_provenance sampler_params exceeds maximum entry bound",
-            Self::InvalidSamplerParam => "fod_provenance sampler_params contains an empty, oversized, or control-char entry",
+            Self::InvalidSamplerParam => {
+                "fod_provenance sampler_params contains an empty, oversized, or control-char entry"
+            }
         })
     }
 }
@@ -148,10 +157,7 @@ impl core::error::Error for CommitDerivationError {}
 /// Returns `true` iff `value` is an exact 64-character lowercase hexadecimal BLAKE3 digest.
 #[must_use]
 pub fn is_canonical_blake3_hex(value: &str) -> bool {
-    value.len() == BLAKE3_HEX_LENGTH
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() == BLAKE3_HEX_LENGTH && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Validate a `CommitDerivationV1` fail-closed.
@@ -221,12 +227,12 @@ fn validate_fod_provenance(
                 return Err(CommitDerivationError::SamplerParamLimitExceeded);
             }
             for (key, value) in &fod.sampler_params {
-                let key_ok = !key.is_empty()
+                let is_key_valid = !key.is_empty()
                     && key.len() <= MAXIMUM_FOD_SAMPLER_PARAM_BYTES
                     && !key.bytes().any(|byte| byte.is_ascii_control());
-                let value_ok = value.len() <= MAXIMUM_FOD_SAMPLER_PARAM_BYTES
+                let is_value_valid = value.len() <= MAXIMUM_FOD_SAMPLER_PARAM_BYTES
                     && !value.bytes().any(|byte| byte.is_ascii_control());
-                if !key_ok || !value_ok {
+                if !is_key_valid || !is_value_valid {
                     return Err(CommitDerivationError::InvalidSamplerParam);
                 }
             }
@@ -254,14 +260,23 @@ impl CanonicalFrame {
     }
 
     fn count(&mut self, label: &str, count: usize) {
-        let encoded = u64::try_from(count).unwrap_or(u64::MAX);
-        self.bytes(label, &encoded.to_le_bytes());
+        match u64::try_from(count) {
+            Ok(encoded) => self.bytes(label, &encoded.to_le_bytes()),
+            Err(_) => self.bytes(label, &u64::MAX.to_le_bytes()),
+        }
     }
 
     fn part(&mut self, value: &[u8]) {
-        let length = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        self.0.update(&length.to_le_bytes());
-        self.0.update(value);
+        match u64::try_from(value.len()) {
+            Ok(length) => {
+                self.0.update(&length.to_le_bytes());
+                self.0.update(value);
+            }
+            Err(_) => {
+                self.0.update(&u64::MAX.to_le_bytes());
+                self.0.update(value);
+            }
+        }
     }
 
     fn finish_hex(self) -> String {
@@ -414,10 +429,7 @@ mod tests {
 
         let mut non_adjacent_duplicate = linear_hermetic();
         non_adjacent_duplicate.parent_tree_ids = vec![hex_of('b'), hex_of('a'), hex_of('b')];
-        assert_eq!(
-            non_adjacent_duplicate.validate(),
-            Err(CommitDerivationError::DuplicateParentTreeId)
-        );
+        assert_eq!(non_adjacent_duplicate.validate(), Err(CommitDerivationError::DuplicateParentTreeId));
     }
 
     // r[verify mantle.derive_vcs.contract]
@@ -454,10 +466,7 @@ mod tests {
 
         let mut unexpected_fod = fod_derivation();
         unexpected_fod.mode = CommitDerivationMode::HermeticRecipe;
-        assert_eq!(
-            unexpected_fod.validate(),
-            Err(CommitDerivationError::UnexpectedFodProvenance)
-        );
+        assert_eq!(unexpected_fod.validate(), Err(CommitDerivationError::UnexpectedFodProvenance));
     }
 
     // r[verify mantle.derive_vcs.contract]
@@ -477,10 +486,7 @@ mod tests {
 
         let mut prefixed_tool = linear_hermetic();
         prefixed_tool.tool_closure_digest = format!("b3:{}", hex_of('3'));
-        assert_eq!(
-            prefixed_tool.validate(),
-            Err(CommitDerivationError::InvalidToolClosureDigest)
-        );
+        assert_eq!(prefixed_tool.validate(), Err(CommitDerivationError::InvalidToolClosureDigest));
     }
 
     #[test]
@@ -498,13 +504,9 @@ mod tests {
         assert_eq!(ctrl_param.validate(), Err(CommitDerivationError::InvalidSamplerParam));
 
         let mut too_many_parents = linear_hermetic();
-        too_many_parents.parent_tree_ids = (0..=MAXIMUM_COMMIT_DERIVATION_PARENTS)
-            .map(|idx| format!("{idx:064x}"))
-            .collect();
-        assert_eq!(
-            too_many_parents.validate(),
-            Err(CommitDerivationError::ParentLimitExceeded)
-        );
+        too_many_parents.parent_tree_ids =
+            (0..=MAXIMUM_COMMIT_DERIVATION_PARENTS).map(|idx| format!("{idx:064x}")).collect();
+        assert_eq!(too_many_parents.validate(), Err(CommitDerivationError::ParentLimitExceeded));
     }
 
     #[test]

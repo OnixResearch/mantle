@@ -1,10 +1,3 @@
-#![allow(
-    unknown_lints,
-    non_trait_imports,
-    path_segment_repetition,
-    reason = "stable identity frame labels intentionally repeat contract role names"
-)]
-
 use crate::BuildObservation;
 use crate::BuildRequest;
 use crate::Identity;
@@ -73,7 +66,6 @@ pub fn request_identity(request: &BuildRequest) -> Identity {
     frame.finish()
 }
 
-#[cfg_attr(feature = "tigerstyle", allow(tigerstyle::assertion_density))] // pre-existing validation logic; dedicated assertions tracked for the hardening pass
 #[must_use]
 pub fn observation_identity(observation: &BuildObservation) -> Identity {
     let mut frame = Frame::new(OBSERVATION_DOMAIN);
@@ -109,5 +101,8 @@ pub fn observation_identity(observation: &BuildObservation) -> Identity {
     for non_claim in &observation.non_claims {
         frame.text("non_claim", non_claim);
     }
-    frame.finish()
+    let identity = frame.finish();
+    debug_assert!(identity.as_str().starts_with(crate::BLAKE3_PREFIX));
+    debug_assert_eq!(identity.as_str().len(), crate::BLAKE3_PREFIX.len().saturating_add(crate::BLAKE3_HEX_LENGTH));
+    identity
 }

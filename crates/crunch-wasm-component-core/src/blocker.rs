@@ -10,15 +10,14 @@ pub struct ComponentBlocker {
     pub message: String,
 }
 
-// The three strings map directly to the named DTO fields below; keeping this
-// constructor tiny avoids duplicating allocation and invariant checks.
-#[allow(tigerstyle::ambiguous_params)]
-pub(crate) fn blocker(code: &str, subject: &str, message: &str) -> ComponentBlocker {
+pub(crate) fn blocker(code: impl AsRef<str>, subject: &str, message: impl Into<String>) -> ComponentBlocker {
+    let code = code.as_ref();
+    let message = message.into();
     debug_assert!(!code.is_empty());
     debug_assert!(!message.is_empty());
     ComponentBlocker {
         code: String::from(code),
         subject: String::from(subject),
-        message: String::from(message),
+        message,
     }
 }
