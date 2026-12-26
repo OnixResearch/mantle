@@ -3,3 +3,6 @@ name = "mantle-lock-vendor-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+mantle-store-contract = { path = "../mantle-store-contract" }

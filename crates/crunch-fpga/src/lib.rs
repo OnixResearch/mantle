@@ -24,6 +24,7 @@ use crunch_fpga_core::Tool;
 use crunch_hardware_simulation::ReadOnlyBinding;
 use crunch_hardware_simulation::StrictActionRequest;
 use crunch_hardware_simulation::run_strict_action;
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -54,7 +55,7 @@ struct Recipe<'a> {
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
 }
 
@@ -380,7 +381,7 @@ fn finish(profile: Profile, stages: StageIdentities, facts: Report, root: &Path)
         }
         artifacts.push(Artifact {
             path: (*name).into(),
-            blake3: blake3::hash(&bytes).to_hex().to_string(),
+            blake3: Blake3Hex::from_bytes(blake3::hash(&bytes).as_bytes()),
             bytes: bytes.len() as u64,
         });
     }

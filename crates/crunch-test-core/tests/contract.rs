@@ -7,7 +7,7 @@ fn target() -> Target {
     let tool = Tool {
         root: root.clone(),
         member: "bin/fixture".into(),
-        blake3: hash.clone(),
+        blake3: Blake3Hex::from_bytes(&[0xaa; 32]),
     };
     Target {
         schema: TARGET_SCHEMA.into(),
@@ -94,7 +94,7 @@ fn crash_incomplete_wrong_test_and_contradictory_exit_never_pass() {
 fn changed_inputs_seed_repeat_selection_deadline_and_nonce_invalidate_identity() {
     let original = select(target(), invocation()).unwrap().identity;
     let mut changed_target = target();
-    changed_target.executable.blake3 = "b".repeat(64);
+    changed_target.executable.blake3 = Blake3Hex::from_bytes(&[0xbb; 32]);
     assert_ne!(original, select(changed_target, invocation()).unwrap().identity);
     let mut changed_target = target();
     *changed_target.inputs.values_mut().next().unwrap() = "c".repeat(64);

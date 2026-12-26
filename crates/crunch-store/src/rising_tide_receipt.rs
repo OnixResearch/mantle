@@ -578,7 +578,7 @@ mod tests {
             bundles: vec![VerifiedTcbBundleReport {
                 bundle_id: "fleet-crypto-tcb".to_string(),
                 filename: "fleet-crypto-tcb.npkg".to_string(),
-                blake3: "11".repeat(32),
+                blake3: crate::Blake3Hex::from_bytes(&[0x11; 32]),
                 spec_id: "22".repeat(32),
                 artifact_blake3: "33".repeat(32),
                 proof_table_blake3: "44".repeat(32),

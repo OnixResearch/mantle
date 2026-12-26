@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use crunch_spacewasm_core::HarnessLine;
 use crunch_spacewasm_core::parse_libtest_events;
+pub use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -26,7 +27,7 @@ type Result<T, E = String> = core::result::Result<T, E>;
 pub struct Tool {
     pub root: String,
     pub member: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use crunch_delta_core::fastcdc::FastCdcConfig;
 use crunch_delta_core::fastcdc::chunk_bytes;
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::Builder;
@@ -190,7 +191,7 @@ pub enum DistributedCaStoreError {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreChunkRef {
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub offset: u64,
     pub length: u64,
 }
@@ -671,7 +672,7 @@ pub fn chunk_bytes_fastcdc(nar_bytes: &[u8]) -> Result<Vec<StoreChunkRef>, Distr
         let Some(slice) = span.slice(nar_bytes) else {
             return Err(DistributedCaStoreError::InvalidArchive("FastCDC chunk span out of bounds".to_string()));
         };
-        let digest = blake3::hash(slice).to_hex().to_string();
+        let digest = Blake3Hex::from_bytes(blake3::hash(slice).as_bytes());
         let offset = u64::try_from(span.offset)
             .map_err(|_| DistributedCaStoreError::InvalidArchive("chunk offset overflowed u64".to_string()))?;
         let length = u64::try_from(span.len)
@@ -744,7 +745,7 @@ pub fn reassemble_and_verify_chunks(
         if !constant_time_eq(actual_digest.as_bytes(), expected_chunk.blake3.as_bytes()) {
             return Err(DistributedCaStoreError::DigestMismatch {
                 context: format!("chunk[{index}]"),
-                expected: expected_chunk.blake3.clone(),
+                expected: expected_chunk.blake3.as_str().to_string(),
                 actual: actual_digest,
             });
         }
@@ -1666,7 +1667,7 @@ pub fn publish_store_path_to_cas(
     let mut dedup_reused_chunks: u64 = 0;
 
     for chunk in &manifest.chunks {
-        if seen_digests.contains(&chunk.blake3) {
+        if seen_digests.contains(chunk.blake3.as_str()) {
             dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
             continue;
         }
@@ -1684,7 +1685,7 @@ pub fn publish_store_path_to_cas(
         // Content-addressed PUT is idempotent on CasHttpServer; skip any pre-GET so missing chunks
         // never trigger slow peer read-through fanout.
         cas_http_put_object(cas_url, &chunk.blake3, chunk_slice, timeout)?;
-        let _ = seen_digests.insert(chunk.blake3.clone());
+        let _ = seen_digests.insert(chunk.blake3.as_str().to_string());
     }
 
     let manifest_bytes = manifest.to_canonical_json_bytes()?;
@@ -1784,7 +1785,7 @@ where
     let mut fetched_chunks: u64 = 0;
 
     for chunk in &manifest.chunks {
-        if let Some(cached) = chunk_cache.get(&chunk.blake3) {
+        if let Some(cached) = chunk_cache.get(chunk.blake3.as_str()) {
             chunk_payloads.push(cached.clone());
             continue;
         }
@@ -1805,12 +1806,12 @@ where
         if !constant_time_eq(actual_digest.as_bytes(), chunk.blake3.as_bytes()) {
             return Err(DistributedCaStoreError::DigestMismatch {
                 context: format!("fetched-chunk:{}", chunk.blake3),
-                expected: chunk.blake3.clone(),
+                expected: chunk.blake3.as_str().to_string(),
                 actual: actual_digest,
             });
         }
         fetched_chunks = fetched_chunks.saturating_add(1);
-        let _ = chunk_cache.insert(chunk.blake3.clone(), fetched.clone());
+        let _ = chunk_cache.insert(chunk.blake3.as_str().to_string(), fetched.clone());
         chunk_payloads.push(fetched);
     }
 
@@ -2213,7 +2214,7 @@ pub struct UnifyCasBlobsReport {
 #[serde(deny_unknown_fields)]
 pub struct SyncedDirFileEntry {
     pub rel_path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunked_manifest_blake3: Option<String>,
@@ -2491,10 +2492,10 @@ pub fn put_large_blob_to_cas(
         }
         let slice = &buf[..n];
         let _ = whole_hasher.update(slice);
-        let chunk_digest = blake3::hash(slice).to_hex().to_string();
+        let chunk_digest = Blake3Hex::from_bytes(blake3::hash(slice).as_bytes());
         let len_u64 = u64::try_from(n).unwrap_or(u64::MAX);
 
-        if seen_digests.contains(&chunk_digest) {
+        if seen_digests.contains(chunk_digest.as_str()) {
             dedup_reused_chunks = dedup_reused_chunks.saturating_add(1);
         } else {
             if let Some(cas_dir) = hardlink_cas_dir {
@@ -2522,7 +2523,7 @@ pub fn put_large_blob_to_cas(
             } else {
                 cas_http_put_object(cas_url, &chunk_digest, slice, timeout)?;
             }
-            let _ = seen_digests.insert(chunk_digest.clone());
+            let _ = seen_digests.insert(chunk_digest.as_str().to_string());
         }
 
         chunks.push(StoreChunkRef {
@@ -3061,12 +3062,12 @@ pub fn sync_dir_to_cas(
                 context: format!("read-sync-file:{}", file_path.display()),
                 source,
             })?;
-            let digest = blake3::hash(&bytes).to_hex().to_string();
-            if seen_digests.contains(&digest) {
+            let digest = Blake3Hex::from_bytes(blake3::hash(&bytes).as_bytes());
+            if seen_digests.contains(digest.as_str()) {
                 dedup_reused_objects = dedup_reused_objects.saturating_add(1);
             } else {
                 cas_http_put_object(cas_url, &digest, &bytes, timeout)?;
-                let _ = seen_digests.insert(digest.clone());
+                let _ = seen_digests.insert(digest.as_str().to_string());
                 objects_uploaded = objects_uploaded.saturating_add(1);
             }
             entries.push(SyncedDirFileEntry {
@@ -3082,9 +3083,12 @@ pub fn sync_dir_to_cas(
                 large_receipt.chunk_count.saturating_sub(large_receipt.dedup_reused_chunks).saturating_add(1),
             );
             dedup_reused_objects = dedup_reused_objects.saturating_add(large_receipt.dedup_reused_chunks);
+            let file_blake3 = Blake3Hex::parse(&large_receipt.file_blake3).map_err(|err| {
+                DistributedCaStoreError::InvalidManifest(format!("large blob receipt file_blake3: {err}"))
+            })?;
             entries.push(SyncedDirFileEntry {
                 rel_path,
-                blake3: large_receipt.file_blake3,
+                blake3: file_blake3,
                 bytes: large_receipt.total_bytes,
                 chunked_manifest_blake3: Some(large_receipt.manifest_blake3),
             });
@@ -3488,7 +3492,7 @@ mod tests {
             let mut guard = server.state.lock().expect("lock mock CAS");
             let manifest_raw = guard.narinfo.get(&receipt.store_hash32).expect("manifest stored").clone();
             let manifest = StoreClosureManifest::from_json_bytes_verified(&manifest_raw).expect("valid manifest");
-            let first_chunk_id = manifest.chunks[0].blake3.clone();
+            let first_chunk_id = manifest.chunks[0].blake3.as_str().to_string();
             let chunk_entry = guard.objects.get_mut(&first_chunk_id).expect("chunk exists");
             chunk_entry[0] ^= 0xff;
         }
@@ -3643,8 +3647,8 @@ mod tests {
 
     #[test]
     fn verified_chunked_blob_manifest_admits_valid_and_rejects_malformed() {
-        let c1 = blake3::hash(b"chunk-1").to_hex().to_string();
-        let c2 = blake3::hash(b"chunk-2").to_hex().to_string();
+        let c1 = Blake3Hex::from_bytes(blake3::hash(b"chunk-1").as_bytes());
+        let c2 = Blake3Hex::from_bytes(blake3::hash(b"chunk-2").as_bytes());
         let file_digest = blake3::hash(b"chunk-1chunk-2").to_hex().to_string();
         let valid = ChunkedBlobManifest {
             schema: CHUNKED_BLOB_MANIFEST_SCHEMA.to_string(),
@@ -3700,10 +3704,11 @@ mod tests {
         bad_name.name = "../evil.gguf".to_string();
         assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_name).is_err());
 
-        // Invalid chunk digest rejected.
-        let mut bad_digest = valid;
-        bad_digest.chunks[0].blake3 = "not-hex".to_string();
-        assert!(VerifiedChunkedBlobManifest::verify_and_admit(bad_digest).is_err());
+        // Invalid chunk digest rejected at boundary parse & wire deserialization.
+        assert!(Blake3Hex::parse("not-hex").is_err());
+        let bad_json = String::from_utf8(json_bytes).expect("utf8").replace(c1.as_str(), "not-hex");
+        assert!(VerifiedChunkedBlobManifest::from_json_bytes_verified(bad_json.as_bytes()).is_err());
+        drop(valid);
     }
 
     #[test]

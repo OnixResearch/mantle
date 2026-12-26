@@ -59,6 +59,7 @@ use iroh::protocol::ProtocolHandler;
 use iroh_blobs::Hash;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::store::mem::MemStore;
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -197,7 +198,7 @@ impl From<StoreMeshError> for RemoteBuildMeshError {
 #[serde(deny_unknown_fields)]
 pub struct RemoteBuildBlobRef {
     pub name: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
 }
 
@@ -1000,7 +1001,15 @@ impl RemoteBuildMeshHandler {
             }
             let size_bytes = bytes.len() as u64;
             let blake3_hex = match self.pin_blob_bytes(bytes).await {
-                Ok(hex) => hex,
+                Ok(hex) => match Blake3Hex::parse_owned(hex) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return RemoteBuildWireResponse::Denied {
+                            code: "bao-output-publish-failed".to_owned(),
+                            detail: err.to_string(),
+                        };
+                    }
+                },
                 Err(err) => {
                     return RemoteBuildWireResponse::Denied {
                         code: "bao-output-publish-failed".to_owned(),
@@ -1138,7 +1147,7 @@ impl RemoteBuildMeshHandler {
     fn lookup_cached_action(&self, input_digest: &str, target_triple: &str) -> Option<CachedActionEntry> {
         let guard = self.state.read().ok()?;
         let entry = guard.action_cache.get(&(input_digest.to_owned(), target_triple.to_owned()))?;
-        let all_pinned = entry.outputs.iter().all(|out| guard.pinned_blobs.contains_key(&out.blake3_hex));
+        let all_pinned = entry.outputs.iter().all(|out| guard.pinned_blobs.contains_key(out.blake3_hex.as_str()));
         if all_pinned { Some(entry.clone()) } else { None }
     }
 
@@ -1469,11 +1478,11 @@ impl RemoteBuildMeshClient {
                             ),
                         });
                     }
-                    let actual_hex = blake3_hash_hex(&bytes);
+                    let actual_hex = Blake3Hex::from_bytes(blake3::hash(&bytes).as_bytes());
                     if actual_hex != blob_ref.blake3_hex {
                         return Err(RemoteBuildMeshError::DigestMismatch {
-                            expected: blob_ref.blake3_hex.clone(),
-                            actual: actual_hex,
+                            expected: blob_ref.blake3_hex.as_str().to_owned(),
+                            actual: actual_hex.into_string(),
                         });
                     }
                     recomputed_refs.push(RemoteBuildBlobRef {
@@ -1822,7 +1831,7 @@ mod tests {
 
         let input = RemoteBuildBlobRef {
             name: "src.rs".to_owned(),
-            blake3_hex: blake3_hash_hex(b"fn a() {}"),
+            blake3_hex: Blake3Hex::from_bytes(blake3::hash(b"fn a() {}").as_bytes()),
             size_bytes: 9,
         };
         let args = vec!["rustc".to_owned()];
@@ -1877,12 +1886,12 @@ mod tests {
         let dup_inputs = vec![
             RemoteBuildBlobRef {
                 name: "lib.rs".to_owned(),
-                blake3_hex: blake3_hash_hex(b"first"),
+                blake3_hex: Blake3Hex::from_bytes(blake3::hash(b"first").as_bytes()),
                 size_bytes: 5,
             },
             RemoteBuildBlobRef {
                 name: "lib.rs".to_owned(),
-                blake3_hex: blake3_hash_hex(b"second"),
+                blake3_hex: Blake3Hex::from_bytes(blake3::hash(b"second").as_bytes()),
                 size_bytes: 6,
             },
         ];

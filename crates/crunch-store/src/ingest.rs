@@ -38,6 +38,7 @@ use crunch_attestation_core::fleet_seal_gate::verify_npkg_v3_ca_envelope;
 use data_encoding::HEXLOWER;
 use digest::Digest;
 use futures::StreamExt;
+use mantle_store_contract::Blake3Hex;
 use nix_compat::nar::writer::sync as nar_sync;
 use nix_compat::narinfo::SigningKey;
 use nix_compat::narinfo::fingerprint_with_store_dir;
@@ -147,7 +148,7 @@ pub struct AddPathResult {
     pub store_path: String,
     pub nar_hash: String,
     pub nar_size: u64,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub ca: String,
     #[serde(skip_serializing)]
     pub exported: bool,
@@ -171,7 +172,7 @@ pub struct AdoptPathEntry {
     pub nar_hash: String,
     pub nar_size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub blake3: Option<String>,
+    pub blake3: Option<Blake3Hex>,
     pub references: Vec<String>,
 }
 
@@ -189,7 +190,7 @@ pub struct AdoptReport {
 pub struct VerifiedTcbBundleReport {
     pub bundle_id: String,
     pub filename: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub spec_id: String,
     pub artifact_blake3: String,
     pub proof_table_blake3: String,
@@ -525,7 +526,7 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
 
     let logical_store_path = store_path.to_absolute_path_with_prefix(handle.store_dir());
     let nar_hash = NixHash::Sha256(summary.nar_sha256).to_sri_string();
-    let blake3_hex = HEXLOWER.encode(&summary.nar_blake3);
+    let blake3_hex = Blake3Hex::from_bytes(&summary.nar_blake3);
     let ca_str = ca.to_nix_nixbase32_string();
     assert!(logical_store_path.starts_with(handle.store_dir()));
     assert_eq!(blake3_hex.len(), BLAKE3_DIGEST_BYTES * 2);
@@ -598,7 +599,7 @@ pub async fn adopt_store_paths(
                 .iter()
                 .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
                 .collect::<Vec<_>>();
-            let blake3_hex = HEXLOWER.encode(&item.summary.nar_blake3);
+            let blake3_hex = Blake3Hex::from_bytes(&item.summary.nar_blake3);
             assert_eq!(blake3_hex.len(), BLAKE3_DIGEST_BYTES * 2);
             let entry = AdoptPathEntry {
                 store_path: item.logical_path,
@@ -2003,7 +2004,7 @@ pub fn verify_fleet_tcb_ca_dir_with_expected_manifest_blake3(
         verified_bundles.push(VerifiedTcbBundleReport {
             bundle_id: pin.bundle_id.clone(),
             filename: pin.filename.clone(),
-            blake3: HEXLOWER.encode(&summary.envelope_blake3),
+            blake3: Blake3Hex::from_bytes(&summary.envelope_blake3),
             spec_id: HEXLOWER.encode(&summary.spec_id),
             artifact_blake3: HEXLOWER.encode(&summary.artifact_blake3),
             proof_table_blake3: HEXLOWER.encode(&summary.proof_table_blake3),

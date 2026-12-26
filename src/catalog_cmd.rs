@@ -263,7 +263,9 @@ pub fn build_catalog_lock_in_store(args: &CatalogLockArgs, physical_store_dir: &
 
     let mut packages = BTreeMap::new();
     for (name, spec) in pending {
-        let blake3 = resolve_entry_blake3(&name, &spec, system, physical_store_dir, args.allow_synthetic_digest)?;
+        let blake3_raw = resolve_entry_blake3(&name, &spec, system, physical_store_dir, args.allow_synthetic_digest)?;
+        let blake3 = crunch_store::Blake3Hex::parse_owned(blake3_raw)
+            .map_err(|err| RunError::Eval(format!("invalid catalog blake3 digest for '{name}': {err}")))?;
         let entry = CatalogEntry {
             store_path: spec.store_path,
             blake3,

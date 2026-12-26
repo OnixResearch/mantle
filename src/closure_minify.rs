@@ -77,7 +77,7 @@ pub struct StoreldBaseSlot {
     pub library_rel_path: PathBuf,
     pub origin_library_path: String,
     pub store_hash: String,
-    pub blake3_hex: String,
+    pub blake3_hex: crunch_store::Blake3Hex,
     pub exported_symbol_count: usize,
 }
 
@@ -283,7 +283,7 @@ pub fn minify_and_origin_seal(
     let mut hardlinked_files: usize = 0;
     let mut rewritten_files: usize = 0;
     let mut relocated_elfs: Vec<VerifiedRelocatableElf> = Vec::new();
-    let mut elf_digests: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut elf_digests: BTreeMap<PathBuf, crunch_store::Blake3Hex> = BTreeMap::new();
 
     // 1. Materialize and `$ORIGIN`-seal every reachable ELF regular file in deterministic order.
     let mut all_reachable_elfs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -319,7 +319,10 @@ pub fn minify_and_origin_seal(
 
         let disk_witness = verify_relocatable_elf64_file(&dst_path)?;
         verify_zero_source_prefix_refs(&disk_witness, &normalized_prefix, &dst_path)?;
-        elf_digests.insert(rel.clone(), disk_witness.blake3_hex().to_string());
+        let digest = crunch_store::Blake3Hex::parse(disk_witness.blake3_hex()).map_err(|err| {
+            RunError::Internal(format!("invalid verified ELF blake3 digest for {}: {err}", dst_path.display()))
+        })?;
+        elf_digests.insert(rel.clone(), digest);
         relocated_elfs.push(disk_witness);
     }
 
@@ -744,7 +747,7 @@ fn resolve_needed_library(
 fn build_closure_storeld_link_plan(
     dest_closure_dir: &Path,
     graph: &ClosureGraph,
-    elf_digests: &BTreeMap<PathBuf, String>,
+    elf_digests: &BTreeMap<PathBuf, crunch_store::Blake3Hex>,
 ) -> Result<StoreldLinkPlan, RunError> {
     let dest_root_str = dest_closure_dir.to_string_lossy().into_owned();
     let mut binaries: Vec<StoreldBinaryLinkEntry> = Vec::new();
@@ -770,7 +773,9 @@ fn build_closure_storeld_link_plan(
                 .unwrap_or_else(|| format!("$ORIGIN/{}", lib_rel.display()));
             let store_hash = table_entry.map(|e| e.store_hash.clone()).unwrap_or_default();
             let exported_symbol_count = table_entry.map_or(0, |e| e.symbols.len());
-            let blake3_hex = elf_digests.get(lib_rel).cloned().unwrap_or_default();
+            let blake3_hex = elf_digests.get(lib_rel).cloned().ok_or_else(|| {
+                RunError::Internal(format!("missing verified BLAKE3 digest for library {}", lib_rel.display()))
+            })?;
 
             base_pointer_slots.push(StoreldBaseSlot {
                 slot_index,
@@ -787,7 +792,7 @@ fn build_closure_storeld_link_plan(
         total_base_pointer_slots = total_base_pointer_slots.saturating_add(base_slot_count);
         total_symbols = total_symbols.saturating_add(bundle.symbol_count);
 
-        let binary_blake3_hex = elf_digests.get(binary_rel).cloned().unwrap_or_default();
+        let binary_blake3_hex = elf_digests.get(binary_rel).map(|d| d.as_str().to_string()).unwrap_or_default();
         let asm_blake3_hex = blake3::hash(bundle.asm_source.as_bytes()).to_hex().to_string();
         let c_loader_blake3_hex = blake3::hash(bundle.c_loader_source.as_bytes()).to_hex().to_string();
 

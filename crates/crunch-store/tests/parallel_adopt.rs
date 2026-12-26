@@ -216,7 +216,7 @@ async fn parallel_adopt_matches_single_path_and_is_deterministic_across_runs() {
                 .expect("recompute NAR from persisted castore");
         assert_eq!(recomputed.nar_size, batch_entry.nar_size);
         assert_eq!(NixHash::Sha256(recomputed.nar_sha256).to_sri_string(), batch_entry.nar_hash);
-        assert_eq!(Some(HEXLOWER.encode(&recomputed.nar_blake3)), batch_entry.blake3);
+        assert_eq!(Some(HEXLOWER.encode(&recomputed.nar_blake3)).as_deref(), batch_entry.blake3.as_deref());
     }
 }
 

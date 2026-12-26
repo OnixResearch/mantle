@@ -30,6 +30,7 @@ use mantle_drvcs_core::BLAKE3_PREFIX;
 use mantle_drvcs_core::DerivationReceipt;
 use mantle_drvcs_core::TransformDerivation;
 use mantle_drvcs_core::validate_blake3_digest;
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -863,7 +864,7 @@ pub enum MaterializedSource {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedClosureArtifact {
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
     pub materialized_path: PathBuf,
     pub source: MaterializedSource,
@@ -1020,9 +1021,13 @@ fn partition_local_verified_items(
                     detail: format!("local hit count exceeds {MAX_CLOSURE_SYNC_ITEMS}"),
                 });
             }
+            let expected_blake3 =
+                Blake3Hex::parse(&item.expected_blake3).map_err(|_| DrvcsBridgeError::InvalidDigest {
+                    field: "closure_sync_item.expected_blake3".to_owned(),
+                })?;
             let _prev = local_hits.insert(item.store_path.clone(), SyncedClosureArtifact {
                 store_path: item.store_path.clone(),
-                blake3_hex: item.expected_blake3.clone(),
+                blake3_hex: expected_blake3,
                 size_bytes: item.expected_size_bytes,
                 materialized_path: target_path,
                 source: MaterializedSource::LocalCacheHit,
@@ -1060,7 +1065,10 @@ fn select_ordered_candidates(
     ctx: &PeerSyncContext<'_>,
     item: &ClosureSyncItem,
 ) -> Result<Vec<EndpointId>, DrvcsBridgeError> {
-    let indexed_holders = ctx.peer_index.peers_for_artifact(&item.store_path, &item.expected_blake3);
+    let expected_blake3 = Blake3Hex::parse(&item.expected_blake3).map_err(|_| DrvcsBridgeError::InvalidDigest {
+        field: "closure_sync_item.expected_blake3".to_owned(),
+    })?;
+    let indexed_holders = ctx.peer_index.peers_for_artifact(&item.store_path, &expected_blake3);
     let mut holder_set = BTreeSet::new();
     let mut denied_peer: Option<EndpointId> = None;
     let max_holders = indexed_holders.len();
@@ -1141,7 +1149,7 @@ async fn fetch_and_materialize_item(
                     let target_path = materialize_verified_atomic(ctx.output_root, &item.store_path, &bytes)?;
                     return Ok(SyncedClosureArtifact {
                         store_path: item.store_path.clone(),
-                        blake3_hex: item.expected_blake3.clone(),
+                        blake3_hex: descriptor.blake3_hex,
                         size_bytes: item.expected_size_bytes,
                         materialized_path: target_path,
                         source: MaterializedSource::RemotePeer { peer_id },
@@ -1757,21 +1765,28 @@ mod tests {
             .publish_bytes(StoreArtifactKind::StorePath, secondary_sp.clone(), payload_secondary.clone())
             .await?;
 
+        let primary_b3_key = Blake3Hex::parse(&primary_b3).map_err(|_| DrvcsBridgeError::InvalidDigest {
+            field: "primary_b3".to_owned(),
+        })?;
+        let secondary_b3_key = Blake3Hex::parse(&secondary_b3).map_err(|_| DrvcsBridgeError::InvalidDigest {
+            field: "secondary_b3".to_owned(),
+        })?;
+
         // Wait (bounded) for Peer B to discover Peer A's announcements via live iroh-gossip.
         let mut gossip_index = BoundedStorePeerIndex::new();
         for _tick in 0..40u32 {
             gossip_index = store_b.sync_gossip_index().await?;
             let has_primary =
-                gossip_index.peers_for_artifact(&primary_sp, &primary_b3).contains(&store_a.endpoint_id());
+                gossip_index.peers_for_artifact(&primary_sp, &primary_b3_key).contains(&store_a.endpoint_id());
             let has_secondary =
-                gossip_index.peers_for_artifact(&secondary_sp, &secondary_b3).contains(&store_a.endpoint_id());
+                gossip_index.peers_for_artifact(&secondary_sp, &secondary_b3_key).contains(&store_a.endpoint_id());
             if has_primary && has_secondary {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
         }
         assert!(
-            gossip_index.peers_for_artifact(&primary_sp, &primary_b3).contains(&store_a.endpoint_id()),
+            gossip_index.peers_for_artifact(&primary_sp, &primary_b3_key).contains(&store_a.endpoint_id()),
             "Peer B must discover Peer A's multi-chunk primary blob via live gossip"
         );
 
@@ -1977,12 +1992,15 @@ mod tests {
         //    files.
         let _pub_tampered_blob =
             store_a.publish_bytes(StoreArtifactKind::StorePath, sp.clone(), tampered_payload).await?;
+        let honest_b3_key = Blake3Hex::parse(&honest_b3).map_err(|_| DrvcsBridgeError::InvalidDigest {
+            field: "honest_b3".to_owned(),
+        })?;
         let mut forged_index = BoundedStorePeerIndex::new();
         let forged_have = StoreHaveAnnouncement::new(
             store_a.endpoint_id(),
             StoreArtifactKind::StorePath,
             sp.clone(),
-            honest_b3.clone(),
+            honest_b3_key.clone(),
             payload_size,
             1,
         )?;
@@ -2010,7 +2028,7 @@ mod tests {
             store_outsider.endpoint_id(),
             StoreArtifactKind::StorePath,
             sp.clone(),
-            honest_b3,
+            honest_b3_key,
             payload_size,
             2,
         )?;

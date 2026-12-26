@@ -2342,7 +2342,7 @@ pub fn offline_vendor_cache_overrides(
                 || declared.sha256 != expected.sha256
                 || declared.hash_mode != mode
                 || declared.fetch_url != expected.fetch_url
-                || declared.git_rev != expected.git_rev
+                || declared.git_rev.as_deref() != expected.git_rev.as_deref()
             {
                 return Err(RunError::Internal(format!(
                     "offline vendor catalog identity, hash, mode or transport differs for {identity}"

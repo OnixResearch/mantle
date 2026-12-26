@@ -42,7 +42,7 @@ pub struct CargoAcquisitionArtifact {
     pub url: String,
     pub sha256: String,
     pub hash_mode: String,
-    pub git_revision: Option<String>,
+    pub git_revision: Option<crunch_store::GitRevision>,
     pub reviewed_identity: Option<String>,
     pub vendor_directory: String,
 }
@@ -487,7 +487,7 @@ fn verify_emitted_fetch_unit(
         Some(revision) => {
             derivation.env.len() == 3
                 && derivation.env.get("type").is_some_and(|kind| kind == "git")
-                && derivation.env.get("rev") == Some(revision)
+                && derivation.env.get("rev").map(String::as_str) == Some(revision.as_str())
         }
         None => derivation.env.len() == 1,
     };

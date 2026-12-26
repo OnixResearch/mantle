@@ -1,50 +1,75 @@
 //! Fleet-wide Bao-verified `iroh-blobs` store & generation mesh.
 //!
 //! Provides:
-//! - Canonical ALPN [`STORE_BLOBS_ALPN`] (`/onix/store-blobs/1`) backed by
-//!   `iroh-blobs` Bao chunk-verified streaming over live Iroh QUIC, gated by
-//!   an Ed25519 [`StoreMeshPeerPolicy`] allowlist loaded from
-//!   `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`), with bounded
+//! - Canonical ALPN [`STORE_BLOBS_ALPN`] (`/onix/store-blobs/1`) backed by `iroh-blobs` Bao
+//!   chunk-verified streaming over live Iroh QUIC, gated by an Ed25519 [`StoreMeshPeerPolicy`]
+//!   allowlist loaded from `/etc/kiln/iroh-fleet.json` (`onix.iroh-fleet.v1`), with bounded
 //!   concurrency and transfer timeouts.
-//! - Companion framed store-path-to-blob lookup ALPN [`STORE_LOOKUP_ALPN`]
-//!   (`/onix/store-lookup/1`) for discovering artifact hashes by validated
-//!   `/nix/store/<32char>-<name>` store path.
-//! - Allowlist-gated `iroh-gossip` (`iroh-smol-kv` with bounded expiry)
-//!   [`StoreHaveAnnouncement`] (`onix.store-have.v1`) replication into a
-//!   bounded in-memory [`BoundedStorePeerIndex`] that ranks peers by overlap.
+//! - Companion framed store-path-to-blob lookup ALPN [`STORE_LOOKUP_ALPN`] (`/onix/store-lookup/1`)
+//!   for discovering artifact hashes by validated `/nix/store/<32char>-<name>` store path.
+//! - Allowlist-gated `iroh-gossip` (`iroh-smol-kv` with bounded expiry) [`StoreHaveAnnouncement`]
+//!   (`onix.store-have.v1`) replication into a bounded in-memory [`BoundedStorePeerIndex`] that
+//!   ranks peers by overlap.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bao_tree::io::BaoContentItem;
+use iroh::Endpoint;
+use iroh::EndpointAddr;
+use iroh::EndpointId;
+use iroh::RelayMode;
+use iroh::SecretKey;
+use iroh::Watcher;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
-use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Watcher};
+use iroh::endpoint::Connection;
+use iroh::endpoint::QuicTransportConfig;
+use iroh::endpoint::RecvStream;
+use iroh::endpoint::SendStream;
+use iroh::endpoint::VarInt;
+use iroh::endpoint::presets;
+use iroh::protocol::AcceptError;
+use iroh::protocol::ProtocolHandler;
+use iroh::protocol::Router;
+use iroh_blobs::BlobFormat;
+use iroh_blobs::Hash;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::get::fsm;
 use iroh_blobs::protocol::GetRequest;
 use iroh_blobs::provider::events::EventSender;
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::ticket::BlobTicket;
-use iroh_blobs::{BlobFormat, Hash};
-use iroh_gossip::{Gossip, TopicId};
-use iroh_smol_kv::{Client as KvClient, Config as KvConfig, ExpiryConfig, WriteScope};
+use iroh_gossip::Gossip;
+use iroh_gossip::TopicId;
+use iroh_smol_kv::Client as KvClient;
+use iroh_smol_kv::Config as KvConfig;
+use iroh_smol_kv::ExpiryConfig;
+use iroh_smol_kv::WriteScope;
+use mantle_store_contract::Blake3Hex;
+use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::{
-    BLAKE3_HEX_LEN, FramedStreamAcceptConfig, FramedStreamHandler, accept_allowlisted_framed_streams, blake3_hash_hex,
-    is_canonical_blake3_hex, parse_blake3_hex,
-};
+use crate::BLAKE3_HEX_LEN;
+use crate::FramedStreamAcceptConfig;
+use crate::FramedStreamHandler;
+use crate::accept_allowlisted_framed_streams;
+use crate::blake3_hash_hex;
+use crate::is_canonical_blake3_hex;
+use crate::parse_blake3_hex;
 
 /// Canonical ALPN for Bao-verified fleet store & generation blob transfers.
 pub const STORE_BLOBS_ALPN: &[u8] = b"/onix/store-blobs/1";
@@ -64,7 +89,8 @@ pub const STORE_HAVE_GOSSIP_TOPIC_LABEL: &str = "onix.store-have.v1";
 /// Maximum number of allowlisted fleet peers in one [`StoreMeshPeerPolicy`].
 pub const MAX_ALLOWED_PEERS: usize = 64;
 
-/// Maximum number of distinct `(store_path, blake3_hex)` artifacts tracked in [`BoundedStorePeerIndex`].
+/// Maximum number of distinct `(store_path, blake3_hex)` artifacts tracked in
+/// [`BoundedStorePeerIndex`].
 pub const MAX_INDEX_ARTIFACTS: usize = 4096;
 
 /// Maximum number of peer holders tracked per artifact in [`BoundedStorePeerIndex`].
@@ -76,7 +102,8 @@ pub const MAX_STORE_PATH_BYTES: usize = 512;
 /// Hard upper bound on a single published or fetched store blob (256 MiB).
 pub const MAX_STORE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 
-/// Hard upper bound on aggregate locally published blob bytes pinned in one [`StoreMeshNode`] (256 MiB).
+/// Hard upper bound on aggregate locally published blob bytes pinned in one [`StoreMeshNode`] (256
+/// MiB).
 pub const MAX_LOCAL_PUBLISHED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum framed lookup RPC payload size (64 KiB).
@@ -211,39 +238,30 @@ impl fmt::Display for StoreMeshError {
             Self::PeerNotAllowlisted { peer_id } => {
                 write!(f, "remote peer '{peer_id}' is not in store-mesh allowlist")
             }
-            Self::PeerIdentityMismatch { expected, actual } => write!(
-                f,
-                "peer identity mismatch: expected '{expected}', got '{actual}'"
-            ),
+            Self::PeerIdentityMismatch { expected, actual } => {
+                write!(f, "peer identity mismatch: expected '{expected}', got '{actual}'")
+            }
             Self::InvalidSchema { expected, actual } => {
                 write!(f, "invalid schema '{actual}'; expected '{expected}'")
             }
             Self::InvalidStorePath { path } => {
-                write!(
-                    f,
-                    "invalid Nix store path '{path}'; expected /nix/store/<32char>-<name>"
-                )
+                write!(f, "invalid Nix store path '{path}'; expected /nix/store/<32char>-<name>")
             }
-            Self::InvalidDigest { field } => write!(
-                f,
-                "field '{field}' must be a canonical lowercase {BLAKE3_HEX_LEN}-hex BLAKE3 digest"
-            ),
+            Self::InvalidDigest { field } => {
+                write!(f, "field '{field}' must be a canonical lowercase {BLAKE3_HEX_LEN}-hex BLAKE3 digest")
+            }
             Self::InvalidBounds { detail } => write!(f, "invalid store-mesh bounds: {detail}"),
             Self::MetadataConflict {
                 store_path,
                 blake3_hex,
                 detail,
-            } => write!(
-                f,
-                "conflicting artifact metadata for ({store_path}, {blake3_hex}): {detail}"
-            ),
+            } => write!(f, "conflicting artifact metadata for ({store_path}, {blake3_hex}): {detail}"),
             Self::PayloadTooLarge { actual, max } => {
                 write!(f, "blob size {actual} exceeds max_bytes bound {max}")
             }
-            Self::HashMismatch { expected, actual } => write!(
-                f,
-                "BLAKE3 digest mismatch: expected '{expected}', computed '{actual}'"
-            ),
+            Self::HashMismatch { expected, actual } => {
+                write!(f, "BLAKE3 digest mismatch: expected '{expected}', computed '{actual}'")
+            }
             Self::BaoVerificationFailed { detail } => {
                 write!(f, "Bao verified streaming failed: {detail}")
             }
@@ -286,9 +304,7 @@ impl StoreMeshClock {
     #[must_use]
     pub fn monotonic() -> Self {
         let counter = Arc::new(AtomicU64::new(0));
-        Self(Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst).saturating_add(1)
-        }))
+        Self(Arc::new(move || counter.fetch_add(1, Ordering::SeqCst).saturating_add(1)))
     }
 
     /// Construct a clock port from an explicit caller-supplied timestamp provider.
@@ -313,37 +329,22 @@ pub fn topic_id_for_label(label: &str) -> TopicId {
 /// Validate a canonical `/nix/store/<32char>-<name>` store path.
 pub fn validate_nix_store_path(path: &str) -> Result<(), StoreMeshError> {
     if path.len() > MAX_STORE_PATH_BYTES {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     }
     let Some(rest) = path.strip_prefix(NIX_STORE_PREFIX) else {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     };
     if rest.len() < NIX_STORE_HASH_LEN + 2 {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     }
     let Some((hash_part, tail)) = rest.split_at_checked(NIX_STORE_HASH_LEN) else {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     };
-    if !hash_part
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z'))
-    {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+    if !hash_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z')) {
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     }
     let Some(name) = tail.strip_prefix('-') else {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     };
     if name.is_empty()
         || name == "."
@@ -356,9 +357,7 @@ pub fn validate_nix_store_path(path: &str) -> Result<(), StoreMeshError> {
             )
         })
     {
-        return Err(StoreMeshError::InvalidStorePath {
-            path: path.to_owned(),
-        });
+        return Err(StoreMeshError::InvalidStorePath { path: path.to_owned() });
     }
     Ok(())
 }
@@ -511,9 +510,7 @@ impl StoreMeshPeerPolicy {
     }
 
     /// Construct a policy from an explicit set of allowlisted Ed25519 [`EndpointId`]s.
-    pub fn from_endpoint_ids(
-        ids: impl IntoIterator<Item = EndpointId>,
-    ) -> Result<Self, StoreMeshError> {
+    pub fn from_endpoint_ids(ids: impl IntoIterator<Item = EndpointId>) -> Result<Self, StoreMeshError> {
         let mut allowed = BTreeSet::new();
         for id in ids {
             allowed.insert(id);
@@ -539,12 +536,14 @@ impl StoreMeshPeerPolicy {
         Self::from_fleet_json_with_selector(raw_json, FleetEndpointSelector::All)
     }
 
-    /// Parse `/etc/kiln/iroh-fleet.json` admitting only `kiln_endpoint_id` (or `endpoint_id` fallback).
+    /// Parse `/etc/kiln/iroh-fleet.json` admitting only `kiln_endpoint_id` (or `endpoint_id`
+    /// fallback).
     pub fn from_fleet_json_for_kiln(raw_json: &str) -> Result<Self, StoreMeshError> {
         Self::from_fleet_json_with_selector(raw_json, FleetEndpointSelector::Kiln)
     }
 
-    /// Parse `/etc/kiln/iroh-fleet.json` admitting only `mantle_endpoint_id` (or `endpoint_id` fallback).
+    /// Parse `/etc/kiln/iroh-fleet.json` admitting only `mantle_endpoint_id` (or `endpoint_id`
+    /// fallback).
     pub fn from_fleet_json_for_mantle(raw_json: &str) -> Result<Self, StoreMeshError> {
         Self::from_fleet_json_with_selector(raw_json, FleetEndpointSelector::Mantle)
     }
@@ -558,10 +557,9 @@ impl StoreMeshPeerPolicy {
         raw_json: &str,
         selector: FleetEndpointSelector,
     ) -> Result<Self, StoreMeshError> {
-        let config: IrohFleetConfig =
-            serde_json::from_str(raw_json).map_err(|err| StoreMeshError::Json {
-                detail: err.to_string(),
-            })?;
+        let config: IrohFleetConfig = serde_json::from_str(raw_json).map_err(|err| StoreMeshError::Json {
+            detail: err.to_string(),
+        })?;
         if let Some(schema) = &config.schema
             && (schema.is_empty() || !schema.bytes().all(|b| b.is_ascii_graphic()))
         {
@@ -573,9 +571,7 @@ impl StoreMeshPeerPolicy {
         let mut allowed = BTreeSet::new();
         for record in &config.peers {
             if let Some(host) = &record.host
-                && (host.is_empty()
-                    || host.len() > 128
-                    || !host.bytes().all(|b| b.is_ascii_graphic()))
+                && (host.is_empty() || host.len() > 128 || !host.bytes().all(|b| b.is_ascii_graphic()))
             {
                 return Err(StoreMeshError::InvalidFleetConfig {
                     detail: format!("invalid host token '{host}'"),
@@ -651,10 +647,7 @@ impl StoreMeshPeerPolicy {
     }
 
     /// Load and validate a peer allowlist from `path` with an explicit [`FleetEndpointSelector`].
-    pub fn load_from_path_with_selector(
-        path: &Path,
-        selector: FleetEndpointSelector,
-    ) -> Result<Self, StoreMeshError> {
+    pub fn load_from_path_with_selector(path: &Path, selector: FleetEndpointSelector) -> Result<Self, StoreMeshError> {
         let raw = std::fs::read_to_string(path).map_err(|err| StoreMeshError::Io {
             detail: err.to_string(),
         })?;
@@ -695,10 +688,7 @@ impl StoreMeshPeerPolicy {
     }
 }
 
-fn insert_allowed_peer(
-    allowed: &mut BTreeSet<EndpointId>,
-    id: EndpointId,
-) -> Result<(), StoreMeshError> {
+fn insert_allowed_peer(allowed: &mut BTreeSet<EndpointId>, id: EndpointId) -> Result<(), StoreMeshError> {
     allowed.insert(id);
     if allowed.len() > MAX_ALLOWED_PEERS {
         return Err(StoreMeshError::TooManyAllowedPeers {
@@ -726,7 +716,7 @@ pub struct StoreHaveAnnouncement {
     pub peer_id: String,
     pub artifact_kind: StoreArtifactKind,
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
     pub announced_ms: u64,
 }
@@ -737,7 +727,7 @@ impl StoreHaveAnnouncement {
         peer_id: EndpointId,
         artifact_kind: StoreArtifactKind,
         store_path: String,
-        blake3_hex: String,
+        blake3_hex: Blake3Hex,
         size_bytes: u64,
         announced_ms: u64,
     ) -> Result<Self, StoreMeshError> {
@@ -802,10 +792,9 @@ impl StoreHaveAnnouncement {
                 max: STORE_HAVE_MAX_GOSSIP_BYTES,
             });
         }
-        let announcement: Self =
-            serde_json::from_slice(bytes).map_err(|err| StoreMeshError::Json {
-                detail: err.to_string(),
-            })?;
+        let announcement: Self = serde_json::from_slice(bytes).map_err(|err| StoreMeshError::Json {
+            detail: err.to_string(),
+        })?;
         let _peer = announcement.validate()?;
         Ok(announcement)
     }
@@ -815,7 +804,7 @@ impl StoreHaveAnnouncement {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct StoreArtifactKey {
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
 }
 
 /// Indexed peer-holder record for one `(store_path, blake3_hex)` artifact.
@@ -823,7 +812,7 @@ pub struct StoreArtifactKey {
 pub struct IndexedStoreArtifact {
     pub artifact_kind: StoreArtifactKind,
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
     peers: BTreeMap<EndpointId, u64>,
     last_seen_seq: u64,
@@ -862,7 +851,8 @@ impl Default for BoundedStorePeerIndex {
 }
 
 impl BoundedStorePeerIndex {
-    /// Create a new bounded index using default bounds ([`MAX_INDEX_ARTIFACTS`], [`MAX_PEERS_PER_ARTIFACT`]).
+    /// Create a new bounded index using default bounds ([`MAX_INDEX_ARTIFACTS`],
+    /// [`MAX_PEERS_PER_ARTIFACT`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -874,10 +864,7 @@ impl BoundedStorePeerIndex {
     }
 
     /// Create a bounded index with custom explicit ceilings (`<=` hard crate caps).
-    pub fn with_limits(
-        max_artifacts: usize,
-        max_peers_per_artifact: usize,
-    ) -> Result<Self, StoreMeshError> {
+    pub fn with_limits(max_artifacts: usize, max_peers_per_artifact: usize) -> Result<Self, StoreMeshError> {
         if max_artifacts == 0 || max_artifacts > MAX_INDEX_ARTIFACTS {
             return Err(StoreMeshError::InvalidBounds {
                 detail: format!("max_artifacts must be in 1..={MAX_INDEX_ARTIFACTS}"),
@@ -923,7 +910,7 @@ impl BoundedStorePeerIndex {
             if existing.size_bytes != announcement.size_bytes {
                 return Err(StoreMeshError::MetadataConflict {
                     store_path: announcement.store_path.clone(),
-                    blake3_hex: announcement.blake3_hex.clone(),
+                    blake3_hex: announcement.blake3_hex.as_str().to_owned(),
                     detail: format!(
                         "size_bytes mismatch: existing {}, announced {}",
                         existing.size_bytes, announcement.size_bytes
@@ -933,7 +920,7 @@ impl BoundedStorePeerIndex {
             if existing.artifact_kind != announcement.artifact_kind {
                 return Err(StoreMeshError::MetadataConflict {
                     store_path: announcement.store_path.clone(),
-                    blake3_hex: announcement.blake3_hex.clone(),
+                    blake3_hex: announcement.blake3_hex.as_str().to_owned(),
                     detail: format!(
                         "artifact_kind mismatch: existing {:?}, announced {:?}",
                         existing.artifact_kind, announcement.artifact_kind
@@ -946,35 +933,24 @@ impl BoundedStorePeerIndex {
         let seq = self.next_seq;
 
         if !self.artifacts.contains_key(&key) && self.artifacts.len() >= self.max_artifacts {
-            let oldest_key = self
-                .artifacts
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_seen_seq)
-                .map(|(k, _)| k.clone());
+            let oldest_key = self.artifacts.iter().min_by_key(|(_, entry)| entry.last_seen_seq).map(|(k, _)| k.clone());
             if let Some(evict) = oldest_key {
                 self.artifacts.remove(&evict);
             }
         }
 
-        let entry = self
-            .artifacts
-            .entry(key)
-            .or_insert_with(|| IndexedStoreArtifact {
-                artifact_kind: announcement.artifact_kind,
-                store_path: announcement.store_path.clone(),
-                blake3_hex: announcement.blake3_hex.clone(),
-                size_bytes: announcement.size_bytes,
-                peers: BTreeMap::new(),
-                last_seen_seq: seq,
-            });
+        let entry = self.artifacts.entry(key).or_insert_with(|| IndexedStoreArtifact {
+            artifact_kind: announcement.artifact_kind,
+            store_path: announcement.store_path.clone(),
+            blake3_hex: announcement.blake3_hex.clone(),
+            size_bytes: announcement.size_bytes,
+            peers: BTreeMap::new(),
+            last_seen_seq: seq,
+        });
         entry.last_seen_seq = seq;
 
         if !entry.peers.contains_key(&peer_id) && entry.peers.len() >= self.max_peers_per_artifact {
-            let oldest_peer = entry
-                .peers
-                .iter()
-                .min_by_key(|(_, seen_seq)| **seen_seq)
-                .map(|(p, _)| *p);
+            let oldest_peer = entry.peers.iter().min_by_key(|(_, seen_seq)| **seen_seq).map(|(p, _)| *p);
             if let Some(evict_peer) = oldest_peer {
                 entry.peers.remove(&evict_peer);
             }
@@ -985,23 +961,20 @@ impl BoundedStorePeerIndex {
 
     /// Return all allowlisted peers known to hold the exact `(store_path, blake3_hex)` artifact.
     #[must_use]
-    pub fn peers_for_artifact(&self, store_path: &str, blake3_hex: &str) -> Vec<EndpointId> {
+    pub fn peers_for_artifact(&self, store_path: &str, blake3_hex: &Blake3Hex) -> Vec<EndpointId> {
         let key = StoreArtifactKey {
             store_path: store_path.to_owned(),
-            blake3_hex: blake3_hex.to_owned(),
+            blake3_hex: blake3_hex.clone(),
         };
-        self.artifacts
-            .get(&key)
-            .map(IndexedStoreArtifact::peers)
-            .unwrap_or_default()
+        self.artifacts.get(&key).map(IndexedStoreArtifact::peers).unwrap_or_default()
     }
 
     /// Return all allowlisted peers known to hold any artifact matching `blake3_hex`.
     #[must_use]
-    pub fn peers_for_blake3(&self, blake3_hex: &str) -> Vec<EndpointId> {
+    pub fn peers_for_blake3(&self, blake3_hex: &Blake3Hex) -> Vec<EndpointId> {
         let mut peers = BTreeSet::new();
         for (key, entry) in &self.artifacts {
-            if key.blake3_hex == blake3_hex {
+            if &key.blake3_hex == blake3_hex {
                 for peer in entry.peers.keys() {
                     peers.insert(*peer);
                 }
@@ -1029,9 +1002,12 @@ impl BoundedStorePeerIndex {
         let mut tally: BTreeMap<EndpointId, (usize, u64)> = BTreeMap::new();
         let mut unique_wanted = BTreeSet::new();
         for (store_path, blake3_hex) in wanted {
+            let Ok(blake3_hex) = Blake3Hex::parse(blake3_hex) else {
+                continue;
+            };
             let key = StoreArtifactKey {
                 store_path: store_path.clone(),
-                blake3_hex: blake3_hex.clone(),
+                blake3_hex,
             };
             if !unique_wanted.insert(key.clone()) {
                 continue;
@@ -1046,13 +1022,11 @@ impl BoundedStorePeerIndex {
         }
         let mut ranked: Vec<PeerOverlapRank> = tally
             .into_iter()
-            .map(
-                |(peer_id, (matched_artifacts, matched_bytes))| PeerOverlapRank {
-                    peer_id,
-                    matched_artifacts,
-                    matched_bytes,
-                },
-            )
+            .map(|(peer_id, (matched_artifacts, matched_bytes))| PeerOverlapRank {
+                peer_id,
+                matched_artifacts,
+                matched_bytes,
+            })
             .collect();
         ranked.sort_by(|left, right| {
             right
@@ -1071,7 +1045,7 @@ impl BoundedStorePeerIndex {
 pub struct StoreArtifactDescriptor {
     pub artifact_kind: StoreArtifactKind,
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
 }
 
@@ -1100,17 +1074,14 @@ pub struct StoreBlobTicket {
     pub peer_addr: EndpointAddr,
     pub artifact_kind: StoreArtifactKind,
     pub store_path: String,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub size_bytes: u64,
     pub blob_ticket: String,
 }
 
 impl StoreBlobTicket {
     /// Build a canonical [`StoreHaveAnnouncement`] for this published artifact.
-    pub fn to_announcement(
-        &self,
-        announced_ms: u64,
-    ) -> Result<StoreHaveAnnouncement, StoreMeshError> {
+    pub fn to_announcement(&self, announced_ms: u64) -> Result<StoreHaveAnnouncement, StoreMeshError> {
         StoreHaveAnnouncement::new(
             self.peer_addr.id,
             self.artifact_kind,
@@ -1198,43 +1169,31 @@ impl StoreMeshConfig {
                 detail: "max_concurrent_lookup_streams must be in 1..=1024".to_owned(),
             });
         }
-        if self.max_concurrent_blob_connections == 0 || self.max_concurrent_blob_connections > 1024
-        {
+        if self.max_concurrent_blob_connections == 0 || self.max_concurrent_blob_connections > 1024 {
             return Err(StoreMeshError::InvalidBounds {
                 detail: "max_concurrent_blob_connections must be in 1..=1024".to_owned(),
             });
         }
-        if self.max_local_published_artifacts == 0
-            || self.max_local_published_artifacts > MAX_LOCAL_PUBLISHED_ARTIFACTS
+        if self.max_local_published_artifacts == 0 || self.max_local_published_artifacts > MAX_LOCAL_PUBLISHED_ARTIFACTS
         {
             return Err(StoreMeshError::InvalidBounds {
-                detail: format!(
-                    "max_local_published_artifacts must be in 1..={MAX_LOCAL_PUBLISHED_ARTIFACTS}"
-                ),
+                detail: format!("max_local_published_artifacts must be in 1..={MAX_LOCAL_PUBLISHED_ARTIFACTS}"),
             });
         }
-        if self.max_local_published_bytes == 0
-            || self.max_local_published_bytes > MAX_LOCAL_PUBLISHED_BYTES
-        {
+        if self.max_local_published_bytes == 0 || self.max_local_published_bytes > MAX_LOCAL_PUBLISHED_BYTES {
             return Err(StoreMeshError::InvalidBounds {
-                detail: format!(
-                    "max_local_published_bytes must be in 1..={MAX_LOCAL_PUBLISHED_BYTES}"
-                ),
+                detail: format!("max_local_published_bytes must be in 1..={MAX_LOCAL_PUBLISHED_BYTES}"),
             });
         }
-        if self.gossip_expiry_horizon.is_zero()
-            || self.gossip_expiry_horizon > Duration::from_secs(86_400)
-        {
+        if self.gossip_expiry_horizon.is_zero() || self.gossip_expiry_horizon > Duration::from_secs(86_400) {
             return Err(StoreMeshError::InvalidBounds {
                 detail: "gossip_expiry_horizon must be in 1ms..=86400s".to_owned(),
             });
         }
-        if self.gossip_expiry_check_interval.is_zero()
-            || self.gossip_expiry_check_interval > self.gossip_expiry_horizon
+        if self.gossip_expiry_check_interval.is_zero() || self.gossip_expiry_check_interval > self.gossip_expiry_horizon
         {
             return Err(StoreMeshError::InvalidBounds {
-                detail: "gossip_expiry_check_interval must be in 1ms..=gossip_expiry_horizon"
-                    .to_owned(),
+                detail: "gossip_expiry_check_interval must be in 1ms..=gossip_expiry_horizon".to_owned(),
             });
         }
         Ok(())
@@ -1255,34 +1214,21 @@ impl ProtocolHandler for AllowlistedBlobsProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
         if !self.policy.is_allowed(&remote_id) {
-            conn.close(
-                VarInt::from_u32(STORE_MESH_DENIED_CODE),
-                STORE_MESH_DENIED_REASON,
-            );
+            conn.close(VarInt::from_u32(STORE_MESH_DENIED_CODE), STORE_MESH_DENIED_REASON);
             return Ok(());
         }
         let Ok(_permit) = self.concurrency.clone().try_acquire_owned() else {
-            conn.close(
-                VarInt::from_u32(STORE_MESH_BUSY_CODE),
-                STORE_MESH_BUSY_REASON,
-            );
+            conn.close(VarInt::from_u32(STORE_MESH_BUSY_CODE), STORE_MESH_BUSY_REASON);
             return Ok(());
         };
         if timeout(
             self.transfer_timeout,
-            iroh_blobs::provider::handle_connection(
-                conn.clone(),
-                self.store.clone(),
-                EventSender::DEFAULT,
-            ),
+            iroh_blobs::provider::handle_connection(conn.clone(), self.store.clone(), EventSender::DEFAULT),
         )
         .await
         .is_err()
         {
-            conn.close(
-                VarInt::from_u32(STORE_MESH_TIMEOUT_CODE),
-                STORE_MESH_TIMEOUT_REASON,
-            );
+            conn.close(VarInt::from_u32(STORE_MESH_TIMEOUT_CODE), STORE_MESH_TIMEOUT_REASON);
         }
         Ok(())
     }
@@ -1303,10 +1249,7 @@ impl ProtocolHandler for AllowlistedGossipProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let remote_id = conn.remote_id();
         if !self.policy.is_allowed(&remote_id) {
-            conn.close(
-                VarInt::from_u32(STORE_MESH_DENIED_CODE),
-                STORE_MESH_DENIED_REASON,
-            );
+            conn.close(VarInt::from_u32(STORE_MESH_DENIED_CODE), STORE_MESH_DENIED_REASON);
             return Ok(());
         }
         self.gossip.accept(conn).await
@@ -1330,9 +1273,9 @@ pub(crate) struct LocalStoreCatalog {
     total_bytes: usize,
     access_seq: u64,
     by_store_path: BTreeMap<String, PublishedCatalogEntry>,
-    by_blake3: BTreeMap<String, StoreArtifactDescriptor>,
-    hash_ref_counts: BTreeMap<String, usize>,
-    pinned_tags: BTreeMap<String, TempTag>,
+    by_blake3: BTreeMap<Blake3Hex, StoreArtifactDescriptor>,
+    hash_ref_counts: BTreeMap<Blake3Hex, usize>,
+    pinned_tags: BTreeMap<Blake3Hex, TempTag>,
 }
 
 impl LocalStoreCatalog {
@@ -1352,16 +1295,10 @@ impl LocalStoreCatalog {
     /// Insert or replace `descriptor` with its pinned `TempTag`, evicting LRU entries
     /// as needed so count and aggregate bytes remain strictly bounded and unreferenced
     /// `TempTag`s are dropped cleanly.
-    fn insert_or_replace(
-        &mut self,
-        descriptor: StoreArtifactDescriptor,
-        tag: TempTag,
-    ) -> Result<(), StoreMeshError> {
-        let new_bytes = usize::try_from(descriptor.size_bytes).map_err(|_| {
-            StoreMeshError::PayloadTooLarge {
-                actual: descriptor.size_bytes,
-                max: self.max_bytes,
-            }
+    fn insert_or_replace(&mut self, descriptor: StoreArtifactDescriptor, tag: TempTag) -> Result<(), StoreMeshError> {
+        let new_bytes = usize::try_from(descriptor.size_bytes).map_err(|_| StoreMeshError::PayloadTooLarge {
+            actual: descriptor.size_bytes,
+            max: self.max_bytes,
         })?;
         if new_bytes > self.max_bytes {
             return Err(StoreMeshError::PayloadTooLarge {
@@ -1379,11 +1316,8 @@ impl LocalStoreCatalog {
         while self.by_store_path.len() >= self.max_artifacts
             || self.total_bytes.saturating_add(new_bytes) > self.max_bytes
         {
-            let Some(oldest_path) = self
-                .by_store_path
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used_seq)
-                .map(|(path, _)| path.clone())
+            let Some(oldest_path) =
+                self.by_store_path.iter().min_by_key(|(_, entry)| entry.last_used_seq).map(|(path, _)| path.clone())
             else {
                 break;
             };
@@ -1399,13 +1333,10 @@ impl LocalStoreCatalog {
         *self.hash_ref_counts.entry(hash.clone()).or_insert(0) += 1;
         self.by_blake3.insert(hash.clone(), descriptor.clone());
         self.pinned_tags.entry(hash).or_insert(tag);
-        self.by_store_path.insert(
-            descriptor.store_path.clone(),
-            PublishedCatalogEntry {
-                descriptor,
-                last_used_seq: seq,
-            },
-        );
+        self.by_store_path.insert(descriptor.store_path.clone(), PublishedCatalogEntry {
+            descriptor,
+            last_used_seq: seq,
+        });
         Ok(())
     }
 
@@ -1425,17 +1356,11 @@ impl LocalStoreCatalog {
             self.pinned_tags.remove(&old.blake3_hex);
         } else {
             // Re-point `by_blake3` to a surviving store_path sharing this hash if needed.
-            if self
-                .by_blake3
-                .get(&old.blake3_hex)
-                .is_some_and(|d| d.store_path == old.store_path)
-                && let Some(other) = self
-                    .by_store_path
-                    .values()
-                    .find(|entry| entry.descriptor.blake3_hex == old.blake3_hex)
+            if self.by_blake3.get(&old.blake3_hex).is_some_and(|d| d.store_path == old.store_path)
+                && let Some(other) =
+                    self.by_store_path.values().find(|entry| entry.descriptor.blake3_hex == old.blake3_hex)
             {
-                self.by_blake3
-                    .insert(old.blake3_hex.clone(), other.descriptor.clone());
+                self.by_blake3.insert(old.blake3_hex.clone(), other.descriptor.clone());
             }
         }
     }
@@ -1446,8 +1371,8 @@ impl LocalStoreCatalog {
         // Reserve overhead for `{"kind":"artifacts","items":[]}` + commas.
         let mut estimated_bytes: usize = 64;
         for entry in self.by_store_path.values().take(bounded_limit) {
-            let item_len = serde_json::to_vec(&entry.descriptor)
-                .map_or(usize::MAX, |encoded| encoded.len().saturating_add(1));
+            let item_len =
+                serde_json::to_vec(&entry.descriptor).map_or(usize::MAX, |encoded| encoded.len().saturating_add(1));
             if estimated_bytes.saturating_add(item_len) > MAX_STORE_LOOKUP_FRAME_BYTES {
                 break;
             }
@@ -1489,11 +1414,11 @@ impl StoreLookupProtocolHandler {
                 }
             }
             StoreLookupRequest::ByBlake3 { blake3_hex } => {
-                if !is_canonical_blake3_hex(&blake3_hex) {
+                let Ok(blake3_hex) = Blake3Hex::parse(&blake3_hex) else {
                     return StoreLookupResponse::Denied {
                         reason: "invalid_blake3_hex".to_owned(),
                     };
-                }
+                };
                 match guard.by_blake3.get(&blake3_hex) {
                     Some(descriptor) => StoreLookupResponse::Found {
                         descriptor: descriptor.clone(),
@@ -1580,10 +1505,7 @@ impl fmt::Debug for StoreMeshNode {
 
 impl StoreMeshNode {
     /// Bind a new [`StoreMeshNode`] with a fresh Ed25519 keypair.
-    pub async fn bind(
-        config: StoreMeshConfig,
-        policy: StoreMeshPeerPolicy,
-    ) -> Result<Self, StoreMeshError> {
+    pub async fn bind(config: StoreMeshConfig, policy: StoreMeshPeerPolicy) -> Result<Self, StoreMeshError> {
         let secret_key = SecretKey::generate();
         Self::bind_with_secret_key(secret_key, config, policy).await
     }
@@ -1609,19 +1531,14 @@ impl StoreMeshNode {
 
         if config.bind_loopback_only {
             let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-            builder = builder
-                .bind_addr(loopback_v4)
-                .map_err(|err| StoreMeshError::Transport {
-                    detail: format!("bind_addr failed: {err}"),
-                })?;
+            builder = builder.bind_addr(loopback_v4).map_err(|err| StoreMeshError::Transport {
+                detail: format!("bind_addr failed: {err}"),
+            })?;
         }
 
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|err| StoreMeshError::Transport {
-                detail: format!("endpoint bind failed: {err}"),
-            })?;
+        let endpoint = builder.bind().await.map_err(|err| StoreMeshError::Transport {
+            detail: format!("endpoint bind failed: {err}"),
+        })?;
 
         wait_for_endpoint_addrs(&endpoint).await?;
 
@@ -1657,15 +1574,12 @@ impl StoreMeshNode {
             .accept(iroh_gossip::ALPN, gossip_handler)
             .spawn();
 
-        let topic = timeout(
-            config.rpc_timeout,
-            gossip.subscribe(config.gossip_topic_id, Vec::new()),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)?
-        .map_err(|err| StoreMeshError::Transport {
-            detail: format!("gossip subscribe failed: {err}"),
-        })?;
+        let topic = timeout(config.rpc_timeout, gossip.subscribe(config.gossip_topic_id, Vec::new()))
+            .await
+            .map_err(|_| StoreMeshError::Deadline)?
+            .map_err(|err| StoreMeshError::Transport {
+                detail: format!("gossip subscribe failed: {err}"),
+            })?;
         let kv_config = KvConfig {
             anti_entropy_interval: Duration::from_secs(5),
             fast_anti_entropy_interval: Duration::from_millis(250),
@@ -1724,10 +1638,7 @@ impl StoreMeshNode {
 
     /// Join allowlisted bootstrap peers on the `iroh-gossip` store-have topic so
     /// Ed25519-signed [`StoreHaveAnnouncement`] records replicate automatically.
-    pub async fn join_gossip(
-        &self,
-        bootstrap_peers: &[EndpointAddr],
-    ) -> Result<(), StoreMeshError> {
+    pub async fn join_gossip(&self, bootstrap_peers: &[EndpointAddr]) -> Result<(), StoreMeshError> {
         let mut bootstrap_ids = Vec::with_capacity(bootstrap_peers.len());
         for addr in bootstrap_peers {
             self.register_peer_addr(addr)?;
@@ -1748,10 +1659,7 @@ impl StoreMeshNode {
     /// (`iroh-smol-kv`) and record it in the local peer index when allowlisted.
     ///
     /// Fails closed if `announcement.peer_id` does not match this node's [`EndpointId`].
-    pub async fn broadcast_have(
-        &self,
-        announcement: &StoreHaveAnnouncement,
-    ) -> Result<(), StoreMeshError> {
+    pub async fn broadcast_have(&self, announcement: &StoreHaveAnnouncement) -> Result<(), StoreMeshError> {
         let local_id = self.endpoint.id().to_string();
         if announcement.peer_id != local_id {
             return Err(StoreMeshError::PeerIdentityMismatch {
@@ -1765,15 +1673,12 @@ impl StoreMeshNode {
         }
         let path_hash = blake3_hash_hex(announcement.store_path.as_bytes());
         let kv_key = format!("have/{}/{path_hash}", announcement.blake3_hex);
-        timeout(
-            self.config.rpc_timeout,
-            self.write_scope.put(kv_key, payload),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)?
-        .map_err(|err| StoreMeshError::Transport {
-            detail: format!("gossip kv put failed: {err}"),
-        })?;
+        timeout(self.config.rpc_timeout, self.write_scope.put(kv_key, payload))
+            .await
+            .map_err(|_| StoreMeshError::Deadline)?
+            .map_err(|err| StoreMeshError::Transport {
+                detail: format!("gossip kv put failed: {err}"),
+            })?;
         Ok(())
     }
 
@@ -1786,12 +1691,9 @@ impl StoreMeshNode {
             .map_err(|err| StoreMeshError::Transport {
                 detail: format!("gossip kv iter failed: {err}"),
             })?;
-        let mut guard = self
-            .peer_index
-            .write()
-            .map_err(|_| StoreMeshError::ProtocolError {
-                detail: "peer_index lock poisoned".to_owned(),
-            })?;
+        let mut guard = self.peer_index.write().map_err(|_| StoreMeshError::ProtocolError {
+            detail: "peer_index lock poisoned".to_owned(),
+        })?;
         for (signed_peer_id, _key_bytes, val_bytes) in raw_entries {
             if !self.policy.is_allowed(&signed_peer_id) {
                 continue;
@@ -1812,12 +1714,9 @@ impl StoreMeshNode {
 
     /// Snapshot the current [`BoundedStorePeerIndex`].
     pub fn peer_index_snapshot(&self) -> Result<BoundedStorePeerIndex, StoreMeshError> {
-        self.peer_index
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_| StoreMeshError::ProtocolError {
-                detail: "peer_index lock poisoned".to_owned(),
-            })
+        self.peer_index.read().map(|guard| guard.clone()).map_err(|_| StoreMeshError::ProtocolError {
+            detail: "peer_index lock poisoned".to_owned(),
+        })
     }
 
     /// Publish bytes for a validated Nix store path into the local Bao-verified `iroh-blobs`
@@ -1828,8 +1727,7 @@ impl StoreMeshNode {
         store_path: impl Into<String>,
         bytes: Vec<u8>,
     ) -> Result<StoreBlobTicket, StoreMeshError> {
-        self.publish_bytes_at(kind, store_path, bytes, self.config.clock.now_ms())
-            .await
+        self.publish_bytes_at(kind, store_path, bytes, self.config.clock.now_ms()).await
     }
 
     /// Publish bytes for a validated Nix store path with an explicit `announced_ms` timestamp.
@@ -1851,20 +1749,14 @@ impl StoreMeshNode {
         }
         let size_bytes = bytes.len() as u64;
         let expected_hash = Hash::new(&bytes);
-        let blake3_hex = expected_hash.to_hex();
+        let blake3_hex = Blake3Hex::from_bytes(expected_hash.as_bytes());
 
-        let tag = self
-            .store
-            .blobs()
-            .add_bytes(bytes)
-            .temp_tag()
-            .await
-            .map_err(|err| StoreMeshError::Transport {
-                detail: format!("iroh-blobs import failed: {err}"),
-            })?;
+        let tag = self.store.blobs().add_bytes(bytes).temp_tag().await.map_err(|err| StoreMeshError::Transport {
+            detail: format!("iroh-blobs import failed: {err}"),
+        })?;
         if tag.hash() != expected_hash {
             return Err(StoreMeshError::HashMismatch {
-                expected: blake3_hex,
+                expected: blake3_hex.into_string(),
                 actual: tag.hash().to_hex(),
             });
         }
@@ -1876,12 +1768,9 @@ impl StoreMeshNode {
             size_bytes,
         };
         {
-            let mut guard = self
-                .catalog
-                .write()
-                .map_err(|_| StoreMeshError::ProtocolError {
-                    detail: "catalog lock poisoned".to_owned(),
-                })?;
+            let mut guard = self.catalog.write().map_err(|_| StoreMeshError::ProtocolError {
+                detail: "catalog lock poisoned".to_owned(),
+            })?;
             guard.insert_or_replace(descriptor, tag)?;
         }
 
@@ -1916,15 +1805,12 @@ impl StoreMeshNode {
         self.policy.check_allowed(&peer_addr.id)?;
         self.address_lookup.add_endpoint_info(peer_addr.clone());
 
-        let conn = timeout(
-            self.config.rpc_timeout,
-            self.endpoint.connect(peer_addr.clone(), STORE_LOOKUP_ALPN),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)?
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
+        let conn = timeout(self.config.rpc_timeout, self.endpoint.connect(peer_addr.clone(), STORE_LOOKUP_ALPN))
+            .await
+            .map_err(|_| StoreMeshError::Deadline)?
+            .map_err(|err| StoreMeshError::Transport {
+                detail: err.to_string(),
+            })?;
 
         let remote_id = conn.remote_id();
         self.policy.check_allowed(&remote_id)?;
@@ -1935,12 +1821,9 @@ impl StoreMeshNode {
         }
 
         let response = timeout(self.config.rpc_timeout, async {
-            let (mut send, mut recv) =
-                conn.open_bi()
-                    .await
-                    .map_err(|err| StoreMeshError::Transport {
-                        detail: err.to_string(),
-                    })?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|err| StoreMeshError::Transport {
+                detail: err.to_string(),
+            })?;
             let request = StoreLookupRequest::ByStorePath {
                 store_path: store_path.to_owned(),
             };
@@ -2003,15 +1886,12 @@ impl StoreMeshNode {
         self.policy.check_allowed(&peer_addr.id)?;
         self.address_lookup.add_endpoint_info(peer_addr.clone());
 
-        let conn = timeout(
-            self.config.rpc_timeout,
-            self.endpoint.connect(peer_addr.clone(), STORE_BLOBS_ALPN),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)?
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
+        let conn = timeout(self.config.rpc_timeout, self.endpoint.connect(peer_addr.clone(), STORE_BLOBS_ALPN))
+            .await
+            .map_err(|_| StoreMeshError::Deadline)?
+            .map_err(|err| StoreMeshError::Transport {
+                detail: err.to_string(),
+            })?;
 
         let remote_id = conn.remote_id();
         self.policy.check_allowed(&remote_id)?;
@@ -2021,12 +1901,9 @@ impl StoreMeshNode {
             });
         }
 
-        let bytes = timeout(
-            self.config.rpc_timeout,
-            fetch_bao_verified_blob(conn, expected_hash, max_bytes),
-        )
-        .await
-        .map_err(|_| StoreMeshError::Deadline)??;
+        let bytes = timeout(self.config.rpc_timeout, fetch_bao_verified_blob(conn, expected_hash, max_bytes))
+            .await
+            .map_err(|_| StoreMeshError::Deadline)??;
 
         let actual_hex = blake3_hash_hex(&bytes);
         if actual_hex != expected_blake3_hex {
@@ -2062,9 +1939,7 @@ impl StoreMeshNode {
                 max: max_bytes,
             });
         }
-        let bytes = self
-            .fetch_verified(peer_addr, &descriptor.blake3_hex, max_bytes)
-            .await?;
+        let bytes = self.fetch_verified(peer_addr, &descriptor.blake3_hex, max_bytes).await?;
         if bytes.len() as u64 != descriptor.size_bytes {
             return Err(StoreMeshError::ProtocolError {
                 detail: format!(
@@ -2081,12 +1956,9 @@ impl StoreMeshNode {
     pub async fn shutdown(self) -> Result<(), StoreMeshError> {
         let _ = self.kv.shutdown().await;
         let _ = self.store.shutdown().await;
-        self.router
-            .shutdown()
-            .await
-            .map_err(|err| StoreMeshError::Transport {
-                detail: err.to_string(),
-            })
+        self.router.shutdown().await.map_err(|err| StoreMeshError::Transport {
+            detail: err.to_string(),
+        })
     }
 }
 
@@ -2097,19 +1969,13 @@ pub(crate) async fn fetch_bao_verified_blob(
 ) -> Result<Vec<u8>, StoreMeshError> {
     let request = GetRequest::blob(expected_hash);
     let initial = fsm::start(conn, request, Default::default());
-    let connected = initial
-        .next()
-        .await
-        .map_err(|err| StoreMeshError::Transport {
-            detail: err.to_string(),
-        })?;
+    let connected = initial.next().await.map_err(|err| StoreMeshError::Transport {
+        detail: err.to_string(),
+    })?;
     let fsm::ConnectedNext::StartRoot(start) =
-        connected
-            .next()
-            .await
-            .map_err(|err| StoreMeshError::BaoVerificationFailed {
-                detail: err.to_string(),
-            })?
+        connected.next().await.map_err(|err| StoreMeshError::BaoVerificationFailed {
+            detail: err.to_string(),
+        })?
     else {
         return Err(StoreMeshError::ProtocolError {
             detail: "expected StartRoot state in iroh-blobs FSM".to_owned(),
@@ -2117,13 +1983,9 @@ pub(crate) async fn fetch_bao_verified_blob(
     };
 
     let header = start.next();
-    let (mut curr, announced_size) =
-        header
-            .next()
-            .await
-            .map_err(|err| StoreMeshError::BaoVerificationFailed {
-                detail: err.to_string(),
-            })?;
+    let (mut curr, announced_size) = header.next().await.map_err(|err| StoreMeshError::BaoVerificationFailed {
+        detail: err.to_string(),
+    })?;
 
     if announced_size > max_bytes as u64 {
         return Err(StoreMeshError::PayloadTooLarge {
@@ -2133,10 +1995,7 @@ pub(crate) async fn fetch_bao_verified_blob(
     }
 
     // Never allocate eagerly from an unverified wire size header; cap initial capacity at 64 KiB.
-    let initial_cap = usize::try_from(announced_size)
-        .unwrap_or(0)
-        .min(max_bytes)
-        .min(INITIAL_STREAM_BUF_CAPACITY);
+    let initial_cap = usize::try_from(announced_size).unwrap_or(0).min(max_bytes).min(INITIAL_STREAM_BUF_CAPACITY);
     let mut output = Vec::with_capacity(initial_cap);
     let end = loop {
         match curr.next().await {
@@ -2145,11 +2004,9 @@ pub(crate) async fn fetch_bao_verified_blob(
                     detail: err.to_string(),
                 })?;
                 if let BaoContentItem::Leaf(leaf) = item {
-                    let expected_offset = u64::try_from(output.len()).map_err(|_| {
-                        StoreMeshError::PayloadTooLarge {
-                            actual: u64::MAX,
-                            max: max_bytes,
-                        }
+                    let expected_offset = u64::try_from(output.len()).map_err(|_| StoreMeshError::PayloadTooLarge {
+                        actual: u64::MAX,
+                        max: max_bytes,
                     })?;
                     if leaf.offset != expected_offset {
                         return Err(StoreMeshError::BaoVerificationFailed {
@@ -2159,12 +2016,11 @@ pub(crate) async fn fetch_bao_verified_blob(
                             ),
                         });
                     }
-                    let next_len = output.len().checked_add(leaf.data.len()).ok_or(
-                        StoreMeshError::PayloadTooLarge {
+                    let next_len =
+                        output.len().checked_add(leaf.data.len()).ok_or(StoreMeshError::PayloadTooLarge {
                             actual: u64::MAX,
                             max: max_bytes,
-                        },
-                    )?;
+                        })?;
                     if next_len > max_bytes {
                         return Err(StoreMeshError::PayloadTooLarge {
                             actual: next_len as u64,
@@ -2184,12 +2040,9 @@ pub(crate) async fn fetch_bao_verified_blob(
             detail: "expected Closing state after single blob transfer".to_owned(),
         });
     };
-    let _stats = closing
-        .next()
-        .await
-        .map_err(|err| StoreMeshError::BaoVerificationFailed {
-            detail: err.to_string(),
-        })?;
+    let _stats = closing.next().await.map_err(|err| StoreMeshError::BaoVerificationFailed {
+        detail: err.to_string(),
+    })?;
 
     Ok(output)
 }
@@ -2261,8 +2114,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_onix_iroh_fleet_v1_schema_and_selectors_fail_closed()
-    -> Result<(), StoreMeshError> {
+    fn parses_real_onix_iroh_fleet_v1_schema_and_selectors_fail_closed() -> Result<(), StoreMeshError> {
         let kiln_a = SecretKey::generate().public();
         let mantle_a = SecretKey::generate().public();
         let kiln_b = SecretKey::generate().public();
@@ -2380,27 +2232,17 @@ mod tests {
 
         // Empty allowlist fails closed.
         let empty_json = r#"{"schema":"onix.iroh-fleet.v1","peers":[],"allowed_peers":[]}"#;
-        assert_eq!(
-            StoreMeshPeerPolicy::from_fleet_json(empty_json),
-            Err(StoreMeshError::EmptyAllowlist)
-        );
+        assert_eq!(StoreMeshPeerPolicy::from_fleet_json(empty_json), Err(StoreMeshError::EmptyAllowlist));
         Ok(())
     }
 
     #[test]
-    fn store_path_validation_overlap_ranking_and_metadata_conflict_rejection()
-    -> Result<(), StoreMeshError> {
+    fn store_path_validation_overlap_ranking_and_metadata_conflict_rejection() -> Result<(), StoreMeshError> {
         assert!(validate_nix_store_path(&sample_store_path("onix-gen-42")).is_ok());
         assert!(validate_nix_store_path("/etc/passwd").is_err());
         assert!(validate_nix_store_path("/nix/store/short-name").is_err());
-        assert!(
-            validate_nix_store_path("/nix/store/0123456789abcdef0123456789abcdef-../escape")
-                .is_err()
-        );
-        assert!(
-            validate_nix_store_path("/nix/store/0123456789abcdef0123456789abcdef-bad/slash")
-                .is_err()
-        );
+        assert!(validate_nix_store_path("/nix/store/0123456789abcdef0123456789abcdef-../escape").is_err());
+        assert!(validate_nix_store_path("/nix/store/0123456789abcdef0123456789abcdef-bad/slash").is_err());
 
         let peer_a = SecretKey::generate().public();
         let peer_b = SecretKey::generate().public();
@@ -2411,19 +2253,13 @@ mod tests {
         let path1 = sample_store_path("pkg-alpha");
         let path2 = sample_store_path("pkg-beta");
         let path3 = sample_store_path("pkg-gamma");
-        let hash1 = blake3_hash_hex(b"alpha-nar");
-        let hash2 = blake3_hash_hex(b"beta-nar");
-        let hash3 = blake3_hash_hex(b"gamma-nar");
+        let hash1 = Blake3Hex::from_bytes(blake3::hash(b"alpha-nar").as_bytes());
+        let hash2 = Blake3Hex::from_bytes(blake3::hash(b"beta-nar").as_bytes());
+        let hash3 = Blake3Hex::from_bytes(blake3::hash(b"gamma-nar").as_bytes());
 
         // Unallowlisted peer announcement is rejected fail-closed.
-        let rogue_ann = StoreHaveAnnouncement::new(
-            rogue,
-            StoreArtifactKind::StorePath,
-            path1.clone(),
-            hash1.clone(),
-            9,
-            1000,
-        )?;
+        let rogue_ann =
+            StoreHaveAnnouncement::new(rogue, StoreArtifactKind::StorePath, path1.clone(), hash1.clone(), 9, 1000)?;
         assert!(matches!(
             index.record_announcement(&policy, &rogue_ann),
             Err(StoreMeshError::PeerNotAllowlisted { .. })
@@ -2432,24 +2268,11 @@ mod tests {
         // Peer A has path1 + path2; Peer B has only path1.
         index.record_announcement(
             &policy,
-            &StoreHaveAnnouncement::new(
-                peer_a,
-                StoreArtifactKind::StorePath,
-                path1.clone(),
-                hash1.clone(),
-                100,
-                1001,
-            )?,
+            &StoreHaveAnnouncement::new(peer_a, StoreArtifactKind::StorePath, path1.clone(), hash1.clone(), 100, 1001)?,
         )?;
         // Second peer attempting to overwrite size_bytes or artifact_kind fails closed.
-        let conflicting_size = StoreHaveAnnouncement::new(
-            peer_b,
-            StoreArtifactKind::StorePath,
-            path1.clone(),
-            hash1.clone(),
-            999,
-            1002,
-        )?;
+        let conflicting_size =
+            StoreHaveAnnouncement::new(peer_b, StoreArtifactKind::StorePath, path1.clone(), hash1.clone(), 999, 1002)?;
         assert!(matches!(
             index.record_announcement(&policy, &conflicting_size),
             Err(StoreMeshError::MetadataConflict { .. })
@@ -2470,14 +2293,7 @@ mod tests {
         // Consistent metadata from Peer B is admitted.
         index.record_announcement(
             &policy,
-            &StoreHaveAnnouncement::new(
-                peer_b,
-                StoreArtifactKind::StorePath,
-                path1.clone(),
-                hash1.clone(),
-                100,
-                1002,
-            )?,
+            &StoreHaveAnnouncement::new(peer_b, StoreArtifactKind::StorePath, path1.clone(), hash1.clone(), 100, 1002)?,
         )?;
         index.record_announcement(
             &policy,
@@ -2492,8 +2308,8 @@ mod tests {
         )?;
 
         let ranked = index.rank_peers_by_overlap(&[
-            (path1.clone(), hash1.clone()),
-            (path2.clone(), hash2.clone()),
+            (path1.clone(), hash1.as_str().to_owned()),
+            (path2.clone(), hash2.as_str().to_owned()),
         ]);
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked.first().map(|r| r.peer_id), Some(peer_a));
@@ -2533,49 +2349,32 @@ mod tests {
         let p3 = sample_store_path("evictor-entry");
 
         // Single blob exceeding local byte budget fails closed before MemStore import.
-        let too_big = node
-            .publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![0xaa; 65])
-            .await;
-        assert!(matches!(
-            too_big,
-            Err(StoreMeshError::PayloadTooLarge { .. })
-        ));
+        let too_big = node.publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![0xaa; 65]).await;
+        assert!(matches!(too_big, Err(StoreMeshError::PayloadTooLarge { .. })));
 
-        // Publish p1 (v1), then republish p1 (v2): old v1 hash must be removed from pinned_tags & by_blake3.
-        let t1_v1 = node
-            .publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![1u8; 32])
-            .await?;
-        let t1_v2 = node
-            .publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![2u8; 32])
-            .await?;
+        // Publish p1 (v1), then republish p1 (v2): old v1 hash must be removed from pinned_tags &
+        // by_blake3.
+        let t1_v1 = node.publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![1u8; 32]).await?;
+        let t1_v2 = node.publish_bytes(StoreArtifactKind::StorePath, p1.clone(), vec![2u8; 32]).await?;
         assert_ne!(t1_v1.blake3_hex, t1_v2.blake3_hex);
         {
-            let guard = node
-                .catalog
-                .read()
-                .map_err(|_| StoreMeshError::ProtocolError {
-                    detail: "lock poisoned".to_owned(),
-                })?;
+            let guard = node.catalog.read().map_err(|_| StoreMeshError::ProtocolError {
+                detail: "lock poisoned".to_owned(),
+            })?;
             assert!(!guard.pinned_tags.contains_key(&t1_v1.blake3_hex));
             assert!(!guard.by_blake3.contains_key(&t1_v1.blake3_hex));
             assert!(guard.pinned_tags.contains_key(&t1_v2.blake3_hex));
             assert_eq!(guard.total_bytes, 32);
         }
 
-        // Publish p2 (32 bytes -> total 64), then p3 (40 bytes -> must evict oldest entries so total <= 64).
-        let _t2 = node
-            .publish_bytes(StoreArtifactKind::StorePath, p2, vec![3u8; 32])
-            .await?;
-        let t3 = node
-            .publish_bytes(StoreArtifactKind::StorePath, p3, vec![4u8; 40])
-            .await?;
+        // Publish p2 (32 bytes -> total 64), then p3 (40 bytes -> must evict oldest entries so total <=
+        // 64).
+        let _t2 = node.publish_bytes(StoreArtifactKind::StorePath, p2, vec![3u8; 32]).await?;
+        let t3 = node.publish_bytes(StoreArtifactKind::StorePath, p3, vec![4u8; 40]).await?;
         {
-            let guard = node
-                .catalog
-                .read()
-                .map_err(|_| StoreMeshError::ProtocolError {
-                    detail: "lock poisoned".to_owned(),
-                })?;
+            let guard = node.catalog.read().map_err(|_| StoreMeshError::ProtocolError {
+                detail: "lock poisoned".to_owned(),
+            })?;
             assert!(guard.total_bytes <= 64);
             assert!(guard.by_store_path.len() <= 2);
             assert!(guard.pinned_tags.contains_key(&t3.blake3_hex));
@@ -2584,18 +2383,8 @@ mod tests {
 
         // Broadcasting an announcement claiming another peer's ID fails closed.
         let other_peer = SecretKey::generate().public();
-        let spoofed = StoreHaveAnnouncement::new(
-            other_peer,
-            StoreArtifactKind::StorePath,
-            p1,
-            t3.blake3_hex,
-            40,
-            999,
-        )?;
-        assert!(matches!(
-            node.broadcast_have(&spoofed).await,
-            Err(StoreMeshError::PeerIdentityMismatch { .. })
-        ));
+        let spoofed = StoreHaveAnnouncement::new(other_peer, StoreArtifactKind::StorePath, p1, t3.blake3_hex, 40, 999)?;
+        assert!(matches!(node.broadcast_have(&spoofed).await, Err(StoreMeshError::PeerIdentityMismatch { .. })));
 
         node.shutdown().await?;
         Ok(())
@@ -2619,8 +2408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_store_mesh_bao_fetch_gossip_slowloris_and_fail_closed_gates()
-    -> Result<(), StoreMeshError> {
+    async fn loopback_store_mesh_bao_fetch_gossip_slowloris_and_fail_closed_gates() -> Result<(), StoreMeshError> {
         let key_a = SecretKey::generate();
         let key_b = SecretKey::generate();
         let key_c = SecretKey::generate();
@@ -2635,17 +2423,10 @@ mod tests {
         cfg_a.rpc_timeout = Duration::from_secs(2);
         cfg_a.max_concurrent_lookup_streams = 1;
 
-        let node_a =
-            StoreMeshNode::bind_with_secret_key(key_a, cfg_a, fleet_policy.clone()).await?;
-        let node_b = StoreMeshNode::bind_with_secret_key(
-            key_b,
-            StoreMeshConfig::loopback(),
-            fleet_policy.clone(),
-        )
-        .await?;
-        let node_c =
-            StoreMeshNode::bind_with_secret_key(key_c, StoreMeshConfig::loopback(), peer_c_policy)
-                .await?;
+        let node_a = StoreMeshNode::bind_with_secret_key(key_a, cfg_a, fleet_policy.clone()).await?;
+        let node_b =
+            StoreMeshNode::bind_with_secret_key(key_b, StoreMeshConfig::loopback(), fleet_policy.clone()).await?;
+        let node_c = StoreMeshNode::bind_with_secret_key(key_c, StoreMeshConfig::loopback(), peer_c_policy).await?;
 
         // Publish a multi-chunk store artifact (> 16 KiB) plus two distinct store paths
         // sharing identical content (proving KV keys do not collide on identical blake3).
@@ -2654,30 +2435,17 @@ mod tests {
         for idx in 0u32..(48 * 1024) {
             nar_payload.push((idx.wrapping_mul(31) & 0xff) as u8);
         }
-        let nar_ticket = node_a
-            .publish_bytes(
-                StoreArtifactKind::Generation,
-                nar_path.clone(),
-                nar_payload.clone(),
-            )
-            .await?;
+        let nar_ticket =
+            node_a.publish_bytes(StoreArtifactKind::Generation, nar_path.clone(), nar_payload.clone()).await?;
 
         let receipt_path_1 = sample_store_path("gate-receipt-v1");
         let receipt_path_2 = sample_store_path("gate-receipt-v1-alias");
         let receipt_payload = br#"{"schema":"onix.gate-receipt.v1","verdict":"pass"}"#.to_vec();
         let receipt_ticket = node_a
-            .publish_bytes(
-                StoreArtifactKind::GateReceipt,
-                receipt_path_1.clone(),
-                receipt_payload.clone(),
-            )
+            .publish_bytes(StoreArtifactKind::GateReceipt, receipt_path_1.clone(), receipt_payload.clone())
             .await?;
         let receipt_ticket_2 = node_a
-            .publish_bytes(
-                StoreArtifactKind::GateReceipt,
-                receipt_path_2.clone(),
-                receipt_payload.clone(),
-            )
+            .publish_bytes(StoreArtifactKind::GateReceipt, receipt_path_2.clone(), receipt_payload.clone())
             .await?;
         assert_eq!(receipt_ticket.blake3_hex, receipt_ticket_2.blake3_hex);
 
@@ -2687,12 +2455,8 @@ mod tests {
         let mut gossip_discovered_both = false;
         for _ in 0..40 {
             let synced = node_b.sync_gossip_index().await?;
-            let has_1 = synced
-                .peers_for_artifact(&receipt_path_1, &receipt_ticket.blake3_hex)
-                .contains(&id_a);
-            let has_2 = synced
-                .peers_for_artifact(&receipt_path_2, &receipt_ticket_2.blake3_hex)
-                .contains(&id_a);
+            let has_1 = synced.peers_for_artifact(&receipt_path_1, &receipt_ticket.blake3_hex).contains(&id_a);
+            let has_2 = synced.peers_for_artifact(&receipt_path_2, &receipt_ticket_2.blake3_hex).contains(&id_a);
             if has_1 && has_2 {
                 gossip_discovered_both = true;
                 break;
@@ -2702,49 +2466,33 @@ mod tests {
         assert!(gossip_discovered_both);
 
         // Peer B discovers generation via live QUIC lookup & fetches via Bao-verified iroh-blobs.
-        let (fetched_desc, fetched_nar) = node_b
-            .fetch_store_path_verified(&node_a.endpoint_addr(), &nar_path, 128 * 1024)
-            .await?;
+        let (fetched_desc, fetched_nar) =
+            node_b.fetch_store_path_verified(&node_a.endpoint_addr(), &nar_path, 128 * 1024).await?;
         assert_eq!(fetched_desc.artifact_kind, StoreArtifactKind::Generation);
         assert_eq!(fetched_desc.blake3_hex, nar_ticket.blake3_hex);
         assert_eq!(fetched_nar, nar_payload);
 
         // Invalid max_bytes = 0 fails closed BEFORE lookup.
-        let invalid_bound = node_b
-            .fetch_store_path_verified(&node_a.endpoint_addr(), &nar_path, 0)
-            .await;
-        assert!(matches!(
-            invalid_bound,
-            Err(StoreMeshError::InvalidBounds { .. })
-        ));
+        let invalid_bound = node_b.fetch_store_path_verified(&node_a.endpoint_addr(), &nar_path, 0).await;
+        assert!(matches!(invalid_bound, Err(StoreMeshError::InvalidBounds { .. })));
 
-        let fetched_receipt = node_b
-            .fetch_verified(
-                &node_a.endpoint_addr(),
-                &receipt_ticket.blake3_hex,
-                64 * 1024,
-            )
-            .await?;
+        let fetched_receipt =
+            node_b.fetch_verified(&node_a.endpoint_addr(), &receipt_ticket.blake3_hex, 64 * 1024).await?;
         assert_eq!(fetched_receipt, receipt_payload);
 
         // Slowloris regression test: Peer B opens a lookup stream with max_concurrent_lookup_streams = 1,
         // sends a valid request, and stalls without reading the response. Peer A must time out
         // `send.stopped().await` within `rpc_timeout` (2s) and release the semaphore permit so a
         // subsequent lookup succeeds!
-        let slow_conn = node_b
-            .endpoint()
-            .connect(node_a.endpoint_addr(), STORE_LOOKUP_ALPN)
-            .await
-            .map_err(|err| StoreMeshError::Transport {
+        let slow_conn = node_b.endpoint().connect(node_a.endpoint_addr(), STORE_LOOKUP_ALPN).await.map_err(|err| {
+            StoreMeshError::Transport {
+                detail: err.to_string(),
+            }
+        })?;
+        let (mut slow_send, _slow_recv_held_unpolled) =
+            slow_conn.open_bi().await.map_err(|err| StoreMeshError::Transport {
                 detail: err.to_string(),
             })?;
-        let (mut slow_send, _slow_recv_held_unpolled) =
-            slow_conn
-                .open_bi()
-                .await
-                .map_err(|err| StoreMeshError::Transport {
-                    detail: err.to_string(),
-                })?;
         write_store_frame(
             &mut slow_send,
             &StoreLookupRequest::ByStorePath {
@@ -2753,60 +2501,32 @@ mod tests {
             MAX_STORE_LOOKUP_FRAME_BYTES,
         )
         .await?;
-        slow_send
-            .finish()
-            .map_err(|err| StoreMeshError::Transport {
-                detail: err.to_string(),
-            })?;
+        slow_send.finish().map_err(|err| StoreMeshError::Transport {
+            detail: err.to_string(),
+        })?;
         tokio::time::sleep(Duration::from_millis(2300)).await;
-        let recovered = node_b
-            .lookup_store_path(&node_a.endpoint_addr(), &nar_path)
-            .await?;
+        let recovered = node_b.lookup_store_path(&node_a.endpoint_addr(), &nar_path).await?;
         assert!(recovered.is_some());
 
         // Oversized fetch bound fails closed BEFORE buffering full blob.
-        let oversized = node_b
-            .fetch_verified(&node_a.endpoint_addr(), &nar_ticket.blake3_hex, 1024)
-            .await;
-        assert!(matches!(
-            oversized,
-            Err(StoreMeshError::PayloadTooLarge { .. })
-        ));
+        let oversized = node_b.fetch_verified(&node_a.endpoint_addr(), &nar_ticket.blake3_hex, 1024).await;
+        assert!(matches!(oversized, Err(StoreMeshError::PayloadTooLarge { .. })));
 
         // Wrong / nonexistent hash request fails closed.
         let wrong_hash = blake3_hash_hex(b"definitely-not-published");
-        let wrong_res = node_b
-            .fetch_verified(&node_a.endpoint_addr(), &wrong_hash, 64 * 1024)
-            .await;
+        let wrong_res = node_b.fetch_verified(&node_a.endpoint_addr(), &wrong_hash, 64 * 1024).await;
         assert!(wrong_res.is_err());
 
         // Unallowlisted Peer C is rejected fail-closed by Peer A on BOTH blob & lookup ALPNs.
-        let c_blob_res = node_c
-            .fetch_verified(
-                &node_a.endpoint_addr(),
-                &receipt_ticket.blake3_hex,
-                64 * 1024,
-            )
-            .await;
+        let c_blob_res = node_c.fetch_verified(&node_a.endpoint_addr(), &receipt_ticket.blake3_hex, 64 * 1024).await;
         assert!(c_blob_res.is_err());
 
-        let c_lookup_res = node_c
-            .lookup_store_path(&node_a.endpoint_addr(), &nar_path)
-            .await;
+        let c_lookup_res = node_c.lookup_store_path(&node_a.endpoint_addr(), &nar_path).await;
         assert!(c_lookup_res.is_err());
 
         // Peer B refuses to dial unallowlisted Peer C fail-closed before connecting.
-        let b_to_c = node_b
-            .fetch_verified(
-                &node_c.endpoint_addr(),
-                &receipt_ticket.blake3_hex,
-                64 * 1024,
-            )
-            .await;
-        assert!(matches!(
-            b_to_c,
-            Err(StoreMeshError::PeerNotAllowlisted { .. })
-        ));
+        let b_to_c = node_b.fetch_verified(&node_c.endpoint_addr(), &receipt_ticket.blake3_hex, 64 * 1024).await;
+        assert!(matches!(b_to_c, Err(StoreMeshError::PeerNotAllowlisted { .. })));
 
         // Tampered Bao response from a rogue server fails closed on Bao verification.
         let key_rogue = SecretKey::generate();
@@ -2825,22 +2545,13 @@ mod tests {
             })?;
         wait_for_endpoint_addrs(&rogue_ep).await?;
         let rogue_addr = rogue_ep.addr();
-        let rogue_router = Router::builder(rogue_ep)
-            .accept(STORE_BLOBS_ALPN, CorruptBaoServer)
-            .spawn();
+        let rogue_router = Router::builder(rogue_ep).accept(STORE_BLOBS_ALPN, CorruptBaoServer).spawn();
 
-        let client_vs_rogue = StoreMeshNode::bind(
-            StoreMeshConfig::loopback(),
-            StoreMeshPeerPolicy::from_endpoint_ids([id_rogue])?,
-        )
-        .await?;
-        let tampered_res = client_vs_rogue
-            .fetch_verified(&rogue_addr, &receipt_ticket.blake3_hex, 64 * 1024)
-            .await;
-        assert!(matches!(
-            tampered_res,
-            Err(StoreMeshError::BaoVerificationFailed { .. })
-        ));
+        let client_vs_rogue =
+            StoreMeshNode::bind(StoreMeshConfig::loopback(), StoreMeshPeerPolicy::from_endpoint_ids([id_rogue])?)
+                .await?;
+        let tampered_res = client_vs_rogue.fetch_verified(&rogue_addr, &receipt_ticket.blake3_hex, 64 * 1024).await;
+        assert!(matches!(tampered_res, Err(StoreMeshError::BaoVerificationFailed { .. })));
 
         let _ = rogue_router.shutdown().await;
         client_vs_rogue.shutdown().await?;

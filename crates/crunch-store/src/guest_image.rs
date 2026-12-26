@@ -18,6 +18,7 @@ use crunch_attestation_core::chaos_guest_manifest::strip_allowed_store_prefix;
 use crunch_attestation_core::chaos_guest_manifest::validate_mantle_guest_image_manifest;
 use crunch_attestation_core::fleet_seal_gate::ct_eq_32;
 use data_encoding::HEXLOWER;
+use mantle_store_contract::Blake3Hex;
 use serde::Serialize;
 
 use crate::Error;
@@ -41,7 +42,7 @@ const HASH_STREAM_BUFFER_BYTES: usize = 65_536;
 pub struct VerifiedGuestComponentReport {
     pub role: String,
     pub store_path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
 }
 
@@ -214,7 +215,7 @@ fn verify_component_on_disk(
     Ok(VerifiedGuestComponentReport {
         role: role.to_string(),
         store_path: logical_path.to_string(),
-        blake3: HEXLOWER.encode(&observed_blake3),
+        blake3: Blake3Hex::from_bytes(&observed_blake3),
         bytes: observed_bytes,
     })
 }

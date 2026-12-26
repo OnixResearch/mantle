@@ -8,7 +8,7 @@ fn tool(name: &str, version: &str) -> Tool {
         executable: FileInput {
             name: name.into(),
             path: format!("{root}/bin/{name}"),
-            blake3: "a".repeat(64),
+            blake3: Blake3Hex::from_bytes(&[0xaa; 32]),
         },
         version: version.into(),
         closure: vec![root],
@@ -19,7 +19,7 @@ fn file(name: &str) -> FileInput {
     FileInput {
         name: name.into(),
         path: format!("/source/{name}"),
-        blake3: "b".repeat(64),
+        blake3: Blake3Hex::from_bytes(&[0xbb; 32]),
     }
 }
 
@@ -83,7 +83,7 @@ fn stage_merkle_boundaries_track_only_affected_inputs() {
     let baseline = profile();
     let original = identities(baseline.clone()).unwrap().stages;
     let mut changed = baseline.clone();
-    changed.rtl[0].blake3 = "c".repeat(64);
+    changed.rtl[0].blake3 = Blake3Hex::from_bytes(&[0xcc; 32]);
     let rtl = identities(changed).unwrap().stages;
     assert_ne!(original.synthesis, rtl.synthesis);
     assert_ne!(original.place_route, rtl.place_route);
@@ -95,19 +95,19 @@ fn stage_merkle_boundaries_track_only_affected_inputs() {
     assert_ne!(original.place_route, seed.place_route);
     assert_ne!(original.packing, seed.packing);
     changed = baseline.clone();
-    changed.constraints.blake3 = "c".repeat(64);
+    changed.constraints.blake3 = Blake3Hex::from_bytes(&[0xcc; 32]);
     let constraints = identities(changed).unwrap().stages;
     assert_eq!(original.synthesis, constraints.synthesis);
     assert_ne!(original.place_route, constraints.place_route);
     changed = baseline.clone();
-    changed.nextpnr.executable.blake3 = "c".repeat(64);
+    changed.nextpnr.executable.blake3 = Blake3Hex::from_bytes(&[0xcc; 32]);
     assert!(matches!(validate(changed.clone()), Err(AdmissionError::EmbeddedDatabase)));
-    changed.database.nextpnr_binary_blake3 = changed.nextpnr.executable.blake3.clone();
+    changed.database.nextpnr_binary_blake3 = changed.nextpnr.executable.blake3.as_str().into();
     let db = identities(changed).unwrap().stages;
     assert_eq!(original.synthesis, db.synthesis);
     assert_ne!(original.place_route, db.place_route);
     changed = baseline.clone();
-    changed.packer.executable.blake3 = "c".repeat(64);
+    changed.packer.executable.blake3 = Blake3Hex::from_bytes(&[0xcc; 32]);
     let packer = identities(changed).unwrap().stages;
     assert_eq!(original.synthesis, packer.synthesis);
     assert_eq!(original.place_route, packer.place_route);

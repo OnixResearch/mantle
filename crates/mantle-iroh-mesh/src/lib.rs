@@ -159,6 +159,7 @@ const MAX_FLEET_SUMMARY_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Return `true` iff `value` is a canonical 64-character lowercase hexadecimal BLAKE3 digest.
 pub use crunch_remote_core::is_canonical_blake3_hex;
+pub use mantle_store_contract::Blake3Hex;
 
 /// Compute the canonical lowercase 64-hex BLAKE3 digest of `input`.
 #[must_use]

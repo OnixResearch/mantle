@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crunch_store::Blake3Hex;
 use fuse_backend_rs::abi::fuse_abi::Attr;
 use fuse_backend_rs::abi::fuse_abi::CreateIn;
 use fuse_backend_rs::abi::fuse_abi::OpenOptions;
@@ -82,7 +83,7 @@ pub struct VirtualOutputEntry {
     /// POSIX permission bits (write bits are masked: the mount is read-only).
     pub mode: u32,
     /// Lowercase hex BLAKE3 digest of the full file contents.
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     /// Optional Iroh `BlobTicket` from which the verified bytes can be pulled.
     pub blob_ticket: Option<String>,
 }
@@ -105,8 +106,8 @@ pub trait BaoSliceFetcher: Send + Sync {
     fn fetch_verified_file(&self, entry: &VirtualOutputEntry) -> Result<Vec<u8>, RunError>;
 }
 
-fn blake3_hex_of(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+fn blake3_hex_of(bytes: &[u8]) -> Blake3Hex {
+    Blake3Hex::from_bytes(blake3::hash(bytes).as_bytes())
 }
 
 fn verify_entry_bytes(entry: &VirtualOutputEntry, bytes: &[u8]) -> Result<(), RunError> {
@@ -131,7 +132,7 @@ fn verify_entry_bytes(entry: &VirtualOutputEntry, bytes: &[u8]) -> Result<(), Ru
 /// In-memory blob store keyed by BLAKE3 hex; deterministic fetcher for tests and local caches.
 #[derive(Debug, Default)]
 pub struct MemoryBaoFetcher {
-    blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+    blobs: Mutex<BTreeMap<Blake3Hex, Vec<u8>>>,
     fetches: AtomicU64,
 }
 
@@ -146,11 +147,11 @@ impl MemoryBaoFetcher {
     pub fn insert(&self, bytes: Vec<u8>) -> String {
         let hex = blake3_hex_of(&bytes);
         self.insert_unchecked(hex.clone(), bytes);
-        hex
+        hex.into_string()
     }
 
     /// Store `bytes` under an arbitrary key (used to simulate tampered or poisoned blobs).
-    pub fn insert_unchecked(&self, blake3_hex: String, bytes: Vec<u8>) {
+    pub fn insert_unchecked(&self, blake3_hex: Blake3Hex, bytes: Vec<u8>) {
         self.blobs.lock().unwrap_or_else(PoisonError::into_inner).insert(blake3_hex, bytes);
     }
 
@@ -1103,9 +1104,12 @@ mod tests {
         assert!(ZeroMatFuseFs::new(file_as_dir, fetcher.clone()).is_err());
         let dir_as_file = manifest(vec![entry("a/b", b"y", 0o644), entry("a", b"x", 0o644)]);
         assert!(ZeroMatFuseFs::new(dir_as_file, fetcher.clone()).is_err());
-        let mut bad_hash = entry("a", b"x", 0o644);
-        bad_hash.blake3_hex = "ABC".to_string();
-        assert!(ZeroMatFuseFs::new(manifest(vec![bad_hash]), fetcher).is_err());
+        assert!(Blake3Hex::parse("ABC").is_err());
+        let bad_hash_json = serde_json::to_string(&manifest(vec![entry("a", b"x", 0o644)]))
+            .expect("serialize")
+            .replace(blake3_hex_of(b"x").as_str(), "ABC");
+        assert!(serde_json::from_str::<VirtualOutputManifest>(&bad_hash_json).is_err());
+        drop(fetcher);
     }
 
     #[test]

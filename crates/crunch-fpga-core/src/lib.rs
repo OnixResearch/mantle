@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error;
@@ -40,7 +41,7 @@ pub const NON_CLAIMS: &[&str] = &[
 pub struct FileInput {
     pub name: String,
     pub path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

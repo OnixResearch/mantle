@@ -29,7 +29,7 @@ fn deadline_kills_and_reaps_the_owned_libtest_child_group() {
     let tool = Tool {
         root: "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool".into(),
         member: "fixture".into(),
-        blake3: "a".repeat(64),
+        blake3: crunch_test_core::Blake3Hex::from_bytes(&[0xaa; 32]),
     };
     let target = Target {
         schema: crunch_test_core::TARGET_SCHEMA.into(),
@@ -105,7 +105,7 @@ fn sample_tool(root: &str, member: &str, digest_ch: char) -> Tool {
     Tool {
         root: root.into(),
         member: member.into(),
-        blake3: hex_digest(digest_ch),
+        blake3: crunch_test_core::Blake3Hex::parse(&hex_digest(digest_ch)).unwrap(),
     }
 }
 
@@ -520,7 +520,7 @@ fn executable_enforces_declared_roots_symlinks_and_blake3_digest() {
     fs::create_dir_all(outside_root.join("bin")).unwrap();
 
     let payload = b"#!/bin/sh\nexit 0\n";
-    let digest = blake3::hash(payload).to_hex().to_string();
+    let digest = crunch_test_core::Blake3Hex::from_bytes(blake3::hash(payload).as_bytes());
     let real_bin = tool_root.join("bin/real");
     fs::write(&real_bin, payload).unwrap();
 
@@ -559,14 +559,14 @@ fn executable_enforces_declared_roots_symlinks_and_blake3_digest() {
     let wrong_digest_tool = Tool {
         root: tool_root.display().to_string(),
         member: "bin/real".into(),
-        blake3: hex_digest('0'),
+        blake3: crunch_test_core::Blake3Hex::from_bytes(&[0x00; 32]),
     };
     assert_eq!(executable(&target, &wrong_digest_tool).unwrap_err(), "test-tool-digest-mismatch");
 
     let missing_tool = Tool {
         root: tool_root.display().to_string(),
         member: "bin/missing".into(),
-        blake3: hex_digest('0'),
+        blake3: crunch_test_core::Blake3Hex::from_bytes(&[0x00; 32]),
     };
     assert!(executable(&target, &missing_tool).is_err());
 }

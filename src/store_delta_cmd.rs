@@ -610,7 +610,7 @@ pub struct StoreDeltaSyncItemReport {
     pub raw_bytes: u64,
     pub wire_bytes: u64,
     pub framed_wire_bytes: u64,
-    pub blake3: String,
+    pub blake3: crunch_store::Blake3Hex,
     pub output: String,
     pub savings_bps: u16,
     pub fallback_reason: Option<PeerDeltaFallbackReason>,
@@ -3474,7 +3474,7 @@ where
     debug_assert_eq!(outcome.telemetry.target_blake3, entry.target_digest);
     debug_assert_eq!(u64::try_from(outcome.payload.len()).unwrap_or(u64::MAX), outcome.telemetry.target_bytes);
 
-    let blake3_hex = encode_digest_hex(&verified_blake3);
+    let blake3_hex = crunch_store::Blake3Hex::from_bytes(&verified_blake3);
     Ok(StoreDeltaSyncItemReport {
         package: entry.package.clone(),
         object_id: entry.object_id.clone(),
@@ -7333,6 +7333,10 @@ mod tests {
 
     const SAMPLE_CATALOG_SOURCE_REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn test_blake3(raw: &str) -> crunch_store::Blake3Hex {
+        crunch_store::Blake3Hex::parse(raw).expect("valid test blake3 hex")
+    }
+
     fn sample_catalog_entry(
         store_path: &str,
         blake3: &str,
@@ -7340,7 +7344,7 @@ mod tests {
     ) -> crunch_glue::capabilities::CatalogEntry {
         crunch_glue::capabilities::CatalogEntry {
             store_path: store_path.to_string(),
-            blake3: blake3.to_string(),
+            blake3: test_blake3(blake3),
             system,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: None,
@@ -9067,7 +9071,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("lib".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: lib_logical.clone(),
-            blake3: lib_b3.clone(),
+            blake3: test_blake3(&lib_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(lib_sri.clone()),
@@ -9075,7 +9079,7 @@ mod tests {
         });
         packages.insert("app".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: app_logical.clone(),
-            blake3: app_b3.clone(),
+            blake3: test_blake3(&app_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(app_sri.clone()),
@@ -9339,7 +9343,7 @@ mod tests {
         let mut wrong_sri_pkgs = BTreeMap::new();
         wrong_sri_pkgs.insert("pkg".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_logical.clone(),
-            blake3: real_b3,
+            blake3: test_blake3(&real_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(wrong_sri),
@@ -9406,7 +9410,7 @@ mod tests {
         let mut corrupt_pkgs = BTreeMap::new();
         corrupt_pkgs.insert("pkg".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_logical,
-            blake3: corrupt_b3,
+            blake3: test_blake3(&corrupt_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: None,
@@ -9739,7 +9743,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkga_sp.to_absolute_path(),
-            blake3: pkga_b3.clone(),
+            blake3: test_blake3(&pkga_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkga_sri.clone()),
@@ -9747,7 +9751,7 @@ mod tests {
         });
         packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgb_new_sp.to_absolute_path(),
-            blake3: pkgb_new_b3.clone(),
+            blake3: test_blake3(&pkgb_new_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgb_new_sri.clone()),
@@ -9755,7 +9759,7 @@ mod tests {
         });
         packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgc_sp.to_absolute_path(),
-            blake3: pkgc_b3.clone(),
+            blake3: test_blake3(&pkgc_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgc_sri.clone()),
@@ -9998,7 +10002,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("good".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: good_sp.to_absolute_path(),
-            blake3: good_b3.clone(),
+            blake3: test_blake3(&good_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(good_sri),
@@ -10006,7 +10010,7 @@ mod tests {
         });
         packages.insert("wrong_b3".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: bad_b3_sp.to_absolute_path(),
-            blake3: claimed_wrong_b3.clone(),
+            blake3: test_blake3(&claimed_wrong_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(bad_b3_sri),
@@ -10014,7 +10018,7 @@ mod tests {
         });
         packages.insert("wrong_sri".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: bad_sri_sp.to_absolute_path(),
-            blake3: bad_sri_b3.clone(),
+            blake3: test_blake3(&bad_sri_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(claimed_wrong_sri),
@@ -10420,7 +10424,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("pkg-delta".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_delta_v2_sp.to_absolute_path(),
-            blake3: delta_v2_b3.clone(),
+            blake3: test_blake3(&delta_v2_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(delta_v2_sri),
@@ -10428,7 +10432,7 @@ mod tests {
         });
         packages.insert("pkg-full".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_full_sp.to_absolute_path(),
-            blake3: full_b3.clone(),
+            blake3: test_blake3(&full_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(full_sri),
@@ -10436,7 +10440,7 @@ mod tests {
         });
         packages.insert("pkg-same".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_same_sp.to_absolute_path(),
-            blake3: same_b3.clone(),
+            blake3: test_blake3(&same_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(same_sri),
@@ -10743,7 +10747,7 @@ mod tests {
         let mut prec_pkgs = BTreeMap::new();
         prec_pkgs.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkga_v2_sp.to_absolute_path(),
-            blake3: pkga_v2_b3.clone(),
+            blake3: test_blake3(&pkga_v2_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkga_v2_sri),
@@ -10751,7 +10755,7 @@ mod tests {
         });
         prec_pkgs.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgb_v2_sp.to_absolute_path(),
-            blake3: pkgb_v2_b3.clone(),
+            blake3: test_blake3(&pkgb_v2_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgb_v2_sri),
@@ -10842,7 +10846,7 @@ mod tests {
         let mut fallback_pkgs = BTreeMap::new();
         fallback_pkgs.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_corrupt_v2_sp.to_absolute_path(),
-            blake3: corrupt_v2_b3.clone(),
+            blake3: test_blake3(&corrupt_v2_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(corrupt_v2_sri),
@@ -10850,7 +10854,7 @@ mod tests {
         });
         fallback_pkgs.insert("pkgd".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkg_oversize_v2_sp.to_absolute_path(),
-            blake3: oversize_v2_b3.clone(),
+            blake3: test_blake3(&oversize_v2_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(oversize_v2_sri),
@@ -11177,7 +11181,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkga_sp.to_absolute_path(),
-            blake3: pkga_b3.clone(),
+            blake3: test_blake3(&pkga_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkga_sri.clone()),
@@ -11185,7 +11189,7 @@ mod tests {
         });
         packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgb_new_sp.to_absolute_path(),
-            blake3: pkgb_new_b3.clone(),
+            blake3: test_blake3(&pkgb_new_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgb_new_sri.clone()),
@@ -11193,7 +11197,7 @@ mod tests {
         });
         packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgc_sp.to_absolute_path(),
-            blake3: pkgc_b3.clone(),
+            blake3: test_blake3(&pkgc_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgc_sri.clone()),
@@ -11597,7 +11601,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkga_sp.to_absolute_path(),
-            blake3: pkga_b3.clone(),
+            blake3: test_blake3(&pkga_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkga_sri.clone()),
@@ -11605,7 +11609,7 @@ mod tests {
         });
         packages.insert("pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgb_sp.to_absolute_path(),
-            blake3: pkgb_b3.clone(),
+            blake3: test_blake3(&pkgb_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgb_sri.clone()),
@@ -11613,7 +11617,7 @@ mod tests {
         });
         packages.insert("pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgc_sp.to_absolute_path(),
-            blake3: pkgc_b3.clone(),
+            blake3: test_blake3(&pkgc_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgc_sri.clone()),
@@ -12058,7 +12062,7 @@ mod tests {
         let mut packages = BTreeMap::new();
         packages.insert("sf-pkga".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkga_sp.to_absolute_path(),
-            blake3: pkga_b3.clone(),
+            blake3: test_blake3(&pkga_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkga_sri),
@@ -12066,7 +12070,7 @@ mod tests {
         });
         packages.insert("sf-pkgb".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgb_new_sp.to_absolute_path(),
-            blake3: pkgb_new_b3.clone(),
+            blake3: test_blake3(&pkgb_new_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgb_new_sri),
@@ -12074,7 +12078,7 @@ mod tests {
         });
         packages.insert("sf-pkgc".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgc_sp.to_absolute_path(),
-            blake3: pkgc_b3.clone(),
+            blake3: test_blake3(&pkgc_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgc_sri),
@@ -12082,7 +12086,7 @@ mod tests {
         });
         packages.insert("sf-pkgd".to_string(), crunch_glue::capabilities::CatalogEntry {
             store_path: pkgd_new_sp.to_absolute_path(),
-            blake3: pkgd_new_b3.clone(),
+            blake3: test_blake3(&pkgd_new_b3),
             system: CatalogSystem::X86_64Linux,
             source_rev: SAMPLE_CATALOG_SOURCE_REV.to_string(),
             nar_hash: Some(pkgd_new_sri),

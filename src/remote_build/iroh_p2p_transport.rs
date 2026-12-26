@@ -835,6 +835,8 @@ impl P2pPoolGoalExecutor {
                     let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     let blake3_hex =
                         node.publish_cas_blob(bytes).await.map_err(|err| format!("p2p-cas-publish-failed:{err}"))?;
+                    let blake3_hex = mantle_iroh_mesh::Blake3Hex::parse_owned(blake3_hex)
+                        .map_err(|err| format!("p2p-cas-publish-invalid-digest:{err}"))?;
                     refs.push(RemoteBuildBlobRef {
                         name,
                         blake3_hex,
@@ -847,7 +849,8 @@ impl P2pPoolGoalExecutor {
             .map_err(|err| p2p_pool_io_error(&err))?;
 
         let input_digest = compute_action_input_digest(&action_id, &goal.system, &command_args, &published_inputs);
-        let required_input_digests: Vec<String> = published_inputs.iter().map(|blob| blob.blake3_hex.clone()).collect();
+        let required_input_digests: Vec<String> =
+            published_inputs.iter().map(|blob| blob.blake3_hex.as_str().to_owned()).collect();
 
         let effective_requirements = goal.resource_requirements.clone().unwrap_or_else(|| RemoteResourceRequirements {
             quantities: RemoteResourceVector {
@@ -1645,7 +1648,7 @@ mod tests {
         let src_hex = node_a.publish_cas_blob(src_bytes.clone()).await.expect("publish input");
         let input_ref = RemoteBuildBlobRef {
             name: "input.rs".to_owned(),
-            blake3_hex: src_hex.clone(),
+            blake3_hex: mantle_iroh_mesh::Blake3Hex::parse(&src_hex).expect("canonical blake3 hex"),
             size_bytes: src_bytes.len() as u64,
         };
         let args = vec!["rustc".to_owned(), "--crate-type=rlib".to_owned()];

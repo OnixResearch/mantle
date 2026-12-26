@@ -10,7 +10,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 /// Architecture family used to prevent cross-ISA variant selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,12 +111,9 @@ impl CpuMicroarchTier {
 
     const fn arch_family(self) -> ArchFamily {
         match self {
-            Self::X86_64V1
-            | Self::X86_64V2
-            | Self::X86_64V3
-            | Self::X86_64V4
-            | Self::Znver4
-            | Self::Znver5 => ArchFamily::X86_64,
+            Self::X86_64V1 | Self::X86_64V2 | Self::X86_64V3 | Self::X86_64V4 | Self::Znver4 | Self::Znver5 => {
+                ArchFamily::X86_64
+            }
             Self::Aarch64 | Self::AppleM3 | Self::AppleM4 => ArchFamily::Aarch64,
         }
     }
@@ -141,8 +139,7 @@ impl CpuMicroarchTier {
     pub const fn is_compatible_with(self, host: CpuMicroarchTier) -> bool {
         if !matches!(
             (self.arch_family(), host.arch_family()),
-            (ArchFamily::X86_64, ArchFamily::X86_64)
-                | (ArchFamily::Aarch64, ArchFamily::Aarch64)
+            (ArchFamily::X86_64, ArchFamily::X86_64) | (ArchFamily::Aarch64, ArchFamily::Aarch64)
         ) {
             return false;
         }
@@ -161,7 +158,7 @@ impl fmt::Display for CpuMicroarchTier {
 pub struct MicroarchVariant {
     pub tier: CpuMicroarchTier,
     pub store_path: String,
-    pub blake3: String,
+    pub blake3: crunch_store::Blake3Hex,
 }
 
 /// Detect the current host's best supported [`CpuMicroarchTier`] without `unsafe` code.
@@ -232,8 +229,7 @@ pub fn detect_x86_64_tier_from_cpuinfo(cpuinfo: &str) -> CpuMicroarchTier {
     }
 
     let has = |flag: &str| flags.contains(flag);
-    let has_v4 =
-        has("avx512f") && has("avx512vl") && has("avx512bw") && has("avx512dq");
+    let has_v4 = has("avx512f") && has("avx512vl") && has("avx512bw") && has("avx512dq");
     let has_v3 = has("avx2") && has("bmi2") && has("fma");
     let has_v2 = has("sse4_2") && has("popcnt");
 
@@ -242,9 +238,7 @@ pub fn detect_x86_64_tier_from_cpuinfo(cpuinfo: &str) -> CpuMicroarchTier {
             Some(26) => return CpuMicroarchTier::Znver5,
             Some(25) => {
                 // AMD Family 19h (25) Zen 4 models (Genoa/Raphael/Phoenix/Dragon Range/Hawk Point).
-                let is_zen4_model = model.is_none_or(|m| {
-                    matches!(m, 0x10..=0x1f | 0x60..=0x7f | 0xa0..=0xaf)
-                });
+                let is_zen4_model = model.is_none_or(|m| matches!(m, 0x10..=0x1f | 0x60..=0x7f | 0xa0..=0xaf));
                 if is_zen4_model {
                     return CpuMicroarchTier::Znver4;
                 }
@@ -298,17 +292,14 @@ mod tests {
         MicroarchVariant {
             tier,
             store_path: format!("/mantle/store/pkg-{}", tier.as_str()),
-            blake3: format!("blake3:{}", tier.as_str()),
+            blake3: crunch_store::Blake3Hex::from_bytes(blake3::hash(tier.as_str().as_bytes()).as_bytes()),
         }
     }
 
     #[test]
     fn detect_host_microarch_on_live_host() {
         let detected = detect_host_microarch();
-        assert_eq!(
-            CpuMicroarchTier::parse_tier(detected.as_str()),
-            Some(detected)
-        );
+        assert_eq!(CpuMicroarchTier::parse_tier(detected.as_str()), Some(detected));
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -337,10 +328,7 @@ cpu family\t: 26
 model\t\t: 112
 flags\t\t: sse4_2 popcnt fma avx2 bmi2 avx512f avx512dq avx512bw avx512vl
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(znver5_cpuinfo),
-            CpuMicroarchTier::Znver5
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(znver5_cpuinfo), CpuMicroarchTier::Znver5);
 
         let znver4_cpuinfo = "\
 processor\t: 0
@@ -349,10 +337,7 @@ cpu family\t: 25
 model\t\t: 97
 flags\t\t: sse4_2 popcnt fma avx2 bmi2 avx512f avx512dq avx512bw avx512vl
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(znver4_cpuinfo),
-            CpuMicroarchTier::Znver4
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(znver4_cpuinfo), CpuMicroarchTier::Znver4);
 
         let intel_v4_cpuinfo = "\
 processor\t: 0
@@ -361,10 +346,7 @@ cpu family\t: 6
 model\t\t: 106
 flags\t\t: sse4_2 popcnt fma avx2 bmi2 avx512f avx512dq avx512bw avx512vl
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(intel_v4_cpuinfo),
-            CpuMicroarchTier::X86_64V4
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(intel_v4_cpuinfo), CpuMicroarchTier::X86_64V4);
 
         let v3_cpuinfo = "\
 processor\t: 0
@@ -373,10 +355,7 @@ cpu family\t: 25
 model\t\t: 33
 flags\t\t: sse4_2 popcnt fma avx2 bmi2
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(v3_cpuinfo),
-            CpuMicroarchTier::X86_64V3
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(v3_cpuinfo), CpuMicroarchTier::X86_64V3);
 
         let v2_cpuinfo = "\
 processor\t: 0
@@ -385,10 +364,7 @@ cpu family\t: 6
 model\t\t: 42
 flags\t\t: sse4_2 popcnt
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(v2_cpuinfo),
-            CpuMicroarchTier::X86_64V2
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(v2_cpuinfo), CpuMicroarchTier::X86_64V2);
 
         let v1_cpuinfo = "\
 processor\t: 0
@@ -397,10 +373,7 @@ cpu family\t: 15
 model\t\t: 4
 flags\t\t: fpu sse sse2
 ";
-        assert_eq!(
-            detect_x86_64_tier_from_cpuinfo(v1_cpuinfo),
-            CpuMicroarchTier::X86_64V1
-        );
+        assert_eq!(detect_x86_64_tier_from_cpuinfo(v1_cpuinfo), CpuMicroarchTier::X86_64V1);
     }
 
     #[test]
@@ -460,37 +433,28 @@ flags\t\t: fpu sse sse2
         ];
 
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::Znver5, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::Znver5, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::Znver5)
         );
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::Znver4, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::Znver4, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::Znver4)
         );
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::X86_64V4, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::X86_64V4, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::X86_64V3)
         );
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::X86_64V2, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::X86_64V2, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::X86_64V1)
         );
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::X86_64V1, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::X86_64V1, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::X86_64V1)
         );
+        assert_eq!(select_best_compatible_variant(CpuMicroarchTier::Aarch64, &variants), None);
         assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::Aarch64, &variants),
-            None
-        );
-        assert_eq!(
-            select_best_compatible_variant(CpuMicroarchTier::AppleM4, &variants)
-                .map(|v| v.tier),
+            select_best_compatible_variant(CpuMicroarchTier::AppleM4, &variants).map(|v| v.tier),
             Some(CpuMicroarchTier::AppleM4)
         );
     }
@@ -498,69 +462,21 @@ flags\t\t: fpu sse sse2
     #[test]
     fn compiler_flag_emission_and_parse_roundtrip() {
         let cases = [
-            (
-                CpuMicroarchTier::X86_64V1,
-                "x86-64-v1",
-                "-march=x86-64",
-                "x86-64",
-            ),
-            (
-                CpuMicroarchTier::X86_64V2,
-                "x86-64-v2",
-                "-march=x86-64-v2",
-                "x86-64-v2",
-            ),
-            (
-                CpuMicroarchTier::X86_64V3,
-                "x86-64-v3",
-                "-march=x86-64-v3",
-                "x86-64-v3",
-            ),
-            (
-                CpuMicroarchTier::X86_64V4,
-                "x86-64-v4",
-                "-march=x86-64-v4",
-                "x86-64-v4",
-            ),
-            (
-                CpuMicroarchTier::Znver4,
-                "znver4",
-                "-march=znver4",
-                "znver4",
-            ),
-            (
-                CpuMicroarchTier::Znver5,
-                "znver5",
-                "-march=znver5",
-                "znver5",
-            ),
-            (
-                CpuMicroarchTier::Aarch64,
-                "aarch64",
-                "-march=armv8-a",
-                "generic",
-            ),
-            (
-                CpuMicroarchTier::AppleM3,
-                "apple-m3",
-                "-mcpu=apple-m3",
-                "apple-m3",
-            ),
-            (
-                CpuMicroarchTier::AppleM4,
-                "apple-m4",
-                "-mcpu=apple-m4",
-                "apple-m4",
-            ),
+            (CpuMicroarchTier::X86_64V1, "x86-64-v1", "-march=x86-64", "x86-64"),
+            (CpuMicroarchTier::X86_64V2, "x86-64-v2", "-march=x86-64-v2", "x86-64-v2"),
+            (CpuMicroarchTier::X86_64V3, "x86-64-v3", "-march=x86-64-v3", "x86-64-v3"),
+            (CpuMicroarchTier::X86_64V4, "x86-64-v4", "-march=x86-64-v4", "x86-64-v4"),
+            (CpuMicroarchTier::Znver4, "znver4", "-march=znver4", "znver4"),
+            (CpuMicroarchTier::Znver5, "znver5", "-march=znver5", "znver5"),
+            (CpuMicroarchTier::Aarch64, "aarch64", "-march=armv8-a", "generic"),
+            (CpuMicroarchTier::AppleM3, "apple-m3", "-mcpu=apple-m3", "apple-m3"),
+            (CpuMicroarchTier::AppleM4, "apple-m4", "-mcpu=apple-m4", "apple-m4"),
         ];
 
         for (tier, name, c_flag, rustc_cpu) in cases {
             assert_eq!(tier.as_str(), name);
             assert_eq!(CpuMicroarchTier::parse_tier(name), Some(tier));
-            assert_eq!(
-                CpuMicroarchTier::parse_tier(&name.to_ascii_uppercase()),
-                Some(tier)
-            );
+            assert_eq!(CpuMicroarchTier::parse_tier(&name.to_ascii_uppercase()), Some(tier));
             assert_eq!(tier.c_march_flag(), c_flag);
             assert_eq!(tier.rustc_target_cpu(), rustc_cpu);
         }

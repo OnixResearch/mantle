@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mantle-store-contract = { path = "../mantle-store-contract" }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }

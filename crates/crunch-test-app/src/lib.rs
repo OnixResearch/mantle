@@ -245,7 +245,7 @@ mod tests {
         Tool {
             root: root.into(),
             member: member.into(),
-            blake3: hex(byte),
+            blake3: crunch_test_core::Blake3Hex::parse(&hex(byte)).unwrap(),
         }
     }
 

@@ -7,15 +7,21 @@
 
 extern crate alloc;
 
+pub mod domain_identity;
 pub mod trust_kernel;
 
 use alloc::string::String;
 use core::fmt;
 use core::str::FromStr;
 
+pub use domain_identity::BLAKE3_HEX_LEN;
+pub use domain_identity::Blake3Hex;
+pub use domain_identity::DomainIdentityError;
+pub use domain_identity::DomainIdentityKind;
+pub use domain_identity::GIT_REVISION_HEX_LEN;
+pub use domain_identity::GitRevision;
 use serde::Deserialize;
 use serde::Serialize;
-
 pub use trust_kernel::TRUST_KERNEL_BLAKE3_HEX_LEN;
 pub use trust_kernel::TRUST_KERNEL_DELTA_ALPN;
 pub use trust_kernel::TRUST_KERNEL_ED25519_PUBKEY_HEX_LEN;

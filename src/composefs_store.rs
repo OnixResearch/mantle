@@ -25,11 +25,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use crunch_store::Blake3Hex;
 use crunch_store::store_prefix::CanonicalStorePrefix;
 use crunch_store::store_prefix::MANTLE_STORE_ROOT;
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 use sha2::Digest;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -301,6 +304,24 @@ pub enum ComposefsEntryKind {
     Symlink,
 }
 
+fn serialize_optional_blake3_or_empty<S: Serializer>(
+    value: &Option<Blake3Hex>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value.as_deref().unwrap_or(""))
+}
+
+fn deserialize_optional_blake3_or_empty<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Blake3Hex>, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        Blake3Hex::parse_owned(raw).map(Some).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Deterministic entry describing a single node in a composefs/EROFS store image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposefsEntry {
@@ -312,8 +333,13 @@ pub struct ComposefsEntry {
     pub mode: u32,
     /// Byte size for `File`, target length for `Symlink`, `0` for `Dir`.
     pub size: u64,
-    /// Lowercase 64-hex BLAKE3 digest (`File` content or `Symlink` target; empty for `Dir`).
-    pub blake3: String,
+    /// Lowercase 64-hex BLAKE3 digest (`File` content or `Symlink` target; `None` / `""` for
+    /// `Dir`).
+    #[serde(
+        serialize_with = "serialize_optional_blake3_or_empty",
+        deserialize_with = "deserialize_optional_blake3_or_empty"
+    )]
+    pub blake3: Option<Blake3Hex>,
     /// Lowercase 64-hex Linux `fs-verity` SHA-256 4 KiB Merkle root (`File`; empty otherwise).
     pub fsverity_sha256: String,
     /// Relative CAS path `objects/<b3[0..2]>/<b3>` (`File`; empty otherwise).
@@ -1456,7 +1482,7 @@ fn build_entry_and_ingest_cas(
             kind: ComposefsEntryKind::Dir,
             mode,
             size: 0,
-            blake3: String::new(),
+            blake3: None,
             fsverity_sha256: String::new(),
             cas_object_rel: String::new(),
             symlink_target: None,
@@ -1472,7 +1498,7 @@ fn build_entry_and_ingest_cas(
         })?;
         validate_symlink_target_within_closure(rel_path, target_str, store_prefix)?;
         let target_bytes = target_str.as_bytes();
-        let target_b3 = blake3::hash(target_bytes).to_hex().to_string();
+        let target_b3 = Blake3Hex::from_bytes(blake3::hash(target_bytes).as_bytes());
         let target_size = u64::try_from(target_bytes.len())
             .map_err(|_| RunError::Build("composefs: symlink target length overflow".to_string()))?;
         return Ok(ComposefsEntry {
@@ -1480,7 +1506,7 @@ fn build_entry_and_ingest_cas(
             kind: ComposefsEntryKind::Symlink,
             mode,
             size: target_size,
-            blake3: target_b3,
+            blake3: Some(target_b3),
             fsverity_sha256: String::new(),
             cas_object_rel: String::new(),
             symlink_target: Some(target_str.to_string()),
@@ -1498,14 +1524,14 @@ fn build_entry_and_ingest_cas(
         .map_err(|err| RunError::Internal(format!("composefs: failed to read file '{}': {err}", abs_path.display())))?;
     let size =
         u64::try_from(bytes.len()).map_err(|_| RunError::Build("composefs: file length overflow".to_string()))?;
-    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+    let blake3_hex = Blake3Hex::from_bytes(blake3::hash(&bytes).as_bytes());
     let fsverity_root = compute_fsverity_sha256_merkle_root(&bytes);
     let fsverity_hex = HEXLOWER.encode(&fsverity_root);
     let cas_object_rel = canonical_cas_object_rel(&blake3_hex)?;
 
-    if !verified_cas_digests.contains(&blake3_hex) {
+    if !verified_cas_digests.contains(blake3_hex.as_str()) {
         ingest_cas_object_zero_copy(abs_path, &bytes, &blake3_hex, cas_dir, &cas_object_rel)?;
-        verified_cas_digests.insert(blake3_hex.clone());
+        verified_cas_digests.insert(blake3_hex.as_str().to_string());
     }
 
     Ok(ComposefsEntry {
@@ -1513,7 +1539,7 @@ fn build_entry_and_ingest_cas(
         kind: ComposefsEntryKind::File,
         mode,
         size,
-        blake3: blake3_hex,
+        blake3: Some(blake3_hex),
         fsverity_sha256: fsverity_hex,
         cas_object_rel,
         symlink_target: None,
@@ -1630,7 +1656,7 @@ fn validate_and_verify_entries(entries: &[ComposefsEntry], cas_dir: &Path, store
 fn verify_single_entry(entry: &ComposefsEntry, cas_dir: &Path, store_prefix: &str) -> Result<(), RunError> {
     match entry.kind {
         ComposefsEntryKind::Dir => {
-            if entry.size != 0 || !entry.blake3.is_empty() || !entry.fsverity_sha256.is_empty() {
+            if entry.size != 0 || entry.blake3.is_some() || !entry.fsverity_sha256.is_empty() {
                 return Err(RunError::Build(format!(
                     "composefs: directory entry '{}' must have zero size and empty digests",
                     entry.rel_path
@@ -1649,7 +1675,9 @@ fn verify_single_entry(entry: &ComposefsEntry, cas_dir: &Path, store_prefix: &st
                 RunError::Build(format!("composefs: symlink entry '{}' missing symlink_target", entry.rel_path))
             })?;
             validate_symlink_target_within_closure(&entry.rel_path, target, store_prefix)?;
-            validate_hex_256(&entry.blake3, "symlink blake3")?;
+            let expected_blake3 = entry.blake3.as_ref().ok_or_else(|| {
+                RunError::Build(format!("composefs: symlink entry '{}' missing blake3 digest", entry.rel_path))
+            })?;
             let actual_size = u64::try_from(target.len())
                 .map_err(|_| RunError::Build("composefs: symlink target length overflow".to_string()))?;
             if actual_size != entry.size {
@@ -1659,10 +1687,10 @@ fn verify_single_entry(entry: &ComposefsEntry, cas_dir: &Path, store_prefix: &st
                 )));
             }
             let actual_b3 = blake3::hash(target.as_bytes()).to_hex().to_string();
-            if actual_b3 != entry.blake3 {
+            if actual_b3 != *expected_blake3 {
                 return Err(RunError::Build(format!(
                     "composefs: symlink '{}' blake3 mismatch: expected '{}', got '{}'",
-                    entry.rel_path, entry.blake3, actual_b3
+                    entry.rel_path, expected_blake3, actual_b3
                 )));
             }
             Ok(())
@@ -1672,10 +1700,13 @@ fn verify_single_entry(entry: &ComposefsEntry, cas_dir: &Path, store_prefix: &st
 }
 
 fn verify_file_entry(entry: &ComposefsEntry, cas_dir: &Path) -> Result<(), RunError> {
-    validate_hex_256(&entry.blake3, "entry blake3")?;
+    let expected_blake3 = entry
+        .blake3
+        .as_ref()
+        .ok_or_else(|| RunError::Build(format!("composefs: file entry '{}' missing blake3 digest", entry.rel_path)))?;
     validate_hex_256(&entry.fsverity_sha256, "entry fsverity_sha256")?;
 
-    let expected_cas_rel = canonical_cas_object_rel(&entry.blake3)?;
+    let expected_cas_rel = canonical_cas_object_rel(expected_blake3)?;
     if entry.cas_object_rel != expected_cas_rel {
         return Err(RunError::Build(format!(
             "composefs: entry '{}' has non-canonical cas_object_rel '{}', expected '{}'",
@@ -1710,10 +1741,10 @@ fn verify_file_entry(entry: &ComposefsEntry, cas_dir: &Path) -> Result<(), RunEr
     }
 
     let actual_blake3 = blake3::hash(&bytes).to_hex().to_string();
-    if actual_blake3 != entry.blake3 {
+    if actual_blake3 != *expected_blake3 {
         return Err(RunError::Build(format!(
             "composefs: tampered CAS object for '{}': blake3 expected '{}', actual '{}'",
-            entry.rel_path, entry.blake3, actual_blake3
+            entry.rel_path, expected_blake3, actual_blake3
         )));
     }
 
@@ -1811,7 +1842,9 @@ fn build_erofs_superblock_image(
             regular_file_count = regular_file_count
                 .checked_add(1)
                 .ok_or_else(|| RunError::Build("composefs: regular file count overflow".to_string()))?;
-            unique_blobs.insert(entry.blake3.as_str());
+            if let Some(blake3) = &entry.blake3 {
+                unique_blobs.insert(blake3.as_str());
+            }
         }
     }
     let unique_cas_blob_count = u64::try_from(unique_blobs.len())
@@ -1839,7 +1872,7 @@ fn build_erofs_superblock_image(
         image.extend_from_slice(&entry.mode.to_le_bytes());
         image.extend_from_slice(&entry.size.to_le_bytes());
         push_len_prefixed_str(&mut image, &entry.rel_path)?;
-        push_len_prefixed_str(&mut image, &entry.blake3)?;
+        push_len_prefixed_str(&mut image, entry.blake3.as_deref().unwrap_or(""))?;
         push_len_prefixed_str(&mut image, &entry.fsverity_sha256)?;
         push_len_prefixed_str(&mut image, &entry.cas_object_rel)?;
         push_len_prefixed_str(&mut image, entry.symlink_target.as_deref().unwrap_or(""))?;

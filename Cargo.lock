@@ -2117,6 +2117,7 @@ dependencies = [
  "blake3",
  "crunch-fpga-core",
  "crunch-hardware-simulation",
+ "mantle-store-contract",
  "serde",
  "serde_json",
 ]
@@ -2126,6 +2127,7 @@ name = "crunch-fpga-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "mantle-store-contract",
  "serde",
  "serde_json",
 ]
@@ -2147,6 +2149,7 @@ dependencies = [
  "crunch-source-core",
  "crunch-store",
  "data-encoding",
+ "mantle-store-contract",
  "nix-compat",
  "pretty_assertions",
  "serde",
@@ -2232,6 +2235,7 @@ dependencies = [
 name = "crunch-model-conversion-core"
 version = "0.1.0"
 dependencies = [
+ "mantle-store-contract",
  "serde",
 ]
 
@@ -2341,6 +2345,7 @@ name = "crunch-pnpm-core"
 version = "0.1.0"
 dependencies = [
  "crunch-source-core",
+ "mantle-store-contract",
  "serde",
  "serde_json",
 ]
@@ -2636,6 +2641,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "crunch-spacewasm-core",
+ "mantle-store-contract",
  "serde",
  "serde_json",
 ]
@@ -6823,6 +6829,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "mantle-rust-plan-core",
+ "mantle-store-contract",
  "serde",
  "serde_json",
 ]
@@ -6901,6 +6908,7 @@ dependencies = [
  "iroh-smol-kv",
  "iroh-tickets",
  "mantle-drvcs-core",
+ "mantle-store-contract",
  "serde",
  "serde_json",
  "tempfile",
@@ -6910,6 +6918,9 @@ dependencies = [
 [[package]]
 name = "mantle-lock-vendor-core"
 version = "0.1.0"
+dependencies = [
+ "mantle-store-contract",
+]
 
 [[package]]
 name = "mantle-lock-vendor-producer"

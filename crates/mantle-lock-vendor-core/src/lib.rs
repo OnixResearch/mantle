@@ -15,6 +15,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+pub use mantle_store_contract::GitRevision;
 use shared_table::HashMode;
 use shared_table::SharedHashTable;
 
@@ -82,7 +83,7 @@ pub struct Artifact {
     pub sha256: String,
     pub hash_mode: HashMode,
     pub fetch_url: String,
-    pub git_rev: Option<String>,
+    pub git_rev: Option<GitRevision>,
     /// Exact Cargo.lock source identity consumed from the shared hash table.
     pub shared_hash_identity: Option<String>,
     pub relative_path: String,
@@ -324,10 +325,12 @@ fn admit_package<'a>(
         if !reviewed_url.starts_with("https://") {
             return Err(deny(DenialCode::UnsupportedSource, Some(name), "Git source has no reviewed HTTPS transport"));
         }
+        let parsed_rev = GitRevision::parse(rev)
+            .map_err(|_| deny(DenialCode::InvalidField, Some(name), "Git revision must be lowercase 40-digit SHA-1"))?;
         (
             entry.sha256.as_str(),
             reviewed_url.to_string(),
-            Some(rev.to_string()),
+            Some(parsed_rev),
             HashMode::RecursiveSha256,
             Some(identity),
         )
@@ -367,7 +370,7 @@ fn admit_package<'a>(
         + checksum.len()
         + layout_bytes
         + fetch_url.len()
-        + git_rev.as_ref().map_or(0, String::len)
+        + git_rev.as_ref().map_or(0, |rev| rev.len())
         + shared_hash_identity.as_ref().map_or(0, String::len)
         + MAX_PLAN_ENTRY_OVERHEAD_BYTES;
     let new_bytes = (*plan_bytes as u64).saturating_add(entry_bytes as u64);

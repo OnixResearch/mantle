@@ -146,7 +146,7 @@ pub struct VerifiedRelocatableElf {
     runpath: Option<String>,
     rpath: Option<String>,
     needed: Vec<String>,
-    blake3_hex: String,
+    blake3_hex: crunch_store::Blake3Hex,
 }
 
 impl VerifiedRelocatableElf {
@@ -265,7 +265,7 @@ pub fn verify_relocatable_elf64(elf_bytes: &[u8]) -> Result<VerifiedRelocatableE
         check_dynamic_strings_clean(shdr_dyn)?;
     }
 
-    let blake3_hex = blake3::hash(elf_bytes).to_hex().to_string();
+    let blake3_hex = crunch_store::Blake3Hex::from_bytes(blake3::hash(elf_bytes).as_bytes());
 
     Ok(VerifiedRelocatableElf {
         arch,

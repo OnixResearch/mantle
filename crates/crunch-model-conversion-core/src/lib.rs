@@ -5,6 +5,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -16,7 +17,7 @@ pub const MAX_FILES: usize = 32;
 #[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     pub member: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
 }
 /// Full admitted store trees, including native and Python runtime dependencies.
@@ -25,7 +26,7 @@ pub struct FileIdentity {
 #[serde(deny_unknown_fields)]
 pub struct TreeIdentity {
     pub path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes_max: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,13 +318,13 @@ mod tests {
             .into_iter()
             .map(|member| FileIdentity {
                 member: member.into(),
-                blake3: "a".repeat(64),
+                blake3: Blake3Hex::from_bytes(&[0xaa; 32]),
                 bytes: 1,
             })
             .collect(),
             tools: vec![TreeIdentity {
                 path: "/mantle/store/tool".into(),
-                blake3: "a".repeat(64),
+                blake3: Blake3Hex::from_bytes(&[0xaa; 32]),
                 bytes_max: 4 << 30,
             }],
             python: "/mantle/store/tool/bin/python".into(),

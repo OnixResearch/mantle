@@ -304,7 +304,7 @@ mod tests {
         let tool = Tool {
             root: logical_input.into(),
             member: "tool.sh".into(),
-            blake3: hex('1'),
+            blake3: crunch_test_core::Blake3Hex::from_bytes(&[0x11; 32]),
         };
         Target {
             schema: TARGET_SCHEMA.into(),

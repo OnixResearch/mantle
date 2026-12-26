@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use mantle_rust_plan_core::NativeInputDeclaration;
 use mantle_rust_plan_core::ResolvedNativeInputs;
 use mantle_rust_plan_core::resolve_native_inputs;
+pub use mantle_store_contract::Blake3Hex;
 use serde::Deserialize;
 use serde::Serialize;
 pub mod application;
@@ -118,7 +119,7 @@ impl core::fmt::Display for BundleError {
 pub struct Artifact {
     /// Relative transport name, never a producer filesystem path.
     pub file: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub bytes: u64,
 }
 
@@ -345,7 +346,7 @@ fn validate_oracle_evidence(m: &Manifest) -> Result<(), BundleError> {
         "cargo-unit-bindings",
     ] {
         let artifact = m.provenance.evidence.get(name).ok_or(BundleError::OracleProvenanceMissing { name })?;
-        if m.provenance.oracle_inputs.get(name) != Some(&artifact.blake3) {
+        if m.provenance.oracle_inputs.get(name).map(String::as_str) != Some(artifact.blake3.as_str()) {
             return Err(BundleError::OracleInputIdentityMismatch);
         }
     }

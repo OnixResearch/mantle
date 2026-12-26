@@ -16,6 +16,7 @@ iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net
 iroh-smol-kv = { version = "=0.5.0", default-features = false }
 iroh-tickets = "1.0.0"
 mantle-drvcs-core = { path = "../mantle-drvcs-core" }
+mantle-store-contract = { path = "../mantle-store-contract" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }

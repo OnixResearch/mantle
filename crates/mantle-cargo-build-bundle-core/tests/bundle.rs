@@ -11,7 +11,7 @@ fn artifact(name: &str) -> Artifact {
     Artifact {
         file: format!("{name}.json"),
         bytes: 1,
-        blake3: "a".repeat(64),
+        blake3: Blake3Hex::from_bytes(&[0xaa; 32]),
     }
 }
 fn fixture() -> Manifest {
@@ -91,7 +91,7 @@ fn fixture() -> Manifest {
             cargo_unit_graph_version: 1,
             planner_receipt_schema_version: 1,
             producer_revision: "1".repeat(40),
-            oracle_inputs: evidence.iter().map(|(key, item)| (key.clone(), item.blake3.clone())).collect(),
+            oracle_inputs: evidence.iter().map(|(key, item)| (key.clone(), item.blake3.as_str().to_owned())).collect(),
             evidence,
         },
         artifacts: ["source", "receipts", "plan", "goals", "store", "lock", "config"]

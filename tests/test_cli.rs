@@ -37,7 +37,7 @@ fn sample_target(store_prefix: &str, logical_input: &str, input_blake3: &str) ->
     let tool = Tool {
         root: logical_input.into(),
         member: "bin/test".into(),
-        blake3: hex('1'),
+        blake3: crunch_test_core::Blake3Hex::from_bytes(&[0x11; 32]),
     };
     Target {
         schema: TARGET_SCHEMA.into(),

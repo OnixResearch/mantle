@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crunch_store::store_prefix::validate_store_entry_path;
+pub use mantle_store_contract::Blake3Hex;
 use nix_compat::nixhash::HashAlgo;
 use nix_compat::nixhash::NixHash;
 use serde::Deserialize;
@@ -284,7 +285,7 @@ impl fmt::Display for CatalogSystem {
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
     pub store_path: String,
-    pub blake3: String,
+    pub blake3: Blake3Hex,
     pub system: CatalogSystem,
     pub source_rev: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2064,7 +2065,10 @@ mod tests {
         let bad_b3 = format!(
             r#"{{ "schema_version": 1, "system": "X86_64Linux", "packages": {{ "bash": {{ "store_path": "{SAMPLE_BASH_STORE_PATH}", "blake3": "deadbeef", "system": "X86_64Linux", "source_rev": "{SAMPLE_SHA1_REV}" }} }} }}"#
         );
-        assert!(matches!(CatalogLock::from_json_str(&bad_b3).unwrap_err(), CatalogError::InvalidBlake3 { .. }));
+        assert!(matches!(
+            CatalogLock::from_json_str(&bad_b3).unwrap_err(),
+            CatalogError::Deserialization(_) | CatalogError::InvalidBlake3 { .. }
+        ));
 
         let bad_rev = format!(
             r#"{{ "schema_version": 1, "system": "X86_64Linux", "packages": {{ "bash": {{ "store_path": "{SAMPLE_BASH_STORE_PATH}", "blake3": "{SAMPLE_BLAKE3}", "system": "X86_64Linux", "source_rev": "refs/heads/main" }} }} }}"#

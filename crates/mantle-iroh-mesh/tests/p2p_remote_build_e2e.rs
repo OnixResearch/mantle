@@ -217,7 +217,7 @@ async fn live_multi_node_p2p_build_routing_bao_cas_and_second_client_cache_hit()
     let src_hex = node_a.publish_cas_blob(src_input.clone()).await.expect("publish input blob on Node A");
     let input_ref = RemoteBuildBlobRef {
         name: "src/lib.rs".to_owned(),
-        blake3_hex: src_hex.clone(),
+        blake3_hex: mantle_iroh_mesh::Blake3Hex::parse(&src_hex).expect("canonical blake3 hex"),
         size_bytes: src_input.len() as u64,
     };
 
