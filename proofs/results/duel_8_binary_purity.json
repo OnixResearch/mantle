@@ -1,0 +1,90 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_8_binary_purity",
+  "title": "Cross-OS Binary Purity Scrubber, Leak Scanner & Structured Diffoscope",
+  "passed": true,
+  "nix_metric_label": "Nix built-in multi-OS binary purity scrubbers (ELF+Mach-O+PE+ar+WASM)",
+  "nix_value": 0,
+  "mantle_metric_label": "Mantle verified formats scrubbed bit-identical + fail-closed leak gates",
+  "mantle_value": 5,
+  "unit": "verified_binary_formats",
+  "higher_is_better": true,
+  "improvement_factor": 5.0,
+  "summary": "Mantle verified 5/5 binary formats (ELF64, Mach-O 64-bit, PE/COFF, GNU/BSD ar/.rlib, WASM): diff_repro_root_cause pinpointed 5/5 pre-scrub divergence causes, deterministic scrubbing achieved 5/5 bit-for-bit identical outputs minting linear VerifiedPureArtifact witnesses, and fail-closed host-path scanning rejected 31/31 adversarial leaks (25/25 5x5 matrix + 6/6 format-specific).",
+  "reproduce_cmd": "nu proofs/duel_8_binary_purity.nu --release",
+  "details": {
+    "profile": "release",
+    "verified_formats": 5,
+    "total_formats": 5,
+    "all_before_causes_pinpointed": true,
+    "all_after_bit_identical": true,
+    "all_witnesses_minted": true,
+    "adversarial_matrix_total": 25,
+    "adversarial_matrix_rejected": 25,
+    "format_specific_leaks_total": 6,
+    "format_specific_leaks_rejected": 6,
+    "total_leaks_tested": 31,
+    "total_leaks_rejected": 31,
+    "doctests_passed": true,
+    "proof_elapsed_ms": 2641.184,
+    "doc_elapsed_ms": 282.428,
+    "total_elapsed_ms": 2924.361,
+    "formats": [
+      {
+        "format": "elf64",
+        "before_cause": "elf_build_id_drift",
+        "before_diff_offset": 136,
+        "after_identical": true,
+        "after_blake3": "32562e0192a3a6da612439d21365c5d076e5eec6b245c7b3c47a6c66b6ec7263",
+        "scrub_actions_a": 1,
+        "scrub_actions_b": 1,
+        "adversarial_leaks_tested": 5,
+        "adversarial_leaks_rejected": 5
+      },
+      {
+        "format": "mach_o_64",
+        "before_cause": "mach_o_uuid_drift",
+        "before_diff_offset": 112,
+        "after_identical": true,
+        "after_blake3": "55a622d9870b9fa4a102bb96d16bc49c4c6d36879e648490adea05407b866837",
+        "scrub_actions_a": 1,
+        "scrub_actions_b": 1,
+        "adversarial_leaks_tested": 5,
+        "adversarial_leaks_rejected": 5
+      },
+      {
+        "format": "pe_coff",
+        "before_cause": "pe_time_date_stamp_drift",
+        "before_diff_offset": 136,
+        "after_identical": true,
+        "after_blake3": "d718de81bf988fe3c44fb46f955b73e4b5d0c4784ec2893ab20f491da08cebfe",
+        "scrub_actions_a": 2,
+        "scrub_actions_b": 2,
+        "adversarial_leaks_tested": 5,
+        "adversarial_leaks_rejected": 5
+      },
+      {
+        "format": "ar_archive",
+        "before_cause": "ar_header_metadata_drift",
+        "before_diff_offset": 27,
+        "after_identical": true,
+        "after_blake3": "a30c67183e9447cab68882f1bae6fbe0721eccfcc0a6239d981436c1c223773c",
+        "scrub_actions_a": 2,
+        "scrub_actions_b": 2,
+        "adversarial_leaks_tested": 5,
+        "adversarial_leaks_rejected": 5
+      },
+      {
+        "format": "wasm",
+        "before_cause": "wasm_custom_section_drift",
+        "before_diff_offset": 36,
+        "after_identical": true,
+        "after_blake3": "1308b1799b9a6c8fb31aed1df6ef706e398b78c724f5468e2bd1fe2bad3b9608",
+        "scrub_actions_a": 1,
+        "scrub_actions_b": 1,
+        "adversarial_leaks_tested": 5,
+        "adversarial_leaks_rejected": 5
+      }
+    ]
+  }
+}

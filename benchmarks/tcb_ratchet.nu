@@ -920,5 +920,101 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, schema=mantle.vs-nix-proof-bundle.v1, #![forbid(unsafe_code)]]'
 
-    print "[tcb-ratchet] ALL 32 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 33: Cross-OS Determinism & Post-POSIX Sealed Witnesses + 6-Duel Determinism Bundle (D1-D6)
+    print "[tcb-ratchet] Gate 33: Cross-OS Determinism Sealed Witnesses & 6-Duel Bundle (Duels 7-12)"
+    let det_witnesses = [
+        { path: "crates/mantle-platform/src/canonical_tree.rs", witness: "pub struct VerifiedCanonicalTree" }
+        { path: "crates/mantle-build-contract/src/binary_purity.rs", witness: "pub struct VerifiedPureArtifact" }
+        { path: "crates/mantle-rust-differential-core/src/perturbation_oracle.rs", witness: "pub struct VerifiedBitReproducibleBuild" }
+        { path: "crates/crunch-wasm-component-core/src/unikernel_npkg_seam.rs", witness: "pub struct VerifiedDeterministicUnikernel" }
+        { path: "crates/crunch-attestation-core/src/cross_os_quorum.rs", witness: "pub struct VerifiedCrossOsQuorum" }
+    ]
+    for w in $det_witnesses {
+        let full = ($repo_root | path join $w.path)
+        if not ($full | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing Gate 33 module: ($w.path)" }
+        }
+        let raw = (open --raw $full)
+        let crate_lib = (($full | path dirname) | path join "lib.rs")
+        let crate_lib_raw = if ($crate_lib | path exists) { (open --raw $crate_lib) } else { "" }
+        let prod = ($raw | split row "#[cfg(test)]" | first)
+        let code = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+        if (not ($raw | str contains "#![forbid(unsafe_code)]")) and (not ($crate_lib_raw | str contains "#![forbid(unsafe_code)]")) {
+            error make { msg: ($"[tcb-ratchet] FAIL: ($w.path) or its crate lib.rs must declare " + '`#![forbid(unsafe_code)]`') }
+        }
+        for banned in ["#[allow(" "#![allow("] {
+            if ($code | str contains $banned) {
+                error make { msg: $"[tcb-ratchet] FAIL: forbidden token `($banned)` in ($w.path)" }
+            }
+        }
+        let w_lines = ($prod | lines)
+        mut w_idx = -1
+        for i in 0..(($w_lines | length) - 1) {
+            if (($w_lines | get $i) | str contains $w.witness) {
+                $w_idx = $i
+                break
+            }
+        }
+        if $w_idx < 0 {
+            error make { msg: $"[tcb-ratchet] FAIL: ($w.path) missing `($w.witness)`" }
+        }
+        mut w_attrs = []
+        mut w_cur = ($w_idx - 1)
+        while $w_cur >= 0 {
+            let t = ($w_lines | get $w_cur | str trim)
+            if ($t | is-empty) {
+                $w_cur = ($w_cur - 1)
+                continue
+            }
+            if ($t | str starts-with "#[") {
+                $w_attrs = ($w_attrs | append $t)
+                $w_cur = ($w_cur - 1)
+            } else {
+                break
+            }
+        }
+        let w_attr_str = ($w_attrs | str join "\n")
+        for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+            if ($w_attr_str | str contains $banned_derive) {
+                error make { msg: $"[tcb-ratchet] FAIL: ($w.witness) in ($w.path) must not derive `($banned_derive)`" }
+            }
+        }
+    }
+    let det_rep_rs = ($repo_root | path join "crates/mantle-bench/src/determinism_report.rs")
+    if not ($det_rep_rs | path exists) {
+        error make { msg: "[tcb-ratchet] FAIL: missing crates/mantle-bench/src/determinism_report.rs" }
+    }
+    if not ((open --raw $det_rep_rs) | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: determinism_report.rs must declare `#![forbid(unsafe_code)]`" }
+    }
+    for det_file in [
+        "DETERMINISM_PROOF.md"
+        "proofs/run_determinism_proofs.nu"
+        "proofs/duel_7_cross_os_tree.nu"
+        "proofs/duel_8_binary_purity.nu"
+        "proofs/duel_9_perturbation_repro.nu"
+        "proofs/duel_10_nssa_npkg_unikernel.nu"
+        "proofs/duel_11_cross_os_quorum.nu"
+        "proofs/duel_12_cross_os_portability.nu"
+        "proofs/results/determinism-proof-bundle.json"
+        "proofs/results/DETERMINISM_SCOREBOARD.md"
+    ] {
+        let fp = ($repo_root | path join $det_file)
+        if not ($fp | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 33 determinism artifact: ($det_file)" }
+        }
+    }
+    let det_bundle = (open ($repo_root | path join "proofs/results/determinism-proof-bundle.json"))
+    if ($det_bundle.schema? | default "") != "mantle.determinism-proof-bundle.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: determinism-proof-bundle.json schema mismatch" }
+    }
+    if not ($det_bundle.passed? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: determinism-proof-bundle.json passed != true" }
+    }
+    if ($det_bundle.duels_passed? | default 0) != 6 or ($det_bundle.duels_total? | default 0) != 6 {
+        error make { msg: "[tcb-ratchet] FAIL: determinism-proof-bundle.json must record 6/6 passed duels" }
+    }
+    print '  [PASS] Gate 33: 5 Cross-OS determinism linear witnesses + 6/6 determinism proof bundle sealed [schema=mantle.determinism-proof-bundle.v1, #![forbid(unsafe_code)]]'
+
+    print "[tcb-ratchet] ALL 33 MONOTONIC TCB RATCHETS PASSED."
 }

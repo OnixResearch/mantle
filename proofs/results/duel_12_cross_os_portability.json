@@ -1,0 +1,29 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_12_cross_os_portability",
+  "title": "Cross-OS Portable -core Boundary Audit",
+  "passed": true,
+  "nix_metric_label": "Nix OS-agnostic portable -core crates verified with zero host-OS leaks",
+  "nix_value": 0,
+  "mantle_metric_label": "Mantle workspace *-core crates verified with 0 host-OS leaks and portable abstractions",
+  "mantle_value": 42,
+  "unit": "clean_portable_core_crates",
+  "higher_is_better": true,
+  "improvement_factor": 42.0,
+  "summary": "42/42 workspace *-core crates across 290 production .rs files verified with 0 host-OS leaks (0 std::os::unix/windows/macos/linux, 0 libc::, 0 hardcoded /Users/ or C:\\Users\\; 3 documented bare-prefix leak-detector refs), mantle-platform (6 files, 0 violations) portable abstractions verified, and 7/7 synthetic leak patterns caught fail-closed.",
+  "reproduce_cmd": "nu proofs/duel_12_cross_os_portability.nu --release",
+  "details": {
+    "profile": "release",
+    "portable_core_crates_scanned": 42,
+    "portable_core_files_scanned": 290,
+    "host_os_leak_count": 0,
+    "clean_core_crates_count": 42,
+    "documented_leak_detector_prefix_refs": 3,
+    "mantle_platform_files_scanned": 6,
+    "mantle_platform_violations": 0,
+    "platform_abstractions_verified": true,
+    "negative_detector_patterns_caught": 7,
+    "test_elapsed_ms": 1280.891,
+    "total_elapsed_ms": 1281.528
+  }
+}

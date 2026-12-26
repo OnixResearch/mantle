@@ -1,0 +1,59 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_9_perturbation_repro",
+  "title": "10-Axis Hostile Perturbation Double-Build Bit-Reproducibility Proof (Real rustc)",
+  "passed": true,
+  "nix_metric_label": "Naive ambient rustc differing bytes under 10-axis hostile perturbation",
+  "nix_value": 6000165,
+  "mantle_metric_label": "Mantle deterministic build differing bytes under identical 10-axis perturbation",
+  "mantle_value": 0,
+  "unit": "differing_bytes",
+  "higher_is_better": false,
+  "improvement_factor": 6000165.0,
+  "summary": "Real rustc 10-axis hostile perturbation double-build: naive ambient rustc diverged by 6000165 bytes (rlib=1721452 B, ELF=4278713 B) and leaked host paths, whereas Mantle deterministic mode produced 0 differing bytes across both .rlib (1299476 B) and linked ELF binary (4876672 B) with 0 host-path leaks and linear VerifiedBitReproducibleBuild witnesses minted.",
+  "reproduce_cmd": "nu proofs/duel_9_perturbation_repro.nu --release",
+  "details": {
+    "profile": "release",
+    "oracle_schema": "mantle.perturbation-repro.v1",
+    "perturbed_axes_count": 10,
+    "perturbed_axes": [
+      "build_dir_path_length",
+      "timezone",
+      "locale",
+      "user_and_home",
+      "tmp_dir",
+      "wall_clock_epoch",
+      "parallel_codegen_units",
+      "path_order",
+      "ambient_compiler_env_noise",
+      "umask_and_hostname"
+    ],
+    "control_rlib_diff_bytes": 1721452,
+    "control_bin_diff_bytes": 4278713,
+    "control_total_diff_bytes": 6000165,
+    "control_rlib_len_a": 1306990,
+    "control_rlib_len_b": 1842128,
+    "control_bin_len_a": 4880728,
+    "control_bin_len_b": 4977408,
+    "control_leaked_substrings_a": [
+      "/tmp/",
+      "/tmp/mantle-d3-repro-3595843-0/a"
+    ],
+    "control_leaked_substrings_b": [
+      "/tmp/",
+      "/tmp/mantle-d3-repro-3595843-0/very-long-adversarial-perturbation-build-dir-b"
+    ],
+    "treatment_rlib_diff_bytes": 0,
+    "treatment_bin_diff_bytes": 0,
+    "treatment_total_diff_bytes": 0,
+    "treatment_rlib_byte_len": 1299476,
+    "treatment_bin_byte_len": 4876672,
+    "treatment_rlib_digest_hex": "609e3a5368a54bd8ad33ae4eea63ddc68557ddd14852d0ed4601eda625e9bd7b",
+    "treatment_bin_digest_hex": "596ad5d7fa3d9e787592a3e4485c6d4ceab571fe3585b5fbdd6fe4e53938c840",
+    "rlib_witness_digest_hex": "3e854d898329635cd6e838e0ae0c553db13d8d4177365a117a697efd39148a7e",
+    "bin_witness_digest_hex": "e66aa7511ddcc47aa7d68a62b6e56b521b819861a7caba4e588224da5926533c",
+    "runtime_stdout_match": true,
+    "host_path_leaks_in_treatment": 0,
+    "elapsed_ms": 719.894
+  }
+}
