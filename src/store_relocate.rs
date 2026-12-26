@@ -494,7 +494,7 @@ fn relocate_single_file_entry(
 // Staging guard, validation, copying, symlink retargeting, text rewriting
 // ---------------------------------------------------------------------------
 
-struct StageDirGuard {
+pub(crate) struct StageDirGuard {
     path: PathBuf,
     committed: bool,
 }
@@ -505,17 +505,18 @@ impl StageDirGuard {
         let pid = std::process::id();
         let stage_path = dest_store.join(format!(".tmp-relocate-{pid}-{seq}"));
         create_private_dir(&stage_path)?;
-        Ok(Self {
-            path: stage_path,
-            committed: false,
-        })
+        Ok(Self::from_existing(stage_path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn from_existing(path: PathBuf) -> Self {
+        Self { path, committed: false }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn mark_committed(&mut self) {
+    pub(crate) fn mark_committed(&mut self) {
         self.committed = true;
     }
 }

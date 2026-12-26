@@ -98,7 +98,7 @@ impl Default for CargoImportOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CargoWorkspaceFacts {
+pub(crate) struct CargoWorkspaceFacts {
     pub workspace_root: String,
     pub lockfile_digest_blake3: Option<String>,
     pub lock_packages: Vec<CargoLockPackageFact>,
@@ -123,13 +123,7 @@ pub struct CargoDependencyFact {
     pub source: CargoDependencySource,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CargoLockPackageFact {
-    pub name: String,
-    pub version: String,
-    pub source: Option<String>,
-    pub checksum: Option<String>,
-}
+pub(crate) type CargoLockPackageFact = crate::rust_plan::LockPackageIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoVendorSourceFact {
@@ -159,11 +153,7 @@ pub enum CargoDependencySource {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExistingProjectFile {
-    pub path: String,
-    pub content: String,
-}
+pub type ExistingProjectFile = crunch_project_core::ExternalExistingFile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CargoImportPlan {
@@ -191,13 +181,7 @@ pub struct CargoImportVendorSource {
     pub packages: Vec<CargoVendorPackageFact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CargoImportFileOperation {
-    pub path: String,
-    pub action: String,
-    pub digest_blake3: String,
-    pub content: String,
-}
+pub type CargoImportFileOperation = crunch_project_core::PinImportFileOperation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CargoImportSourceInput {
@@ -269,9 +253,22 @@ pub(crate) struct NameValidation<'a> {
     pub(crate) blocker_class: &'a str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoImportRenderMode {
+    Plan,
+    Applied,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoImportOutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy)]
 struct CargoImportEmissionOptions {
-    is_applied: bool,
-    is_json: bool,
+    mode: CargoImportRenderMode,
+    format: CargoImportOutputFormat,
 }
 
 struct ApplyCargoImportContext<'a> {
@@ -279,15 +276,15 @@ struct ApplyCargoImportContext<'a> {
     read: Observation,
     output: &'a ImportOutputPort,
     targets: &'a [&'a str],
-    emission: &'a CargoImportEmissionOptions,
+    emission: CargoImportEmissionOptions,
 }
 
 fn apply_and_emit_cargo_import(plan: &CargoImportPlan, ctx: ApplyCargoImportContext<'_>) -> Result<(), RunError> {
     if !plan.blockers.is_empty() {
         classify_blocked_import_effects(ctx.effects, &ctx.read)?;
-        emit_cargo_import_plan(plan, &CargoImportEmissionOptions {
-            is_applied: false,
-            is_json: ctx.emission.is_json,
+        emit_cargo_import_plan(plan, CargoImportEmissionOptions {
+            mode: CargoImportRenderMode::Plan,
+            format: ctx.emission.format,
         })?;
         return Err(RunError::Reported(CARGO_IMPORT_BLOCKED_EXIT_CODE));
     }
@@ -364,8 +361,16 @@ pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunE
         EffectOutput::None,
     );
     let emission = CargoImportEmissionOptions {
-        is_applied: options.apply,
-        is_json: options.json,
+        mode: if options.apply {
+            CargoImportRenderMode::Applied
+        } else {
+            CargoImportRenderMode::Plan
+        },
+        format: if options.json {
+            CargoImportOutputFormat::Json
+        } else {
+            CargoImportOutputFormat::Text
+        },
     };
 
     if options.apply {
@@ -374,7 +379,7 @@ pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunE
             read,
             output: &output,
             targets: &targets,
-            emission: &emission,
+            emission,
         });
     }
     if plan.blockers.is_empty() {
@@ -382,14 +387,14 @@ pub fn run_cargo_import(options: CargoImportShellOptions<'_>) -> Result<(), RunE
     } else {
         classify_blocked_import_effects(&effects, &read)?;
     }
-    emit_cargo_import_plan(&plan, &emission)?;
+    emit_cargo_import_plan(&plan, emission)?;
     if plan.blockers.is_empty() {
         return Ok(());
     }
     Err(RunError::Reported(CARGO_IMPORT_BLOCKED_EXIT_CODE))
 }
 
-pub fn build_cargo_import_plan(facts: CargoWorkspaceFacts, options: CargoImportOptions) -> CargoImportPlan {
+pub(crate) fn build_cargo_import_plan(facts: CargoWorkspaceFacts, options: CargoImportOptions) -> CargoImportPlan {
     let mut blockers = Vec::new();
     validate_workspace_shape(&facts, &mut blockers);
     validate_import_options(&options, &mut blockers);
@@ -1709,10 +1714,10 @@ fn apply_cargo_import_plan(
     })
 }
 
-fn emit_cargo_import_plan(plan: &CargoImportPlan, options: &CargoImportEmissionOptions) -> Result<(), RunError> {
+fn emit_cargo_import_plan(plan: &CargoImportPlan, options: CargoImportEmissionOptions) -> Result<(), RunError> {
     debug_assert_eq!(plan.schema, CARGO_IMPORT_PLAN_SCHEMA);
     debug_assert!(plan.file_operations.len() <= GENERATED_FILE_OPERATION_COUNT);
-    if options.is_json {
+    if options.format == CargoImportOutputFormat::Json {
         println!(
             "{}",
             serde_json::to_string_pretty(plan)
@@ -1720,7 +1725,7 @@ fn emit_cargo_import_plan(plan: &CargoImportPlan, options: &CargoImportEmissionO
         );
         return Ok(());
     }
-    if options.is_applied {
+    if options.mode == CargoImportRenderMode::Applied {
         println!("Applied Cargo import scaffold for {:?}", plan.selected_package);
     } else {
         println!("Cargo import plan for {:?}", plan.selected_package);

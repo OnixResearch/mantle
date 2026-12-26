@@ -260,9 +260,9 @@ pub fn verify_relocatable_elf64(elf_bytes: &[u8]) -> Result<VerifiedRelocatableE
     if let Some(ref val) = interp {
         reject_nix_store_ref("PT_INTERP", val)?;
     }
-    check_dynamic_strings_clean("PT_DYNAMIC", &dyn_phdr)?;
+    check_dynamic_strings_clean(&dyn_phdr)?;
     if let Some(ref shdr_dyn) = dyn_shdr {
-        check_dynamic_strings_clean("SHT_DYNAMIC", shdr_dyn)?;
+        check_dynamic_strings_clean(shdr_dyn)?;
     }
 
     let blake3_hex = blake3::hash(elf_bytes).to_hex().to_string();
@@ -563,6 +563,7 @@ struct Elf64Phdr {
 
 #[derive(Clone, Debug)]
 struct DynamicStrings {
+    source_table: &'static str,
     needed: Vec<String>,
     runpath: Option<String>,
     rpath: Option<String>,
@@ -901,7 +902,8 @@ fn reject_nix_store_ref(field: &str, value: &str) -> Result<(), RunError> {
     Ok(())
 }
 
-fn check_dynamic_strings_clean(source: &str, dyn_strings: &DynamicStrings) -> Result<(), RunError> {
+fn check_dynamic_strings_clean(dyn_strings: &DynamicStrings) -> Result<(), RunError> {
+    let source = dyn_strings.source_table;
     if let Some(ref rp) = dyn_strings.runpath {
         reject_nix_store_ref(&format!("{source} DT_RUNPATH"), rp)?;
     }
@@ -1118,6 +1120,7 @@ fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<Dyna
 fn extract_dynamic_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<DynamicStrings, RunError> {
     let Some(layout) = parse_dynamic_layout(bytes, phdrs)? else {
         return Ok(DynamicStrings {
+            source_table: "PT_DYNAMIC",
             needed: Vec::new(),
             runpath: None,
             rpath: None,
@@ -1125,6 +1128,7 @@ fn extract_dynamic_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Dynam
     };
     let _ = layout.dyn_size;
     Ok(DynamicStrings {
+        source_table: "PT_DYNAMIC",
         needed: layout.needed.into_iter().map(|(_, s)| s).collect(),
         runpath: layout.runpath.map(|(_, s)| s),
         rpath: layout.rpath.map(|(_, s)| s),
@@ -1217,7 +1221,12 @@ fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>,
         }
     }
 
-    Ok(Some(DynamicStrings { needed, runpath, rpath }))
+    Ok(Some(DynamicStrings {
+        source_table: "SHT_DYNAMIC",
+        needed,
+        runpath,
+        rpath,
+    }))
 }
 
 fn patch_interp_section_header(

@@ -50,6 +50,7 @@ use crate::elf_relocate::relocate_elf64_file;
 use crate::elf_relocate::verify_relocatable_elf64;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
+use crate::store_relocate::StageDirGuard;
 
 /// Canonical JSON receipt schema for `mantle adopt --json`.
 pub const ADOPTION_RECEIPT_SCHEMA_V1: &str = "mantle.universal-adopt-receipt.v1";
@@ -392,7 +393,7 @@ pub fn adopt_artifact(request: &AdoptRequest<'_>) -> Result<VerifiedAdoptionRece
         detail: err.to_string(),
     })?;
 
-    let mut stage = StageDirGuard::create(&dest_store_path)?;
+    let mut stage = create_adopt_stage_dir(&dest_store_path)?;
     stage_source_into_dir(request.source_kind, request.source_path, &package_name, stage.path())?;
 
     let staged_files = collect_sorted_regular_files(stage.path())?;
@@ -563,41 +564,15 @@ pub fn verify_adopted_store_entry(
 // Internal staging, relocation, stamping, and fail-closed validation helpers
 // ---------------------------------------------------------------------------
 
-struct StageDirGuard {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl StageDirGuard {
-    fn create(dest_store: &Path) -> Result<Self, AdoptionError> {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let stage_path = dest_store.join(format!(".adopt-stage-{pid}-{seq}"));
-        fs::create_dir(&stage_path).map_err(|err| AdoptionError::Io {
-            path: stage_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        Ok(Self {
-            path: stage_path,
-            committed: false,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn mark_committed(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for StageDirGuard {
-    fn drop(&mut self) {
-        if !self.committed && self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+fn create_adopt_stage_dir(dest_store: &Path) -> Result<StageDirGuard, AdoptionError> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_path = dest_store.join(format!(".adopt-stage-{pid}-{seq}"));
+    fs::create_dir(&stage_path).map_err(|err| AdoptionError::Io {
+        path: stage_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    Ok(StageDirGuard::from_existing(stage_path))
 }
 
 fn validate_dest_store(dest_store: &Path) -> Result<String, AdoptionError> {

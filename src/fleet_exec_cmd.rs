@@ -249,7 +249,7 @@ fn push_and_verify_cdc_chunks(
     let transferred_bytes = AtomicUsize::new(0);
     let first_peer: Mutex<Option<String>> = Mutex::new(None);
     let first_error: Mutex<Option<RunError>> = Mutex::new(None);
-    let worker_count = chunks.len().min(MAX_PARALLEL_CAS_WORKERS).max(1);
+    let worker_count = chunks.len().clamp(1, MAX_PARALLEL_CAS_WORKERS);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -329,10 +329,12 @@ fn push_and_verify_cdc_chunks(
     Ok((peer, transferred_bytes.load(Ordering::Relaxed)))
 }
 
+type FetchedCdcChunks = (String, HashMap<String, Vec<u8>>, usize);
+
 fn fetch_missing_cdc_chunks(
     session: &RankedCasSession,
     missing_hashes: &[String],
-) -> Result<(String, HashMap<String, Vec<u8>>, usize), RunError> {
+) -> Result<FetchedCdcChunks, RunError> {
     if missing_hashes.is_empty() {
         return Ok(("local".to_string(), HashMap::new(), 0));
     }
@@ -341,7 +343,7 @@ fn fetch_missing_cdc_chunks(
     let fetched_map: Mutex<HashMap<String, Vec<u8>>> = Mutex::new(HashMap::with_capacity(missing_hashes.len()));
     let first_peer: Mutex<Option<String>> = Mutex::new(None);
     let first_error: Mutex<Option<RunError>> = Mutex::new(None);
-    let worker_count = missing_hashes.len().min(MAX_PARALLEL_CAS_WORKERS).max(1);
+    let worker_count = missing_hashes.len().clamp(1, MAX_PARALLEL_CAS_WORKERS);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -1188,18 +1190,14 @@ fn load_workspace_dag(workspace_dir: &Path) -> Result<(Vec<WorkspaceCrate>, Vec<
 }
 
 fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
-    let p = Path::new(bin);
-    if p.components().count() > 1 {
-        return fs::canonicalize(p).ok().or_else(|| p.is_file().then(|| p.to_path_buf()));
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return fs::canonicalize(&candidate).ok().or(Some(candidate));
-        }
-    }
-    None
+    let direct = Path::new(bin);
+    let candidate = if direct.components().count() > 1 {
+        direct.is_file().then(|| direct.to_path_buf())
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|path_var| std::env::split_paths(&path_var).map(|dir| dir.join(bin)).find(|p| p.is_file()))
+    }?;
+    Some(fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 #[derive(Debug, Clone)]
@@ -1303,14 +1301,6 @@ const AR_CANONICAL_UID: &[u8; 6] = b"0     ";
 const AR_CANONICAL_GID: &[u8; 6] = b"0     ";
 const AR_CANONICAL_MODE: &[u8; 8] = b"100644  ";
 
-fn parse_ar_decimal_size(field: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(field).ok()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    text.parse::<usize>().ok()
-}
-
 /// Pure-Rust Verus-guarded GNU `ar` (`.rlib`) in-place header canonicalizer.
 ///
 /// Walks every archive member starting at `AR_MAGIC_LEN` (8) via the formally verified
@@ -1339,7 +1329,12 @@ fn canonicalize_ar_archive_in_place(bytes: &mut [u8]) -> Result<bool, RunError> 
             malformed_seen = true;
             break;
         }
-        let Some(member_size) = parse_ar_decimal_size(&bytes[offset + 48..offset + 58]) else {
+        let Some(member_size) = std::str::from_utf8(&bytes[offset + 48..offset + 58])
+            .ok()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<usize>().ok())
+        else {
             malformed_seen = true;
             break;
         };
@@ -1382,17 +1377,27 @@ struct LandlockRulesetAttr {
 }
 
 #[cfg(target_os = "linux")]
-#[repr(C)]
-struct LandlockPathBeneathAttr {
-    allowed_access: u64,
-    parent_fd: i32,
+#[repr(C, align(8))]
+struct LandlockPathBeneathRaw([u8; 12]);
+
+#[cfg(target_os = "linux")]
+impl LandlockPathBeneathRaw {
+    const fn new(allowed_access: u64, parent_fd: i32) -> Self {
+        let access = allowed_access.to_ne_bytes();
+        let fd = parent_fd.to_ne_bytes();
+        Self([
+            access[0], access[1], access[2], access[3], access[4], access[5], access[6], access[7], fd[0], fd[1],
+            fd[2], fd[3],
+        ])
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_landlock_abi_version() -> i32 {
-    static LANDLOCK_ABI: OnceLock<i32> = OnceLock::new();
-    *LANDLOCK_ABI.get_or_init(|| {
-        let rc = unsafe {
+fn linux_landlock_handled_fs() -> Option<u64> {
+    static HANDLED_FS: OnceLock<Option<u64>> = OnceLock::new();
+    *HANDLED_FS.get_or_init(|| {
+        // SAFETY: Querying Landlock ABI version with NULL attr and size 0 is read-only.
+        let abi = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 std::ptr::null::<LandlockRulesetAttr>(),
@@ -1400,22 +1405,17 @@ fn linux_landlock_abi_version() -> i32 {
                 LANDLOCK_CREATE_RULESET_VERSION,
             )
         };
-        i32::try_from(rc).ok().filter(|version| *version > 0).unwrap_or(0)
+        match i32::try_from(abi) {
+            Ok(version) if version >= 2 => Some(LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER),
+            Ok(1) => Some(LANDLOCK_ABI_V1_ALL_FS),
+            _ => None,
+        }
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux_landlock_abi_version() -> i32 {
-    0
-}
-
-#[cfg(target_os = "linux")]
-const fn landlock_handled_fs_mask(abi: i32) -> u64 {
-    if abi >= 2 {
-        LANDLOCK_ABI_V1_ALL_FS | LANDLOCK_ACCESS_FS_REFER
-    } else {
-        LANDLOCK_ABI_V1_ALL_FS
-    }
+fn linux_landlock_handled_fs() -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1438,30 +1438,24 @@ impl Drop for PreparedLandlockRules {
 }
 
 #[cfg(target_os = "linux")]
-fn add_landlock_path_entry(map: &mut BTreeMap<PathBuf, u64>, path: &Path, access: u64) {
-    let Ok(meta) = fs::metadata(path) else {
-        return;
-    };
-    let effective = if meta.is_dir() {
-        access
-    } else {
-        access & LANDLOCK_ACCESS_FILE_ONLY_MASK
-    };
-    if effective == 0 {
-        return;
-    }
-    *map.entry(path.to_path_buf()).or_insert(0) |= effective;
+fn record_landlock_allowlist_path(map: &mut BTreeMap<PathBuf, u64>, path: &Path, access: u64) {
+    let mut candidates = [Some(path.to_path_buf()), None];
     if let Ok(canon) = fs::canonicalize(path)
         && canon != path
-        && let Ok(canon_meta) = fs::metadata(&canon)
     {
-        let canon_effective = if canon_meta.is_dir() {
+        candidates[1] = Some(canon);
+    }
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        let effective = if meta.is_dir() {
             access
         } else {
             access & LANDLOCK_ACCESS_FILE_ONLY_MASK
         };
-        if canon_effective != 0 {
-            *map.entry(canon).or_insert(0) |= canon_effective;
+        if effective != 0 {
+            *map.entry(candidate).or_insert(0) |= effective;
         }
     }
 }
@@ -1474,27 +1468,27 @@ fn prepare_hermetic_sandbox_rules(
 ) -> Result<PreparedLandlockRules, RunError> {
     use std::os::unix::ffi::OsStrExt;
 
-    let handled_access_fs = landlock_handled_fs_mask(linux_landlock_abi_version());
+    let handled_access_fs = linux_landlock_handled_fs().unwrap_or(LANDLOCK_ABI_V1_ALL_FS);
     let mut allowlist: BTreeMap<PathBuf, u64> = BTreeMap::new();
 
     // Read+Exec allowlist for system libraries, Nix store, toolchain, and workspace sources.
     for sys_path in ["/nix/store", "/lib", "/lib64", "/usr", "/run/current-system/sw", "/dev"] {
-        add_landlock_path_entry(&mut allowlist, Path::new(sys_path), LANDLOCK_ACCESS_RO_EXEC);
+        record_landlock_allowlist_path(&mut allowlist, Path::new(sys_path), LANDLOCK_ACCESS_RO_EXEC);
     }
-    add_landlock_path_entry(&mut allowlist, &toolchain.canonical_sysroot, LANDLOCK_ACCESS_RO_EXEC);
+    record_landlock_allowlist_path(&mut allowlist, &toolchain.canonical_sysroot, LANDLOCK_ACCESS_RO_EXEC);
     if let Some(bin_dir) = toolchain.canonical_rustc.parent() {
-        add_landlock_path_entry(&mut allowlist, bin_dir, LANDLOCK_ACCESS_RO_EXEC);
+        record_landlock_allowlist_path(&mut allowlist, bin_dir, LANDLOCK_ACCESS_RO_EXEC);
         if let Some(tc_root) = bin_dir.parent() {
-            add_landlock_path_entry(&mut allowlist, tc_root, LANDLOCK_ACCESS_RO_EXEC);
+            record_landlock_allowlist_path(&mut allowlist, tc_root, LANDLOCK_ACCESS_RO_EXEC);
         }
     }
-    add_landlock_path_entry(&mut allowlist, canonical_workspace, LANDLOCK_ACCESS_RO_EXEC);
+    record_landlock_allowlist_path(&mut allowlist, canonical_workspace, LANDLOCK_ACCESS_RO_EXEC);
 
     // Read-Write allowlist for declared build output directory (including `.stage/<crate>`, with
     // `LANDLOCK_ACCESS_FS_REFER` on ABI >= 2 so rustc can rename temp files out of `TMPDIR`) and
     // `/dev/null` (masked to `LANDLOCK_ACCESS_FILE_ONLY_MASK`).
-    add_landlock_path_entry(&mut allowlist, canonical_out_dir, handled_access_fs);
-    add_landlock_path_entry(&mut allowlist, Path::new("/dev/null"), LANDLOCK_ABI_V1_ALL_FS);
+    record_landlock_allowlist_path(&mut allowlist, canonical_out_dir, handled_access_fs);
+    record_landlock_allowlist_path(&mut allowlist, Path::new("/dev/null"), LANDLOCK_ABI_V1_ALL_FS);
 
     let mut guard = PreparedLandlockRules {
         handled_access_fs,
@@ -1553,10 +1547,7 @@ fn install_hermetic_sandbox_pre_exec(cmd: &mut Command, prepared: &PreparedLandl
             let mut failed: Option<io::Error> = None;
 
             for &(parent_fd, allowed_access) in &child_rules {
-                let rule = LandlockPathBeneathAttr {
-                    allowed_access,
-                    parent_fd,
-                };
+                let rule = LandlockPathBeneathRaw::new(allowed_access, parent_fd);
                 let rc =
                     libc::syscall(libc::SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule, 0_u32);
                 if rc != 0 {
@@ -1568,10 +1559,7 @@ fn install_hermetic_sandbox_pre_exec(cmd: &mut Command, prepared: &PreparedLandl
             if failed.is_none() {
                 let proc_self_fd = libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
                 if proc_self_fd >= 0 {
-                    let rule = LandlockPathBeneathAttr {
-                        allowed_access: LANDLOCK_ACCESS_RO_EXEC,
-                        parent_fd: proc_self_fd,
-                    };
+                    let rule = LandlockPathBeneathRaw::new(LANDLOCK_ACCESS_RO_EXEC, proc_self_fd);
                     let rc = libc::syscall(
                         libc::SYS_landlock_add_rule,
                         ruleset_fd,
@@ -1697,12 +1685,12 @@ fn split_dep_info_tokens(rhs: &str) -> Vec<String> {
     let mut chars = rhs.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            if let Some(&next) = chars.peek() {
-                if matches!(next, ' ' | '\t' | ':' | '#' | '\\') {
-                    chars.next();
-                    cur.push(next);
-                    continue;
-                }
+            if let Some(&next) = chars.peek()
+                && matches!(next, ' ' | '\t' | ':' | '#' | '\\')
+            {
+                chars.next();
+                cur.push(next);
+                continue;
             }
             cur.push(ch);
         } else if ch.is_ascii_whitespace() {
@@ -2264,7 +2252,7 @@ fn build_single_workspace_crate(crate_idx: usize, ctx: CrateBuildContext<'_>) ->
                 }
             }
 
-            let landlock_active = cfg!(target_os = "linux") && hermetic_sandbox && linux_landlock_abi_version() > 0;
+            let landlock_active = hermetic_sandbox && linux_landlock_handled_fs().is_some();
             let net_ns_isolated = cfg!(target_os = "linux") && hermetic_sandbox;
             let pre_admission = decide_sandbox_admission(SandboxFacts {
                 landlock_active,

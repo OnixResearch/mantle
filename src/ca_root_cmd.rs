@@ -945,7 +945,7 @@ fn parse_sync_args(args: &[String], is_leading_json: bool) -> Result<ParsedRootC
     Ok(ParsedRootCommand::Sync { req, is_json })
 }
 
-fn parse_flag_value<'a>(args: &'a [String], idx: usize) -> Result<(&'a str, &'a str, usize), RunError> {
+fn parse_flag_value(args: &[String], idx: usize) -> Result<(&str, &str, usize), RunError> {
     let tok = args[idx].as_str();
     if let Some((flag, val)) = tok.split_once('=') {
         return Ok((flag, val, 1));

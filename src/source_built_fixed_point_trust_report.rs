@@ -721,12 +721,7 @@ pub(crate) struct FixedPointStageObservation {
     pub(crate) audit_files: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MantleMeasuredFile {
-    pub(crate) path: String,
-    pub(crate) digest_blake3: String,
-}
+pub(crate) type MantleMeasuredFile = mantlepkgs_core::ManifestArtifact;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -745,14 +740,7 @@ pub(crate) struct MantleStageOrchestrator {
     pub(crate) executable_producer: Option<(String, String)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MantleStageSmoke {
-    pub(crate) action_id: String,
-    pub(crate) exit_code: i32,
-    pub(crate) stdout: MantleMeasuredFile,
-    pub(crate) stderr: MantleMeasuredFile,
-}
+pub(crate) type MantleStageSmoke = MantleCommandCompletion;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2316,10 +2304,7 @@ pub(crate) fn validate_stage_evidence(evidence: &[SourceBuiltStageEvidence]) -> 
             ("output", stage.output_digest_blake3.as_str()),
             ("recipe journal", stage.execution_journal_digest_blake3.as_str()),
         ] {
-            validate_digest(&DigestExpectation {
-                label: &format!("{} {label}", stage.stage_id),
-                digest,
-            })?;
+            validate_digest(&format!("{} {label}", stage.stage_id), digest)?;
         }
         let stage_is_complete = [
             stage.status == STAGE_STATUS_COMPLETE,
@@ -2334,10 +2319,7 @@ pub(crate) fn validate_stage_evidence(evidence: &[SourceBuiltStageEvidence]) -> 
             return Err(receipt_error(format!("stage evidence {} is incomplete", stage.stage_id)));
         }
         for digest in &stage.audit_digests_blake3 {
-            validate_digest(&DigestExpectation {
-                label: "stage audit",
-                digest,
-            })?;
+            validate_digest("stage audit", digest)?;
         }
     }
     assert_eq!(ids.len(), STAGE_EVIDENCE_COUNT);
@@ -2551,19 +2533,13 @@ pub(crate) fn hash_file_allow_empty(path: &Path) -> Result<String, RunError> {
     debug_assert!(path.is_file());
     Ok(digest)
 }
-/// A labelled digest that must be a lowercase BLAKE3 hex string.
-struct DigestExpectation<'a> {
-    label: &'a str,
-    digest: &'a str,
-}
-
-fn validate_digest(expectation: &DigestExpectation<'_>) -> Result<(), RunError> {
-    let is_valid = expectation.digest.len() == BLAKE3_HEX_LENGTH
-        && expectation.digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+fn validate_digest(label: &str, digest: &str) -> Result<(), RunError> {
+    let is_valid = digest.len() == BLAKE3_HEX_LENGTH
+        && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     if !is_valid {
-        return Err(receipt_error(format!("{} is not a lowercase BLAKE3 digest", expectation.label)));
+        return Err(receipt_error(format!("{label} is not a lowercase BLAKE3 digest")));
     }
-    assert!(!expectation.label.is_empty());
+    assert!(!label.is_empty());
     debug_assert!(is_valid);
     Ok(())
 }

@@ -620,12 +620,57 @@ pub struct StoreDeltaSyncItemReport {
 
 /// Summary of post-sync local Mantle store NAR ingestion and materialization when `--import-store`
 /// is enabled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreDeltaImportReport {
-    pub imported_count: u64,
-    pub skipped_already_present_count: u64,
-    pub total_nar_bytes: u64,
-    pub imported_store_paths: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreDeltaImportReport(pub crunch_store::CatalogNarImportReport);
+
+impl std::ops::Deref for StoreDeltaImportReport {
+    type Target = crunch_store::CatalogNarImportReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for StoreDeltaImportReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut state = serializer.serialize_struct("StoreDeltaImportReport", 4)?;
+        state.serialize_field("imported_count", &self.0.imported_count)?;
+        state.serialize_field("skipped_already_present_count", &self.0.skipped_already_present_count)?;
+        state.serialize_field("total_nar_bytes", &self.0.total_nar_bytes)?;
+        state.serialize_field("imported_store_paths", &self.0.imported_store_paths)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StoreDeltaImportReport {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map: BTreeMap<String, serde_json::Value> = BTreeMap::deserialize(deserializer)?;
+        let imported_count = serde_json::from_value(
+            map.remove("imported_count").ok_or_else(|| serde::de::Error::missing_field("imported_count"))?,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let skipped_already_present_count = serde_json::from_value(
+            map.remove("skipped_already_present_count")
+                .ok_or_else(|| serde::de::Error::missing_field("skipped_already_present_count"))?,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let total_nar_bytes = serde_json::from_value(
+            map.remove("total_nar_bytes").ok_or_else(|| serde::de::Error::missing_field("total_nar_bytes"))?,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let imported_store_paths = serde_json::from_value(
+            map.remove("imported_store_paths")
+                .ok_or_else(|| serde::de::Error::missing_field("imported_store_paths"))?,
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self(crunch_store::CatalogNarImportReport {
+            imported_count,
+            skipped_already_present_count,
+            total_nar_bytes,
+            imported_store_paths,
+        }))
+    }
 }
 
 /// Deterministic summary report emitted by `mantle store delta sync`.
@@ -1222,7 +1267,7 @@ enum TcpPeerOutcome {
     Shutdown,
 }
 
-struct PeerServeOutcome {
+struct ServeCounters {
     served_count: u64,
     failed_count: u64,
     requests: Vec<StoreDeltaServeRequestReport>,
@@ -1266,7 +1311,7 @@ async fn drain_peer_tasks_gracefully<T: 'static>(
 fn record_tcp_peer_outcome(
     joined: Option<Result<TcpPeerOutcome, tokio::task::JoinError>>,
     coordinator: &ServeCoordinator,
-    counters: &mut QuicServeCounters,
+    counters: &mut ServeCounters,
 ) {
     match joined {
         Some(Ok(TcpPeerOutcome::Served(request_report))) => {
@@ -1295,9 +1340,9 @@ fn record_tcp_peer_outcome(
 }
 
 fn merge_peer_serve_outcome(
-    joined: Option<Result<PeerServeOutcome, tokio::task::JoinError>>,
+    joined: Option<Result<ServeCounters, tokio::task::JoinError>>,
     coordinator: &ServeCoordinator,
-    counters: &mut QuicServeCounters,
+    counters: &mut ServeCounters,
 ) {
     match joined {
         Some(Ok(outcome)) => {
@@ -1363,7 +1408,7 @@ async fn serve_on_listener_with_controls(
         .max_requests
         .and_then(|limit| usize::try_from(limit).ok())
         .map_or(0, |count| count.min(MAX_RECORDED_SERVE_REQUESTS));
-    let mut counters = QuicServeCounters {
+    let mut counters = ServeCounters {
         served_count: 0,
         failed_count: 0,
         requests: Vec::with_capacity(initial_cap),
@@ -1504,12 +1549,6 @@ async fn serve_on_listener_with_controls(
     })
 }
 
-struct QuicServeCounters {
-    served_count: u64,
-    failed_count: u64,
-    requests: Vec<StoreDeltaServeRequestReport>,
-}
-
 enum QuicStreamAcceptOutcome {
     Stream(QuicAlpnStream),
     ClosedCleanly,
@@ -1597,7 +1636,7 @@ async fn serve_on_quic_server_with_controls(
         .max_requests
         .and_then(|limit| usize::try_from(limit).ok())
         .map_or(0, |count| count.min(MAX_RECORDED_SERVE_REQUESTS));
-    let mut counters = QuicServeCounters {
+    let mut counters = ServeCounters {
         served_count: 0,
         failed_count: 0,
         requests: Vec::with_capacity(initial_cap),
@@ -1613,7 +1652,7 @@ async fn serve_on_quic_server_with_controls(
             controls.stats_sink,
         )
     });
-    let mut peer_tasks: JoinSet<PeerServeOutcome> = JoinSet::new();
+    let mut peer_tasks: JoinSet<ServeCounters> = JoinSet::new();
 
     'accept: loop {
         let Some(permit) = acquire_peer_permit_or_stop(&peer_semaphore, &mut peer_tasks, &coordinator, &mut |joined| {
@@ -1736,13 +1775,13 @@ async fn serve_quic_connection(
     backend: Arc<StoreServeBackend>,
     negotiator: FastCdcPeerDeltaNegotiator,
     server_min_savings_bps: u16,
-) -> PeerServeOutcome {
+) -> ServeCounters {
     assert!(backend.has_source());
     assert!(server_min_savings_bps <= MAX_PEER_DELTA_SAVINGS_BPS);
     let peer_addr = conn.remote_addr();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_QUIC_CONN));
     let mut in_flight: JoinSet<Option<StoreDeltaServeRequestReport>> = JoinSet::new();
-    let mut counters = QuicServeCounters {
+    let mut counters = ServeCounters {
         served_count: 0,
         failed_count: 0,
         requests: Vec::new(),
@@ -1879,11 +1918,7 @@ async fn serve_quic_connection(
         }
     }
 
-    PeerServeOutcome {
-        served_count: counters.served_count,
-        failed_count: counters.failed_count,
-        requests: counters.requests,
-    }
+    counters
 }
 
 enum QuicTaskDrainOutcome {
@@ -1895,7 +1930,7 @@ enum QuicTaskDrainOutcome {
 async fn drain_next_quic_task_or_shutdown(
     in_flight: &mut JoinSet<Option<StoreDeltaServeRequestReport>>,
     coordinator: &ServeCoordinator,
-    counters: &mut QuicServeCounters,
+    counters: &mut ServeCounters,
 ) -> QuicTaskDrainOutcome {
     assert!(!in_flight.is_empty());
     tokio::select! {
@@ -1913,7 +1948,7 @@ async fn drain_next_quic_task_or_shutdown(
 async fn drain_quic_tasks_gracefully_on_shutdown(
     in_flight: &mut JoinSet<Option<StoreDeltaServeRequestReport>>,
     coordinator: &ServeCoordinator,
-    counters: &mut QuicServeCounters,
+    counters: &mut ServeCounters,
 ) {
     if in_flight.is_empty() {
         return;
@@ -1939,7 +1974,7 @@ async fn drain_quic_tasks_gracefully_on_shutdown(
 fn record_quic_stream_outcome(
     joined: Option<Result<Option<StoreDeltaServeRequestReport>, tokio::task::JoinError>>,
     coordinator: &ServeCoordinator,
-    counters: &mut QuicServeCounters,
+    counters: &mut ServeCounters,
 ) -> bool {
     match joined {
         Some(Ok(Some(request_report))) => {
@@ -2777,12 +2812,7 @@ async fn import_synced_catalog_into_store(
     drop(store);
     drop(guard);
 
-    Ok(StoreDeltaImportReport {
-        imported_count: report.imported_count,
-        skipped_already_present_count: report.skipped_already_present_count,
-        total_nar_bytes: report.total_nar_bytes,
-        imported_store_paths: report.imported_store_paths,
-    })
+    Ok(StoreDeltaImportReport(report))
 }
 
 fn validate_sync_concurrency(concurrency: usize, transport: StoreDeltaTransport) -> Result<usize, RunError> {
@@ -3849,18 +3879,19 @@ struct ServeBackingHandle {
 
 struct BoundedAsyncVecWriter {
     bytes: Vec<u8>,
-    max_bytes: usize,
+    max_bytes: std::num::NonZeroUsize,
 }
 
 impl BoundedAsyncVecWriter {
     fn with_limit(expected_size: u64, max_bytes: u64) -> Result<Self, RunError> {
-        assert!(max_bytes > 0);
-        let limit_usize = usize::try_from(max_bytes).map_err(|_| {
-            RunError::Internal(format!("configured --max-payload-bytes ({max_bytes}) exceeds addressable memory"))
+        let limit_usize = usize::try_from(max_bytes).ok().and_then(std::num::NonZeroUsize::new).ok_or_else(|| {
+            RunError::Internal(format!(
+                "configured --max-payload-bytes ({max_bytes}) must be positive and fit in addressable memory"
+            ))
         })?;
         let initial_cap = usize::try_from(expected_size)
             .unwrap_or(0)
-            .min(limit_usize)
+            .min(limit_usize.get())
             .min(MAX_NAR_EXPORT_INITIAL_CAPACITY_BYTES);
         Ok(Self {
             bytes: Vec::with_capacity(initial_cap),
@@ -3876,7 +3907,7 @@ impl BoundedAsyncVecWriter {
 impl AsyncWrite for BoundedAsyncVecWriter {
     fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let next_len = self.bytes.len().saturating_add(buf.len());
-        if next_len > self.max_bytes {
+        if next_len > self.max_bytes.get() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("exported store NAR exceeds configured --max-payload-bytes bound ({} bytes)", self.max_bytes),
