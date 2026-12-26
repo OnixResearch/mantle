@@ -655,26 +655,16 @@ fn select_host_cc(
 
 fn host_compiler_candidates(observer: &mut impl HostCompilerProbeObserver) -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(HOST_COMPILER_CANDIDATE_MAX);
-    let nix_store = source_io_capability(BootstrapEffect::MaterializeProvider, || {
-        Command::new("nix-store").args(["-qR", "/run/current-system"]).output()
-    });
-    observe_compiler_output(observer, Path::new("nix-store"), &nix_store);
-    if let Ok(output) = nix_store {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if line.contains("gcc-wrapper") && !line.contains("-man") {
-                append_compiler_candidate(&mut candidates, PathBuf::from(line.trim()).join("bin/gcc"));
-            }
-        }
-    }
-    if candidates.is_empty() {
-        for store_root in CANONICAL_STORE_ROOTS {
-            if let Ok(entries) = fs::read_dir(store_root) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_text = name.to_string_lossy();
-                    if name_text.contains("gcc-wrapper") && !name_text.contains("-man") {
-                        append_compiler_candidate(&mut candidates, entry.path().join("bin/gcc"));
-                    }
+    // Scan canonical store roots (/mantle/store first, /nix/store second) directly in pure Rust
+    // without spawning any `nix-store` subprocess.
+    for store_root in CANONICAL_STORE_ROOTS {
+        let dir_entries = source_io_capability(BootstrapEffect::MaterializeProvider, || fs::read_dir(store_root));
+        if let Ok(entries) = dir_entries {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_text = name.to_string_lossy();
+                if name_text.contains("gcc-wrapper") && !name_text.contains("-man") {
+                    append_compiler_candidate(&mut candidates, entry.path().join("bin/gcc"));
                 }
             }
         }

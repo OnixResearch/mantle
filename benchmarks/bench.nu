@@ -12,17 +12,26 @@
 #   nix run .#proofs                        # Same (--proofs-only) via Nix flake app
 
 const VERUS_RLIMIT = 30
+const STORE_ROOTS = ["/mantle/store", "/nix/store"]
+
+def find-in-stores [rel_glob: string]: nothing -> string {
+    for root in $STORE_ROOTS {
+        if ($root | path exists) {
+            let hits = (glob $"($root)/($rel_glob)")
+            if not ($hits | is-empty) {
+                return ($hits | first | path expand)
+            }
+        }
+    }
+    ""
+}
 
 def find-verus []: nothing -> string {
     let from_path = (which verus | get -o 0.path | default "")
     if not ($from_path | is-empty) {
         return ($from_path | path expand)
     }
-    let store_hits = (glob "/nix/store/*-octet-production-verus*/bin/verus")
-    if not ($store_hits | is-empty) {
-        return ($store_hits | first | path expand)
-    }
-    ""
+    find-in-stores "*-octet-production-verus*/bin/verus"
 }
 
 def find-z3 [verus_bin: string]: nothing -> string {
@@ -45,15 +54,15 @@ def find-z3 [verus_bin: string]: nothing -> string {
 def find-linker-dirs []: nothing -> list<string> {
     mut extra = []
     if (which clang | is-empty) {
-        let clang_bins = (glob "/nix/store/*-clang-wrapper-*/bin/clang")
-        if not ($clang_bins | is-empty) {
-            $extra = ($extra | append ($clang_bins | first | path dirname))
+        let clang_bin = (find-in-stores "*-clang-wrapper-*/bin/clang")
+        if not ($clang_bin | is-empty) {
+            $extra = ($extra | append ($clang_bin | path dirname))
         }
     }
     if (which ld.lld | is-empty) {
-        let lld_bins = (glob "/nix/store/*-lld-*/bin/ld.lld")
-        if not ($lld_bins | is-empty) {
-            $extra = ($extra | append ($lld_bins | first | path dirname))
+        let lld_bin = (find-in-stores "*-lld-*/bin/ld.lld")
+        if not ($lld_bin | is-empty) {
+            $extra = ($extra | append ($lld_bin | path dirname))
         }
     }
     $extra
@@ -71,7 +80,7 @@ def proof-cache-dir []: nothing -> string {
 def run-verus-proofs [repo_root: string, use_cache: bool] {
     let verus_bin = (find-verus)
     if ($verus_bin | is-empty) {
-        error make { msg: "verus binary not found on PATH or in /nix/store/*-octet-production-verus*/bin/verus" }
+        error make { msg: "verus binary not found on PATH or in {/mantle/store,/nix/store}/*-octet-production-verus*/bin/verus" }
     }
     let verus_store = ($verus_bin | path expand)
     let z3_store = (find-z3 $verus_store)

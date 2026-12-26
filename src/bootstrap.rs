@@ -47,7 +47,11 @@ pub fn generate_seed_ncl(entries: &[(String, String)]) -> String {
     ncl.push_str("#\n");
     ncl.push_str("# Pin these paths as GC roots:\n");
     for (_, path) in entries {
-        ncl.push_str(&format!("#   nix-store --add-root /nix/var/nix/gcroots/crunch-seed -r {path}\n"));
+        if path.starts_with("/mantle/store/") {
+            ncl.push_str(&format!("#   mantle store pin {path}\n"));
+        } else {
+            ncl.push_str(&format!("#   nix-store --add-root /nix/var/nix/gcroots/crunch-seed -r {path}\n"));
+        }
     }
     ncl.push_str("\nlet { StorePath, .. } = import \"contracts.ncl\" in\n\n{\n");
 
@@ -60,11 +64,40 @@ pub fn generate_seed_ncl(entries: &[(String, String)]) -> String {
     ncl
 }
 
-/// Resolve a package using nix-build, falling back to `nix build`.
+/// Resolve a package from `/mantle/store` directly in pure Rust before falling back to Nix.
+pub fn resolve_in_store_dir(store_dir: &Path, pkg: &str) -> Option<String> {
+    if pkg.is_empty() || pkg.contains('/') {
+        return None;
+    }
+    let needle = format!("-{pkg}");
+    let entries = std::fs::read_dir(store_dir).ok()?;
+    let mut best: Option<String> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.ends_with(".drv") || text.ends_with("-doc") || text.ends_with("-man") {
+            continue;
+        }
+        let is_match = text.split_once(&needle).is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with('-'));
+        if is_match {
+            let candidate = entry.path().to_string_lossy().into_owned();
+            if best.as_ref().is_none_or(|prev| candidate > *prev) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+/// Resolve a package from `/mantle/store` first, falling back to legacy `nix-build` / `nix build`.
 pub fn nix_resolve(pkg: &str) -> Result<String, RunError> {
     use std::process::Command as Cmd;
     debug_assert!(!pkg.is_empty());
     debug_assert!(!pkg.contains('/'));
+
+    if let Some(mantle_path) = resolve_in_store_dir(Path::new("/mantle/store"), pkg) {
+        return Ok(mantle_path);
+    }
 
     let result = Cmd::new("nix-build").args(["<nixpkgs>", "-A", pkg, "--no-out-link"]).output();
 
@@ -1271,5 +1304,23 @@ mod tests {
         let target_include = stage_root.join(&provider.target).join("include").join("linux");
         assert!(target_include.join("capability.h").exists());
         assert!(target_include.join("loop.h").exists());
+    }
+
+    #[test]
+    fn resolve_in_store_dir_prefers_canonical_package_and_skips_drv_and_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clang-18.1.drv")).unwrap();
+        std::fs::create_dir_all(dir.path().join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-clang-18.1-doc")).unwrap();
+        std::fs::create_dir_all(dir.path().join("cccccccccccccccccccccccccccccccc-clang-18.1")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dddddddddddddddddddddddddddddddd-clang-19.1")).unwrap();
+
+        let resolved = resolve_in_store_dir(dir.path(), "clang").expect("clang resolved from store");
+        assert!(resolved.ends_with("dddddddddddddddddddddddddddddddd-clang-19.1"));
+        assert!(resolve_in_store_dir(dir.path(), "nonexistent").is_none());
+        assert!(resolve_in_store_dir(dir.path(), "bad/name").is_none());
+
+        let ncl = generate_seed_ncl(&[("clang".to_string(), "/mantle/store/ddd-clang-19.1".to_string())]);
+        assert!(ncl.contains("mantle store pin /mantle/store/ddd-clang-19.1"));
+        assert!(!ncl.contains("nix-store --add-root"));
     }
 }

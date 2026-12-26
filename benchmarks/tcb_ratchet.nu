@@ -1198,5 +1198,64 @@ def main [repo_root: string = "."] {
     }
     print "  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, schema=mantle.sota-vs-nix-bundle.v1]"
 
-    print "[tcb-ratchet] ALL 36 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec (Zero Headroom)
+    print "[tcb-ratchet] Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec"
+    let allowed_nix_compat_files = [
+        "src/bootstrap.rs"
+        "src/flake_devshell_bridge.rs"
+        "src/nix_accel_cmd.rs"
+    ]
+    let nix_exec_re = '(?:Command|Cmd)::new\(\s*(?:"nix(?:-store|-build|-instantiate|-env|-shell)?"|&?nix_bin\b)'
+    mut g37_crate_hits = []
+    for f in $crate_rs_files {
+        let rel = ($f | path expand | path relative-to $abs_root)
+        let prod = ((open --raw $f) | split row "#[cfg(test)]" | first)
+        for row in ($prod | lines | enumerate) {
+            let trimmed = ($row.item | str trim)
+            if ($trimmed | is-empty) or ($trimmed | str starts-with "//") {
+                continue
+            }
+            if ($trimmed =~ $nix_exec_re) {
+                $g37_crate_hits = ($g37_crate_hits | append $"($rel):($row.index + 1)")
+            }
+        }
+    }
+    if ($g37_crate_hits | length) > 0 {
+        let joined = ($g37_crate_hits | str join ', ')
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 37 forbids production Nix subprocesses in crates/*/src/: ($joined)" }
+    }
+    mut g37_src_hits = []
+    mut g37_unquarantined = []
+    for f in $src_rs_files {
+        let rel = ($f | path expand | path relative-to $abs_root)
+        let prod = ((open --raw $f) | split row "#[cfg(test)]" | first)
+        for row in ($prod | lines | enumerate) {
+            let trimmed = ($row.item | str trim)
+            if ($trimmed | is-empty) or ($trimmed | str starts-with "//") {
+                continue
+            }
+            if ($trimmed =~ $nix_exec_re) {
+                let loc = $"($rel):($row.index + 1)"
+                $g37_src_hits = ($g37_src_hits | append $loc)
+                if not ($rel in $allowed_nix_compat_files) {
+                    $g37_unquarantined = ($g37_unquarantined | append $loc)
+                }
+            }
+        }
+    }
+    if ($g37_unquarantined | length) > 0 {
+        let joined = ($g37_unquarantined | str join ', ')
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 37 detected unquarantined production Nix subprocesses outside compat boundary: ($joined)" }
+    }
+    let g37_src_count = ($g37_src_hits | length)
+    if $g37_src_count > 5 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 37 production Nix subprocess count ($g37_src_count) exceeds ceiling 5" }
+    }
+    let srp_prod = ((open --raw ($repo_root | path join "src/source_root_provider.rs")) | split row "#[cfg(test)]" | first)
+    if ($srp_prod =~ $nix_exec_re) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 37 forbids Nix subprocesses in src/source_root_provider.rs" }
+    }
+    print $"  [PASS] Gate 37: Nix subprocess quarantine locked [crates=0/0, src=($g37_src_count)/5 in 3 compat files, source_root_provider=0]"
+
+    print "[tcb-ratchet] ALL 37 MONOTONIC TCB RATCHETS PASSED."
 }

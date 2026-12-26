@@ -8,9 +8,16 @@
 # Usage:
 #   nu benchmarks/nix_elimination_ratchet.nu [repo_root] [--json]
 
-const MAX_NIX_FILES = 15
+const MAX_NIX_FILES = 9
 const MAX_BENCHMARK_NIX_INVOCATIONS = 0
 const MAX_DEVSHELL_WALL_MS = 1000
+const MAX_CRATE_NIX_SUBPROCESSES = 0
+const MAX_SRC_NIX_SUBPROCESSES = 5
+const ALLOWED_NIX_COMPAT_SRC_FILES = [
+    "src/bootstrap.rs"
+    "src/flake_devshell_bridge.rs"
+    "src/nix_accel_cmd.rs"
+]
 
 def resolve-repo-root [repo_root: string]: nothing -> string {
     let expanded = ($repo_root | path expand)
@@ -37,7 +44,7 @@ def main [
     mut checks = []
     mut all_passed = true
 
-    # 1. Exact `.nix` file count ceiling in repo (zero headroom: <= 15).
+    # 1. Exact `.nix` file count ceiling in repo (zero headroom: <= 9).
     let nix_files = (
         glob ($root | path join "**/*.nix") --exclude ["**/.git/**", "**/target/**"]
         | each {|f| $f | path relative-to $root }
@@ -164,6 +171,64 @@ def main [
         detail: $"mantle_shell.nu --check --json: ok=($shell_ok) nix_invocations=($shell_nix_invoc) wall=($shell_wall_ms)ms < ($MAX_DEVSHELL_WALL_MS)ms \(internal=($shell_internal_ms)ms, config=($shell_config_src)\)",
     })
 
+    # 5. Production Rust Nix-subprocess quarantine (crates == 0, src <= 5 strictly in 3 compat files).
+    let prod_src_files = (glob ($root | path join "src/**/*.rs") | sort)
+    let prod_crate_files = (glob ($root | path join "crates/*/src/**/*.rs") | sort)
+    let nix_exec_re = '(?:Command|Cmd)::new\(\s*(?:"nix(?:-store|-build|-instantiate|-env|-shell)?"|&?nix_bin\b)'
+    mut crate_nix_sites = []
+    for f in $prod_crate_files {
+        let rel = ($f | path relative-to $root)
+        let prod = ((open --raw $f) | split row "#[cfg(test)]" | first)
+        for row in ($prod | lines | enumerate) {
+            let trimmed = ($row.item | str trim)
+            if ($trimmed | is-empty) or ($trimmed | str starts-with "//") {
+                continue
+            }
+            if ($trimmed =~ $nix_exec_re) {
+                $crate_nix_sites = ($crate_nix_sites | append $"($rel):($row.index + 1): ($trimmed)")
+            }
+        }
+    }
+    mut src_nix_sites = []
+    mut unquarantined_src_sites = []
+    for f in $prod_src_files {
+        let rel = ($f | path relative-to $root)
+        let prod = ((open --raw $f) | split row "#[cfg(test)]" | first)
+        for row in ($prod | lines | enumerate) {
+            let trimmed = ($row.item | str trim)
+            if ($trimmed | is-empty) or ($trimmed | str starts-with "//") {
+                continue
+            }
+            if ($trimmed =~ $nix_exec_re) {
+                let hit = $"($rel):($row.index + 1): ($trimmed)"
+                $src_nix_sites = ($src_nix_sites | append $hit)
+                if not ($rel in $ALLOWED_NIX_COMPAT_SRC_FILES) {
+                    $unquarantined_src_sites = ($unquarantined_src_sites | append $hit)
+                }
+            }
+        }
+    }
+    let crate_nix_count = ($crate_nix_sites | length)
+    let src_nix_count = ($src_nix_sites | length)
+    let unquarantined_count = ($unquarantined_src_sites | length)
+    let c5_ok = (
+        ($crate_nix_count <= $MAX_CRATE_NIX_SUBPROCESSES)
+        and ($src_nix_count <= $MAX_SRC_NIX_SUBPROCESSES)
+        and ($unquarantined_count == 0)
+    )
+    if not $c5_ok { $all_passed = false }
+    $checks = ($checks | append {
+        id: "prod_nix_subprocess_quarantine",
+        passed: $c5_ok,
+        crate_nix_subprocesses: $crate_nix_count,
+        crate_ceiling: $MAX_CRATE_NIX_SUBPROCESSES,
+        src_nix_subprocesses: $src_nix_count,
+        src_ceiling: $MAX_SRC_NIX_SUBPROCESSES,
+        unquarantined_sites: $unquarantined_src_sites,
+        quarantined_files: $ALLOWED_NIX_COMPAT_SRC_FILES,
+        detail: $"prod nix subprocesses: crates=($crate_nix_count)/($MAX_CRATE_NIX_SUBPROCESSES), src=($src_nix_count)/($MAX_SRC_NIX_SUBPROCESSES) [unquarantined=($unquarantined_count)]",
+    })
+
     let t1 = (date now)
     let total_ms = ((($t1 - $t0) / 1ms) | math round --precision 3)
     let checks_total = ($checks | length)
@@ -182,6 +247,8 @@ def main [
             max_nix_files: $MAX_NIX_FILES,
             max_benchmark_nix_invocations: $MAX_BENCHMARK_NIX_INVOCATIONS,
             max_devshell_wall_ms: $MAX_DEVSHELL_WALL_MS,
+            max_crate_nix_subprocesses: $MAX_CRATE_NIX_SUBPROCESSES,
+            max_src_nix_subprocesses: $MAX_SRC_NIX_SUBPROCESSES,
         },
         checks: $checks,
     }
