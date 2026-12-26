@@ -61,6 +61,7 @@ pub mod bao_pagefault;
 pub mod bao_range_stream;
 pub mod drvcs_bridge;
 pub mod eval_cache_mesh;
+pub mod fleet_memo_crdt;
 pub mod remote_build_mesh;
 pub mod rust_cache_mesh;
 pub mod store_mesh;
