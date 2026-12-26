@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod edits;
 mod manifest;
+pub mod perturbation_oracle;
 mod population;
 mod recovery;
 mod semantics;
