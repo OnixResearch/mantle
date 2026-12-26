@@ -444,7 +444,7 @@ def main [repo_root: string = "."] {
             error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 21 module: ($full)" }
         }
         let raw = (open --raw $full)
-        let prod = ($raw | split row "#[cfg(test)]" | first)
+        let prod = ($raw | split row "\n#[cfg(test)]" | first)
         let code = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
         if not ($raw | str contains "#![forbid(unsafe_code)]") {
             error make { msg: $"[tcb-ratchet] FAIL: ($mod_path) must declare `#![forbid(unsafe_code)]`" }
@@ -640,7 +640,7 @@ def main [repo_root: string = "."] {
     for cow_mod in ["src/store_relocate.rs" "src/closure_graduate.rs"] {
         let full = ($repo_root | path join $cow_mod)
         let raw = (open --raw $full)
-        let prod = ($raw | split row "#[cfg(test)]" | first)
+        let prod = ($raw | split row "\n#[cfg(test)]" | first)
         if not ($raw | str contains "#![forbid(unsafe_code)]") {
             error make { msg: $"[tcb-ratchet] FAIL: ($cow_mod) must preserve `#![forbid(unsafe_code)]`" }
         }
@@ -1257,5 +1257,66 @@ def main [repo_root: string = "."] {
     }
     print $"  [PASS] Gate 37: Nix subprocess quarantine locked [crates=0/0, src=($g37_src_count)/5 in 3 compat files, source_root_provider=0]"
 
-    print "[tcb-ratchet] ALL 37 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 38: Iroh CA Store 100x Leaps 1-6 Sealed Linear Witnesses
+    print "[tcb-ratchet] Gate 38: Iroh CA Store 100x Leaps 1-6 Sealed Linear Witnesses"
+    let iroh_100x_specs = [
+        { file: "crates/mantle-iroh-mesh/src/bao_pagefault.rs", witness: "VerifiedBaoRangePage" }
+        { file: "crates/mantle-iroh-mesh/src/striped_swarm.rs", witness: "VerifiedSwarmAssembly" }
+        { file: "crates/crunch-delta-core/src/unified_cas_chunk.rs", witness: "VerifiedUnifiedChunkGraph" }
+        { file: "crates/mantle-iroh-mesh/src/fleet_memo_crdt.rs", witness: "VerifiedFleetMemoHit" }
+        { file: "crates/mantle-iroh-mesh/src/streaming_remote_build.rs", witness: "VerifiedStreamingBuildSession" }
+        { file: "crates/mantle-iroh-mesh/src/self_populating_store.rs", witness: "VerifiedIrohBlobPermit" }
+    ]
+    for spec in $iroh_100x_specs {
+        let full = ($repo_root | path join $spec.file)
+        if not ($full | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing Gate 38 module: ($spec.file)" }
+        }
+        let raw = (open --raw $full)
+        let prod = ($raw | split row "\n#[cfg(test)]" | first)
+        let code = ($prod | lines | where {|l| not (($l | str trim) | str starts-with "//") } | str join "\n")
+        if not ($raw | str contains '#![forbid(unsafe_code)]') {
+            error make { msg: $"[tcb-ratchet] FAIL: ($spec.file) must declare #![forbid(unsafe_code)]" }
+        }
+        for banned in ['#[allow(' '#![allow(' 'Command::new' 'std::process::Command'] {
+            if ($code | str contains $banned) {
+                error make { msg: $"[tcb-ratchet] FAIL: forbidden token ($banned) in production code of ($spec.file)" }
+            }
+        }
+        let f_lines = ($prod | lines)
+        mut struct_idx = -1
+        for i in 0..(($f_lines | length) - 1) {
+            if (($f_lines | get $i) | str contains $"pub struct ($spec.witness)") {
+                $struct_idx = $i
+                break
+            }
+        }
+        if $struct_idx < 0 {
+            error make { msg: $"[tcb-ratchet] FAIL: ($spec.file) missing sealed witness pub struct ($spec.witness)" }
+        }
+        mut w_attrs = []
+        mut cur = ($struct_idx - 1)
+        while $cur >= 0 {
+            let t = ($f_lines | get $cur | str trim)
+            if ($t | is-empty) {
+                $cur = ($cur - 1)
+                continue
+            }
+            if ($t | str starts-with "#[") {
+                $w_attrs = ($w_attrs | append $t)
+                $cur = ($cur - 1)
+            } else {
+                break
+            }
+        }
+        let attr_str = ($w_attrs | str join "\n")
+        for banned_derive in ["Clone" "Copy" "Default" "Deserialize"] {
+            if ($attr_str | str contains $banned_derive) {
+                error make { msg: $"[tcb-ratchet] FAIL: ($spec.witness) in ($spec.file) must not derive ($banned_derive)" }
+            }
+        }
+    }
+    print '  [PASS] Gate 38: 6 Iroh CA Store 100x linear witnesses sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero Command::new)'
+
+    print "[tcb-ratchet] ALL 38 MONOTONIC TCB RATCHETS PASSED."
 }
