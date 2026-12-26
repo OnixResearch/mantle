@@ -2577,6 +2577,8 @@ dependencies = [
  "fuse-backend-rs",
  "futures",
  "libc",
+ "mantle-build-contract",
+ "mantle-platform",
  "mantle-store-contract",
  "md-5 0.10.6",
  "nix-compat",
