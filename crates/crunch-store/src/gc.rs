@@ -2116,10 +2116,7 @@ fn symlink_exists(path: &Path) -> Result<bool, Error> {
 
 pub(crate) fn saturating_u32(len: usize) -> u32 {
     // Intentional saturation: signature/scan counts above u32::MAX are clamped.
-    match u32::try_from(len) {
-        Ok(value) => value,
-        Err(_) => u32::MAX,
-    }
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

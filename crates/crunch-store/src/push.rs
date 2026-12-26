@@ -181,7 +181,8 @@ pub struct PushedPath {
     pub nar_size: u64,
 }
 
-/// Export selected PathInfo entries to a flat Nix binary cache directory (uncompressed, legacy API).
+/// Export selected PathInfo entries to a flat Nix binary cache directory (uncompressed, legacy
+/// API).
 ///
 /// Layout:
 /// ```text
@@ -692,7 +693,8 @@ pub struct S3Endpoint {
 }
 
 impl S3Endpoint {
-    /// Parse `s3://bucket[/prefix]?endpoint=...&region=...[&scheme=http|https][&force_path_style=true|false]`.
+    /// Parse `s3://bucket[/prefix]?endpoint=...&region=...[&scheme=http|https][&
+    /// force_path_style=true|false]`.
     pub fn parse(raw: &str) -> Result<Self, Error> {
         let parsed = Url::parse(raw).map_err(|e| Error::Export(format!("invalid S3 URL '{raw}': {e}")))?;
         if parsed.scheme() != "s3" {
@@ -1204,7 +1206,6 @@ fn format_amz_date(unix_secs: u64) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::cloned_ref_to_slice_refs, clippy::unnecessary_map_or)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1485,9 +1486,11 @@ mod tests {
         let pi = make_signed_pathinfo(&handle, "hello", b"hello world").await;
 
         let dest = tmp.path().join("cache");
-        let report = export_paths_to_cache_dir(&handle, &[pi.clone()], &dest, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        let report = export_paths_to_cache_dir(&handle, std::slice::from_ref(&pi), &dest, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         assert_eq!(report.pushed_count, 1);
         assert_eq!(report.skipped_unsigned_count, 0);
@@ -1603,7 +1606,7 @@ mod tests {
         let opts = PushOptions { trust_unsigned: false };
 
         // First push.
-        let r1 = export_paths_to_cache_dir(&handle, &[pi.clone()], &dest, &opts).await.unwrap();
+        let r1 = export_paths_to_cache_dir(&handle, std::slice::from_ref(&pi), &dest, &opts).await.unwrap();
         assert_eq!(r1.pushed_count, 1);
 
         // Second push — same path.
@@ -1632,7 +1635,7 @@ mod tests {
         let narinfo_count = std::fs::read_dir(&dest)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().map_or(false, |ext| ext == "narinfo"))
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "narinfo"))
             .count();
         assert_eq!(narinfo_count, 3);
     }
@@ -1653,7 +1656,7 @@ mod tests {
         sign_pathinfo(&mut pi);
 
         let dest = tmp.path().join("cache");
-        export_paths_to_cache_dir(&handle, &[pi.clone()], &dest, &PushOptions { trust_unsigned: false })
+        export_paths_to_cache_dir(&handle, std::slice::from_ref(&pi), &dest, &PushOptions { trust_unsigned: false })
             .await
             .unwrap();
 
@@ -1718,9 +1721,11 @@ mod tests {
         let pi = make_signed_pathinfo(&handle, "hello", b"hello world").await;
 
         let dest = tmp.path().join("cache");
-        let report = export_paths_to_cache_dir(&handle, &[pi.clone()], &dest, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        let report = export_paths_to_cache_dir(&handle, std::slice::from_ref(&pi), &dest, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         assert_eq!(report.pushed_count, 1);
 
@@ -1762,7 +1767,9 @@ mod tests {
                 ..HttpPushOptions::default()
             };
             let summary =
-                export_paths_to_cache_dir_with_options(&push_store, &[pi.clone()], &cache_dir, &opts).await.unwrap();
+                export_paths_to_cache_dir_with_options(&push_store, std::slice::from_ref(&pi), &cache_dir, &opts)
+                    .await
+                    .unwrap();
 
             assert_eq!(summary.uploaded, 1, "case {label}");
             assert_eq!(summary.skipped_present, 0, "case {label}");
@@ -1809,15 +1816,10 @@ mod tests {
 
             // Round-trip back through Mantle's own `pull.rs` with strict signature verification!
             let mut pull_store = open_test_store(&tmp.path().join("pull")).await;
-            let pull_report = import_paths_from_cache_dir(
-                &pull_store,
-                &cache_dir,
-                None,
-                &PullOptions {
-                    trusted_public_keys: vec![test_verifying_key()],
-                    trust_unsigned: false,
-                },
-            )
+            let pull_report = import_paths_from_cache_dir(&pull_store, &cache_dir, None, &PullOptions {
+                trusted_public_keys: vec![test_verifying_key()],
+                trust_unsigned: false,
+            })
             .await
             .unwrap();
             assert_eq!(pull_report.imported_count, 1, "case {label}: pull failed");
@@ -1844,7 +1846,8 @@ mod tests {
 
         // 1. Unauthenticated push is rejected (401).
         let unauth_err =
-            push_paths_to_http_cache(&push_store, &[pi.clone()], &base_url, &HttpPushOptions::default()).await;
+            push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &base_url, &HttpPushOptions::default())
+                .await;
         assert!(unauth_err.is_err(), "unauthenticated push must fail");
 
         // 2. Authenticated push succeeds with zstd + .ls + .doi.
@@ -1855,7 +1858,7 @@ mod tests {
             realisations: vec![realisation.clone()],
             ..HttpPushOptions::default()
         };
-        let s1 = push_paths_to_http_cache(&push_store, &[pi.clone()], &base_url, &opts).await.unwrap();
+        let s1 = push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &base_url, &opts).await.unwrap();
         assert_eq!(s1.uploaded, 1);
         assert_eq!(s1.skipped_present, 0);
         assert_eq!(s1.listings_emitted, 1);
@@ -1883,7 +1886,7 @@ mod tests {
         assert!(nar_put_idx < narinfo_put_idx, "NAR must be uploaded before .narinfo");
 
         // 3. Second push without force deduplicates cleanly via HEAD (zero new PUTs!).
-        let s2 = push_paths_to_http_cache(&push_store, &[pi.clone()], &base_url, &opts).await.unwrap();
+        let s2 = push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &base_url, &opts).await.unwrap();
         assert_eq!(s2.uploaded, 0);
         assert_eq!(s2.skipped_present, 1);
         assert_eq!(s2.listings_emitted, 0);
@@ -1894,7 +1897,9 @@ mod tests {
 
         // 4. Push with force=true re-uploads.
         let force_opts = HttpPushOptions { force: true, ..opts };
-        let s3 = push_paths_to_http_cache(&push_store, &[pi.clone()], &base_url, &force_opts).await.unwrap();
+        let s3 = push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &base_url, &force_opts)
+            .await
+            .unwrap();
         assert_eq!(s3.uploaded, 1);
         assert_eq!(s3.skipped_present, 0);
 
@@ -1907,14 +1912,16 @@ mod tests {
             emit_listings: true,
             ..HttpPushOptions::default()
         };
-        let pushed = push_paths_to_http_cache(&push_store, &[pi.clone()], &open_url, &open_opts).await.unwrap();
+        let pushed = push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &open_url, &open_opts)
+            .await
+            .unwrap();
         assert_eq!(pushed.uploaded, 1);
 
         let mut pull_store = open_test_store(&tmp.path().join("http-pull")).await;
         let pull_report = import_paths_from_http_cache(
             &pull_store,
             &Url::parse(&open_url).unwrap(),
-            &[pi.store_path.clone()],
+            std::slice::from_ref(&pi.store_path),
             &PullOptions {
                 trusted_public_keys: vec![test_verifying_key()],
                 trust_unsigned: false,
@@ -2004,7 +2011,7 @@ mod tests {
             ..HttpPushOptions::default()
         };
 
-        let s1 = push_paths_to_http_cache(&push_store, &[pi.clone()], &s3_url, &opts).await.unwrap();
+        let s1 = push_paths_to_http_cache(&push_store, std::slice::from_ref(&pi), &s3_url, &opts).await.unwrap();
         assert_eq!(s1.uploaded, 1);
         assert_eq!(s1.listings_emitted, 1);
 
@@ -2018,7 +2025,7 @@ mod tests {
             assert!(guard.requests.iter().all(|r| {
                 r.headers
                     .get("authorization")
-                    .map_or(false, |h| h.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLEKEY123/"))
+                    .is_some_and(|h| h.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLEKEY123/"))
                     && r.headers.contains_key("x-amz-date")
                     && r.headers.contains_key("x-amz-content-sha256")
                     && r.headers.get("x-amz-security-token").map(String::as_str) == Some("temp-session-token")
@@ -2051,8 +2058,9 @@ mod tests {
             signing_key: Some(test_signing_key()),
             ..HttpPushOptions::default()
         };
-        let summary =
-            export_paths_to_cache_dir_with_options(&push_store, &[pi.clone()], &cache_dir, &opts).await.unwrap();
+        let summary = export_paths_to_cache_dir_with_options(&push_store, std::slice::from_ref(&pi), &cache_dir, &opts)
+            .await
+            .unwrap();
         assert_eq!(summary.uploaded, 1);
 
         let digest_b32 = nixbase32::encode(pi.store_path.digest());
@@ -2063,15 +2071,10 @@ mod tests {
 
         // Must pass strict signature verification in pull.rs!
         let pull_store = open_test_store(&tmp.path().join("sign-pull")).await;
-        let pull_report = import_paths_from_cache_dir(
-            &pull_store,
-            &cache_dir,
-            None,
-            &PullOptions {
-                trusted_public_keys: vec![test_verifying_key()],
-                trust_unsigned: false,
-            },
-        )
+        let pull_report = import_paths_from_cache_dir(&pull_store, &cache_dir, None, &PullOptions {
+            trusted_public_keys: vec![test_verifying_key()],
+            trust_unsigned: false,
+        })
         .await
         .unwrap();
         assert_eq!(pull_report.imported_count, 1);

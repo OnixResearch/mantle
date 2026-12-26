@@ -1,13 +1,5 @@
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    reason = "the published consume entry points keep their documented profile and receipt path arguments"
-)]
 //! Filesystem adapter for exact-byte evidence handoff, with no process/network effects.
 use std::collections::BTreeSet;
 use std::fs::File;

@@ -1,13 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in the store-capability-migration change evidence and scheduled for the
-// standalone hardening pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::ambiguous_params,
-    tigerstyle::assertion_density,
-    tigerstyle::bool_naming,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
 // r[impl foreign_derivation_import.realization_adapter]
@@ -1585,10 +1575,6 @@ pub fn drv_key_for(store_dir: &str, drv_path: &StorePath<String>) -> String {
     drv_path.to_absolute_path_with_prefix(store_dir)
 }
 
-#[allow(
-    tigerstyle::ambiguous_params,
-    reason = "stable compatibility wrapper admits logical prefix and derivation key into distinct roles"
-)]
 pub fn parse_drv_key(store_dir: &str, drv_key: &str) -> Option<StorePath<String>> {
     let store_dir = crunch_build::LogicalStorePrefix::new(store_dir).ok()?;
     let drv_key = crunch_build::DerivationKey::new(drv_key).ok()?;

@@ -2,14 +2,6 @@
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(tigerstyle)]
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::explicit_defaults,
-    reason = "the published observation DTO keeps its serde default option fields so absent identities stay readable"
-)]
 //! Identity-only consumers of externally authored contracts. No theorem admission.
 extern crate alloc;
 
@@ -90,11 +82,11 @@ pub struct Observation {
     pub externally_reported_outcome: String,
     pub checked_materials: Vec<String>,
     pub proof_acceptance: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub external_report_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub producer_job_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_graph_identity: Option<String>,
     pub boundary: String,
 }

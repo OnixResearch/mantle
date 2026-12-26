@@ -2790,11 +2790,6 @@ async fn ingest_verified_catalog_nar(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::cloned_ref_to_slice_refs,
-    clippy::type_complexity,
-    clippy::useless_conversion
-)]
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
@@ -3275,9 +3270,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Pull side: import into a fresh store.
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -3296,7 +3293,7 @@ mod tests {
         // Verify PathInfo was persisted.
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("imported PathInfo must exist");
@@ -3369,9 +3366,11 @@ mod tests {
 
         // Push and pull once.
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
         import_paths_from_cache_dir(&pull_store, &cache_dir, None, &default_pull_options()).await.unwrap();
@@ -3532,9 +3531,11 @@ mod tests {
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
 
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Corrupt the NAR file.
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
@@ -3556,9 +3557,11 @@ mod tests {
         let pi = make_signed_pathinfo(&push_store, "hello", b"hello world").await;
 
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Remove the NAR file.
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
@@ -3673,9 +3676,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-hello", b"hello over http").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -3692,7 +3697,7 @@ mod tests {
         assert_eq!(report.skipped_missing_nar_count, 0);
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("imported PathInfo must exist");
@@ -4324,9 +4329,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-skip-status")).await;
         let pi = make_signed_pathinfo(&push_store, "skip-status", b"skip status").await;
         let cache_dir = tmp.path().join("cache-skip-status");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(nar_route(&cache_dir, &pi.store_path), HttpResponse::Fixed {
             status_line: "HTTP/1.1 503 Service Unavailable".to_string(),
@@ -4637,9 +4644,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-present", b"present").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -4679,9 +4688,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-404", b"missing narinfo").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.remove(&format!("/{}", narinfo_file_name(&pi.store_path)));
         let server = HttpTestServer::spawn(routes);
@@ -4706,9 +4717,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-500", b"narinfo 500").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::Fixed {
             status_line: "HTTP/1.1 500 Internal Server Error".to_string(),
@@ -4736,9 +4749,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-403", b"narinfo 403").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{}", narinfo_file_name(&pi.store_path)), HttpResponse::Fixed {
             status_line: "HTTP/1.1 403 Forbidden".to_string(),
@@ -4766,9 +4781,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-narinfo-status", b"narinfo status").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let cases = [
             ("400", "HTTP/1.1 400 Bad Request"),
             ("401", "HTTP/1.1 401 Unauthorized"),
@@ -4804,9 +4821,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-bad-narinfo", b"bad narinfo").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(
             format!("/{}", narinfo_file_name(&pi.store_path)),
@@ -4833,9 +4852,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-untrusted", b"signed").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let other_secret = ed25519_dalek::SigningKey::from_bytes(&[99u8; 32]);
@@ -4865,9 +4886,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-absolute-url", b"ssrf").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         let narinfo_path = format!("/{}", narinfo_file_name(&pi.store_path));
         let narinfo_text = read_narinfo_text(&cache_dir, &pi.store_path);
@@ -4898,9 +4921,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-unknown-key-ok", b"unknown key").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -4926,9 +4951,11 @@ mod tests {
         let mut pi = make_signed_pathinfo(&push_store, "http-unsigned-reject", b"unsigned reject").await;
         pi.signatures.clear();
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: true })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull-reject-unsigned")).await;
@@ -4953,9 +4980,11 @@ mod tests {
         let mut pi = make_signed_pathinfo(&push_store, "http-unsigned", b"unsigned").await;
         pi.signatures.clear();
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: true })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -4980,9 +5009,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info", b"cache-info").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let mut missing_routes = cache_routes(&cache_dir);
         missing_routes.remove(&format!("/{NIX_CACHE_INFO_FILE_NAME}"));
@@ -5022,9 +5053,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-store-dir", b"dir mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(
             format!("/{NIX_CACHE_INFO_FILE_NAME}"),
@@ -5069,9 +5102,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-xz", b"compressed nar").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar_path = cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"));
@@ -5111,9 +5146,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store(&tmp.path().join("pull")).await;
@@ -5127,7 +5164,7 @@ mod tests {
         .unwrap();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*root.store_path.digest()).into())
+            .get(*root.store_path.digest())
             .await
             .unwrap()
             .expect("imported root must exist");
@@ -5148,9 +5185,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
 
         let pull_store = open_test_store_with_store_dir(&tmp.path().join("pull"), store_dir).await;
@@ -5164,7 +5203,7 @@ mod tests {
         .unwrap();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*root.store_path.digest()).into())
+            .get(*root.store_path.digest())
             .await
             .unwrap()
             .expect("imported root must exist");
@@ -5188,9 +5227,11 @@ mod tests {
         ])
         .await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[root.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&root), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let narinfo_text = read_narinfo_text(&cache_dir, &root.store_path);
         let cases = [
             ("malformed", "not-a-store-path".to_string()),
@@ -5218,7 +5259,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let imported_pi = pull_store.pathinfo_service().get((*root.store_path.digest()).into()).await.unwrap();
+            let imported_pi = pull_store.pathinfo_service().get(*root.store_path.digest()).await.unwrap();
 
             assert_eq!(report.imported_count, 0, "case={case_name}");
             assert_eq!(report.skipped_parse_error_count, 1, "case={case_name}");
@@ -5261,9 +5302,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info-client-error", b"client error").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let cases = [("401", "HTTP/1.1 401 Unauthorized"), ("410", "HTTP/1.1 410 Gone")];
 
         for (case_name, status_line) in cases {
@@ -5294,9 +5337,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-cache-info-redirect", b"redirected cache info").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         routes.insert(format!("/{NIX_CACHE_INFO_FILE_NAME}"), HttpResponse::redirect("/elsewhere"));
         let server = HttpTestServer::spawn(routes);
@@ -5319,9 +5364,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-nar-500", b"nar 500").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let mut routes = cache_routes(&cache_dir);
         routes.insert(nar_route, HttpResponse::Fixed {
@@ -5351,9 +5398,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-nar-status", b"nar status").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let cases = [
             ("401", "HTTP/1.1 401 Unauthorized"),
@@ -5390,9 +5439,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-redirect", b"redirect").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_route = format!("/nar/{}.nar", nixbase32::encode(&pi.nar_sha256));
         let mut routes = cache_routes(&cache_dir);
         routes.insert(nar_route, HttpResponse::redirect("file:///tmp/evil.nar"));
@@ -5418,13 +5469,16 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-multi-codec", b"multi codec").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar_path = cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"));
         let original_nar = std::fs::read(&original_nar_path).unwrap();
-        let cases: [(&str, fn(&[u8]) -> Vec<u8>); 3] = [
+        type CodecCase = (&'static str, fn(&[u8]) -> Vec<u8>);
+        let cases: [CodecCase; 3] = [
             ("gzip", compress_gzip),
             ("bzip2", compress_bzip2),
             ("zstd", compress_zstd),
@@ -5468,9 +5522,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-frames")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-frames", b"zstd frames").await;
         let cache_dir = tmp.path().join("cache-zstd-frames");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let split_index = original_nar.len().checked_div(ZSTD_FRAME_COUNT).unwrap();
@@ -5511,9 +5567,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-truncated")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-truncated", b"zstd truncated").await;
         let cache_dir = tmp.path().join("cache-zstd-truncated");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let split_index = original_nar.len().checked_div(ZSTD_FRAME_COUNT).unwrap();
@@ -5555,9 +5613,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-malformed")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-malformed", b"zstd malformed").await;
         let cache_dir = tmp.path().join("cache-zstd-malformed");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let malformed_nar = b"not-a-zstd-frame".to_vec();
         let compressed_name = format!("{nar_hash_b32}.nar.zstd");
@@ -5594,9 +5654,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push-zstd-over-limit")).await;
         let pi = make_signed_pathinfo(&push_store, "http-zstd-over-limit", b"zstd over limit").await;
         let cache_dir = tmp.path().join("cache-zstd-over-limit");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let nar_hash_b32 = nixbase32::encode(&pi.nar_sha256);
         let original_nar = std::fs::read(cache_dir.join("nar").join(format!("{nar_hash_b32}.nar"))).unwrap();
         let mut compressed_nar = compress_zstd(&original_nar);
@@ -5661,9 +5723,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-prefixed-base", b"prefixed").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut prefixed_routes = BTreeMap::new();
         for (route, response) in cache_routes(&cache_dir) {
             prefixed_routes.insert(format!("/cache{}", route), response);
@@ -5698,9 +5762,11 @@ mod tests {
         let push_store = open_test_store_with_store_dir(&tmp.path().join("push"), store_dir).await;
         let pi = make_signed_pathinfo(&push_store, "http-prefix-mismatch", b"prefix mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let mut routes = cache_routes(&cache_dir);
         let narinfo_text = read_narinfo_text(&cache_dir, &pi.store_path);
         routes.insert(
@@ -5782,9 +5848,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-mismatch", b"mismatch").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let digest_text = nixbase32::encode(pi.store_path.digest());
         let mismatched_store_path = format!("/nix/store/{digest_text}-other-name");
         let mut routes = cache_routes(&cache_dir);
@@ -5823,9 +5891,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-put-fail", b"put fail").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let state_dir = tmp.path().join("pull-state");
         let output_dir = tmp.path().join("pull-output");
@@ -5861,9 +5931,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "http-export-fail", b"export fail").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let server = HttpTestServer::spawn(cache_routes(&cache_dir));
         let state_dir = tmp.path().join("pull-state");
         let output_root = tmp.path().join("not-a-directory");
@@ -5885,7 +5957,7 @@ mod tests {
         .unwrap_err();
         let imported_pi = pull_store
             .pathinfo_service()
-            .get((*pi.store_path.digest()).into())
+            .get(*pi.store_path.digest())
             .await
             .unwrap()
             .expect("PathInfo must persist before export fails");
@@ -6137,9 +6209,11 @@ mod tests {
             let pi =
                 make_signed_pathinfo(&push_store, &format!("tamper-{label}"), b"compressed integrity payload").await;
             let cache_dir = tmp.path().join("cache");
-            export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-                .await
-                .unwrap();
+            export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+                trust_unsigned: false,
+            })
+            .await
+            .unwrap();
 
             let raw_nar =
                 std::fs::read(cache_dir.join("nar").join(format!("{}.nar", nixbase32::encode(&pi.nar_sha256))))
@@ -6230,9 +6304,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "nix-compat-hint", b"payload").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let routes = cache_routes(&cache_dir);
         let server = HttpTestServer::spawn(routes);
 
@@ -6263,9 +6339,11 @@ mod tests {
         pi.ca = Some(ca.clone());
 
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
         let mut narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
         narinfo_text.push_str("System: aarch64-linux\n");
@@ -6300,9 +6378,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "brotli-check", b"brotli").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
         let narinfo_path = cache_dir.join(narinfo_file_name(&pi.store_path));
         let narinfo_text = std::fs::read_to_string(&narinfo_path).unwrap();
         let updated = replace_narinfo_field(&narinfo_text, "Compression", "br");
@@ -6330,9 +6410,11 @@ mod tests {
         let push_store = open_test_store(&tmp.path().join("push")).await;
         let pi = make_signed_pathinfo(&push_store, "auth-pkg", b"protected payload").await;
         let cache_dir = tmp.path().join("cache");
-        export_paths_to_cache_dir(&push_store, &[pi.clone()], &cache_dir, &PushOptions { trust_unsigned: false })
-            .await
-            .unwrap();
+        export_paths_to_cache_dir(&push_store, std::slice::from_ref(&pi), &cache_dir, &PushOptions {
+            trust_unsigned: false,
+        })
+        .await
+        .unwrap();
 
         // Spawn a minimal auth-enforcing HTTP server (401 without token, 200 with Bearer).
         let routes = cache_routes(&cache_dir);

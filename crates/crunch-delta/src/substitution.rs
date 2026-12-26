@@ -395,7 +395,6 @@ async fn full_artifact_fallback(
     })
 }
 
-#[allow(tigerstyle::too_many_parameters)] // integration boundary threading protocol, trust, and storage context
 pub async fn substitute_from_authority(
     authority: &InMemoryDeltaAuthority,
     request: &DeltaFetchRequest,

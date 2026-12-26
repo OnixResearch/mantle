@@ -8,7 +8,6 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::time::Instant;
 
 use crunch_build::BuildOutcome;
 use crunch_build::DerivationRegistry;
@@ -31,6 +30,7 @@ use crunch_watch_core::MAX_TRANSITION_EVENTS;
 use crunch_watch_core::WatchLoop;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::BuildConfig;
 use crate::EVAL_MESSAGE_CHANNEL_CAPACITY;
@@ -529,7 +529,7 @@ impl WatchCoordinator<'_> {
         Ok(())
     }
 
-    async fn on_tick(&mut self) -> Result<(), Error> {
+    async fn on_tick(&mut self, now: Instant) -> Result<(), Error> {
         debug_assert!(!self.rollback_pending || self.pending.is_some());
         debug_assert!(self.attempts.len() <= self.max_evaluations);
         let observed_configuration = if self.evaluation_cache.is_some() {
@@ -562,7 +562,6 @@ impl WatchCoordinator<'_> {
             self.restore_pending("watched source scan, evaluation or conversion failed").await?;
             return Ok(());
         }
-        let now = watch_clock_now();
         while self.attempts.front().is_some_and(|start| now.duration_since(*start) >= EVALUATION_WINDOW) {
             self.attempts.pop_front();
         }
@@ -683,17 +682,6 @@ impl WatchCoordinator<'_> {
     }
 }
 
-// This std watch shell owns polling cadence; the deterministic watch core
-// receives the resulting bounded evaluation count, never the ambient clock.
-#[cfg(target_os = "linux")]
-#[allow(
-    tigerstyle::ambient_clock,
-    reason = "watch shell samples the monotonic clock for its local rate-limit window"
-)]
-fn watch_clock_now() -> Instant {
-    Instant::now()
-}
-
 #[cfg(target_os = "linux")]
 async fn coordinate(
     config: &BuildConfig,
@@ -754,7 +742,7 @@ async fn coordinate(
                 let event = event.ok_or_else(|| Error::Internal("watch worker stopped before shutdown".to_string()))?;
                 coordinator.on_event(event).await?;
             }
-            _ = ticker.tick() => coordinator.on_tick().await?,
+            now = ticker.tick() => coordinator.on_tick(now).await?,
         }
     }
     drop(coordinator); // run_watch must cancel and drain sandbox/fetch tasks.

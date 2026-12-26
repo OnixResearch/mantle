@@ -896,7 +896,6 @@ where BServ: BuildService + 'static
 
     /// Create a builder from explicit services for focused compatibility tests.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub fn with_state_dir(
         blob_service: Arc<dyn BlobService>,
         directory_service: Arc<dyn DirectoryService>,

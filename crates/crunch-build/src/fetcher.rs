@@ -2000,15 +2000,17 @@ fn write_git_symlink(dest: &Path, entry: &mut gix::worktree::stream::Entry<'_>) 
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&target_path, dest)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(windows)]
     {
         std::os::windows::fs::symlink_file(&target_path, dest)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
-    Err(FetchError::GitError("git symlink materialization is unsupported on this platform".to_string()))
+    {
+        Err(FetchError::GitError("git symlink materialization is unsupported on this platform".to_string()))
+    }
 }
 
 fn read_git_entry_bytes(entry: &mut gix::worktree::stream::Entry<'_>) -> Result<Vec<u8>, FetchError> {

@@ -523,7 +523,9 @@ pub(crate) fn validate_registry_ready_batch(
 }
 
 fn validate_limits(limits: DynamicAdmissionLimits) -> Result<(), DynamicAdmissionError> {
-    debug_assert!(MAX_DRV_SIZE_BYTES > 0);
+    const {
+        assert!(MAX_DRV_SIZE_BYTES > 0);
+    }
     let values = [
         ("bytes_max", limits.bytes_max),
         ("field_bytes_max", limits.field_bytes_max),
@@ -544,6 +546,7 @@ fn validate_limits(limits: DynamicAdmissionLimits) -> Result<(), DynamicAdmissio
     if limits.dynamic_depth_max > MAX_DYNAMIC_DEPTH {
         return Err(DynamicAdmissionError::InvalidPolicy("dynamic_depth_max"));
     }
+    debug_assert!(limits.bytes_max <= MAX_DRV_SIZE_BYTES);
     Ok(())
 }
 

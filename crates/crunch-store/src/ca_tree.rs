@@ -592,12 +592,19 @@ fn validate_single_entry_payload(entry: &CaTreeEntry) -> CaTreeResult<()> {
     Ok(())
 }
 
+/// Deduplicated CAS blob pair `(blob_blake3, cas_bytes)` ready for `/v1/cas/objects/<blob_blake3>`
+/// upload.
+pub type CaTreeBlobEntry = (String, Vec<u8>);
+
+/// Directory snapshot output containing the canonical manifest and deduplicated CAS blobs.
+pub type CaTreeSnapshot = (CaTreeManifest, Vec<CaTreeBlobEntry>);
+
 /// Walk `root` deterministically and produce a [`CaTreeManifest`] plus deduplicated CAS blobs.
 ///
 /// When `exclude_vcs` is `true`, entries named `.git`, `.jj`, `target`, and `.direnv` are skipped.
 /// Returns `(manifest, unique_blobs)` where each `(blob_blake3, cas_bytes)` pair is ready for
 /// `/v1/cas/objects/<blob_blake3>` upload.
-pub fn snapshot_directory(root: &Path, exclude_vcs: bool) -> CaTreeResult<(CaTreeManifest, Vec<(String, Vec<u8>)>)> {
+pub fn snapshot_directory(root: &Path, exclude_vcs: bool) -> CaTreeResult<CaTreeSnapshot> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|err| CaTreeError::Io(format!("stat snapshot root '{}': {err}", root.display())))?;
     if !root_meta.is_dir() {
@@ -879,10 +886,10 @@ fn fetch_verified_raw_blob<'a>(
 }
 
 fn resolve_stage_parent(dest: &Path) -> CaTreeResult<PathBuf> {
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            return Ok(parent.to_path_buf());
-        }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return Ok(parent.to_path_buf());
     }
     std::env::current_dir().map_err(|err| CaTreeError::Io(format!("resolving current directory: {err}")))
 }

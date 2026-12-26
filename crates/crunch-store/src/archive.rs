@@ -1208,7 +1208,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for Blake3AsyncReader<R> {
 }
 
 #[cfg(test)]
-#[allow(clippy::cloned_ref_to_slice_refs)]
 mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
