@@ -2,6 +2,7 @@
 #![register_tool(tigerstyle)]
 
 mod aot;
+pub mod deterministic_wasi_exec;
 mod error;
 mod files;
 mod materialization;
