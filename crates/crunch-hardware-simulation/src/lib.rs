@@ -472,10 +472,6 @@ fn elapsed_ns(started: Instant) -> Result<u64, ShellError> {
         .map_err(|_| ShellError::Invalid(String::from("strict-action-elapsed-nanoseconds-overflow")))
 }
 
-#[allow(
-    tigerstyle::ambient_clock,
-    reason = "imperative shell boundary samples monotonic child-process time"
-)]
 fn monotonic_now() -> Instant {
     Instant::now()
 }

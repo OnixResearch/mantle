@@ -1,9 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(tigerstyle::ambient_clock)]
-
 //! Same-daemon compile slots. Scheduling receipts are not build evidence.
 //!
 //! Each lease occupies one dedicated, bounded daemon connection worker. Never
@@ -539,7 +533,7 @@ pub fn acquire_slot(socket: &Path, build_id: &str, wait_timeout: Duration) -> Sl
         Ok(stream) => stream,
         Err(_) => return degraded_outcome(build_id, SlotDegradedReason::AuthorityUnavailable, None),
     };
-    let mut deadline_io = DeadlineIo::new(&mut stream, started + wait_timeout);
+    let mut deadline_io = DeadlineIo::new(&mut stream, started, wait_timeout);
     let request = SlotAcquireRequest {
         schema: SLOT_ACQUIRE_SCHEMA.to_string(),
         build_id: build_id.to_string(),
@@ -581,16 +575,21 @@ fn degraded_outcome(
 
 pub(crate) struct DeadlineIo<'a> {
     stream: &'a mut UnixStream,
-    deadline: Instant,
+    started: Instant,
+    budget: Duration,
 }
 
 impl<'a> DeadlineIo<'a> {
-    pub(crate) fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
-        Self { stream, deadline }
+    pub(crate) fn new(stream: &'a mut UnixStream, started: Instant, budget: Duration) -> Self {
+        Self {
+            stream,
+            started,
+            budget,
+        }
     }
 
     fn remaining(&self) -> io::Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let remaining = self.budget.saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }

@@ -1,12 +1,3 @@
-// HARDENING-BACKLOG 2026-10-22: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/2026-10-22-schedule-tigerstyle-hardening-backlog/evidence/
-// tigerstyle-backlog-2026-10-22.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-//
-// The compiler deadline is a wall-clock scheduling decision owned by this driver
-// boundary: the deadline is enforced where the compiler is supervised, so the
-// clock read stays in the driver.
-#![allow(tigerstyle::ambient_clock)]
 //! Explicit C/C++ compiler driver and existing-daemon object protocol.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -178,9 +169,9 @@ pub(crate) fn serve(
 
 fn request(socket: &Path, operation: Operation) -> Result<Response, Error> {
     let budget = Duration::from_secs(5);
-    let deadline = Instant::now() + budget;
+    let started = Instant::now();
     let mut connection = crate::slots::connect_bounded(socket, budget).map_err(io)?;
-    let mut stream = crate::slots::DeadlineIo::new(&mut connection, deadline);
+    let mut stream = crate::slots::DeadlineIo::new(&mut connection, started, budget);
     write_frame(
         &mut stream,
         &Request {

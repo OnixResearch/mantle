@@ -4,24 +4,26 @@
 //! 6 Cross-OS Determinism & Post-POSIX Reproducibility proof duels (`mantle.vs-nix-duel.v1`
 //! -> `mantle.determinism-proof-bundle.v1`).
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::vs_nix_report::DUEL_RECEIPT_SCHEMA_V1;
 use crate::vs_nix_report::DuelReceipt;
+use crate::vs_nix_report::ReceiptCollectionSpec;
+use crate::vs_nix_report::ReportCliSpec;
+use crate::vs_nix_report::ScoreboardTableSpec;
+use crate::vs_nix_report::compute_receipts_fingerprint;
+use crate::vs_nix_report::geometric_mean;
+use crate::vs_nix_report::load_receipts_from_dir;
+use crate::vs_nix_report::order_validated_receipts;
+use crate::vs_nix_report::render_duel_table_and_summaries;
+use crate::vs_nix_report::round2;
+use crate::vs_nix_report::run_report_cli;
 
 /// Exact schema version emitted on the verified cross-OS determinism proof bundle JSON artifact.
 pub const DETERMINISM_BUNDLE_SCHEMA_V1: &str = "mantle.determinism-proof-bundle.v1";
-
-/// Hard upper bound on any single duel receipt JSON file size (4 MiB).
-const MAX_RECEIPT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Canonical ordered list of all 6 mandatory cross-OS determinism proof duels (Duels 7..12).
 pub const EXPECTED_DETERMINISM_DUEL_IDS: [&str; 6] = [
@@ -49,137 +51,22 @@ pub struct DeterminismProofBundle {
 
 /// CLI entry point for `mantle-bench determinism-report`.
 pub fn run_determinism_report_cli(args: &[String]) -> ExitCode {
-    let mut input_dir: Option<PathBuf> = None;
-    let mut out_json: Option<PathBuf> = None;
-    let mut out_md: Option<PathBuf> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--input-dir" if i + 1 < args.len() => {
-                input_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--out-json" if i + 1 < args.len() => {
-                out_json = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--out-md" if i + 1 < args.len() => {
-                out_md = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "-h" | "--help" => {
-                print_determinism_report_usage();
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("error: unknown or incomplete determinism-report argument '{other}'");
-                print_determinism_report_usage();
-                return ExitCode::from(2);
-            }
-        }
-    }
-
-    let Some(input_dir) = input_dir else {
-        eprintln!("error: --input-dir is required for determinism-report");
-        print_determinism_report_usage();
-        return ExitCode::from(2);
-    };
-
-    let bundle = match load_and_verify_dir(&input_dir) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("error: determinism-report verification failed: {err}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let json = match serde_json::to_string_pretty(&bundle) {
-        Ok(j) => format!("{j}\n"),
-        Err(err) => {
-            eprintln!("error: serialize determinism proof bundle: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let md = render_markdown(&bundle);
-
-    if let Some(json_path) = &out_json
-        && let Err(err) = write_file_with_parents(json_path, &json)
-    {
-        eprintln!("error: write '{}': {err}", json_path.display());
-        return ExitCode::from(1);
-    }
-    if let Some(md_path) = &out_md
-        && let Err(err) = write_file_with_parents(md_path, &md)
-    {
-        eprintln!("error: write '{}': {err}", md_path.display());
-        return ExitCode::from(1);
-    }
-
-    print!("{md}");
-    ExitCode::SUCCESS
-}
-
-fn print_determinism_report_usage() {
-    eprintln!(
-        "usage: mantle-bench determinism-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <DETERMINISM_SCOREBOARD.md>]"
-    );
-}
-
-fn write_file_with_parents(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| format!("create parent dir '{}': {err}", parent.display()))?;
-    }
-    fs::write(path, content).map_err(|err| err.to_string())
+    run_report_cli(
+        args,
+        ReportCliSpec {
+            subcommand: "determinism-report",
+            usage: "usage: mantle-bench determinism-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <DETERMINISM_SCOREBOARD.md>]",
+            bundle_label: "determinism proof bundle",
+        },
+        load_and_verify_dir,
+        render_markdown,
+    )
 }
 
 /// Loads all 6 expected determinism duel receipt JSON files from `input_dir`,
 /// validates them fail-closed, and builds the verified [`DeterminismProofBundle`].
 pub fn load_and_verify_dir(input_dir: &Path) -> Result<DeterminismProofBundle, String> {
-    if !input_dir.is_dir() {
-        return Err(format!("input directory '{}' does not exist or is not a directory", input_dir.display()));
-    }
-
-    let mut receipts = Vec::with_capacity(EXPECTED_DETERMINISM_DUEL_IDS.len());
-    let mut missing = Vec::new();
-
-    for expected_id in EXPECTED_DETERMINISM_DUEL_IDS {
-        let receipt_path = input_dir.join(format!("{expected_id}.json"));
-        let meta = match fs::metadata(&receipt_path) {
-            Ok(m) => m,
-            Err(_) => {
-                missing.push(expected_id);
-                continue;
-            }
-        };
-        if !meta.is_file() {
-            return Err(format!("receipt path '{}' is not a regular file", receipt_path.display()));
-        }
-        if meta.len() > MAX_RECEIPT_BYTES {
-            return Err(format!(
-                "receipt '{}' exceeds maximum allowed size of {MAX_RECEIPT_BYTES} bytes",
-                receipt_path.display()
-            ));
-        }
-        let raw = fs::read(&receipt_path).map_err(|err| format!("read '{}': {err}", receipt_path.display()))?;
-        let receipt: DuelReceipt =
-            serde_json::from_slice(&raw).map_err(|err| format!("parse '{}': {err}", receipt_path.display()))?;
-        if receipt.duel_id != expected_id {
-            return Err(format!(
-                "receipt '{}' declares duel_id '{}' but filename requires '{expected_id}'",
-                receipt_path.display(),
-                receipt.duel_id
-            ));
-        }
-        receipts.push(receipt);
-    }
-
-    if !missing.is_empty() {
-        return Err(format!("missing required determinism duel receipt(s): {}", missing.join(", ")));
-    }
-
+    let receipts = load_receipts_from_dir(input_dir, &EXPECTED_DETERMINISM_DUEL_IDS, "determinism duel receipt(s)")?;
     build_determinism_bundle(receipts)
 }
 
@@ -187,29 +74,16 @@ pub fn load_and_verify_dir(input_dir: &Path) -> Result<DeterminismProofBundle, S
 /// computes the geometric mean proof factor and deterministic SHA-256 content
 /// fingerprint, and returns a verified [`DeterminismProofBundle`].
 pub fn build_determinism_bundle(receipts: Vec<DuelReceipt>) -> Result<DeterminismProofBundle, String> {
-    let expected_set: BTreeSet<&str> = EXPECTED_DETERMINISM_DUEL_IDS.iter().copied().collect();
-    let mut by_id: BTreeMap<String, DuelReceipt> = BTreeMap::new();
-
-    for receipt in receipts {
-        validate_receipt(&receipt, &expected_set)?;
-        if by_id.contains_key(&receipt.duel_id) {
-            return Err(format!("duplicate duel_id '{}' in determinism proof inputs", receipt.duel_id));
-        }
-        by_id.insert(receipt.duel_id.clone(), receipt);
-    }
-
-    let missing: Vec<&str> =
-        EXPECTED_DETERMINISM_DUEL_IDS.iter().copied().filter(|id| !by_id.contains_key(*id)).collect();
-    if !missing.is_empty() {
-        return Err(format!("missing required determinism duel receipt(s): {}", missing.join(", ")));
-    }
-
-    let mut ordered = Vec::with_capacity(EXPECTED_DETERMINISM_DUEL_IDS.len());
-    for id in EXPECTED_DETERMINISM_DUEL_IDS {
-        if let Some(r) = by_id.remove(id) {
-            ordered.push(r);
-        }
-    }
+    let ordered = order_validated_receipts(
+        receipts,
+        ReceiptCollectionSpec {
+            expected_ids: &EXPECTED_DETERMINISM_DUEL_IDS,
+            unknown_scope: "expected determinism duels 7..12",
+            duplicate_scope: "determinism proof inputs",
+            missing_label: "determinism duel receipt(s)",
+        },
+        validate_determinism_metric_direction,
+    )?;
 
     let all_factors: Vec<f64> = ordered.iter().map(|r| r.improvement_factor).collect();
     let all_duels_geometric_mean_factor = round2(geometric_mean(&all_factors)?);
@@ -227,49 +101,7 @@ pub fn build_determinism_bundle(receipts: Vec<DuelReceipt>) -> Result<Determinis
     })
 }
 
-fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Result<(), String> {
-    if receipt.schema != DUEL_RECEIPT_SCHEMA_V1 {
-        return Err(format!(
-            "duel '{}' has invalid schema '{}' (expected '{DUEL_RECEIPT_SCHEMA_V1}')",
-            receipt.duel_id, receipt.schema
-        ));
-    }
-    if !expected_set.contains(receipt.duel_id.as_str()) {
-        return Err(format!("unknown duel_id '{}' (not in expected determinism duels 7..12)", receipt.duel_id));
-    }
-    if !receipt.passed {
-        return Err(format!("duel '{}' failed (passed=false): {}", receipt.duel_id, receipt.summary));
-    }
-    for (field, value) in [
-        ("title", receipt.title.as_str()),
-        ("nix_metric_label", receipt.nix_metric_label.as_str()),
-        ("mantle_metric_label", receipt.mantle_metric_label.as_str()),
-        ("unit", receipt.unit.as_str()),
-        ("summary", receipt.summary.as_str()),
-        ("reproduce_cmd", receipt.reproduce_cmd.as_str()),
-    ] {
-        if value.trim().is_empty() {
-            return Err(format!("duel '{}' has empty required field '{field}'", receipt.duel_id));
-        }
-    }
-    if !receipt.nix_value.is_finite() || receipt.nix_value < 0.0 {
-        return Err(format!(
-            "duel '{}' has invalid nix_value '{}' (must be finite and >= 0)",
-            receipt.duel_id, receipt.nix_value
-        ));
-    }
-    if !receipt.mantle_value.is_finite() || receipt.mantle_value < 0.0 {
-        return Err(format!(
-            "duel '{}' has invalid mantle_value '{}' (must be finite and >= 0)",
-            receipt.duel_id, receipt.mantle_value
-        ));
-    }
-    if !receipt.improvement_factor.is_finite() || receipt.improvement_factor <= 0.0 {
-        return Err(format!(
-            "duel '{}' has invalid improvement_factor '{}' (must be finite and > 0)",
-            receipt.duel_id, receipt.improvement_factor
-        ));
-    }
+fn validate_determinism_metric_direction(receipt: &DuelReceipt) -> Result<(), String> {
     if receipt.higher_is_better {
         if receipt.mantle_value <= 0.0 {
             return Err(format!(
@@ -299,92 +131,13 @@ fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Res
             ));
         }
     }
-    if !receipt.details.is_object() {
-        return Err(format!("duel '{}' details field must be a JSON object", receipt.duel_id));
-    }
     Ok(())
-}
-
-fn geometric_mean(values: &[f64]) -> Result<f64, String> {
-    if values.is_empty() {
-        return Err("geometric mean requires at least one positive value".to_string());
-    }
-    let mut sum_ln = 0.0_f64;
-    for &v in values {
-        if !v.is_finite() || v <= 0.0 {
-            return Err(format!("geometric mean received invalid value '{v}'"));
-        }
-        sum_ln += v.ln();
-    }
-    let gm = (sum_ln / (values.len() as f64)).exp();
-    if !gm.is_finite() || gm <= 0.0 {
-        return Err("geometric mean overflowed to non-finite value".to_string());
-    }
-    Ok(gm)
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
 }
 
 /// Computes a deterministic domain-separated SHA-256 fingerprint over the canonically sorted
 /// determinism duel receipts (independent of input ordering, whitespace, or JSON key order).
 pub fn compute_determinism_fingerprint(ordered_receipts: &[DuelReceipt]) -> Result<String, String> {
-    let mut hasher = Sha256::new();
-    hasher.update(DETERMINISM_BUNDLE_SCHEMA_V1.as_bytes());
-    hasher.update(&[0u8]);
-    hasher.update(&(ordered_receipts.len() as u64).to_be_bytes());
-
-    for receipt in ordered_receipts {
-        let value = serde_json::to_value(receipt)
-            .map_err(|err| format!("canonicalize receipt '{}': {err}", receipt.duel_id))?;
-        let mut canonical = String::new();
-        write_canonical_json(&value, &mut canonical)?;
-        let bytes = canonical.as_bytes();
-        hasher.update(&(bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
-    }
-
-    let digest = hasher.finalize();
-    Ok(format!("sha256:{}", hex_lower(&digest)))
-}
-
-fn write_canonical_json(value: &serde_json::Value, out: &mut String) -> Result<(), String> {
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
-        serde_json::Value::String(s) => {
-            let encoded = serde_json::to_string(s).map_err(|err| err.to_string())?;
-            out.push_str(&encoded);
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(item, out)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            let mut sorted: Vec<(&str, &serde_json::Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            sorted.sort_by(|a, b| a.0.cmp(b.0));
-            out.push('{');
-            for (idx, (k, v)) in sorted.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                let encoded_key = serde_json::to_string(k).map_err(|err| err.to_string())?;
-                out.push_str(&encoded_key);
-                out.push(':');
-                write_canonical_json(v, out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
+    compute_receipts_fingerprint(DETERMINISM_BUNDLE_SCHEMA_V1, ordered_receipts)
 }
 
 /// Renders a clean GitHub-Markdown scoreboard table for the verified [`DeterminismProofBundle`].
@@ -402,65 +155,18 @@ pub fn render_markdown(bundle: &DeterminismProofBundle) -> String {
     out.push_str(&format!("- **Schema:** `{}`\n", bundle.schema));
     out.push_str(&format!("- **Content Fingerprint:** `{}`\n\n", bundle.content_fingerprint));
 
-    out.push_str("| # | Duel | Baseline | Mantle | Factor | Verdict | Reproduce |\n");
-    out.push_str("|---:|---|---:|---:|---:|:---:|---|\n");
-
-    for (idx, duel) in bundle.duels.iter().enumerate() {
-        let duel_num = idx + 7;
-        let baseline_fmt = format_metric(duel.nix_value, &duel.unit);
-        let mantle_fmt = format_metric(duel.mantle_value, &duel.unit);
-        let factor_fmt = format_factor(duel);
-        let verdict = if duel.passed { "PASS" } else { "FAIL" };
-        out.push_str(&format!(
-            "| {} | **{}** (`{}`) | {} | {} | **{}** | {} | `{}` |\n",
-            duel_num,
-            escape_md_cell(&duel.title),
-            duel.duel_id,
-            escape_md_cell(&baseline_fmt),
-            escape_md_cell(&mantle_fmt),
-            factor_fmt,
-            verdict,
-            escape_md_cell(&duel.reproduce_cmd),
-        ));
-    }
-
-    out.push_str("\n## Duel Summaries\n\n");
-    for (idx, duel) in bundle.duels.iter().enumerate() {
-        let duel_num = idx + 7;
-        out.push_str(&format!(
-            "{}. **{}** (`{}`): {}  \n   - Baseline: {} (`{}`) | Mantle: {} (`{}`)  \n   - Reproduce: `{}`\n",
-            duel_num,
-            duel.title,
-            duel.duel_id,
-            duel.summary,
-            format_metric(duel.nix_value, &duel.unit),
-            duel.nix_metric_label,
-            format_metric(duel.mantle_value, &duel.unit),
-            duel.mantle_metric_label,
-            duel.reproduce_cmd,
-        ));
-    }
+    render_duel_table_and_summaries(
+        &mut out,
+        &bundle.duels,
+        ScoreboardTableSpec {
+            start_num: 7,
+            baseline_column: "Baseline",
+            baseline_summary: "Baseline",
+        },
+        format_factor,
+    );
 
     out
-}
-
-fn format_metric(value: f64, unit: &str) -> String {
-    if unit == "bytes" {
-        if value >= 1024.0 * 1024.0 {
-            return format!("{:.2} MiB ({:.0} B)", value / (1024.0 * 1024.0), value);
-        }
-        if value >= 1024.0 {
-            return format!("{:.2} KiB ({:.0} B)", value / 1024.0, value);
-        }
-        return format!("{value:.0} B");
-    }
-    if (value - value.round()).abs() < 1e-9 && value.abs() < 1e15 {
-        format!("{value:.0} {unit}")
-    } else if value < 1.0 {
-        format!("{value:.3} {unit}")
-    } else {
-        format!("{value:.2} {unit}")
-    }
 }
 
 fn format_factor(duel: &DuelReceipt) -> String {
@@ -478,161 +184,18 @@ fn format_factor(duel: &DuelReceipt) -> String {
     }
 }
 
-fn escape_md_cell(text: &str) -> String {
-    text.replace('|', "\\|").replace('\n', " ")
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 implementation requiring zero external crates.
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffer_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-            ],
-            buffer: [0u8; 64],
-            buffer_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
-        let mut offset = 0;
-
-        if self.buffer_len > 0 {
-            let take = (64 - self.buffer_len).min(data.len());
-            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
-            self.buffer_len += take;
-            offset += take;
-            if self.buffer_len == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffer_len = 0;
-            }
-        }
-
-        while offset + 64 <= data.len() {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[offset..offset + 64]);
-            self.compress(&block);
-            offset += 64;
-        }
-
-        if offset < data.len() {
-            let rem = data.len() - offset;
-            self.buffer[..rem].copy_from_slice(&data[offset..]);
-            self.buffer_len = rem;
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let total_bits = self.total_bits;
-        self.buffer[self.buffer_len] = 0x80;
-        self.buffer_len += 1;
-
-        if self.buffer_len > 56 {
-            for byte in &mut self.buffer[self.buffer_len..] {
-                *byte = 0;
-            }
-            let block = self.buffer;
-            self.compress(&block);
-            self.buffer = [0u8; 64];
-            self.buffer_len = 0;
-        } else {
-            for byte in &mut self.buffer[self.buffer_len..56] {
-                *byte = 0;
-            }
-        }
-
-        self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let block = self.buffer;
-        self.compress(&block);
-
-        let mut digest = [0u8; 32];
-        for (idx, word) in self.state.iter().enumerate() {
-            digest[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        digest
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            *slot = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-
-        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k_i).wrapping_add(w_i);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
     use serde_json::json;
 
     use super::*;
+    use crate::vs_nix_report::DUEL_RECEIPT_SCHEMA_V1;
+    use crate::vs_nix_report::Sha256;
+    use crate::vs_nix_report::hex_lower;
 
     fn sample_determinism_receipts() -> Vec<DuelReceipt> {
         vec![

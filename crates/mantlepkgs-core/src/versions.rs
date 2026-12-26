@@ -1,19 +1,3 @@
-// HARDENING-BACKLOG 2026-09-09: pre-existing tigerstyle findings in this file are
-// recorded in .cairn/archive/1970-01-01-complete-store-capability-migration/evidence/
-// tigerstyle-remaining-2026-09-09.log and scheduled for the standalone hardening
-// pass. Scoped to the lint categories present at recording time.
-#![allow(
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::sentinel_fallback,
-    tigerstyle::ambiguous_params,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::no_unwrap,
-    tigerstyle::raw_arithmetic_overflow,
-    tigerstyle::too_many_parameters,
-    tigerstyle::unbounded_collection_growth
-)]
-
 // r[impl mantlepkgs_versions.typed_index]
 // r[impl mantlepkgs_versions.observation_status]
 // r[impl mantlepkgs_versions.deterministic_resolution]
@@ -47,6 +31,7 @@ use crate::Diagnostic;
 use crate::MantlepkgsManifest;
 use crate::PackageSelector;
 use crate::SUPPORTED_SYSTEM_X86_64_LINUX;
+use crate::catalog::DigestField as FieldValue;
 use crate::normalize_manifest;
 
 pub const VERSION_COHORT_SCHEMA: &str = "mantlepkgs-version-cohort-v1";
@@ -100,6 +85,54 @@ const VERSION_NON_CLAIMS: [&str; VERSION_NON_CLAIM_COUNT] = [
     "Nix evaluation does not prove evaluator parity",
     "version-resolution evidence does not prove release eligibility",
 ];
+
+#[derive(Clone, Copy)]
+struct EqualCheck<'a> {
+    actual: &'a str,
+    expected: &'a str,
+    path: &'a str,
+    code: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct CountBound<'a> {
+    count: usize,
+    named_limit: u32,
+    hard_limit: u32,
+    path: &'a str,
+    code: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct StaleIdentityCheck<'a> {
+    supplied: &'a str,
+    expected: &'a str,
+    path: &'a str,
+    code: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct ProductBound<'a> {
+    revisions: usize,
+    attributes: usize,
+    named_limit: u32,
+    code: &'a str,
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct RevisionGroupKey {
+    system: String,
+    source_reference: String,
+    revision: String,
+    nar_hash: String,
+    published_order: u32,
+}
+
+struct GroupSelectorSets<'a> {
+    receipt_ids: BTreeSet<&'a str>,
+    request_ids: BTreeSet<&'a str>,
+    public_names: BTreeSet<&'a str>,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -368,7 +401,12 @@ pub fn seal_version_cohort(cohort: &VersionCohort) -> Result<VersionCohort, Core
     let supplied_identity = normalized.cohort_identity_blake3.clone();
     normalized.cohort_identity_blake3.clear();
     let identity = canonical_digest(COHORT_IDENTITY_DOMAIN, &normalized, "cohort-serialization-failed")?;
-    reject_stale_identity(&supplied_identity, &identity, "cohort_identity_blake3", "stale-cohort-identity")?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "cohort_identity_blake3",
+        code: "stale-cohort-identity",
+    })?;
     normalized.cohort_identity_blake3 = identity;
     debug_assert!(!normalized.attributes.is_empty());
     debug_assert!(!normalized.revisions.is_empty());
@@ -388,12 +426,12 @@ pub fn seal_version_observation(
     normalized.observation_identity_blake3.clear();
     let identity =
         canonical_digest(OBSERVATION_IDENTITY_DOMAIN, &normalized, "version-observation-serialization-failed")?;
-    reject_stale_identity(
-        &supplied_identity,
-        &identity,
-        "observation_identity_blake3",
-        "stale-version-observation-identity",
-    )?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "observation_identity_blake3",
+        code: "stale-version-observation-identity",
+    })?;
     normalized.observation_identity_blake3 = identity;
     debug_assert_eq!(normalized.cohort_identity_blake3, cohort.cohort_identity_blake3);
     debug_assert!(!normalized.observation_identity_blake3.is_empty());
@@ -405,18 +443,18 @@ pub fn build_version_observation_set(
     observations: &[VersionObservation],
 ) -> Result<VersionObservationSet, CoreFailure> {
     let cohort = seal_version_cohort(cohort)?;
-    let expected_count = bounded_product(
-        cohort.revisions.len(),
-        cohort.attributes.len(),
-        cohort.limits.max_observations,
-        "observation-count-overflow",
-    )?;
+    let expected_count = bounded_product(ProductBound {
+        revisions: cohort.revisions.len(),
+        attributes: cohort.attributes.len(),
+        named_limit: cohort.limits.max_observations,
+        code: "observation-count-overflow",
+    })?;
     if observations.len() != expected_count {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "incomplete-version-observation-set",
             "observations",
             "the observation set must contain one record for every revision and attribute pair",
-        ));
+        )));
     }
     let mut sealed = observations
         .iter()
@@ -446,19 +484,19 @@ pub fn build_version_index(
 ) -> Result<VersionIndex, CoreFailure> {
     let cohort = seal_version_cohort(cohort)?;
     let expected_set = build_version_observation_set(&cohort, &observation_set.observations)?;
-    require_equal(
-        &observation_set.schema,
-        VERSION_OBSERVATION_SET_SCHEMA,
-        "observation_set.schema",
-        "unsupported-version-observation-set-schema",
-    )?;
-    require_equal(
-        &observation_set.observation_set_identity_blake3,
-        &expected_set.observation_set_identity_blake3,
-        "observation_set.observation_set_identity_blake3",
-        "stale-version-observation-set-identity",
-    )?;
-    let (entries, status_counts) = compact_index_entries(&expected_set.observations);
+    require_equal(EqualCheck {
+        actual: &observation_set.schema,
+        expected: VERSION_OBSERVATION_SET_SCHEMA,
+        path: "observation_set.schema",
+        code: "unsupported-version-observation-set-schema",
+    })?;
+    require_equal(EqualCheck {
+        actual: &observation_set.observation_set_identity_blake3,
+        expected: &expected_set.observation_set_identity_blake3,
+        path: "observation_set.observation_set_identity_blake3",
+        code: "stale-version-observation-set-identity",
+    })?;
+    let (entries, status_counts) = compact_index_entries(&expected_set.observations)?;
     let mut index = VersionIndex {
         schema: VERSION_INDEX_SCHEMA.into(),
         index_identity_blake3: String::new(),
@@ -482,30 +520,46 @@ pub fn build_version_index(
 
 pub fn seal_version_selection_policy(policy: &VersionSelectionPolicy) -> Result<VersionSelectionPolicy, CoreFailure> {
     validate_limits(&policy.limits)?;
-    require_equal(
-        &policy.schema,
-        VERSION_SELECTION_POLICY_SCHEMA,
-        "policy.schema",
-        "unsupported-version-selection-policy-schema",
-    )?;
-    require_equal(
-        &policy.method,
-        VERSION_SELECTION_METHOD_NEWEST,
-        "policy.method",
-        "unsupported-version-selection-method",
-    )?;
-    require_equal(&policy.system, SUPPORTED_SYSTEM_X86_64_LINUX, "policy.system", "unsupported-version-policy-system")?;
-    require_blake3(&policy.accepted_cohort_identity_blake3, "policy.accepted_cohort_identity_blake3")?;
-    require_blake3(
-        &policy.accepted_observation_set_identity_blake3,
-        "policy.accepted_observation_set_identity_blake3",
-    )?;
-    require_blake3(&policy.accepted_index_identity_blake3, "policy.accepted_index_identity_blake3")?;
+    require_equal(EqualCheck {
+        actual: &policy.schema,
+        expected: VERSION_SELECTION_POLICY_SCHEMA,
+        path: "policy.schema",
+        code: "unsupported-version-selection-policy-schema",
+    })?;
+    require_equal(EqualCheck {
+        actual: &policy.method,
+        expected: VERSION_SELECTION_METHOD_NEWEST,
+        path: "policy.method",
+        code: "unsupported-version-selection-method",
+    })?;
+    require_equal(EqualCheck {
+        actual: &policy.system,
+        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+        path: "policy.system",
+        code: "unsupported-version-policy-system",
+    })?;
+    require_blake3(FieldValue {
+        value: &policy.accepted_cohort_identity_blake3,
+        path: "policy.accepted_cohort_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &policy.accepted_observation_set_identity_blake3,
+        path: "policy.accepted_observation_set_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &policy.accepted_index_identity_blake3,
+        path: "policy.accepted_index_identity_blake3",
+    })?;
     let supplied_identity = policy.policy_identity_blake3.clone();
     let mut sealed = policy.clone();
     sealed.policy_identity_blake3.clear();
     let identity = canonical_digest(POLICY_IDENTITY_DOMAIN, &sealed, "version-policy-serialization-failed")?;
-    reject_stale_identity(&supplied_identity, &identity, "policy_identity_blake3", "stale-version-policy-identity")?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "policy_identity_blake3",
+        code: "stale-version-policy-identity",
+    })?;
     sealed.policy_identity_blake3 = identity;
     debug_assert_eq!(sealed.method, VERSION_SELECTION_METHOD_NEWEST);
     debug_assert!(!sealed.policy_identity_blake3.is_empty());
@@ -517,27 +571,31 @@ pub fn seal_version_request_set(
     request_set: &VersionRequestSet,
 ) -> Result<VersionRequestSet, CoreFailure> {
     let policy = seal_version_selection_policy(policy)?;
-    require_equal(
-        &request_set.schema,
-        VERSION_REQUEST_SET_SCHEMA,
-        "request_set.schema",
-        "unsupported-version-request-set-schema",
-    )?;
-    require_equal(
-        &request_set.policy_identity_blake3,
-        &policy.policy_identity_blake3,
-        "request_set.policy_identity_blake3",
-        "version-request-policy-mismatch",
-    )?;
-    require_bounded_count(
-        request_set.requests.len(),
-        policy.limits.max_requests,
-        HARD_MAX_REQUESTS,
-        "requests",
-        "version-request-limit-exceeded",
-    )?;
+    require_equal(EqualCheck {
+        actual: &request_set.schema,
+        expected: VERSION_REQUEST_SET_SCHEMA,
+        path: "request_set.schema",
+        code: "unsupported-version-request-set-schema",
+    })?;
+    require_equal(EqualCheck {
+        actual: &request_set.policy_identity_blake3,
+        expected: &policy.policy_identity_blake3,
+        path: "request_set.policy_identity_blake3",
+        code: "version-request-policy-mismatch",
+    })?;
+    require_bounded_count(CountBound {
+        count: request_set.requests.len(),
+        named_limit: policy.limits.max_requests,
+        hard_limit: HARD_MAX_REQUESTS,
+        path: "requests",
+        code: "version-request-limit-exceeded",
+    })?;
     if request_set.requests.is_empty() {
-        return Err(failure("missing-version-request", "requests", "at least one version request is required"));
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "missing-version-request",
+            "requests",
+            "at least one version request is required",
+        )));
     }
     let mut requests =
         request_set.requests.iter().map(|item| seal_request(&policy, item)).collect::<Result<Vec<_>, _>>()?;
@@ -551,12 +609,12 @@ pub fn seal_version_request_set(
         requests,
     };
     let identity = canonical_digest(REQUEST_SET_IDENTITY_DOMAIN, &sealed, "version-request-set-serialization-failed")?;
-    reject_stale_identity(
-        &supplied_identity,
-        &identity,
-        "request_set_identity_blake3",
-        "stale-version-request-set-identity",
-    )?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "request_set_identity_blake3",
+        code: "stale-version-request-set-identity",
+    })?;
     sealed.request_set_identity_blake3 = identity;
     debug_assert!(!sealed.requests.is_empty());
     debug_assert!(!sealed.request_set_identity_blake3.is_empty());
@@ -605,11 +663,11 @@ pub fn validate_version_resolution_set(
 ) -> Result<(), CoreFailure> {
     let expected = resolve_version_requests(index, policy, request_set)?;
     if expected != *resolution_set {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-resolution-receipt-mismatch",
             "resolution_set",
             "the resolution set differs from deterministic replay",
-        ));
+        )));
     }
     debug_assert_eq!(expected.resolution_set_identity_blake3, resolution_set.resolution_set_identity_blake3);
     debug_assert_eq!(expected.receipts.len(), resolution_set.receipts.len());
@@ -620,22 +678,31 @@ fn seal_resolution_set_artifact(
     resolution_set: &VersionResolutionSet,
     limits: &VersionResolutionLimits,
 ) -> Result<VersionResolutionSet, CoreFailure> {
-    require_equal(
-        &resolution_set.schema,
-        VERSION_RESOLUTION_SET_SCHEMA,
-        "resolution_set.schema",
-        "unsupported-version-resolution-set-schema",
-    )?;
-    require_blake3(&resolution_set.request_set_identity_blake3, "resolution_set.request_set_identity_blake3")?;
-    require_blake3(&resolution_set.policy_identity_blake3, "resolution_set.policy_identity_blake3")?;
-    require_blake3(&resolution_set.index_identity_blake3, "resolution_set.index_identity_blake3")?;
-    require_bounded_count(
-        resolution_set.receipts.len(),
-        limits.max_requests,
-        HARD_MAX_REQUESTS,
-        "resolution_set.receipts",
-        "version-resolution-receipt-limit-exceeded",
-    )?;
+    require_equal(EqualCheck {
+        actual: &resolution_set.schema,
+        expected: VERSION_RESOLUTION_SET_SCHEMA,
+        path: "resolution_set.schema",
+        code: "unsupported-version-resolution-set-schema",
+    })?;
+    require_blake3(FieldValue {
+        value: &resolution_set.request_set_identity_blake3,
+        path: "resolution_set.request_set_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &resolution_set.policy_identity_blake3,
+        path: "resolution_set.policy_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &resolution_set.index_identity_blake3,
+        path: "resolution_set.index_identity_blake3",
+    })?;
+    require_bounded_count(CountBound {
+        count: resolution_set.receipts.len(),
+        named_limit: limits.max_requests,
+        hard_limit: HARD_MAX_REQUESTS,
+        path: "resolution_set.receipts",
+        code: "version-resolution-receipt-limit-exceeded",
+    })?;
     let mut receipts = resolution_set.receipts.clone();
     receipts.sort_by(|left, right| left.request_identity_blake3.cmp(&right.request_identity_blake3));
     let mut request_ids = BTreeSet::new();
@@ -643,18 +710,18 @@ fn seal_resolution_set_artifact(
     for receipt in &receipts {
         validate_resolution_receipt(receipt)?;
         if !request_ids.insert(receipt.request_identity_blake3.clone()) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-resolution-request",
                 "resolution_set.receipts",
                 "a request has two receipts",
-            ));
+            )));
         }
         if !receipt_ids.insert(receipt.receipt_identity_blake3.clone()) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-resolution-receipt",
                 "resolution_set.receipts",
                 "a receipt identity repeats",
-            ));
+            )));
         }
     }
     let supplied_identity = resolution_set.resolution_set_identity_blake3.clone();
@@ -668,12 +735,12 @@ fn seal_resolution_set_artifact(
     };
     let identity =
         canonical_digest(RESOLUTION_SET_IDENTITY_DOMAIN, &sealed, "version-resolution-set-serialization-failed")?;
-    reject_stale_identity(
-        &supplied_identity,
-        &identity,
-        "resolution_set.resolution_set_identity_blake3",
-        "stale-version-resolution-set-identity",
-    )?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "resolution_set.resolution_set_identity_blake3",
+        code: "stale-version-resolution-set-identity",
+    })?;
     sealed.resolution_set_identity_blake3 = identity;
     debug_assert_eq!(request_ids.len(), sealed.receipts.len());
     debug_assert_eq!(receipt_ids.len(), sealed.receipts.len());
@@ -686,8 +753,8 @@ pub fn group_version_resolutions(
 ) -> Result<VersionProductionPlan, CoreFailure> {
     validate_limits(limits)?;
     let resolution_set = seal_resolution_set_artifact(resolution_set, limits)?;
-    let mut groups = BTreeMap::<(String, String, String, String, u32), Vec<VersionGroupSelector>>::new();
-    let mut blocked = Vec::new();
+    let mut groups = BTreeMap::<RevisionGroupKey, Vec<VersionGroupSelector>>::new();
+    let mut blocked = Vec::with_capacity(resolution_set.receipts.len());
     let mut public_keys = BTreeSet::new();
     for receipt in &resolution_set.receipts {
         validate_resolution_receipt(receipt)?;
@@ -696,22 +763,26 @@ pub fn group_version_resolutions(
             continue;
         }
         let selected = receipt.selected.as_ref().ok_or_else(|| {
-            failure("resolved-receipt-missing-source", "receipt.selected", "a resolved receipt must contain a source")
+            CoreFailure::from_diagnostic(Diagnostic::new(
+                "resolved-receipt-missing-source",
+                "receipt.selected",
+                "a resolved receipt must contain a source",
+            ))
         })?;
         if !public_keys.insert((receipt.system.clone(), receipt.public_selector.clone())) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "ambiguous-versioned-public-selector",
                 "receipts",
                 "two resolved requests use the same public selector",
-            ));
+            )));
         }
-        let key = (
-            receipt.system.clone(),
-            selected.source_reference.clone(),
-            selected.revision.clone(),
-            selected.nar_hash.clone(),
-            selected.published_order,
-        );
+        let key = RevisionGroupKey {
+            system: receipt.system.clone(),
+            source_reference: selected.source_reference.clone(),
+            revision: selected.revision.clone(),
+            nar_hash: selected.nar_hash.clone(),
+            published_order: selected.published_order,
+        };
         groups.entry(key).or_default().push(VersionGroupSelector {
             request_identity_blake3: receipt.request_identity_blake3.clone(),
             receipt_identity_blake3: receipt.receipt_identity_blake3.clone(),
@@ -721,7 +792,13 @@ pub fn group_version_resolutions(
             aliases: receipt.aliases.clone(),
         });
     }
-    require_bounded_count(groups.len(), limits.max_groups, HARD_MAX_GROUPS, "groups", "version-group-limit-exceeded")?;
+    require_bounded_count(CountBound {
+        count: groups.len(),
+        named_limit: limits.max_groups,
+        hard_limit: HARD_MAX_GROUPS,
+        path: "groups",
+        code: "version-group-limit-exceeded",
+    })?;
     let mut sealed_groups = groups
         .into_iter()
         .map(|(key, selectors)| seal_revision_group(key, selectors))
@@ -744,27 +821,30 @@ pub fn group_version_resolutions(
 }
 
 pub fn seal_version_production_plan(plan: &VersionProductionPlan) -> Result<VersionProductionPlan, CoreFailure> {
-    require_equal(
-        &plan.schema,
-        VERSION_PRODUCTION_PLAN_SCHEMA,
-        "plan.schema",
-        "unsupported-version-production-plan-schema",
-    )?;
-    require_blake3(&plan.resolution_set_identity_blake3, "plan.resolution_set_identity_blake3")?;
-    require_bounded_count(
-        plan.groups.len(),
-        HARD_MAX_GROUPS,
-        HARD_MAX_GROUPS,
-        "plan.groups",
-        "version-group-limit-exceeded",
-    )?;
-    require_bounded_count(
-        plan.blocked_receipt_identity_blake3.len(),
-        HARD_MAX_REQUESTS,
-        HARD_MAX_REQUESTS,
-        "plan.blocked_receipt_identity_blake3",
-        "version-blocked-receipt-limit-exceeded",
-    )?;
+    require_equal(EqualCheck {
+        actual: &plan.schema,
+        expected: VERSION_PRODUCTION_PLAN_SCHEMA,
+        path: "plan.schema",
+        code: "unsupported-version-production-plan-schema",
+    })?;
+    require_blake3(FieldValue {
+        value: &plan.resolution_set_identity_blake3,
+        path: "plan.resolution_set_identity_blake3",
+    })?;
+    require_bounded_count(CountBound {
+        count: plan.groups.len(),
+        named_limit: HARD_MAX_GROUPS,
+        hard_limit: HARD_MAX_GROUPS,
+        path: "plan.groups",
+        code: "version-group-limit-exceeded",
+    })?;
+    require_bounded_count(CountBound {
+        count: plan.blocked_receipt_identity_blake3.len(),
+        named_limit: HARD_MAX_REQUESTS,
+        hard_limit: HARD_MAX_REQUESTS,
+        path: "plan.blocked_receipt_identity_blake3",
+        code: "version-blocked-receipt-limit-exceeded",
+    })?;
     let mut groups = plan.groups.iter().map(seal_existing_revision_group).collect::<Result<Vec<_>, _>>()?;
     groups.sort_by(|left, right| left.group_identity_blake3.cmp(&right.group_identity_blake3));
     let mut blocked = plan.blocked_receipt_identity_blake3.clone();
@@ -780,12 +860,12 @@ pub fn seal_version_production_plan(plan: &VersionProductionPlan) -> Result<Vers
     };
     let identity =
         canonical_digest(PRODUCTION_PLAN_IDENTITY_DOMAIN, &sealed, "version-production-plan-serialization-failed")?;
-    reject_stale_identity(
-        &supplied_identity,
-        &identity,
-        "plan.plan_identity_blake3",
-        "stale-version-production-plan-identity",
-    )?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "plan.plan_identity_blake3",
+        code: "stale-version-production-plan-identity",
+    })?;
     sealed.plan_identity_blake3 = identity;
     debug_assert!(!sealed.plan_identity_blake3.is_empty());
     debug_assert!(sealed.groups.windows(2).all(|pair| pair[0].group_identity_blake3 < pair[1].group_identity_blake3));
@@ -797,24 +877,24 @@ pub fn seal_version_recheck_set(
     recheck_set: &VersionRecheckSet,
 ) -> Result<VersionRecheckSet, CoreFailure> {
     let plan = seal_version_production_plan(plan)?;
-    require_equal(
-        &recheck_set.schema,
-        VERSION_RECHECK_SET_SCHEMA,
-        "recheck_set.schema",
-        "unsupported-version-recheck-set-schema",
-    )?;
-    require_equal(
-        &recheck_set.plan_identity_blake3,
-        &plan.plan_identity_blake3,
-        "recheck_set.plan_identity_blake3",
-        "version-recheck-plan-mismatch",
-    )?;
+    require_equal(EqualCheck {
+        actual: &recheck_set.schema,
+        expected: VERSION_RECHECK_SET_SCHEMA,
+        path: "recheck_set.schema",
+        code: "unsupported-version-recheck-set-schema",
+    })?;
+    require_equal(EqualCheck {
+        actual: &recheck_set.plan_identity_blake3,
+        expected: &plan.plan_identity_blake3,
+        path: "recheck_set.plan_identity_blake3",
+        code: "version-recheck-plan-mismatch",
+    })?;
     if recheck_set.rechecks.len() != plan.groups.len() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "incomplete-version-recheck-set",
             "rechecks",
             "the recheck set must contain one record for each revision group",
-        ));
+        )));
     }
     let groups = plan
         .groups
@@ -826,7 +906,11 @@ pub fn seal_version_recheck_set(
         .iter()
         .map(|item| {
             let group = groups.get(item.group_identity_blake3.as_str()).ok_or_else(|| {
-                failure("unknown-version-recheck-group", "recheck.group_identity_blake3", "the recheck group is absent")
+                CoreFailure::from_diagnostic(Diagnostic::new(
+                    "unknown-version-recheck-group",
+                    "recheck.group_identity_blake3",
+                    "the recheck group is absent",
+                ))
             })?;
             seal_group_recheck(group, item)
         })
@@ -840,12 +924,12 @@ pub fn seal_version_recheck_set(
         rechecks,
     };
     let identity = canonical_digest(RECHECK_SET_IDENTITY_DOMAIN, &sealed, "version-recheck-set-serialization-failed")?;
-    reject_stale_identity(
-        &supplied_identity,
-        &identity,
-        "recheck_set_identity_blake3",
-        "stale-version-recheck-set-identity",
-    )?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "recheck_set_identity_blake3",
+        code: "stale-version-recheck-set-identity",
+    })?;
     sealed.recheck_set_identity_blake3 = identity;
     debug_assert_eq!(sealed.rechecks.len(), plan.groups.len());
     debug_assert!(!sealed.recheck_set_identity_blake3.is_empty());
@@ -867,16 +951,20 @@ pub fn build_version_group_manifests(
         .collect::<BTreeMap<_, _>>();
     let mut manifests = Vec::with_capacity(plan.groups.len());
     for group in &plan.groups {
-        let recheck = rechecks
-            .get(group.group_identity_blake3.as_str())
-            .ok_or_else(|| failure("missing-version-recheck", "rechecks", "the production group has no recheck"))?;
+        let recheck = rechecks.get(group.group_identity_blake3.as_str()).ok_or_else(|| {
+            CoreFailure::from_diagnostic(Diagnostic::new(
+                "missing-version-recheck",
+                "rechecks",
+                "the production group has no recheck",
+            ))
+        })?;
         require_successful_recheck(group, recheck)?;
         let source_tree_blake3 = recheck.source_tree_blake3.as_ref().ok_or_else(|| {
-            failure(
+            CoreFailure::from_diagnostic(Diagnostic::new(
                 "missing-version-source-tree-identity",
                 "recheck.source_tree_blake3",
                 "a successful recheck needs a source identity",
-            )
+            ))
         })?;
         let mut manifest = template.clone();
         manifest.source.reference = group.source_reference.clone();
@@ -904,25 +992,38 @@ pub fn build_version_group_manifests(
 }
 
 fn validate_cohort(cohort: &VersionCohort) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = Vec::with_capacity(8);
     collect_equal(
-        &cohort.schema,
-        VERSION_COHORT_SCHEMA,
-        "schema",
-        "unsupported-version-cohort-schema",
+        EqualCheck {
+            actual: &cohort.schema,
+            expected: VERSION_COHORT_SCHEMA,
+            path: "schema",
+            code: "unsupported-version-cohort-schema",
+        },
         &mut diagnostics,
     );
     collect_equal(
-        &cohort.system,
-        SUPPORTED_SYSTEM_X86_64_LINUX,
-        "system",
-        "unsupported-version-cohort-system",
+        EqualCheck {
+            actual: &cohort.system,
+            expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+            path: "system",
+            code: "unsupported-version-cohort-system",
+        },
         &mut diagnostics,
     );
-    collect_text(&cohort.generator_identity, "generator_identity", cohort.limits.max_text_bytes, &mut diagnostics);
+    collect_text(
+        FieldValue {
+            value: &cohort.generator_identity,
+            path: "generator_identity",
+        },
+        cohort.limits.max_text_bytes,
+        &mut diagnostics,
+    );
     collect_safe_relative_path(
-        &cohort.index_relative_path,
-        "index_relative_path",
+        FieldValue {
+            value: &cohort.index_relative_path,
+            path: "index_relative_path",
+        },
         cohort.limits.max_text_bytes,
         &mut diagnostics,
     );
@@ -947,11 +1048,13 @@ fn collect_cohort_revisions(cohort: &VersionCohort, diagnostics: &mut Vec<Diagno
         ));
     }
     collect_bounded_count(
-        cohort.revisions.len(),
-        cohort.limits.max_revisions,
-        HARD_MAX_REVISIONS,
-        "revisions",
-        "version-revision-limit-exceeded",
+        CountBound {
+            count: cohort.revisions.len(),
+            named_limit: cohort.limits.max_revisions,
+            hard_limit: HARD_MAX_REVISIONS,
+            path: "revisions",
+            code: "version-revision-limit-exceeded",
+        },
         diagnostics,
     );
     let mut orders = BTreeSet::new();
@@ -968,8 +1071,20 @@ fn collect_cohort_revisions(cohort: &VersionCohort, diagnostics: &mut Vec<Diagno
         if !revisions.insert(revision.revision.as_str()) {
             diagnostics.push(Diagnostic::new("duplicate-version-revision", &path, "the cohort repeats a revision"));
         }
-        collect_exact_revision(&revision.revision, &format!("{path}.revision"), diagnostics);
-        collect_nar_hash(&revision.nar_hash, &format!("{path}.nar_hash"), diagnostics);
+        collect_exact_revision(
+            FieldValue {
+                value: &revision.revision,
+                path: &format!("{path}.revision"),
+            },
+            diagnostics,
+        );
+        collect_nar_hash(
+            FieldValue {
+                value: &revision.nar_hash,
+                path: &format!("{path}.nar_hash"),
+            },
+            diagnostics,
+        );
         let expected_reference = format!("github:NixOS/nixpkgs/{}", revision.revision);
         if revision.reference != expected_reference {
             diagnostics.push(Diagnostic::new(
@@ -992,17 +1107,25 @@ fn collect_cohort_attributes(cohort: &VersionCohort, diagnostics: &mut Vec<Diagn
         ));
     }
     collect_bounded_count(
-        cohort.attributes.len(),
-        cohort.limits.max_attributes,
-        HARD_MAX_ATTRIBUTES,
-        "attributes",
-        "version-attribute-limit-exceeded",
+        CountBound {
+            count: cohort.attributes.len(),
+            named_limit: cohort.limits.max_attributes,
+            hard_limit: HARD_MAX_ATTRIBUTES,
+            path: "attributes",
+            code: "version-attribute-limit-exceeded",
+        },
         diagnostics,
     );
     let mut attributes = BTreeSet::new();
     for (index, attribute) in cohort.attributes.iter().enumerate() {
         let path = format!("attributes[{index}]");
-        collect_attribute(attribute, &path, diagnostics);
+        collect_attribute(
+            FieldValue {
+                value: attribute,
+                path: &path,
+            },
+            diagnostics,
+        );
         if !attributes.insert(attribute.as_str()) {
             diagnostics.push(Diagnostic::new("duplicate-version-attribute", &path, "the cohort repeats an attribute"));
         }
@@ -1011,26 +1134,32 @@ fn collect_cohort_attributes(cohort: &VersionCohort, diagnostics: &mut Vec<Diagn
 }
 
 fn validate_observation(cohort: &VersionCohort, observation: &VersionObservation) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = Vec::with_capacity(8);
     collect_equal(
-        &observation.schema,
-        VERSION_OBSERVATION_SCHEMA,
-        "schema",
-        "unsupported-version-observation-schema",
+        EqualCheck {
+            actual: &observation.schema,
+            expected: VERSION_OBSERVATION_SCHEMA,
+            path: "schema",
+            code: "unsupported-version-observation-schema",
+        },
         &mut diagnostics,
     );
     collect_equal(
-        &observation.cohort_identity_blake3,
-        &cohort.cohort_identity_blake3,
-        "cohort_identity_blake3",
-        "version-observation-cohort-mismatch",
+        EqualCheck {
+            actual: &observation.cohort_identity_blake3,
+            expected: &cohort.cohort_identity_blake3,
+            path: "cohort_identity_blake3",
+            code: "version-observation-cohort-mismatch",
+        },
         &mut diagnostics,
     );
     collect_equal(
-        &observation.system,
-        &cohort.system,
-        "system",
-        "version-observation-system-mismatch",
+        EqualCheck {
+            actual: &observation.system,
+            expected: &cohort.system,
+            path: "system",
+            code: "version-observation-system-mismatch",
+        },
         &mut diagnostics,
     );
     if observation.method != cohort.observation_method {
@@ -1068,17 +1197,21 @@ fn collect_observation_source(
     }
     let expected = matches[0];
     collect_equal(
-        &observation.source_reference,
-        &expected.reference,
-        "source_reference",
-        "version-observation-reference-mismatch",
+        EqualCheck {
+            actual: &observation.source_reference,
+            expected: &expected.reference,
+            path: "source_reference",
+            code: "version-observation-reference-mismatch",
+        },
         diagnostics,
     );
     collect_equal(
-        &observation.nar_hash,
-        &expected.nar_hash,
-        "nar_hash",
-        "version-observation-nar-hash-mismatch",
+        EqualCheck {
+            actual: &observation.nar_hash,
+            expected: &expected.nar_hash,
+            path: "nar_hash",
+            code: "version-observation-nar-hash-mismatch",
+        },
         diagnostics,
     );
     if observation.published_order != expected.published_order {
@@ -1097,7 +1230,13 @@ fn collect_observation_attribute(
     observation: &VersionObservation,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    collect_attribute(&observation.attribute, "attribute", diagnostics);
+    collect_attribute(
+        FieldValue {
+            value: &observation.attribute,
+            path: "attribute",
+        },
+        diagnostics,
+    );
     if !cohort.attributes.contains(&observation.attribute) {
         diagnostics.push(Diagnostic::new(
             "unknown-version-observation-attribute",
@@ -1106,7 +1245,7 @@ fn collect_observation_attribute(
         ));
     }
     debug_assert!(!cohort.attributes.is_empty());
-    debug_assert!(cohort.attributes.len() <= HARD_MAX_ATTRIBUTES as usize || !diagnostics.is_empty());
+    debug_assert!(!exceeds_u32(cohort.attributes.len(), HARD_MAX_ATTRIBUTES) || !diagnostics.is_empty());
 }
 
 fn collect_observation_status(
@@ -1124,7 +1263,14 @@ fn collect_observation_status(
                 ));
                 return;
             };
-            collect_text(version, "reported_version", max_text_bytes, diagnostics);
+            collect_text(
+                FieldValue {
+                    value: version,
+                    path: "reported_version",
+                },
+                max_text_bytes,
+                diagnostics,
+            );
             if observation.response_identity_blake3.as_ref().is_none_or(|digest| !is_blake3(digest)) {
                 diagnostics.push(Diagnostic::new(
                     "missing-version-response-identity",
@@ -1158,7 +1304,7 @@ fn collect_observation_status(
         }
     }
     collect_reason_codes(&observation.reason_codes, max_text_bytes, diagnostics);
-    debug_assert!(observation.reason_codes.len() <= HARD_MAX_DIAGNOSTICS as usize || !diagnostics.is_empty());
+    debug_assert!(!exceeds_u32(observation.reason_codes.len(), HARD_MAX_DIAGNOSTICS) || !diagnostics.is_empty());
     debug_assert!(
         matches!(observation.status, VersionObservationStatus::Success) || observation.reported_version.is_none()
     );
@@ -1169,11 +1315,11 @@ fn reject_duplicate_observation_keys(observations: &[VersionObservation]) -> Res
     for observation in observations {
         let key = (observation.revision.as_str(), observation.attribute.as_str());
         if !keys.insert(key) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-observation",
                 "observations",
                 "the observation set repeats a revision and attribute pair",
-            ));
+            )));
         }
     }
     debug_assert_eq!(keys.len(), observations.len());
@@ -1183,7 +1329,7 @@ fn reject_duplicate_observation_keys(observations: &[VersionObservation]) -> Res
 
 fn compact_index_entries(
     observations: &[VersionObservation],
-) -> (Vec<VersionIndexEntry>, [u32; OBSERVATION_STATUS_COUNT]) {
+) -> Result<(Vec<VersionIndexEntry>, [u32; OBSERVATION_STATUS_COUNT]), CoreFailure> {
     let mut entries = BTreeMap::<(String, String, String), VersionIndexEntry>::new();
     let mut counts = [0_u32; OBSERVATION_STATUS_COUNT];
     for observation in observations {
@@ -1196,7 +1342,13 @@ fn compact_index_entries(
         if observation.status != VersionObservationStatus::Success {
             continue;
         }
-        let version = observation.reported_version.as_ref().expect("validated success has a version");
+        let version = observation.reported_version.as_ref().ok_or_else(|| {
+            CoreFailure::from_diagnostic(Diagnostic::new(
+                "missing-reported-version",
+                "observations.reported_version",
+                "a validated successful observation must contain a reported version",
+            ))
+        })?;
         let entry = VersionIndexEntry {
             system: observation.system.clone(),
             attribute: observation.attribute.clone(),
@@ -1208,101 +1360,179 @@ fn compact_index_entries(
             observation_identity_blake3: observation.observation_identity_blake3.clone(),
         };
         let key = (entry.system.clone(), entry.attribute.clone(), entry.reported_version.clone());
-        let replace = entries.get(&key).is_none_or(|current| entry.published_order > current.published_order);
-        if replace {
+        let should_replace = entries.get(&key).is_none_or(|current| entry.published_order > current.published_order);
+        if should_replace {
             entries.insert(key, entry);
         }
     }
     let result = entries.into_values().collect::<Vec<_>>();
     debug_assert!(result.len() <= observations.len());
-    debug_assert_eq!(counts.iter().copied().sum::<u32>() as usize, observations.len());
-    (result, counts)
+    debug_assert_eq!(usize::try_from(counts.iter().copied().sum::<u32>()), Ok(observations.len()));
+    Ok((result, counts))
 }
 
 fn validate_version_index(index: &VersionIndex, limits: &VersionResolutionLimits) -> Result<(), CoreFailure> {
-    require_equal(&index.schema, VERSION_INDEX_SCHEMA, "index.schema", "unsupported-version-index-schema")?;
-    require_blake3(&index.index_identity_blake3, "index.index_identity_blake3")?;
-    require_blake3(&index.cohort_identity_blake3, "index.cohort_identity_blake3")?;
-    require_blake3(&index.observation_set_identity_blake3, "index.observation_set_identity_blake3")?;
-    require_equal(&index.system, SUPPORTED_SYSTEM_X86_64_LINUX, "index.system", "unsupported-version-index-system")?;
-    require_bounded_count(
-        index.entries.len(),
-        limits.max_observations,
-        HARD_MAX_OBSERVATIONS,
-        "index.entries",
-        "version-index-entry-limit-exceeded",
-    )?;
+    require_equal(EqualCheck {
+        actual: &index.schema,
+        expected: VERSION_INDEX_SCHEMA,
+        path: "index.schema",
+        code: "unsupported-version-index-schema",
+    })?;
+    require_blake3(FieldValue {
+        value: &index.index_identity_blake3,
+        path: "index.index_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &index.cohort_identity_blake3,
+        path: "index.cohort_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &index.observation_set_identity_blake3,
+        path: "index.observation_set_identity_blake3",
+    })?;
+    require_equal(EqualCheck {
+        actual: &index.system,
+        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+        path: "index.system",
+        code: "unsupported-version-index-system",
+    })?;
+    require_bounded_count(CountBound {
+        count: index.entries.len(),
+        named_limit: limits.max_observations,
+        hard_limit: HARD_MAX_OBSERVATIONS,
+        path: "index.entries",
+        code: "version-index-entry-limit-exceeded",
+    })?;
     let mut keys = BTreeSet::new();
     for entry in &index.entries {
         let key = (&entry.system, &entry.attribute, &entry.reported_version);
         if !keys.insert(key) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-index-key",
                 "index.entries",
                 "the compact index repeats a lookup key",
-            ));
+            )));
         }
-        require_equal(&entry.system, &index.system, "index.entries.system", "version-index-entry-system-mismatch")?;
-        require_attribute(&entry.attribute, "index.entries.attribute")?;
-        require_text(&entry.reported_version, "index.entries.reported_version", limits.max_text_bytes)?;
-        require_exact_revision(&entry.revision, "index.entries.revision")?;
-        require_nar_hash(&entry.nar_hash, "index.entries.nar_hash")?;
-        require_blake3(&entry.observation_identity_blake3, "index.entries.observation_identity_blake3")?;
+        require_equal(EqualCheck {
+            actual: &entry.system,
+            expected: &index.system,
+            path: "index.entries.system",
+            code: "version-index-entry-system-mismatch",
+        })?;
+        require_attribute(FieldValue {
+            value: &entry.attribute,
+            path: "index.entries.attribute",
+        })?;
+        require_text(
+            FieldValue {
+                value: &entry.reported_version,
+                path: "index.entries.reported_version",
+            },
+            limits.max_text_bytes,
+        )?;
+        require_exact_revision(FieldValue {
+            value: &entry.revision,
+            path: "index.entries.revision",
+        })?;
+        require_nar_hash(FieldValue {
+            value: &entry.nar_hash,
+            path: "index.entries.nar_hash",
+        })?;
+        require_blake3(FieldValue {
+            value: &entry.observation_identity_blake3,
+            path: "index.entries.observation_identity_blake3",
+        })?;
     }
     let mut normalized = index.clone();
     let supplied_identity = normalized.index_identity_blake3.clone();
     normalized.index_identity_blake3.clear();
     normalized.entries.sort();
     let expected = canonical_digest(INDEX_IDENTITY_DOMAIN, &normalized, "version-index-serialization-failed")?;
-    require_equal(&supplied_identity, &expected, "index.index_identity_blake3", "stale-version-index-identity")?;
+    require_equal(EqualCheck {
+        actual: &supplied_identity,
+        expected: &expected,
+        path: "index.index_identity_blake3",
+        code: "stale-version-index-identity",
+    })?;
     debug_assert_eq!(keys.len(), index.entries.len());
     debug_assert!(!index.index_identity_blake3.is_empty());
     Ok(())
 }
 
 fn seal_request(policy: &VersionSelectionPolicy, request: &VersionRequest) -> Result<VersionRequest, CoreFailure> {
-    require_equal(&request.system, &policy.system, "request.system", "version-request-system-mismatch")?;
-    require_attribute(&request.attribute, "request.attribute")?;
-    require_text(&request.reported_version, "request.reported_version", policy.limits.max_text_bytes)?;
-    require_selector(&request.public_selector, "request.public_selector", policy.limits.max_text_bytes)?;
+    require_equal(EqualCheck {
+        actual: &request.system,
+        expected: &policy.system,
+        path: "request.system",
+        code: "version-request-system-mismatch",
+    })?;
+    require_attribute(FieldValue {
+        value: &request.attribute,
+        path: "request.attribute",
+    })?;
+    require_text(
+        FieldValue {
+            value: &request.reported_version,
+            path: "request.reported_version",
+        },
+        policy.limits.max_text_bytes,
+    )?;
+    require_selector(
+        FieldValue {
+            value: &request.public_selector,
+            path: "request.public_selector",
+        },
+        policy.limits.max_text_bytes,
+    )?;
     if !request.public_selector.contains(&request.reported_version) {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "unversioned-public-selector",
             "request.public_selector",
             "the public selector must include the requested version",
-        ));
+        )));
     }
-    require_bounded_count(
-        request.aliases.len(),
-        policy.limits.max_aliases_per_request,
-        HARD_MAX_ALIASES,
-        "request.aliases",
-        "version-request-alias-limit-exceeded",
-    )?;
+    require_bounded_count(CountBound {
+        count: request.aliases.len(),
+        named_limit: policy.limits.max_aliases_per_request,
+        hard_limit: HARD_MAX_ALIASES,
+        path: "request.aliases",
+        code: "version-request-alias-limit-exceeded",
+    })?;
     let mut sealed = request.clone();
     sealed.aliases.sort();
     sealed.aliases.dedup();
     for alias in &sealed.aliases {
-        require_selector(alias, "request.aliases", policy.limits.max_text_bytes)?;
+        require_selector(
+            FieldValue {
+                value: alias,
+                path: "request.aliases",
+            },
+            policy.limits.max_text_bytes,
+        )?;
     }
     if sealed.unversioned_default && sealed.aliases.is_empty() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "default-version-missing-alias",
             "request.aliases",
             "an unversioned default must declare its public alias",
-        ));
+        )));
     }
     if !sealed.unversioned_default && sealed.aliases.iter().any(|alias| !alias.contains(&sealed.reported_version)) {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "unversioned-alias-without-default",
             "request.aliases",
             "an unversioned alias requires explicit default policy",
-        ));
+        )));
     }
     let supplied_identity = sealed.request_identity_blake3.clone();
     sealed.request_identity_blake3.clear();
     let identity = canonical_digest(REQUEST_IDENTITY_DOMAIN, &sealed, "version-request-serialization-failed")?;
-    reject_stale_identity(&supplied_identity, &identity, "request_identity_blake3", "stale-version-request-identity")?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "request_identity_blake3",
+        code: "stale-version-request-identity",
+    })?;
     sealed.request_identity_blake3 = identity;
     debug_assert!(!sealed.request_identity_blake3.is_empty());
     debug_assert!(sealed.public_selector.contains(&sealed.reported_version));
@@ -1315,28 +1545,28 @@ fn validate_request_uniqueness(requests: &[VersionRequest]) -> Result<(), CoreFa
     for request in requests {
         let key = (request.system.as_str(), request.attribute.as_str(), request.reported_version.as_str());
         if !keys.insert(key) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-request",
                 "requests",
                 "the request set repeats an exact version request",
-            ));
+            )));
         }
         let selector_key = (request.system.as_str(), request.public_selector.as_str());
         if !public_names.insert(selector_key) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "ambiguous-version-public-name",
                 "requests",
                 "two requests use the same selector or alias",
-            ));
+            )));
         }
         for alias in &request.aliases {
             let alias_key = (request.system.as_str(), alias.as_str());
             if !public_names.insert(alias_key) {
-                return Err(failure(
+                return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                     "ambiguous-version-public-name",
                     "requests",
                     "two requests use the same selector or alias",
-                ));
+                )));
             }
         }
     }
@@ -1347,25 +1577,30 @@ fn validate_request_uniqueness(requests: &[VersionRequest]) -> Result<(), CoreFa
 
 fn validate_resolution_inputs(index: &VersionIndex, policy: &VersionSelectionPolicy) -> Result<(), CoreFailure> {
     validate_version_index(index, &policy.limits)?;
-    require_equal(&index.system, &policy.system, "index.system", "version-index-policy-system-mismatch")?;
-    require_equal(
-        &index.cohort_identity_blake3,
-        &policy.accepted_cohort_identity_blake3,
-        "index.cohort_identity_blake3",
-        "stale-version-cohort",
-    )?;
-    require_equal(
-        &index.observation_set_identity_blake3,
-        &policy.accepted_observation_set_identity_blake3,
-        "index.observation_set_identity_blake3",
-        "stale-version-observation-set",
-    )?;
-    require_equal(
-        &index.index_identity_blake3,
-        &policy.accepted_index_identity_blake3,
-        "index.index_identity_blake3",
-        "stale-version-index",
-    )?;
+    require_equal(EqualCheck {
+        actual: &index.system,
+        expected: &policy.system,
+        path: "index.system",
+        code: "version-index-policy-system-mismatch",
+    })?;
+    require_equal(EqualCheck {
+        actual: &index.cohort_identity_blake3,
+        expected: &policy.accepted_cohort_identity_blake3,
+        path: "index.cohort_identity_blake3",
+        code: "stale-version-cohort",
+    })?;
+    require_equal(EqualCheck {
+        actual: &index.observation_set_identity_blake3,
+        expected: &policy.accepted_observation_set_identity_blake3,
+        path: "index.observation_set_identity_blake3",
+        code: "stale-version-observation-set",
+    })?;
+    require_equal(EqualCheck {
+        actual: &index.index_identity_blake3,
+        expected: &policy.accepted_index_identity_blake3,
+        path: "index.index_identity_blake3",
+        code: "stale-version-index",
+    })?;
     debug_assert_eq!(index.system, policy.system);
     debug_assert_eq!(index.index_identity_blake3, policy.accepted_index_identity_blake3);
     Ok(())
@@ -1423,59 +1658,93 @@ fn build_resolution_receipt(
     Ok(receipt)
 }
 
+fn validate_resolution_receipt_fields(receipt: &VersionResolutionReceipt) -> Result<(), CoreFailure> {
+    require_equal(EqualCheck {
+        actual: &receipt.schema,
+        expected: VERSION_RESOLUTION_RECEIPT_SCHEMA,
+        path: "receipt.schema",
+        code: "unsupported-version-resolution-receipt-schema",
+    })?;
+    require_blake3(FieldValue {
+        value: &receipt.request_identity_blake3,
+        path: "receipt.request_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &receipt.policy_identity_blake3,
+        path: "receipt.policy_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &receipt.index_identity_blake3,
+        path: "receipt.index_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &receipt.observation_set_identity_blake3,
+        path: "receipt.observation_set_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &receipt.cohort_identity_blake3,
+        path: "receipt.cohort_identity_blake3",
+    })?;
+    require_equal(EqualCheck {
+        actual: &receipt.system,
+        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+        path: "receipt.system",
+        code: "unsupported-version-receipt-system",
+    })?;
+    require_attribute(FieldValue {
+        value: &receipt.attribute,
+        path: "receipt.attribute",
+    })?;
+    require_text(
+        FieldValue {
+            value: &receipt.reported_version,
+            path: "receipt.reported_version",
+        },
+        HARD_MAX_TEXT_BYTES,
+    )?;
+    require_selector(
+        FieldValue {
+            value: &receipt.public_selector,
+            path: "receipt.public_selector",
+        },
+        HARD_MAX_TEXT_BYTES,
+    )?;
+    require_equal(EqualCheck {
+        actual: &receipt.method,
+        expected: VERSION_SELECTION_METHOD_NEWEST,
+        path: "receipt.method",
+        code: "unsupported-version-selection-method",
+    })
+}
+
 fn validate_resolution_receipt(receipt: &VersionResolutionReceipt) -> Result<(), CoreFailure> {
-    require_equal(
-        &receipt.schema,
-        VERSION_RESOLUTION_RECEIPT_SCHEMA,
-        "receipt.schema",
-        "unsupported-version-resolution-receipt-schema",
-    )?;
-    require_blake3(&receipt.request_identity_blake3, "receipt.request_identity_blake3")?;
-    require_blake3(&receipt.policy_identity_blake3, "receipt.policy_identity_blake3")?;
-    require_blake3(&receipt.index_identity_blake3, "receipt.index_identity_blake3")?;
-    require_blake3(&receipt.observation_set_identity_blake3, "receipt.observation_set_identity_blake3")?;
-    require_blake3(&receipt.cohort_identity_blake3, "receipt.cohort_identity_blake3")?;
-    require_equal(
-        &receipt.system,
-        SUPPORTED_SYSTEM_X86_64_LINUX,
-        "receipt.system",
-        "unsupported-version-receipt-system",
-    )?;
-    require_attribute(&receipt.attribute, "receipt.attribute")?;
-    require_text(&receipt.reported_version, "receipt.reported_version", HARD_MAX_TEXT_BYTES)?;
-    require_selector(&receipt.public_selector, "receipt.public_selector", HARD_MAX_TEXT_BYTES)?;
-    require_equal(
-        &receipt.method,
-        VERSION_SELECTION_METHOD_NEWEST,
-        "receipt.method",
-        "unsupported-version-selection-method",
-    )?;
+    validate_resolution_receipt_fields(receipt)?;
     validate_receipt_public_names(receipt)?;
     validate_reason_code_list(&receipt.blocker_codes, "receipt.blocker_codes")?;
     if let Some(selected) = &receipt.selected {
         validate_resolved_source(selected)?;
     }
     if receipt.non_claims != VERSION_NON_CLAIMS.iter().map(|item| (*item).to_string()).collect::<Vec<_>>() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-receipt-non-claim-mismatch",
             "receipt.non_claims",
             "the receipt non-claims changed",
-        ));
+        )));
     }
     match receipt.status {
         VersionResolutionStatus::Resolved if receipt.selected.is_none() || !receipt.blocker_codes.is_empty() => {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "malformed-resolved-version-receipt",
                 "receipt",
                 "a resolved receipt needs one source and no blocker",
-            ));
+            )));
         }
         VersionResolutionStatus::Blocked if receipt.selected.is_some() || receipt.blocker_codes.is_empty() => {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "malformed-blocked-version-receipt",
                 "receipt",
                 "a blocked receipt needs blockers and no source",
-            ));
+            )));
         }
         _ => {}
     }
@@ -1484,7 +1753,12 @@ fn validate_resolution_receipt(receipt: &VersionResolutionReceipt) -> Result<(),
     normalized.receipt_identity_blake3.clear();
     let expected =
         canonical_digest(RECEIPT_IDENTITY_DOMAIN, &normalized, "version-resolution-receipt-serialization-failed")?;
-    require_equal(&supplied_identity, &expected, "receipt.receipt_identity_blake3", "stale-version-receipt-identity")?;
+    require_equal(EqualCheck {
+        actual: &supplied_identity,
+        expected: &expected,
+        path: "receipt.receipt_identity_blake3",
+        code: "stale-version-receipt-identity",
+    })?;
     debug_assert_eq!(receipt.status == VersionResolutionStatus::Resolved, receipt.selected.is_some());
     debug_assert!(!receipt.non_claims.is_empty());
     Ok(())
@@ -1492,63 +1766,86 @@ fn validate_resolution_receipt(receipt: &VersionResolutionReceipt) -> Result<(),
 
 fn validate_receipt_public_names(receipt: &VersionResolutionReceipt) -> Result<(), CoreFailure> {
     if !receipt.public_selector.contains(&receipt.reported_version) {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "unversioned-public-selector",
             "receipt.public_selector",
             "the selector omits its version",
-        ));
+        )));
     }
-    require_bounded_count(
-        receipt.aliases.len(),
-        HARD_MAX_ALIASES,
-        HARD_MAX_ALIASES,
-        "receipt.aliases",
-        "version-receipt-alias-limit-exceeded",
-    )?;
+    require_bounded_count(CountBound {
+        count: receipt.aliases.len(),
+        named_limit: HARD_MAX_ALIASES,
+        hard_limit: HARD_MAX_ALIASES,
+        path: "receipt.aliases",
+        code: "version-receipt-alias-limit-exceeded",
+    })?;
     let mut names = BTreeSet::new();
     names.insert(receipt.public_selector.as_str());
     for alias in &receipt.aliases {
-        require_selector(alias, "receipt.aliases", HARD_MAX_TEXT_BYTES)?;
+        require_selector(
+            FieldValue {
+                value: alias,
+                path: "receipt.aliases",
+            },
+            HARD_MAX_TEXT_BYTES,
+        )?;
         if !names.insert(alias.as_str()) {
-            return Err(failure("ambiguous-version-public-name", "receipt.aliases", "a selector or alias repeats"));
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+                "ambiguous-version-public-name",
+                "receipt.aliases",
+                "a selector or alias repeats",
+            )));
         }
         if !receipt.unversioned_default && !alias.contains(&receipt.reported_version) {
-            return Err(failure("unversioned-alias-without-default", "receipt.aliases", "an alias omits its version"));
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+                "unversioned-alias-without-default",
+                "receipt.aliases",
+                "an alias omits its version",
+            )));
         }
     }
     if receipt.unversioned_default && receipt.aliases.is_empty() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "default-version-missing-alias",
             "receipt.aliases",
             "the default has no unversioned alias",
-        ));
+        )));
     }
     debug_assert!(names.contains(receipt.public_selector.as_str()));
-    debug_assert_eq!(names.len(), receipt.aliases.len() + 1);
+    debug_assert_eq!(names.len(), receipt.aliases.len().saturating_add(1));
     Ok(())
 }
 
 fn validate_resolved_source(selected: &ResolvedVersionSource) -> Result<(), CoreFailure> {
-    require_exact_revision(&selected.revision, "receipt.selected.revision")?;
-    require_nar_hash(&selected.nar_hash, "receipt.selected.nar_hash")?;
-    require_blake3(&selected.observation_identity_blake3, "receipt.selected.observation_identity_blake3")?;
+    require_exact_revision(FieldValue {
+        value: &selected.revision,
+        path: "receipt.selected.revision",
+    })?;
+    require_nar_hash(FieldValue {
+        value: &selected.nar_hash,
+        path: "receipt.selected.nar_hash",
+    })?;
+    require_blake3(FieldValue {
+        value: &selected.observation_identity_blake3,
+        path: "receipt.selected.observation_identity_blake3",
+    })?;
     let expected_reference = format!("github:NixOS/nixpkgs/{}", selected.revision);
-    require_equal(
-        &selected.source_reference,
-        &expected_reference,
-        "receipt.selected.source_reference",
-        "version-receipt-reference-mismatch",
-    )?;
+    require_equal(EqualCheck {
+        actual: &selected.source_reference,
+        expected: &expected_reference,
+        path: "receipt.selected.source_reference",
+        code: "version-receipt-reference-mismatch",
+    })?;
     debug_assert_eq!(selected.source_reference, expected_reference);
     debug_assert!(!selected.observation_identity_blake3.is_empty());
     Ok(())
 }
 
 fn validate_reason_code_list(reason_codes: &[String], path: &str) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = Vec::with_capacity(reason_codes.len().min(64));
     collect_reason_codes(reason_codes, HARD_MAX_TEXT_BYTES, &mut diagnostics);
     if diagnostics.is_empty() {
-        debug_assert!(reason_codes.len() <= HARD_MAX_DIAGNOSTICS as usize);
+        debug_assert!(!exceeds_u32(reason_codes.len(), HARD_MAX_DIAGNOSTICS));
         debug_assert!(reason_codes.iter().all(|code| !code.is_empty()));
         Ok(())
     } else {
@@ -1560,20 +1857,24 @@ fn validate_reason_code_list(reason_codes: &[String], path: &str) -> Result<(), 
 }
 
 fn seal_revision_group(
-    key: (String, String, String, String, u32),
+    key: RevisionGroupKey,
     mut selectors: Vec<VersionGroupSelector>,
 ) -> Result<VersionRevisionGroup, CoreFailure> {
     selectors.sort();
     if selectors.is_empty() {
-        return Err(failure("empty-version-revision-group", "group.selectors", "a revision group needs a selector"));
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "empty-version-revision-group",
+            "group.selectors",
+            "a revision group needs a selector",
+        )));
     }
     let mut group = VersionRevisionGroup {
         group_identity_blake3: String::new(),
-        system: key.0,
-        source_reference: key.1,
-        revision: key.2,
-        nar_hash: key.3,
-        published_order: key.4,
+        system: key.system,
+        source_reference: key.source_reference,
+        revision: key.revision,
+        nar_hash: key.nar_hash,
+        published_order: key.published_order,
         selectors,
     };
     validate_revision_group_content(&group)?;
@@ -1586,89 +1887,129 @@ fn seal_revision_group(
 
 fn seal_existing_revision_group(group: &VersionRevisionGroup) -> Result<VersionRevisionGroup, CoreFailure> {
     let sealed = seal_revision_group(
-        (
-            group.system.clone(),
-            group.source_reference.clone(),
-            group.revision.clone(),
-            group.nar_hash.clone(),
-            group.published_order,
-        ),
+        RevisionGroupKey {
+            system: group.system.clone(),
+            source_reference: group.source_reference.clone(),
+            revision: group.revision.clone(),
+            nar_hash: group.nar_hash.clone(),
+            published_order: group.published_order,
+        },
         group.selectors.clone(),
     )?;
-    require_equal(
-        &group.group_identity_blake3,
-        &sealed.group_identity_blake3,
-        "group.group_identity_blake3",
-        "stale-version-group-identity",
-    )?;
+    require_equal(EqualCheck {
+        actual: &group.group_identity_blake3,
+        expected: &sealed.group_identity_blake3,
+        path: "group.group_identity_blake3",
+        code: "stale-version-group-identity",
+    })?;
     debug_assert_eq!(sealed.group_identity_blake3, group.group_identity_blake3);
     debug_assert!(!sealed.selectors.is_empty());
     Ok(sealed)
 }
 
 fn validate_revision_group_content(group: &VersionRevisionGroup) -> Result<(), CoreFailure> {
-    require_equal(&group.system, SUPPORTED_SYSTEM_X86_64_LINUX, "group.system", "unsupported-version-group-system")?;
-    require_exact_revision(&group.revision, "group.revision")?;
-    require_nar_hash(&group.nar_hash, "group.nar_hash")?;
+    require_equal(EqualCheck {
+        actual: &group.system,
+        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+        path: "group.system",
+        code: "unsupported-version-group-system",
+    })?;
+    require_exact_revision(FieldValue {
+        value: &group.revision,
+        path: "group.revision",
+    })?;
+    require_nar_hash(FieldValue {
+        value: &group.nar_hash,
+        path: "group.nar_hash",
+    })?;
     let expected_reference = format!("github:NixOS/nixpkgs/{}", group.revision);
-    require_equal(
-        &group.source_reference,
-        &expected_reference,
-        "group.source_reference",
-        "version-group-reference-mismatch",
-    )?;
-    require_bounded_count(
-        group.selectors.len(),
-        HARD_MAX_REQUESTS,
-        HARD_MAX_REQUESTS,
-        "group.selectors",
-        "version-group-selector-limit-exceeded",
-    )?;
-    let mut receipt_ids = BTreeSet::new();
-    let mut request_ids = BTreeSet::new();
-    let mut public_names = BTreeSet::new();
+    require_equal(EqualCheck {
+        actual: &group.source_reference,
+        expected: &expected_reference,
+        path: "group.source_reference",
+        code: "version-group-reference-mismatch",
+    })?;
+    require_bounded_count(CountBound {
+        count: group.selectors.len(),
+        named_limit: HARD_MAX_REQUESTS,
+        hard_limit: HARD_MAX_REQUESTS,
+        path: "group.selectors",
+        code: "version-group-selector-limit-exceeded",
+    })?;
+    let mut sets = GroupSelectorSets {
+        receipt_ids: BTreeSet::new(),
+        request_ids: BTreeSet::new(),
+        public_names: BTreeSet::new(),
+    };
     for selector in &group.selectors {
-        validate_group_selector(selector, &mut receipt_ids, &mut request_ids, &mut public_names)?;
+        validate_group_selector(selector, &mut sets)?;
     }
-    debug_assert_eq!(receipt_ids.len(), group.selectors.len());
-    debug_assert_eq!(request_ids.len(), group.selectors.len());
+    debug_assert_eq!(sets.receipt_ids.len(), group.selectors.len());
+    debug_assert_eq!(sets.request_ids.len(), group.selectors.len());
     Ok(())
 }
 
 fn validate_group_selector<'a>(
     selector: &'a VersionGroupSelector,
-    receipt_ids: &mut BTreeSet<&'a str>,
-    request_ids: &mut BTreeSet<&'a str>,
-    public_names: &mut BTreeSet<&'a str>,
+    sets: &mut GroupSelectorSets<'a>,
 ) -> Result<(), CoreFailure> {
-    require_blake3(&selector.request_identity_blake3, "group.selectors.request_identity_blake3")?;
-    require_blake3(&selector.receipt_identity_blake3, "group.selectors.receipt_identity_blake3")?;
-    require_attribute(&selector.attribute, "group.selectors.attribute")?;
-    require_text(&selector.reported_version, "group.selectors.reported_version", HARD_MAX_TEXT_BYTES)?;
-    require_selector(&selector.public_selector, "group.selectors.public_selector", HARD_MAX_TEXT_BYTES)?;
+    require_blake3(FieldValue {
+        value: &selector.request_identity_blake3,
+        path: "group.selectors.request_identity_blake3",
+    })?;
+    require_blake3(FieldValue {
+        value: &selector.receipt_identity_blake3,
+        path: "group.selectors.receipt_identity_blake3",
+    })?;
+    require_attribute(FieldValue {
+        value: &selector.attribute,
+        path: "group.selectors.attribute",
+    })?;
+    require_text(
+        FieldValue {
+            value: &selector.reported_version,
+            path: "group.selectors.reported_version",
+        },
+        HARD_MAX_TEXT_BYTES,
+    )?;
+    require_selector(
+        FieldValue {
+            value: &selector.public_selector,
+            path: "group.selectors.public_selector",
+        },
+        HARD_MAX_TEXT_BYTES,
+    )?;
     if !selector.public_selector.contains(&selector.reported_version) {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "unversioned-public-selector",
             "group.selectors.public_selector",
             "the selector omits its version",
-        ));
+        )));
     }
-    require_bounded_count(
-        selector.aliases.len(),
-        HARD_MAX_ALIASES,
-        HARD_MAX_ALIASES,
-        "group.selectors.aliases",
-        "version-group-alias-limit-exceeded",
-    )?;
-    require_unique_group_selector_names(selector, public_names)?;
-    if !receipt_ids.insert(selector.receipt_identity_blake3.as_str()) {
-        return Err(failure("duplicate-version-group-receipt", "group.selectors", "a receipt repeats in one group"));
+    require_bounded_count(CountBound {
+        count: selector.aliases.len(),
+        named_limit: HARD_MAX_ALIASES,
+        hard_limit: HARD_MAX_ALIASES,
+        path: "group.selectors.aliases",
+        code: "version-group-alias-limit-exceeded",
+    })?;
+    require_unique_group_selector_names(selector, &mut sets.public_names)?;
+    if !sets.receipt_ids.insert(selector.receipt_identity_blake3.as_str()) {
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "duplicate-version-group-receipt",
+            "group.selectors",
+            "a receipt repeats in one group",
+        )));
     }
-    if !request_ids.insert(selector.request_identity_blake3.as_str()) {
-        return Err(failure("duplicate-version-group-request", "group.selectors", "a request repeats in one group"));
+    if !sets.request_ids.insert(selector.request_identity_blake3.as_str()) {
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "duplicate-version-group-request",
+            "group.selectors",
+            "a request repeats in one group",
+        )));
     }
-    debug_assert!(receipt_ids.contains(selector.receipt_identity_blake3.as_str()));
-    debug_assert!(request_ids.contains(selector.request_identity_blake3.as_str()));
+    debug_assert!(sets.receipt_ids.contains(selector.receipt_identity_blake3.as_str()));
+    debug_assert!(sets.request_ids.contains(selector.request_identity_blake3.as_str()));
     Ok(())
 }
 
@@ -1677,12 +2018,26 @@ fn require_unique_group_selector_names<'a>(
     public_names: &mut BTreeSet<&'a str>,
 ) -> Result<(), CoreFailure> {
     if !public_names.insert(selector.public_selector.as_str()) {
-        return Err(failure("ambiguous-version-public-name", "group.selectors", "a selector or alias repeats"));
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "ambiguous-version-public-name",
+            "group.selectors",
+            "a selector or alias repeats",
+        )));
     }
     for alias in &selector.aliases {
-        require_selector(alias, "group.selectors.aliases", HARD_MAX_TEXT_BYTES)?;
+        require_selector(
+            FieldValue {
+                value: alias,
+                path: "group.selectors.aliases",
+            },
+            HARD_MAX_TEXT_BYTES,
+        )?;
         if !public_names.insert(alias.as_str()) {
-            return Err(failure("ambiguous-version-public-name", "group.selectors", "a selector or alias repeats"));
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+                "ambiguous-version-public-name",
+                "group.selectors",
+                "a selector or alias repeats",
+            )));
         }
     }
     debug_assert!(public_names.contains(selector.public_selector.as_str()));
@@ -1692,7 +2047,11 @@ fn require_unique_group_selector_names<'a>(
 
 fn reject_plan_identity_duplicates(groups: &[VersionRevisionGroup], blocked: &[String]) -> Result<(), CoreFailure> {
     if groups.is_empty() && blocked.is_empty() {
-        return Err(failure("empty-version-production-plan", "plan", "the production plan has no receipt"));
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "empty-version-production-plan",
+            "plan",
+            "the production plan has no receipt",
+        )));
     }
     let mut group_ids = BTreeSet::new();
     let mut receipt_ids = BTreeSet::new();
@@ -1700,128 +2059,185 @@ fn reject_plan_identity_duplicates(groups: &[VersionRevisionGroup], blocked: &[S
     let mut selector_count = 0_u32;
     for group in groups {
         if !group_ids.insert(group.group_identity_blake3.as_str()) {
-            return Err(failure("duplicate-version-group", "plan.groups", "a revision group repeats"));
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+                "duplicate-version-group",
+                "plan.groups",
+                "a revision group repeats",
+            )));
         }
         selector_count = selector_count
             .checked_add(u32::try_from(group.selectors.len()).map_err(|_| {
-                failure("version-plan-selector-limit-exceeded", "plan.groups", "the selector count overflowed")
+                CoreFailure::from_diagnostic(Diagnostic::new(
+                    "version-plan-selector-limit-exceeded",
+                    "plan.groups",
+                    "the selector count overflowed",
+                ))
             })?)
             .ok_or_else(|| {
-                failure("version-plan-selector-limit-exceeded", "plan.groups", "the selector count overflowed")
+                CoreFailure::from_diagnostic(Diagnostic::new(
+                    "version-plan-selector-limit-exceeded",
+                    "plan.groups",
+                    "the selector count overflowed",
+                ))
             })?;
         for selector in &group.selectors {
             if !receipt_ids.insert(selector.receipt_identity_blake3.as_str()) {
-                return Err(failure(
+                return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                     "duplicate-version-plan-receipt",
                     "plan.groups",
                     "a receipt repeats across groups",
-                ));
+                )));
             }
             let selector_key = (group.system.as_str(), selector.public_selector.as_str());
             if !public_names.insert(selector_key) {
-                return Err(failure(
+                return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                     "ambiguous-version-public-name",
                     "plan.groups",
                     "a public name repeats across groups",
-                ));
+                )));
             }
             for alias in &selector.aliases {
                 if !public_names.insert((group.system.as_str(), alias.as_str())) {
-                    return Err(failure(
+                    return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                         "ambiguous-version-public-name",
                         "plan.groups",
                         "a public name repeats across groups",
-                    ));
+                    )));
                 }
             }
         }
     }
     if selector_count > HARD_MAX_REQUESTS {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-plan-selector-limit-exceeded",
             "plan.groups",
             "the selector count exceeds the hard limit",
-        ));
+        )));
     }
     for identity in blocked {
-        require_blake3(identity, "plan.blocked_receipt_identity_blake3")?;
+        require_blake3(FieldValue {
+            value: identity,
+            path: "plan.blocked_receipt_identity_blake3",
+        })?;
         if !receipt_ids.insert(identity.as_str()) {
-            return Err(failure("duplicate-version-plan-receipt", "plan", "a receipt is both grouped and blocked"));
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+                "duplicate-version-plan-receipt",
+                "plan",
+                "a receipt is both grouped and blocked",
+            )));
         }
     }
     debug_assert_eq!(group_ids.len(), groups.len());
-    debug_assert_eq!(receipt_ids.len(), usize::try_from(selector_count).unwrap_or(usize::MAX) + blocked.len());
+    debug_assert_eq!(
+        usize::try_from(selector_count).ok().and_then(|count| count.checked_add(blocked.len())),
+        Some(receipt_ids.len())
+    );
     Ok(())
 }
 
-fn seal_group_recheck(
+fn validate_group_recheck_header(
     group: &VersionRevisionGroup,
     recheck: &VersionGroupRecheck,
-) -> Result<VersionGroupRecheck, CoreFailure> {
-    require_equal(&recheck.schema, VERSION_RECHECK_SCHEMA, "recheck.schema", "unsupported-version-recheck-schema")?;
-    require_equal(
-        &recheck.group_identity_blake3,
-        &group.group_identity_blake3,
-        "recheck.group_identity_blake3",
-        "version-recheck-group-mismatch",
-    )?;
-    require_equal(
-        &recheck.source_reference,
-        &group.source_reference,
-        "recheck.source_reference",
-        "version-recheck-reference-mismatch",
-    )?;
-    require_equal(&recheck.revision, &group.revision, "recheck.revision", "version-recheck-revision-mismatch")?;
-    require_equal(&recheck.nar_hash, &group.nar_hash, "recheck.nar_hash", "version-recheck-nar-hash-mismatch")?;
+) -> Result<(), CoreFailure> {
+    require_equal(EqualCheck {
+        actual: &recheck.schema,
+        expected: VERSION_RECHECK_SCHEMA,
+        path: "recheck.schema",
+        code: "unsupported-version-recheck-schema",
+    })?;
+    require_equal(EqualCheck {
+        actual: &recheck.group_identity_blake3,
+        expected: &group.group_identity_blake3,
+        path: "recheck.group_identity_blake3",
+        code: "version-recheck-group-mismatch",
+    })?;
+    require_equal(EqualCheck {
+        actual: &recheck.source_reference,
+        expected: &group.source_reference,
+        path: "recheck.source_reference",
+        code: "version-recheck-reference-mismatch",
+    })?;
+    require_equal(EqualCheck {
+        actual: &recheck.revision,
+        expected: &group.revision,
+        path: "recheck.revision",
+        code: "version-recheck-revision-mismatch",
+    })?;
+    require_equal(EqualCheck {
+        actual: &recheck.nar_hash,
+        expected: &group.nar_hash,
+        path: "recheck.nar_hash",
+        code: "version-recheck-nar-hash-mismatch",
+    })?;
     if recheck.entries.len() != group.selectors.len() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "incomplete-version-group-recheck",
             "recheck.entries",
             "each group selector needs a recheck",
-        ));
+        )));
     }
     if let Some(digest) = &recheck.source_tree_blake3 {
-        require_blake3(digest, "recheck.source_tree_blake3")?;
+        require_blake3(FieldValue {
+            value: digest,
+            path: "recheck.source_tree_blake3",
+        })?;
     }
+    Ok(())
+}
+
+fn seal_recheck_entries(
+    group: &VersionRevisionGroup,
+    raw_entries: &[VersionRecheckEntry],
+) -> Result<Vec<VersionRecheckEntry>, CoreFailure> {
     let selectors = group
         .selectors
         .iter()
         .map(|selector| (selector.receipt_identity_blake3.as_str(), selector))
         .collect::<BTreeMap<_, _>>();
-    let mut entries = recheck.entries.clone();
+    let mut entries = raw_entries.to_vec();
     entries.sort();
     let mut seen_receipts = BTreeSet::new();
     for entry in &mut entries {
         entry.reason_codes.sort();
         entry.reason_codes.dedup();
         if !seen_receipts.insert(entry.receipt_identity_blake3.clone()) {
-            return Err(failure(
+            return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                 "duplicate-version-recheck-receipt",
                 "recheck.entries",
                 "the recheck repeats one receipt and omits another",
-            ));
+            )));
         }
         let selector = selectors.get(entry.receipt_identity_blake3.as_str()).ok_or_else(|| {
-            failure(
+            CoreFailure::from_diagnostic(Diagnostic::new(
                 "unknown-version-recheck-receipt",
                 "recheck.entries",
                 "the recheck receipt is absent from the group",
-            )
+            ))
         })?;
-        require_equal(
-            &entry.attribute,
-            &selector.attribute,
-            "recheck.entries.attribute",
-            "version-recheck-attribute-mismatch",
-        )?;
-        require_equal(
-            &entry.expected_version,
-            &selector.reported_version,
-            "recheck.entries.expected_version",
-            "version-recheck-expected-version-mismatch",
-        )?;
+        require_equal(EqualCheck {
+            actual: &entry.attribute,
+            expected: &selector.attribute,
+            path: "recheck.entries.attribute",
+            code: "version-recheck-attribute-mismatch",
+        })?;
+        require_equal(EqualCheck {
+            actual: &entry.expected_version,
+            expected: &selector.reported_version,
+            path: "recheck.entries.expected_version",
+            code: "version-recheck-expected-version-mismatch",
+        })?;
         validate_recheck_entry(entry)?;
     }
+    debug_assert_eq!(seen_receipts.len(), group.selectors.len());
+    Ok(entries)
+}
+
+fn seal_group_recheck(
+    group: &VersionRevisionGroup,
+    recheck: &VersionGroupRecheck,
+) -> Result<VersionGroupRecheck, CoreFailure> {
+    validate_group_recheck_header(group, recheck)?;
+    let entries = seal_recheck_entries(group, &recheck.entries)?;
     validate_reason_code_list(&recheck.reason_codes, "recheck.reason_codes")?;
     let supplied_identity = recheck.recheck_identity_blake3.clone();
     let mut sealed = VersionGroupRecheck {
@@ -1841,52 +2257,74 @@ fn seal_group_recheck(
         },
     };
     let identity = canonical_digest(RECHECK_IDENTITY_DOMAIN, &sealed, "version-recheck-serialization-failed")?;
-    reject_stale_identity(&supplied_identity, &identity, "recheck_identity_blake3", "stale-version-recheck-identity")?;
+    reject_stale_identity(StaleIdentityCheck {
+        supplied: &supplied_identity,
+        expected: &identity,
+        path: "recheck_identity_blake3",
+        code: "stale-version-recheck-identity",
+    })?;
     sealed.recheck_identity_blake3 = identity;
     debug_assert_eq!(sealed.entries.len(), group.selectors.len());
-    debug_assert_eq!(seen_receipts.len(), group.selectors.len());
     debug_assert!(!sealed.recheck_identity_blake3.is_empty());
     Ok(sealed)
 }
 
 fn validate_recheck_entry(entry: &VersionRecheckEntry) -> Result<(), CoreFailure> {
-    require_blake3(&entry.receipt_identity_blake3, "recheck.entries.receipt_identity_blake3")?;
-    require_attribute(&entry.attribute, "recheck.entries.attribute")?;
-    require_text(&entry.expected_version, "recheck.entries.expected_version", HARD_MAX_TEXT_BYTES)?;
+    require_blake3(FieldValue {
+        value: &entry.receipt_identity_blake3,
+        path: "recheck.entries.receipt_identity_blake3",
+    })?;
+    require_attribute(FieldValue {
+        value: &entry.attribute,
+        path: "recheck.entries.attribute",
+    })?;
+    require_text(
+        FieldValue {
+            value: &entry.expected_version,
+            path: "recheck.entries.expected_version",
+        },
+        HARD_MAX_TEXT_BYTES,
+    )?;
     if let Some(observed) = &entry.observed_version {
-        require_text(observed, "recheck.entries.observed_version", HARD_MAX_TEXT_BYTES)?;
+        require_text(
+            FieldValue {
+                value: observed,
+                path: "recheck.entries.observed_version",
+            },
+            HARD_MAX_TEXT_BYTES,
+        )?;
     }
     validate_reason_code_list(&entry.reason_codes, "recheck.entries.reason_codes")?;
     match entry.status {
         VersionObservationStatus::Success => {
             let observed = entry.observed_version.as_ref().ok_or_else(|| {
-                failure(
+                CoreFailure::from_diagnostic(Diagnostic::new(
                     "missing-rechecked-version",
                     "recheck.entries.observed_version",
                     "a successful recheck needs a version",
-                )
+                ))
             })?;
-            require_equal(
-                observed,
-                &entry.expected_version,
-                "recheck.entries.observed_version",
-                "rechecked-version-mismatch",
-            )?;
+            require_equal(EqualCheck {
+                actual: observed,
+                expected: &entry.expected_version,
+                path: "recheck.entries.observed_version",
+                code: "rechecked-version-mismatch",
+            })?;
             if !entry.reason_codes.is_empty() {
-                return Err(failure(
+                return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                     "successful-recheck-has-reasons",
                     "recheck.entries.reason_codes",
                     "a successful recheck has no failure reason",
-                ));
+                )));
             }
         }
         VersionObservationStatus::Unavailable | VersionObservationStatus::Failed => {
             if entry.reason_codes.is_empty() {
-                return Err(failure(
+                return Err(CoreFailure::from_diagnostic(Diagnostic::new(
                     "missing-recheck-reason",
                     "recheck.entries.reason_codes",
                     "an unsuccessful recheck needs a reason",
-                ));
+                )));
             }
         }
     }
@@ -1897,28 +2335,32 @@ fn validate_recheck_entry(entry: &VersionRecheckEntry) -> Result<(), CoreFailure
 
 fn require_successful_recheck(group: &VersionRevisionGroup, recheck: &VersionGroupRecheck) -> Result<(), CoreFailure> {
     if recheck.source_tree_blake3.is_none() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-source-recheck-failed",
             "recheck.source_tree_blake3",
             "the selected source did not produce a source-tree identity",
-        ));
+        )));
     }
     if !recheck.reason_codes.is_empty() {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-source-recheck-failed",
             "recheck.reason_codes",
             "the selected source recheck failed",
-        ));
+        )));
     }
     if recheck.entries.iter().any(|entry| entry.status != VersionObservationStatus::Success) {
-        return Err(failure(
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
             "version-attribute-recheck-failed",
             "recheck.entries",
             "a selected package version recheck failed",
-        ));
+        )));
     }
     if recheck.entries.len() != group.selectors.len() {
-        return Err(failure("incomplete-version-group-recheck", "recheck.entries", "the group recheck is incomplete"));
+        return Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "incomplete-version-group-recheck",
+            "recheck.entries",
+            "the group recheck is incomplete",
+        )));
     }
     debug_assert!(recheck.source_tree_blake3.is_some());
     debug_assert!(recheck.entries.iter().all(|entry| entry.status == VersionObservationStatus::Success));
@@ -1926,7 +2368,7 @@ fn require_successful_recheck(group: &VersionRevisionGroup, recheck: &VersionGro
 }
 
 fn validate_limits(limits: &VersionResolutionLimits) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = Vec::with_capacity(8);
     collect_limits(limits, &mut diagnostics);
     if diagnostics.is_empty() {
         debug_assert!(limits.max_revisions >= MINIMUM_POSITIVE_LIMIT);
@@ -1972,7 +2414,14 @@ fn collect_reason_codes(reason_codes: &[String], max_text_bytes: u32, diagnostic
     let mut seen = BTreeSet::new();
     for (index, code) in reason_codes.iter().enumerate() {
         let path = format!("reason_codes[{index}]");
-        collect_stable_code(code, &path, max_text_bytes, diagnostics);
+        collect_stable_code(
+            FieldValue {
+                value: code,
+                path: &path,
+            },
+            max_text_bytes,
+            diagnostics,
+        );
         if !seen.insert(code.as_str()) {
             diagnostics.push(Diagnostic::new(
                 "duplicate-version-reason",
@@ -1984,122 +2433,120 @@ fn collect_reason_codes(reason_codes: &[String], max_text_bytes: u32, diagnostic
     debug_assert!(seen.len() <= reason_codes.len());
 }
 
-fn collect_text(value: &str, path: &str, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
-    let exceeds = usize::try_from(max_bytes).map_or(true, |maximum| value.len() > maximum);
-    if value.is_empty() || exceeds || value.chars().any(char::is_control) {
+fn collect_text(field: FieldValue<'_>, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
+    let is_exceeded = usize::try_from(max_bytes).map_or(true, |maximum| field.value.len() > maximum);
+    if field.value.is_empty() || is_exceeded || field.value.chars().any(char::is_control) {
         diagnostics.push(Diagnostic::new(
             "invalid-version-text",
-            path,
+            field.path,
             "the text must be nonempty, bounded, and free of control characters",
         ));
     }
 }
 
-fn collect_attribute(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let valid = !value.is_empty()
-        && value.len() <= HARD_MAX_TEXT_BYTES as usize
-        && value.split('.').all(|segment| {
+fn collect_attribute(field: FieldValue<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let is_valid = !field.value.is_empty()
+        && !exceeds_u32(field.value.len(), HARD_MAX_TEXT_BYTES)
+        && field.value.split('.').all(|segment| {
             !segment.is_empty()
                 && segment.chars().all(|character| character.is_ascii_alphanumeric() || character == '_')
         });
-    if !valid {
+    if !is_valid {
         diagnostics.push(Diagnostic::new(
             "unsafe-version-attribute",
-            path,
+            field.path,
             "the attribute must contain bounded ASCII identifier segments",
         ));
     }
 }
 
-fn collect_safe_relative_path(value: &str, path: &str, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
-    collect_text(value, path, max_bytes, diagnostics);
-    let unsafe_path = value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains("//")
-        || value.contains('\\')
-        || value.split('/').any(|component| component == "." || component == "..");
-    if unsafe_path {
+fn collect_safe_relative_path(field: FieldValue<'_>, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
+    collect_text(field, max_bytes, diagnostics);
+    let is_unsafe_path = field.value.starts_with('/')
+        || field.value.ends_with('/')
+        || field.value.contains("//")
+        || field.value.contains('\\')
+        || field.value.split('/').any(|component| component == "." || component == "..");
+    if is_unsafe_path {
         diagnostics.push(Diagnostic::new(
             "unsafe-version-index-path",
-            path,
+            field.path,
             "the index path must be a safe relative path",
         ));
     }
-    debug_assert!(value.is_empty() || !value.starts_with('/') || !diagnostics.is_empty());
-    debug_assert!(value.is_empty() || !value.contains("..") || !diagnostics.is_empty());
+    debug_assert!(field.value.is_empty() || !field.value.starts_with('/') || !diagnostics.is_empty());
+    debug_assert!(field.value.is_empty() || !field.value.contains("..") || !diagnostics.is_empty());
 }
 
-fn collect_stable_code(value: &str, path: &str, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
-    collect_text(value, path, max_bytes, diagnostics);
-    if !value
+fn collect_stable_code(field: FieldValue<'_>, max_bytes: u32, diagnostics: &mut Vec<Diagnostic>) {
+    collect_text(field, max_bytes, diagnostics);
+    if !field
+        .value
         .chars()
         .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-')
     {
         diagnostics.push(Diagnostic::new(
             "invalid-version-reason-code",
-            path,
+            field.path,
             "the reason code must use lowercase ASCII letters, digits, and hyphens",
         ));
     }
 }
 
-fn collect_exact_revision(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if !is_lower_hex(value, GIT_REVISION_HEX_CHARS) {
+fn collect_exact_revision(field: FieldValue<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if !is_lower_hex(field.value, GIT_REVISION_HEX_CHARS) {
         diagnostics.push(Diagnostic::new(
             "floating-version-revision",
-            path,
+            field.path,
             "the Nixpkgs revision must be an exact lowercase Git identity",
         ));
     }
 }
 
-fn collect_nar_hash(value: &str, path: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let payload = value.strip_prefix(NIX_SHA256_PREFIX);
-    let valid = payload.is_some_and(|digest| {
+fn collect_nar_hash(field: FieldValue<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let payload = field.value.strip_prefix(NIX_SHA256_PREFIX);
+    let is_valid = payload.is_some_and(|digest| {
         digest.len() == NIX_SHA256_BASE64_CHARS
             && digest
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '='))
     });
-    if !valid {
+    if !is_valid {
         diagnostics.push(Diagnostic::new(
             "invalid-nix-nar-hash",
-            path,
+            field.path,
             "the Nix source hash must be tagged SHA-256 SRI text",
         ));
     }
 }
 
-fn collect_equal(actual: &str, expected: &str, path: &str, code: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if actual != expected {
-        diagnostics.push(Diagnostic::new(code, path, "the value differs from the required binding"));
+fn collect_equal(check: EqualCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if check.actual != check.expected {
+        diagnostics.push(Diagnostic::new(check.code, check.path, "the value differs from the required binding"));
     }
 }
 
-fn collect_bounded_count(
-    count: usize,
-    named_limit: u32,
-    hard_limit: u32,
-    path: &str,
-    code: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    if exceeds_u32(count, named_limit) || exceeds_u32(count, hard_limit) {
-        diagnostics.push(Diagnostic::new(code, path, "the item count exceeds a named or hard limit"));
+fn collect_bounded_count(bound: CountBound<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if exceeds_u32(bound.count, bound.named_limit) || exceeds_u32(bound.count, bound.hard_limit) {
+        diagnostics.push(Diagnostic::new(bound.code, bound.path, "the item count exceeds a named or hard limit"));
     }
 }
 
-fn require_equal(actual: &str, expected: &str, path: &str, code: &str) -> Result<(), CoreFailure> {
-    if actual == expected {
+fn require_equal(check: EqualCheck<'_>) -> Result<(), CoreFailure> {
+    if check.actual == check.expected {
         Ok(())
     } else {
-        Err(failure(code, path, "the value differs from the required binding"))
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            check.code,
+            check.path,
+            "the value differs from the required binding",
+        )))
     }
 }
 
-fn require_text(value: &str, path: &str, max_bytes: u32) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
-    collect_text(value, path, max_bytes, &mut diagnostics);
+fn require_text(field: FieldValue<'_>, max_bytes: u32) -> Result<(), CoreFailure> {
+    let mut diagnostics = Vec::with_capacity(1);
+    collect_text(field, max_bytes, &mut diagnostics);
     if diagnostics.is_empty() {
         Ok(())
     } else {
@@ -2107,9 +2554,9 @@ fn require_text(value: &str, path: &str, max_bytes: u32) -> Result<(), CoreFailu
     }
 }
 
-fn require_attribute(value: &str, path: &str) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
-    collect_attribute(value, path, &mut diagnostics);
+fn require_attribute(field: FieldValue<'_>) -> Result<(), CoreFailure> {
+    let mut diagnostics = Vec::with_capacity(1);
+    collect_attribute(field, &mut diagnostics);
     if diagnostics.is_empty() {
         Ok(())
     } else {
@@ -2117,31 +2564,39 @@ fn require_attribute(value: &str, path: &str) -> Result<(), CoreFailure> {
     }
 }
 
-fn require_selector(value: &str, path: &str, max_bytes: u32) -> Result<(), CoreFailure> {
-    require_text(value, path, max_bytes)?;
-    let invalid = value.starts_with('.')
-        || value.ends_with('.')
-        || value.contains("..")
-        || value.contains('/')
-        || value.contains('\\');
-    if invalid {
-        Err(failure("unsafe-version-public-selector", path, "the public selector is not safe"))
+fn require_selector(field: FieldValue<'_>, max_bytes: u32) -> Result<(), CoreFailure> {
+    require_text(field, max_bytes)?;
+    let is_invalid = field.value.starts_with('.')
+        || field.value.ends_with('.')
+        || field.value.contains("..")
+        || field.value.contains('/')
+        || field.value.contains('\\');
+    if is_invalid {
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "unsafe-version-public-selector",
+            field.path,
+            "the public selector is not safe",
+        )))
     } else {
         Ok(())
     }
 }
 
-fn require_blake3(value: &str, path: &str) -> Result<(), CoreFailure> {
-    if is_blake3(value) {
+fn require_blake3(field: FieldValue<'_>) -> Result<(), CoreFailure> {
+    if is_blake3(field.value) {
         Ok(())
     } else {
-        Err(failure("invalid-blake3-identity", path, "the identity must be lowercase BLAKE3 hexadecimal text"))
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            "invalid-blake3-identity",
+            field.path,
+            "the identity must be lowercase BLAKE3 hexadecimal text",
+        )))
     }
 }
 
-fn require_exact_revision(value: &str, path: &str) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
-    collect_exact_revision(value, path, &mut diagnostics);
+fn require_exact_revision(field: FieldValue<'_>) -> Result<(), CoreFailure> {
+    let mut diagnostics = Vec::with_capacity(1);
+    collect_exact_revision(field, &mut diagnostics);
     if diagnostics.is_empty() {
         Ok(())
     } else {
@@ -2149,9 +2604,9 @@ fn require_exact_revision(value: &str, path: &str) -> Result<(), CoreFailure> {
     }
 }
 
-fn require_nar_hash(value: &str, path: &str) -> Result<(), CoreFailure> {
-    let mut diagnostics = Vec::new();
-    collect_nar_hash(value, path, &mut diagnostics);
+fn require_nar_hash(field: FieldValue<'_>) -> Result<(), CoreFailure> {
+    let mut diagnostics = Vec::with_capacity(1);
+    collect_nar_hash(field, &mut diagnostics);
     if diagnostics.is_empty() {
         Ok(())
     } else {
@@ -2159,31 +2614,38 @@ fn require_nar_hash(value: &str, path: &str) -> Result<(), CoreFailure> {
     }
 }
 
-fn require_bounded_count(
-    count: usize,
-    named_limit: u32,
-    hard_limit: u32,
-    path: &str,
-    code: &str,
-) -> Result<(), CoreFailure> {
-    if exceeds_u32(count, named_limit) || exceeds_u32(count, hard_limit) {
-        Err(failure(code, path, "the item count exceeds a named or hard limit"))
+fn require_bounded_count(bound: CountBound<'_>) -> Result<(), CoreFailure> {
+    if exceeds_u32(bound.count, bound.named_limit) || exceeds_u32(bound.count, bound.hard_limit) {
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            bound.code,
+            bound.path,
+            "the item count exceeds a named or hard limit",
+        )))
     } else {
         Ok(())
     }
 }
 
-fn reject_stale_identity(supplied: &str, expected: &str, path: &str, code: &str) -> Result<(), CoreFailure> {
-    if supplied.is_empty() || supplied == expected {
+fn reject_stale_identity(check: StaleIdentityCheck<'_>) -> Result<(), CoreFailure> {
+    if check.supplied.is_empty() || check.supplied == check.expected {
         Ok(())
     } else {
-        Err(failure(code, path, "the supplied identity differs from canonical bytes"))
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            check.code,
+            check.path,
+            "the supplied identity differs from canonical bytes",
+        )))
     }
 }
 
 fn canonical_digest<T: Serialize>(domain: &[u8], value: &T, code: &str) -> Result<String, CoreFailure> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|_| failure(code, "identity", "the canonical identity input did not serialize"))?;
+    let bytes = serde_json::to_vec(value).map_err(|_| {
+        CoreFailure::from_diagnostic(Diagnostic::new(
+            code,
+            "identity",
+            "the canonical identity input did not serialize",
+        ))
+    })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[DOMAIN_SEPARATOR]);
@@ -2191,13 +2653,19 @@ fn canonical_digest<T: Serialize>(domain: &[u8], value: &T, code: &str) -> Resul
     Ok(hasher.finalize().to_hex().as_str().into())
 }
 
-fn bounded_product(left: usize, right: usize, named_limit: u32, code: &str) -> Result<usize, CoreFailure> {
-    let product = left
-        .checked_mul(right)
-        .ok_or_else(|| failure(code, "observations", "the observation count overflowed"))?;
-    require_bounded_count(product, named_limit, HARD_MAX_OBSERVATIONS, "observations", code)?;
-    debug_assert!(product >= left || right == 0);
-    debug_assert!(product >= right || left == 0);
+fn bounded_product(bound: ProductBound<'_>) -> Result<usize, CoreFailure> {
+    let product = bound.revisions.checked_mul(bound.attributes).ok_or_else(|| {
+        CoreFailure::from_diagnostic(Diagnostic::new(bound.code, "observations", "the observation count overflowed"))
+    })?;
+    require_bounded_count(CountBound {
+        count: product,
+        named_limit: bound.named_limit,
+        hard_limit: HARD_MAX_OBSERVATIONS,
+        path: "observations",
+        code: bound.code,
+    })?;
+    debug_assert!(product >= bound.revisions || bound.attributes == 0);
+    debug_assert!(product >= bound.attributes || bound.revisions == 0);
     Ok(product)
 }
 
@@ -2211,10 +2679,6 @@ fn is_lower_hex(value: &str, length: usize) -> bool {
 
 fn exceeds_u32(count: usize, limit: u32) -> bool {
     u32::try_from(count).map_or(true, |value| value > limit)
-}
-
-fn failure(code: &str, path: &str, message: &str) -> CoreFailure {
-    CoreFailure::from_diagnostic(Diagnostic::new(code, path, message))
 }
 
 #[cfg(test)]
@@ -2560,13 +3024,13 @@ mod tests {
         second.public_selector = "other@2.12.1".into();
         second.aliases = vec!["other-2.12.1".into()];
         plan.groups[0] = seal_revision_group(
-            (
-                plan.groups[0].system.clone(),
-                plan.groups[0].source_reference.clone(),
-                plan.groups[0].revision.clone(),
-                plan.groups[0].nar_hash.clone(),
-                plan.groups[0].published_order,
-            ),
+            RevisionGroupKey {
+                system: plan.groups[0].system.clone(),
+                source_reference: plan.groups[0].source_reference.clone(),
+                revision: plan.groups[0].revision.clone(),
+                nar_hash: plan.groups[0].nar_hash.clone(),
+                published_order: plan.groups[0].published_order,
+            },
             vec![original.clone(), second],
         )
         .unwrap();

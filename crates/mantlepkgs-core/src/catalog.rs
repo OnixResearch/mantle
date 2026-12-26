@@ -520,7 +520,6 @@ pub fn validate_catalog_artifacts(
     }
 }
 
-#[allow(tigerstyle::ambiguous_params)] // Package name and system are distinct lookup dimensions checked by filters below.
 pub fn lookup_catalog_package<'a>(
     catalog: &'a MantlepkgsCatalog,
     name: &str,
@@ -1216,9 +1215,10 @@ fn validate_relative_artifact_path(artifact: &ArtifactBinding, diagnostics: &mut
     }
 }
 
-struct DigestField<'a> {
-    value: &'a str,
-    path: &'a str,
+#[derive(Clone, Copy)]
+pub(crate) struct DigestField<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) path: &'a str,
 }
 
 fn require_digest(field: DigestField<'_>) -> Result<(), CoreFailure> {

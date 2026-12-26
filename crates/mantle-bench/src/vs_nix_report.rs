@@ -67,8 +67,50 @@ pub struct ProofBundle {
     pub duels: Vec<DuelReceipt>,
 }
 
+pub(crate) struct ReportCliSpec<'a> {
+    pub(crate) subcommand: &'a str,
+    pub(crate) usage: &'a str,
+    pub(crate) bundle_label: &'a str,
+}
+
+pub(crate) struct ReceiptCollectionSpec<'a> {
+    pub(crate) expected_ids: &'a [&'a str],
+    pub(crate) unknown_scope: &'a str,
+    pub(crate) duplicate_scope: &'a str,
+    pub(crate) missing_label: &'a str,
+}
+
+pub(crate) struct ScoreboardTableSpec<'a> {
+    pub(crate) start_num: usize,
+    pub(crate) baseline_column: &'a str,
+    pub(crate) baseline_summary: &'a str,
+}
+
 /// CLI entry point for `mantle-bench prove-report`.
 pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
+    run_report_cli(
+        args,
+        ReportCliSpec {
+            subcommand: "prove-report",
+            usage: "usage: mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]",
+            bundle_label: "proof bundle",
+        },
+        load_and_verify_dir,
+        render_markdown,
+    )
+}
+
+pub(crate) fn run_report_cli<B, FLoad, FRender>(
+    args: &[String],
+    spec: ReportCliSpec<'_>,
+    load: FLoad,
+    render: FRender,
+) -> ExitCode
+where
+    B: Serialize,
+    FLoad: FnOnce(&Path) -> Result<B, String>,
+    FRender: FnOnce(&B) -> String,
+{
     let mut input_dir: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut out_md: Option<PathBuf> = None;
@@ -89,27 +131,27 @@ pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "-h" | "--help" => {
-                print_prove_report_usage();
+                eprintln!("{}", spec.usage);
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("error: unknown or incomplete prove-report argument '{other}'");
-                print_prove_report_usage();
+                eprintln!("error: unknown or incomplete {} argument '{other}'", spec.subcommand);
+                eprintln!("{}", spec.usage);
                 return ExitCode::from(2);
             }
         }
     }
 
     let Some(input_dir) = input_dir else {
-        eprintln!("error: --input-dir is required for prove-report");
-        print_prove_report_usage();
+        eprintln!("error: --input-dir is required for {}", spec.subcommand);
+        eprintln!("{}", spec.usage);
         return ExitCode::from(2);
     };
 
-    let bundle = match load_and_verify_dir(&input_dir) {
+    let bundle = match load(&input_dir) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("error: prove-report verification failed: {err}");
+            eprintln!("error: {} verification failed: {err}", spec.subcommand);
             return ExitCode::from(1);
         }
     };
@@ -117,11 +159,11 @@ pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
     let json = match serde_json::to_string_pretty(&bundle) {
         Ok(j) => format!("{j}\n"),
         Err(err) => {
-            eprintln!("error: serialize proof bundle: {err}");
+            eprintln!("error: serialize {}: {err}", spec.bundle_label);
             return ExitCode::from(1);
         }
     };
-    let md = render_markdown(&bundle);
+    let md = render(&bundle);
 
     if let Some(json_path) = &out_json
         && let Err(err) = write_file_with_parents(json_path, &json)
@@ -140,12 +182,6 @@ pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_prove_report_usage() {
-    eprintln!(
-        "usage: mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]"
-    );
-}
-
 fn write_file_with_parents(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -158,14 +194,23 @@ fn write_file_with_parents(path: &Path, content: &str) -> Result<(), String> {
 /// Loads all 6 expected duel receipt JSON files from `input_dir`, validates them fail-closed,
 /// and builds the verified [`ProofBundle`].
 pub fn load_and_verify_dir(input_dir: &Path) -> Result<ProofBundle, String> {
+    let receipts = load_receipts_from_dir(input_dir, &EXPECTED_DUEL_IDS, "duel receipt(s)")?;
+    build_proof_bundle(receipts)
+}
+
+pub(crate) fn load_receipts_from_dir(
+    input_dir: &Path,
+    expected_ids: &[&str],
+    missing_label: &str,
+) -> Result<Vec<DuelReceipt>, String> {
     if !input_dir.is_dir() {
         return Err(format!("input directory '{}' does not exist or is not a directory", input_dir.display()));
     }
 
-    let mut receipts = Vec::with_capacity(EXPECTED_DUEL_IDS.len());
+    let mut receipts = Vec::with_capacity(expected_ids.len());
     let mut missing = Vec::new();
 
-    for expected_id in EXPECTED_DUEL_IDS {
+    for &expected_id in expected_ids {
         let receipt_path = input_dir.join(format!("{expected_id}.json"));
         let meta = match fs::metadata(&receipt_path) {
             Ok(m) => m,
@@ -197,37 +242,25 @@ pub fn load_and_verify_dir(input_dir: &Path) -> Result<ProofBundle, String> {
     }
 
     if !missing.is_empty() {
-        return Err(format!("missing required duel receipt(s): {}", missing.join(", ")));
+        return Err(format!("missing required {missing_label}: {}", missing.join(", ")));
     }
 
-    build_proof_bundle(receipts)
+    Ok(receipts)
 }
 
 /// Validates a set of duel receipts fail-closed, sorts them canonically, computes geometric
 /// means and deterministic SHA-256 content fingerprint, and returns a verified [`ProofBundle`].
 pub fn build_proof_bundle(receipts: Vec<DuelReceipt>) -> Result<ProofBundle, String> {
-    let expected_set: BTreeSet<&str> = EXPECTED_DUEL_IDS.iter().copied().collect();
-    let mut by_id: BTreeMap<String, DuelReceipt> = BTreeMap::new();
-
-    for receipt in receipts {
-        validate_receipt(&receipt, &expected_set)?;
-        if by_id.contains_key(&receipt.duel_id) {
-            return Err(format!("duplicate duel_id '{}' in proof inputs", receipt.duel_id));
-        }
-        by_id.insert(receipt.duel_id.clone(), receipt);
-    }
-
-    let missing: Vec<&str> = EXPECTED_DUEL_IDS.iter().copied().filter(|id| !by_id.contains_key(*id)).collect();
-    if !missing.is_empty() {
-        return Err(format!("missing required duel receipt(s): {}", missing.join(", ")));
-    }
-
-    let mut ordered = Vec::with_capacity(EXPECTED_DUEL_IDS.len());
-    for id in EXPECTED_DUEL_IDS {
-        if let Some(r) = by_id.remove(id) {
-            ordered.push(r);
-        }
-    }
+    let ordered = order_validated_receipts(
+        receipts,
+        ReceiptCollectionSpec {
+            expected_ids: &EXPECTED_DUEL_IDS,
+            unknown_scope: "expected 6 duels",
+            duplicate_scope: "proof inputs",
+            missing_label: "duel receipt(s)",
+        },
+        validate_vs_nix_metric_direction,
+    )?;
 
     let quantitative: Vec<&DuelReceipt> = ordered.iter().filter(|r| r.nix_value > 0.0).collect();
     let quantitative_duel_ids: Vec<String> = quantitative.iter().map(|r| r.duel_id.clone()).collect();
@@ -257,7 +290,45 @@ pub fn build_proof_bundle(receipts: Vec<DuelReceipt>) -> Result<ProofBundle, Str
     })
 }
 
-fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Result<(), String> {
+pub(crate) fn order_validated_receipts<F>(
+    receipts: Vec<DuelReceipt>,
+    spec: ReceiptCollectionSpec<'_>,
+    validate_direction: F,
+) -> Result<Vec<DuelReceipt>, String>
+where
+    F: Fn(&DuelReceipt) -> Result<(), String>,
+{
+    let expected_set: BTreeSet<&str> = spec.expected_ids.iter().copied().collect();
+    let mut by_id: BTreeMap<String, DuelReceipt> = BTreeMap::new();
+
+    for receipt in receipts {
+        validate_common_receipt(&receipt, &expected_set, spec.unknown_scope)?;
+        validate_direction(&receipt)?;
+        if by_id.contains_key(&receipt.duel_id) {
+            return Err(format!("duplicate duel_id '{}' in {}", receipt.duel_id, spec.duplicate_scope));
+        }
+        by_id.insert(receipt.duel_id.clone(), receipt);
+    }
+
+    let missing: Vec<&str> = spec.expected_ids.iter().copied().filter(|id| !by_id.contains_key(*id)).collect();
+    if !missing.is_empty() {
+        return Err(format!("missing required {}: {}", spec.missing_label, missing.join(", ")));
+    }
+
+    let mut ordered = Vec::with_capacity(spec.expected_ids.len());
+    for &id in spec.expected_ids {
+        if let Some(r) = by_id.remove(id) {
+            ordered.push(r);
+        }
+    }
+    Ok(ordered)
+}
+
+fn validate_common_receipt(
+    receipt: &DuelReceipt,
+    expected_set: &BTreeSet<&str>,
+    unknown_scope: &str,
+) -> Result<(), String> {
     if receipt.schema != DUEL_RECEIPT_SCHEMA_V1 {
         return Err(format!(
             "duel '{}' has invalid schema '{}' (expected '{DUEL_RECEIPT_SCHEMA_V1}')",
@@ -265,7 +336,7 @@ fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Res
         ));
     }
     if !expected_set.contains(receipt.duel_id.as_str()) {
-        return Err(format!("unknown duel_id '{}' (not in expected 6 duels)", receipt.duel_id));
+        return Err(format!("unknown duel_id '{}' (not in {unknown_scope})", receipt.duel_id));
     }
     if !receipt.passed {
         return Err(format!("duel '{}' failed (passed=false): {}", receipt.duel_id, receipt.summary));
@@ -300,6 +371,13 @@ fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Res
             receipt.duel_id, receipt.improvement_factor
         ));
     }
+    if !receipt.details.is_object() {
+        return Err(format!("duel '{}' details field must be a JSON object", receipt.duel_id));
+    }
+    Ok(())
+}
+
+fn validate_vs_nix_metric_direction(receipt: &DuelReceipt) -> Result<(), String> {
     if !receipt.higher_is_better && (receipt.nix_value <= 0.0 || receipt.mantle_value <= 0.0) {
         return Err(format!(
             "duel '{}' has lower-is-better metric with non-positive value (nix={}, mantle={})",
@@ -312,13 +390,10 @@ fn validate_receipt(receipt: &DuelReceipt, expected_set: &BTreeSet<&str>) -> Res
             receipt.duel_id, receipt.mantle_value
         ));
     }
-    if !receipt.details.is_object() {
-        return Err(format!("duel '{}' details field must be a JSON object", receipt.duel_id));
-    }
     Ok(())
 }
 
-fn geometric_mean(values: &[f64]) -> Result<f64, String> {
+pub(crate) fn geometric_mean(values: &[f64]) -> Result<f64, String> {
     if values.is_empty() {
         return Err("geometric mean requires at least one positive value".to_string());
     }
@@ -336,15 +411,22 @@ fn geometric_mean(values: &[f64]) -> Result<f64, String> {
     Ok(gm)
 }
 
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
 /// Computes a deterministic domain-separated SHA-256 fingerprint over the canonically sorted
 /// duel receipts (independent of input file ordering, JSON whitespace, or JSON object key order).
 pub fn compute_bundle_fingerprint(ordered_receipts: &[DuelReceipt]) -> Result<String, String> {
+    compute_receipts_fingerprint(PROOF_BUNDLE_SCHEMA_V1, ordered_receipts)
+}
+
+pub(crate) fn compute_receipts_fingerprint(
+    bundle_schema: &str,
+    ordered_receipts: &[DuelReceipt],
+) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    hasher.update(PROOF_BUNDLE_SCHEMA_V1.as_bytes());
+    hasher.update(bundle_schema.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(&(ordered_receipts.len() as u64).to_be_bytes());
 
@@ -417,20 +499,41 @@ pub fn render_markdown(bundle: &ProofBundle) -> String {
     out.push_str(&format!("- **Schema:** `{}`\n", bundle.schema));
     out.push_str(&format!("- **Content Fingerprint:** `{}`\n\n", bundle.content_fingerprint));
 
-    out.push_str("| # | Duel | Nix Baseline | Mantle | Factor | Verdict | Reproduce |\n");
+    render_duel_table_and_summaries(
+        &mut out,
+        &bundle.duels,
+        ScoreboardTableSpec {
+            start_num: 1,
+            baseline_column: "Nix Baseline",
+            baseline_summary: "Nix",
+        },
+        |duel| format_factor(duel.improvement_factor, duel.nix_value == 0.0),
+    );
+
+    out
+}
+
+pub(crate) fn render_duel_table_and_summaries(
+    out: &mut String,
+    duels: &[DuelReceipt],
+    spec: ScoreboardTableSpec<'_>,
+    format_factor_fn: impl Fn(&DuelReceipt) -> String,
+) {
+    out.push_str(&format!("| # | Duel | {} | Mantle | Factor | Verdict | Reproduce |\n", spec.baseline_column));
     out.push_str("|---:|---|---:|---:|---:|:---:|---|\n");
 
-    for (idx, duel) in bundle.duels.iter().enumerate() {
-        let nix_fmt = format_metric(duel.nix_value, &duel.unit);
+    for (idx, duel) in duels.iter().enumerate() {
+        let duel_num = idx + spec.start_num;
+        let baseline_fmt = format_metric(duel.nix_value, &duel.unit);
         let mantle_fmt = format_metric(duel.mantle_value, &duel.unit);
-        let factor_fmt = format_factor(duel.improvement_factor, duel.nix_value == 0.0);
+        let factor_fmt = format_factor_fn(duel);
         let verdict = if duel.passed { "PASS" } else { "FAIL" };
         out.push_str(&format!(
             "| {} | **{}** (`{}`) | {} | {} | **{}** | {} | `{}` |\n",
-            idx + 1,
+            duel_num,
             escape_md_cell(&duel.title),
             duel.duel_id,
-            escape_md_cell(&nix_fmt),
+            escape_md_cell(&baseline_fmt),
             escape_md_cell(&mantle_fmt),
             factor_fmt,
             verdict,
@@ -439,13 +542,15 @@ pub fn render_markdown(bundle: &ProofBundle) -> String {
     }
 
     out.push_str("\n## Duel Summaries\n\n");
-    for (idx, duel) in bundle.duels.iter().enumerate() {
+    for (idx, duel) in duels.iter().enumerate() {
+        let duel_num = idx + spec.start_num;
         out.push_str(&format!(
-            "{}. **{}** (`{}`): {}  \n   - Nix: {} (`{}`) | Mantle: {} (`{}`)  \n   - Reproduce: `{}`\n",
-            idx + 1,
+            "{}. **{}** (`{}`): {}  \n   - {}: {} (`{}`) | Mantle: {} (`{}`)  \n   - Reproduce: `{}`\n",
+            duel_num,
             duel.title,
             duel.duel_id,
             duel.summary,
+            spec.baseline_summary,
             format_metric(duel.nix_value, &duel.unit),
             duel.nix_metric_label,
             format_metric(duel.mantle_value, &duel.unit),
@@ -453,8 +558,6 @@ pub fn render_markdown(bundle: &ProofBundle) -> String {
             duel.reproduce_cmd,
         ));
     }
-
-    out
 }
 
 fn format_metric(value: f64, unit: &str) -> String {
@@ -489,7 +592,7 @@ fn escape_md_cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -500,7 +603,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation requiring zero external crates.
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
     buffer_len: usize,
@@ -519,7 +622,7 @@ impl Sha256 {
         0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -530,7 +633,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
         let mut offset = 0;
 
@@ -560,7 +663,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let total_bits = self.total_bits;
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;

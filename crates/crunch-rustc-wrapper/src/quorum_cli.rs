@@ -116,12 +116,12 @@ pub enum QuorumCommand {
     RemapPlan(RemapPlanArgs),
     PerturbCheck(PerturbCheckArgs),
     CanonicalizeAr(CanonicalizeArArgs),
-    CanonicalizeTar(CanonicalizeTarArgs),
-    CanonicalizeZip(CanonicalizeZipArgs),
-    CanonicalizeGz(CanonicalizeGzArgs),
-    CanonicalizeElf(CanonicalizeElfArgs),
-    CanonicalizeMacho(CanonicalizeMachoArgs),
-    CanonicalizeAuto(CanonicalizeAutoArgs),
+    CanonicalizeTar(CanonicalizeIoArgs),
+    CanonicalizeZip(CanonicalizeIoArgs),
+    CanonicalizeGz(CanonicalizeIoArgs),
+    CanonicalizeElf(CanonicalizeIoArgs),
+    CanonicalizeMacho(CanonicalizeIoArgs),
+    CanonicalizeAuto(CanonicalizeIoArgs),
 }
 
 /// Arguments for `mantle-rust-cache-quorum canonicalize-ar`.
@@ -132,44 +132,11 @@ pub struct CanonicalizeArArgs {
     pub sort_members: bool,
 }
 
-/// Arguments for `mantle-rust-cache-quorum canonicalize-tar`.
+/// Shared `--input` / `--output` arguments for single-artifact canonicalization
+/// subcommands (`canonicalize-tar`, `canonicalize-zip`, `canonicalize-gz`,
+/// `canonicalize-elf`, `canonicalize-macho`, and `canonicalize-auto`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeTarArgs {
-    pub input: PathBuf,
-    pub output: PathBuf,
-}
-
-/// Arguments for `mantle-rust-cache-quorum canonicalize-zip`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeZipArgs {
-    pub input: PathBuf,
-    pub output: PathBuf,
-}
-
-/// Arguments for `mantle-rust-cache-quorum canonicalize-gz`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeGzArgs {
-    pub input: PathBuf,
-    pub output: PathBuf,
-}
-
-/// Arguments for `mantle-rust-cache-quorum canonicalize-elf`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeElfArgs {
-    pub input: PathBuf,
-    pub output: PathBuf,
-}
-
-/// Arguments for `mantle-rust-cache-quorum canonicalize-macho`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeMachoArgs {
-    pub input: PathBuf,
-    pub output: PathBuf,
-}
-
-/// Arguments for `mantle-rust-cache-quorum canonicalize-auto`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalizeAutoArgs {
+pub struct CanonicalizeIoArgs {
     pub input: PathBuf,
     pub output: PathBuf,
 }
@@ -268,21 +235,19 @@ pub struct AttestArgs {
     pub rustc_version_digest: Option<String>,
 }
 
-/// Arguments for `mantle-rust-cache-quorum verify`.
+/// Shared arguments for `mantle-rust-cache-quorum verify` and `status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifyArgs {
+pub struct QuorumActionArgs {
     pub state_dir: PathBuf,
     pub policy_path: PathBuf,
     pub action_digest: String,
 }
 
+/// Arguments for `mantle-rust-cache-quorum verify`.
+pub type VerifyArgs = QuorumActionArgs;
+
 /// Arguments for `mantle-rust-cache-quorum status`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusArgs {
-    pub state_dir: PathBuf,
-    pub policy_path: PathBuf,
-    pub action_digest: String,
-}
+pub type StatusArgs = QuorumActionArgs;
 
 /// High-level status emitted by `attest` and `status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,19 +313,19 @@ pub fn parse_args(arguments: &[String]) -> Result<QuorumCommand, String> {
     match subcommand {
         "keygen" => parse_keygen_args(tail).map(QuorumCommand::Keygen),
         "attest" => parse_attest_args(tail).map(QuorumCommand::Attest),
-        "verify" => parse_verify_args(tail).map(QuorumCommand::Verify),
-        "status" => parse_status_args(tail).map(QuorumCommand::Status),
+        "verify" => parse_quorum_action_args(tail).map(QuorumCommand::Verify),
+        "status" => parse_quorum_action_args(tail).map(QuorumCommand::Status),
         "diff" => parse_diff_args(tail).map(QuorumCommand::Diff),
         "repro-probe" => parse_repro_probe_args(tail).map(QuorumCommand::ReproProbe),
         "remap-plan" => parse_remap_plan_args(tail).map(QuorumCommand::RemapPlan),
         "perturb-check" => parse_perturb_check_args(tail).map(QuorumCommand::PerturbCheck),
         "canonicalize-ar" => parse_canonicalize_ar_args(tail).map(QuorumCommand::CanonicalizeAr),
-        "canonicalize-tar" => parse_canonicalize_tar_args(tail).map(QuorumCommand::CanonicalizeTar),
-        "canonicalize-zip" => parse_canonicalize_zip_args(tail).map(QuorumCommand::CanonicalizeZip),
-        "canonicalize-gz" => parse_canonicalize_gz_args(tail).map(QuorumCommand::CanonicalizeGz),
-        "canonicalize-elf" => parse_canonicalize_elf_args(tail).map(QuorumCommand::CanonicalizeElf),
-        "canonicalize-macho" => parse_canonicalize_macho_args(tail).map(QuorumCommand::CanonicalizeMacho),
-        "canonicalize-auto" => parse_canonicalize_auto_args(tail).map(QuorumCommand::CanonicalizeAuto),
+        "canonicalize-tar" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeTar),
+        "canonicalize-zip" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeZip),
+        "canonicalize-gz" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeGz),
+        "canonicalize-elf" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeElf),
+        "canonicalize-macho" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeMacho),
+        "canonicalize-auto" => parse_canonicalize_io_args(tail).map(QuorumCommand::CanonicalizeAuto),
         _ => Err(format!("unknown-subcommand:{subcommand}:{}", usage())),
     }
 }
@@ -788,63 +753,54 @@ pub fn run_canonicalize_ar(args: &CanonicalizeArArgs) -> Result<ArCanonicalizeRe
 /// canonicalize it via [`canonicalize_ustar_tar`], and atomically persist the
 /// canonical archive to `--output` without clobbering existing files or
 /// symlinks.
-pub fn run_canonicalize_tar(args: &CanonicalizeTarArgs) -> Result<TarCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-tar-output")?;
-    let input_bytes = read_artifact_bounded(&args.input)?;
-    let (canonical_bytes, report) =
-        canonicalize_ustar_tar(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
-
-    persist_artifact_atomic_noclobber(
-        parent,
-        &args.output,
-        &canonical_bytes,
-        ".canonical-tar-",
-        "canonical-tar",
-        "canonicalize-tar-output-path",
-    )?;
-    Ok(report)
+pub fn run_canonicalize_tar(args: &CanonicalizeIoArgs) -> Result<TarCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-tar-output",
+            temp_prefix: ".canonical-tar-",
+            io_label: "canonical-tar",
+            path_error_prefix: "canonicalize-tar-output-path",
+            preserve_permissions: false,
+        },
+        |input_bytes| canonicalize_ustar_tar(input_bytes).map_err(|error| Error::Core(error.to_string())),
+    )
 }
 
 /// Read a ZIP/Wheel/JAR archive (`--input`) via bounded non-symlink I/O,
 /// canonicalize it via [`canonicalize_zip_archive`], and atomically persist
 /// the canonical archive to `--output` without clobbering existing files or
 /// symlinks.
-pub fn run_canonicalize_zip(args: &CanonicalizeZipArgs) -> Result<ZipCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-zip-output")?;
-    let input_bytes = read_artifact_bounded(&args.input)?;
-    let (canonical_bytes, report) =
-        canonicalize_zip_archive(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
-
-    persist_artifact_atomic_noclobber(
-        parent,
-        &args.output,
-        &canonical_bytes,
-        ".canonical-zip-",
-        "canonical-zip",
-        "canonicalize-zip-output-path",
-    )?;
-    Ok(report)
+pub fn run_canonicalize_zip(args: &CanonicalizeIoArgs) -> Result<ZipCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-zip-output",
+            temp_prefix: ".canonical-zip-",
+            io_label: "canonical-zip",
+            path_error_prefix: "canonicalize-zip-output-path",
+            preserve_permissions: false,
+        },
+        |input_bytes| canonicalize_zip_archive(input_bytes).map_err(|error| Error::Core(error.to_string())),
+    )
 }
 
 /// Read an RFC-1952 `.gz` stream (`--input`) via bounded non-symlink I/O,
 /// canonicalize its header via [`canonicalize_gzip_stream`], and atomically
 /// persist the canonical stream to `--output` without clobbering existing files
 /// or symlinks.
-pub fn run_canonicalize_gz(args: &CanonicalizeGzArgs) -> Result<GzipCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-gz-output")?;
-    let input_bytes = read_artifact_bounded(&args.input)?;
-    let (canonical_bytes, report) =
-        canonicalize_gzip_stream(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
-
-    persist_artifact_atomic_noclobber(
-        parent,
-        &args.output,
-        &canonical_bytes,
-        ".canonical-gz-",
-        "canonical-gz",
-        "canonicalize-gz-output-path",
-    )?;
-    Ok(report)
+pub fn run_canonicalize_gz(args: &CanonicalizeIoArgs) -> Result<GzipCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-gz-output",
+            temp_prefix: ".canonical-gz-",
+            io_label: "canonical-gz",
+            path_error_prefix: "canonicalize-gz-output-path",
+            preserve_permissions: false,
+        },
+        |input_bytes| canonicalize_gzip_stream(input_bytes).map_err(|error| Error::Core(error.to_string())),
+    )
 }
 
 /// Read a 64-bit little-endian ELF artifact (`--input`) via bounded
@@ -853,22 +809,18 @@ pub fn run_canonicalize_gz(args: &CanonicalizeGzArgs) -> Result<GzipCanonicalize
 /// canonical binary to `--output` without clobbering existing files or
 /// symlinks while preserving input file permissions (including executable
 /// bits).
-pub fn run_canonicalize_elf(args: &CanonicalizeElfArgs) -> Result<ElfCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-elf-output")?;
-    let (input_bytes, input_permissions) = read_artifact_bounded_with_permissions(&args.input)?;
-    let (canonical_bytes, report) =
-        canonicalize_elf64_le_build_id(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
-
-    persist_artifact_atomic_noclobber_with_permissions(
-        parent,
-        &args.output,
-        &canonical_bytes,
-        Some(input_permissions),
-        ".canonical-elf-",
-        "canonical-elf",
-        "canonicalize-elf-output-path",
-    )?;
-    Ok(report)
+pub fn run_canonicalize_elf(args: &CanonicalizeIoArgs) -> Result<ElfCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-elf-output",
+            temp_prefix: ".canonical-elf-",
+            io_label: "canonical-elf",
+            path_error_prefix: "canonicalize-elf-output-path",
+            preserve_permissions: true,
+        },
+        |input_bytes| canonicalize_elf64_le_build_id(input_bytes).map_err(|error| Error::Core(error.to_string())),
+    )
 }
 
 /// Read a 64-bit little-endian Mach-O (`MH_MAGIC_64`) artifact (`--input`) via
@@ -877,22 +829,18 @@ pub fn run_canonicalize_elf(args: &CanonicalizeElfArgs) -> Result<ElfCanonicaliz
 /// canonical binary to `--output` without clobbering existing files or
 /// symlinks while preserving input file permissions (including executable
 /// bits).
-pub fn run_canonicalize_macho(args: &CanonicalizeMachoArgs) -> Result<MachOCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-macho-output")?;
-    let (input_bytes, input_permissions) = read_artifact_bounded_with_permissions(&args.input)?;
-    let (canonical_bytes, report) =
-        canonicalize_macho64_le_uuid(&input_bytes).map_err(|error| Error::Core(error.to_string()))?;
-
-    persist_artifact_atomic_noclobber_with_permissions(
-        parent,
-        &args.output,
-        &canonical_bytes,
-        Some(input_permissions),
-        ".canonical-macho-",
-        "canonical-macho",
-        "canonicalize-macho-output-path",
-    )?;
-    Ok(report)
+pub fn run_canonicalize_macho(args: &CanonicalizeIoArgs) -> Result<MachOCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-macho-output",
+            temp_prefix: ".canonical-macho-",
+            io_label: "canonical-macho",
+            path_error_prefix: "canonicalize-macho-output-path",
+            preserve_permissions: true,
+        },
+        |input_bytes| canonicalize_macho64_le_uuid(input_bytes).map_err(|error| Error::Core(error.to_string())),
+    )
 }
 
 /// Read an archive (`--input`) via bounded non-symlink I/O, auto-detect its
@@ -901,21 +849,57 @@ pub fn run_canonicalize_macho(args: &CanonicalizeMachoArgs) -> Result<MachOCanon
 /// to `--output` without clobbering existing files or symlinks.
 ///
 /// Fails closed on unrecognized formats or corrupt/hostile archives.
-pub fn run_canonicalize_auto(args: &CanonicalizeAutoArgs) -> Result<ArchiveCanonicalizeReport, Error> {
-    let parent = prepare_noclobber_output(&args.output, "canonicalize-auto-output")?;
-    let input_bytes = read_artifact_bounded(&args.input)?;
-    let (canonical_bytes, report) = canonicalize_known_archive(&input_bytes, ArCanonicalizeOptions {
-        sort_regular_members: true,
-    })
-    .map_err(|error| Error::Core(error.to_string()))?;
+pub fn run_canonicalize_auto(args: &CanonicalizeIoArgs) -> Result<ArchiveCanonicalizeReport, Error> {
+    run_canonicalize_artifact(
+        args,
+        CanonicalizeArtifactSpec {
+            output_prefix: "canonicalize-auto-output",
+            temp_prefix: ".canonical-auto-",
+            io_label: "canonical-auto",
+            path_error_prefix: "canonicalize-auto-output-path",
+            preserve_permissions: false,
+        },
+        |input_bytes| {
+            canonicalize_known_archive(input_bytes, ArCanonicalizeOptions {
+                sort_regular_members: true,
+            })
+            .map_err(|error| Error::Core(error.to_string()))
+        },
+    )
+}
 
-    persist_artifact_atomic_noclobber(
+struct CanonicalizeArtifactSpec<'a> {
+    output_prefix: &'a str,
+    temp_prefix: &'a str,
+    io_label: &'a str,
+    path_error_prefix: &'a str,
+    preserve_permissions: bool,
+}
+
+fn run_canonicalize_artifact<R, F>(
+    args: &CanonicalizeIoArgs,
+    spec: CanonicalizeArtifactSpec<'_>,
+    canonicalize: F,
+) -> Result<R, Error>
+where
+    F: FnOnce(&[u8]) -> Result<(Vec<u8>, R), Error>,
+{
+    let parent = prepare_noclobber_output(&args.output, spec.output_prefix)?;
+    let (input_bytes, permissions) = if spec.preserve_permissions {
+        let (bytes, perms) = read_artifact_bounded_with_permissions(&args.input)?;
+        (bytes, Some(perms))
+    } else {
+        (read_artifact_bounded(&args.input)?, None)
+    };
+    let (canonical_bytes, report) = canonicalize(&input_bytes)?;
+    persist_artifact_atomic_noclobber_with_permissions(
         parent,
         &args.output,
         &canonical_bytes,
-        ".canonical-auto-",
-        "canonical-auto",
-        "canonicalize-auto-output-path",
+        permissions,
+        spec.temp_prefix,
+        spec.io_label,
+        spec.path_error_prefix,
     )?;
     Ok(report)
 }
@@ -1827,18 +1811,9 @@ fn parse_attest_args(arguments: &[String]) -> Result<AttestArgs, String> {
     })
 }
 
-fn parse_verify_args(arguments: &[String]) -> Result<VerifyArgs, String> {
+fn parse_quorum_action_args(arguments: &[String]) -> Result<QuorumActionArgs, String> {
     let flags = parse_flag_map(arguments, &["--state-dir", "--policy", "--action-digest"])?;
-    Ok(VerifyArgs {
-        state_dir: PathBuf::from(required_flag(&flags, "--state-dir")?),
-        policy_path: PathBuf::from(required_flag(&flags, "--policy")?),
-        action_digest: required_flag(&flags, "--action-digest")?,
-    })
-}
-
-fn parse_status_args(arguments: &[String]) -> Result<StatusArgs, String> {
-    let flags = parse_flag_map(arguments, &["--state-dir", "--policy", "--action-digest"])?;
-    Ok(StatusArgs {
+    Ok(QuorumActionArgs {
         state_dir: PathBuf::from(required_flag(&flags, "--state-dir")?),
         policy_path: PathBuf::from(required_flag(&flags, "--policy")?),
         action_digest: required_flag(&flags, "--action-digest")?,
@@ -2085,49 +2060,9 @@ fn parse_canonicalize_ar_args(arguments: &[String]) -> Result<CanonicalizeArArgs
     })
 }
 
-fn parse_canonicalize_tar_args(arguments: &[String]) -> Result<CanonicalizeTarArgs, String> {
+fn parse_canonicalize_io_args(arguments: &[String]) -> Result<CanonicalizeIoArgs, String> {
     let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeTarArgs {
-        input: PathBuf::from(required_flag(&flags, "--input")?),
-        output: PathBuf::from(required_flag(&flags, "--output")?),
-    })
-}
-
-fn parse_canonicalize_zip_args(arguments: &[String]) -> Result<CanonicalizeZipArgs, String> {
-    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeZipArgs {
-        input: PathBuf::from(required_flag(&flags, "--input")?),
-        output: PathBuf::from(required_flag(&flags, "--output")?),
-    })
-}
-
-fn parse_canonicalize_gz_args(arguments: &[String]) -> Result<CanonicalizeGzArgs, String> {
-    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeGzArgs {
-        input: PathBuf::from(required_flag(&flags, "--input")?),
-        output: PathBuf::from(required_flag(&flags, "--output")?),
-    })
-}
-
-fn parse_canonicalize_elf_args(arguments: &[String]) -> Result<CanonicalizeElfArgs, String> {
-    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeElfArgs {
-        input: PathBuf::from(required_flag(&flags, "--input")?),
-        output: PathBuf::from(required_flag(&flags, "--output")?),
-    })
-}
-
-fn parse_canonicalize_macho_args(arguments: &[String]) -> Result<CanonicalizeMachoArgs, String> {
-    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeMachoArgs {
-        input: PathBuf::from(required_flag(&flags, "--input")?),
-        output: PathBuf::from(required_flag(&flags, "--output")?),
-    })
-}
-
-fn parse_canonicalize_auto_args(arguments: &[String]) -> Result<CanonicalizeAutoArgs, String> {
-    let flags = parse_flag_map(arguments, &["--input", "--output"])?;
-    Ok(CanonicalizeAutoArgs {
+    Ok(CanonicalizeIoArgs {
         input: PathBuf::from(required_flag(&flags, "--input")?),
         output: PathBuf::from(required_flag(&flags, "--output")?),
     })
@@ -2362,7 +2297,7 @@ mod tests {
         .expect("valid canonicalize-tar args");
         assert_eq!(
             parsed,
-            QuorumCommand::CanonicalizeTar(CanonicalizeTarArgs {
+            QuorumCommand::CanonicalizeTar(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/source.tar"),
                 output: PathBuf::from("/tmp/canonical.tar"),
             })
@@ -2403,7 +2338,7 @@ mod tests {
         .expect("valid canonicalize-zip args");
         assert_eq!(
             zip_parsed,
-            QuorumCommand::CanonicalizeZip(CanonicalizeZipArgs {
+            QuorumCommand::CanonicalizeZip(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/source.whl"),
                 output: PathBuf::from("/tmp/canonical.whl"),
             })
@@ -2419,7 +2354,7 @@ mod tests {
         .expect("valid canonicalize-gz args");
         assert_eq!(
             gz_parsed,
-            QuorumCommand::CanonicalizeGz(CanonicalizeGzArgs {
+            QuorumCommand::CanonicalizeGz(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/source.tar.gz"),
                 output: PathBuf::from("/tmp/canonical.tar.gz"),
             })
@@ -2457,7 +2392,7 @@ mod tests {
         .expect("valid canonicalize-auto args");
         assert_eq!(
             auto_parsed,
-            QuorumCommand::CanonicalizeAuto(CanonicalizeAutoArgs {
+            QuorumCommand::CanonicalizeAuto(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/artifact.bin"),
                 output: PathBuf::from("/tmp/canonical.bin"),
             })
@@ -2533,7 +2468,7 @@ mod tests {
         .expect("valid canonicalize-elf args");
         assert_eq!(
             elf_parsed,
-            QuorumCommand::CanonicalizeElf(CanonicalizeElfArgs {
+            QuorumCommand::CanonicalizeElf(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/app.elf"),
                 output: PathBuf::from("/tmp/app.canon.elf"),
             })
@@ -2646,7 +2581,7 @@ mod tests {
         .expect("valid canonicalize-macho args");
         assert_eq!(
             parsed,
-            QuorumCommand::CanonicalizeMacho(CanonicalizeMachoArgs {
+            QuorumCommand::CanonicalizeMacho(CanonicalizeIoArgs {
                 input: PathBuf::from("/tmp/app.macho"),
                 output: PathBuf::from("/tmp/app.canon.macho"),
             })

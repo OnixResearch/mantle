@@ -1490,7 +1490,6 @@ struct CacheMutationLock {
 }
 
 impl CacheMutationLock {
-    #[allow(tigerstyle::ambient_clock, reason = "the lock shell owns bounded wall-clock waiting")]
     fn acquire(path: &Path) -> Result<Self, Error> {
         let file = OpenOptions::new()
             .read(true)
@@ -1503,9 +1502,7 @@ impl CacheMutationLock {
                 context: "open-cache-mutation-lock".to_string(),
                 source,
             })?;
-        let deadline = Instant::now()
-            .checked_add(LOCK_TIMEOUT)
-            .ok_or_else(|| Error::State("lock-deadline-overflow".to_string()))?;
+        let started = Instant::now();
         for _attempt in 0..LOCK_MAX_ATTEMPTS {
             match file.try_lock_exclusive() {
                 Ok(()) => {
@@ -1514,7 +1511,7 @@ impl CacheMutationLock {
                     return Ok(Self { file });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
+                    if started.elapsed() >= LOCK_TIMEOUT {
                         return Err(Error::LockTimeout);
                     }
                     std::thread::sleep(LOCK_POLL_INTERVAL);

@@ -553,7 +553,8 @@ pub(crate) fn wait_bounded(
     timeout_ms: u64,
     has_output_overflow: &AtomicBool,
 ) -> Result<WaitOutcome, Error> {
-    let deadline = shell_deadline(timeout_ms);
+    let started = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
     let poll_count_max =
         timeout_ms.checked_div(TOOL_POLL_INTERVAL_MS).unwrap_or_default().saturating_add(WAIT_EXTRA_POLLS);
     for _ in 0..poll_count_max {
@@ -569,7 +570,7 @@ pub(crate) fn wait_bounded(
         {
             return Ok(WaitOutcome { status, failure: None });
         }
-        if shell_deadline_reached(deadline) {
+        if started.elapsed() >= timeout {
             let status = terminate_process_tree(child, stage_key)?;
             return Ok(WaitOutcome {
                 status,
@@ -585,23 +586,6 @@ pub(crate) fn wait_bounded(
         status,
         failure: Some("timeout-exceeded"),
     })
-}
-
-#[allow(
-    tigerstyle::ambient_clock,
-    tigerstyle::contradictory_time,
-    reason = "imperative process supervisor reads one bounded deadline"
-)]
-fn shell_deadline(timeout_ms: u64) -> Instant {
-    Instant::now() + Duration::from_millis(timeout_ms)
-}
-
-#[allow(
-    tigerstyle::ambient_clock,
-    reason = "imperative process supervisor checks its bounded deadline"
-)]
-fn shell_deadline_reached(deadline: Instant) -> bool {
-    Instant::now() >= deadline
 }
 
 #[cfg(unix)]
