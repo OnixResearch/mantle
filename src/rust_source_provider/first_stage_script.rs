@@ -47,10 +47,22 @@ pub(super) fn push_generated_script_shebang(
     Ok(())
 }
 
-pub(super) fn push_full_source_tool_bindings(
-    script: &mut String,
+struct ResolvedFullSourceToolPaths<'a> {
+    make: &'a Path,
+    cmake: &'a Path,
+    python: &'a Path,
+    perl: &'a Path,
+    python_home: &'a Path,
+    perl_library: PathBuf,
+    busybox_dir: &'a Path,
+    cmake_root: &'a Path,
+    native_bin: PathBuf,
+    controlled_path: String,
+}
+
+fn resolve_full_source_tool_paths(
     context: &FullSourceRustExecutionContext,
-) -> Result<(), RustSourceProviderError> {
+) -> Result<ResolvedFullSourceToolPaths<'_>, RustSourceProviderError> {
     let make = full_source_host_tool_path(context, FullSourceRustHostToolRole::Make)?;
     let cmake = full_source_host_tool_path(context, FullSourceRustHostToolRole::Cmake)?;
     let python = full_source_host_tool_path(context, FullSourceRustHostToolRole::Python)?;
@@ -81,15 +93,7 @@ pub(super) fn push_full_source_tool_bindings(
     let cmake_root = cmake_dir.parent().ok_or_else(|| {
         RustSourceProviderError::Validate("full-source CMake path has no installation root".to_string())
     })?;
-    let zlib_header = cmake_root.join("include/zlib.h");
-    let zlib_library_dir = cmake_root.join("lib");
-    let linux_headers_include = context.linux_headers_root.join("include");
-    let zlib_archive = zlib_library_dir.join("libz.a");
     let native_bin = context.native_provider_dir.join("bin");
-    let native_gcc = native_bin.join("x86_64-linux-musl-gcc");
-    let native_gxx = native_bin.join("x86_64-linux-musl-g++");
-    let native_ar = native_bin.join("x86_64-linux-musl-ar");
-    let native_ranlib = native_bin.join("x86_64-linux-musl-ranlib");
     let controlled_path = [
         busybox_dir,
         make_dir,
@@ -102,44 +106,72 @@ pub(super) fn push_full_source_tool_bindings(
     .map(|path| path.display().to_string())
     .collect::<Vec<_>>()
     .join(":");
+    Ok(ResolvedFullSourceToolPaths {
+        make,
+        cmake,
+        python,
+        perl,
+        python_home,
+        perl_library,
+        busybox_dir,
+        cmake_root,
+        native_bin,
+        controlled_path,
+    })
+}
+
+pub(super) fn push_full_source_tool_bindings(
+    script: &mut String,
+    context: &FullSourceRustExecutionContext,
+) -> Result<(), RustSourceProviderError> {
+    let tools = resolve_full_source_tool_paths(context)?;
+    let zlib_header = tools.cmake_root.join("include/zlib.h");
+    let zlib_library_dir = tools.cmake_root.join("lib");
+    let linux_headers_include = context.linux_headers_root.join("include");
+    let zlib_archive = zlib_library_dir.join("libz.a");
+    let native_gcc = tools.native_bin.join("x86_64-linux-musl-gcc");
+    let native_gxx = tools.native_bin.join("x86_64-linux-musl-g++");
+    let native_ar = tools.native_bin.join("x86_64-linux-musl-ar");
+    let native_ranlib = tools.native_bin.join("x86_64-linux-musl-ranlib");
+    let assignments = [
+        ("MAKE_PROGRAM", tools.make.display().to_string()),
+        ("CMAKE_PROGRAM", tools.cmake.display().to_string()),
+        ("MANTLE_PYTHON_PROGRAM", tools.python.display().to_string()),
+        ("PERL_PROGRAM", tools.perl.display().to_string()),
+        ("PYTHONHOME", tools.python_home.display().to_string()),
+        ("PERL5LIB", tools.perl_library.display().to_string()),
+        ("COPY_PROGRAM", tools.busybox_dir.join("cp").display().to_string()),
+        ("SHELL_PROGRAM", tools.busybox_dir.join("sh").display().to_string()),
+        ("CC_PROGRAM", native_gcc.display().to_string()),
+        ("CXX_PROGRAM", native_gxx.display().to_string()),
+        ("TARGET_CC_PROGRAM", native_gcc.display().to_string()),
+        ("TARGET_CXX_PROGRAM", native_gxx.display().to_string()),
+        ("TARGET_AR_PROGRAM", native_ar.display().to_string()),
+        ("TARGET_RANLIB_PROGRAM", native_ranlib.display().to_string()),
+        ("MANTLE_TARGET_CC", native_gcc.display().to_string()),
+        ("MANTLE_TARGET_TOOLCHAIN_ROOT", context.native_provider_dir.display().to_string()),
+        ("SOURCE_ROOT", context.native_provider_dir.display().to_string()),
+        ("PATH", tools.controlled_path),
+    ];
     script.push_str("MANTLE_FULL_SOURCE_BOUND=true\n");
-    script.push_str(&format!("MAKE_PROGRAM={}\n", shell_quote(&make.display().to_string())));
-    script.push_str(&format!("CMAKE_PROGRAM={}\n", shell_quote(&cmake.display().to_string())));
-    script.push_str(&format!("MANTLE_PYTHON_PROGRAM={}\n", shell_quote(&python.display().to_string())));
-    script.push_str(&format!("PERL_PROGRAM={}\n", shell_quote(&perl.display().to_string())));
-    script.push_str(&format!("PYTHONHOME={}\n", shell_quote(&python_home.display().to_string())));
-    script.push_str(&format!("PERL5LIB={}\n", shell_quote(&perl_library.display().to_string())));
-    script.push_str(&format!("COPY_PROGRAM={}\n", shell_quote(&busybox_dir.join("cp").display().to_string())));
-    script.push_str(&format!("SHELL_PROGRAM={}\n", shell_quote(&busybox_dir.join("sh").display().to_string())));
-    script.push_str(&format!("CC_PROGRAM={}\n", shell_quote(&native_gcc.display().to_string())));
-    script.push_str(&format!("CXX_PROGRAM={}\n", shell_quote(&native_gxx.display().to_string())));
-    script.push_str(&format!("TARGET_CC_PROGRAM={}\n", shell_quote(&native_gcc.display().to_string())));
-    script.push_str(&format!("TARGET_CXX_PROGRAM={}\n", shell_quote(&native_gxx.display().to_string())));
-    script.push_str(&format!("TARGET_AR_PROGRAM={}\n", shell_quote(&native_ar.display().to_string())));
-    script.push_str(&format!("TARGET_RANLIB_PROGRAM={}\n", shell_quote(&native_ranlib.display().to_string())));
-    script.push_str(&format!("MANTLE_TARGET_CC={}\n", shell_quote(&native_gcc.display().to_string())));
-    script.push_str(&format!(
-        "MANTLE_TARGET_TOOLCHAIN_ROOT={}\n",
-        shell_quote(&context.native_provider_dir.display().to_string())
-    ));
-    script.push_str(&format!("SOURCE_ROOT={}\n", shell_quote(&context.native_provider_dir.display().to_string())));
-    script.push_str(&format!("PATH={}\n", shell_quote(&controlled_path)));
+    for (name, value) in assignments {
+        push_fmt(script, format_args!("{name}={}\n", shell_quote(&value)));
+    }
     script
         .push_str("SHELL=\"$SHELL_PROGRAM\"\nCONFIG_SHELL=\"$SHELL_PROGRAM\"\nGNUMAKEFLAGS=\"SHELL=$SHELL_PROGRAM\"\n");
     script.push_str("PKG_CONFIG_PROGRAM=\n");
-    script.push_str(&format!("MANTLE_ZLIB_HEADER={}\n", shell_quote(&zlib_header.display().to_string())));
-    script.push_str(&format!("MANTLE_ZLIB_ARCHIVE={}\n", shell_quote(&zlib_archive.display().to_string())));
-    script.push_str(&format!("LIBRARY_PATH={}\n", shell_quote(&zlib_library_dir.display().to_string())));
-    script.push_str(&format!("ZLIB_CFLAGS={}\n", shell_quote(&format!("-I{}", cmake_root.join("include").display()))));
-    script.push_str(&format!("ZLIB_LIBS={}\n", shell_quote(&zlib_archive.display().to_string())));
-    script.push_str(&format!(
-        "MANTLE_LINUX_HEADERS_ROOT={}\n",
-        shell_quote(&context.linux_headers_root.display().to_string())
-    ));
-    script.push_str(&format!(
-        "MANTLE_LINUX_HEADERS_CFLAGS={}\n",
-        shell_quote(&format!("-I{}", linux_headers_include.display()))
-    ));
+    let library_assignments = [
+        ("MANTLE_ZLIB_HEADER", zlib_header.display().to_string()),
+        ("MANTLE_ZLIB_ARCHIVE", zlib_archive.display().to_string()),
+        ("LIBRARY_PATH", zlib_library_dir.display().to_string()),
+        ("ZLIB_CFLAGS", format!("-I{}", tools.cmake_root.join("include").display())),
+        ("ZLIB_LIBS", zlib_archive.display().to_string()),
+        ("MANTLE_LINUX_HEADERS_ROOT", context.linux_headers_root.display().to_string()),
+        ("MANTLE_LINUX_HEADERS_CFLAGS", format!("-I{}", linux_headers_include.display())),
+    ];
+    for (name, value) in library_assignments {
+        push_fmt(script, format_args!("{name}={}\n", shell_quote(&value)));
+    }
     script.push_str("export PATH PYTHONHOME PERL5LIB LIBRARY_PATH MAKE_PROGRAM CMAKE_PROGRAM MANTLE_PYTHON_PROGRAM PERL_PROGRAM COPY_PROGRAM SHELL_PROGRAM SHELL CONFIG_SHELL GNUMAKEFLAGS CC_PROGRAM CXX_PROGRAM TARGET_CC_PROGRAM TARGET_CXX_PROGRAM TARGET_AR_PROGRAM TARGET_RANLIB_PROGRAM MANTLE_TARGET_CC MANTLE_TARGET_TOOLCHAIN_ROOT SOURCE_ROOT MANTLE_ZLIB_HEADER MANTLE_ZLIB_ARCHIVE ZLIB_CFLAGS ZLIB_LIBS MANTLE_LINUX_HEADERS_ROOT MANTLE_LINUX_HEADERS_CFLAGS\n");
     script
         .push_str("printf '%s\\n' 'using receipt-bound full-source Rust host tools with ambient discovery disabled'\n");
@@ -400,15 +432,16 @@ pub(super) fn push_first_stage_minicargo_workspace_boundary(script: &mut String)
     ));
 }
 
-pub(super) fn push_target_runtime_c_source_heredoc(
-    script: &mut String,
-    source_var: &str,
-    source_file: &str,
-    object_var: &str,
-    object_file: &str,
-    heredoc_tag: &str,
-    body_segments: &[&str],
-) {
+pub(super) struct TargetRuntimeCSourceSpec<'a> {
+    pub(super) source_var: &'a str,
+    pub(super) source_file: &'a str,
+    pub(super) object_var: &'a str,
+    pub(super) object_file: &'a str,
+    pub(super) heredoc_tag: &'a str,
+    pub(super) body_segments: &'a [&'a str],
+}
+
+pub(super) fn push_target_runtime_c_source_heredoc(script: &mut String, spec: &TargetRuntimeCSourceSpec<'_>) {
     push_fmt(
         script,
         format_args!(
@@ -417,35 +450,34 @@ pub(super) fn push_target_runtime_c_source_heredoc(
                 "{obj_var}=\"$target_runtime_dir/{obj_file}\"\n",
                 "cat > \"${src_var}\" <<'{tag}'\n",
             ),
-            src_var = source_var,
-            src_file = source_file,
-            obj_var = object_var,
-            obj_file = object_file,
-            tag = heredoc_tag,
+            src_var = spec.source_var,
+            src_file = spec.source_file,
+            obj_var = spec.object_var,
+            obj_file = spec.object_file,
+            tag = spec.heredoc_tag,
         ),
     );
-    for segment in body_segments {
+    for segment in spec.body_segments {
         script.push_str(segment);
     }
-    push_fmt(script, format_args!("{heredoc_tag}\n"));
+    push_fmt(script, format_args!("{}\n", spec.heredoc_tag));
 }
 
 pub(super) fn push_first_stage_target_musl_lfs_compat(script: &mut String) {
     let tls_define =
         format!("#define MANTLE_PTHREAD_TLS_KEY_CAPACITY {}u\n\n", FIRST_STAGE_TARGET_MUSL_TLS_KEY_CAPACITY);
-    push_target_runtime_c_source_heredoc(
-        script,
-        "target_lfs_compat_source",
-        FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_SOURCE,
-        "target_lfs_compat_object",
-        FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT,
-        "MANTLE_MUSL_LFS_COMPAT_C",
-        &[
+    push_target_runtime_c_source_heredoc(script, &TargetRuntimeCSourceSpec {
+        source_var: "target_lfs_compat_source",
+        source_file: FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_SOURCE,
+        object_var: "target_lfs_compat_object",
+        object_file: FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT,
+        heredoc_tag: "MANTLE_MUSL_LFS_COMPAT_C",
+        body_segments: &[
             FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_HEADER_TEXT,
             &tls_define,
             FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_BODY_TEXT,
         ],
-    );
+    });
     push_fmt(
         script,
         format_args!(
@@ -664,15 +696,14 @@ int stat64(const char *pathname, struct stat *buf) {
 "#;
 
 pub(super) fn push_first_stage_target_musl_libatomic_shim(script: &mut String) {
-    push_target_runtime_c_source_heredoc(
-        script,
-        "target_libatomic_source",
-        FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_SOURCE,
-        "target_libatomic_object",
-        FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_OBJECT,
-        "MANTLE_MUSL_LIBATOMIC_C",
-        &[FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SOURCE_TEXT],
-    );
+    push_target_runtime_c_source_heredoc(script, &TargetRuntimeCSourceSpec {
+        source_var: "target_libatomic_source",
+        source_file: FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_SOURCE,
+        object_var: "target_libatomic_object",
+        object_file: FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SHIM_OBJECT,
+        heredoc_tag: "MANTLE_MUSL_LIBATOMIC_C",
+        body_segments: &[FIRST_STAGE_TARGET_MUSL_LIBATOMIC_SOURCE_TEXT],
+    });
     push_fmt(
         script,
         format_args!(
@@ -771,6 +802,12 @@ pub(super) fn push_first_stage_target_linker_discovery(script: &mut String, full
             "if [ \"$RUSTC_TARGET\" = \"$RUSTC_PROVIDER_TARGET_TRIPLE\" ] && [ \"$RUSTC_TARGET\" = \"{FIRST_STAGE_MUSL_TRIPLE}\" ]; then\n"
         ),
     );
+    push_first_stage_target_gcc_selection(script, full_source_bound);
+    push_first_stage_target_toolchain_root_validation(script);
+    push_first_stage_target_crt_discovery(script);
+}
+
+fn push_first_stage_target_gcc_selection(script: &mut String, full_source_bound: bool) {
     if full_source_bound {
         push_fmt(
             script,
@@ -817,7 +854,9 @@ pub(super) fn push_first_stage_target_linker_discovery(script: &mut String, full
             exit = FIRST_STAGE_BUILD_FAILED_EXIT_CODE,
         ),
     );
-    push_first_stage_target_toolchain_root_validation(script);
+}
+
+fn push_first_stage_target_crt_discovery(script: &mut String) {
     push_fmt(
         script,
         format_args!(
@@ -898,11 +937,10 @@ pub(crate) fn push_first_stage_target_cc_wrapper(script: &mut String, full_sourc
     let link_dispatch_line = format!(
         "'if [ \"$link_command\" = true ] && [ \"$dynamic_rustc_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" \"$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LFS_COMPAT_OBJECT}\" -static {FIRST_STAGE_TARGET_MUSL_PTHREAD_TLS_WRAP_FLAGS} -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi'"
     );
-    push_target_cc_wrapper(
-        script,
-        "",
-        shebang,
-        &[
+    push_target_cc_wrapper(script, &TargetCcWrapperSpec {
+        indent: "",
+        shebang_expr: shebang,
+        arg_scan_lines: &[
             "'static_pie_normalized=false'",
             "'output_path='",
             "'previous_arg='",
@@ -923,8 +961,10 @@ pub(crate) fn push_first_stage_target_cc_wrapper(script: &mut String, full_sourc
             "'  */output/rustc|output/rustc|*/output/rustc-build/rustc_main|output/rustc-build/rustc_main) dynamic_rustc_link=true ;;'",
             "'esac'",
         ],
-        &["'    -static) if [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;'"],
-        &[
+        static_remap_lines: &[
+            "'    -static) if [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;'",
+        ],
+        link_phase_lines: &[
             "'link_command=true'",
             "'static_support_link=true'",
             "'for arg in \"$@\"; do'",
@@ -935,7 +975,7 @@ pub(crate) fn push_first_stage_target_cc_wrapper(script: &mut String, full_sourc
             "'done'",
             &link_dispatch_line,
         ],
-    );
+    });
 }
 
 pub(super) fn push_first_stage_target_companion_wrappers(script: &mut String, full_source_bound: bool) {
@@ -1103,13 +1143,7 @@ pub(super) fn push_generated_scratch_temp_environment(script: &mut String) {
     assert!(script.contains("export TMPDIR=\"$TEMP_ROOT\""));
 }
 
-pub(super) fn push_first_stage_build_pipeline(
-    script: &mut String,
-    patch_plan: &RustBootstrapPatchPlan,
-    full_source_bound: bool,
-) -> Result<(), RustSourceProviderError> {
-    debug_assert!(script.len() <= script.capacity());
-    debug_assert!(!script.contains('\0'));
+fn push_first_stage_build_environment(script: &mut String, full_source_bound: bool) {
     script.push_str(
         "printf '%s\\n' \"verified sources manifest: $SOURCE_MANIFEST\"\nprintf '%s\\n' \"build dir: $BUILD_DIR\"\nprintf '%s\\n' \"output dir: $OUTPUT_DIR\"\n",
     );
@@ -1121,23 +1155,38 @@ pub(super) fn push_first_stage_build_pipeline(
         push_first_stage_mrustc_ivar_bounds_fix(script);
     }
     push_first_stage_minicargo_workspace_boundary(script);
-    script.push_str("export RUSTC_TARGET MRUSTC_TARGET_VER RUSTC_VERSION\n");
-    script.push_str("export RUSTC_INSTALL_BINDIR=bin\n");
-    script.push_str("export OUTDIR_SUF=\n");
-    script.push_str("export CARGO_CFG_RUSTIX_NO_LINUX_RAW=1\n");
-    script.push_str("export CC=\"$CC_PROGRAM\"\n");
-    script.push_str("export CXX=\"$CXX_PROGRAM\"\n");
+    script.push_str(concat!(
+        "export RUSTC_TARGET MRUSTC_TARGET_VER RUSTC_VERSION\n",
+        "export RUSTC_INSTALL_BINDIR=bin\n",
+        "export OUTDIR_SUF=\n",
+        "export CARGO_CFG_RUSTIX_NO_LINUX_RAW=1\n",
+        "export CC=\"$CC_PROGRAM\"\n",
+        "export CXX=\"$CXX_PROGRAM\"\n",
+    ));
     if full_source_bound {
-        script.push_str("export CFLAGS=\"$ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n");
-        script.push_str("export CPPFLAGS=\"$ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n");
-        script.push_str("export CXXFLAGS=\"$MRUSTC_CXXFLAGS $ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n");
+        script.push_str(concat!(
+            "export CFLAGS=\"$ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n",
+            "export CPPFLAGS=\"$ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n",
+            "export CXXFLAGS=\"$MRUSTC_CXXFLAGS $ZLIB_CFLAGS $MANTLE_LINUX_HEADERS_CFLAGS\"\n",
+        ));
     } else {
-        script.push_str("export CFLAGS=\"$ZLIB_CFLAGS\"\n");
-        script.push_str("export CPPFLAGS=\"$ZLIB_CFLAGS\"\n");
-        script.push_str("export CXXFLAGS=\"$MRUSTC_CXXFLAGS $ZLIB_CFLAGS\"\n");
+        script.push_str(concat!(
+            "export CFLAGS=\"$ZLIB_CFLAGS\"\n",
+            "export CPPFLAGS=\"$ZLIB_CFLAGS\"\n",
+            "export CXXFLAGS=\"$MRUSTC_CXXFLAGS $ZLIB_CFLAGS\"\n",
+        ));
     }
-    script.push_str("export LDFLAGS=\"$ZLIB_LIBS\"\n");
-    script.push_str("export LIBS=\"$ZLIB_LIBS\"\n");
+    script.push_str("export LDFLAGS=\"$ZLIB_LIBS\"\nexport LIBS=\"$ZLIB_LIBS\"\n");
+}
+
+pub(super) fn push_first_stage_build_pipeline(
+    script: &mut String,
+    patch_plan: &RustBootstrapPatchPlan,
+    full_source_bound: bool,
+) -> Result<(), RustSourceProviderError> {
+    debug_assert!(script.len() <= script.capacity());
+    debug_assert!(!script.contains('\0'));
+    push_first_stage_build_environment(script, full_source_bound);
     push_first_stage_patch_plan_operations(
         script,
         patch_plan,
@@ -1177,24 +1226,13 @@ pub(super) fn push_first_stage_build_pipeline(
     script.push_str(&format!(
         "$MAKE_PROGRAM {FIRST_STAGE_MAKE_PARALLEL_ARG} -f {FIRST_STAGE_MINICARGO_MAKEFILE} {FIRST_STAGE_TRANSLATED_CARGO_BINARY}\n"
     ));
-    push_first_stage_patch_plan_operations(
-        script,
-        patch_plan,
+    for phase in [
         RustBootstrapPatchPhase::AfterFirstStageTranslatedCargo,
-        full_source_bound,
-    )?;
-    push_first_stage_patch_plan_operations(
-        script,
-        patch_plan,
         RustBootstrapPatchPhase::FirstStageRunRustcHost,
-        full_source_bound,
-    )?;
-    push_first_stage_patch_plan_operations(
-        script,
-        patch_plan,
         RustBootstrapPatchPhase::FirstStageRunRustcTarget,
-        full_source_bound,
-    )?;
+    ] {
+        push_first_stage_patch_plan_operations(script, patch_plan, phase, full_source_bound)?;
+    }
     Ok(())
 }
 
@@ -1790,56 +1828,58 @@ pub(super) fn push_first_stage_run_rustc_static_sysroot_setup(script: &mut Strin
     script.push_str(": > \"$run_rustc_sysroot_tmp\"\n");
 }
 
+const FIRST_STAGE_RUN_RUSTC_STATIC_SYSROOT_REWRITE_LOOP: &str = concat!(
+    "while IFS= read -r line || [ -n \"$line\" ]; do\n",
+    "  if [ \"$line\" = \"$run_rustc_stage1_rule\" ]; then\n",
+    "    run_rustc_rule_context=stage1\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "  elif [ \"$line\" = \"$run_rustc_stage2_rule\" ]; then\n",
+    "    run_rustc_rule_context=stage2\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage1 ]; then\n",
+    "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    printf '%s\\n' \"$run_rustc_stage1_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_stage1_wrapper_replaced=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage2 ]; then\n",
+    "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    printf '%s\\n' \"$run_rustc_stage2_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_stage2_wrapper_replaced=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_stage1_wrapper_line\" ]; then\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_stage1_wrapper_seen=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_stage2_wrapper_line\" ]; then\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_stage2_wrapper_seen=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_final_wrapper_line\" ]; then\n",
+    "    printf '%s\\n' \"$run_rustc_final_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    printf '%s\\n' \"$run_rustc_final_sysroot_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_final_symlink_seen=true\n",
+    "    run_rustc_final_wrapper_replaced=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_final_symlink_line\" ]; then\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_final_symlink_seen=true\n",
+    "    run_rustc_rule_context=\n",
+    "  elif [ \"$line\" = \"$run_rustc_final_sysroot_wrapper_line\" ]; then\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "    run_rustc_final_wrapper_seen=true\n",
+    "    run_rustc_rule_context=\n",
+    "  else\n",
+    "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
+    "  fi\n",
+    "done < \"$run_rustc_makefile\"\n",
+);
+
 pub(super) fn push_first_stage_run_rustc_static_sysroot_rewrite(script: &mut String) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    script.push_str(concat!(
-        "while IFS= read -r line || [ -n \"$line\" ]; do\n",
-        "  if [ \"$line\" = \"$run_rustc_stage1_rule\" ]; then\n",
-        "    run_rustc_rule_context=stage1\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "  elif [ \"$line\" = \"$run_rustc_stage2_rule\" ]; then\n",
-        "    run_rustc_rule_context=stage2\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage1 ]; then\n",
-        "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    printf '%s\\n' \"$run_rustc_stage1_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_stage1_wrapper_replaced=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_copy_line\" ] && [ \"$run_rustc_rule_context\" = stage2 ]; then\n",
-        "    printf '%s\\n' \"$run_rustc_stage_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    printf '%s\\n' \"$run_rustc_stage2_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    printf '%s\\n' \"$run_rustc_chmod_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_stage2_wrapper_replaced=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_stage1_wrapper_line\" ]; then\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_stage1_wrapper_seen=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_stage2_wrapper_line\" ]; then\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_stage2_wrapper_seen=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_final_wrapper_line\" ]; then\n",
-        "    printf '%s\\n' \"$run_rustc_final_symlink_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    printf '%s\\n' \"$run_rustc_final_sysroot_wrapper_line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_final_symlink_seen=true\n",
-        "    run_rustc_final_wrapper_replaced=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_final_symlink_line\" ]; then\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_final_symlink_seen=true\n",
-        "    run_rustc_rule_context=\n",
-        "  elif [ \"$line\" = \"$run_rustc_final_sysroot_wrapper_line\" ]; then\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "    run_rustc_final_wrapper_seen=true\n",
-        "    run_rustc_rule_context=\n",
-        "  else\n",
-        "    printf '%s\\n' \"$line\" >> \"$run_rustc_sysroot_tmp\"\n",
-        "  fi\n",
-        "done < \"$run_rustc_makefile\"\n",
-    ));
+    script.push_str(FIRST_STAGE_RUN_RUSTC_STATIC_SYSROOT_REWRITE_LOOP);
     push_first_stage_replaced_or_seen_guards(script, &[
         (
             "run_rustc_stage1_wrapper_replaced",

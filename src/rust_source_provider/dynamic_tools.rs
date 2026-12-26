@@ -4,6 +4,35 @@
 
 use super::*;
 
+const ELF64_HEADER_BYTES: usize = 64;
+const ELF64_PROGRAM_HEADER_BYTES: usize = 56;
+const ELF64_PROGRAM_HEADER_BYTES_U16: u16 = 56;
+const ELF64_PROGRAM_HEADER_MAX_COUNT: u16 = 128;
+const ELF64_PT_INTERP_TYPE: u32 = 3;
+const ELF64_PT_INTERP_MIN_BYTES: u64 = 2;
+const ELF64_PT_INTERP_MAX_BYTES: usize = 4096;
+const ELF64_PT_INTERP_MAX_BYTES_U64: u64 = 4096;
+
+fn read_elf_u16_le(bytes: &[u8], start: usize, path: &Path) -> Result<u16, RustSourceProviderError> {
+    let slice = bytes
+        .get(start..start + 2)
+        .ok_or_else(|| RustSourceProviderError::Validate(format!("truncated ELF header in {}", path.display())))?;
+    let array: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| RustSourceProviderError::Validate(format!("invalid ELF u16 field in {}", path.display())))?;
+    Ok(u16::from_le_bytes(array))
+}
+
+fn read_elf_u64_le(bytes: &[u8], start: usize, path: &Path) -> Result<u64, RustSourceProviderError> {
+    let slice = bytes
+        .get(start..start + 8)
+        .ok_or_else(|| RustSourceProviderError::Validate(format!("truncated ELF header in {}", path.display())))?;
+    let array: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| RustSourceProviderError::Validate(format!("invalid ELF u64 field in {}", path.display())))?;
+    Ok(u64::from_le_bytes(array))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum RustProviderDynamicToolSysrootMode {
     Inject,
@@ -68,7 +97,11 @@ pub(super) fn select_rustc_stage_runtime_loader(
             interpreter = Some(observed);
         }
     }
-    let interpreter = interpreter.expect("nonempty specs provide an interpreter");
+    let Some(interpreter) = interpreter else {
+        return Err(RustSourceProviderError::Validate(
+            "Rust bootstrap host tool list is empty; cannot verify ELF interpreter".to_string(),
+        ));
+    };
     let loader_name = interpreter.file_name().and_then(OsStr::to_str).unwrap_or("");
     if host_triple == "x86_64-unknown-linux-gnu" && loader_name == "ld-linux-x86-64.so.2" {
         return Err(RustSourceProviderError::Validate(format!(
@@ -90,12 +123,13 @@ pub(super) fn select_rustc_stage_runtime_loader(
 pub(super) fn read_rustc_stage_elf_interpreter(path: &Path) -> Result<PathBuf, RustSourceProviderError> {
     let mut file = File::open(path)
         .map_err(|error| RustSourceProviderError::Read(format!("open Rust host tool {}: {error}", path.display())))?;
-    let mut header = [0_u8; 64];
+    let mut header = [0_u8; ELF64_HEADER_BYTES];
     file.read_exact(&mut header)
         .map_err(|error| RustSourceProviderError::Validate(format!("read ELF header {}: {error}", path.display())))?;
+    let elf_type = read_elf_u16_le(&header, 16, path)?;
     if header[..4] != ELF_MAGIC
         || header[4..7] != [2, 1, 1]
-        || !matches!(u16::from_le_bytes(header[16..18].try_into().expect("ELF header bounds")), 2 | 3)
+        || !matches!(elf_type, 2 | 3)
         || header[18..20] != 62_u16.to_le_bytes()
     {
         return Err(RustSourceProviderError::Validate(format!(
@@ -103,10 +137,11 @@ pub(super) fn read_rustc_stage_elf_interpreter(path: &Path) -> Result<PathBuf, R
             path.display()
         )));
     }
-    let phoff = u64::from_le_bytes(header[32..40].try_into().expect("ELF header bounds"));
-    let entry_bytes = u16::from_le_bytes(header[54..56].try_into().expect("ELF header bounds"));
-    let entry_count = u16::from_le_bytes(header[56..58].try_into().expect("ELF header bounds"));
-    if entry_bytes != 56 || entry_count == 0 || entry_count > 128 {
+    let phoff = read_elf_u64_le(&header, 32, path)?;
+    let entry_bytes = read_elf_u16_le(&header, 54, path)?;
+    let entry_count = read_elf_u16_le(&header, 56, path)?;
+    if entry_bytes != ELF64_PROGRAM_HEADER_BYTES_U16 || entry_count == 0 || entry_count > ELF64_PROGRAM_HEADER_MAX_COUNT
+    {
         return Err(RustSourceProviderError::Validate(format!(
             "Rust host tool {} has invalid ELF program headers",
             path.display()
@@ -132,25 +167,30 @@ pub(super) fn read_rustc_stage_elf_interpreter_segment(
 ) -> Result<PathBuf, RustSourceProviderError> {
     let mut interpreter = None;
     for index in 0..entry_count {
-        file.seek(SeekFrom::Start(phoff + u64::from(index) * 56))
+        let entry_offset = phoff + u64::from(index) * u64::from(ELF64_PROGRAM_HEADER_BYTES_U16);
+        file.seek(SeekFrom::Start(entry_offset))
             .map_err(|error| RustSourceProviderError::Read(error.to_string()))?;
-        let mut segment = [0_u8; 56];
+        let mut segment = [0_u8; ELF64_PROGRAM_HEADER_BYTES];
         file.read_exact(&mut segment).map_err(|error| RustSourceProviderError::Read(error.to_string()))?;
-        if segment[..4] != 3_u32.to_le_bytes() {
+        if segment[..4] != ELF64_PT_INTERP_TYPE.to_le_bytes() {
             continue;
         }
         if interpreter.is_some() {
             return Err(RustSourceProviderError::Validate(format!("duplicate PT_INTERP in {}", path.display())));
         }
-        let offset = u64::from_le_bytes(segment[8..16].try_into().expect("program header bounds"));
-        let length = u64::from_le_bytes(segment[32..40].try_into().expect("program header bounds"));
-        if !(2..=4096).contains(&length) || offset.checked_add(length).is_none_or(|end| end > file_bytes) {
+        let offset = read_elf_u64_le(&segment, 8, path)?;
+        let length = read_elf_u64_le(&segment, 32, path)?;
+        if !(ELF64_PT_INTERP_MIN_BYTES..=ELF64_PT_INTERP_MAX_BYTES_U64).contains(&length)
+            || offset.checked_add(length).is_none_or(|end| end > file_bytes)
+        {
             return Err(RustSourceProviderError::Validate(format!("invalid PT_INTERP in {}", path.display())));
         }
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| RustSourceProviderError::Read(error.to_string()))?;
-        let mut buffer = [0_u8; 4096];
-        let bytes = &mut buffer[..length as usize];
+        let mut buffer = [0_u8; ELF64_PT_INTERP_MAX_BYTES];
+        let length_u16 = u16::try_from(length)
+            .map_err(|_| RustSourceProviderError::Validate(format!("invalid PT_INTERP in {}", path.display())))?;
+        let bytes = &mut buffer[..usize::from(length_u16)];
         file.read_exact(bytes).map_err(|error| RustSourceProviderError::Read(error.to_string()))?;
         if bytes.last() != Some(&0) || bytes[..bytes.len() - 1].contains(&0) {
             return Err(RustSourceProviderError::Validate(format!("invalid PT_INTERP text in {}", path.display())));

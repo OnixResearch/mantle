@@ -362,70 +362,89 @@ pub(super) fn push_generated_rustc_source_build_script(
     script.push_str("mkdir -p \"$MANTLE_BUILD_DIR\" \"$MANTLE_STAGE_OUTPUT\"\n");
     push_rustc_source_build_env_scrub(script);
     push_rustc_source_build_tool_discovery(script, full_source_context)?;
-    script.push_str("MANTLE_RUST_TOOLS=${MANTLE_RUST_BOOTSTRAP_TOOLS:-'[\"cargo\"]'}\n");
-    script.push_str(
-        "case \" $MANTLE_RUST_BUILD_GOALS \" in *' rustdoc '*) MANTLE_RUST_TOOLS='[\"cargo\", \"rustdoc\"]' ;; esac\n",
-    );
-    script.push_str("MANTLE_RUST_GNU_HOST_LLD_CONFIG=\n");
-    script.push_str("if [ \"$MANTLE_HOST_TRIPLE\" = \"x86_64-unknown-linux-gnu\" ]; then\n");
-    script.push_str("  MANTLE_RUST_GNU_HOST_LLD_CONFIG='lld = false\nuse-lld = false'\n");
-    script.push_str("fi\n");
-    script.push_str("cat > \"$CONFIG\" <<MANTLE_RUST_BUILD_CONFIG\n");
-    script.push_str("profile = \"compiler\"\n");
-    script.push_str("change-id = \"ignore\"\n\n");
-    script.push_str("[build]\n");
-    script.push_str("build = \"$MANTLE_HOST_TRIPLE\"\n");
-    script.push_str("host = [\"$MANTLE_HOST_TRIPLE\"]\n");
-    script.push_str("target = [\"$MANTLE_HOST_TRIPLE\", \"$MANTLE_TARGET_TRIPLE\"]\n");
-    script.push_str(&format!("jobs = {RUST_BOOTSTRAP_JOB_COUNT}\n"));
-    script.push_str("cargo = \"$MANTLE_BOOTSTRAP_PROVIDER/bin/cargo\"\n");
-    script.push_str("rustc = \"$MANTLE_BOOTSTRAP_PROVIDER/bin/rustc\"\n");
-    script.push_str("extended = true\n");
-    script.push_str("tools = $MANTLE_RUST_TOOLS\n");
-    script.push_str("vendor = true\n");
-    script.push_str("cargo-native-static = true\n");
-    script.push_str("build-dir = \"$MANTLE_BUILD_DIR/rust-build\"\n\n");
-    script.push_str("[install]\n");
-    script.push_str("prefix = \"$MANTLE_STAGE_OUTPUT\"\n");
-    script.push_str("sysconfdir = \"etc\"\n\n");
-    script.push_str("[rust]\n");
-    script.push_str("download-rustc = false\n");
-    script.push_str("channel = \"stable\"\n");
-    script.push_str("codegen-tests = false\n");
-    script.push_str("deny-warnings = false\n\n");
-    script.push_str("$MANTLE_RUST_GNU_HOST_LLD_CONFIG\n");
-    script.push_str("[llvm]\n");
-    push_rustc_source_llvm_config(script, full_source_context);
-    script.push_str("MANTLE_RUST_BUILD_CONFIG\n");
+    push_generated_rustc_source_build_config(script, full_source_context);
     push_rustc_source_patch_plan_operations(script, patch_plan)?;
-    script.push_str("printf '%s\\n' \"using generated x.py Rust build adapter: $MANTLE_RUST_SOURCE\"\n");
-    if full_source_context.is_some() {
-        script.push_str("if [ ! -x \"$MANTLE_PYTHON_PROGRAM\" ]; then printf '%s\\n' 'receipt-bound Python is unavailable' >&2; exit ");
-        script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-        script.push_str("; fi\n");
-        script.push_str("\"$MANTLE_PYTHON_PROGRAM\" \"$MANTLE_RUST_SOURCE/");
-        script.push_str(RUSTC_SOURCE_XPY_SCRIPT);
-        script.push_str("\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n");
-    } else {
-        script.push_str("if [ -x \"$MANTLE_RUST_SOURCE/");
-        script.push_str(RUSTC_SOURCE_XPY_SCRIPT);
-        script.push_str("\" ]; then\n");
-        script.push_str("  \"$MANTLE_RUST_SOURCE/");
-        script.push_str(RUSTC_SOURCE_XPY_SCRIPT);
-        script.push_str("\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n");
-        script.push_str("elif command -v python3 >/dev/null 2>&1; then\n");
-        script.push_str("  python3 \"$MANTLE_RUST_SOURCE/");
-        script.push_str(RUSTC_SOURCE_XPY_SCRIPT);
-        script.push_str("\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n");
-        script.push_str("else\n");
-        script.push_str("  printf '%s\\n' 'x.py is not executable and python3 is unavailable' >&2\n");
-        script.push_str("  exit ");
-        script.push_str(&RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE.to_string());
-        script.push('\n');
-        script.push_str("fi\n");
-    }
+    push_generated_rustc_source_xpy_invocation(script, full_source_context.is_some());
     script.push_str("MANTLE_RUST_SOURCE_GENERATED_SCRIPT\n");
     Ok(())
+}
+
+fn push_generated_rustc_source_build_config(
+    script: &mut String,
+    full_source_context: Option<&FullSourceRustExecutionContext>,
+) {
+    script.push_str(concat!(
+        "MANTLE_RUST_TOOLS=${MANTLE_RUST_BOOTSTRAP_TOOLS:-'[\"cargo\"]'}\n",
+        "case \" $MANTLE_RUST_BUILD_GOALS \" in *' rustdoc '*) MANTLE_RUST_TOOLS='[\"cargo\", \"rustdoc\"]' ;; esac\n",
+        "MANTLE_RUST_GNU_HOST_LLD_CONFIG=\n",
+        "if [ \"$MANTLE_HOST_TRIPLE\" = \"x86_64-unknown-linux-gnu\" ]; then\n",
+        "  MANTLE_RUST_GNU_HOST_LLD_CONFIG='lld = false\nuse-lld = false'\n",
+        "fi\n",
+        "cat > \"$CONFIG\" <<MANTLE_RUST_BUILD_CONFIG\n",
+        "profile = \"compiler\"\n",
+        "change-id = \"ignore\"\n\n",
+        "[build]\n",
+        "build = \"$MANTLE_HOST_TRIPLE\"\n",
+        "host = [\"$MANTLE_HOST_TRIPLE\"]\n",
+        "target = [\"$MANTLE_HOST_TRIPLE\", \"$MANTLE_TARGET_TRIPLE\"]\n",
+    ));
+    script.push_str(&format!("jobs = {RUST_BOOTSTRAP_JOB_COUNT}\n"));
+    script.push_str(concat!(
+        "cargo = \"$MANTLE_BOOTSTRAP_PROVIDER/bin/cargo\"\n",
+        "rustc = \"$MANTLE_BOOTSTRAP_PROVIDER/bin/rustc\"\n",
+        "extended = true\n",
+        "tools = $MANTLE_RUST_TOOLS\n",
+        "vendor = true\n",
+        "cargo-native-static = true\n",
+        "build-dir = \"$MANTLE_BUILD_DIR/rust-build\"\n\n",
+        "[install]\n",
+        "prefix = \"$MANTLE_STAGE_OUTPUT\"\n",
+        "sysconfdir = \"etc\"\n\n",
+        "[rust]\n",
+        "download-rustc = false\n",
+        "channel = \"stable\"\n",
+        "codegen-tests = false\n",
+        "deny-warnings = false\n\n",
+        "$MANTLE_RUST_GNU_HOST_LLD_CONFIG\n",
+        "[llvm]\n",
+    ));
+    push_rustc_source_llvm_config(script, full_source_context);
+    script.push_str("MANTLE_RUST_BUILD_CONFIG\n");
+}
+
+fn push_generated_rustc_source_xpy_invocation(script: &mut String, is_full_source_bound: bool) {
+    script.push_str("printf '%s\\n' \"using generated x.py Rust build adapter: $MANTLE_RUST_SOURCE\"\n");
+    if is_full_source_bound {
+        push_fmt(
+            script,
+            format_args!(
+                concat!(
+                    "if [ ! -x \"$MANTLE_PYTHON_PROGRAM\" ]; then printf '%s\\n' 'receipt-bound Python is unavailable' >&2; exit {exit}; fi\n",
+                    "\"$MANTLE_PYTHON_PROGRAM\" \"$MANTLE_RUST_SOURCE/{xpy}\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n",
+                ),
+                exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+                xpy = RUSTC_SOURCE_XPY_SCRIPT,
+            ),
+        );
+    } else {
+        push_fmt(
+            script,
+            format_args!(
+                concat!(
+                    "if [ -x \"$MANTLE_RUST_SOURCE/{xpy}\" ]; then\n",
+                    "  \"$MANTLE_RUST_SOURCE/{xpy}\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n",
+                    "elif command -v python3 >/dev/null 2>&1; then\n",
+                    "  python3 \"$MANTLE_RUST_SOURCE/{xpy}\" --config \"$CONFIG\" $MANTLE_RUST_BUILD_GOALS\n",
+                    "else\n",
+                    "  printf '%s\\n' 'x.py is not executable and python3 is unavailable' >&2\n",
+                    "  exit {exit}\n",
+                    "fi\n",
+                ),
+                xpy = RUSTC_SOURCE_XPY_SCRIPT,
+                exit = RUSTC_STAGE1_BUILD_FAILED_EXIT_CODE,
+            ),
+        );
+    }
 }
 
 pub(super) fn push_rustc_source_llvm_config(
@@ -677,7 +696,11 @@ pub(super) fn push_rustc_source_build_env_scrub(script: &mut String) {
 pub(super) fn push_fmt(script: &mut String, args: std::fmt::Arguments<'_>) {
     debug_assert!(script.len() <= script.capacity());
     debug_assert!(!script.contains('\0'));
-    let _ = script.write_fmt(args);
+    if let Some(literal) = args.as_str() {
+        script.push_str(literal);
+    } else {
+        script.push_str(&std::fmt::format(args));
+    }
 }
 
 pub(super) struct TargetToolchainRootPreferenceSpec<'a> {
@@ -1113,28 +1136,30 @@ pub(super) fn push_printf_script_file(
     push_fmt(script, format_args!("{indent}chmod +x {target_expr}\n"));
 }
 
-pub(super) fn push_target_cc_wrapper(
-    script: &mut String,
-    indent: &str,
-    shebang_expr: &str,
-    arg_scan_lines: &[&str],
-    static_remap_lines: &[&str],
-    link_phase_lines: &[&str],
-) {
+pub(super) struct TargetCcWrapperSpec<'a> {
+    pub(super) indent: &'a str,
+    pub(super) shebang_expr: &'a str,
+    pub(super) arg_scan_lines: &'a [&'a str],
+    pub(super) static_remap_lines: &'a [&'a str],
+    pub(super) link_phase_lines: &'a [&'a str],
+}
+
+pub(super) fn push_target_cc_wrapper(script: &mut String, spec: &TargetCcWrapperSpec<'_>) {
     let crt_remap_line = format!(
         "'    crt1.o|*/crt1.o|{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|*/{FIRST_STAGE_TARGET_MUSL_DYNAMIC_PIE_CRT_OBJECT}|crti.o|*/crti.o|crtn.o|*/crtn.o|crtbeginS.o|*/crtbeginS.o|crtendS.o|*/crtendS.o) mapped_arg=\"$target_runtime_dir/${{arg##*/}}\" ;;'"
     );
     let exec_line = format!(
         "'exec \"$target_cc_path\" -D{FIRST_STAGE_TARGET_LARGEFILE64_FEATURE_DEFINE} {FIRST_STAGE_TARGET_NO_ASYNC_UNWIND_TABLES_FLAG} -B\"$target_runtime_dir/\" -L\"$target_runtime_dir\" \"$@\"'"
     );
-    let mut lines: Vec<&str> =
-        Vec::with_capacity(arg_scan_lines.len() + static_remap_lines.len() + link_phase_lines.len() + 16);
+    let mut lines: Vec<&str> = Vec::with_capacity(
+        spec.arg_scan_lines.len() + spec.static_remap_lines.len() + spec.link_phase_lines.len() + 16,
+    );
     lines.extend_from_slice(&[
         "'set -eu'",
         "\"target_cc_path=\\\"\\${MANTLE_TARGET_CC_PATH:-$target_cc_path}\\\"\"",
         "\"target_runtime_dir=\\\"$target_runtime_dir\\\"\"",
     ]);
-    lines.extend_from_slice(arg_scan_lines);
+    lines.extend_from_slice(spec.arg_scan_lines);
     lines.extend_from_slice(&[
         "'mapped_args_set=false'",
         "'for arg in \"$@\"; do'",
@@ -1142,7 +1167,7 @@ pub(super) fn push_target_cc_wrapper(
         "'    rcrt1.o|*/rcrt1.o) mapped_arg=\"$target_runtime_dir/crt1.o\" ;;'",
         &crt_remap_line,
     ]);
-    lines.extend_from_slice(static_remap_lines);
+    lines.extend_from_slice(spec.static_remap_lines);
     lines.extend_from_slice(&[
         "'    -static-pie) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"-static\"; fi ;;'",
         "'    *) mapped_arg=\"$arg\" ;;'",
@@ -1151,9 +1176,9 @@ pub(super) fn push_target_cc_wrapper(
         "'done'",
         "'if [ \"$mapped_args_set\" = false ]; then set --; fi'",
     ]);
-    lines.extend_from_slice(link_phase_lines);
+    lines.extend_from_slice(spec.link_phase_lines);
     lines.push(&exec_line);
-    push_printf_script_file(script, indent, "\"$target_alias_dir/cc\"", shebang_expr, &lines);
+    push_printf_script_file(script, spec.indent, "\"$target_alias_dir/cc\"", spec.shebang_expr, &lines);
 }
 
 pub(super) fn push_rustc_source_target_libgcc_shared_copy(script: &mut String) {
@@ -1234,11 +1259,10 @@ pub(crate) fn push_rustc_source_target_cc_wrapper(script: &mut String) {
     let link_dispatch_line = format!(
         "'if [ \"$link_command\" = true ] && [ \"$shared_link\" = true ]; then set -- \"$@\" -Wl,-Bstatic -lunwind -lgcc -Wl,-Bdynamic; elif [ \"$link_command\" = true ] && {{ [ \"$dynamic_rustc_link\" = true ] || [ \"$dynamic_executable_link\" = true ]; }}; then set -- \"$@\" -no-pie -Wl,-Bdynamic \"-Wl,-dynamic-linker,$target_runtime_dir/{FIRST_STAGE_TARGET_MUSL_LIBC_SHARED_OBJECT}\" -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; elif [ \"$link_command\" = true ] && [ \"$static_support_link\" = true ]; then set -- \"$@\" -static -Wl,--start-group -latomic -lunwind -lgcc -Wl,--end-group; fi'"
     );
-    push_target_cc_wrapper(
-        script,
-        "    ",
-        "'#!/bin/sh'",
-        &[
+    push_target_cc_wrapper(script, &TargetCcWrapperSpec {
+        indent: "    ",
+        shebang_expr: "'#!/bin/sh'",
+        arg_scan_lines: &[
             "'output_path='",
             "'previous_arg='",
             "'for arg in \"$@\"; do'",
@@ -1256,11 +1280,11 @@ pub(crate) fn push_rustc_source_target_cc_wrapper(script: &mut String) {
             "'  esac'",
             "'done'",
         ],
-        &[
+        static_remap_lines: &[
             "'    -lgcc_s) continue ;;'",
             "'    -static) if [ \"$dynamic_rustc_link\" = true ] || [ \"$shared_link\" = true ]; then continue; else mapped_arg=\"$arg\"; fi ;;'",
         ],
-        &[
+        link_phase_lines: &[
             "'link_command=true'",
             "'static_support_link=true'",
             "'dynamic_executable_link=false'",
@@ -1274,7 +1298,7 @@ pub(crate) fn push_rustc_source_target_cc_wrapper(script: &mut String) {
             "'done'",
             &link_dispatch_line,
         ],
-    );
+    });
 }
 
 pub(super) fn push_rustc_source_target_companion_wrappers(script: &mut String) {

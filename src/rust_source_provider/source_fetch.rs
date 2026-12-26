@@ -4,56 +4,68 @@
 
 use super::*;
 
+struct StageSourceAcquisitionRequest<'a> {
+    stage_id: &'a str,
+    archive_dir: &'a Path,
+    source_dir: &'a Path,
+    sources: &'a [RustSourceProviderBootstrapSource],
+    full_source_context: Option<&'a FullSourceRustExecutionContext>,
+    verbose: bool,
+}
+
 pub(super) fn acquire_first_stage_sources(
     boundary: &RustSourceProviderFirstStageBoundary,
     verbose: bool,
 ) -> Result<Vec<RustSourceProviderFirstStageSourceAcquisition>, RustSourceProviderError> {
-    acquire_stage_sources(
-        &boundary.stage_id,
-        &boundary.archive_dir,
-        &boundary.source_dir,
-        &boundary.sources,
-        boundary.full_source_context.as_ref(),
+    acquire_stage_sources(StageSourceAcquisitionRequest {
+        stage_id: &boundary.stage_id,
+        archive_dir: &boundary.archive_dir,
+        source_dir: &boundary.source_dir,
+        sources: &boundary.sources,
+        full_source_context: boundary.full_source_context.as_ref(),
         verbose,
-    )
+    })
 }
 
 pub(super) fn acquire_rustc_stage1_sources(
     boundary: &RustSourceProviderRustcStage1Boundary,
     verbose: bool,
 ) -> Result<Vec<RustSourceProviderFirstStageSourceAcquisition>, RustSourceProviderError> {
-    acquire_stage_sources(
-        &boundary.stage_id,
-        &boundary.archive_dir,
-        &boundary.source_dir,
-        &boundary.sources,
-        boundary.full_source_context.as_ref(),
+    acquire_stage_sources(StageSourceAcquisitionRequest {
+        stage_id: &boundary.stage_id,
+        archive_dir: &boundary.archive_dir,
+        source_dir: &boundary.source_dir,
+        sources: &boundary.sources,
+        full_source_context: boundary.full_source_context.as_ref(),
         verbose,
-    )
+    })
 }
 
 pub(super) fn acquire_rustc_final_sources(
     boundary: &RustSourceProviderRustcFinalBoundary,
     verbose: bool,
 ) -> Result<Vec<RustSourceProviderFirstStageSourceAcquisition>, RustSourceProviderError> {
-    acquire_stage_sources(
-        &boundary.stage_id,
-        &boundary.archive_dir,
-        &boundary.source_dir,
-        &boundary.sources,
-        boundary.full_source_context.as_ref(),
+    acquire_stage_sources(StageSourceAcquisitionRequest {
+        stage_id: &boundary.stage_id,
+        archive_dir: &boundary.archive_dir,
+        source_dir: &boundary.source_dir,
+        sources: &boundary.sources,
+        full_source_context: boundary.full_source_context.as_ref(),
         verbose,
-    )
+    })
 }
 
-pub(super) fn acquire_stage_sources(
-    stage_id: &str,
-    archive_dir: &Path,
-    source_dir: &Path,
-    sources: &[RustSourceProviderBootstrapSource],
-    full_source_context: Option<&FullSourceRustExecutionContext>,
-    verbose: bool,
+fn acquire_stage_sources(
+    request: StageSourceAcquisitionRequest<'_>,
 ) -> Result<Vec<RustSourceProviderFirstStageSourceAcquisition>, RustSourceProviderError> {
+    let StageSourceAcquisitionRequest {
+        stage_id,
+        archive_dir,
+        source_dir,
+        sources,
+        full_source_context,
+        verbose,
+    } = request;
     assert!(!stage_id.trim().is_empty(), "stage id must not be empty");
     assert!(!sources.is_empty(), "stage sources must not be empty");
     assert!(!archive_dir.as_os_str().is_empty(), "archive dir must not be empty");

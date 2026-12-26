@@ -4551,26 +4551,24 @@ fn materialize_requested_rust_source_provider(
         ));
     }
     if let Some(admission_report_path) = request.full_source_admission {
-        let host_tool_manifest_path = request.full_source_host_tools.ok_or_else(|| {
-            rust_source_provider::RustSourceProviderError::Validate(
-                "full-source native admission requires --full-source-host-tools".to_string(),
-            )
-        })?;
-        let rust_source_archive_dir = request.full_source_rust_sources.ok_or_else(|| {
-            rust_source_provider::RustSourceProviderError::Validate(
-                "full-source native admission requires --full-source-rust-sources".to_string(),
-            )
-        })?;
-        return rust_source_provider::materialize_full_source_bound_rust_provider_with_route_plan(
-            request.recipe,
-            request.route_plan,
+        let err = |flag| {
+            rust_source_provider::RustSourceProviderError::Validate(format!(
+                "full-source native admission requires {flag}"
+            ))
+        };
+        let bound = rust_source_provider::FullSourceBoundRustProviderRequest {
+            recipe_path: request.recipe,
+            route_plan_path: request.route_plan,
             admission_report_path,
-            host_tool_manifest_path,
-            rust_source_archive_dir,
-            request.output_dir,
+            host_tool_manifest_path: request.full_source_host_tools.ok_or_else(|| err("--full-source-host-tools"))?,
+            rust_source_archive_dir: request
+                .full_source_rust_sources
+                .ok_or_else(|| err("--full-source-rust-sources"))?,
+            output_dir: request.output_dir,
             scratch_dir,
-            request.verbose,
-        );
+            verbose: request.verbose,
+        };
+        return rust_source_provider::materialize_full_source_bound_rust_provider_with_route_plan(bound);
     }
     rust_source_provider::materialize_rust_source_provider_with_route_plan(
         request.recipe,

@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
-use crate::host_environment::MonotonicInstant as Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -19,6 +18,7 @@ use serde::Serialize;
 use crate::cargo_free_self_build::CargoFreeSelfBuildOptions;
 use crate::errors::RunError;
 use crate::full_source_rust_binding_shell::FullSourceRustHostToolMaterializationRequest;
+use crate::host_environment::MonotonicInstant as Instant;
 use crate::native_toolchain_closure::NativeToolchainClosureOptions;
 use crate::source_built_fixed_point::ProofHermeticityMode;
 use crate::source_built_fixed_point::ProofStageKind;
@@ -2430,15 +2430,19 @@ fn materialize_full_source_rust_provider(
     let rust_scratch = prepared.staging_dir.join(RUST_PROVIDER_SCRATCH_DIR);
     fs::create_dir(&rust_scratch)
         .map_err(|error| proof_error(format!("creating Rust provider scratch {}: {error}", rust_scratch.display())))?;
+    let recipe_path = prepared.source_root.join(RUST_RECIPE_NCL);
+    let route_plan_path = prepared.source_root.join(RUST_ROUTE_PLAN_NCL);
     crate::rust_source_provider::materialize_full_source_bound_rust_provider_with_route_plan(
-        &prepared.source_root.join(RUST_RECIPE_NCL),
-        Some(&prepared.source_root.join(RUST_ROUTE_PLAN_NCL)),
-        native_admission_report_path,
-        host_tool_manifest,
-        &prepared.rust_source_archive_dir,
-        &rust_provider_root,
-        &rust_scratch,
-        options.verbose,
+        crate::rust_source_provider::FullSourceBoundRustProviderRequest {
+            recipe_path: &recipe_path,
+            route_plan_path: Some(&route_plan_path),
+            admission_report_path: native_admission_report_path,
+            host_tool_manifest_path: host_tool_manifest,
+            rust_source_archive_dir: &prepared.rust_source_archive_dir,
+            output_dir: &rust_provider_root,
+            scratch_dir: &rust_scratch,
+            verbose: options.verbose,
+        },
     )
     .map_err(|error| proof_error(format!("constructing full-source Rust provider: {error}")))
 }

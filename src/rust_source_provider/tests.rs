@@ -445,7 +445,8 @@ fn full_source_stage_identity_binds_native_closure_and_host_tools() {
         &"b".repeat(SHA256_HEX_CHAR_COUNT),
         RUST_BOOTSTRAP_JOB_COUNT,
         Some(&context),
-    );
+    )
+    .expect("full-source context fixture must bind Linux headers");
 
     assert_eq!(step.name, "record-stage-construction-identity");
     assert_eq!(step.arguments.len(), FULL_SOURCE_STAGE_CONSTRUCTION_IDENTITY_ARGUMENT_COUNT);

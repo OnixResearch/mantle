@@ -9,7 +9,6 @@
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -301,6 +300,7 @@ const FIRST_STAGE_TARGET_OUTDIR_SUFFIX: &str = "-target";
 const FIRST_STAGE_TARGET_PREFIX_S_DIR: &str = "run_rustc/output$target_outdir_suffix/prefix-s";
 const FIRST_STAGE_PROC_MACRO_RUNTIME_DIR: &str = "lib/mantle-runtime";
 const FIRST_STAGE_PROC_MACRO_RUNTIME_LOADER_RELATIVE_PATH: &str = "lib/mantle-runtime/libc.so";
+#[cfg(test)]
 const FIRST_STAGE_RUSTC_DRIVER_MANIFEST_SUFFIX: &str = "compiler/rustc_driver/Cargo.toml";
 const FIRST_STAGE_RUSTC_CONFIG_SOURCE: &str = "rustc-${RUSTC_VERSION}-src/compiler/rustc_session/src/config.rs";
 const FIRST_STAGE_RUSTC_CONFIG_SYSROOT_ORIGINAL_LINE: &str =
@@ -360,10 +360,6 @@ const FIRST_STAGE_RUN_RUSTC_STAGE1_RUSTC_RULE_LINE: &str = "$(BINDIR_S)rustc: ..
 const FIRST_STAGE_RUN_RUSTC_STAGE2_RUSTC_RULE_LINE: &str = "$(BINDIR_2)rustc: ../output$(OUTDIR_SUF)/rustc";
 const FIRST_STAGE_RUN_RUSTC_COPY_PREREQ_LINE: &str = "\tcp $< $@";
 const FIRST_STAGE_RUN_RUSTC_STAGE_SYSROOT_SYMLINK_LINE: &str = "\tln -sf \"$(abspath $<)\" \"$@.bin\"";
-const FIRST_STAGE_RUN_RUSTC_STAGE1_SYSROOT_WRAPPER_LINE: &str =
-    "\tprintf '#!/bin/sh\\nexec \"$$0.bin\" --sysroot \"$(abspath $(PREFIX_S))\" \"$$@\"\\n' >$@";
-const FIRST_STAGE_RUN_RUSTC_STAGE2_SYSROOT_WRAPPER_LINE: &str =
-    "\tprintf '#!/bin/sh\\nexec \"$$0.bin\" --sysroot \"$(abspath $(PREFIX_2))\" \"$$@\"\\n' >$@";
 const FIRST_STAGE_RUN_RUSTC_CHMOD_LINE: &str = "\tchmod +x $@";
 const FIRST_STAGE_RUN_RUSTC_FINAL_WRAPPER_LINE: &str = "\t$Vprintf '#!/bin/sh\\nd=$$(dirname $$0)\\nLD_LIBRARY_PATH=\"$(abspath $(OUTDIR)prefix/lib):$(abspath $(LIBDIR))\" $$d/rustc_binary \"$$@\"' >$@";
 const FIRST_STAGE_RUN_RUSTC_FINAL_SYSROOT_SYMLINK_LINE: &str = "\t$Vln -sf rustc_binary $(BINDIR)rustc_binary.sysroot";
@@ -468,6 +464,7 @@ const PROVIDER_DYNAMIC_TOOL_RUNTIME_MISSING_EXIT_CODE: i32 = 1;
 const PROVIDER_MRUSTC_RUSTC_BINARY_RELATIVE_PATH: &str = "bin/rustc_binary";
 const PROVIDER_MRUSTC_RUSTC_BINARY_BASENAME: &str = "rustc_binary";
 const PROVIDER_MRUSTC_RUSTC_SYSROOT_BINARY_RELATIVE_PATH: &str = "bin/rustc_binary.sysroot";
+#[cfg(test)]
 const PROVIDER_MRUSTC_RUSTC_SYSROOT_BINARY_BASENAME: &str = "rustc_binary.sysroot";
 const PROVIDER_RUSTLIB_PREFIX: &str = "lib/rustlib";
 const MRUSTC_RUSTC_WRAPPER_DIRNAME_MARKER: &str = "dirname $0";
@@ -492,16 +489,6 @@ const REQUIRED_RUSTC_FINAL_STAGE_OUTPUT_ROLES: [RustProviderRole; 6] = [
     RustProviderRole::TargetRustlib,
     RustProviderRole::ProviderReceipt,
 ];
-const REQUIRED_RUSTC_FINAL_BUILD_OUTPUT_ROLES: [RustProviderRole; 5] = [
-    RustProviderRole::Rustc,
-    RustProviderRole::Cargo,
-    RustProviderRole::Rustdoc,
-    RustProviderRole::HostRustlib,
-    RustProviderRole::TargetRustlib,
-];
-const FIRST_STAGE_PROVIDER_RECEIPT_ARTIFACT_COUNT: usize = 1;
-const RUSTC_STAGE1_PROVIDER_RECEIPT_ARTIFACT_COUNT: usize = 1;
-const RUSTC_FINAL_PROVIDER_RECEIPT_ARTIFACT_COUNT: usize = 1;
 const SMOKE_OUTPUT_CAPTURE_BYTES: usize = 16_384;
 const SMOKE_SOURCE_FILE: &str = "mantle-rust-provider-smoke.rs";
 const SMOKE_OUTPUT_FILE: &str = "libmantle_rust_provider_smoke.rlib";
@@ -543,6 +530,7 @@ pub(crate) struct RustSourceProviderImport {
 #[derive(Debug, Clone)]
 pub(crate) struct RustSourceProviderSmoke {
     pub(crate) provider_path: PathBuf,
+    #[cfg(test)]
     pub(crate) scratch_dir: PathBuf,
     pub(crate) rustc_path: PathBuf,
     pub(crate) source_path: PathBuf,
@@ -697,7 +685,7 @@ struct RustSourceProviderFirstStageBuild {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct RustSourceProviderFirstStageProviderCandidate {
+struct RustSourceProviderStageCandidate {
     stage_id: String,
     candidate_dir: PathBuf,
     metadata_path: PathBuf,
@@ -742,22 +730,10 @@ struct RustSourceProviderRustcStage1Build {
     target_rustlib_digest_blake3: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct RustSourceProviderRustcStage1ProviderCandidate {
-    stage_id: String,
-    candidate_dir: PathBuf,
-    metadata_path: PathBuf,
-    metadata_digest_blake3: String,
-    policy_digest_blake3: String,
-    artifact_count: usize,
-    source_count: usize,
-    receipt_count: usize,
-}
-
 #[derive(Debug, Clone)]
-struct RustSourceProviderRustcStage1ProviderCandidateRun {
-    boundary: RustSourceProviderRustcStage1Boundary,
-    candidate: RustSourceProviderRustcStage1ProviderCandidate,
+struct RustSourceProviderRustcStageCandidateRun {
+    boundary: RustSourceProviderRustcStageBoundary,
+    candidate: RustSourceProviderStageCandidate,
     smoke: RustSourceProviderSmokeEvidence,
 }
 
@@ -783,25 +759,6 @@ struct RustSourceProviderRustcFinalBuild {
     target_rustlib_digest_blake3: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct RustSourceProviderRustcFinalProviderCandidate {
-    stage_id: String,
-    candidate_dir: PathBuf,
-    metadata_path: PathBuf,
-    metadata_digest_blake3: String,
-    policy_digest_blake3: String,
-    artifact_count: usize,
-    source_count: usize,
-    receipt_count: usize,
-}
-
-#[derive(Debug, Clone)]
-struct RustSourceProviderRustcFinalProviderCandidateRun {
-    boundary: RustSourceProviderRustcFinalBoundary,
-    candidate: RustSourceProviderRustcFinalProviderCandidate,
-    smoke: RustSourceProviderSmokeEvidence,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RustSourceProviderFirstStageBuildSources {
     mrustc_id: String,
@@ -823,22 +780,6 @@ struct RustSourceProviderSmokePlan {
 }
 
 #[derive(Debug)]
-pub(crate) struct RustSourceProviderBlocked {
-    recipe_path: PathBuf,
-    recipe_digest_blake3: String,
-    route_plan_path: Option<PathBuf>,
-    route_plan_digest_blake3: Option<String>,
-    first_stage_id: Option<String>,
-    first_stage_script_path: Option<PathBuf>,
-    final_candidate_stage_id: Option<String>,
-    final_candidate_dir: Option<PathBuf>,
-    final_candidate_manifest_path: Option<PathBuf>,
-    final_candidate_metadata_digest_blake3: Option<String>,
-    final_candidate_smoke_summary_path: Option<PathBuf>,
-    reason: &'static str,
-}
-
-#[derive(Debug)]
 pub(crate) enum RustSourceProviderError {
     Read(String),
     Parse(String),
@@ -850,7 +791,6 @@ pub(crate) enum RustSourceProviderError {
     Build(String),
     Copy(String),
     Smoke(String),
-    Blocked(Box<RustSourceProviderBlocked>),
 }
 
 impl std::fmt::Display for RustSourceProviderError {
@@ -866,62 +806,6 @@ impl std::fmt::Display for RustSourceProviderError {
             Self::Build(message) => write!(formatter, "build: {message}"),
             Self::Copy(message) => write!(formatter, "copy: {message}"),
             Self::Smoke(message) => write!(formatter, "smoke: {message}"),
-            Self::Blocked(details) => {
-                let RustSourceProviderBlocked {
-                    recipe_path,
-                    recipe_digest_blake3,
-                    route_plan_path,
-                    route_plan_digest_blake3,
-                    first_stage_id,
-                    first_stage_script_path,
-                    final_candidate_stage_id,
-                    final_candidate_dir,
-                    final_candidate_manifest_path,
-                    final_candidate_metadata_digest_blake3,
-                    final_candidate_smoke_summary_path,
-                    reason,
-                } = details.as_ref();
-                write!(
-                    formatter,
-                    "{reason}; recipe={} recipe_digest_blake3={recipe_digest_blake3}",
-                    recipe_path.display()
-                )?;
-                if let Some(route_plan_path) = route_plan_path {
-                    write!(formatter, " route_plan={}", route_plan_path.display())?;
-                }
-                if let Some(route_plan_digest_blake3) = route_plan_digest_blake3 {
-                    write!(formatter, " route_plan_digest_blake3={route_plan_digest_blake3}")?;
-                }
-                if let Some(first_stage_id) = first_stage_id {
-                    write!(formatter, " first_stage_id={first_stage_id}")?;
-                }
-                if let Some(first_stage_script_path) = first_stage_script_path {
-                    write!(formatter, " first_stage_script={}", first_stage_script_path.display())?;
-                }
-                if let Some(final_candidate_stage_id) = final_candidate_stage_id {
-                    write!(formatter, " final_candidate_stage_id={final_candidate_stage_id}")?;
-                }
-                if let Some(final_candidate_dir) = final_candidate_dir {
-                    write!(formatter, " final_candidate_dir={}", final_candidate_dir.display())?;
-                }
-                if let Some(final_candidate_manifest_path) = final_candidate_manifest_path {
-                    write!(formatter, " final_candidate_manifest={}", final_candidate_manifest_path.display())?;
-                }
-                if let Some(final_candidate_metadata_digest_blake3) = final_candidate_metadata_digest_blake3 {
-                    write!(
-                        formatter,
-                        " final_candidate_metadata_digest_blake3={final_candidate_metadata_digest_blake3}"
-                    )?;
-                }
-                if let Some(final_candidate_smoke_summary_path) = final_candidate_smoke_summary_path {
-                    write!(
-                        formatter,
-                        " final_candidate_smoke_summary={}",
-                        final_candidate_smoke_summary_path.display()
-                    )?;
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -944,13 +828,50 @@ fn verify_optional_full_source_binding(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FullSourceBoundRustProviderRequest<'a> {
+    pub(crate) recipe_path: &'a Path,
+    pub(crate) route_plan_path: Option<&'a Path>,
+    pub(crate) admission_report_path: &'a Path,
+    pub(crate) host_tool_manifest_path: &'a Path,
+    pub(crate) rust_source_archive_dir: &'a Path,
+    pub(crate) output_dir: &'a Path,
+    pub(crate) scratch_dir: &'a Path,
+    pub(crate) verbose: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FullSourceRustBindingPaths<'a> {
+    admission_report_path: &'a Path,
+    host_tool_manifest_path: &'a Path,
+    rust_source_archive_dir: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+struct RustSourceProviderMaterializationRequest<'a> {
+    recipe_path: &'a Path,
+    route_plan_path: Option<&'a Path>,
+    full_source_binding: Option<FullSourceRustBindingPaths<'a>>,
+    output_dir: &'a Path,
+    scratch_dir: &'a Path,
+    verbose: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn materialize_rust_source_provider(
     recipe_path: &Path,
     output_dir: &Path,
     scratch_dir: &Path,
     verbose: bool,
 ) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
-    materialize_rust_source_provider_internal(recipe_path, None, None, None, None, output_dir, scratch_dir, verbose)
+    materialize_rust_source_provider_internal(RustSourceProviderMaterializationRequest {
+        recipe_path,
+        route_plan_path: None,
+        full_source_binding: None,
+        output_dir,
+        scratch_dir,
+        verbose,
+    })
 }
 
 pub(crate) fn materialize_rust_source_provider_with_route_plan(
@@ -960,130 +881,90 @@ pub(crate) fn materialize_rust_source_provider_with_route_plan(
     scratch_dir: &Path,
     verbose: bool,
 ) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
-    materialize_rust_source_provider_internal(
+    materialize_rust_source_provider_internal(RustSourceProviderMaterializationRequest {
         recipe_path,
         route_plan_path,
-        None,
-        None,
-        None,
+        full_source_binding: None,
         output_dir,
         scratch_dir,
         verbose,
-    )
+    })
 }
 
 pub(crate) fn materialize_full_source_bound_rust_provider_with_route_plan(
-    recipe_path: &Path,
-    route_plan_path: Option<&Path>,
-    admission_report_path: &Path,
-    host_tool_manifest_path: &Path,
-    rust_source_archive_dir: &Path,
-    output_dir: &Path,
-    scratch_dir: &Path,
-    verbose: bool,
+    request: FullSourceBoundRustProviderRequest<'_>,
 ) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
-    materialize_rust_source_provider_internal(
-        recipe_path,
-        route_plan_path,
-        Some(admission_report_path),
-        Some(host_tool_manifest_path),
-        Some(rust_source_archive_dir),
-        output_dir,
-        scratch_dir,
-        verbose,
-    )
+    materialize_rust_source_provider_internal(RustSourceProviderMaterializationRequest {
+        recipe_path: request.recipe_path,
+        route_plan_path: request.route_plan_path,
+        full_source_binding: Some(FullSourceRustBindingPaths {
+            admission_report_path: request.admission_report_path,
+            host_tool_manifest_path: request.host_tool_manifest_path,
+            rust_source_archive_dir: request.rust_source_archive_dir,
+        }),
+        output_dir: request.output_dir,
+        scratch_dir: request.scratch_dir,
+        verbose: request.verbose,
+    })
 }
 
-fn materialize_rust_source_provider_internal(
-    recipe_path: &Path,
-    route_plan_path: Option<&Path>,
-    admission_report_path: Option<&Path>,
-    host_tool_manifest_path: Option<&Path>,
-    rust_source_archive_dir: Option<&Path>,
-    output_dir: &Path,
-    scratch_dir: &Path,
-    verbose: bool,
-) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
-    let full_source_context = match (admission_report_path, host_tool_manifest_path, rust_source_archive_dir) {
-        (Some(admission), Some(host_tools), Some(source_archives)) => {
-            Some(rust_capability(BootstrapEffect::ReadInput, || {
+fn prepare_materialization_plan_and_route(
+    request: RustSourceProviderMaterializationRequest<'_>,
+) -> Result<(RustSourceProviderMaterializationPlan, LoadedRustSourceProviderRoute), RustSourceProviderError> {
+    let full_source_context = request
+        .full_source_binding
+        .map(|binding| {
+            rust_capability(BootstrapEffect::ReadInput, || {
                 crate::full_source_rust_binding_shell::prepare_full_source_rust_execution_context(
-                    admission,
-                    host_tools,
-                    source_archives,
+                    binding.admission_report_path,
+                    binding.host_tool_manifest_path,
+                    binding.rust_source_archive_dir,
                 )
-            })?)
-        }
-        (None, None, None) => None,
-        _ => {
-            return Err(RustSourceProviderError::Validate(
-                "full-source admission, host-tool manifest, and offline Rust source archives must be supplied together"
-                    .to_string(),
-            ));
-        }
-    };
+            })
+        })
+        .transpose()?;
     let recipe_bytes = rust_capability(BootstrapEffect::ReadInput, || {
-        fs::read(recipe_path)
-            .map_err(|err| RustSourceProviderError::Read(format!("recipe {}: {err}", recipe_path.display())))
+        fs::read(request.recipe_path)
+            .map_err(|err| RustSourceProviderError::Read(format!("recipe {}: {err}", request.recipe_path.display())))
     })?;
     if recipe_bytes.is_empty() {
-        return Err(RustSourceProviderError::Read(format!("recipe {} is empty", recipe_path.display())));
+        return Err(RustSourceProviderError::Read(format!("recipe {} is empty", request.recipe_path.display())));
     }
     let recipe_digest_blake3 = blake3::hash(&recipe_bytes).to_hex().to_string();
     debug_assert!(!recipe_bytes.is_empty());
     debug_assert_eq!(recipe_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
     let mut plan = rust_capability(BootstrapEffect::ReadInput, || {
-        plan_materialization(recipe_path, route_plan_path, output_dir, scratch_dir, &recipe_digest_blake3)
+        plan_materialization(
+            request.recipe_path,
+            request.route_plan_path,
+            request.output_dir,
+            request.scratch_dir,
+            &recipe_digest_blake3,
+        )
     })?;
     plan.full_source_context = full_source_context;
     let route = rust_capability(BootstrapEffect::ReadInput, || load_rust_source_provider_route(&plan.route_plan_path))?;
-    let boundary = prepare_first_stage_boundary(&plan, &route)?;
-    let first_stage_script_digest =
-        rust_capability(BootstrapEffect::WriteOutput, || write_first_stage_boundary(&boundary))?;
-    let first_stage_sources = acquire_first_stage_sources(&boundary, verbose)?;
-    rust_capability(BootstrapEffect::WriteOutput, || {
-        write_first_stage_sources_manifest(&boundary, &first_stage_sources)
-    })?;
-    let first_stage_build = run_first_stage_build(&boundary, &first_stage_script_digest, verbose)?;
-    rust_capability(BootstrapEffect::WriteOutput, || write_first_stage_build_manifest(&boundary, &first_stage_build))?;
-    let first_stage_candidate = rust_capability(BootstrapEffect::WriteOutput, || {
-        assemble_first_stage_provider_candidate(&boundary, &route, &first_stage_sources, &first_stage_build)
-    })?;
-    let first_stage_candidate_smoke = smoke_first_stage_provider_candidate(&boundary, &first_stage_candidate)?;
-    rust_capability(BootstrapEffect::WriteOutput, || {
-        write_first_stage_provider_candidate_manifest(&boundary, &first_stage_candidate)
-    })?;
-    let first_stage_bootstrap_candidate = bootstrap_candidate_from_first_stage(&first_stage_candidate);
-    let rustc_stage1_runs =
-        run_rustc_stage1_provider_candidate_chain(&plan, &route, &first_stage_bootstrap_candidate, verbose)?;
-    let rustc_final_bootstrap_candidate = bootstrap_candidate_from_rustc_stage1(
-        &rustc_stage1_runs
-            .last()
-            .ok_or_else(|| RustSourceProviderError::Validate("rustc stage1 chain produced no candidates".to_string()))?
-            .candidate,
-    );
-    let rustc_final_run = run_rustc_final_provider_candidate(&plan, &route, &rustc_final_bootstrap_candidate, verbose)?;
-    rust_capability(BootstrapEffect::WriteOutput, || {
-        persist_stage_construction_evidence(&boundary, &first_stage_candidate, &rustc_stage1_runs, &rustc_final_run)
-    })?;
-    let binding_publication = admission_report_path
-        .map(|report_path| {
-            let host_tools = host_tool_manifest_path.ok_or_else(|| {
-                RustSourceProviderError::Validate(
-                    "full-source admission reached publication without its host-tool manifest".to_string(),
-                )
-            })?;
+    Ok((plan, route))
+}
+
+fn publish_and_verify_final_candidate(
+    plan: &RustSourceProviderMaterializationPlan,
+    rustc_final_run: &RustSourceProviderRustcStageCandidateRun,
+    full_source_binding: Option<FullSourceRustBindingPaths<'_>>,
+) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
+    let binding_publication = full_source_binding
+        .map(|binding| {
             rust_capability(BootstrapEffect::WriteOutput, || {
                 crate::full_source_rust_binding_shell::bind_full_source_rust_provider_candidate(
                     &rustc_final_run.candidate.candidate_dir,
-                    report_path,
-                    host_tools,
+                    binding.admission_report_path,
+                    binding.host_tool_manifest_path,
                 )
             })
         })
         .transpose()?;
     let materialized = rust_capability(BootstrapEffect::WriteOutput, || {
-        promote_rustc_final_provider_candidate(&plan, &rustc_final_run)
+        promote_rustc_final_provider_candidate(plan, rustc_final_run)
     })?;
     if binding_publication.is_some() {
         rust_capability(BootstrapEffect::VerifyOutput, || {
@@ -1103,7 +984,45 @@ fn materialize_rust_source_provider_internal(
         cleanup_failed_output(&materialized.output_path);
         return Err(err);
     }
-    if verbose {
+    Ok(materialized)
+}
+
+fn materialize_rust_source_provider_internal(
+    request: RustSourceProviderMaterializationRequest<'_>,
+) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
+    let (plan, route) = prepare_materialization_plan_and_route(request)?;
+    let boundary = prepare_first_stage_boundary(&plan, &route)?;
+    let first_stage_script_digest =
+        rust_capability(BootstrapEffect::WriteOutput, || write_first_stage_boundary(&boundary))?;
+    let first_stage_sources = acquire_first_stage_sources(&boundary, request.verbose)?;
+    rust_capability(BootstrapEffect::WriteOutput, || {
+        write_first_stage_sources_manifest(&boundary, &first_stage_sources)
+    })?;
+    let first_stage_build = run_first_stage_build(&boundary, &first_stage_script_digest, request.verbose)?;
+    rust_capability(BootstrapEffect::WriteOutput, || write_first_stage_build_manifest(&boundary, &first_stage_build))?;
+    let first_stage_candidate = rust_capability(BootstrapEffect::WriteOutput, || {
+        assemble_first_stage_provider_candidate(&boundary, &route, &first_stage_sources, &first_stage_build)
+    })?;
+    let first_stage_candidate_smoke = smoke_first_stage_provider_candidate(&boundary, &first_stage_candidate)?;
+    rust_capability(BootstrapEffect::WriteOutput, || {
+        write_first_stage_provider_candidate_manifest(&boundary, &first_stage_candidate)
+    })?;
+    let first_stage_bootstrap_candidate = bootstrap_candidate_from_stage(&first_stage_candidate);
+    let rustc_stage1_runs =
+        run_rustc_stage1_provider_candidate_chain(&plan, &route, &first_stage_bootstrap_candidate, request.verbose)?;
+    let rustc_final_bootstrap_candidate = bootstrap_candidate_from_stage(
+        &rustc_stage1_runs
+            .last()
+            .ok_or_else(|| RustSourceProviderError::Validate("rustc stage1 chain produced no candidates".to_string()))?
+            .candidate,
+    );
+    let rustc_final_run =
+        run_rustc_final_provider_candidate(&plan, &route, &rustc_final_bootstrap_candidate, request.verbose)?;
+    rust_capability(BootstrapEffect::WriteOutput, || {
+        persist_stage_construction_evidence(&boundary, &first_stage_candidate, &rustc_stage1_runs, &rustc_final_run)
+    })?;
+    let materialized = publish_and_verify_final_candidate(&plan, &rustc_final_run, request.full_source_binding)?;
+    if request.verbose {
         emit_rust_source_materialization_progress(RustSourceMaterializationProgress {
             plan: &plan,
             boundary: &boundary,
@@ -1128,9 +1047,9 @@ struct RustStageConstructionEvidenceSource<'a> {
 
 fn persist_stage_construction_evidence(
     first_boundary: &RustSourceProviderFirstStageBoundary,
-    first_candidate: &RustSourceProviderFirstStageProviderCandidate,
-    rustc_stage1_runs: &[RustSourceProviderRustcStage1ProviderCandidateRun],
-    rustc_final_run: &RustSourceProviderRustcFinalProviderCandidateRun,
+    first_candidate: &RustSourceProviderStageCandidate,
+    rustc_stage1_runs: &[RustSourceProviderRustcStageCandidateRun],
+    rustc_final_run: &RustSourceProviderRustcStageCandidateRun,
 ) -> Result<(), RustSourceProviderError> {
     let stage_count = rustc_stage1_runs.len().saturating_add(2);
     let stage_count_max = RUSTC_STAGE1_CHAIN_MAX_STAGES.saturating_add(2);
@@ -1221,7 +1140,14 @@ fn copy_stage_construction_evidence_file(
     })?;
     let destination_digest_blake3 = file_digest_blake3(destination)?;
     if destination_digest_blake3 != source_digest_blake3 {
-        let _ = fs::remove_file(destination);
+        if let Err(remove_error) = fs::remove_file(destination) {
+            return Err(RustSourceProviderError::Digest(format!(
+                "stage construction evidence {} expected {}, got {} (cleanup failed: {remove_error})",
+                destination.display(),
+                source_digest_blake3,
+                destination_digest_blake3
+            )));
+        }
         return Err(RustSourceProviderError::Digest(format!(
             "stage construction evidence {} expected {}, got {}",
             destination.display(),
@@ -1262,7 +1188,7 @@ fn verify_materialized_full_source_binding(
 
 fn promote_rustc_final_provider_candidate(
     materialization: &RustSourceProviderMaterializationPlan,
-    run: &RustSourceProviderRustcFinalProviderCandidateRun,
+    run: &RustSourceProviderRustcStageCandidateRun,
 ) -> Result<RustSourceProviderMaterialization, RustSourceProviderError> {
     if run.candidate.stage_id != run.boundary.stage_id {
         return Err(RustSourceProviderError::Validate(format!(
@@ -1337,10 +1263,10 @@ fn promote_rustc_final_provider_candidate(
 struct RustSourceMaterializationProgress<'a> {
     plan: &'a RustSourceProviderMaterializationPlan,
     boundary: &'a RustSourceProviderFirstStageBoundary,
-    first_stage_candidate: &'a RustSourceProviderFirstStageProviderCandidate,
+    first_stage_candidate: &'a RustSourceProviderStageCandidate,
     first_stage_candidate_smoke: &'a RustSourceProviderSmokeEvidence,
-    rustc_stage1_runs: &'a [RustSourceProviderRustcStage1ProviderCandidateRun],
-    rustc_final_run: &'a RustSourceProviderRustcFinalProviderCandidateRun,
+    rustc_stage1_runs: &'a [RustSourceProviderRustcStageCandidateRun],
+    rustc_final_run: &'a RustSourceProviderRustcStageCandidateRun,
 }
 
 fn emit_rust_source_materialization_progress(progress: RustSourceMaterializationProgress<'_>) {
@@ -1360,7 +1286,7 @@ fn emit_rust_source_materialization_progress(progress: RustSourceMaterialization
 
 fn emit_first_stage_progress(
     boundary: &RustSourceProviderFirstStageBoundary,
-    candidate: &RustSourceProviderFirstStageProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
     smoke: &RustSourceProviderSmokeEvidence,
 ) {
     eprintln!("  first_stage_id: {}", boundary.stage_id);
@@ -1374,7 +1300,7 @@ fn emit_first_stage_progress(
     eprintln!("  first_stage_provider_candidate_smoke: {}", smoke.summary_path.display());
 }
 
-fn emit_rustc_stage1_progress(run: &RustSourceProviderRustcStage1ProviderCandidateRun) {
+fn emit_rustc_stage1_progress(run: &RustSourceProviderRustcStageCandidateRun) {
     eprintln!("  rustc_stage1_id: {}", run.boundary.stage_id);
     eprintln!("  rustc_stage1_plan: {}", run.boundary.plan_path.display());
     eprintln!("  rustc_stage1_sources: {}", run.boundary.sources_manifest_path.display());
@@ -1388,7 +1314,7 @@ fn emit_rustc_stage1_progress(run: &RustSourceProviderRustcStage1ProviderCandida
     eprintln!("  rustc_stage1_provider_candidate_smoke: {}", run.smoke.summary_path.display());
 }
 
-fn emit_rustc_final_progress(run: &RustSourceProviderRustcFinalProviderCandidateRun) {
+fn emit_rustc_final_progress(run: &RustSourceProviderRustcStageCandidateRun) {
     eprintln!("  rustc_final_id: {}", run.boundary.stage_id);
     eprintln!("  rustc_final_plan: {}", run.boundary.plan_path.display());
     eprintln!("  rustc_final_sources: {}", run.boundary.sources_manifest_path.display());
@@ -1479,6 +1405,7 @@ pub(crate) fn smoke_rust_source_provider(
     })?;
     Ok(RustSourceProviderSmoke {
         provider_path: plan.provider_dir,
+        #[cfg(test)]
         scratch_dir: plan.scratch_dir,
         rustc_path: plan.rustc_path,
         source_path: plan.source_path,
@@ -1879,19 +1806,8 @@ fn prepare_rustc_stage1_boundary(
     })
 }
 
-fn bootstrap_candidate_from_first_stage(
-    candidate: &RustSourceProviderFirstStageProviderCandidate,
-) -> RustSourceProviderBootstrapProviderCandidate {
-    RustSourceProviderBootstrapProviderCandidate {
-        stage_id: candidate.stage_id.clone(),
-        candidate_dir: candidate.candidate_dir.clone(),
-        metadata_digest_blake3: candidate.metadata_digest_blake3.clone(),
-        policy_digest_blake3: candidate.policy_digest_blake3.clone(),
-    }
-}
-
-fn bootstrap_candidate_from_rustc_stage1(
-    candidate: &RustSourceProviderRustcStage1ProviderCandidate,
+fn bootstrap_candidate_from_stage(
+    candidate: &RustSourceProviderStageCandidate,
 ) -> RustSourceProviderBootstrapProviderCandidate {
     RustSourceProviderBootstrapProviderCandidate {
         stage_id: candidate.stage_id.clone(),
@@ -1952,7 +1868,7 @@ fn run_rustc_stage1_provider_candidate_chain(
     route: &LoadedRustSourceProviderRoute,
     bootstrap_candidate: &RustSourceProviderBootstrapProviderCandidate,
     verbose: bool,
-) -> Result<Vec<RustSourceProviderRustcStage1ProviderCandidateRun>, RustSourceProviderError> {
+) -> Result<Vec<RustSourceProviderRustcStageCandidateRun>, RustSourceProviderError> {
     debug_assert!(!bootstrap_candidate.stage_id.is_empty());
     let mut current_bootstrap = bootstrap_candidate.clone();
     let mut scratch_layout = RustcStage1ScratchLayout::TopLevel;
@@ -1963,7 +1879,7 @@ fn run_rustc_stage1_provider_candidate_chain(
         }
         let run =
             run_rustc_stage1_provider_candidate(materialization, route, &current_bootstrap, scratch_layout, verbose)?;
-        current_bootstrap = bootstrap_candidate_from_rustc_stage1(&run.candidate);
+        current_bootstrap = bootstrap_candidate_from_stage(&run.candidate);
         scratch_layout = RustcStage1ScratchLayout::Scoped;
         runs.push(run);
     }
@@ -1988,7 +1904,7 @@ fn run_rustc_stage1_provider_candidate(
     bootstrap_candidate: &RustSourceProviderBootstrapProviderCandidate,
     scratch_layout: RustcStage1ScratchLayout,
     verbose: bool,
-) -> Result<RustSourceProviderRustcStage1ProviderCandidateRun, RustSourceProviderError> {
+) -> Result<RustSourceProviderRustcStageCandidateRun, RustSourceProviderError> {
     let boundary = prepare_rustc_stage1_boundary(materialization, route, bootstrap_candidate, scratch_layout)?;
     let script_digest = rust_capability(BootstrapEffect::WriteOutput, || write_rustc_stage1_boundary(&boundary))?;
     let sources = acquire_rustc_stage1_sources(&boundary, verbose)?;
@@ -2002,7 +1918,7 @@ fn run_rustc_stage1_provider_candidate(
     rust_capability(BootstrapEffect::WriteOutput, || {
         write_rustc_stage1_provider_candidate_manifest(&boundary, &candidate)
     })?;
-    Ok(RustSourceProviderRustcStage1ProviderCandidateRun {
+    Ok(RustSourceProviderRustcStageCandidateRun {
         boundary,
         candidate,
         smoke,
@@ -2085,7 +2001,7 @@ fn run_rustc_final_provider_candidate(
     route: &LoadedRustSourceProviderRoute,
     bootstrap_candidate: &RustSourceProviderBootstrapProviderCandidate,
     verbose: bool,
-) -> Result<RustSourceProviderRustcFinalProviderCandidateRun, RustSourceProviderError> {
+) -> Result<RustSourceProviderRustcStageCandidateRun, RustSourceProviderError> {
     let boundary = prepare_rustc_final_boundary(materialization, route, bootstrap_candidate)?;
     let script_digest = rust_capability(BootstrapEffect::WriteOutput, || write_rustc_final_boundary(&boundary))?;
     let sources = acquire_rustc_final_sources(&boundary, verbose)?;
@@ -2099,7 +2015,7 @@ fn run_rustc_final_provider_candidate(
     rust_capability(BootstrapEffect::WriteOutput, || {
         write_rustc_final_provider_candidate_manifest(&boundary, &candidate, false)
     })?;
-    Ok(RustSourceProviderRustcFinalProviderCandidateRun {
+    Ok(RustSourceProviderRustcStageCandidateRun {
         boundary,
         candidate,
         smoke,
@@ -2230,9 +2146,9 @@ fn should_retry_smoke_process_output(output: &Output, attempt: u32) -> bool {
     if attempt >= GENERATED_SCRIPT_LAUNCH_MAX_ATTEMPTS {
         return false;
     }
-    let shell_rejected_exec = output.status.code() == Some(SHELL_COMMAND_NOT_EXECUTABLE_EXIT_CODE);
-    let text_file_busy = String::from_utf8_lossy(&output.stderr).contains(TEXT_FILE_BUSY_MESSAGE);
-    shell_rejected_exec && text_file_busy
+    let is_shell_exec_rejected = output.status.code() == Some(SHELL_COMMAND_NOT_EXECUTABLE_EXIT_CODE);
+    let is_text_file_busy = String::from_utf8_lossy(&output.stderr).contains(TEXT_FILE_BUSY_MESSAGE);
+    is_shell_exec_rejected && is_text_file_busy
 }
 
 fn run_smoke_rustc_with_bounded_launch_retry(rustc_path: &Path, rustc_args: &[OsString]) -> std::io::Result<Output> {
@@ -2253,7 +2169,9 @@ fn run_smoke_rustc_with_bounded_launch_retry(rustc_path: &Path, rustc_args: &[Os
             Err(error) => return Err(error),
         }
     }
-    unreachable!("the final bounded smoke launch attempt must return an output or error")
+    Err(std::io::Error::other(
+        "bounded smoke launch attempts exhausted without returning an output or error",
+    ))
 }
 
 fn generated_script_command(script_path: &Path, interpreter: Option<&Path>) -> Command {
@@ -2527,7 +2445,7 @@ fn assemble_rustc_stage1_provider_candidate(
     route: &LoadedRustSourceProviderRoute,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
     build: &RustSourceProviderRustcStage1Build,
-) -> Result<RustSourceProviderRustcStage1ProviderCandidate, RustSourceProviderError> {
+) -> Result<RustSourceProviderStageCandidate, RustSourceProviderError> {
     validate_rustc_stage1_candidate_request(boundary, sources, build)?;
     debug_assert_eq!(sources.len(), boundary.sources.len());
     debug_assert_ne!(boundary.provider_candidate_dir, boundary.output_dir);
@@ -2564,7 +2482,7 @@ fn assemble_rustc_stage1_provider_candidate(
     let metadata_path = boundary.provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH);
     write_json_pretty(&metadata_path, &metadata, "rustc stage1 provider metadata")?;
     let validation = validate_materialized_rust_source_provider(&boundary.provider_candidate_dir)?;
-    Ok(RustSourceProviderRustcStage1ProviderCandidate {
+    Ok(RustSourceProviderStageCandidate {
         stage_id: boundary.stage_id.clone(),
         candidate_dir: boundary.provider_candidate_dir.clone(),
         metadata_path,
@@ -2578,7 +2496,7 @@ fn assemble_rustc_stage1_provider_candidate(
 
 fn smoke_rustc_stage1_provider_candidate(
     boundary: &RustSourceProviderRustcStage1Boundary,
-    candidate: &RustSourceProviderRustcStage1ProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
 ) -> Result<RustSourceProviderSmokeEvidence, RustSourceProviderError> {
     let validation = validate_materialized_rust_source_provider(&candidate.candidate_dir)?;
     let smoke = smoke_rust_source_provider(&candidate.candidate_dir, &boundary.provider_candidate_smoke_work_dir)?;
@@ -2612,7 +2530,7 @@ fn assemble_rustc_final_provider_candidate(
     route: &LoadedRustSourceProviderRoute,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
     build: &RustSourceProviderRustcFinalBuild,
-) -> Result<RustSourceProviderRustcFinalProviderCandidate, RustSourceProviderError> {
+) -> Result<RustSourceProviderStageCandidate, RustSourceProviderError> {
     validate_rustc_final_candidate_request(boundary, sources, build)?;
     debug_assert_eq!(sources.len(), boundary.sources.len());
     debug_assert_ne!(boundary.provider_candidate_dir, boundary.output_dir);
@@ -2649,7 +2567,7 @@ fn assemble_rustc_final_provider_candidate(
     let metadata_path = boundary.provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH);
     write_json_pretty(&metadata_path, &metadata, "rustc final provider metadata")?;
     let validation = validate_materialized_rust_source_provider(&boundary.provider_candidate_dir)?;
-    Ok(RustSourceProviderRustcFinalProviderCandidate {
+    Ok(RustSourceProviderStageCandidate {
         stage_id: boundary.stage_id.clone(),
         candidate_dir: boundary.provider_candidate_dir.clone(),
         metadata_path,
@@ -2663,7 +2581,7 @@ fn assemble_rustc_final_provider_candidate(
 
 fn smoke_rustc_final_provider_candidate(
     boundary: &RustSourceProviderRustcFinalBoundary,
-    candidate: &RustSourceProviderRustcFinalProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
 ) -> Result<RustSourceProviderSmokeEvidence, RustSourceProviderError> {
     let validation = validate_materialized_rust_source_provider(&candidate.candidate_dir)?;
     let smoke = smoke_rust_source_provider(&candidate.candidate_dir, &boundary.provider_candidate_smoke_work_dir)?;
@@ -2789,7 +2707,7 @@ fn assemble_first_stage_provider_candidate(
     route: &LoadedRustSourceProviderRoute,
     sources: &[RustSourceProviderFirstStageSourceAcquisition],
     build: &RustSourceProviderFirstStageBuild,
-) -> Result<RustSourceProviderFirstStageProviderCandidate, RustSourceProviderError> {
+) -> Result<RustSourceProviderStageCandidate, RustSourceProviderError> {
     validate_first_stage_candidate_request(boundary, sources, build)?;
     debug_assert_eq!(sources.len(), boundary.sources.len());
     debug_assert_ne!(boundary.provider_candidate_dir, boundary.output_dir);
@@ -2817,7 +2735,7 @@ fn assemble_first_stage_provider_candidate(
     let metadata_path = boundary.provider_candidate_dir.join(RUST_SOURCE_PROVIDER_METADATA_PATH);
     write_json_pretty(&metadata_path, &metadata, "first-stage provider metadata")?;
     let validation = validate_materialized_rust_source_provider(&boundary.provider_candidate_dir)?;
-    Ok(RustSourceProviderFirstStageProviderCandidate {
+    Ok(RustSourceProviderStageCandidate {
         stage_id: boundary.stage_id.clone(),
         candidate_dir: boundary.provider_candidate_dir.clone(),
         metadata_path,
@@ -2831,7 +2749,7 @@ fn assemble_first_stage_provider_candidate(
 
 fn smoke_first_stage_provider_candidate(
     boundary: &RustSourceProviderFirstStageBoundary,
-    candidate: &RustSourceProviderFirstStageProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
 ) -> Result<RustSourceProviderSmokeEvidence, RustSourceProviderError> {
     let validation = validate_materialized_rust_source_provider(&candidate.candidate_dir)?;
     let smoke = smoke_rust_source_provider(&candidate.candidate_dir, &boundary.provider_candidate_smoke_work_dir)?;

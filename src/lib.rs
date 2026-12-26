@@ -219,19 +219,6 @@ mod rust_plan;
 mod rust_plan_execution;
 // Source-provider receipts retain full stage payloads and detailed fail-closed errors across the
 // shell boundary.
-// HARDENING-BACKLOG 2026-11-25: pre-existing tigerstyle findings from binary-root
-// consolidation; scheduled for standalone hardening pass.
-// consolidation; scheduled for standalone hardening pass.
-#[allow(
-    dead_code,
-    tigerstyle::bool_naming,
-    tigerstyle::function_length,
-    tigerstyle::ignored_result,
-    tigerstyle::no_panic,
-    tigerstyle::no_unwrap,
-    tigerstyle::platform_dependent_cast,
-    tigerstyle::too_many_parameters
-)]
 mod rust_source_provider;
 mod rust_source_provider_scratch;
 #[cfg(test)]

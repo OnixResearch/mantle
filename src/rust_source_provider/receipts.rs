@@ -96,7 +96,7 @@ pub(super) fn rustc_stage1_provider_receipt(
         target_triple: route.plan.target_triple.clone(),
         source_ids: sources.iter().map(|source| source.id.clone()).collect(),
         output_artifacts: artifacts.to_vec(),
-        build_steps: rustc_stage1_provider_receipt_steps(boundary, build, &patch_plan),
+        build_steps: rustc_stage1_provider_receipt_steps(boundary, build, &patch_plan)?,
     })
 }
 
@@ -104,7 +104,7 @@ pub(super) fn rustc_stage1_provider_receipt_steps(
     boundary: &RustSourceProviderRustcStage1Boundary,
     build: &RustSourceProviderRustcStage1Build,
     patch_plan: &RustBootstrapPatchPlan,
-) -> Vec<RustProviderReceiptStep> {
+) -> Result<Vec<RustProviderReceiptStep>, RustSourceProviderError> {
     debug_assert!(!boundary.stage_id.is_empty());
     debug_assert_eq!(build.stage_id, boundary.stage_id);
     debug_assert!(!patch_plan.operations.is_empty());
@@ -147,9 +147,9 @@ pub(super) fn rustc_stage1_provider_receipt_steps(
         &build.script_digest_blake3,
         build.parallel_job_count,
         boundary.full_source_context.as_ref(),
-    ));
+    )?);
     steps.push(rust_bootstrap_patch_plan_receipt_step(patch_plan));
-    steps
+    Ok(steps)
 }
 
 #[derive(Clone, Copy)]
@@ -223,7 +223,7 @@ pub(super) fn rustc_stage1_provider_artifacts(input: RustProviderArtifactsInput<
 
 pub(super) fn write_rustc_stage1_provider_candidate_manifest(
     boundary: &RustSourceProviderRustcStage1Boundary,
-    candidate: &RustSourceProviderRustcStage1ProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
 ) -> Result<(), RustSourceProviderError> {
     let manifest = serde_json::json!({
         "schema": RUSTC_STAGE1_PROVIDER_CANDIDATE_SCHEMA,
@@ -311,7 +311,7 @@ pub(super) fn rustc_final_provider_receipt(
         target_triple: route.plan.target_triple.clone(),
         source_ids: sources.iter().map(|source| source.id.clone()).collect(),
         output_artifacts: artifacts.to_vec(),
-        build_steps: rustc_final_provider_receipt_steps(boundary, build, &patch_plan),
+        build_steps: rustc_final_provider_receipt_steps(boundary, build, &patch_plan)?,
     })
 }
 
@@ -319,7 +319,7 @@ pub(super) fn rustc_final_provider_receipt_steps(
     boundary: &RustSourceProviderRustcFinalBoundary,
     build: &RustSourceProviderRustcFinalBuild,
     patch_plan: &RustBootstrapPatchPlan,
-) -> Vec<RustProviderReceiptStep> {
+) -> Result<Vec<RustProviderReceiptStep>, RustSourceProviderError> {
     debug_assert!(!boundary.stage_id.is_empty());
     debug_assert_eq!(build.stage_id, boundary.stage_id);
     debug_assert!(!patch_plan.operations.is_empty());
@@ -363,9 +363,9 @@ pub(super) fn rustc_final_provider_receipt_steps(
         &build.script_digest_blake3,
         build.parallel_job_count,
         boundary.full_source_context.as_ref(),
-    ));
+    )?);
     steps.push(rust_bootstrap_patch_plan_receipt_step(patch_plan));
-    steps
+    Ok(steps)
 }
 
 pub(super) fn rustc_final_provider_metadata(input: RustProviderMetadataInput<'_>) -> RustSourceProviderMetadata {
@@ -425,7 +425,7 @@ pub(super) fn rustc_final_provider_artifacts(input: RustProviderArtifactsInput<'
 
 pub(super) fn write_rustc_final_provider_candidate_manifest(
     boundary: &RustSourceProviderRustcFinalBoundary,
-    candidate: &RustSourceProviderRustcFinalProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
     final_output_written: bool,
 ) -> Result<(), RustSourceProviderError> {
     debug_assert_eq!(boundary.stage_id, candidate.stage_id);
@@ -537,7 +537,7 @@ pub(super) fn first_stage_provider_receipt(
         target_triple: route.plan.target_triple.clone(),
         source_ids: sources.iter().map(|source| source.id.clone()).collect(),
         output_artifacts: artifacts.to_vec(),
-        build_steps: first_stage_provider_receipt_steps(boundary, build, &patch_plan),
+        build_steps: first_stage_provider_receipt_steps(boundary, build, &patch_plan)?,
     })
 }
 
@@ -545,7 +545,7 @@ pub(super) fn first_stage_provider_receipt_steps(
     boundary: &RustSourceProviderFirstStageBoundary,
     build: &RustSourceProviderFirstStageBuild,
     patch_plan: &RustBootstrapPatchPlan,
-) -> Vec<RustProviderReceiptStep> {
+) -> Result<Vec<RustProviderReceiptStep>, RustSourceProviderError> {
     debug_assert!(!boundary.stage_id.is_empty());
     debug_assert_eq!(build.stage_id, boundary.stage_id);
     debug_assert!(!patch_plan.operations.is_empty());
@@ -611,9 +611,9 @@ pub(super) fn first_stage_provider_receipt_steps(
         &build.script_digest_blake3,
         build.parallel_job_count,
         boundary.full_source_context.as_ref(),
-    ));
+    )?);
     steps.push(rust_bootstrap_patch_plan_receipt_step(patch_plan));
-    steps
+    Ok(steps)
 }
 
 pub(super) fn stage_construction_identity_receipt_step(
@@ -621,7 +621,7 @@ pub(super) fn stage_construction_identity_receipt_step(
     script_digest_blake3: &str,
     parallel_job_count: u32,
     full_source_context: Option<&FullSourceRustExecutionContext>,
-) -> RustProviderReceiptStep {
+) -> Result<RustProviderReceiptStep, RustSourceProviderError> {
     assert_eq!(plan_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
     assert_eq!(script_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
     assert!(parallel_job_count > 0);
@@ -638,7 +638,9 @@ pub(super) fn stage_construction_identity_receipt_step(
             .support_inputs
             .iter()
             .find(|input| input.id == "linux-headers")
-            .expect("validated full-source context must bind Linux headers");
+            .ok_or_else(|| {
+                RustSourceProviderError::Validate("validated full-source context must bind Linux headers".to_string())
+            })?;
         assert_eq!(linux_headers.content_digest_blake3.len(), BLAKE3_DIGEST_HEX_LEN);
         arguments.extend([
             format!("native-provider-id={}", context.admission.provider_id),
@@ -650,11 +652,11 @@ pub(super) fn stage_construction_identity_receipt_step(
             format!("linux-headers-blake3={}", linux_headers.content_digest_blake3),
         ]);
     }
-    RustProviderReceiptStep {
+    Ok(RustProviderReceiptStep {
         name: "record-stage-construction-identity".to_string(),
         program: "mantle-provider-digest".to_string(),
         arguments,
-    }
+    })
 }
 
 pub(super) fn rust_bootstrap_patch_plan_receipt_step(patch_plan: &RustBootstrapPatchPlan) -> RustProviderReceiptStep {
@@ -726,7 +728,7 @@ pub(super) fn provider_rustlib_relative_path(triple: &str) -> String {
 
 pub(super) fn write_first_stage_provider_candidate_manifest(
     boundary: &RustSourceProviderFirstStageBoundary,
-    candidate: &RustSourceProviderFirstStageProviderCandidate,
+    candidate: &RustSourceProviderStageCandidate,
 ) -> Result<(), RustSourceProviderError> {
     let manifest = serde_json::json!({
         "schema": FIRST_STAGE_PROVIDER_CANDIDATE_SCHEMA,
