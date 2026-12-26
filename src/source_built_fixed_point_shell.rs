@@ -1684,14 +1684,13 @@ fn plan_dev_resume(
     let bundles = read_stage_bundles(&bundles_root)?;
     let stage_ids: Vec<String> = prepared.plan.stages.iter().map(|stage| stage.stage_id.clone()).collect();
     let policies = DevCachePolicies::from_plan(&prepared.plan);
-    let plan = plan_stage_resume(
-        &prepared.plan.plan_digest_blake3,
-        &prepared.plan.source_authority_digest_blake3,
-        &stage_ids,
-        &prepared.plan.policies.expected_native_provider_digest_blake3,
-        &policies,
-        &bundles,
-    );
+    let context = crate::source_built_fixed_point_resume::StageResumeContext {
+        plan_digest_blake3: &prepared.plan.plan_digest_blake3,
+        source_authority_digest_blake3: &prepared.plan.source_authority_digest_blake3,
+        expected_producer_identity_digest_blake3: &prepared.plan.policies.expected_native_provider_digest_blake3,
+        policies: &policies,
+    };
+    let plan = plan_stage_resume(&context, &stage_ids, &bundles);
     debug_assert!(plan.restored_stages.len() + plan.executed_stages.len() == stage_ids.len());
     debug_assert!(!prepared.plan.source_authority_digest_blake3.is_empty());
     Ok(plan)
@@ -2198,13 +2197,17 @@ fn construct_full_source_providers(
         None => run_native_build(options, prepared, NATIVE_PROVIDER_ID, NATIVE_PROVIDER_NCL)?,
     };
     let native_admission_report_path = prepared.staging_dir.join(NATIVE_ADMISSION_REPORT_FILE);
+    let expected_source_closure_manifest_blake3 =
+        crate::source_bundle::read_source_bundle(&prepared.native_source_manifest)?.manifest_blake3;
     let native_admission = crate::full_source_provider::cmd_admit_full_source_provider(
-        &native_provider.output.path,
-        options.expected_native_provider_blake3,
-        &prepared.native_source_manifest,
-        &crate::source_bundle::read_source_bundle(&prepared.native_source_manifest)?.manifest_blake3,
-        &native_admission_report_path,
-        false,
+        crate::full_source_provider::FullSourceProviderAdmissionRequest {
+            provider_dir: &native_provider.output.path,
+            expected_output_digest_blake3: options.expected_native_provider_blake3,
+            source_closure_path: &prepared.native_source_manifest,
+            expected_source_closure_manifest_blake3: &expected_source_closure_manifest_blake3,
+            report_path: &native_admission_report_path,
+            is_json: false,
+        },
     )?;
     if native_admission.status != "admitted" {
         return Err(proof_error(format!(

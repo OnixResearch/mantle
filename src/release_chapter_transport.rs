@@ -262,7 +262,7 @@ fn write_chapter_archive(
     file.sync_all()
         .map_err(|error| transport_error(format!("syncing chapter transport archive: {error}")))?;
     debug_assert!(archive_path.is_file());
-    debug_assert_eq!(index.chapter_count, u32::try_from(index.chapters.len()).unwrap_or(u32::MAX));
+    debug_assert_eq!(usize::try_from(index.chapter_count), Ok(index.chapters.len()));
     Ok(())
 }
 
@@ -512,15 +512,15 @@ fn observe_one_chapter<R: Read + Seek>(
         } else {
             let member = member_from_entry(&mut entry, path)?;
             drain_entry(&mut entry, member.size_bytes)?;
+            let observed_limit = usize::try_from(CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT)
+                .map_err(|_| transport_error("chapter member bound overflowed usize"))?;
+            if observed.len() >= observed_limit {
+                return Err(transport_error("chapter observed member count exceeds the transport limit"));
+            }
             observed.push(member);
         }
         entry_index =
             entry_index.checked_add(1).ok_or_else(|| transport_error("chapter entry count overflowed u32"))?;
-        let original_count = u32::try_from(observed.len())
-            .map_err(|_| transport_error("chapter observed member count overflowed u32"))?;
-        if original_count > CHAPTER_TRANSPORT_MAX_MEMBERS_COUNT {
-            return Err(transport_error("chapter observed member count exceeds the transport limit"));
-        }
     }
     if ordinal == 0 && entry_index <= CHAPTER_TRANSPORT_MANIFEST_ENTRY_INDEX {
         return Err(transport_error("chapter zero does not contain reserved index and manifest entries"));

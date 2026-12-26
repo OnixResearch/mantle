@@ -160,12 +160,14 @@ impl InMemoryDrvCache {
     }
 }
 
+type DirenvCacheMap = HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>;
+
 struct DaemonState {
     midx: Mutex<Option<(PathBuf, Arc<MidxIndex>)>>,
     nix_daemon: Mutex<Option<NixDaemonClient>>,
     immutable_nar_cache: Mutex<HashMap<PathBuf, CachedNarDigest>>,
     cas_sessions: Mutex<HashMap<CasSessionKey, Arc<RankedCasSession>>>,
-    direnv_cache: Mutex<HashMap<(PathBuf, PathBuf, String), (u64, i64, String)>>,
+    direnv_cache: Mutex<DirenvCacheMap>,
     eval_cache: Mutex<crate::nix_accel_cmd::InMemoryEvalCache>,
     nickel_eval_cache: Arc<Mutex<crunch_eval::IncrementalEvalCache>>,
     nickel_projection_cache: Arc<Mutex<crate::nickel_fast_eval::ProjectionMemoryCache>>,
@@ -199,9 +201,7 @@ impl DaemonState {
             nickel_eval_cache: Arc::new(Mutex::new(crunch_eval::IncrementalEvalCache::with_disk_dir(
                 default_eval_disk_dir,
             ))),
-            nickel_projection_cache: Arc::new(Mutex::new(
-                crate::nickel_fast_eval::ProjectionMemoryCache::new(),
-            )),
+            nickel_projection_cache: Arc::new(Mutex::new(crate::nickel_fast_eval::ProjectionMemoryCache::new())),
             nickel_stdlib_dir: Mutex::new(nickel_stdlib_init),
             drv_cache: Mutex::new(InMemoryDrvCache::new()),
             watch_dag: crate::build_singularity_cmd::WatchDagEngine::new(),
@@ -394,7 +394,7 @@ pub(crate) fn run_fast_daemon_with_options(
         let sub_state = Arc::clone(&state);
         let peers_path =
             peers.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/etc/kiln/mantle-cas-peers.json"));
-        let host_name = host.map(str::to_string).unwrap_or_else(|| hostname_best_effort());
+        let host_name = host.map(str::to_string).unwrap_or_else(hostname_best_effort);
         let _ = std::thread::Builder::new().name("mantle-substituter".to_string()).spawn(move || {
             let _ = serve_loopback_nix_substituter(port, peers_path, host_name, sub_state);
         });
@@ -497,7 +497,7 @@ fn render_substituter_narinfo(
 ) -> String {
     if let Some(raw) = narinfo_raw {
         let mut out = String::with_capacity(raw.len() + 128);
-        let mut inserted_url = false;
+        let mut has_inserted_url = false;
         let mut has_sig = false;
         for line in raw.lines() {
             let trimmed = line.trim_end_matches('\r');
@@ -516,12 +516,12 @@ fn render_substituter_narinfo(
             }
             out.push_str(trimmed);
             out.push('\n');
-            if !inserted_url && trimmed.starts_with("StorePath:") {
+            if !has_inserted_url && trimmed.starts_with("StorePath:") {
                 out.push_str(&format!("URL: nar/{obj_id}.nar\nCompression: none\n"));
-                inserted_url = true;
+                has_inserted_url = true;
             }
         }
-        if !inserted_url {
+        if !has_inserted_url {
             out.push_str(&format!("URL: nar/{obj_id}.nar\nCompression: none\n"));
         }
         if !has_sig && let Some(sig) = sig_line {
@@ -697,8 +697,8 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 if !matches.is_empty() {
                     let mut out = String::new();
                     for m in &matches {
-                        let badge = m.store_path.as_deref().is_some_and(|sp| Path::new(sp).exists());
-                        let tag = if badge { "[local]" } else { "[index]" };
+                        let is_local = m.store_path.as_deref().is_some_and(|sp| Path::new(sp).exists());
+                        let tag = if is_local { "[local]" } else { "[index]" };
                         out.push_str(&format!("{tag}  {}  bin:{}  mantle try {}\n", m.attr, m.binary, m.attr));
                     }
                     return ok_text(out);
@@ -748,36 +748,36 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
         }
         // 4. `compat nix flake metadata [--json] [dir]`
         ["compat", "nix", "flake", "metadata", rest @ ..] => {
-            let mut json = false;
+            let mut is_json = false;
             let mut target: Option<&str> = None;
             for a in rest {
                 match *a {
-                    "--json" => json = true,
+                    "--json" => is_json = true,
                     "--no-write-lock-file" | "--offline" => {}
                     s if !s.starts_with('-') => target = Some(s),
                     _ => return Response::Fallback,
                 }
             }
             let dir = resolve_path(&req.cwd, target.unwrap_or("."));
-            match compat_shims::render_nix_flake_metadata(&dir, json) {
+            match compat_shims::render_nix_flake_metadata(&dir, is_json) {
                 Ok(out) => ok_text(out),
                 Err(err) => err_text(err.to_string()),
             }
         }
         // 5. `compat nix flake show [--json] [dir]`
         ["compat", "nix", "flake", "show", rest @ ..] => {
-            let mut json = false;
+            let mut is_json = false;
             let mut target: Option<&str> = None;
             for a in rest {
                 match *a {
-                    "--json" => json = true,
+                    "--json" => is_json = true,
                     "--no-write-lock-file" | "--offline" => {}
                     s if !s.starts_with('-') => target = Some(s),
                     _ => return Response::Fallback,
                 }
             }
             let dir = resolve_path(&req.cwd, target.unwrap_or("."));
-            match compat_shims::render_nix_flake_show(&dir, json) {
+            match compat_shims::render_nix_flake_show(&dir, is_json) {
                 Ok(out) => ok_text(out),
                 Err(_) => Response::Fallback,
             }
@@ -833,8 +833,8 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut parent: BTreeMap<String, Option<String>> = BTreeMap::new();
             queue.push_back(root_str.clone());
             parent.insert(root_str.clone(), None);
-            let mut found = root_str == target_str;
-            while !found && let Some(cur) = queue.pop_front() {
+            let mut is_found = root_str == target_str;
+            while !is_found && let Some(cur) = queue.pop_front() {
                 if parent.len() >= 10_000 {
                     break;
                 }
@@ -848,18 +848,22 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                     }
                     parent.insert(next.clone(), Some(cur.clone()));
                     if next == target_str {
-                        found = true;
+                        is_found = true;
                         break;
                     }
                     queue.push_back(next);
                 }
             }
-            if !found {
+            if !is_found {
                 return ok_text(format!("'{root_str}' does not depend on '{target_str}'\n"));
             }
-            let mut chain = Vec::new();
+            let max_chain = parent.len().max(1);
+            let mut chain = Vec::with_capacity(max_chain);
             let mut cursor = Some(target_str);
             while let Some(node) = cursor {
+                if chain.len() >= max_chain {
+                    break;
+                }
                 chain.push(node.clone());
                 cursor = parent.get(&node).cloned().flatten();
             }
@@ -1000,7 +1004,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut host: Option<&str> = None;
             let mut upstream: &str = crate::nix_accel_cmd::DEFAULT_UPSTREAM_NIX_CACHE;
             let mut out: Option<&str> = None;
-            let mut skip_local_store = false;
+            let mut is_skip_local_store = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1025,7 +1029,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--skip-local-store" => {
-                        skip_local_store = true;
+                        is_skip_local_store = true;
                         i += 1;
                     }
                     _ => return Response::Fallback,
@@ -1043,7 +1047,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 &peers_path,
                 host,
                 out_path.as_deref(),
-                skip_local_store,
+                is_skip_local_store,
                 session.as_deref(),
             ) {
                 Ok(summary) => match serde_json::to_string(&summary) {
@@ -1080,7 +1084,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
         ["rust-cache", "rustc-wrap", rest @ ..] => {
             let mut peers: Option<&str> = None;
             let mut host: Option<&str> = None;
-            let mut skip_local_cache = false;
+            let mut is_skip_local_cache = false;
             let mut i = 0usize;
             let mut cmd_start: Option<usize> = None;
             while i < rest.len() {
@@ -1098,7 +1102,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--skip-local-cache" => {
-                        skip_local_cache = true;
+                        is_skip_local_cache = true;
                         i += 1;
                     }
                     _ => {
@@ -1127,7 +1131,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 peers_path.as_deref(),
                 host,
                 session.as_deref(),
-                skip_local_cache,
+                is_skip_local_cache,
             ) {
                 Ok(res) => Response::Handled {
                     exit_code: res.exit_code,
@@ -1140,10 +1144,10 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
         // 17. `watch query <root> [--force-full]` (in-memory Linux inotify zero-stat DAG)
         ["watch", "query", rest @ ..] => {
             let mut root: Option<&str> = None;
-            let mut force_full = false;
+            let mut is_force_full = false;
             for a in rest {
                 match *a {
-                    "--force-full" => force_full = true,
+                    "--force-full" => is_force_full = true,
                     s if !s.starts_with('-') && root.is_none() => root = Some(s),
                     _ => return Response::Fallback,
                 }
@@ -1152,7 +1156,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 return Response::Fallback;
             };
             let root_path = resolve_path(&req.cwd, root_raw);
-            match state.watch_dag.query_root(&root_path, force_full) {
+            match state.watch_dag.query_root(&root_path, is_force_full) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
                     Err(err) => err_text(err.to_string()),
@@ -1204,8 +1208,8 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
         ["rust-cache", "materialize", rest @ ..] => {
             let mut src: Option<&str> = None;
             let mut dst: Option<&str> = None;
-            let mut immutable = false;
-            let mut deferred = false;
+            let mut is_immutable = false;
+            let mut is_deferred = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1218,11 +1222,11 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--immutable" => {
-                        immutable = true;
+                        is_immutable = true;
                         i += 1;
                     }
                     "--deferred" => {
-                        deferred = true;
+                        is_deferred = true;
                         i += 1;
                     }
                     _ => return Response::Fallback,
@@ -1233,7 +1237,12 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             };
             let src_path = resolve_path(&req.cwd, src);
             let dst_path = resolve_path(&req.cwd, dst);
-            match crate::build_singularity_cmd::materialize_tree_zero_copy(&src_path, &dst_path, immutable, deferred) {
+            match crate::build_singularity_cmd::materialize_tree_zero_copy(
+                &src_path,
+                &dst_path,
+                is_immutable,
+                is_deferred,
+            ) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
                     Err(err) => err_text(err.to_string()),
@@ -1333,11 +1342,11 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut rustc_bin = "rustc";
             let mut peers: Option<&str> = None;
             let mut host: Option<&str> = None;
-            let mut skip_local_cache = false;
-            let mut abi_cutoff = false;
-            let mut pipelined = false;
-            let mut no_sandbox = false;
-            let mut remote_exec = false;
+            let mut is_skip_local_cache = false;
+            let mut is_abi_cutoff = false;
+            let mut is_pipelined = false;
+            let mut is_no_sandbox = false;
+            let mut is_remote_exec = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1362,23 +1371,23 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--skip-local-cache" => {
-                        skip_local_cache = true;
+                        is_skip_local_cache = true;
                         i += 1;
                     }
                     "--abi-cutoff" => {
-                        abi_cutoff = true;
+                        is_abi_cutoff = true;
                         i += 1;
                     }
                     "--pipelined" => {
-                        pipelined = true;
+                        is_pipelined = true;
                         i += 1;
                     }
                     "--no-sandbox" => {
-                        no_sandbox = true;
+                        is_no_sandbox = true;
                         i += 1;
                     }
                     "--remote-exec" => {
-                        remote_exec = true;
+                        is_remote_exec = true;
                         i += 1;
                     }
                     _ => return Response::Fallback,
@@ -1400,12 +1409,12 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 peers: peers_path.as_deref(),
                 host,
                 existing_session: session.as_deref(),
-                skip_local_cache,
-                abi_cutoff,
-                pipelined,
+                skip_local_cache: is_skip_local_cache,
+                abi_cutoff: is_abi_cutoff,
+                pipelined: is_pipelined,
                 out_dir: &out_path,
-                hermetic_sandbox: !no_sandbox,
-                remote_exec,
+                hermetic_sandbox: !is_no_sandbox,
+                remote_exec: is_remote_exec,
             }) {
                 Ok(summary) => match serde_json::to_string(&summary) {
                     Ok(line) => ok_text(format!("{line}\n")),
@@ -1420,7 +1429,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut workspace: Option<&str> = None;
             let mut out_dir: Option<&str> = None;
             let mut rustc_bin = "rustc";
-            let mut no_sandbox = false;
+            let mut is_no_sandbox = false;
             let mut peers: Option<&str> = None;
             let mut host: Option<&str> = None;
             let mut i = 0;
@@ -1439,7 +1448,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--no-sandbox" => {
-                        no_sandbox = true;
+                        is_no_sandbox = true;
                         i += 1;
                     }
                     "--peers" if i + 1 < rest.len() => {
@@ -1467,7 +1476,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 &ws_path,
                 rustc_bin,
                 &out_path,
-                !no_sandbox,
+                !is_no_sandbox,
                 peers_path.as_deref(),
                 host,
                 session.as_deref(),
@@ -1485,7 +1494,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             let mut workspace: Option<&str> = None;
             let mut peers: Option<&str> = None;
             let mut host: Option<&str> = None;
-            let mut skip_local_cache = false;
+            let mut is_skip_local_cache = false;
             let mut i = 0usize;
             let mut cmd_start: Option<usize> = None;
             while i < rest.len() {
@@ -1507,7 +1516,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                         i += 2;
                     }
                     "--skip-local-cache" => {
-                        skip_local_cache = true;
+                        is_skip_local_cache = true;
                         i += 1;
                     }
                     _ => {
@@ -1537,7 +1546,7 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 &cargo_args,
                 peers_path.as_deref(),
                 host,
-                skip_local_cache,
+                is_skip_local_cache,
                 &mantle_bin,
             ) {
                 Ok(summary) => match serde_json::to_string(&summary) {
@@ -1551,8 +1560,8 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                 Err(err) => err_text(err.to_string()),
             }
         }
-        // 25. `eval <FILE> [--field ...] [--fields ...] [-I/--import-path ...] [--allow-root ...]
-        //     [--cache-dir ...] [--no-cache] [--peers <p> --host <h>] [--receipt]`
+        // 25. `eval <FILE> [--field ...] [--fields ...] [-I/--import-path ...] [--allow-root ...] [--cache-dir ...]
+        //     [--no-cache] [--peers <p> --host <h>] [--receipt]`
         ["eval", rest @ ..] => dispatch_nickel_fast_eval(req, rest, state),
         _ => Response::Fallback,
     }
@@ -1561,9 +1570,9 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
 fn dispatch_nickel_fast_eval(req: &Request, rest: &[&str], state: &DaemonState) -> Response {
     let mut file_raw: Option<&str> = None;
     let mut field: Option<&str> = None;
-    let mut fields: Vec<String> = Vec::new();
-    let mut import_paths: Vec<PathBuf> = Vec::new();
-    let mut allow_roots: Vec<PathBuf> = Vec::new();
+    let mut fields: Vec<String> = Vec::with_capacity(rest.len());
+    let mut import_paths: Vec<PathBuf> = Vec::with_capacity(rest.len());
+    let mut allow_roots: Vec<PathBuf> = Vec::with_capacity(rest.len());
     let mut cache_dir: Option<PathBuf> = None;
     let mut is_no_cache = false;
     let mut peers: Option<PathBuf> = None;

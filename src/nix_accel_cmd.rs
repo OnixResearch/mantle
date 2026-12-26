@@ -326,24 +326,24 @@ pub(crate) fn eval_nix_cached(
     let mut local_stdout: Option<Vec<u8>> = None;
     let mut aspen_ptr: Option<String> = None;
 
-    if !is_impure && let Ok(raw) = fs::read(&cache_path) {
-        if let Ok(env) = serde_json::from_slice::<DiskEvalCacheEnvelope>(&raw) {
-            aspen_ptr = env.aspen_object_id.clone();
-            let bytes = env.stdout_text.into_bytes();
-            let actual = blake3::hash(&bytes).to_hex().to_string();
-            local_hit = true;
-            local_digest_ok = actual == env.stdout_blake3;
-            if local_digest_ok {
-                local_stdout = Some(bytes);
-            }
+    if !is_impure
+        && let Ok(raw) = fs::read(&cache_path)
+        && let Ok(env) = serde_json::from_slice::<DiskEvalCacheEnvelope>(&raw)
+    {
+        aspen_ptr = env.aspen_object_id.clone();
+        let bytes = env.stdout_text.into_bytes();
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        local_hit = true;
+        local_digest_ok = actual == env.stdout_blake3;
+        if local_digest_ok {
+            local_stdout = Some(bytes);
         }
     }
 
     let mut aspen_hit = false;
     let mut aspen_digest_ok = false;
     let mut aspen_stdout: Option<Vec<u8>> = None;
-    if !is_impure
-        && !(local_hit && local_digest_ok)
+    if !(is_impure || local_hit && local_digest_ok)
         && let (Some(session), Some(obj_hex)) = (cas_session, aspen_ptr.as_deref())
         && let Ok(obj_id) = CasObjectId::parse(obj_hex)
         && let Ok((_peer, bytes)) = session.fetch_object(&obj_id)
@@ -745,7 +745,7 @@ pub(crate) fn pull_through_nix_cache_to_aspen(
     let mut upstream_sig_ok = false;
     let mut upstream_verified: Option<verified_nar::VerifiedNarPayload> = None;
 
-    if !local_present && !(aspen_hit && aspen_blake3_ok && size_within_bound) {
+    if !(local_present || aspen_hit && aspen_blake3_ok && size_within_bound) {
         let base = upstream_url.trim_end_matches('/');
         let narinfo_url = format!("{base}/{store_hash}.narinfo");
         let agent = build_pull_through_http_agent();

@@ -43,6 +43,7 @@ pub const MAX_RECEIPT_EMBEDDED_SIDECAR_BYTES: usize = 16_384;
 
 const RECORD_SPEC_SEPARATOR: char = ':';
 const SEMANTIC_EDGE_SEPARATOR: &str = "->";
+#[cfg(test)]
 const TRUST_WINDOW_START_UNIX_S: u64 = 0;
 const RECEIPT_STATE_DIR: &str = "receipt-bundles";
 const RECEIPT_RECORDS_DIR: &str = "records";
@@ -240,6 +241,7 @@ pub fn parse_receipt_record_spec(raw: &str) -> Result<ReceiptRecordSpec, RunErro
     })
 }
 
+#[cfg(test)]
 pub fn build_receipt_bundle(
     specs: &[ReceiptRecordSpec],
     store_prefix: &str,
@@ -344,6 +346,7 @@ pub fn read_receipt_bundle(path: &Path) -> Result<ReceiptBundle, RunError> {
     Ok(bundle)
 }
 
+#[cfg(test)]
 pub fn verify_receipt_bundle_against_state(
     bundle: &ReceiptBundle,
     state_dir: &Path,
@@ -377,6 +380,7 @@ pub fn verify_receipt_bundle_against_state_with_context(
     })
 }
 
+#[cfg(test)]
 pub fn verify_receipt_bundle_against_archive_report(
     bundle: &ReceiptBundle,
     archive: &crunch_store::ArchiveListReport,
@@ -394,14 +398,26 @@ pub fn verify_receipt_bundle_against_archive_report(
     })
 }
 
+pub(crate) struct ArchiveAndSourcesVerificationRequest<'a> {
+    pub(crate) bundle: &'a ReceiptBundle,
+    pub(crate) archive: &'a crunch_store::ArchiveListReport,
+    pub(crate) sources: &'a crate::source_bundle::SourceBundleManifest,
+    pub(crate) store_prefix: &'a str,
+    pub(crate) context: &'a TrustVerificationContext,
+    pub(crate) outputs: &'a [String],
+}
+
 pub(crate) fn verify_receipt_bundle_against_archive_and_sources(
-    bundle: &ReceiptBundle,
-    archive: &crunch_store::ArchiveListReport,
-    sources: &crate::source_bundle::SourceBundleManifest,
-    store_prefix: &str,
-    context: &TrustVerificationContext,
-    outputs: &[String],
+    request: ArchiveAndSourcesVerificationRequest<'_>,
 ) -> Result<ReceiptVerifyReport, RunError> {
+    let ArchiveAndSourcesVerificationRequest {
+        bundle,
+        archive,
+        sources,
+        store_prefix,
+        context,
+        outputs,
+    } = request;
     if sources.store_prefix != store_prefix {
         return Err(RunError::Internal("receipt source bundle store prefix mismatch".to_string()));
     }
@@ -571,6 +587,7 @@ impl TrustVerificationContext {
 }
 
 // r[impl mantle.artifact_auth_operational_receipt.trust]
+#[cfg(test)]
 pub fn artifact_auth_trust_snapshot<'a>(
     bundle: &'a ReceiptBundle,
     context: &'a TrustVerificationContext,
@@ -876,7 +893,7 @@ fn semantic_graph_from_receipt_bundle(
     }
     Ok(crate::semantic_graph::SemanticGraph {
         schema: crate::semantic_graph::SEMANTIC_GRAPH_SCHEMA.to_string(),
-        inspection: crate::semantic_graph::InspectionFacts::default(),
+        inspection: crate::semantic_graph::empty_inspection_facts(),
         nodes: nodes.into_values().collect(),
         edges,
         aliases: Vec::new(),
@@ -2243,34 +2260,13 @@ struct ReceiptTrustCommand {
     trusted_public_keys: Vec<String>,
 }
 
-fn cmd_receipt_bundle(
+fn dispatch_receipt_trust_action(
     action: crate::ReceiptBundleAction,
     context: ReceiptCommandContext<'_>,
     progress: &mut ReceiptProgress,
     port: &impl ReceiptBundlePort,
 ) -> Result<(), RunError> {
     match action {
-        crate::ReceiptBundleAction::Export {
-            records,
-            outputs,
-            to,
-            policy_hash,
-            strong,
-            trusted_public_keys,
-        } => export_receipt_bundle(
-            ReceiptExportCommand {
-                records,
-                outputs,
-                to,
-                policy_hash,
-                is_strong: strong,
-                trusted_public_keys,
-            },
-            context,
-            progress,
-            port,
-        ),
-        crate::ReceiptBundleAction::List { from } => list_receipt_bundle(&from, context, progress, port),
         crate::ReceiptBundleAction::Verify {
             from,
             outputs,
@@ -2319,6 +2315,43 @@ fn cmd_receipt_bundle(
             progress,
             port,
         ),
+        crate::ReceiptBundleAction::Export { .. } | crate::ReceiptBundleAction::List { .. } => {
+            Err(RunError::Internal("unexpected non-trust receipt bundle action".to_string()))
+        }
+    }
+}
+
+fn cmd_receipt_bundle(
+    action: crate::ReceiptBundleAction,
+    context: ReceiptCommandContext<'_>,
+    progress: &mut ReceiptProgress,
+    port: &impl ReceiptBundlePort,
+) -> Result<(), RunError> {
+    match action {
+        crate::ReceiptBundleAction::Export {
+            records,
+            outputs,
+            to,
+            policy_hash,
+            strong,
+            trusted_public_keys,
+        } => export_receipt_bundle(
+            ReceiptExportCommand {
+                records,
+                outputs,
+                to,
+                policy_hash,
+                is_strong: strong,
+                trusted_public_keys,
+            },
+            context,
+            progress,
+            port,
+        ),
+        crate::ReceiptBundleAction::List { from } => list_receipt_bundle(&from, context, progress, port),
+        other @ (crate::ReceiptBundleAction::Verify { .. } | crate::ReceiptBundleAction::Import { .. }) => {
+            dispatch_receipt_trust_action(other, context, progress, port)
+        }
     }
 }
 

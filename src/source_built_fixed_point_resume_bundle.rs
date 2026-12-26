@@ -388,6 +388,7 @@ mod tests {
     }
     #[test]
     fn published_bundle_plans_as_a_restored_stage() {
+        use crate::source_built_fixed_point_resume::StageResumeContext;
         use crate::source_built_fixed_point_resume::plan_stage_resume;
         let root = tempfile::tempdir().expect("tempdir");
         let payload_dir = root.path().join("source");
@@ -397,7 +398,14 @@ mod tests {
         let published = publish(&bundles_root, &payload_dir);
         let references = read_stage_bundles(&bundles_root).expect("read bundles");
         let stages = vec!["stagex-transition".to_string(), "native-construction".to_string()];
-        let plan = plan_stage_resume(DIGEST, DIGEST, &stages, DIGEST, &policies(), &references);
+        let current_policies = policies();
+        let context = StageResumeContext {
+            plan_digest_blake3: DIGEST,
+            source_authority_digest_blake3: DIGEST,
+            expected_producer_identity_digest_blake3: DIGEST,
+            policies: &current_policies,
+        };
+        let plan = plan_stage_resume(&context, &stages, &references);
         // A stage without a published bundle reports a blocker and still executes.
         assert_eq!(plan.blockers.len(), 1);
         assert_eq!(plan.blockers[0].code, "resume-missing-bundle");
@@ -413,6 +421,7 @@ mod tests {
 
     #[test]
     fn bundle_recorded_under_another_plan_is_executed_instead_of_restored() {
+        use crate::source_built_fixed_point_resume::StageResumeContext;
         use crate::source_built_fixed_point_resume::plan_stage_resume;
         let root = tempfile::tempdir().expect("tempdir");
         let payload_dir = root.path().join("source");
@@ -423,7 +432,14 @@ mod tests {
         let references = read_stage_bundles(&bundles_root).expect("read bundles");
         let stages = vec!["stagex-transition".to_string()];
         let other_plan_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let plan = plan_stage_resume(other_plan_digest, DIGEST, &stages, DIGEST, &policies(), &references);
+        let current_policies = policies();
+        let context = StageResumeContext {
+            plan_digest_blake3: other_plan_digest,
+            source_authority_digest_blake3: DIGEST,
+            expected_producer_identity_digest_blake3: DIGEST,
+            policies: &current_policies,
+        };
+        let plan = plan_stage_resume(&context, &stages, &references);
         assert!(plan.restored_stages.is_empty());
         assert_eq!(plan.executed_stages, stages);
         assert!(!plan.blockers.is_empty());

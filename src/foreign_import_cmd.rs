@@ -3103,13 +3103,15 @@ fn plan_inputs_with_profile(
     realization_route: Option<&str>,
 ) -> ForeignImportCliReport {
     let (plan, receipt) = match compile_foreign_executable_plan_with_profile_and_route(
-        &graph,
-        &index,
-        &policy,
-        package,
-        system,
-        execution_profile,
-        realization_route,
+        &crate::foreign_executable_plan::ForeignExecutablePlanCompileRequest {
+            graph: &graph,
+            package_index: &index,
+            policy: &policy,
+            package,
+            system,
+            execution_profile,
+            requested_route: realization_route,
+        },
     ) {
         Ok(result) => result,
         Err(diagnostic) => return rejected_report(PLAN_COMMAND, diagnostic),

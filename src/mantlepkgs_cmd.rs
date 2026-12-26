@@ -919,7 +919,8 @@ pub(crate) enum MantlepkgsAction {
         denial_receipt_out: PathBuf,
     },
 
-    /// Partially evaluate and minify a verified Mantlepkgs cohort generation (Autoconf CSE, verbatim collapse, tool substitution)
+    /// Partially evaluate and minify a verified Mantlepkgs cohort generation (Autoconf CSE,
+    /// verbatim collapse, tool substitution)
     Minify {
         #[arg(long)]
         generation: PathBuf,
@@ -931,7 +932,8 @@ pub(crate) enum MantlepkgsAction {
         emit_config_site: Option<PathBuf>,
     },
 
-    /// Execute original vs minified builds, prove bit-identical BLAKE3 output equivalence, and emit a witness receipt
+    /// Execute original vs minified builds, prove bit-identical BLAKE3 output equivalence, and emit
+    /// a witness receipt
     MinifyProve {
         #[arg(long)]
         package: String,
@@ -1210,14 +1212,12 @@ pub(crate) fn cmd_mantlepkgs(action: MantlepkgsAction, context: MantlepkgsContex
             generation,
             out,
             emit_config_site,
-        } => crate::mantlepkgs_minify_cmd::run_minify_cohort(
-            crate::mantlepkgs_minify_cmd::MinifyCohortRequest {
-                generation: &generation,
-                out: out.as_deref(),
-                emit_config_site: emit_config_site.as_deref(),
-                is_json: context.json,
-            },
-        ),
+        } => crate::mantlepkgs_minify_cmd::run_minify_cohort(crate::mantlepkgs_minify_cmd::MinifyCohortRequest {
+            generation: &generation,
+            out: out.as_deref(),
+            emit_config_site: emit_config_site.as_deref(),
+            is_json: context.json,
+        }),
         MantlepkgsAction::MinifyProve {
             package,
             strategy,
@@ -1229,20 +1229,18 @@ pub(crate) fn cmd_mantlepkgs(action: MantlepkgsAction, context: MantlepkgsContex
             configure_inputs,
             witness_out,
         } => {
-            let _ = crate::mantlepkgs_minify_cmd::run_minify_prove(
-                crate::mantlepkgs_minify_cmd::MinifyProveRequest {
-                    package_name: &package,
-                    strategy_kind: &strategy,
-                    original_cmd: &original_cmd,
-                    minified_cmd: &minified_cmd,
-                    original_out: &original_out,
-                    minified_out: &minified_out,
-                    platform_digest_blake3: &platform_digest,
-                    configure_inputs: &configure_inputs,
-                    witness_out: witness_out.as_deref(),
-                    is_json: context.json,
-                },
-            )?;
+            let _ = crate::mantlepkgs_minify_cmd::run_minify_prove(crate::mantlepkgs_minify_cmd::MinifyProveRequest {
+                package_name: &package,
+                strategy_kind: &strategy,
+                original_cmd: &original_cmd,
+                minified_cmd: &minified_cmd,
+                original_out: &original_out,
+                minified_out: &minified_out,
+                platform_digest_blake3: &platform_digest,
+                configure_inputs: &configure_inputs,
+                witness_out: witness_out.as_deref(),
+                is_json: context.json,
+            })?;
             Ok(())
         }
     }
@@ -3401,12 +3399,15 @@ fn compile_catalog_selection(
         entries: vec![entry],
     };
     let (plan, import_receipt) = compile_foreign_executable_plan_with_profile(
-        &scoped_graph,
-        &scoped_index,
-        &verified.translation_policy,
-        &package.name,
-        system,
-        &verified.execution_profile,
+        &crate::foreign_executable_plan::ForeignExecutablePlanCompileRequest {
+            graph: &scoped_graph,
+            package_index: &scoped_index,
+            policy: &verified.translation_policy,
+            package: &package.name,
+            system,
+            execution_profile: &verified.execution_profile,
+            requested_route: None,
+        },
     )
     .map_err(import_diagnostic_error)?;
     if plan.target_store_prefix != verified.catalog.target_store_prefix {
@@ -3691,12 +3692,15 @@ fn observe_buildability(
     let mut observation = observe_package(selector, facts, &policy.target_prefix);
     if let (Some(graph), Some(index)) = (&facts.graph, &facts.package_index)
         && let Err(diagnostic) = compile_foreign_executable_plan_with_profile(
-            graph,
-            index,
-            policy,
-            &selector.name,
-            &selector.system,
-            profile,
+            &crate::foreign_executable_plan::ForeignExecutablePlanCompileRequest {
+                graph,
+                package_index: index,
+                policy,
+                package: &selector.name,
+                system: &selector.system,
+                execution_profile: profile,
+                requested_route: None,
+            },
         )
     {
         observation.blockers.push(CatalogBlocker::new(

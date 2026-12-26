@@ -246,8 +246,10 @@ impl FullSourceHostToolPort for LocalFullSourceHostTools {
             ))
         })?;
         let result = materialize_full_source_rust_host_tools_inner(request);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(request.output_dir);
+        if result.is_err()
+            && let Err(cleanup_err) = fs::remove_dir_all(request.output_dir)
+        {
+            debug_assert!(!cleanup_err.to_string().is_empty());
         }
         result
     }
@@ -394,10 +396,10 @@ fn execute_host_tool_materialization(
     port: &mut impl FullSourceHostToolPort,
     observed: &mut [Observation; 3],
 ) -> Result<PathBuf, RustSourceProviderError> {
-    let exists = port.output_exists(request.output_dir);
+    let is_existing = port.output_exists(request.output_dir);
     observed[0].status = ObservationStatus::Succeeded;
     observed[0].usage = EffectMeasure::Calls(1);
-    if exists {
+    if is_existing {
         return Err(RustSourceProviderError::Copy(format!(
             "full-source Rust host-tool evidence directory already exists: {}",
             request.output_dir.display()
@@ -411,6 +413,14 @@ fn execute_host_tool_materialization(
     let manifest = manifest?;
     observed[2].output = EffectOutput::Identity(manifest.schema.clone());
     Ok(path)
+}
+
+struct ExpectedSourceRecord<'a> {
+    source_id: &'a str,
+    source_name: &'a str,
+    source_url: &'a str,
+    source_sha256_hex: &'a str,
+    source_recursive_hash_sri: &'a str,
 }
 
 fn materialize_full_source_rust_host_tools_inner(
@@ -428,11 +438,13 @@ fn materialize_full_source_rust_host_tools_inner(
         validate_host_tool_source_record(*spec, &source_closure)?;
     }
     validate_source_record(
-        LINUX_HEADERS_SOURCE_ID,
-        LINUX_HEADERS_SOURCE_NAME,
-        LINUX_HEADERS_SOURCE_URL,
-        LINUX_HEADERS_SOURCE_SHA256_HEX,
-        LINUX_HEADERS_SOURCE_RECURSIVE_HASH_SRI,
+        &ExpectedSourceRecord {
+            source_id: LINUX_HEADERS_SOURCE_ID,
+            source_name: LINUX_HEADERS_SOURCE_NAME,
+            source_url: LINUX_HEADERS_SOURCE_URL,
+            source_sha256_hex: LINUX_HEADERS_SOURCE_SHA256_HEX,
+            source_recursive_hash_sri: LINUX_HEADERS_SOURCE_RECURSIVE_HASH_SRI,
+        },
         &source_closure,
     )?;
     let (linux_headers_attestation_digest_blake3, linux_headers_attestation_bytes) =
@@ -446,6 +458,18 @@ fn materialize_full_source_rust_host_tools_inner(
         &request.output_dir.join(FULL_SOURCE_LINUX_HEADERS_ATTESTATION_FILE),
         &linux_headers_attestation_bytes,
     )?;
+    let observed = observe_all_host_tools(request)?;
+    write_host_tool_manifest(
+        request,
+        &revalidated_report.output_digest_blake3,
+        observed,
+        linux_headers_attestation_digest_blake3,
+    )
+}
+
+fn observe_all_host_tools(
+    request: &FullSourceRustHostToolMaterializationRequest<'_>,
+) -> Result<Vec<ObservedFullSourceRustHostTool>, RustSourceProviderError> {
     let input_pairs = [
         (request.make_root, request.make_attestation_path),
         (request.cmake_root, request.cmake_attestation_path),
@@ -458,6 +482,15 @@ fn materialize_full_source_rust_host_tools_inner(
     for (spec, (root, attestation_path)) in FULL_SOURCE_RUST_HOST_TOOL_SPECS.iter().zip(input_pairs) {
         observed.push(observe_full_source_rust_host_tool(*spec, root, attestation_path)?);
     }
+    Ok(observed)
+}
+
+fn write_host_tool_manifest(
+    request: &FullSourceRustHostToolMaterializationRequest<'_>,
+    native_provider_digest: &str,
+    observed: Vec<ObservedFullSourceRustHostTool>,
+    linux_headers_attestation_digest_blake3: String,
+) -> Result<PathBuf, RustSourceProviderError> {
     let (_, linux_headers_digest_blake3) = crate::release_tree_copy::hash_directory_tree(request.linux_headers_root)
         .map_err(|error| {
             RustSourceProviderError::Digest(format!(
@@ -477,14 +510,14 @@ fn materialize_full_source_rust_host_tools_inner(
         .ok_or_else(|| RustSourceProviderError::Validate("observed BusyBox host tool is missing".to_string()))?;
     let mut bindings = Vec::with_capacity(observed.len());
     for tool in observed {
-        let dependencies = host_tool_dependency_digests(
-            tool.spec.role,
-            &revalidated_report.output_digest_blake3,
-            &make_digest,
-            &busybox_digest,
-            &linux_headers_digest_blake3,
-            &linux_headers_attestation_digest_blake3,
-        );
+        let dependencies = host_tool_dependency_digests(&HostToolDependencyContext {
+            role: tool.spec.role,
+            native_provider_digest,
+            make_digest: &make_digest,
+            busybox_digest: &busybox_digest,
+            linux_headers_digest: &linux_headers_digest_blake3,
+            linux_headers_attestation_digest: &linux_headers_attestation_digest_blake3,
+        });
         bindings.push(write_full_source_rust_host_tool_receipt(request.output_dir, tool, dependencies)?);
     }
     let manifest = FullSourceRustHostToolManifest {
@@ -516,23 +549,28 @@ fn validate_host_tool_source_record(
     manifest: &crate::source_bundle::SourceBundleManifest,
 ) -> Result<(), RustSourceProviderError> {
     validate_source_record(
-        spec.source_id,
-        spec.source_name,
-        spec.source_url,
-        spec.source_sha256_hex,
-        spec.source_recursive_hash_sri,
+        &ExpectedSourceRecord {
+            source_id: spec.source_id,
+            source_name: spec.source_name,
+            source_url: spec.source_url,
+            source_sha256_hex: spec.source_sha256_hex,
+            source_recursive_hash_sri: spec.source_recursive_hash_sri,
+        },
         manifest,
     )
 }
 
 fn validate_source_record(
-    source_id: &str,
-    source_name: &str,
-    source_url: &str,
-    source_sha256_hex: &str,
-    source_recursive_hash_sri: &str,
+    expected: &ExpectedSourceRecord<'_>,
     manifest: &crate::source_bundle::SourceBundleManifest,
 ) -> Result<(), RustSourceProviderError> {
+    let ExpectedSourceRecord {
+        source_id,
+        source_name,
+        source_url,
+        source_sha256_hex,
+        source_recursive_hash_sri,
+    } = *expected;
     let matches = manifest
         .records
         .iter()
@@ -605,7 +643,15 @@ fn validate_source_archive_entries(
             "admitted {source_id} source archive size does not match payload bytes"
         )));
     }
-    let digest = sha256_content_hex_parts(files.iter().map(|archive| archive.content_hex.as_deref().unwrap()))?;
+    let hex_parts = files
+        .iter()
+        .map(|archive| {
+            archive.content_hex.as_deref().ok_or_else(|| {
+                RustSourceProviderError::Validate(format!("admitted {source_id} source archive chunk missing hex"))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let digest = sha256_content_hex_parts(hex_parts)?;
     assert_eq!(digest.len(), SHA256_HEX_LENGTH);
     debug_assert_eq!(observed_payload_bytes, payload_bytes);
     Ok(digest)
@@ -702,7 +748,7 @@ fn hex_digit(byte: u8) -> Result<u8, RustSourceProviderError> {
             )));
         }
     };
-    assert!(value < HEX_RADIX as u8);
+    assert!(u32::from(value) < HEX_RADIX);
     debug_assert!(byte.is_ascii_hexdigit());
     Ok(value)
 }
@@ -875,19 +921,24 @@ fn validate_host_tool_marker(path: &Path) -> Result<(), RustSourceProviderError>
     )))
 }
 
-fn host_tool_dependency_digests(
+struct HostToolDependencyContext<'a> {
     role: crate::full_source_rust_binding::FullSourceRustHostToolRole,
-    native_provider_digest: &str,
-    make_digest: &str,
-    busybox_digest: &str,
-    linux_headers_digest: &str,
-    linux_headers_attestation_digest: &str,
-) -> BTreeMap<String, String> {
-    let mut dependencies = BTreeMap::from([("native-provider".to_string(), native_provider_digest.to_string())]);
+    native_provider_digest: &'a str,
+    make_digest: &'a str,
+    busybox_digest: &'a str,
+    linux_headers_digest: &'a str,
+    linux_headers_attestation_digest: &'a str,
+}
+
+fn host_tool_dependency_digests(context: &HostToolDependencyContext<'_>) -> BTreeMap<String, String> {
+    let role = context.role;
+    let mut dependencies =
+        BTreeMap::from([("native-provider".to_string(), context.native_provider_digest.to_string())]);
     if role != crate::full_source_rust_binding::FullSourceRustHostToolRole::Make {
-        dependencies.insert("make".to_string(), make_digest.to_string());
-        dependencies.insert("linux-headers".to_string(), linux_headers_digest.to_string());
-        dependencies.insert("linux-headers-attestation".to_string(), linux_headers_attestation_digest.to_string());
+        dependencies.insert("make".to_string(), context.make_digest.to_string());
+        dependencies.insert("linux-headers".to_string(), context.linux_headers_digest.to_string());
+        dependencies
+            .insert("linux-headers-attestation".to_string(), context.linux_headers_attestation_digest.to_string());
     }
     if matches!(
         role,
@@ -895,7 +946,7 @@ fn host_tool_dependency_digests(
             | crate::full_source_rust_binding::FullSourceRustHostToolRole::Python
             | crate::full_source_rust_binding::FullSourceRustHostToolRole::Perl
     ) {
-        dependencies.insert("busybox".to_string(), busybox_digest.to_string());
+        dependencies.insert("busybox".to_string(), context.busybox_digest.to_string());
     }
     assert!(!dependencies.is_empty());
     debug_assert!(dependencies.values().all(|digest| digest.len() == BLAKE3_HEX_LENGTH));
@@ -979,12 +1030,14 @@ pub(crate) fn bind_full_source_rust_provider_candidate(
         &host_tools,
     );
     let validation = validate_full_source_rust_provider_binding(
-        &provider.metadata,
-        &observed_receipts,
-        &binding,
-        &admission,
-        &native_artifacts,
-        &host_tools.manifest,
+        crate::full_source_rust_binding::FullSourceRustProviderBindingValidationInput {
+            metadata: &provider.metadata,
+            observed_receipts: &observed_receipts,
+            binding: &binding,
+            observed_admission: &admission,
+            observed_native_artifacts: &native_artifacts,
+            observed_host_tools: &host_tools.manifest,
+        },
     )
     .map_err(|error| RustSourceProviderError::Validate(error.to_string()))?;
     let canonical_bytes = canonical_full_source_rust_binding_bytes(&binding)

@@ -114,12 +114,14 @@ pub async fn verify_bundle(
     verify_planning_evidence(directory, &manifest, &archive)?;
     let outputs = verify_archive_coverage(&manifest, &archive)?;
     let receipt_report = crate::portable_receipt::verify_receipt_bundle_against_archive_and_sources(
-        &receipts,
-        &archive,
-        &sources,
-        &expected.store_prefix,
-        trust,
-        &outputs,
+        crate::portable_receipt::ArchiveAndSourcesVerificationRequest {
+            bundle: &receipts,
+            archive: &archive,
+            sources: &sources,
+            store_prefix: &expected.store_prefix,
+            context: trust,
+            outputs: &outputs,
+        },
     )?;
     let report = BundleReport {
         schema: "mantle-cargo-build-bundle-report-v1",

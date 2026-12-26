@@ -411,6 +411,9 @@ fn rebuild_string_table(
     let mut output = Vec::with_capacity(strings.size_bytes);
     let mut offsets = BTreeMap::new();
     for entry in entries {
+        if offsets.len() >= entries.len() {
+            return Err(ElfCanonicalizationError::LimitExceeded("canonical string table entries"));
+        }
         let new_offset = output.len();
         offsets.insert(entry.old_offset, new_offset);
         if let Some(symbol_index) = targets.get(&entry.old_offset) {
@@ -469,17 +472,29 @@ struct ElfRebuildPlan<'a> {
     canonical_strings: &'a [u8],
 }
 
-fn rebuild_elf(plan: ElfRebuildPlan<'_>) -> Result<Vec<u8>, ElfCanonicalizationError> {
-    let ElfRebuildPlan {
-        bytes,
-        section_table_offset,
-        sections,
-        symbol_section_index,
-        string_section_index,
-        symbols,
-        name_offsets,
-        canonical_strings,
-    } = plan;
+struct StringTableReplacement {
+    replacement: Vec<u8>,
+    shift: StringTableShift,
+    canonical_replacement_end: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StringTableShift {
+    replaced_start: usize,
+    old_string_end: usize,
+    replaced_end: usize,
+    canonical_string_end: usize,
+    canonical_strings_len: usize,
+    growth: usize,
+}
+
+fn prepare_string_table_replacement(
+    bytes: &[u8],
+    section_table_offset: usize,
+    sections: &[SectionHeader],
+    string_section_index: usize,
+    canonical_strings: &[u8],
+) -> Result<StringTableReplacement, ElfCanonicalizationError> {
     let strings = sections[string_section_index];
     let old_string_end = strings
         .file_offset
@@ -510,34 +525,27 @@ fn rebuild_elf(plan: ElfRebuildPlan<'_>) -> Result<Vec<u8>, ElfCanonicalizationE
         .len()
         .checked_sub(old_replacement_bytes)
         .ok_or(ElfCanonicalizationError::UnsupportedFormat("canonical string-table region unexpectedly shrank"))?;
+    Ok(StringTableReplacement {
+        replacement,
+        shift: StringTableShift {
+            replaced_start: strings.file_offset,
+            old_string_end,
+            replaced_end: old_replacement_end,
+            canonical_string_end,
+            canonical_strings_len: canonical_strings.len(),
+            growth,
+        },
+        canonical_replacement_end,
+    })
+}
 
-    let mut output = bytes.to_vec();
-    for symbol in symbols {
-        let new_name_offset = *name_offsets
-            .get(&symbol.old_name_offset)
-            .ok_or(ElfCanonicalizationError::UnsupportedFormat("canonical string table lacks a symbol name"))?;
-        let new_name_offset = u32::try_from(new_name_offset)
-            .map_err(|_| ElfCanonicalizationError::LimitExceeded("symbol name offset"))?;
-        write_u32(&mut output, symbol.file_offset + SYMBOL_NAME_OFFSET, new_name_offset, "symbol name")?;
-    }
-    output.splice(strings.file_offset..old_replacement_end, replacement.iter().copied());
-    let expected_output_bytes = bytes
-        .len()
-        .checked_add(growth)
-        .ok_or(ElfCanonicalizationError::LimitExceeded("canonical ELF bytes"))?;
-    if output.len() != expected_output_bytes {
-        return Err(ElfCanonicalizationError::OutOfBounds("canonical ELF size"));
-    }
-
-    let new_section_table_offset =
-        shift_offset(section_table_offset, strings.file_offset, old_replacement_end, growth)?;
-    write_u64(
-        &mut output,
-        ELF_SECTION_TABLE_OFFSET,
-        u64::try_from(new_section_table_offset)
-            .map_err(|_| ElfCanonicalizationError::LimitExceeded("section table offset"))?,
-        "section table offset",
-    )?;
+fn rewrite_elf_section_headers(
+    output: &mut [u8],
+    new_section_table_offset: usize,
+    sections: &[SectionHeader],
+    string_section_index: usize,
+    shift: StringTableShift,
+) -> Result<(), ElfCanonicalizationError> {
     for (section_index, section) in sections.iter().copied().enumerate() {
         let header_relative_offset = section_index
             .checked_mul(ELF_SECTION_HEADER_BYTES)
@@ -549,43 +557,87 @@ fn rebuild_elf(plan: ElfRebuildPlan<'_>) -> Result<Vec<u8>, ElfCanonicalizationE
         let new_file_offset = if section.file_offset == 0 || section_index == string_section_index {
             section.file_offset
         } else if section.section_type == SECTION_TYPE_NO_BITS || section.size_bytes == 0 {
-            shift_zero_size_offset(
-                section.file_offset,
-                strings.file_offset,
-                old_string_end,
-                old_replacement_end,
-                canonical_string_end,
-                growth,
-            )?
+            shift_zero_size_offset(section.file_offset, shift)?
         } else {
-            shift_offset(section.file_offset, strings.file_offset, old_replacement_end, growth)?
+            shift_offset(section.file_offset, shift.replaced_start, shift.replaced_end, shift.growth)?
         };
         let new_size_bytes = if section_index == string_section_index {
-            canonical_strings.len()
+            shift.canonical_strings_len
         } else {
             section.size_bytes
         };
         write_u64(
-            &mut output,
+            output,
             header_offset + SECTION_FILE_OFFSET_OFFSET,
             u64::try_from(new_file_offset)
                 .map_err(|_| ElfCanonicalizationError::LimitExceeded("section file offset"))?,
             "section file offset",
         )?;
         write_u64(
-            &mut output,
+            output,
             header_offset + SECTION_SIZE_OFFSET,
             u64::try_from(new_size_bytes).map_err(|_| ElfCanonicalizationError::LimitExceeded("section size"))?,
             "section size",
         )?;
     }
+    Ok(())
+}
+
+fn rebuild_elf(plan: ElfRebuildPlan<'_>) -> Result<Vec<u8>, ElfCanonicalizationError> {
+    let ElfRebuildPlan {
+        bytes,
+        section_table_offset,
+        sections,
+        symbol_section_index,
+        string_section_index,
+        symbols,
+        name_offsets,
+        canonical_strings,
+    } = plan;
+    let prepared = prepare_string_table_replacement(
+        bytes,
+        section_table_offset,
+        sections,
+        string_section_index,
+        canonical_strings,
+    )?;
+    let shift = prepared.shift;
+    let mut output = bytes.to_vec();
+    for symbol in symbols {
+        let new_name_offset = *name_offsets
+            .get(&symbol.old_name_offset)
+            .ok_or(ElfCanonicalizationError::UnsupportedFormat("canonical string table lacks a symbol name"))?;
+        let new_name_offset = u32::try_from(new_name_offset)
+            .map_err(|_| ElfCanonicalizationError::LimitExceeded("symbol name offset"))?;
+        write_u32(&mut output, symbol.file_offset + SYMBOL_NAME_OFFSET, new_name_offset, "symbol name")?;
+    }
+    output.splice(shift.replaced_start..shift.replaced_end, prepared.replacement.iter().copied());
+    let expected_output_bytes = bytes
+        .len()
+        .checked_add(shift.growth)
+        .ok_or(ElfCanonicalizationError::LimitExceeded("canonical ELF bytes"))?;
+    if output.len() != expected_output_bytes {
+        return Err(ElfCanonicalizationError::OutOfBounds("canonical ELF size"));
+    }
+
+    let new_section_table_offset =
+        shift_offset(section_table_offset, shift.replaced_start, shift.replaced_end, shift.growth)?;
+    write_u64(
+        &mut output,
+        ELF_SECTION_TABLE_OFFSET,
+        u64::try_from(new_section_table_offset)
+            .map_err(|_| ElfCanonicalizationError::LimitExceeded("section table offset"))?,
+        "section table offset",
+    )?;
+    rewrite_elf_section_headers(&mut output, new_section_table_offset, sections, string_section_index, shift)?;
     let symbol_section = sections[symbol_section_index];
-    let new_symbol_offset = shift_offset(symbol_section.file_offset, strings.file_offset, old_replacement_end, growth)?;
+    let new_symbol_offset =
+        shift_offset(symbol_section.file_offset, shift.replaced_start, shift.replaced_end, shift.growth)?;
     let new_symbol_end = new_symbol_offset
         .checked_add(symbol_section.size_bytes)
         .ok_or(ElfCanonicalizationError::OutOfBounds("symbol table"))?;
     assert!(new_symbol_end <= output.len());
-    assert_eq!(canonical_replacement_end, strings.file_offset + replacement.len());
+    assert_eq!(prepared.canonical_replacement_end, shift.replaced_start + prepared.replacement.len());
     debug_assert_eq!(output.len(), expected_output_bytes);
     Ok(output)
 }
@@ -649,24 +701,19 @@ fn align_up(value: usize, alignment_bytes: usize) -> Result<usize, ElfCanonicali
         .ok_or(ElfCanonicalizationError::OutOfBounds("aligned ELF offset"))
 }
 
-fn shift_zero_size_offset(
-    old_offset: usize,
-    replaced_start: usize,
-    old_string_end: usize,
-    replaced_end: usize,
-    canonical_string_end: usize,
-    growth: usize,
-) -> Result<usize, ElfCanonicalizationError> {
-    if old_offset <= replaced_start {
+fn shift_zero_size_offset(old_offset: usize, shift: StringTableShift) -> Result<usize, ElfCanonicalizationError> {
+    if old_offset <= shift.replaced_start {
         return Ok(old_offset);
     }
-    if old_offset < old_string_end {
+    if old_offset < shift.old_string_end {
         return Err(ElfCanonicalizationError::UnsupportedFormat("ELF offset points inside the replaced string table"));
     }
-    if old_offset < replaced_end {
-        return Ok(canonical_string_end);
+    if old_offset < shift.replaced_end {
+        return Ok(shift.canonical_string_end);
     }
-    old_offset.checked_add(growth).ok_or(ElfCanonicalizationError::OutOfBounds("shifted ELF offset"))
+    old_offset
+        .checked_add(shift.growth)
+        .ok_or(ElfCanonicalizationError::OutOfBounds("shifted ELF offset"))
 }
 
 fn shift_offset(

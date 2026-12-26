@@ -167,145 +167,108 @@ struct IngestedForeignSources {
     _scratch_directories: Vec<tempfile::TempDir>,
 }
 
-pub(crate) async fn realize_foreign_plan(
-    request: ForeignRealizationRequest<'_>,
-) -> Result<ForeignRealizationOutcome, RunError> {
+#[derive(Clone, Copy)]
+struct RealizationRouteFlags {
+    is_cache_only: bool,
+    is_build_or_reuse: bool,
+    is_build_route: bool,
+    is_cache_hydrated: bool,
+}
+
+fn resolve_realization_route(request: &ForeignRealizationRequest<'_>) -> Result<RealizationRouteFlags, RunError> {
     if request.max_jobs == 0 {
         return Err(RunError::Internal("foreign realization job bound must be nonzero".to_string()));
     }
     if request.offline && request.substitution_enabled {
         return Err(RunError::Internal("offline foreign realization cannot enable cache substitution".to_string()));
     }
-    let cache_only = is_cache_only_foreign_plan(request.plan);
-    let build_roots = is_cache_inputs_build_roots_plan(request.plan);
-    let build_or_reuse = is_cache_inputs_build_or_reuse_plan(request.plan);
-    let build_route = build_roots || build_or_reuse;
-    if [cache_only, build_roots, build_or_reuse].into_iter().filter(|selected| *selected).count() > 1 {
+    let is_cache_only = is_cache_only_foreign_plan(request.plan);
+    let is_build_roots = is_cache_inputs_build_roots_plan(request.plan);
+    let is_build_or_reuse = is_cache_inputs_build_or_reuse_plan(request.plan);
+    let is_build_route = is_build_roots || is_build_or_reuse;
+    if [is_cache_only, is_build_roots, is_build_or_reuse].into_iter().filter(|selected| *selected).count() > 1 {
         return Err(RunError::Internal("foreign realization plan carries two routes".to_string()));
     }
-    let cache_hydrated = cache_only || build_route;
-    if cache_hydrated && (!request.substitution_enabled || request.offline) {
+    let is_cache_hydrated = is_cache_only || is_build_route;
+    if is_cache_hydrated && (!request.substitution_enabled || request.offline) {
         return Err(RunError::Internal("cache-hydrated foreign realization requires online substitution".to_string()));
     }
-    let admitted = validate_foreign_realization_admission(ForeignRealizationAdmission {
-        plan: request.plan,
-        import_receipt: request.import_receipt,
-        selected_root_node_ids: request.selected_root_node_ids,
-        execution_profiles: request.execution_profiles,
-        remote_execution_requested: request.remote_execution_requested,
+    Ok(RealizationRouteFlags {
+        is_cache_only,
+        is_build_or_reuse,
+        is_build_route,
+        is_cache_hydrated,
     })
-    .map_err(|error| RunError::Internal(error.to_string()))?;
-    let admitted_sources = if cache_hydrated {
+}
+
+fn admit_foreign_sources_for_route(
+    request: &ForeignRealizationRequest<'_>,
+    is_cache_hydrated: bool,
+) -> Result<Vec<AdmittedForeignSource>, RunError> {
+    if is_cache_hydrated {
         let policy = request.cache_closure_policy.ok_or_else(|| {
             RunError::Internal("cache-hydrated foreign realization requires a cache closure policy".to_string())
         })?;
         validate_foreign_cache_closure_policy(policy).map_err(|error| RunError::Internal(error.to_string()))?;
         validate_cache_only_source_bundle(request.source_bundle, request.expected_source_bundle_blake3)
             .map_err(|error| RunError::Internal(error.to_string()))?;
-        Vec::new()
-    } else {
-        if request.cache_closure_policy.is_some() {
-            return Err(RunError::Internal(
-                "cache closure policy is only valid for a cache-only foreign plan".to_string(),
-            ));
-        }
-        validate_foreign_source_admission(ForeignSourceAdmission {
-            source_requirements: &request.plan.source_requirements,
-            source_bundle: request.source_bundle,
-            expected_manifest_blake3: request.expected_source_bundle_blake3,
-        })
-        .map_err(|error| RunError::Internal(error.to_string()))?
-    };
-    let cache_urls = if request.substitution_enabled {
-        receipt_bound_cache_urls(request.plan)?
-    } else {
-        Vec::new()
-    };
-    let retained_outputs = selected_root_output_paths(request.plan, request.selected_root_node_ids)?;
-    let builder_keys = builder_keys_for_realization(request.keypair, request.trusted_builder_public_keys);
-    let mut root_locks = Vec::new();
-    if build_or_reuse {
-        root_locks = acquire_root_locks(request.state_dir, request.plan, request.selected_root_node_ids)?;
+        return Ok(Vec::new());
     }
-    let mut store = open_foreign_store(&request, if build_or_reuse { Vec::new() } else { cache_urls.clone() }).await?;
-    let reuse = if build_or_reuse {
-        classify_present_selected_roots(
-            &mut store,
-            request.state_dir,
-            request.plan,
-            request.selected_root_node_ids,
-            &builder_keys,
-        )
-        .await?
-    } else {
-        ReusePlan::default()
-    };
-    let ingested_sources = if cache_hydrated {
-        IngestedForeignSources {
-            facts: Vec::new(),
-            payload_paths: BTreeMap::new(),
-            _scratch_directories: Vec::new(),
-        }
-    } else {
-        let mut source_admission = store.source_admission();
-        ingest_admitted_foreign_sources(
-            &admitted_sources,
-            request.source_bundle,
-            &mut source_admission,
-            &request.keypair.signing_key,
-        )
-        .await?
-    };
-    let cache_closure = if cache_hydrated {
-        let policy = request.cache_closure_policy.ok_or_else(|| {
-            RunError::Internal("cache-hydrated foreign realization requires a cache closure policy".to_string())
-        })?;
-        if cache_only {
-            Some(
-                hydrate_signed_cache_closure(&mut store, &retained_outputs, request.plan, policy, request.trusted_keys)
-                    .await?,
-            )
-        } else if build_or_reuse {
-            let (hydration, reopened) =
-                hydration_for_absent_roots(store, &request, policy, &reuse, &cache_urls).await?;
-            store = reopened;
-            hydration
-        } else {
-            let hydration = hydrate_cache_inputs(&mut store, &request, policy, &retained_outputs).await?;
-            drop(store);
-            store = open_foreign_store(&request, Vec::new()).await?;
-            refuse_any_present_selected_root(&mut store, &retained_outputs).await?;
-            hydration
-        }
-    } else {
-        None
-    };
+    if request.cache_closure_policy.is_some() {
+        return Err(RunError::Internal("cache closure policy is only valid for a cache-only foreign plan".to_string()));
+    }
+    validate_foreign_source_admission(ForeignSourceAdmission {
+        source_requirements: &request.plan.source_requirements,
+        source_bundle: request.source_bundle,
+        expected_manifest_blake3: request.expected_source_bundle_blake3,
+    })
+    .map_err(|error| RunError::Internal(error.to_string()))
+}
 
-    let satisfied_derivations = if build_route {
-        let mut satisfied_paths = cache_closure
-            .as_ref()
-            .map(|hydration| hydration.facts.iter().map(|fact| fact.logical_path.clone()).collect::<BTreeSet<_>>())
-            .unwrap_or_default();
-        if build_or_reuse {
-            // A reuse run hydrates nothing, so a present input closure is satisfied by presence
-            // alone; this mirrors what the v1 hydration facts supply (and keeps an unneeded
-            // dependency of a present input from being scheduled).
-            satisfied_paths
-                .extend(locally_present_input_paths(&mut store, request.plan, request.selected_root_node_ids).await?);
-        }
-        satisfied_input_derivations(request.plan, request.selected_root_node_ids, &satisfied_paths)
-    } else {
-        BTreeSet::new()
-    };
-    let mut registry = DerivationRegistry::new(&request.plan.target_store_prefix);
-    let roots = admitted.selected_root_paths.clone();
+async fn hydrate_foreign_cache_for_route(
+    mut store: StoreHandle,
+    request: &ForeignRealizationRequest<'_>,
+    route: RealizationRouteFlags,
+    reuse: &ReusePlan,
+    retained_and_urls: (&[StorePath<String>], &[String]),
+) -> Result<(Option<CacheClosureHydration>, StoreHandle), RunError> {
+    if !route.is_cache_hydrated {
+        return Ok((None, store));
+    }
+    let (retained_outputs, cache_urls) = retained_and_urls;
+    let policy = request.cache_closure_policy.ok_or_else(|| {
+        RunError::Internal("cache-hydrated foreign realization requires a cache closure policy".to_string())
+    })?;
+    if route.is_cache_only {
+        let hydration =
+            hydrate_signed_cache_closure(&mut store, retained_outputs, request.plan, policy, request.trusted_keys)
+                .await?;
+        return Ok((Some(hydration), store));
+    }
+    if route.is_build_or_reuse {
+        return hydration_for_absent_roots(store, request, policy, reuse, cache_urls).await;
+    }
+    let hydration = hydrate_cache_inputs(&mut store, request, policy, retained_outputs).await?;
+    drop(store);
+    let mut local = open_foreign_store(request, Vec::new()).await?;
+    refuse_any_present_selected_root(&mut local, retained_outputs).await?;
+    Ok((hydration, local))
+}
+
+fn register_foreign_realization_units(
+    plan: &ForeignExecutablePlan,
+    admitted: &crate::foreign_realization::AdmittedForeignRealization,
+    is_cache_only: bool,
+) -> Result<(DerivationRegistry, Vec<RegisteredOutputExpectation>), RunError> {
+    let mut registry = DerivationRegistry::new(&plan.target_store_prefix);
     let selected_unit_ids = admitted.selected_root_node_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let mut expected_outputs = Vec::new();
+    let expected_capacity: usize = admitted.units.iter().map(|unit| unit.derivation.outputs.len()).sum();
+    let mut expected_outputs = Vec::with_capacity(expected_capacity);
     for unit in &admitted.units {
-        if cache_only && !selected_unit_ids.contains(unit.node_id.as_str()) {
+        if is_cache_only && !selected_unit_ids.contains(unit.node_id.as_str()) {
             continue;
         }
-        let registry_derivation = if cache_only {
+        let registry_derivation = if is_cache_only {
             cache_only_observer_derivation(&unit.derivation)
         } else {
             unit.derivation.clone()
@@ -336,14 +299,16 @@ pub(crate) async fn realize_foreign_plan(
                 RunError::Internal(format!("registering foreign realization unit {}: {error}", unit.node_id))
             })?;
     }
-    let source_fetch_overrides =
-        foreign_source_fetch_overrides(request.plan, &ingested_sources.facts, &ingested_sources.payload_paths)?;
-    let source_policy = if request.offline || cache_hydrated {
-        FetchSourcePolicy::RequireOverride
-    } else {
-        FetchSourcePolicy::AllowNetwork
-    };
-    let build_config = BuildConfig {
+    Ok((registry, expected_outputs))
+}
+
+fn foreign_realization_build_config(
+    request: &ForeignRealizationRequest<'_>,
+    is_cache_hydrated: bool,
+    cache_urls: &[String],
+    source_fetch_overrides: Vec<FetchSourceOverride>,
+) -> BuildConfig {
+    BuildConfig {
         file: FOREIGN_PLAN_FILE_IDENTITY.into(),
         import_paths: Vec::new(),
         output_dir: request.output_dir.to_path_buf(),
@@ -363,7 +328,11 @@ pub(crate) async fn realize_foreign_plan(
             aged_after_epochs: crunch_build::scheduling::DEFAULT_AGED_AFTER_EPOCHS,
             protected_after_epochs: crunch_build::scheduling::DEFAULT_PROTECTED_AFTER_EPOCHS,
         },
-        substituter_urls: if cache_hydrated { Vec::new() } else { cache_urls.clone() },
+        substituter_urls: if is_cache_hydrated {
+            Vec::new()
+        } else {
+            cache_urls.to_vec()
+        },
         hermeticity_mode: HermeticityMode::Strict,
         build_cores: request.build_cores,
         base_state_dirs: request.base_state_dirs.to_vec(),
@@ -379,77 +348,246 @@ pub(crate) async fn realize_foreign_plan(
         rust_wait_runtime: None,
         interchange_dir: None,
         pool_executor_factory: None,
-    };
-    let build_result =
-        crunch_pipeline::build_registered_derivations(&build_config, store, &mut registry, RegisteredBuildRequest {
-            roots: &roots,
-            expected_outputs: &expected_outputs,
-            retained_outputs: &retained_outputs,
-            source_policy,
-            cache_only,
-            forbid_host_store_fallback: build_route,
-            satisfied_derivations: &satisfied_derivations,
-        })
-        .await
-        .map_err(|error| RunError::Internal(format!("realizing foreign derivation graph: {error}")))?;
-    if build_or_reuse {
-        assert_reused_roots_are_cache_hits(&build_result, &reuse, &request.plan.target_store_prefix)?;
     }
-    // r[impl foreign_derivation_import.realization_build_logs]
+}
+
+struct FinalizeOutcomeContext<'a> {
+    request: &'a ForeignRealizationRequest<'a>,
+    base: ForeignReceiptInput<'a>,
+    reuse: &'a ReusePlan,
+    builder_keys: &'a [BuilderKey],
+    cache_closure: Option<&'a CacheClosureHydration>,
+    diagnostic_persistence_failures: Vec<crate::build_log::DiagnosticPersistenceFailure>,
+    root_locks: Vec<std::fs::File>,
+}
+
+fn finalize_foreign_realization_outcome(
+    ctx: FinalizeOutcomeContext<'_>,
+) -> Result<ForeignRealizationOutcome, RunError> {
+    if !ctx.base.allow_pruned_units {
+        return Ok(ForeignRealizationOutcome {
+            receipt: ForeignRealizationReceiptAny::V1(build_foreign_realization_receipt(ctx.base)?),
+            built_root_index: Vec::new(),
+            diagnostic_persistence_failures: ctx.diagnostic_persistence_failures,
+            _root_locks: ctx.root_locks,
+        });
+    }
+    let trust_policy_blake3 = realization_trust_policy_blake3(ctx.builder_keys, ctx.request.cache_keys)?;
+    let builder = ctx
+        .builder_keys
+        .first()
+        .ok_or_else(|| RunError::Internal("foreign realization has no builder key".to_string()))?;
+    let input_closure_blake3 =
+        realization_input_closure_blake3(ctx.cache_closure.map(|hydration| hydration.facts.as_slice()).unwrap_or(&[]))?;
+    let roots = build_v2_root_entries(V2RootEntriesInput {
+        reuse: ctx.reuse,
+        plan: ctx.request.plan,
+        build_result: ctx.base.build_result,
+        builder,
+        trust_policy_blake3: &trust_policy_blake3,
+        input_closure_blake3: &input_closure_blake3,
+        build_cores: ctx.request.build_cores,
+    })?;
+    let mut receipt = build_foreign_realization_receipt_v2(ForeignReceiptV2Input { base: ctx.base, roots })?;
+    mark_reused_units_already_present(&mut receipt.units, &ctx.reuse.reused_node_ids());
+    receipt.receipt_blake3 = foreign_realization_receipt_v2_digest(&receipt)?;
+    let index_derivations = built_root_index_derivations(&receipt);
+    let any = ForeignRealizationReceiptAny::V2(receipt);
+    let bytes = foreign_realization_receipt_any_bytes(&any)?;
+    let mut built_root_index = Vec::with_capacity(index_derivations.len());
+    for derivation in index_derivations {
+        built_root_index.push((built_root_index_path(ctx.request.state_dir, &derivation)?, bytes.clone()));
+    }
+    Ok(ForeignRealizationOutcome {
+        receipt: any,
+        built_root_index,
+        diagnostic_persistence_failures: ctx.diagnostic_persistence_failures,
+        _root_locks: ctx.root_locks,
+    })
+}
+
+struct PreparedForeignRealization {
+    route: RealizationRouteFlags,
+    admitted: crate::foreign_realization::AdmittedForeignRealization,
+    cache_urls: Vec<String>,
+    retained_outputs: Vec<StorePath<String>>,
+    builder_keys: Vec<BuilderKey>,
+    root_locks: Vec<std::fs::File>,
+    reuse: ReusePlan,
+    ingested_sources: IngestedForeignSources,
+    cache_closure: Option<CacheClosureHydration>,
+    satisfied_derivations: BTreeSet<String>,
+    store: StoreHandle,
+}
+
+async fn ingest_foreign_sources_for_route(
+    store: &mut StoreHandle,
+    request: &ForeignRealizationRequest<'_>,
+    route: RealizationRouteFlags,
+    admitted_sources: &[AdmittedForeignSource],
+) -> Result<IngestedForeignSources, RunError> {
+    if route.is_cache_hydrated {
+        return Ok(IngestedForeignSources {
+            facts: Vec::new(),
+            payload_paths: BTreeMap::new(),
+            _scratch_directories: Vec::new(),
+        });
+    }
+    let mut source_admission = store.source_admission();
+    ingest_admitted_foreign_sources(
+        admitted_sources,
+        request.source_bundle,
+        &mut source_admission,
+        &request.keypair.signing_key,
+    )
+    .await
+}
+
+async fn prepare_foreign_realization(
+    request: &ForeignRealizationRequest<'_>,
+) -> Result<PreparedForeignRealization, RunError> {
+    let route = resolve_realization_route(request)?;
+    let admitted = validate_foreign_realization_admission(ForeignRealizationAdmission {
+        plan: request.plan,
+        import_receipt: request.import_receipt,
+        selected_root_node_ids: request.selected_root_node_ids,
+        execution_profiles: request.execution_profiles,
+        remote_execution_requested: request.remote_execution_requested,
+    })
+    .map_err(|error| RunError::Internal(error.to_string()))?;
+    let admitted_sources = admit_foreign_sources_for_route(request, route.is_cache_hydrated)?;
+    let cache_urls = if request.substitution_enabled {
+        receipt_bound_cache_urls(request.plan)?
+    } else {
+        Vec::new()
+    };
+    let retained_outputs = selected_root_output_paths(request.plan, request.selected_root_node_ids)?;
+    let builder_keys = builder_keys_for_realization(request.keypair, request.trusted_builder_public_keys);
+    let root_locks = if route.is_build_or_reuse {
+        acquire_root_locks(request.state_dir, request.plan, request.selected_root_node_ids)?
+    } else {
+        Vec::new()
+    };
+    let initial_cache_urls = if route.is_build_or_reuse {
+        Vec::new()
+    } else {
+        cache_urls.clone()
+    };
+    let mut store = open_foreign_store(request, initial_cache_urls).await?;
+    let reuse = if route.is_build_or_reuse {
+        classify_present_selected_roots(
+            &mut store,
+            request.state_dir,
+            request.plan,
+            request.selected_root_node_ids,
+            &builder_keys,
+        )
+        .await?
+    } else {
+        ReusePlan::default()
+    };
+    let ingested_sources = ingest_foreign_sources_for_route(&mut store, request, route, &admitted_sources).await?;
+    let (cache_closure, mut store) =
+        hydrate_foreign_cache_for_route(store, request, route, &reuse, (&retained_outputs, &cache_urls)).await?;
+    let satisfied_derivations =
+        collect_satisfied_derivations(&mut store, request, route, cache_closure.as_ref()).await?;
+    Ok(PreparedForeignRealization {
+        route,
+        admitted,
+        cache_urls,
+        retained_outputs,
+        builder_keys,
+        root_locks,
+        reuse,
+        ingested_sources,
+        cache_closure,
+        satisfied_derivations,
+        store,
+    })
+}
+
+pub(crate) async fn realize_foreign_plan(
+    request: ForeignRealizationRequest<'_>,
+) -> Result<ForeignRealizationOutcome, RunError> {
+    let prepared = prepare_foreign_realization(&request).await?;
+    let (mut registry, expected_outputs) =
+        register_foreign_realization_units(request.plan, &prepared.admitted, prepared.route.is_cache_only)?;
+    let source_fetch_overrides = foreign_source_fetch_overrides(
+        request.plan,
+        &prepared.ingested_sources.facts,
+        &prepared.ingested_sources.payload_paths,
+    )?;
+    let source_policy = if request.offline || prepared.route.is_cache_hydrated {
+        FetchSourcePolicy::RequireOverride
+    } else {
+        FetchSourcePolicy::AllowNetwork
+    };
+    let build_config = foreign_realization_build_config(
+        &request,
+        prepared.route.is_cache_hydrated,
+        &prepared.cache_urls,
+        source_fetch_overrides,
+    );
+    let build_result = crunch_pipeline::build_registered_derivations(
+        &build_config,
+        prepared.store,
+        &mut registry,
+        RegisteredBuildRequest {
+            roots: &prepared.admitted.selected_root_paths,
+            expected_outputs: &expected_outputs,
+            retained_outputs: &prepared.retained_outputs,
+            source_policy,
+            cache_only: prepared.route.is_cache_only,
+            forbid_host_store_fallback: prepared.route.is_build_route,
+            satisfied_derivations: &prepared.satisfied_derivations,
+        },
+    )
+    .await
+    .map_err(|error| RunError::Internal(format!("realizing foreign derivation graph: {error}")))?;
+    if prepared.route.is_build_or_reuse {
+        assert_reused_roots_are_cache_hits(&build_result, &prepared.reuse, &request.plan.target_store_prefix)?;
+    }
     let diagnostic_persistence_failures =
         write_realization_logs(request.state_dir, &request.plan.target_store_prefix, &build_result);
     let base = ForeignReceiptInput {
         plan: request.plan,
         source_bundle_manifest_blake3: request.expected_source_bundle_blake3,
-        selected_root_node_ids: &admitted.selected_root_node_ids,
-        source_facts: &ingested_sources.facts,
+        selected_root_node_ids: &prepared.admitted.selected_root_node_ids,
+        source_facts: &prepared.ingested_sources.facts,
         build_result: &build_result,
         substitution_enabled: request.substitution_enabled,
         offline: request.offline,
-        ordered_cache_urls: &cache_urls,
-        cache_closure: cache_closure.as_ref(),
-        allow_pruned_units: build_or_reuse,
+        ordered_cache_urls: &prepared.cache_urls,
+        cache_closure: prepared.cache_closure.as_ref(),
+        allow_pruned_units: prepared.route.is_build_or_reuse,
     };
-    if !build_or_reuse {
-        return Ok(ForeignRealizationOutcome {
-            receipt: ForeignRealizationReceiptAny::V1(build_foreign_realization_receipt(base)?),
-            built_root_index: Vec::new(),
-            diagnostic_persistence_failures,
-            _root_locks: root_locks,
-        });
-    }
-    let trust_policy_blake3 = realization_trust_policy_blake3(&builder_keys, request.cache_keys)?;
-    let builder = builder_keys
-        .first()
-        .ok_or_else(|| RunError::Internal("foreign realization has no builder key".to_string()))?;
-    let input_closure_blake3 = realization_input_closure_blake3(
-        cache_closure.as_ref().map(|hydration| hydration.facts.as_slice()).unwrap_or(&[]),
-    )?;
-    let roots = build_v2_root_entries(
-        &reuse,
-        request.plan,
-        &build_result,
-        builder,
-        &trust_policy_blake3,
-        &input_closure_blake3,
-        request.build_cores,
-    )?;
-    let mut receipt = build_foreign_realization_receipt_v2(ForeignReceiptV2Input { base, roots })?;
-    mark_reused_units_already_present(&mut receipt.units, &reuse.reused_node_ids());
-    receipt.receipt_blake3 = foreign_realization_receipt_v2_digest(&receipt)?;
-    let index_derivations = built_root_index_derivations(&receipt);
-    let any = ForeignRealizationReceiptAny::V2(receipt);
-    let bytes = foreign_realization_receipt_any_bytes(&any)?;
-    let mut built_root_index = Vec::new();
-    for derivation in index_derivations {
-        built_root_index.push((built_root_index_path(request.state_dir, &derivation)?, bytes.clone()));
-    }
-    Ok(ForeignRealizationOutcome {
-        receipt: any,
-        built_root_index,
+    finalize_foreign_realization_outcome(FinalizeOutcomeContext {
+        request: &request,
+        base,
+        reuse: &prepared.reuse,
+        builder_keys: &prepared.builder_keys,
+        cache_closure: prepared.cache_closure.as_ref(),
         diagnostic_persistence_failures,
-        _root_locks: root_locks,
+        root_locks: prepared.root_locks,
     })
+}
+
+async fn collect_satisfied_derivations(
+    store: &mut StoreHandle,
+    request: &ForeignRealizationRequest<'_>,
+    route: RealizationRouteFlags,
+    cache_closure: Option<&CacheClosureHydration>,
+) -> Result<BTreeSet<String>, RunError> {
+    if !route.is_build_route {
+        return Ok(BTreeSet::new());
+    }
+    let mut satisfied_paths = cache_closure
+        .map(|hydration| hydration.facts.iter().map(|fact| fact.logical_path.clone()).collect::<BTreeSet<_>>())
+        .unwrap_or_default();
+    if route.is_build_or_reuse {
+        satisfied_paths.extend(locally_present_input_paths(store, request.plan, request.selected_root_node_ids).await?);
+    }
+    Ok(satisfied_input_derivations(request.plan, request.selected_root_node_ids, &satisfied_paths))
 }
 
 /// Persist every captured realization build log the way `mantle build` does.
@@ -469,7 +607,7 @@ fn write_realization_logs(
     assert!(!state_dir.as_os_str().is_empty(), "realization log state directory must not be empty");
     assert!(!store_dir.is_empty(), "realization log store prefix must not be empty");
     let logs_dir = state_dir.join("logs");
-    let mut failures = Vec::new();
+    let mut failures = Vec::with_capacity(result.outcomes.len().saturating_add(result.failed_roots.len()).max(1));
     if let Err(error) = std::fs::create_dir_all(&logs_dir) {
         failures.push(DiagnosticPersistenceFailure::create_log_dir(&logs_dir, &error));
         return failures;
@@ -552,7 +690,7 @@ async fn hydrate_cache_inputs(
         trust_unsigned: false,
         trusted_public_keys: request.trusted_keys.to_vec(),
     };
-    let mut offered = Vec::new();
+    let mut offered = Vec::with_capacity(retained_outputs.len());
     for root in retained_outputs {
         let is_offered = crunch_store::probe_http_cache_path(store, &cache_url, root, &pull_options)
             .await
@@ -582,7 +720,7 @@ async fn refuse_any_present_selected_root(
     store: &mut StoreHandle,
     retained_outputs: &[StorePath<String>],
 ) -> Result<(), RunError> {
-    let mut present = Vec::new();
+    let mut present = Vec::with_capacity(retained_outputs.len());
     for root in retained_outputs {
         if store
             .export_cached_path_info(root)
@@ -608,7 +746,7 @@ async fn locally_present_input_paths(
         if selected_root_node_ids.binary_search(&unit.node_id).is_ok() || unit.outputs.is_empty() {
             continue;
         }
-        let mut all_present = true;
+        let mut is_all_present = true;
         for path in unit.outputs.values() {
             let store_path = nix_compat::store_path::StorePath::from_absolute_path_with_prefix(
                 path.as_bytes(),
@@ -621,11 +759,11 @@ async fn locally_present_input_paths(
                 .map_err(|error| RunError::Internal(format!("checking foreign unit output {path}: {error}")))?
                 .is_none()
             {
-                all_present = false;
+                is_all_present = false;
                 break;
             }
         }
-        if all_present {
+        if is_all_present {
             present.extend(unit.outputs.values().cloned());
         }
     }
@@ -654,7 +792,7 @@ async fn hydration_for_absent_roots(
         trust_unsigned: false,
         trusted_public_keys: request.trusted_keys.to_vec(),
     };
-    let mut offered = Vec::new();
+    let mut offered = Vec::with_capacity(absent_roots.len());
     for root in &absent_roots {
         let is_offered = crunch_store::probe_http_cache_path(&store, &cache_url, root, &pull_options)
             .await
@@ -682,7 +820,7 @@ async fn hydration_for_absent_roots(
     };
     drop(store);
     let mut local = open_foreign_store(request, Vec::new()).await?;
-    let mut present = Vec::new();
+    let mut present = Vec::with_capacity(absent_roots.len());
     for root in &absent_roots {
         if local
             .export_cached_path_info(root)
@@ -742,7 +880,7 @@ fn selected_root_groups(
     plan: &ForeignExecutablePlan,
     selected_root_node_ids: &[String],
 ) -> Result<Vec<SelectedRootGroup>, RunError> {
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(plan.selected_roots.len());
     let mut output_count = 0usize;
     for root in &plan.selected_roots {
         if selected_root_node_ids.binary_search(&root.node_id).is_err() {
@@ -828,8 +966,9 @@ fn acquire_root_locks(
         .filter(|root| selected_root_node_ids.binary_search(&root.node_id).is_ok())
         .map(|root| root.target_derivation.clone())
         .collect::<Vec<_>>();
-    let mut locks = Vec::new();
-    for path in acquisition_paths(state_dir, ROOT_LOCK_SUBDIR, ROOT_LOCK_SUFFIX, &derivations)? {
+    let lock_paths = acquisition_paths(state_dir, ROOT_LOCK_SUBDIR, ROOT_LOCK_SUFFIX, &derivations)?;
+    let mut locks = Vec::with_capacity(lock_paths.len());
+    for path in lock_paths {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -867,14 +1006,14 @@ async fn classify_present_selected_roots(
     let mut decisions = Vec::with_capacity(groups.len());
     for group in groups {
         let mut present = Vec::with_capacity(group.outputs.len());
-        let mut all_present = true;
+        let mut is_all_present = true;
         for output in &group.outputs {
             let Some(path_info) = store
                 .export_cached_path_info(&output.path)
                 .await
                 .map_err(|error| RunError::Internal(format!("checking selected root {}: {error}", output.path)))?
             else {
-                all_present = false;
+                is_all_present = false;
                 break;
             };
             let Some(node) = store
@@ -882,12 +1021,12 @@ async fn classify_present_selected_roots(
                 .await
                 .map_err(|error| RunError::Internal(format!("loading selected root {}: {error}", output.path)))?
             else {
-                all_present = false;
+                is_all_present = false;
                 break;
             };
             present.push((output, path_info, node));
         }
-        if !all_present {
+        if !is_all_present {
             decisions.push(RootGroupDecision {
                 group,
                 output_facts: None,
@@ -953,29 +1092,83 @@ fn assert_reused_roots_are_cache_hits(
     Ok(())
 }
 
-fn build_v2_root_entries(
-    reuse: &ReusePlan,
-    plan: &ForeignExecutablePlan,
-    build_result: &crunch_pipeline::RegisteredBuildResult,
-    builder: &BuilderKey,
-    trust_policy_blake3: &str,
-    input_closure_blake3: &str,
+struct V2RootEntriesInput<'a> {
+    reuse: &'a ReusePlan,
+    plan: &'a ForeignExecutablePlan,
+    build_result: &'a crunch_pipeline::RegisteredBuildResult,
+    builder: &'a BuilderKey,
+    trust_policy_blake3: &'a str,
+    input_closure_blake3: &'a str,
     build_cores: u32,
-) -> Result<Vec<ForeignRealizationRoot>, RunError> {
-    assert!(build_cores > 0, "build cores must be at least one");
-    if build_result.failed_roots.is_empty() {
-        debug_assert!(!reuse.groups.is_empty(), "a successful build route has selected root groups");
+}
+
+fn build_v2_built_root_entry(
+    input: &V2RootEntriesInput<'_>,
+    group: &SelectedRootGroup,
+    unit: &crate::foreign_executable_plan::ExecutableNativeUnit,
+    output: &SelectedRootOutput,
+    built_signer: &ForeignRealizationSigner,
+) -> Result<Option<ForeignRealizationRoot>, RunError> {
+    let store_dir = input.plan.target_store_prefix.as_str();
+    let realized = input
+        .build_result
+        .outputs
+        .iter()
+        .find(|result| result.unit_id == group.node_id && result.output_name == output.output_name);
+    let Some(realized) = realized else {
+        if input.build_result.failed_roots.is_empty() {
+            return Err(RunError::Internal(format!(
+                "built foreign root {}:{} has no realized output",
+                group.node_id, output.output_name
+            )));
+        }
+        return Ok(None);
+    };
+    let mut references = realized
+        .path_info
+        .references
+        .iter()
+        .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
+        .collect::<Vec<_>>();
+    references.sort();
+    references.dedup();
+    let nar_sha256 = HEXLOWER.encode(&realized.path_info.nar_sha256);
+    let root_path = output.path.to_string();
+    Ok(Some(built_root_entry(BuiltRootEntryInput {
+        node_id: &group.node_id,
+        target_derivation: &group.target_derivation,
+        output_name: &output.output_name,
+        path: &root_path,
+        nar_sha256: &nar_sha256,
+        nar_size: realized.path_info.nar_size,
+        references: &references,
+        signer: built_signer.clone(),
+        trust_policy_blake3: input.trust_policy_blake3,
+        built: ForeignRootBuilt {
+            mantle_version: env!("CARGO_PKG_VERSION").to_string(),
+            execution_profile_digest_blake3: unit.execution_profile_digest_blake3.clone(),
+            input_closure_blake3: input.input_closure_blake3.to_string(),
+            build_cores: (input.build_cores != crate::foreign_import_cmd::DEFAULT_FOREIGN_BUILD_CORES)
+                .then_some(input.build_cores),
+        },
+    })))
+}
+
+fn build_v2_root_entries(input: V2RootEntriesInput<'_>) -> Result<Vec<ForeignRealizationRoot>, RunError> {
+    assert!(input.build_cores > 0, "build cores must be at least one");
+    if input.build_result.failed_roots.is_empty() {
+        debug_assert!(!input.reuse.groups.is_empty(), "a successful build route has selected root groups");
     }
-    let store_dir = plan.target_store_prefix.as_str();
     let built_signer = ForeignRealizationSigner {
-        key_name: builder.name.clone(),
-        public_key_blake3: builder.public_key_blake3.clone(),
+        key_name: input.builder.name.clone(),
+        public_key_blake3: input.builder.public_key_blake3.clone(),
         role: BUILDER_SIGNER_ROLE.to_string(),
     };
-    let mut roots = Vec::new();
-    for decision in &reuse.groups {
+    let total_outputs: usize = input.reuse.groups.iter().map(|decision| decision.group.outputs.len()).sum();
+    let mut roots = Vec::with_capacity(total_outputs);
+    for decision in &input.reuse.groups {
         let group = &decision.group;
-        let unit = plan.native_units.iter().find(|unit| unit.node_id == group.node_id).ok_or_else(|| {
+        let unit = input.plan.native_units.iter().find(|unit| unit.node_id == group.node_id).ok_or_else(|| {
             RunError::Internal(format!("foreign root unit is absent from the plan: {}", group.node_id))
         })?;
         if let Some(facts) = decision.output_facts.as_ref() {
@@ -994,55 +1187,16 @@ fn build_v2_root_entries(
                         public_key_blake3: fact.signer_public_key_blake3.clone(),
                         role: BUILDER_SIGNER_ROLE.to_string(),
                     },
-                    trust_policy_blake3,
+                    trust_policy_blake3: input.trust_policy_blake3,
                     original_receipt_blake3: &fact.original_receipt_blake3,
                 }));
             }
             continue;
         }
         for output in &group.outputs {
-            let realized = build_result
-                .outputs
-                .iter()
-                .find(|result| result.unit_id == group.node_id && result.output_name == output.output_name);
-            let Some(realized) = realized else {
-                if build_result.failed_roots.is_empty() {
-                    return Err(RunError::Internal(format!(
-                        "built foreign root {}:{} has no realized output",
-                        group.node_id, output.output_name
-                    )));
-                }
-                continue;
-            };
-            let mut references = realized
-                .path_info
-                .references
-                .iter()
-                .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
-                .collect::<Vec<_>>();
-            references.sort();
-            references.dedup();
-            let nar_sha256 = HEXLOWER.encode(&realized.path_info.nar_sha256);
-            let root_path = output.path.to_string();
-            roots.push(built_root_entry(BuiltRootEntryInput {
-                node_id: &group.node_id,
-                target_derivation: &group.target_derivation,
-                output_name: &output.output_name,
-                path: &root_path,
-                nar_sha256: &nar_sha256,
-                nar_size: realized.path_info.nar_size,
-                references: &references,
-                signer: built_signer.clone(),
-                trust_policy_blake3,
-                built: ForeignRootBuilt {
-                    mantle_version: env!("CARGO_PKG_VERSION").to_string(),
-                    execution_profile_digest_blake3: unit.execution_profile_digest_blake3.clone(),
-                    input_closure_blake3: input_closure_blake3.to_string(),
-                    // Recorded only for an explicit override, so default receipts stay unchanged.
-                    build_cores: (build_cores != crate::foreign_import_cmd::DEFAULT_FOREIGN_BUILD_CORES)
-                        .then_some(build_cores),
-                },
-            }));
+            if let Some(entry) = build_v2_built_root_entry(&input, group, unit, output, &built_signer)? {
+                roots.push(entry);
+            }
         }
     }
     Ok(roots)
@@ -1128,6 +1282,69 @@ fn cache_only_observer_derivation(derivation: &Derivation) -> Derivation {
     observer
 }
 
+async fn verify_hydrated_closure_member(
+    store: &mut StoreHandle,
+    member: &crunch_store::HttpClosurePlanMember,
+    plan: &ForeignExecutablePlan,
+    trusted_keys: &[nix_compat::narinfo::VerifyingKey],
+    imported_paths: &BTreeSet<&str>,
+) -> Result<ForeignCacheClosureFact, RunError> {
+    let path = StorePath::<String>::from_bytes(member.store_path.as_bytes()).map_err(|error| {
+        RunError::Internal(format!("parsing hydrated foreign cache closure member {}: {error}", member.store_path))
+    })?;
+    let path_info = store
+        .cached_path_info(&path)
+        .await
+        .map_err(|error| RunError::Internal(format!("checking hydrated foreign cache closure path {path}: {error}")))?
+        .ok_or_else(|| RunError::Internal(format!("hydrated foreign cache closure path is missing: {path}")))?;
+    let verification = crunch_build::signing::verify_pathinfo_signatures_with_store_dir(
+        &path_info,
+        trusted_keys,
+        &plan.target_store_prefix,
+    );
+    if !verification.is_trusted() {
+        return Err(RunError::Internal(format!("foreign cache closure PathInfo has no trusted signature: {path}")));
+    }
+    let mut references = path_info
+        .references
+        .iter()
+        .map(|reference| reference.to_absolute_path_with_prefix(&plan.target_store_prefix))
+        .collect::<Vec<_>>();
+    references.sort();
+    references.dedup();
+    let member_references = member
+        .references
+        .iter()
+        .map(|reference| format!("{}/{}", plan.target_store_prefix, reference))
+        .collect::<Vec<_>>();
+    if path_info.nar_size != member.nar_size
+        || HEXLOWER.encode(&path_info.nar_sha256) != member.nar_sha256_hex
+        || references != member_references
+    {
+        return Err(RunError::Internal(format!(
+            "hydrated foreign cache closure PathInfo changed after preflight: {path}"
+        )));
+    }
+    let mut signature_names =
+        path_info.signatures.iter().map(|signature| signature.name().to_string()).collect::<Vec<_>>();
+    signature_names.sort();
+    signature_names.dedup();
+    Ok(ForeignCacheClosureFact {
+        logical_path: path.to_absolute_path_with_prefix(&plan.target_store_prefix),
+        nar_sha256: member.nar_sha256_hex.clone(),
+        nar_size: member.nar_size,
+        references,
+        signature_names,
+        disposition: if imported_paths.contains(member.store_path.as_str()) {
+            "remote-substituted".to_string()
+        } else {
+            "local-reuse".to_string()
+        },
+        depth: usize::try_from(member.depth)
+            .map_err(|_| RunError::Internal("foreign cache closure depth does not fit usize".to_string()))?,
+    })
+}
+
 async fn hydrate_signed_cache_closure(
     store: &mut StoreHandle,
     roots: &[StorePath<String>],
@@ -1184,62 +1401,7 @@ async fn hydrate_signed_cache_closure(
     let imported_paths = report.pull.paths.iter().map(|path| path.store_path.as_str()).collect::<BTreeSet<_>>();
     let mut facts = Vec::with_capacity(report.plan.members.len());
     for member in &report.plan.members {
-        let path = StorePath::<String>::from_bytes(member.store_path.as_bytes()).map_err(|error| {
-            RunError::Internal(format!("parsing hydrated foreign cache closure member {}: {error}", member.store_path))
-        })?;
-        let path_info = store
-            .cached_path_info(&path)
-            .await
-            .map_err(|error| {
-                RunError::Internal(format!("checking hydrated foreign cache closure path {path}: {error}"))
-            })?
-            .ok_or_else(|| RunError::Internal(format!("hydrated foreign cache closure path is missing: {path}")))?;
-        let verification = crunch_build::signing::verify_pathinfo_signatures_with_store_dir(
-            &path_info,
-            trusted_keys,
-            &plan.target_store_prefix,
-        );
-        if !verification.is_trusted() {
-            return Err(RunError::Internal(format!("foreign cache closure PathInfo has no trusted signature: {path}")));
-        }
-        let mut references = path_info
-            .references
-            .iter()
-            .map(|reference| reference.to_absolute_path_with_prefix(&plan.target_store_prefix))
-            .collect::<Vec<_>>();
-        references.sort();
-        references.dedup();
-        let member_references = member
-            .references
-            .iter()
-            .map(|reference| format!("{}/{}", plan.target_store_prefix, reference))
-            .collect::<Vec<_>>();
-        if path_info.nar_size != member.nar_size
-            || HEXLOWER.encode(&path_info.nar_sha256) != member.nar_sha256_hex
-            || references != member_references
-        {
-            return Err(RunError::Internal(format!(
-                "hydrated foreign cache closure PathInfo changed after preflight: {path}"
-            )));
-        }
-        let mut signature_names =
-            path_info.signatures.iter().map(|signature| signature.name().to_string()).collect::<Vec<_>>();
-        signature_names.sort();
-        signature_names.dedup();
-        facts.push(ForeignCacheClosureFact {
-            logical_path: path.to_absolute_path_with_prefix(&plan.target_store_prefix),
-            nar_sha256: member.nar_sha256_hex.clone(),
-            nar_size: member.nar_size,
-            references,
-            signature_names,
-            disposition: if imported_paths.contains(member.store_path.as_str()) {
-                "remote-substituted".to_string()
-            } else {
-                "local-reuse".to_string()
-            },
-            depth: usize::try_from(member.depth)
-                .map_err(|_| RunError::Internal("foreign cache closure depth does not fit usize".to_string()))?,
-        });
+        facts.push(verify_hydrated_closure_member(store, member, plan, trusted_keys, &imported_paths).await?);
     }
     facts.sort_by(|left, right| left.logical_path.cmp(&right.logical_path));
     Ok(CacheClosureHydration { policy_blake3, facts })
@@ -1322,7 +1484,7 @@ fn validate_prepared_cache_closure(
 
 fn receipt_bound_cache_urls(plan: &ForeignExecutablePlan) -> Result<Vec<String>, RunError> {
     let mut seen = BTreeSet::new();
-    let mut urls = Vec::new();
+    let mut urls = Vec::with_capacity(plan.substitution_audit.len().min(MAX_RECEIPT_BOUND_CACHE_URLS));
     for audit in &plan.substitution_audit {
         if !audit.store_admission_required {
             return Err(RunError::Internal(format!(
@@ -1331,11 +1493,13 @@ fn receipt_bound_cache_urls(plan: &ForeignExecutablePlan) -> Result<Vec<String>,
             )));
         }
         if seen.insert(audit.cache_url.clone()) {
+            if urls.len() >= MAX_RECEIPT_BOUND_CACHE_URLS {
+                return Err(RunError::Internal(format!(
+                    "foreign plan cache URL count exceeds {MAX_RECEIPT_BOUND_CACHE_URLS}"
+                )));
+            }
             urls.push(audit.cache_url.clone());
         }
-    }
-    if urls.len() > MAX_RECEIPT_BOUND_CACHE_URLS {
-        return Err(RunError::Internal(format!("foreign plan cache URL count exceeds {MAX_RECEIPT_BOUND_CACHE_URLS}")));
     }
     Ok(urls)
 }
@@ -1344,7 +1508,8 @@ fn selected_root_output_paths(
     plan: &ForeignExecutablePlan,
     selected_root_node_ids: &[String],
 ) -> Result<Vec<nix_compat::store_path::StorePath<String>>, RunError> {
-    let mut outputs = Vec::new();
+    let capacity: usize = plan.selected_roots.iter().map(|root| root.target_outputs.len()).sum();
+    let mut outputs = Vec::with_capacity(capacity);
     for root in &plan.selected_roots {
         if selected_root_node_ids.binary_search(&root.node_id).is_err() {
             continue;
@@ -1369,12 +1534,10 @@ fn selected_root_output_paths(
     Ok(outputs)
 }
 
-async fn ingest_admitted_foreign_sources(
-    admitted_sources: &[AdmittedForeignSource],
+fn prepare_admitted_foreign_sources<'a>(
+    admitted_sources: &'a [AdmittedForeignSource],
     source_bundle: &SourceBundleManifest,
-    source_admission: &mut crunch_store::SourceAdmission<'_>,
-    signing_key: &SigningKey<ed25519_dalek::SigningKey>,
-) -> Result<IngestedForeignSources, RunError> {
+) -> Result<Vec<(&'a AdmittedForeignSource, std::path::PathBuf, tempfile::TempDir)>, RunError> {
     let mut prepared = Vec::with_capacity(admitted_sources.len());
     for admitted in admitted_sources {
         let record = source_bundle.records.get(admitted.record_index).ok_or_else(|| {
@@ -1394,6 +1557,16 @@ async fn ingest_admitted_foreign_sources(
         materialize_source_record_exact_payload(record, &payload_path)?;
         prepared.push((admitted, payload_path, scratch));
     }
+    Ok(prepared)
+}
+
+async fn ingest_admitted_foreign_sources(
+    admitted_sources: &[AdmittedForeignSource],
+    source_bundle: &SourceBundleManifest,
+    source_admission: &mut crunch_store::SourceAdmission<'_>,
+    signing_key: &SigningKey<ed25519_dalek::SigningKey>,
+) -> Result<IngestedForeignSources, RunError> {
+    let prepared = prepare_admitted_foreign_sources(admitted_sources, source_bundle)?;
     for (admitted, payload_path, _) in &prepared {
         source_admission
             .preflight(VerifiedSourceIngestRequest {

@@ -626,54 +626,23 @@ struct BuildJsonReportInput<'a> {
     live_cpu_report: Option<&'a crunch_build::LiveCpuDiagnosticsReport>,
 }
 
-fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
-    let BuildJsonReportInput {
-        config,
-        result,
-        logs_dir,
-        diagnostic_persistence_failures,
-        frontend_artifact_attestations,
-        live_cpu_report,
-    } = input;
-    debug_assert_eq!(config.hermeticity_mode, result.hermeticity_mode, "config/result hermeticity modes must match");
-    let mut outcome_rows = build_outcome_reports(config, result, logs_dir);
-    if let Some(cpu_report) = live_cpu_report {
-        let human = format_live_cpu_human_summary(&cpu_report.aggregate);
-        tracing::debug!(summary = %human, "projected live CPU diagnostics into build report");
-        for outcome in &mut outcome_rows {
-            if let Some(attempt) = cpu_report.attempts.iter().find(|row| row.drv_key == outcome.drv_key) {
-                outcome.live_cpu_diagnostics = Some(build_json_live_cpu_attempt_dto(attempt));
-            }
+fn attach_live_cpu_diagnostics(
+    outcome_rows: &mut [BuildJsonOutcome],
+    live_cpu_report: Option<&crunch_build::LiveCpuDiagnosticsReport>,
+) {
+    let Some(cpu_report) = live_cpu_report else {
+        return;
+    };
+    let human = format_live_cpu_human_summary(&cpu_report.aggregate);
+    tracing::debug!(summary = %human, "projected live CPU diagnostics into build report");
+    for outcome in outcome_rows {
+        if let Some(attempt) = cpu_report.attempts.iter().find(|row| row.drv_key == outcome.drv_key) {
+            outcome.live_cpu_diagnostics = Some(build_json_live_cpu_attempt_dto(attempt));
         }
     }
-    let (ast_grep_structural_evidence, ast_grep_structural_evidence_diagnostics) =
-        build_ast_grep_structural_evidence_reports(&outcome_rows);
-    let cargo_store_paths = OfflineCargoStorePaths {
-        logical_prefix: Path::new(&config.store_dir),
-        physical_root: &config.output_dir,
-    };
-    let (cargo_build_evidence, cargo_build_evidence_diagnostics) =
-        build_cargo_build_evidence_reports(&outcome_rows, cargo_store_paths);
-    let failure_rows = build_failure_envelopes(result, &config.store_dir, logs_dir);
-    let counts = build_counts(&outcome_rows, &failure_rows);
-    let hermeticity_audit_events = result
-        .hermeticity_audit_events
-        .iter()
-        .map(|event| BuildJsonHermeticityAuditEvent {
-            kind: event.kind.as_str().to_string(),
-            detail: event.detail.clone(),
-        })
-        .collect();
-    let fod_mismatches = result.fod_mismatches.clone();
-    let build_environment_rows = build_environment_reports(result);
-    let finish_gate_rows = result.finish_gate_reports.clone();
-    let network_policy_rows = build_network_policy_reports(result);
-    let workspace_rows = result.workspace_reports.clone();
-    let action_result_rows = result.action_result_reports.clone();
-    let native_dynamic_plans = build_native_dynamic_plan_reports(result, &config.store_dir);
-    let plan_output_bindings = build_plan_output_binding_reports(result, &config.store_dir);
-    let scheduler_priority_decisions = result.priority_decisions.clone();
-    let overlay_plan_blake3 = result.overlay_report.as_ref().map(|report| report.plan_blake3.clone());
+}
+
+fn build_overlay_base_generations(result: &PipelineResult) -> Vec<BuildJsonOverlayBaseGeneration> {
     let overlay_base_generations = result.overlay_report.as_ref().map_or_else(Vec::new, |report| {
         report
             .bases
@@ -687,6 +656,10 @@ fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
     });
     debug_assert!(overlay_base_generations.len() <= MAX_OVERLAY_BASE_LAYERS);
     debug_assert!(overlay_base_generations.iter().all(|base| base.layer_index >= MIN_OVERLAY_BASE_LAYER_INDEX));
+    overlay_base_generations
+}
+
+fn build_store_layer_selections(result: &PipelineResult) -> Vec<BuildJsonStoreLayerSelection> {
     let store_layer_selections = result
         .store_layer_selections
         .iter()
@@ -706,6 +679,40 @@ fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
     debug_assert!(store_layer_selections.iter().all(|selection| {
         !selection.selected_layer.is_empty() && selection.selected_layer.len() <= MAX_STORE_LAYER_LABEL_BYTES
     }));
+    store_layer_selections
+}
+
+fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
+    let BuildJsonReportInput {
+        config,
+        result,
+        logs_dir,
+        diagnostic_persistence_failures,
+        frontend_artifact_attestations,
+        live_cpu_report,
+    } = input;
+    debug_assert_eq!(config.hermeticity_mode, result.hermeticity_mode, "config/result hermeticity modes must match");
+    let mut outcome_rows = build_outcome_reports(config, result, logs_dir);
+    attach_live_cpu_diagnostics(&mut outcome_rows, live_cpu_report);
+    let (ast_grep_structural_evidence, ast_grep_structural_evidence_diagnostics) =
+        build_ast_grep_structural_evidence_reports(&outcome_rows);
+    let cargo_store_paths = OfflineCargoStorePaths {
+        logical_prefix: Path::new(&config.store_dir),
+        physical_root: &config.output_dir,
+    };
+    let (cargo_build_evidence, cargo_build_evidence_diagnostics) =
+        build_cargo_build_evidence_reports(&outcome_rows, cargo_store_paths);
+    let failure_rows = build_failure_envelopes(result, &config.store_dir, logs_dir);
+    let counts = build_counts(&outcome_rows, &failure_rows);
+    let hermeticity_audit_events = result
+        .hermeticity_audit_events
+        .iter()
+        .map(|event| BuildJsonHermeticityAuditEvent {
+            kind: event.kind.as_str().to_string(),
+            detail: event.detail.clone(),
+        })
+        .collect();
+    let overlay_plan_blake3 = result.overlay_report.as_ref().map(|report| report.plan_blake3.clone());
     let remote_telemetry_events = result
         .priority_decisions
         .iter()
@@ -721,17 +728,17 @@ fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
         scheduler_policy: config.scheduling_policy.clone(),
         hermeticity_mode: result.hermeticity_mode.as_str().to_string(),
         hermeticity_audit_events,
-        build_environment_reports: build_environment_rows,
-        finish_gates: finish_gate_rows,
-        network_policy_reports: network_policy_rows,
-        workspace_reports: workspace_rows,
-        action_result_reports: action_result_rows,
-        native_dynamic_plans,
-        plan_output_bindings,
-        scheduler_priority_decisions,
-        overlay_base_generations,
+        build_environment_reports: build_environment_reports(result),
+        finish_gates: result.finish_gate_reports.clone(),
+        network_policy_reports: build_network_policy_reports(result),
+        workspace_reports: result.workspace_reports.clone(),
+        action_result_reports: result.action_result_reports.clone(),
+        native_dynamic_plans: build_native_dynamic_plan_reports(result, &config.store_dir),
+        plan_output_bindings: build_plan_output_binding_reports(result, &config.store_dir),
+        scheduler_priority_decisions: result.priority_decisions.clone(),
+        overlay_base_generations: build_overlay_base_generations(result),
         overlay_plan_blake3,
-        store_layer_selections,
+        store_layer_selections: build_store_layer_selections(result),
         remote_telemetry_events,
         pool_goal_observations: result.pool_goal_observations.clone(),
         remote_observability: None,
@@ -744,7 +751,7 @@ fn build_json_report(input: BuildJsonReportInput<'_>) -> BuildJsonReport {
         counts,
         outcomes: outcome_rows,
         failed: failure_rows,
-        fod_mismatches,
+        fod_mismatches: result.fod_mismatches.clone(),
     }
 }
 
@@ -941,7 +948,7 @@ fn build_ast_grep_structural_evidence_reports(
         for output in &outcome.outputs {
             match ast_grep_structural_evidence_for_output(outcome, output) {
                 AstGrepStructuralEvidenceOutcome::Absent => {}
-                AstGrepStructuralEvidenceOutcome::Valid(report) => evidence_rows.push(report),
+                AstGrepStructuralEvidenceOutcome::Valid(report) => evidence_rows.push(*report),
                 AstGrepStructuralEvidenceOutcome::Invalid(diagnostic) => diagnostics.push(diagnostic),
             }
         }
@@ -963,14 +970,14 @@ fn ast_grep_structural_evidence_for_output(
     debug_assert!(!output.name.is_empty());
     match read_ast_grep_evidence(&evidence_path) {
         Ok(None) => AstGrepStructuralEvidenceOutcome::Absent,
-        Ok(Some(loaded)) => AstGrepStructuralEvidenceOutcome::Valid(BuildJsonAstGrepStructuralEvidence {
+        Ok(Some(loaded)) => AstGrepStructuralEvidenceOutcome::Valid(Box::new(BuildJsonAstGrepStructuralEvidence {
             label: outcome.label.clone(),
             output_name: output.name.clone(),
             evidence_path: evidence_path.display().to_string(),
             sidecar_file_digest_blake3: loaded.sidecar_file_digest_blake3,
             sidecar_canonical_digest_blake3: loaded.sidecar_canonical_digest_blake3,
             evidence: loaded.evidence,
-        }),
+        })),
         Err(error) => AstGrepStructuralEvidenceOutcome::Invalid(BuildJsonAstGrepStructuralEvidenceDiagnostic {
             label: outcome.label.clone(),
             output_name: output.name.clone(),
@@ -995,9 +1002,9 @@ impl OfflineCargoStorePaths<'_> {
             return Ok(path.to_path_buf());
         };
         let mut components = relative.components();
-        let valid_root = matches!(components.next(), Some(std::path::Component::Normal(root))
+        let is_valid_root = matches!(components.next(), Some(std::path::Component::Normal(root))
             if nix_compat::store_path::StorePathRef::from_bytes(root.as_encoded_bytes()).is_ok());
-        if !valid_root
+        if !is_valid_root
             || !components.all(|component| matches!(component, std::path::Component::Normal(_)))
             || logical_path.split('/').any(|component| component == "." || component == "..")
         {
@@ -1025,7 +1032,7 @@ fn build_cargo_build_evidence_reports(
         for output in &outcome.outputs {
             match cargo_build_evidence_for_output(outcome, output, store_paths) {
                 CargoBuildEvidenceOutcome::Absent => {}
-                CargoBuildEvidenceOutcome::Valid(report) => evidence_rows.push(report),
+                CargoBuildEvidenceOutcome::Valid(report) => evidence_rows.push(*report),
                 CargoBuildEvidenceOutcome::Invalid(diagnostic) => diagnostics.push(diagnostic),
             }
         }
@@ -1048,26 +1055,29 @@ fn cargo_build_evidence_for_output(
     debug_assert!(!output.name.is_empty());
     match read_offline_cargo_evidence(&evidence_path, store_paths) {
         OfflineCargoEvidenceRead::Missing => CargoBuildEvidenceOutcome::Absent,
-        OfflineCargoEvidenceRead::Valid(evidence) => CargoBuildEvidenceOutcome::Valid(BuildJsonCargoBuildEvidence {
-            label: outcome.label.clone(),
-            output_name: output.name.clone(),
-            claim_class: evidence.claim_class,
-            project_build_status: evidence.project_build_status,
-            evidence_path: evidence_path.display().to_string(),
-            evidence_schema: evidence.evidence_schema,
-            evidence_version: evidence.evidence_version,
-            evidence_kind: evidence.evidence_kind,
-            target: evidence.target,
-            profile: evidence.profile,
-            binary: evidence.binary,
-            lockfile: evidence.lockfile,
-            cargo_command: evidence.cargo_command,
-            network_policy: evidence.network_policy,
-            output: evidence.output,
-            source_closure: evidence.source_closure,
-            toolchain: evidence.toolchain,
-            non_claims: evidence.non_claims,
-        }),
+        OfflineCargoEvidenceRead::Valid(evidence) => {
+            let evidence = *evidence;
+            CargoBuildEvidenceOutcome::Valid(Box::new(BuildJsonCargoBuildEvidence {
+                label: outcome.label.clone(),
+                output_name: output.name.clone(),
+                claim_class: evidence.claim_class,
+                project_build_status: evidence.project_build_status,
+                evidence_path: evidence_path.display().to_string(),
+                evidence_schema: evidence.evidence_schema,
+                evidence_version: evidence.evidence_version,
+                evidence_kind: evidence.evidence_kind,
+                target: evidence.target,
+                profile: evidence.profile,
+                binary: evidence.binary,
+                lockfile: evidence.lockfile,
+                cargo_command: evidence.cargo_command,
+                network_policy: evidence.network_policy,
+                output: evidence.output,
+                source_closure: evidence.source_closure,
+                toolchain: evidence.toolchain,
+                non_claims: evidence.non_claims,
+            }))
+        }
         OfflineCargoEvidenceRead::Invalid { blocker_class, message } => {
             CargoBuildEvidenceOutcome::Invalid(BuildJsonCargoBuildEvidenceDiagnostic {
                 label: outcome.label.clone(),
@@ -1134,7 +1144,7 @@ fn read_legacy_offline_cargo_evidence(value: serde_json::Value) -> OfflineCargoE
     }
     debug_assert!(blockers.is_empty());
     debug_assert_eq!(evidence.schema, crate::offline_cargo::OFFLINE_CARGO_EVIDENCE_SCHEMA_V1);
-    OfflineCargoEvidenceRead::Valid(OfflineCargoEvidenceReport {
+    OfflineCargoEvidenceRead::Valid(Box::new(OfflineCargoEvidenceReport {
         claim_class: evidence.claim_class,
         project_build_status: evidence.project_build_status,
         evidence_schema: evidence.schema,
@@ -1150,7 +1160,7 @@ fn read_legacy_offline_cargo_evidence(value: serde_json::Value) -> OfflineCargoE
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
         toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
-    })
+    }))
 }
 
 fn read_digest_bound_offline_cargo_evidence(
@@ -1175,7 +1185,7 @@ fn read_digest_bound_offline_cargo_evidence(
     }
     debug_assert!(blockers.is_empty());
     debug_assert_eq!(evidence.schema, crate::offline_cargo::OFFLINE_CARGO_EVIDENCE_SCHEMA_V2);
-    OfflineCargoEvidenceRead::Valid(OfflineCargoEvidenceReport {
+    OfflineCargoEvidenceRead::Valid(Box::new(OfflineCargoEvidenceReport {
         claim_class: evidence.claim_class,
         project_build_status: evidence.project_build_status,
         evidence_schema: evidence.schema,
@@ -1191,7 +1201,7 @@ fn read_digest_bound_offline_cargo_evidence(
         source_closure: evidence.source_closure.into_iter().map(report_input).collect(),
         toolchain: evidence.toolchain,
         non_claims: evidence.non_claims,
-    })
+    }))
 }
 
 fn enrich_digest_bound_evidence(
@@ -1280,13 +1290,13 @@ fn report_input(input: crate::offline_cargo::OfflineCargoEvidenceInput) -> Build
 
 enum AstGrepStructuralEvidenceOutcome {
     Absent,
-    Valid(BuildJsonAstGrepStructuralEvidence),
+    Valid(Box<BuildJsonAstGrepStructuralEvidence>),
     Invalid(BuildJsonAstGrepStructuralEvidenceDiagnostic),
 }
 
 enum CargoBuildEvidenceOutcome {
     Absent,
-    Valid(BuildJsonCargoBuildEvidence),
+    Valid(Box<BuildJsonCargoBuildEvidence>),
     Invalid(BuildJsonCargoBuildEvidenceDiagnostic),
 }
 
@@ -1310,7 +1320,7 @@ struct OfflineCargoEvidenceReport {
 
 enum OfflineCargoEvidenceRead {
     Missing,
-    Valid(OfflineCargoEvidenceReport),
+    Valid(Box<OfflineCargoEvidenceReport>),
     Invalid { blocker_class: String, message: String },
 }
 

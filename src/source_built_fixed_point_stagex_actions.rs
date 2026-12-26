@@ -54,8 +54,12 @@ pub(crate) struct ExpandedNode {
     pub(crate) outputs: BTreeMap<String, ArtifactRef>,
     /// Lineage inputs the authored expansion supersedes, keyed by original
     /// identity with the authored reason.
-    #[serde(default)]
+    #[serde(default = "empty_input_dispositions")]
     pub(crate) input_dispositions: BTreeMap<String, String>,
+}
+
+fn empty_input_dispositions() -> BTreeMap<String, String> {
+    BTreeMap::new()
 }
 
 impl ExpandedNode {
@@ -112,18 +116,28 @@ fn error(message: impl Into<String>) -> RunError {
     RunError::Build(format!("StageX source actions: {}", message.into()))
 }
 
+pub(crate) struct StagexPrepareRequest<'a> {
+    pub(crate) proof: &'a SourceBuiltFixedPointPlan,
+    pub(crate) transition_ref: &'a ArtifactRef,
+    pub(crate) publication_ref: &'a ArtifactRef,
+    pub(crate) paths: &'a [RecipePaths<'a>; 2],
+    pub(crate) prior: &'a [&'a PreparedRecipe],
+    pub(crate) host_digest: &'a str,
+}
+
 /// Both selectors must name source programs in the admitted StageX bundle.
 /// Each has a sibling `<member>.expansion.json` source product. These inputs
 /// are currently absent from the legacy transition route: neither its report,
 /// plan, nor copied provider binaries can substitute for either source program.
-pub(crate) fn prepare_actions(
-    proof: &SourceBuiltFixedPointPlan,
-    transition_ref: &ArtifactRef,
-    publication_ref: &ArtifactRef,
-    paths: &[RecipePaths<'_>; 2],
-    prior: &[&PreparedRecipe],
-    host_digest: &str,
-) -> Result<PreparedStagexActions, RunError> {
+pub(crate) fn prepare_actions(request: StagexPrepareRequest<'_>) -> Result<PreparedStagexActions, RunError> {
+    let StagexPrepareRequest {
+        proof,
+        transition_ref,
+        publication_ref,
+        paths,
+        prior,
+        host_digest,
+    } = request;
     if paths[0].runtime_root == paths[1].runtime_root {
         return Err(error("transition and publication require distinct runtime roots"));
     }
@@ -338,7 +352,19 @@ fn validate_transition(
             return Err(error(format!("missing original generated artifact {}", generated.id)));
         }
     }
-    let mut omitted = Vec::new();
+    validate_transition_inputs_and_graph(lineage, index, prepared, &dependencies, &artifacts)
+}
+
+fn validate_transition_inputs_and_graph(
+    lineage: &crunch_bootstrap_core::LineageManifest,
+    index: &TransitionIndex,
+    prepared: &PreparedRecipe,
+    dependencies: &RecipeDependencyIndex<'_>,
+    artifacts: &BTreeMap<String, ArtifactRef>,
+) -> Result<(), RunError> {
+    const MAX_OMITTED_PREVIEW: usize = 8;
+    let mut omitted = Vec::with_capacity(MAX_OMITTED_PREVIEW);
+    let mut omitted_count = 0usize;
     for tool in &lineage.transition_tools {
         let node = &index.tools[&tool.id];
         for id in tool.source_artifact_ids.iter().chain(&tool.input_artifact_ids) {
@@ -348,16 +374,17 @@ fn validate_transition(
             if node.disposes(canonical) {
                 continue;
             }
-            if !node_uses_input(&dependencies, node, input) {
-                omitted.push(format!("{}:{}", tool.id, canonical));
+            if !node_uses_input(dependencies, node, input) {
+                omitted_count = omitted_count.saturating_add(1);
+                if omitted.len() < MAX_OMITTED_PREVIEW {
+                    omitted.push(format!("{}:{}", tool.id, canonical));
+                }
             }
         }
     }
-    if !omitted.is_empty() {
-        let count = omitted.len();
-        omitted.truncate(8);
+    if omitted_count > 0 {
         return Err(error(format!(
-            "expanded commands omit {count} original source/bootstrap dependencies {omitted:?} without an authored disposition"
+            "expanded commands omit {omitted_count} original source/bootstrap dependencies {omitted:?} without an authored disposition"
         )));
     }
     // Preserve graph edges independently of the tool input lists. Tool nodes
@@ -369,10 +396,10 @@ fn validate_transition(
         if index.sources.contains_key(&edge.to_node_id) || index.patches.contains_key(&edge.to_node_id) {
             continue;
         }
-        let from = node_references(&edge.from_node_id, &artifacts, &index.tools)?;
-        let to = node_references(&edge.to_node_id, &artifacts, &index.tools)?;
+        let from = node_references(&edge.from_node_id, artifacts, &index.tools)?;
+        let to = node_references(&edge.to_node_id, artifacts, &index.tools)?;
         for input in from {
-            if !to.iter().any(|output| depends_on(&dependencies, output, input)) {
+            if !to.iter().any(|output| depends_on(dependencies, output, input)) {
                 return Err(error(format!(
                     "expanded program drops lineage edge {} -> {}",
                     edge.from_node_id, edge.to_node_id
@@ -384,7 +411,7 @@ fn validate_transition(
         let reference = artifacts
             .get(&output.producing_artifact_id)
             .ok_or_else(|| error("provider output lacks original producer"))?;
-        if !depends_on(&dependencies, &prepared.export(TRANSITION)?.reference, reference) {
+        if !depends_on(dependencies, &prepared.export(TRANSITION)?.reference, reference) {
             return Err(error("canonical transition tree omits an original provider product"));
         }
     }
@@ -485,64 +512,7 @@ fn validate_publication(
     }
     let mut commands = BTreeSet::new();
     for (id, executable_path) in launches {
-        let step_id = &index.validation_commands[id];
-        if !commands.insert(step_id) {
-            return Err(error("distinct publication launches share one leaf command"));
-        }
-        let step = prepared
-            .source_recipe()
-            .steps
-            .iter()
-            .find(|step| step.id == *step_id)
-            .ok_or_else(|| error("unknown publication validation command"))?;
-        let RecipeOperation::Exec {
-            executable_input,
-            exit_policy,
-            ..
-        } = &step.operation
-        else {
-            return Err(error("publication validation must execute an individual tool"));
-        };
-        let recipe::RecipeExitPolicy::Exact {
-            code: expected_exit_code,
-        } = exit_policy
-        else {
-            return Err(error("publication validation requires one exact original exit status"));
-        };
-        let expected = match id {
-            "tcc-execution" | "positive-execution" => Some(42),
-            "tcc-negative" | "as-negative" => None,
-            _ => Some(0),
-        };
-        if expected.is_some_and(|code| *expected_exit_code != code) || (expected.is_none() && *expected_exit_code == 0)
-        {
-            return Err(error("original positive/negative provider validation status contract changed"));
-        }
-        let role = match executable_path {
-            "bin/x86_64-linux-musl-tcc" => "tcc",
-            "bin/x86_64-linux-musl-as" => "as",
-            "bin/x86_64-linux-musl-ld" => "ld",
-            ".validation/tcc-positive" | ".validation/binutils-positive" => {
-                let executable = &step.inputs[executable_input];
-                let compiler_command = if id == "tcc-execution" {
-                    "tcc-positive"
-                } else {
-                    "ld-positive"
-                };
-                let producer = &index.validation_commands[compiler_command];
-                if !matches!(executable, ArtifactRef::Produced { action_id, .. } if action_id == &format!("{PUBLICATION}/{producer}"))
-                {
-                    return Err(error("provider smoke does not execute its actual positive-build output"));
-                }
-                continue;
-            }
-            _ => return Err(error(format!("unrecognized upstream publication executable {executable_path}"))),
-        };
-        // Runtime-smoke executables are local generated leaves; provider tools
-        // retain the exact produced executable export, not a tree subpath.
-        if step.inputs.get(executable_input) != Some(&prepared.export(role)?.reference) {
-            return Err(error("publication command selects a different produced tool"));
-        }
+        validate_publication_launch(index, prepared, id, executable_path, &mut commands)?;
     }
     let product = &prepared.export("stagex-provider")?.reference;
     if !depends_on(&dependencies, product, &transition.export(TRANSITION)?.reference) {
@@ -552,6 +522,73 @@ fn validate_publication(
         if !depends_on(&dependencies, product, &prepared.export(role)?.reference) {
             return Err(error(format!("provider tree omits individual tool {role}")));
         }
+    }
+    Ok(())
+}
+
+fn validate_publication_launch<'a>(
+    index: &'a PublicationIndex,
+    prepared: &PreparedRecipe,
+    id: &str,
+    executable_path: &str,
+    commands: &mut BTreeSet<&'a String>,
+) -> Result<(), RunError> {
+    let step_id = &index.validation_commands[id];
+    if !commands.insert(step_id) {
+        return Err(error("distinct publication launches share one leaf command"));
+    }
+    let step = prepared
+        .source_recipe()
+        .steps
+        .iter()
+        .find(|step| step.id == *step_id)
+        .ok_or_else(|| error("unknown publication validation command"))?;
+    let RecipeOperation::Exec {
+        executable_input,
+        exit_policy,
+        ..
+    } = &step.operation
+    else {
+        return Err(error("publication validation must execute an individual tool"));
+    };
+    let recipe::RecipeExitPolicy::Exact {
+        code: expected_exit_code,
+    } = exit_policy
+    else {
+        return Err(error("publication validation requires one exact original exit status"));
+    };
+    let expected = match id {
+        "tcc-execution" | "positive-execution" => Some(42),
+        "tcc-negative" | "as-negative" => None,
+        _ => Some(0),
+    };
+    if expected.is_some_and(|code| *expected_exit_code != code) || (expected.is_none() && *expected_exit_code == 0) {
+        return Err(error("original positive/negative provider validation status contract changed"));
+    }
+    let role = match executable_path {
+        "bin/x86_64-linux-musl-tcc" => "tcc",
+        "bin/x86_64-linux-musl-as" => "as",
+        "bin/x86_64-linux-musl-ld" => "ld",
+        ".validation/tcc-positive" | ".validation/binutils-positive" => {
+            let executable = &step.inputs[executable_input];
+            let compiler_command = if id == "tcc-execution" {
+                "tcc-positive"
+            } else {
+                "ld-positive"
+            };
+            let producer = &index.validation_commands[compiler_command];
+            if !matches!(executable, ArtifactRef::Produced { action_id, .. } if action_id == &format!("{PUBLICATION}/{producer}"))
+            {
+                return Err(error("provider smoke does not execute its actual positive-build output"));
+            }
+            return Ok(());
+        }
+        _ => return Err(error(format!("unrecognized upstream publication executable {executable_path}"))),
+    };
+    // Runtime-smoke executables are local generated leaves; provider tools
+    // retain the exact produced executable export, not a tree subpath.
+    if step.inputs.get(executable_input) != Some(&prepared.export(role)?.reference) {
+        return Err(error("publication command selects a different produced tool"));
     }
     Ok(())
 }
@@ -633,96 +670,102 @@ pub(crate) fn referenced_input_names(step: &RecipeStep) -> BTreeSet<&str> {
     names
 }
 
+fn used_controller_inputs<'a>(
+    step: &'a RecipeStep,
+    specification: &'a crate::source_built_stagex_programs::controller::ControllerSpec,
+    guard: Option<&'a recipe::RecipeGuard>,
+) -> BTreeSet<&'a ArtifactRef> {
+    use crate::source_built_stagex_programs::controller::ControllerExecutable;
+
+    // The compact catalog is consumed by the shared controller
+    // templates: source roots, command roots and exact image selectors.
+    // Unrelated step input labels are not dependency authority.
+    let mut references = BTreeSet::from([&specification.controller]);
+    references.extend(specification.inputs.values());
+    for slot in &specification.slots {
+        references.extend(slot.inputs.values());
+        match &slot.executable {
+            ControllerExecutable::Fixed(image) => {
+                references.insert(image);
+            }
+            ControllerExecutable::Adapted {
+                executable,
+                original_image,
+            } => {
+                references.insert(executable);
+                references.insert(original_image);
+            }
+            ControllerExecutable::Inventory(images) => {
+                references.extend(images.iter().map(|(_, image)| image));
+            }
+            // Generated images depend on the controller's own earlier
+            // producer slots, not a new external executable grant.
+            ControllerExecutable::RequestOutput { .. } => {}
+        }
+    }
+    if let Some(guard) = guard {
+        references.extend(guard.conditions.iter().filter_map(|condition| step.inputs.get(&condition.status_input)));
+    }
+    references
+}
+
+fn collect_exec_input_names<'a>(step: &'a RecipeStep, names: &mut BTreeSet<&'a str>) {
+    let RecipeOperation::Exec {
+        executable_input,
+        arguments,
+        environment,
+        runtime_mounts,
+        cwd_input,
+        stdin_input,
+        guard,
+        output_seeds,
+        invocation_input,
+        ..
+    } = &step.operation
+    else {
+        return;
+    };
+    names.insert(executable_input);
+    names.extend(cwd_input.iter().map(String::as_str));
+    names.extend(stdin_input.iter().map(String::as_str));
+    names.extend(runtime_mounts.values().map(String::as_str));
+    names.extend(output_seeds.values().map(String::as_str));
+    names.extend(invocation_input.iter().map(String::as_str));
+    let has_response_argument = arguments.iter().any(|word| {
+        word.parts.len() == 2
+            && matches!(&word.parts[0], WordPart::Literal { text } if text == "@")
+            && matches!(&word.parts[1], WordPart::Input { .. })
+    });
+    if invocation_input.is_some() || has_response_argument {
+        names.extend(step.inputs.keys().map(String::as_str));
+    }
+    if let Some(guard) = guard {
+        names.extend(guard.conditions.iter().map(|condition| condition.status_input.as_str()));
+    }
+    for word in arguments.iter().chain(environment.values()) {
+        for part in &word.parts {
+            match part {
+                WordPart::Input { name, .. } | WordPart::TextInput { name } | WordPart::TextSlice { name, .. } => {
+                    names.insert(name);
+                }
+                WordPart::Runtime { mount, .. } => {
+                    if let Some(name) = runtime_mounts.get(mount) {
+                        names.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(crate) fn used_inputs(step: &RecipeStep) -> BTreeSet<&ArtifactRef> {
     let mut names = BTreeSet::<&str>::new();
     match &step.operation {
         RecipeOperation::Controller { specification, guard } => {
-            use crate::source_built_stagex_programs::controller::ControllerExecutable;
-
-            // The compact catalog is consumed by the shared controller
-            // templates: source roots, command roots and exact image selectors.
-            // Unrelated step input labels are not dependency authority.
-            let mut references = BTreeSet::from([&specification.controller]);
-            references.extend(specification.inputs.values());
-            for slot in &specification.slots {
-                references.extend(slot.inputs.values());
-                match &slot.executable {
-                    ControllerExecutable::Fixed(image) => {
-                        references.insert(image);
-                    }
-                    ControllerExecutable::Adapted {
-                        executable,
-                        original_image,
-                    } => {
-                        references.insert(executable);
-                        references.insert(original_image);
-                    }
-                    ControllerExecutable::Inventory(images) => {
-                        references.extend(images.iter().map(|(_, image)| image));
-                    }
-                    // Generated images depend on the controller's own earlier
-                    // producer slots, not a new external executable grant.
-                    ControllerExecutable::RequestOutput { .. } => {}
-                }
-            }
-            if let Some(guard) = guard {
-                references
-                    .extend(guard.conditions.iter().filter_map(|condition| step.inputs.get(&condition.status_input)));
-            }
-            return references;
+            return used_controller_inputs(step, specification, guard.as_ref());
         }
-        RecipeOperation::Exec {
-            executable_input,
-            arguments,
-            environment,
-            runtime_mounts,
-            cwd_input,
-            stdin_input,
-            guard,
-            output_seeds,
-            invocation_input,
-            ..
-        } => {
-            names.insert(executable_input);
-            names.extend(cwd_input.iter().map(String::as_str));
-            names.extend(stdin_input.iter().map(String::as_str));
-            names.extend(runtime_mounts.values().map(String::as_str));
-            names.extend(output_seeds.values().map(String::as_str));
-            names.extend(invocation_input.iter().map(String::as_str));
-            // Actual words do not exist at source admission. The executor
-            // authenticates the produced invocation and requires every declared
-            // input name to be consumed before launching a leaf. A `@<request>`
-            // operand is the same shape: the response file carries the real
-            // operands, and every declared input stays addressable by it.
-            let response_argument = arguments.iter().any(|word| {
-                word.parts.len() == 2
-                    && matches!(&word.parts[0], WordPart::Literal { text } if text == "@")
-                    && matches!(&word.parts[1], WordPart::Input { .. })
-            });
-            if invocation_input.is_some() || response_argument {
-                names.extend(step.inputs.keys().map(String::as_str));
-            }
-            if let Some(guard) = guard {
-                names.extend(guard.conditions.iter().map(|condition| condition.status_input.as_str()));
-            }
-            for word in arguments.iter().chain(environment.values()) {
-                for part in &word.parts {
-                    match part {
-                        WordPart::Input { name, .. }
-                        | WordPart::TextInput { name }
-                        | WordPart::TextSlice { name, .. } => {
-                            names.insert(name);
-                        }
-                        WordPart::Runtime { mount, .. } => {
-                            if let Some(name) = runtime_mounts.get(mount) {
-                                names.insert(name);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        RecipeOperation::Exec { .. } => collect_exec_input_names(step, &mut names),
         RecipeOperation::CopyText { input, .. } | RecipeOperation::ExtractArchive { input, .. } => {
             names.insert(input);
         }

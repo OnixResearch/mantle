@@ -232,8 +232,12 @@ pub(crate) struct SourcePayload {
     pub(crate) content_ref: String,
     pub(crate) embedded_text: Option<String>,
     pub(crate) mirrors: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_string", skip_serializing_if = "Option::is_none")]
     pub(crate) expected_content_blake3: Option<String>,
+}
+
+fn absent_json_value() -> Option<serde_json::Value> {
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -434,7 +438,7 @@ pub(crate) struct NixDerivationJsonVersionedNode {
     #[serde(default = "empty_string_map")]
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) outputs: BTreeMap<String, NixDerivationJsonOutput>,
-    #[serde(rename = "structuredAttrs", default)]
+    #[serde(rename = "structuredAttrs", default = "absent_json_value")]
     pub(crate) structured_attrs: Option<serde_json::Value>,
     #[serde(default = "empty_versioned_inputs")]
     pub(crate) inputs: NixDerivationJsonVersionedInputs,
@@ -672,6 +676,9 @@ pub(crate) fn parse_prefix_aware_aterm_bundle(
             ));
         }
         let node = parse_prefix_aware_aterm_derivation(input, source_prefix)?;
+        if closure.len() >= input_count {
+            return Err(diagnostic("foreign-aterm-limit", None, "parsed closure exceeded declared input count"));
+        }
         let replaced = closure.insert(input.logical_path.clone(), node);
         debug_assert!(replaced.is_none(), "duplicate logical paths are rejected before insertion");
         debug_assert!(closure.len() <= input_count, "parsed closure cannot exceed declared inputs");
@@ -789,6 +796,7 @@ fn normalize_reviewed_nix_derivation(derivation: AdapterDerivation) -> Result<Ni
 fn normalize_reviewed_nix_environment(
     derivation: &AdapterDerivation,
 ) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    let env_bound = derivation.environment.len();
     let mut env = BTreeMap::new();
     for (key, bytes) in &derivation.environment {
         let value = std::str::from_utf8(bytes).map_err(|_| {
@@ -799,7 +807,9 @@ fn normalize_reviewed_nix_environment(
             )
         })?;
         validate_embedded_foreign_store_paths(value, NIX_SOURCE_PREFIX, "environment")?;
-        env.insert(key.clone(), value.to_string());
+        if env.len() < env_bound {
+            env.insert(key.clone(), value.to_string());
+        }
     }
     if let Some(json) = derivation.structured_attrs_json.as_ref() {
         let json = std::str::from_utf8(json).map_err(|_| {
@@ -1063,6 +1073,9 @@ fn normalize_foreign_aterm_outputs(
             .or_else(|| env.get(&name).cloned())
             .ok_or_else(|| diagnostic("missing-foreign-output-path", None, "foreign ATerm output is missing a path"))?;
         validate_foreign_store_path(&path, source_prefix)?;
+        if normalized.len() >= output_count {
+            return Err(diagnostic("foreign-aterm-output-limit", None, "normalized outputs exceeded declared count"));
+        }
         let replaced = normalized.insert(name, NixDerivationJsonOutput {
             path: Some(path),
             hash,
@@ -1083,11 +1096,15 @@ fn normalize_foreign_aterm_outputs(
 fn foreign_aterm_environment_to_strings(
     derivation: &nix_compat::derivation::Derivation,
 ) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    let env_bound = derivation.environment.len();
     let mut env = BTreeMap::new();
     for (key, value) in &derivation.environment {
         let value = std::str::from_utf8(value.as_ref()).map_err(|_| {
             diagnostic("non-utf8-foreign-aterm-field", None, "foreign ATerm environment contains non-UTF-8 bytes")
         })?;
+        if env.len() >= env_bound {
+            return Err(diagnostic("foreign-aterm-env-limit", None, "environment entries exceeded declared count"));
+        }
         let replaced = env.insert(key.clone(), value.to_string());
         debug_assert!(replaced.is_none(), "ATerm parser rejects duplicate environment keys");
         debug_assert!(env.len() <= derivation.environment.len());
@@ -2148,54 +2165,11 @@ fn nix_fixed_output_metadata(
 /// Nix v4 derivation JSON records the digest as an SRI string (`sha256-…`, `sha512-…`) with a
 /// `method` (`flat`/`nar`) and no `hashAlgo`; the legacy shape records lowercase hex plus
 /// `hashAlgo` (optionally `r:`-prefixed for recursion) and `outputHashMode` in the environment.
-fn nix_output_fixed_output_metadata(
-    output: &NixDerivationJsonOutput,
-    digest: &str,
-    env_algorithm: Option<&str>,
+fn resolve_fixed_output_recursion(
+    method_declared: Option<&str>,
     env_mode: Option<&str>,
-) -> Result<FixedOutputMetadata, ImportDiagnostic> {
-    assert!(!digest.is_empty(), "fixed-output digest must be non-empty");
-    assert!(output.hash.is_some(), "fixed-output metadata is derived only from a hashed output");
-    let sri_algorithm =
-        digest.split_once('-').map(|(algorithm, _)| algorithm).filter(|algorithm| !algorithm.is_empty());
-    let method_declared = output.method.as_deref().filter(|method| !method.is_empty());
-    if sri_algorithm.is_none() && method_declared.is_none() {
-        // Legacy shape: lowercase hex digest, `hashAlgo` (optionally `r:`-prefixed), and
-        // `outputHashMode` in the environment. Behaviour is unchanged from before v4 support.
-        let legacy_algorithm = output
-            .hash_algo
-            .as_deref()
-            .filter(|algorithm| !algorithm.is_empty())
-            .or(env_algorithm)
-            .unwrap_or(SHA256_ALGORITHM);
-        let (algorithm, recursive) = parse_nix_fixed_output_hash(legacy_algorithm, env_mode)?;
-        return Ok(FixedOutputMetadata {
-            algorithm,
-            digest: digest.to_string(),
-            recursive,
-        });
-    }
-    let declared = output
-        .hash_algo
-        .as_deref()
-        .filter(|algorithm| !algorithm.is_empty())
-        .or(env_algorithm)
-        .map(parse_nix_hash_algorithm);
-    let (algorithm, declared_recursive) = match declared {
-        Some((declared_algorithm, declared_recursive)) => {
-            if let Some(sri_algorithm) = sri_algorithm
-                && declared_algorithm != sri_algorithm
-            {
-                return Err(diagnostic(
-                    "conflicting-fixed-output-hash-algorithm",
-                    None,
-                    "Nix derivation fixed-output SRI hash algorithm differs from declared metadata",
-                ));
-            }
-            (sri_algorithm.map_or(declared_algorithm, ToString::to_string), declared_recursive)
-        }
-        None => (sri_algorithm.map_or_else(|| SHA256_ALGORITHM.to_string(), ToString::to_string), false),
-    };
+    is_declared_recursive: bool,
+) -> Result<bool, ImportDiagnostic> {
     let method_recursive = match method_declared {
         Some(NAR_OUTPUT_HASH_METHOD) => Some(true),
         Some(FLAT_OUTPUT_HASH_METHOD) => Some(false),
@@ -2229,20 +2203,69 @@ fn nix_output_fixed_output_metadata(
             "Nix derivation fixed-output method and outputHashMode declare conflicting recursion",
         ));
     }
-    if let (true, Some(false)) = (declared_recursive, method_recursive.or(mode_recursive)) {
+    if let (true, Some(false)) = (is_declared_recursive, method_recursive.or(mode_recursive)) {
         return Err(diagnostic(
             "conflicting-fixed-output-hash-mode",
             None,
             "Nix derivation hash algorithm and method declare conflicting fixed-output modes",
         ));
     }
-    let recursive = method_recursive.or(mode_recursive).unwrap_or(declared_recursive);
+    Ok(method_recursive.or(mode_recursive).unwrap_or(is_declared_recursive))
+}
+
+fn nix_output_fixed_output_metadata(
+    output: &NixDerivationJsonOutput,
+    digest: &str,
+    env_algorithm: Option<&str>,
+    env_mode: Option<&str>,
+) -> Result<FixedOutputMetadata, ImportDiagnostic> {
+    assert!(!digest.is_empty(), "fixed-output digest must be non-empty");
+    assert!(output.hash.is_some(), "fixed-output metadata is derived only from a hashed output");
+    let sri_algorithm =
+        digest.split_once('-').map(|(algorithm, _)| algorithm).filter(|algorithm| !algorithm.is_empty());
+    let method_declared = output.method.as_deref().filter(|method| !method.is_empty());
+    if sri_algorithm.is_none() && method_declared.is_none() {
+        let legacy_algorithm = output
+            .hash_algo
+            .as_deref()
+            .filter(|algorithm| !algorithm.is_empty())
+            .or(env_algorithm)
+            .unwrap_or(SHA256_ALGORITHM);
+        let (algorithm, is_recursive) = parse_nix_fixed_output_hash(legacy_algorithm, env_mode)?;
+        return Ok(FixedOutputMetadata {
+            algorithm,
+            digest: digest.to_string(),
+            recursive: is_recursive,
+        });
+    }
+    let declared = output
+        .hash_algo
+        .as_deref()
+        .filter(|algorithm| !algorithm.is_empty())
+        .or(env_algorithm)
+        .map(parse_nix_hash_algorithm);
+    let (algorithm, is_declared_recursive) = match declared {
+        Some((declared_algorithm, is_declared_recursive)) => {
+            if let Some(sri_algorithm) = sri_algorithm
+                && declared_algorithm != sri_algorithm
+            {
+                return Err(diagnostic(
+                    "conflicting-fixed-output-hash-algorithm",
+                    None,
+                    "Nix derivation fixed-output SRI hash algorithm differs from declared metadata",
+                ));
+            }
+            (sri_algorithm.map_or(declared_algorithm, ToString::to_string), is_declared_recursive)
+        }
+        None => (sri_algorithm.map_or_else(|| SHA256_ALGORITHM.to_string(), ToString::to_string), false),
+    };
+    let is_recursive = resolve_fixed_output_recursion(method_declared, env_mode, is_declared_recursive)?;
     debug_assert!(!algorithm.is_empty());
     debug_assert!(sri_algorithm.is_none() || algorithm == sri_algorithm.unwrap_or_default());
     Ok(FixedOutputMetadata {
         algorithm,
         digest: digest.to_string(),
-        recursive,
+        recursive: is_recursive,
     })
 }
 
@@ -2441,8 +2464,8 @@ fn validate_nix_fetch_candidates(candidates: Vec<String>) -> Result<Vec<String>,
 }
 
 fn foreign_aterm_builtin(source_prefix: &str, fixed_output: bool, builder: &str) -> String {
-    let builtin_fetchurl = builder == "builtin:fetchurl" || builder.ends_with("-builtin-fetchurl");
-    if fixed_output && builtin_fetchurl {
+    let is_builtin_fetchurl = builder == "builtin:fetchurl" || builder.ends_with("-builtin-fetchurl");
+    if fixed_output && is_builtin_fetchurl {
         return FIXED_OUTPUT_FETCH_BUILTIN.to_string();
     }
     format!("{}.derivation", foreign_store_namespace(source_prefix))
@@ -2873,7 +2896,12 @@ fn validate_legacy_candidate_agreement(
             "canonical fetch candidates conflict with the legacy primary URL",
         ));
     }
-    let mut mirrors = Vec::new();
+    let mirror_cap = node
+        .source_refs
+        .iter()
+        .filter_map(|source_ref| payloads.get(source_ref.payload_id.as_str()).map(|p| p.mirrors.len()))
+        .fold(0usize, usize::saturating_add);
+    let mut mirrors = Vec::with_capacity(mirror_cap);
     for source_ref in &node.source_refs {
         let payload = payloads.get(source_ref.payload_id.as_str()).ok_or_else(|| {
             diagnostic("missing-source-payload-ref", Some(&node.node_id), "node references missing source payload")

@@ -37,15 +37,18 @@ pub const MAX_CACHE_CANDIDATES: usize = 32;
 /// Maximum length of a sanitized cache identity string.
 pub const MAX_CACHE_IDENTITY_BYTES: usize = 512;
 
+#[cfg(test)]
 const TRUST_POLICY_DIGEST_BYTES: usize = 64;
 
 const _: () = {
     assert!(MAX_CACHE_CANDIDATES > 0);
     assert!(MAX_CACHE_IDENTITY_BYTES > 0);
+    #[cfg(test)]
     assert!(TRUST_POLICY_DIGEST_BYTES == blake3::OUT_LEN.saturating_mul(2));
 };
 
 /// A sanitized, ordered substituter candidate derived from configuration.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct CacheCandidate {
     /// Deterministic identity: sanitized base URL + trust-policy digest.
@@ -61,11 +64,13 @@ pub struct CacheCandidate {
 }
 
 /// A parsed and validated ordered substituter set.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CacheCandidateSet {
     pub candidates: Vec<CacheCandidate>,
 }
 
+#[cfg(test)]
 pub struct CacheCandidateSetRequest<'a> {
     pub raw_urls: &'a [String],
     pub store_prefix: &'a str,
@@ -77,27 +82,34 @@ pub struct CacheCandidateSetRequest<'a> {
 #[serde(rename_all = "kebab-case")]
 pub enum CacheAdmissionReason {
     /// Local PathInfo and complete castore content present.
+    #[cfg(test)]
     LocalHit,
     /// Remote substitution admitted after full verification.
     RemoteHit,
     /// No candidate had a matching PathInfo.
     Miss,
     /// Candidate URL was malformed.
+    #[cfg(test)]
     MalformedUrl,
     /// Duplicate cache identity with different trust material.
+    #[cfg(test)]
     DuplicateIdentityTrustMismatch,
     /// Signature verification failed.
     UntrustedSignature,
     /// Store prefix mismatch.
     StorePrefixMismatch,
     /// Fixed-output remote hit not admitted (requires local build).
+    #[cfg(test)]
     FixedOutputRemoteHit,
     /// Offline mode: network required but unavailable.
+    #[cfg(test)]
     OfflineNetworkRequired,
     /// Local PathInfo present but castore content incomplete.
+    #[cfg(test)]
     LocalCastoreIncomplete,
 }
 
+#[cfg(test)]
 impl CacheAdmissionReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -132,6 +144,7 @@ pub struct CacheAdmissionEvent {
 /// Each raw URL is sanitized to a base URL (scheme + host + port + path,
 /// no query/fragment/userinfo). Duplicate identities with the same trust
 /// policy are collapsed; duplicates with different trust material are rejected.
+#[cfg(test)]
 pub fn parse_cache_candidate_set(
     request: CacheCandidateSetRequest<'_>,
 ) -> Result<CacheCandidateSet, CacheCandidateError> {
@@ -225,11 +238,13 @@ pub fn split_substituter_urls(input: &str) -> Vec<String> {
 }
 
 /// Check whether two candidates share the same identity but different trust material.
+#[cfg(test)]
 pub fn candidates_have_trust_conflict(a: &CacheCandidate, b: &CacheCandidate) -> bool {
     a.cache_identity == b.cache_identity && a.trust_policy_digest != b.trust_policy_digest
 }
 
 /// Validate that a trust-policy digest is 64-char lowercase hex (BLAKE3).
+#[cfg(test)]
 fn validate_trust_policy_digest(digest: &str) -> Result<(), CacheCandidateError> {
     if digest.len() != TRUST_POLICY_DIGEST_BYTES {
         return Err(CacheCandidateError::InvalidTrustPolicyDigest);
@@ -241,6 +256,7 @@ fn validate_trust_policy_digest(digest: &str) -> Result<(), CacheCandidateError>
 }
 
 /// Errors from cache-candidate parsing.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheCandidateError {
     TooManyCandidates { actual: usize, limit: usize },
@@ -251,6 +267,7 @@ pub enum CacheCandidateError {
     PriorityOverflow { index: usize },
 }
 
+#[cfg(test)]
 impl std::fmt::Display for CacheCandidateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -276,17 +293,22 @@ impl std::fmt::Display for CacheCandidateError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for CacheCandidateError {}
 
 // ── Advisory Metadata Cache (I3) ─────────────────────────────────────────
 // Pure core types live in crunch-store. Re-export for callers of
 // cache_substitution.
 
+#[cfg(test)]
 pub use crunch_store::metadata_cache::MetadataCacheKey;
+#[cfg(test)]
 pub use crunch_store::metadata_cache::MetadataClass;
+#[cfg(test)]
 pub use crunch_store::metadata_cache::build_metadata_cache_key;
 
 /// Convenience wrapper: build a [`MetadataCacheKey`] from a [`CacheCandidate`].
+#[cfg(test)]
 pub fn build_metadata_cache_key_from_candidate(
     candidate: &CacheCandidate,
     output_digest: &str,
@@ -304,6 +326,7 @@ pub fn build_metadata_cache_key_from_candidate(
 // ── Multi-Substituter Pre-Build Substitution (Gap #2) ────────────────────
 
 /// Environment variable supplying fallback comma-separated substituter URLs.
+#[cfg(test)]
 pub const MANTLE_SUBSTITUTERS_ENV: &str = "MANTLE_SUBSTITUTERS";
 /// Default Nix binary cache priority when `nix-cache-info` omits `Priority:`.
 pub const DEFAULT_SUBSTITUTER_PRIORITY: u32 = 40;
@@ -341,6 +364,7 @@ const _: () = {
 ///
 /// Strictly returns an empty list when `is_no_substitute` is `true` so callers
 /// never issue network requests when substitution is disabled.
+#[cfg(test)]
 pub fn resolve_effective_substituters(
     cli_urls: &[String],
     env_substituters: Option<&str>,
@@ -445,9 +469,11 @@ pub fn order_substituters_by_priority(mut entries: Vec<PrioritizedSubstituter>) 
     let input_len = entries.len();
     entries.sort_by_key(|entry| (entry.priority, entry.config_index));
     debug_assert_eq!(entries.len(), input_len);
-    debug_assert!(entries.windows(2).all(|pair| {
-        (pair[0].priority, pair[0].config_index) <= (pair[1].priority, pair[1].config_index)
-    }));
+    debug_assert!(
+        entries
+            .windows(2)
+            .all(|pair| { (pair[0].priority, pair[0].config_index) <= (pair[1].priority, pair[1].config_index) })
+    );
     entries
 }
 
@@ -494,6 +520,7 @@ impl NegativeMissMemo {
         debug_assert!(self.entries.len() <= limit);
     }
 
+    #[cfg(test)]
     pub fn entry_count(&self) -> u32 {
         u32::try_from(self.entries.len()).unwrap_or(u32::MAX)
     }
@@ -572,6 +599,7 @@ impl PreBuildSubstitutionReport {
         self.per_cache.iter().map(|entry| entry.untrusted_rejections).fold(0_u32, u32::saturating_add)
     }
 
+    #[cfg(test)]
     pub fn ordered_substituter_urls(&self) -> Vec<String> {
         self.ordered_substituters.iter().map(|entry| entry.url.clone()).collect()
     }
@@ -608,7 +636,9 @@ impl PreBuildSubstitutionReport {
                 cache.transferred_bytes,
             ));
         }
-        debug_assert!(lines.len() <= MAX_HUMAN_SUBSTITUTION_CACHE_ROWS.saturating_add(SUBSTITUTION_SUMMARY_HEADER_LINES));
+        debug_assert!(
+            lines.len() <= MAX_HUMAN_SUBSTITUTION_CACHE_ROWS.saturating_add(SUBSTITUTION_SUMMARY_HEADER_LINES)
+        );
         lines
     }
 }
@@ -676,7 +706,7 @@ struct DiscoveredClosureMember {
 enum HttpTextFetch {
     Found(String),
     NotFound,
-    Error(String),
+    Error,
 }
 
 struct ClosureProbeContext<'a> {
@@ -766,27 +796,27 @@ fn fetch_bounded_http_text_sync(agent: &ureq::Agent, url: &str, max_bytes: u64) 
     assert!(max_bytes > 0, "HTTP probe byte limit must be positive");
     let response = match agent.get(url).header("user-agent", "mantle-substituter/0.1").call() {
         Ok(response) => response,
-        Err(error) => return HttpTextFetch::Error(format!("request failed: {error}")),
+        Err(_) => return HttpTextFetch::Error,
     };
     let status = response.status().as_u16();
     if status == HTTP_STATUS_NOT_FOUND || status == HTTP_STATUS_FORBIDDEN {
         return HttpTextFetch::NotFound;
     }
     if status != HTTP_STATUS_OK {
-        return HttpTextFetch::Error(format!("unexpected HTTP status {status}"));
+        return HttpTextFetch::Error;
     }
     let mut body = Vec::new();
     let limit = max_bytes.saturating_add(1);
-    if let Err(error) = response.into_body().with_config().limit(limit).reader().read_to_end(&mut body) {
-        return HttpTextFetch::Error(format!("reading response body: {error}"));
+    if response.into_body().with_config().limit(limit).reader().read_to_end(&mut body).is_err() {
+        return HttpTextFetch::Error;
     }
     let body_len_u64 = u64::try_from(body.len()).unwrap_or(u64::MAX);
     if body_len_u64 > max_bytes {
-        return HttpTextFetch::Error(format!("response exceeded {max_bytes} byte limit"));
+        return HttpTextFetch::Error;
     }
     match String::from_utf8(body) {
         Ok(text) => HttpTextFetch::Found(text),
-        Err(error) => HttpTextFetch::Error(format!("response is not valid UTF-8: {error}")),
+        Err(_) => HttpTextFetch::Error,
     }
 }
 
@@ -795,7 +825,7 @@ async fn fetch_bounded_http_text(agent: &ureq::Agent, url: Url, max_bytes: u64) 
     let url_str = url.to_string();
     match tokio::task::spawn_blocking(move || fetch_bounded_http_text_sync(&agent, &url_str, max_bytes)).await {
         Ok(result) => result,
-        Err(error) => HttpTextFetch::Error(format!("probe task failed: {error}")),
+        Err(_) => HttpTextFetch::Error,
     }
 }
 
@@ -905,7 +935,7 @@ async fn probe_and_prioritize_substituters(
             .map_err(|error| PreBuildSubstitutionError::InvalidConfig(format!("joining nix-cache-info: {error}")))?;
         let cache_info = match fetch_bounded_http_text(agent, cache_info_url, MAX_CACHE_INFO_BYTES).await {
             HttpTextFetch::Found(text) => parse_nix_cache_info(&text),
-            HttpTextFetch::NotFound | HttpTextFetch::Error(_) => NixCacheInfo::empty(),
+            HttpTextFetch::NotFound | HttpTextFetch::Error => NixCacheInfo::empty(),
         };
         let config_index = u32::try_from(raw_index).unwrap_or(u32::MAX);
         let priority = cache_info.effective_priority();
@@ -982,7 +1012,7 @@ async fn probe_single_path_across_caches(
                 state.memo.record_negative_miss(&cache.meta.cache_identity, &hash_str);
                 stat.misses = stat.misses.saturating_add(1);
             }
-            HttpTextFetch::Error(_) => {
+            HttpTextFetch::Error => {
                 stat.transport_errors = stat.transport_errors.saturating_add(1);
                 state.admission_events.push(CacheAdmissionEvent {
                     cache_identity: Some(cache.meta.cache_identity.clone()),
@@ -1015,8 +1045,7 @@ async fn probe_single_path_across_caches(
                     continue;
                 }
                 stat.hits = stat.hits.saturating_add(1);
-                let references: Vec<StorePath<String>> =
-                    narinfo.references.iter().map(StorePath::to_owned).collect();
+                let references: Vec<StorePath<String>> = narinfo.references.iter().map(StorePath::to_owned).collect();
                 return Ok(SinglePathProbeOutcome::Found {
                     active_cache_index: active_idx,
                     nar_size_bytes: narinfo.nar_size,
@@ -1111,8 +1140,7 @@ async fn import_discovered_closure(
             return Ok(None);
         }
         if pull_report.skipped_untrusted_count > 0 {
-            stat.untrusted_rejections =
-                stat.untrusted_rejections.saturating_add(pull_report.skipped_untrusted_count);
+            stat.untrusted_rejections = stat.untrusted_rejections.saturating_add(pull_report.skipped_untrusted_count);
             admission_events.push(CacheAdmissionEvent {
                 cache_identity: Some(cache.meta.cache_identity.clone()),
                 reason: CacheAdmissionReason::UntrustedSignature,
@@ -1157,26 +1185,19 @@ async fn persist_substituted_output_attestations(
         else {
             continue;
         };
-        crunch_store::persist_artifact_attestation(
-            store.state_dir(),
-            store.store_dir(),
-            &path_info,
-            output_name,
-            None,
-        )
-        .await
-        .map_err(|error| PreBuildSubstitutionError::Store(format!("persisting substituted attestation: {error}")))?;
+        crunch_store::persist_artifact_attestation(store.state_dir(), store.store_dir(), &path_info, output_name, None)
+            .await
+            .map_err(|error| {
+                PreBuildSubstitutionError::Store(format!("persisting substituted attestation: {error}"))
+            })?;
         let transferred_bytes = transferred_by_path.get(output_path).copied().unwrap_or(path_info.nar_size);
-        report.substituted_outputs.insert(
-            output_path.clone(),
-            OutputSubstitutionReport {
-                mode: OutputSubstitutionMode::Full,
-                transferred_bytes,
-                reused_bytes: 0,
-                fallback_reason: None,
-                metadata_reused: false,
-            },
-        );
+        report.substituted_outputs.insert(output_path.clone(), OutputSubstitutionReport {
+            mode: OutputSubstitutionMode::Full,
+            transferred_bytes,
+            reused_bytes: 0,
+            fallback_reason: None,
+            metadata_reused: false,
+        });
     }
     Ok(())
 }
@@ -1285,7 +1306,8 @@ pub async fn substitute_predicted_derivations(
             continue;
         };
 
-        let imported = import_discovered_closure(&ctx, &mut per_cache, &mut admission_events, discovered_members).await?;
+        let imported =
+            import_discovered_closure(&ctx, &mut per_cache, &mut admission_events, discovered_members).await?;
         let Some(transferred_by_path) = imported else {
             for dep_drv in &target.input_derivations {
                 if !visited_drvs.contains(dep_drv) {
@@ -1347,14 +1369,11 @@ fn evaluate_predicted_derivation_targets(
             continue;
         }
         let input_derivations: Vec<StorePath<String>> = derivation.input_derivations.keys().cloned().collect();
-        entries_by_drv.insert(
-            drv_path.clone(),
-            PredictedDerivationTarget {
-                drv_path: drv_path.clone(),
-                outputs: concrete_outputs,
-                input_derivations,
-            },
-        );
+        entries_by_drv.insert(drv_path.clone(), PredictedDerivationTarget {
+            drv_path: drv_path.clone(),
+            outputs: concrete_outputs,
+            input_derivations,
+        });
     }
 
     let mut ordered = Vec::with_capacity(entries_by_drv.len());
@@ -1824,9 +1843,7 @@ mod tests {
 
     #[test]
     fn parse_nix_cache_info_extracts_store_dir_mass_query_and_priority() {
-        let info = parse_nix_cache_info(
-            "# comment\nStoreDir: /nix/store\nWantMassQuery: 1\nPriority: 15\n",
-        );
+        let info = parse_nix_cache_info("# comment\nStoreDir: /nix/store\nWantMassQuery: 1\nPriority: 15\n");
         assert_eq!(info.store_dir.as_deref(), Some("/nix/store"));
         assert!(info.want_mass_query);
         assert_eq!(info.priority, Some(15));
@@ -1879,10 +1896,9 @@ mod tests {
     fn resolve_effective_substituters_enforces_no_substitute_and_env_fallback() {
         let cli = vec!["http://127.0.0.1:5000".to_string()];
         assert!(resolve_effective_substituters(&cli, Some("http://127.0.0.1:6000"), true).is_empty());
-        assert_eq!(
-            resolve_effective_substituters(&cli, Some("http://127.0.0.1:6000"), false),
-            vec!["http://127.0.0.1:5000"]
-        );
+        assert_eq!(resolve_effective_substituters(&cli, Some("http://127.0.0.1:6000"), false), vec![
+            "http://127.0.0.1:5000"
+        ]);
         assert_eq!(
             resolve_effective_substituters(&[], Some("http://127.0.0.1:6000, http://127.0.0.1:6001"), false),
             vec!["http://127.0.0.1:6000", "http://127.0.0.1:6001"]
@@ -2021,14 +2037,13 @@ mod tests {
                     let mut stream = stream;
                     let key = req_path.trim_start_matches('/');
                     if let Some(body) = files.get(key) {
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
+                        let header =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(body);
                     } else {
-                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     }
                     let _ = stream.flush();
                 }
@@ -2175,7 +2190,12 @@ mod tests {
     fn make_simple_derivation(
         name: &str,
         store_dir: &str,
-    ) -> (StorePath<String>, nix_compat::derivation::Derivation, StorePath<String>, crunch_build::DerivationRegistry) {
+    ) -> (
+        StorePath<String>,
+        nix_compat::derivation::Derivation,
+        StorePath<String>,
+        crunch_build::DerivationRegistry,
+    ) {
         let mut conversion_cache = crunch_glue::ConversionCache::new(store_dir);
         let crunch_drv = crunch_glue::CrunchDerivation {
             name: name.to_string(),
@@ -2225,7 +2245,8 @@ mod tests {
         let (ni_slow, ni_slow_bytes, nar_slow, nar_slow_bytes) =
             build_signed_cache_entry(STORE_DIR, &out_path, b"from-slow-cache", &[], &keypair).await;
         let mut slow_files = BTreeMap::new();
-        slow_files.insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n".to_vec());
+        slow_files
+            .insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n".to_vec());
         slow_files.insert(ni_slow, ni_slow_bytes);
         slow_files.insert(nar_slow, nar_slow_bytes);
         let slow_cache = LoopbackNixCache::start(slow_files);
@@ -2233,7 +2254,8 @@ mod tests {
         let (ni_fast, ni_fast_bytes, nar_fast, nar_fast_bytes) =
             build_signed_cache_entry(STORE_DIR, &out_path, b"from-fast-cache", &[], &keypair).await;
         let mut fast_files = BTreeMap::new();
-        fast_files.insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n".to_vec());
+        fast_files
+            .insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n".to_vec());
         fast_files.insert(ni_fast, ni_fast_bytes);
         fast_files.insert(nar_fast, nar_fast_bytes);
         let fast_cache = LoopbackNixCache::start(fast_files);
@@ -2255,10 +2277,9 @@ mod tests {
             max_closure_members: MAX_PREBUILD_CLOSURE_MEMBERS,
         };
 
-        let report =
-            substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
-                .await
-                .unwrap();
+        let report = substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
+            .await
+            .unwrap();
 
         assert!(report.is_substitution_enabled);
         assert_eq!(report.ordered_substituters.len(), 2);
@@ -2306,11 +2327,17 @@ mod tests {
         let dep_lib = StorePath::<String>::from_name_and_digest_fixed("runtime-dep-lib", [33u8; 20]).unwrap();
 
         // Cache A (Priority 10): holds ONLY app_out (referencing dep_lib), signed with key_a.
-        let (ni_app, ni_app_bytes, nar_app, nar_app_bytes) =
-            build_signed_cache_entry(STORE_DIR, &app_out, b"app-binary-content", std::slice::from_ref(&dep_lib), &key_a)
-                .await;
+        let (ni_app, ni_app_bytes, nar_app, nar_app_bytes) = build_signed_cache_entry(
+            STORE_DIR,
+            &app_out,
+            b"app-binary-content",
+            std::slice::from_ref(&dep_lib),
+            &key_a,
+        )
+        .await;
         let mut cache_a_files = BTreeMap::new();
-        cache_a_files.insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n".to_vec());
+        cache_a_files
+            .insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 10\n".to_vec());
         cache_a_files.insert(ni_app, ni_app_bytes);
         cache_a_files.insert(nar_app, nar_app_bytes);
         let cache_a = LoopbackNixCache::start(cache_a_files);
@@ -2319,13 +2346,15 @@ mod tests {
         let (ni_dep, ni_dep_bytes, nar_dep, nar_dep_bytes) =
             build_signed_cache_entry(STORE_DIR, &dep_lib, b"dep-library-content", &[], &key_b).await;
         let mut cache_b_files = BTreeMap::new();
-        cache_b_files.insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 20\n".to_vec());
+        cache_b_files
+            .insert("nix-cache-info".to_string(), b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 20\n".to_vec());
         cache_b_files.insert(ni_dep, ni_dep_bytes);
         cache_b_files.insert(nar_dep, nar_dep_bytes);
         let cache_b = LoopbackNixCache::start(cache_b_files);
 
         let store = open_test_store(work.path(), STORE_DIR).await;
-        // Include two distinct derivations probing missing_out so the second hits per-cache 404 negative memoization.
+        // Include two distinct derivations probing missing_out so the second hits per-cache 404 negative
+        // memoization.
         let targets = vec![
             PredictedDerivationTarget {
                 drv_path: drv_path.clone(),
@@ -2353,10 +2382,9 @@ mod tests {
             max_closure_members: MAX_PREBUILD_CLOSURE_MEMBERS,
         };
 
-        let report =
-            substitute_predicted_derivations(&store, &targets, &policy, Some(&AllowTestSubstituterAdmission))
-                .await
-                .unwrap();
+        let report = substitute_predicted_derivations(&store, &targets, &policy, Some(&AllowTestSubstituterAdmission))
+            .await
+            .unwrap();
 
         assert_eq!(report.skipped_builds, 1);
         assert_eq!(report.substituted_paths.len(), 2);
@@ -2428,10 +2456,9 @@ mod tests {
             max_closure_members: MAX_PREBUILD_CLOSURE_MEMBERS,
         };
 
-        let report =
-            substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
-                .await
-                .unwrap();
+        let report = substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
+            .await
+            .unwrap();
 
         assert!(!report.is_substitution_enabled);
         assert_eq!(report.skipped_builds, 0);
@@ -2554,10 +2581,9 @@ mod tests {
             max_closure_members: MAX_PREBUILD_CLOSURE_MEMBERS,
         };
 
-        let report =
-            substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
-                .await
-                .unwrap();
+        let report = substitute_predicted_derivations(&store, &[target], &policy, Some(&AllowTestSubstituterAdmission))
+            .await
+            .unwrap();
 
         assert_eq!(report.skipped_builds, 1);
         assert_eq!(report.ordered_substituters.len(), 1);

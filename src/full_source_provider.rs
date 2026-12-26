@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
-use std::time::Instant;
 
 use mantle_application_contract::ApplicationOutcome;
 use mantle_application_contract::CommandFamily;
@@ -407,22 +406,33 @@ pub(crate) struct PreparedAdmission {
     report_bytes: Vec<u8>,
 }
 
+pub(crate) struct FullSourceProviderAdmissionRequest<'a> {
+    pub(crate) provider_dir: &'a Path,
+    pub(crate) expected_output_digest_blake3: &'a str,
+    pub(crate) source_closure_path: &'a Path,
+    pub(crate) expected_source_closure_manifest_blake3: &'a str,
+    pub(crate) report_path: &'a Path,
+    pub(crate) is_json: bool,
+}
+
+struct AdmissionTarget<'a> {
+    provider_dir: &'a Path,
+    expected_output_digest_blake3: &'a str,
+    source_closure_path: &'a Path,
+    expected_source_closure_manifest_blake3: &'a str,
+}
+
 pub(crate) fn cmd_admit_full_source_provider(
-    provider_dir: &Path,
-    expected_output_digest_blake3: &str,
-    source_closure_path: &Path,
-    expected_source_closure_manifest_blake3: &str,
-    report_path: &Path,
-    json: bool,
+    request: FullSourceProviderAdmissionRequest<'_>,
 ) -> Result<FullSourceProviderAdmissionReport, RunError> {
     let prepared = cmd_admit_full_source_provider_deferred(
-        provider_dir,
-        expected_output_digest_blake3,
-        source_closure_path,
-        expected_source_closure_manifest_blake3,
-        report_path,
+        request.provider_dir,
+        request.expected_output_digest_blake3,
+        request.source_closure_path,
+        request.expected_source_closure_manifest_blake3,
+        request.report_path,
     )?;
-    render_full_source_provider_admission(&prepared, provider_dir, report_path, json)?;
+    render_full_source_provider_admission(&prepared, request.provider_dir, request.report_path, request.is_json)?;
     Ok(prepared.report)
 }
 
@@ -468,10 +478,12 @@ pub(crate) fn cmd_admit_full_source_provider_deferred(
     let mut port = LocalProviderAdmission;
     let result = (|| {
         let report = execute_admission(
-            provider_dir,
-            expected_output_digest_blake3,
-            source_closure_path,
-            expected_source_closure_manifest_blake3,
+            &AdmissionTarget {
+                provider_dir,
+                expected_output_digest_blake3,
+                source_closure_path,
+                expected_source_closure_manifest_blake3,
+            },
             &mut port,
             &mut observed,
         )?;
@@ -614,14 +626,13 @@ impl ProviderAdoptionPort for LocalProviderAdoption {
         store_dir: &str,
         backend: crunch_store::StoreBackend,
     ) -> Result<(), RunError> {
-        adopt_provider_after_preflight(
-            logical_path,
+        adopt_provider_after_preflight(logical_path, &ProviderAdoptionStoreOptions {
             output_dir,
             state_dir,
             store_dir,
             backend,
-            crunch_store::StoreFallbackMode::Practical,
-        )
+            fallback_mode: crunch_store::StoreFallbackMode::Practical,
+        })
     }
     fn readback(
         &mut self,
@@ -667,6 +678,14 @@ impl ProviderAdoptionPort for LocalProviderAdoption {
     }
 }
 
+struct ProviderAdoptionStoreOptions<'a> {
+    output_dir: &'a Path,
+    state_dir: &'a Path,
+    store_dir: &'a str,
+    backend: crunch_store::StoreBackend,
+    fallback_mode: crunch_store::StoreFallbackMode,
+}
+
 pub(crate) fn adopt_verified_local_provider_path_strict(
     provider_path: &Path,
     output_dir: &Path,
@@ -674,26 +693,21 @@ pub(crate) fn adopt_verified_local_provider_path_strict(
     store_dir: &str,
     backend: crunch_store::StoreBackend,
 ) -> Result<String, RunError> {
-    adopt_verified_local_provider_path_with_mode(
-        provider_path,
+    adopt_verified_local_provider_path_with_mode(provider_path, &ProviderAdoptionStoreOptions {
         output_dir,
         state_dir,
         store_dir,
         backend,
-        crunch_store::StoreFallbackMode::Strict,
-    )
+        fallback_mode: crunch_store::StoreFallbackMode::Strict,
+    })
 }
 
 fn adopt_verified_local_provider_path_with_mode(
     provider_path: &Path,
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    fallback_mode: crunch_store::StoreFallbackMode,
+    options: &ProviderAdoptionStoreOptions<'_>,
 ) -> Result<String, RunError> {
-    let logical_store_path = preflight_provider_adoption(provider_path, output_dir, store_dir)?;
-    adopt_provider_after_preflight(&logical_store_path, output_dir, state_dir, store_dir, backend, fallback_mode)?;
+    let logical_store_path = preflight_provider_adoption(provider_path, options.output_dir, options.store_dir)?;
+    adopt_provider_after_preflight(&logical_store_path, options)?;
     Ok(logical_store_path)
 }
 
@@ -724,35 +738,31 @@ fn preflight_provider_adoption(provider_path: &Path, output_dir: &Path, store_di
 
 fn adopt_provider_after_preflight(
     logical_store_path: &str,
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    fallback_mode: crunch_store::StoreFallbackMode,
+    options: &ProviderAdoptionStoreOptions<'_>,
 ) -> Result<(), RunError> {
     let store_config = crunch_store::StoreConfig {
-        backend,
-        state_dir: state_dir.to_path_buf(),
-        output_dir: output_dir.to_path_buf(),
+        backend: options.backend,
+        state_dir: options.state_dir.to_path_buf(),
+        output_dir: options.output_dir.to_path_buf(),
         remote_cache_urls: Vec::new(),
-        fallback_mode,
-        store_dir: store_dir.to_string(),
+        fallback_mode: options.fallback_mode,
+        store_dir: options.store_dir.to_string(),
         base_state_dirs: Vec::new(),
         source_admission: None,
     };
     store_config
         .preflight_backend_identity()
         .map_err(|error| admission_error(format!("opening provider adoption store: {error}")))?;
-    let _mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(state_dir)
+    let _mutation_guard = crunch_store::StoreMutationGuard::acquire_wait(options.state_dir)
         .map_err(|error| admission_error(format!("acquiring provider adoption mutation lock: {error}")))?;
-    let keypair = crate::signing_key::load_or_generate_signing_keypair(None, state_dir, true)?;
+    let keypair = crate::signing_key::load_or_generate_signing_keypair(None, options.state_dir, true)?;
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| admission_error(format!("creating provider adoption runtime: {error}")))?;
     runtime.block_on(async {
         let mut store = crunch_store::StoreHandle::open(store_config)
             .await
             .map_err(|error| admission_error(format!("opening provider adoption store: {error}")))?;
-        if backend == crunch_store::StoreBackend::Casita {
+        if options.backend == crunch_store::StoreBackend::Casita {
             store
                 .recover_casita_gc_under_guard(&_mutation_guard)
                 .await
@@ -776,90 +786,91 @@ pub(crate) fn admit_full_source_provider(
     let plan = admission_plan(&ADMISSION_EFFECTS)?;
     let mut observed = admission_observations();
     let result = execute_admission(
-        provider_dir,
-        expected_output_digest_blake3,
-        source_closure_path,
-        expected_source_closure_manifest_blake3,
+        &AdmissionTarget {
+            provider_dir,
+            expected_output_digest_blake3,
+            source_closure_path,
+            expected_source_closure_manifest_blake3,
+        },
         &mut LocalProviderAdmission,
         &mut observed,
     );
     classified_provider_result(&plan, &observed, result)
 }
 
+struct RuntimeSmokeCounters {
+    spawned: u32,
+    cleanup_attempted: u32,
+    is_cleanup_failed: bool,
+}
+
 fn execute_admission(
-    provider_dir: &Path,
-    expected_output_digest_blake3: &str,
-    source_closure_path: &Path,
-    expected_source_closure_manifest_blake3: &str,
+    target: &AdmissionTarget<'_>,
     port: &mut impl ProviderAdmissionPort,
     observed: &mut [Observation],
 ) -> Result<FullSourceProviderAdmissionReport, RunError> {
-    validate_expected_digest(expected_output_digest_blake3)?;
-    validate_expected_digest(expected_source_closure_manifest_blake3)?;
-    let provider = port.read_provider(provider_dir);
+    validate_expected_digest(target.expected_output_digest_blake3)?;
+    validate_expected_digest(target.expected_source_closure_manifest_blake3)?;
+    let provider = port.read_provider(target.provider_dir);
     record_effect(&mut observed[0], &provider, None);
     let provider = provider?;
-    let closure = port.read_closure(source_closure_path, expected_source_closure_manifest_blake3);
+    let closure = port.read_closure(target.source_closure_path, target.expected_source_closure_manifest_blake3);
     record_effect(&mut observed[1], &closure, None);
     let source_closure = closure?;
-    let hash = port.hash_provider(provider_dir);
+    let hash = port.hash_provider(target.provider_dir);
     observed[0].usage = EffectMeasure::Calls(2);
     if hash.is_err() {
         observed[0].status = ObservationStatus::Failed;
         observed[0].diagnostics_code = Some(format!("{PROVIDER_READ_EFFECT}-failed"));
     }
     let output_digest_blake3 = hash?;
-    let provider_basename = provider_dir
+    let provider_basename = target
+        .provider_dir
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| admission_error(format!("provider path has no UTF-8 basename: {}", provider_dir.display())))?
+        .ok_or_else(|| {
+            admission_error(format!("provider path has no UTF-8 basename: {}", target.provider_dir.display()))
+        })?
         .to_string();
     let input = AdmissionInput {
         provider_basename,
         metadata: provider.metadata,
         files: provider.files,
-        output_digest_blake3: output_digest_blake3.clone(),
-        expected_output_digest_blake3: expected_output_digest_blake3.to_string(),
+        output_digest_blake3,
+        expected_output_digest_blake3: target.expected_output_digest_blake3.to_string(),
         source_closure,
     };
     validate_admission_input(&input).map_err(|blockers| admission_error(blockers.join("; ")))?;
     let scratch = port.prepare_smoke();
     record_effect(&mut observed[2], &scratch, None);
     let scratch = scratch?;
-    let mut spawned = 0;
-    let mut cleanup_attempted = 0;
-    let mut cleanup_failed = false;
-    let smoke = execute_provider_runtime_smoke(
-        provider_dir,
-        scratch.path(),
-        port,
-        &mut spawned,
-        &mut cleanup_attempted,
-        &mut cleanup_failed,
-    );
+    let mut counters = RuntimeSmokeCounters {
+        spawned: 0,
+        cleanup_attempted: 0,
+        is_cleanup_failed: false,
+    };
+    let smoke = execute_provider_runtime_smoke(target.provider_dir, scratch.path(), port, &mut counters);
     record_effect(&mut observed[3], &smoke, None);
-    observed[3].usage = EffectMeasure::Calls(spawned);
-    observed[4].usage = EffectMeasure::Calls(cleanup_attempted);
-    observed[4].status = if cleanup_failed {
+    observed[3].usage = EffectMeasure::Calls(counters.spawned);
+    observed[4].usage = EffectMeasure::Calls(counters.cleanup_attempted);
+    observed[4].status = if counters.is_cleanup_failed {
         ObservationStatus::Failed
-    } else if cleanup_attempted == 0 {
+    } else if counters.cleanup_attempted == 0 {
         ObservationStatus::Skipped
     } else {
         ObservationStatus::Succeeded
     };
-    observed[4].diagnostics_code = cleanup_failed.then(|| format!("{RUNTIME_REJECTION_CLEANUP_EFFECT}-failed"));
+    observed[4].diagnostics_code =
+        counters.is_cleanup_failed.then(|| format!("{RUNTIME_REJECTION_CLEANUP_EFFECT}-failed"));
     let runtime_smoke_steps = smoke?;
-    if cleanup_failed {
+    if counters.is_cleanup_failed {
         return Err(admission_error("clearing a runtime rejection fixture output failed".to_string()));
     }
     let metadata_digest_blake3 = blake3::hash(&provider.metadata_bytes).to_hex().to_string();
     Ok(admission_report(
-        provider_dir,
+        target,
         provider.metadata_path,
         metadata_digest_blake3,
-        output_digest_blake3,
-        expected_output_digest_blake3,
-        source_closure_path,
         &input,
         runtime_smoke_steps,
     ))
@@ -897,17 +908,19 @@ fn source_closure_observation(
     manifest: &crate::source_bundle::SourceBundleManifest,
     expected_manifest_blake3: &str,
 ) -> SourceClosureObservation {
-    let mut planned_records = Vec::new();
-    let mut state_pinned_records = Vec::new();
-    let mut legacy_records = Vec::new();
+    let record_count = manifest.records.len();
+    let mut planned_records = Vec::with_capacity(record_count);
+    let mut state_pinned_records = Vec::with_capacity(record_count);
+    let mut legacy_records = Vec::with_capacity(record_count);
     for record in &manifest.records {
-        if record.files.is_empty() {
+        if record.files.is_empty() && planned_records.len() < record_count {
             planned_records.push(record.identity.clone());
         }
         if record
             .metadata
             .get(SOURCE_CLOSURE_STORE_PATH_KEY)
             .is_some_and(|path| path.starts_with(STORE_PREFIX))
+            && state_pinned_records.len() < record_count
         {
             state_pinned_records.push(record.identity.clone());
         }
@@ -915,17 +928,17 @@ fn source_closure_observation(
             let lowercase = value.to_ascii_lowercase();
             SOURCE_CLOSURE_LEGACY_MARKERS.iter().any(|marker| lowercase.contains(marker))
         });
-        if has_legacy_marker {
+        if has_legacy_marker && legacy_records.len() < record_count {
             legacy_records.push(record.identity.clone());
         }
     }
-    let materialized_record_count = manifest.records.len().saturating_sub(planned_records.len());
-    assert!(materialized_record_count <= manifest.records.len());
-    debug_assert!(planned_records.len() <= manifest.records.len());
+    let materialized_record_count = record_count.saturating_sub(planned_records.len());
+    assert!(materialized_record_count <= record_count);
+    debug_assert!(planned_records.len() <= record_count);
     SourceClosureObservation {
         manifest_blake3: manifest.manifest_blake3.clone(),
         expected_manifest_blake3: expected_manifest_blake3.to_string(),
-        record_count: manifest.records.len(),
+        record_count,
         materialized_record_count,
         planned_records,
         state_pinned_records,
@@ -934,15 +947,15 @@ fn source_closure_observation(
 }
 
 fn validate_expected_digest(digest: &str) -> Result<(), RunError> {
-    let valid_length = digest.len() == BLAKE3_HEX_LENGTH;
-    let lowercase_hex = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !valid_length || !lowercase_hex {
+    let is_valid_length = digest.len() == BLAKE3_HEX_LENGTH;
+    let is_lowercase_hex = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !is_valid_length || !is_lowercase_hex {
         return Err(admission_error(format!(
             "expected output BLAKE3 must be {BLAKE3_HEX_LENGTH} lowercase hexadecimal characters"
         )));
     }
     const { assert!(BLAKE3_HEX_LENGTH > 1) };
-    debug_assert!(valid_length);
+    debug_assert!(is_valid_length);
     Ok(())
 }
 
@@ -1248,9 +1261,9 @@ fn validate_symlinks(files: &BTreeMap<String, FileObservation>, blockers: &mut V
         let Some(target) = file.symlink_target.as_deref() else {
             continue;
         };
-        let absolute = target.starts_with('/');
-        let parent_escape = target.split('/').any(|component| component == "..");
-        if absolute || parent_escape {
+        let is_absolute = target.starts_with('/');
+        let has_parent_escape = target.split('/').any(|component| component == "..");
+        if is_absolute || has_parent_escape {
             blockers.push(format!("unsafe-symlink:{}->{target}", file.relative_path));
         }
     }
@@ -1299,9 +1312,7 @@ fn execute_provider_runtime_smoke(
     provider_dir: &Path,
     scratch: &Path,
     port: &mut impl ProviderAdmissionPort,
-    spawned: &mut u32,
-    cleanup_attempted: &mut u32,
-    cleanup_failed: &mut bool,
+    counters: &mut RuntimeSmokeCounters,
 ) -> Result<Vec<String>, RunError> {
     let steps = provider_runtime_smoke_plan(provider_dir, scratch);
     if steps.len() != RUNTIME_SMOKE_STEP_COUNT {
@@ -1313,10 +1324,10 @@ fn execute_provider_runtime_smoke(
     let mut completed = Vec::with_capacity(steps.len());
     for step in &steps {
         if let RuntimeSmokeExpectation::Rejection { absent_output } = &step.expectation {
-            *cleanup_failed |= port.cleanup_smoke_output(absent_output).is_err();
-            *cleanup_attempted = cleanup_attempted.saturating_add(1);
+            counters.is_cleanup_failed |= port.cleanup_smoke_output(absent_output).is_err();
+            counters.cleanup_attempted = counters.cleanup_attempted.saturating_add(1);
         }
-        port.run_smoke_step(step, spawned)?;
+        port.run_smoke_step(step, &mut counters.spawned)?;
         completed.push(step.label.to_string());
     }
     assert_eq!(completed.len(), RUNTIME_SMOKE_STEP_COUNT);
@@ -1510,7 +1521,7 @@ fn execute_runtime_smoke_step(step: &RuntimeSmokeStep, spawned: &mut u32) -> Res
         .spawn()
         .map_err(|error| admission_error(format!("launching runtime smoke {}: {error}", step.label)))?;
     *spawned = spawned.saturating_add(1);
-    let deadline = Instant::now() + Duration::from_secs(RUNTIME_SMOKE_TIMEOUT_SECS);
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_secs(RUNTIME_SMOKE_TIMEOUT_SECS);
     let status = loop {
         if let Some(status) = child
             .try_wait()
@@ -1518,11 +1529,11 @@ fn execute_runtime_smoke_step(step: &RuntimeSmokeStep, spawned: &mut u32) -> Res
         {
             break status;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+        if crate::host_environment::monotonic_now() >= deadline {
+            let kill_detail = child.kill().err().map(|error| format!("; kill error: {error}")).unwrap_or_default();
+            let wait_detail = child.wait().err().map(|error| format!("; wait error: {error}")).unwrap_or_default();
             return Err(admission_error(format!(
-                "runtime smoke {} exceeded {} seconds",
+                "runtime smoke {} exceeded {} seconds{kill_detail}{wait_detail}",
                 step.label, RUNTIME_SMOKE_TIMEOUT_SECS
             )));
         }
@@ -1545,12 +1556,9 @@ fn validate_runtime_smoke_status(step: &RuntimeSmokeStep, success: bool) -> Resu
 }
 
 fn admission_report(
-    provider_dir: &Path,
+    target: &AdmissionTarget<'_>,
     metadata_path: PathBuf,
     metadata_digest_blake3: String,
-    output_digest_blake3: String,
-    expected_output_digest_blake3: &str,
-    source_closure_path: &Path,
     input: &AdmissionInput,
     runtime_smoke_steps: Vec<String>,
 ) -> FullSourceProviderAdmissionReport {
@@ -1559,7 +1567,7 @@ fn admission_report(
         ("gcc".to_string(), input.metadata.source_outputs.gcc.clone()),
         ("musl".to_string(), input.metadata.source_outputs.musl.clone()),
     ]);
-    assert_eq!(output_digest_blake3, expected_output_digest_blake3);
+    assert_eq!(input.output_digest_blake3, target.expected_output_digest_blake3);
     assert_eq!(input.source_closure.manifest_blake3, input.source_closure.expected_manifest_blake3);
     assert_eq!(runtime_smoke_steps.len(), RUNTIME_SMOKE_STEP_COUNT);
     debug_assert_eq!(source_outputs.len(), SOURCE_OUTPUT_COUNT);
@@ -1567,12 +1575,12 @@ fn admission_report(
         schema: "mantle-full-source-provider-admission-v2".to_string(),
         status: "admitted".to_string(),
         provider_id: input.metadata.provider_id.clone(),
-        provider_path: provider_dir.to_path_buf(),
+        provider_path: target.provider_dir.to_path_buf(),
         metadata_path,
         metadata_digest_blake3,
-        output_digest_blake3,
-        expected_output_digest_blake3: expected_output_digest_blake3.to_string(),
-        source_closure_path: source_closure_path.to_path_buf(),
+        output_digest_blake3: input.output_digest_blake3.clone(),
+        expected_output_digest_blake3: target.expected_output_digest_blake3.to_string(),
+        source_closure_path: target.source_closure_path.to_path_buf(),
         source_closure_manifest_blake3: input.source_closure.manifest_blake3.clone(),
         expected_source_closure_manifest_blake3: input.source_closure.expected_manifest_blake3.clone(),
         source_closure_record_count: input.source_closure.record_count,

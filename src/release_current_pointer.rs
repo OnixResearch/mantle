@@ -220,12 +220,9 @@ fn switch_current_release_pointer(
 }
 
 fn read_current_pointer(path: &Path) -> Result<Option<String>, RunError> {
-    let Some(bytes) = read_optional_bounded_regular(
-        path,
-        u64::try_from(CURRENT_POINTER_BYTES_COUNT).expect("pointer byte count fits u64"),
-        "current release pointer",
-    )?
-    else {
+    let pointer_bytes_max = u64::try_from(CURRENT_POINTER_BYTES_COUNT)
+        .map_err(|_| shell_error("pointer byte count overflows u64".to_string()))?;
+    let Some(bytes) = read_optional_bounded_regular(path, pointer_bytes_max, "current release pointer")? else {
         return Ok(None);
     };
     if bytes.len() != CURRENT_POINTER_BYTES_COUNT
@@ -269,7 +266,7 @@ fn write_current_pointer(path: &Path, identity_blake3: &str) -> Result<(), RunEr
 fn preflight_release_evidence_path(path: &Path, evidence: ImmutableReleaseEvidence) -> Result<(), RunError> {
     let bytes = immutable_release_evidence_canonical_bytes(evidence).map_err(core_error)?;
     let byte_limit = usize::try_from(IMMUTABLE_RELEASE_EVIDENCE_BYTES_MAX)
-        .expect("immutable release evidence byte limit fits usize");
+        .map_err(|_| shell_error("immutable release evidence byte limit overflows usize".to_string()))?;
     if bytes.len() > byte_limit {
         return Err(shell_error(format!(
             "immutable release evidence exceeds {IMMUTABLE_RELEASE_EVIDENCE_BYTES_MAX} bytes"
@@ -310,7 +307,9 @@ fn write_new_synced_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = std::fs::remove_file(path);
+        if let Err(cleanup_err) = std::fs::remove_file(path) {
+            debug_assert!(cleanup_err.kind() != std::io::ErrorKind::InvalidInput);
+        }
         return Err(error);
     }
     assert!(!bytes.is_empty());

@@ -609,7 +609,7 @@ impl<'a> AtermCursor<'a> {
                 span_start = p;
                 continue;
             }
-            if b < 0x20 || b >= 0x80 {
+            if !(0x20..0x80).contains(&b) {
                 if p > span_start {
                     out.extend_from_slice(&src[span_start..p]);
                 }

@@ -67,6 +67,64 @@ struct CachedRelease {
     release_date: String,
 }
 
+struct PinCheckContext<'a> {
+    cache_dir: &'a Path,
+    agent: &'a ureq::Agent,
+    resolver: &'a LiveResolver,
+}
+
+fn evaluate_pin_candidate(
+    source: &str,
+    pin: &mut BootstrapPin,
+    context: &PinCheckContext<'_>,
+    host_counts: &mut BTreeMap<String, u32>,
+) -> Result<PinCandidate, String> {
+    let (version, release_date) = resolve_release(pin, context.cache_dir, context.agent, host_counts)?;
+    let pair = crunch_project_core::bootstrap_pins::VersionPair {
+        current: std::mem::take(&mut pin.version),
+        candidate: version,
+    };
+    let comparison = crunch_project_core::bootstrap_pins::compare_versions(pair);
+    pin.version = comparison.versions.current;
+    let mut version = comparison.versions.candidate;
+    if comparison.ordering != VersionOrder::Less {
+        return Ok(PinCandidate {
+            version,
+            release_date,
+            hashes: BTreeMap::new(),
+        });
+    }
+    let artifact_bound = pin.artifacts.len();
+    let mut hashes = BTreeMap::new();
+    for (role, artifact) in &mut pin.artifacts {
+        let rendered =
+            render_pin_url(std::mem::take(&mut artifact.url_template), version).map_err(|error| error.to_string())?;
+        artifact.url_template = rendered.url_template;
+        version = rendered.version;
+        let url = rendered.url;
+        bound_host(&url, host_counts)?;
+        let mode = match artifact.hash_kind {
+            HashKind::Flat => HashResolutionMode::Flat,
+            HashKind::Tree => HashResolutionMode::Recursive,
+        };
+        let hash = capability(BootstrapEffect::ResolvePins, || {
+            context
+                .resolver
+                .hash_url_content(&url, &HashAlgo::Sha256, mode)
+                .map_err(|e| format!("{source}: fixed-output prefetch {url}: {e}"))?
+                .ok_or_else(|| format!("{source}: fixed-output prefetch returned no hash"))
+        })?;
+        if hashes.len() < artifact_bound {
+            hashes.insert(role.clone(), hash);
+        }
+    }
+    Ok(PinCandidate {
+        version,
+        release_date,
+        hashes,
+    })
+}
+
 // r[impl mantle.bootstrap_source_pins.batched_resolution]
 pub fn check(root: &Path, cache_dir: &Path, plan_path: &Path) -> Result<bool, String> {
     let pins = capability(BootstrapEffect::ReadInput, || load_pins(root))?;
@@ -87,49 +145,14 @@ pub fn check(root: &Path, cache_dir: &Path, plan_path: &Path) -> Result<bool, St
     let agent = release_agent();
     let mut host_counts = BTreeMap::new();
     let resolver = LiveResolver::new(root);
+    let check_context = PinCheckContext {
+        cache_dir,
+        agent: &agent,
+        resolver: &resolver,
+    };
     let mut entries = Vec::with_capacity(pins.len());
     for (source, LoadedPin { mut pin, preimage }) in pins {
-        let result = resolve_release(&pin, cache_dir, &agent, &mut host_counts).and_then(|(version, release_date)| {
-            let pair = crunch_project_core::bootstrap_pins::VersionPair {
-                current: std::mem::take(&mut pin.version),
-                candidate: version,
-            };
-            let comparison = crunch_project_core::bootstrap_pins::compare_versions(pair);
-            pin.version = comparison.versions.current;
-            let mut version = comparison.versions.candidate;
-            if comparison.ordering != VersionOrder::Less {
-                return Ok(PinCandidate {
-                    version,
-                    release_date,
-                    hashes: BTreeMap::new(),
-                });
-            }
-            let mut hashes = BTreeMap::new();
-            for (role, artifact) in &mut pin.artifacts {
-                let rendered = render_pin_url(std::mem::take(&mut artifact.url_template), version)
-                    .map_err(|error| error.to_string())?;
-                artifact.url_template = rendered.url_template;
-                version = rendered.version;
-                let url = rendered.url;
-                bound_host(&url, &mut host_counts)?;
-                let mode = match artifact.hash_kind {
-                    HashKind::Flat => HashResolutionMode::Flat,
-                    HashKind::Tree => HashResolutionMode::Recursive,
-                };
-                let hash = capability(BootstrapEffect::ResolvePins, || {
-                    resolver
-                        .hash_url_content(&url, &HashAlgo::Sha256, mode)
-                        .map_err(|e| format!("{source}: fixed-output prefetch {url}: {e}"))?
-                        .ok_or_else(|| format!("{source}: fixed-output prefetch returned no hash"))
-                })?;
-                hashes.insert(role.clone(), hash);
-            }
-            Ok(PinCandidate {
-                version,
-                release_date,
-                hashes,
-            })
-        });
+        let result = evaluate_pin_candidate(&source, &mut pin, &check_context, &mut host_counts);
         let PinEvaluation { pin, decision } = decide_pin(pin, result);
         entries.push(PinPlanEntry {
             source,
@@ -139,13 +162,13 @@ pub fn check(root: &Path, cache_dir: &Path, plan_path: &Path) -> Result<bool, St
         });
     }
     let plan = seal_plan(entries).map_err(|error| error.to_string())?;
-    let pending = plan.entries.iter().any(|entry| !matches!(entry.decision, PinDecision::Current));
+    let is_pending = plan.entries.iter().any(|entry| !matches!(entry.decision, PinDecision::Current));
     let mut bytes = serde_json::to_vec_pretty(&plan).map_err(|e| format!("encoding plan: {e}"))?;
     bytes.push(b'\n');
     capability(BootstrapEffect::WriteOutput, || atomic_write(plan_path, &bytes))?;
     verify_published(plan_path, &bytes)?;
     std::io::stdout().write_all(&bytes).map_err(|e| format!("reporting pin plan: {e}"))?;
-    Ok(pending)
+    Ok(is_pending)
 }
 
 // r[impl mantle.bootstrap_source_pins.apply_writes_pins_only]
@@ -166,12 +189,15 @@ pub fn apply(root: &Path, plan_path: &Path, reviewed: bool) -> Result<(), String
     // Verify *all* remote fixed-output hashes before staging *any* write.
     let resolver = LiveResolver::new(root);
     let mut host_counts = BTreeMap::new();
-    let mut replacements = Vec::new();
+    let mut replacements = Vec::with_capacity(plan.entries.len().saturating_mul(2));
     for entry in &plan.entries {
         let PinDecision::Candidate { candidate } = &entry.decision else {
             continue;
         };
-        let mut next = pins.remove(&entry.source).expect("verified plan source has a loaded pin").pin;
+        let mut next = pins
+            .remove(&entry.source)
+            .ok_or_else(|| format!("verified plan source `{}` has no loaded pin", entry.source))?
+            .pin;
         next.version.clone_from(&candidate.version);
         next.release_date.clone_from(&candidate.release_date);
         for (role, artifact) in &mut next.artifacts {
@@ -252,8 +278,8 @@ fn load_pins(root: &Path) -> Result<BTreeMap<String, LoadedPin>, String> {
         let reader = read_limited(&derived, MAX_CACHE_BYTES)?;
         let mut expected = serde_json::to_vec_pretty(&pin).map_err(|e| format!("rendering reader: {e}"))?;
         expected.push(b'\n');
-        let reader_matches = reader == expected;
-        if parse_pin(reader).map_err(|error| error.to_string())? != pin || !reader_matches {
+        let is_reader_match = reader == expected;
+        if parse_pin(reader).map_err(|error| error.to_string())? != pin || !is_reader_match {
             return Err(format!(
                 "{}: stale generated Nickel reader; run bootstrap/pins/generate_readers.py",
                 pin.source
@@ -279,6 +305,28 @@ fn release_agent() -> ureq::Agent {
         .http_status_as_error(false)
         .build()
         .new_agent()
+}
+
+fn parse_release_version_and_date(
+    source: &str,
+    body: &[u8],
+    version_field: &str,
+    date_field: &str,
+) -> Result<(String, String), String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("{source}: malformed release: {e}"))?;
+    let version = value
+        .get(version_field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{source}: missing {version_field}"))?
+        .trim_start_matches('v')
+        .to_string();
+    let date = value
+        .get(date_field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{source}: missing {date_field}"))?;
+    let release_date = date.get(..10).ok_or_else(|| format!("{source}: invalid release date"))?.to_string();
+    Ok((version, release_date))
 }
 
 fn resolve_release(
@@ -337,19 +385,7 @@ fn resolve_release(
     if body.len() as u64 > MAX_RELEASE_BYTES {
         return Err(format!("{}: release body exceeds limit", pin.source));
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|e| format!("{}: malformed release: {e}", pin.source))?;
-    let version = value
-        .get(version_field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("{}: missing {version_field}", pin.source))?
-        .trim_start_matches('v')
-        .to_string();
-    let date = value
-        .get(date_field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("{}: missing {date_field}", pin.source))?;
-    let release_date = date.get(..10).ok_or_else(|| format!("{}: invalid release date", pin.source))?.to_string();
+    let (version, release_date) = parse_release_version_and_date(&pin.source, &body, version_field, date_field)?;
     let cache = CachedRelease {
         hook_identity,
         etag,
@@ -411,7 +447,7 @@ fn publish_replacements_with(
     replacements: &[(PathBuf, Vec<u8>)],
     mut before_publish: impl FnMut(usize, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut staged = Vec::new();
+    let mut staged = Vec::with_capacity(replacements.len());
     for (path, bytes) in replacements {
         let parent = path.parent().ok_or("pin path lacks parent")?;
         let temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
@@ -428,7 +464,7 @@ fn publish_replacements_with(
         let result =
             before_publish(published, path).and_then(|()| temp.persist(path).map(|_| ()).map_err(|e| e.to_string()));
         if let Err(error) = result {
-            let mut rollback_errors = Vec::new();
+            let mut rollback_errors = Vec::with_capacity(published);
             for (old, (written_path, _)) in originals.iter().zip(replacements).take(published) {
                 if let Err(rollback) = atomic_write(written_path, old) {
                     rollback_errors.push(format!("{}: {rollback}", written_path.display()));

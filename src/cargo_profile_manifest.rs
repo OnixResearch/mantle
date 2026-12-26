@@ -72,6 +72,9 @@ pub(crate) fn parse_profile_table(root_manifest: &str) -> Result<CargoProfileTab
     }
     let mut profiles = BTreeMap::new();
     for (name, value) in profile_table {
+        if profiles.len() >= PROFILE_COUNT_MAX {
+            return Err(profile_error(INVALID_PROFILE_CLASS, "root Cargo manifest exceeds the profile count limit"));
+        }
         profiles.insert(name.clone(), parse_profile_definition(name, value)?);
     }
     Ok(CargoProfileTable { profiles })
@@ -155,6 +158,12 @@ fn parse_package_overrides(
         if spec == "*" {
             wildcard = Some(patch);
         } else {
+            if package.len() >= PACKAGE_OVERRIDE_COUNT_MAX {
+                return Err(profile_error(
+                    INVALID_PROFILE_CLASS,
+                    "Cargo profile exceeds the package override count limit",
+                ));
+            }
             package.insert(spec.clone(), patch);
         }
     }
@@ -237,39 +246,45 @@ pub(crate) fn resolve_profile(
     table: &CargoProfileTable,
     name: &str,
 ) -> Result<CargoProfileSettings, CargoProfileError> {
-    resolve_profile_inner(table, name, &mut BTreeSet::new(), 0)
-}
-
-fn resolve_profile_inner(
-    table: &CargoProfileTable,
-    name: &str,
-    visiting: &mut BTreeSet<String>,
-    depth: usize,
-) -> Result<CargoProfileSettings, CargoProfileError> {
-    if depth >= PROFILE_INHERITANCE_DEPTH_MAX {
-        return Err(profile_error(INVALID_PROFILE_CLASS, "Cargo profile inheritance exceeds its depth limit"));
-    }
-    if !visiting.insert(name.to_string()) {
-        return Err(profile_error(INVALID_PROFILE_CLASS, format!("Cargo profile inheritance cycle includes `{name}`")));
-    }
-    let definition = table.profiles.get(name);
-    let mut settings = match (resolve_builtin_profile(name), definition) {
-        (Ok(settings), _) => settings,
-        (Err(_), Some(definition)) => {
-            let Some(base) = definition.inherits.as_deref() else {
-                return Err(profile_error(
-                    INVALID_PROFILE_CLASS,
-                    format!("custom Cargo profile `{name}` must declare `inherits`"),
-                ));
-            };
-            resolve_profile_inner(table, base, visiting, depth.saturating_add(1))?
+    let mut visiting = BTreeSet::new();
+    let mut chain: Vec<&CargoProfileDefinition> = Vec::with_capacity(PROFILE_INHERITANCE_DEPTH_MAX);
+    let mut current = name;
+    let mut base_settings = None;
+    for _ in 0..PROFILE_INHERITANCE_DEPTH_MAX {
+        if !visiting.insert(current.to_string()) {
+            return Err(profile_error(
+                INVALID_PROFILE_CLASS,
+                format!("Cargo profile inheritance cycle includes `{current}`"),
+            ));
         }
-        (Err(error), None) => return Err(error),
+        let definition = table.profiles.get(current);
+        match (resolve_builtin_profile(current), definition) {
+            (Ok(settings), maybe_def) => {
+                if let Some(def) = maybe_def {
+                    chain.push(def);
+                }
+                base_settings = Some(settings);
+                break;
+            }
+            (Err(_), Some(definition)) => {
+                let Some(base) = definition.inherits.as_deref() else {
+                    return Err(profile_error(
+                        INVALID_PROFILE_CLASS,
+                        format!("custom Cargo profile `{current}` must declare `inherits`"),
+                    ));
+                };
+                chain.push(definition);
+                current = base;
+            }
+            (Err(error), None) => return Err(error),
+        }
+    }
+    let Some(mut settings) = base_settings else {
+        return Err(profile_error(INVALID_PROFILE_CLASS, "Cargo profile inheritance exceeds its depth limit"));
     };
-    if let Some(definition) = definition {
+    for definition in chain.into_iter().rev() {
         apply_patch(&mut settings, &definition.settings);
     }
-    visiting.remove(name);
     Ok(settings)
 }
 
@@ -309,12 +324,15 @@ fn profile_lineage<'a>(
     table: &'a CargoProfileTable,
     name: &str,
 ) -> Result<Vec<&'a CargoProfileDefinition>, CargoProfileError> {
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(PROFILE_INHERITANCE_DEPTH_MAX);
     let mut current = name;
     for _ in 0..PROFILE_INHERITANCE_DEPTH_MAX {
         let Some(definition) = table.profiles.get(current) else {
             break;
         };
+        if names.len() >= PROFILE_INHERITANCE_DEPTH_MAX {
+            return Err(profile_error(INVALID_PROFILE_CLASS, "Cargo profile inheritance exceeds its depth limit"));
+        }
         names.push(current.to_string());
         let Some(parent) = definition.inherits.as_deref() else {
             break;
@@ -392,10 +410,10 @@ pub(crate) fn select_command_profile(
 }
 
 pub(crate) fn dependency_profile_non_claims(dependency_manifests: &[&str]) -> Vec<String> {
-    let profile_is_present = dependency_manifests
+    let has_profile = dependency_manifests
         .iter()
         .any(|text| text.parse::<toml::Value>().ok().and_then(|manifest| manifest.get("profile").cloned()).is_some());
-    if profile_is_present {
+    if has_profile {
         vec![DEPENDENCY_PROFILE_NON_CLAIM.to_string()]
     } else {
         Vec::new()

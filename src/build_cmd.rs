@@ -135,151 +135,109 @@ impl BuildOutputMode {
     }
 }
 
-// Stable CLI shell: dispatch supplies independently typed build policy and path fields.
-#[allow(
-    clippy::too_many_arguments,
-    tigerstyle::ambiguous_params,
-    tigerstyle::too_many_parameters,
-    reason = "stable positional CLI adapter delegates immediately to the named BuildConfig boundary"
-)]
-pub fn cmd_build(
-    file: &Path,
-    import_paths: &[OsString],
-    output_dir: &Path,
-    state_dir: &Path,
-    logs_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    verbose: bool,
-    fix: bool,
-    max_jobs: u32,
-    substituter_urls: &[String],
-    signing_key_path: Option<&Path>,
-    trusted_public_keys: Option<&[nix_compat::narinfo::VerifyingKey]>,
-    trust_unsigned: bool,
-    hermeticity_mode: HermeticityMode,
-    output_mode: BuildOutputMode,
-    interchange_dir: Option<&Path>,
-    causal_trace: bool,
-    compile_driver_runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
-    rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
-    source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
-) -> Result<(), RunError> {
-    cmd_build_with_source_fetch_overrides_and_fix_hashes(
-        file,
-        import_paths,
-        output_dir,
-        state_dir,
-        logs_dir,
-        store_dir,
-        backend,
-        verbose,
-        fix,
-        None,
-        max_jobs,
-        substituter_urls,
-        signing_key_path,
-        trusted_public_keys,
-        trust_unsigned,
-        hermeticity_mode,
-        output_mode,
-        interchange_dir,
-        causal_trace,
-        Vec::new(),
-        Vec::new(),
-        None,
-        compile_driver_runtime,
-        rust_wait_runtime,
-        source_admission,
-        pool_executor_factory,
-    )
-}
-
 /// Maximum number of `--fix-hashes` rewrite-and-retry passes per `mantle build`.
 pub(crate) const MAX_FIX_HASHES_RETRIES: usize = 3;
 
-#[allow(
-    clippy::too_many_arguments,
-    tigerstyle::ambiguous_params,
-    tigerstyle::too_many_parameters,
-    reason = "stable positional CLI adapter delegates immediately to the named BuildConfig boundary"
-)]
-pub(crate) fn cmd_build_with_source_fetch_overrides_and_fix_hashes(
-    file: &Path,
-    import_paths: &[OsString],
-    output_dir: &Path,
-    state_dir: &Path,
-    logs_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    verbose: bool,
-    fix: bool,
-    fix_hashes_source: Option<&Path>,
-    max_jobs: u32,
-    substituter_urls: &[String],
-    signing_key_path: Option<&Path>,
-    trusted_public_keys: Option<&[nix_compat::narinfo::VerifyingKey]>,
-    trust_unsigned: bool,
-    hermeticity_mode: HermeticityMode,
-    output_mode: BuildOutputMode,
-    interchange_dir: Option<&Path>,
-    causal_trace: bool,
-    source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
-    base_state_dirs: Vec<PathBuf>,
-    root_registration: Option<crunch_store::RootRegistration>,
-    compile_driver_runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
-    rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
-    source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
-) -> Result<(), RunError> {
-    if let Some(runtime) = &rust_wait_runtime {
-        if hermeticity_mode == HermeticityMode::Strict {
+/// Typed request for a local `mantle build` invocation.
+pub struct BuildCommandRequest<'a> {
+    pub local: LocalBuildCommandConfig<'a>,
+    pub logs_dir: &'a Path,
+    pub is_fix: bool,
+    pub fix_hashes_source: Option<&'a Path>,
+    pub output_mode: BuildOutputMode,
+    pub interchange_dir: Option<&'a Path>,
+    pub is_causal_trace: bool,
+    pub source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
+    pub root_registration: Option<crunch_store::RootRegistration>,
+    pub compile_driver_runtime: Option<crunch_build::compile_driver::CompileDriverRuntime>,
+    pub rust_wait_runtime: Option<crunch_rustc_wrapper::waits::RuntimeOptions>,
+    pub pool_executor_factory: Option<std::sync::Arc<dyn crunch_pipeline::PoolExecutorFactory>>,
+}
+
+fn validate_build_runtimes(request: &BuildCommandRequest<'_>) -> Result<(), RunError> {
+    if let Some(runtime) = &request.rust_wait_runtime {
+        if request.local.hermeticity_mode == HermeticityMode::Strict {
             return Err(RunError::Build("Rust wait diagnostics require non-proof local execution".into()));
         }
         crunch_build::rust_waits::validate_runtime(runtime).map_err(|error| RunError::Build(error.to_string()))?;
-        if runtime.directory.starts_with(output_dir) {
+        if runtime.directory.starts_with(request.local.output_dir) {
             return Err(RunError::Build("Rust wait diagnostics must remain outside build outputs".into()));
         }
     }
-    if let Some(runtime) = &compile_driver_runtime {
+    if let Some(runtime) = &request.compile_driver_runtime {
         runtime.validate().map_err(|error| RunError::Build(error.to_string()))?;
         crate::build_application::admit_compile_driver_environment()?;
-        if hermeticity_mode == HermeticityMode::Strict {
+        if request.local.hermeticity_mode == HermeticityMode::Strict {
             return Err(RunError::Build("compile driver runtime is excluded from strict proof execution".into()));
         }
     }
+    Ok(())
+}
+
+fn run_build_with_fix_hashes_retries(
+    config: &BuildConfig,
+    source_file: &Path,
+) -> Result<(PipelineResult, Option<crate::cache_substitution::PreBuildSubstitutionReport>), RunError> {
+    let mut last_result = None;
+    for pass in 0..=MAX_FIX_HASHES_RETRIES {
+        let (result, prebuild_report) = run_build_with_prebuild_substitution(config)?;
+        if result.failed.is_empty() || pass == MAX_FIX_HASHES_RETRIES {
+            last_result = Some((result, prebuild_report));
+            break;
+        }
+        let mismatches = collect_fod_hash_mismatches_for_fix_hashes(&result);
+        if mismatches.is_empty() {
+            last_result = Some((result, prebuild_report));
+            break;
+        }
+        let fix_report = crate::mantle_ux::apply_fod_hash_fixes(source_file, &mismatches)?;
+        if !fix_report.rewritten {
+            last_result = Some((result, prebuild_report));
+            break;
+        }
+        eprintln!(
+            "fix-hashes (pass {}/{}): rewrote {} hash(es) in {}; retrying build...",
+            pass + 1,
+            MAX_FIX_HASHES_RETRIES,
+            fix_report.edits.len(),
+            fix_report.source_file.display(),
+        );
+        for edit in &fix_report.edits {
+            eprintln!(
+                "  {}:{}:{}: {} -> {}",
+                fix_report.source_file.display(),
+                edit.line,
+                edit.column,
+                edit.old,
+                edit.new,
+            );
+        }
+    }
+    last_result.ok_or_else(|| RunError::Internal("fix-hashes retry loop completed without a build result".to_string()))
+}
+
+pub fn cmd_build(request: BuildCommandRequest<'_>) -> Result<(), RunError> {
+    validate_build_runtimes(&request)?;
+    let state_dir = request.local.state_dir;
+    let reporting = StreamReporting {
+        fix: request.is_fix,
+        logs_dir: request.logs_dir,
+    };
     let mut config = prepare_local_build_config(
-        LocalBuildCommandConfig {
-            file,
-            import_paths,
-            output_dir,
-            state_dir,
-            store_dir,
-            backend,
-            verbose,
-            max_jobs,
-            substituter_urls,
-            signing_key_path,
-            trusted_public_keys,
-            trust_unsigned,
-            hermeticity_mode,
-            base_state_dirs,
-            source_admission,
-        },
-        output_mode,
-        interchange_dir,
-        source_fetch_overrides,
-        root_registration,
+        request.local,
+        request.output_mode,
+        request.interchange_dir,
+        request.source_fetch_overrides,
+        request.root_registration,
     )?;
-    config.compile_driver_runtime = compile_driver_runtime;
-    config.rust_wait_runtime = rust_wait_runtime;
-    config.pool_executor_factory = pool_executor_factory;
-    if output_mode.is_evaluation_stream() {
-        let completion = run_build_with_evaluation_stream(&config, StreamReporting { fix, logs_dir })?;
+    config.compile_driver_runtime = request.compile_driver_runtime;
+    config.rust_wait_runtime = request.rust_wait_runtime;
+    config.pool_executor_factory = request.pool_executor_factory;
+    if request.output_mode.is_evaluation_stream() {
+        let completion = run_build_with_evaluation_stream(&config, reporting)?;
         return evaluation_stream_process_result(&completion);
     }
-    if causal_trace {
+    if request.is_causal_trace {
         let (result, observation, prebuild_report) = run_build_with_causal_trace(&config)?;
         match observation {
             CausalTraceObservation::Recorded(trace) => {
@@ -292,61 +250,16 @@ pub(crate) fn cmd_build_with_source_fetch_overrides_and_fix_hashes(
         return report_build_result_with_substitution(
             &config,
             &result,
-            fix,
-            output_mode,
-            logs_dir,
+            reporting,
+            request.output_mode,
             prebuild_report.as_ref(),
         );
     }
-    if let Some(source_file) = fix_hashes_source {
-        let mut last_result = None;
-        for pass in 0..=MAX_FIX_HASHES_RETRIES {
-            let (result, prebuild_report) = run_build_with_prebuild_substitution(&config)?;
-            if result.failed.is_empty() || pass == MAX_FIX_HASHES_RETRIES {
-                last_result = Some((result, prebuild_report));
-                break;
-            }
-            let mismatches = collect_fod_hash_mismatches_for_fix_hashes(&result);
-            if mismatches.is_empty() {
-                last_result = Some((result, prebuild_report));
-                break;
-            }
-            let fix_report = crate::mantle_ux::apply_fod_hash_fixes(source_file, &mismatches)?;
-            if !fix_report.rewritten {
-                last_result = Some((result, prebuild_report));
-                break;
-            }
-            eprintln!(
-                "fix-hashes (pass {}/{}): rewrote {} hash(es) in {}; retrying build...",
-                pass + 1,
-                MAX_FIX_HASHES_RETRIES,
-                fix_report.edits.len(),
-                fix_report.source_file.display(),
-            );
-            for edit in &fix_report.edits {
-                eprintln!(
-                    "  {}:{}:{}: {} -> {}",
-                    fix_report.source_file.display(),
-                    edit.line,
-                    edit.column,
-                    edit.old,
-                    edit.new,
-                );
-            }
-        }
-        let (result, prebuild_report) = last_result
-            .ok_or_else(|| RunError::Internal("fix-hashes retry loop completed without a build result".to_string()))?;
-        return report_build_result_with_substitution(
-            &config,
-            &result,
-            fix,
-            output_mode,
-            logs_dir,
-            prebuild_report.as_ref(),
-        );
-    }
-    let (result, prebuild_report) = run_build_with_prebuild_substitution(&config)?;
-    report_build_result_with_substitution(&config, &result, fix, output_mode, logs_dir, prebuild_report.as_ref())
+    let (result, prebuild_report) = match request.fix_hashes_source {
+        Some(source_file) => run_build_with_fix_hashes_retries(&config, source_file)?,
+        None => run_build_with_prebuild_substitution(&config)?,
+    };
+    report_build_result_with_substitution(&config, &result, reporting, request.output_mode, prebuild_report.as_ref())
 }
 
 fn collect_fod_hash_mismatches_for_fix_hashes(result: &PipelineResult) -> Vec<crate::mantle_ux::FodHashMismatch> {
@@ -414,6 +327,66 @@ pub struct LocalBuildCommandConfig<'a> {
     pub source_admission: Option<std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
 }
 
+fn assemble_local_build_config(
+    input: LocalBuildCommandConfig<'_>,
+    output_mode: BuildOutputMode,
+    interchange_dir: Option<&Path>,
+    source_fetch_overrides: Vec<crunch_build::FetchSourceOverride>,
+    root_registration: Option<crunch_store::RootRegistration>,
+) -> Result<BuildConfig, RunError> {
+    crunch_store::StoreConfig::preflight_backend_identity_for(
+        input.backend,
+        input.state_dir,
+        input.store_dir,
+        &input.base_state_dirs,
+        input.source_admission.as_deref(),
+    )
+    .map_err(|error| RunError::Internal(format!("opening store: {error}")))?;
+    let keypair = load_or_generate_signing_keypair(input.signing_key_path, input.state_dir, output_mode.is_human())?;
+    let configured_trusted_keys = load_configured_trusted_public_keys(input.trusted_public_keys, input.state_dir)?;
+    let trusted_keys = signing::build_trusted_keys(&keypair, configured_trusted_keys.as_deref());
+    let config = BuildConfig {
+        file: input.file.to_path_buf(),
+        import_paths: input.import_paths.to_vec(),
+        output_dir: input.output_dir.to_path_buf(),
+        state_dir: input.state_dir.to_path_buf(),
+        backend: input.backend,
+        store_dir: input.store_dir.to_string(),
+        verbose: input.verbose,
+        max_jobs: input.max_jobs,
+        scheduling_policy: crunch_pipeline::SchedulingPolicy {
+            schema: crunch_build::scheduling::SCHEDULING_POLICY_SCHEMA.to_string(),
+            policy_id: crunch_build::scheduling::DEFAULT_SCHEDULING_POLICY_ID.to_string(),
+            preference_order: vec![
+                crunch_build::PreferenceField::KnownGraph,
+                crunch_build::PreferenceField::ResourceFit,
+                crunch_build::PreferenceField::LocalityTransfer,
+            ],
+            aged_after_epochs: crunch_build::scheduling::DEFAULT_AGED_AFTER_EPOCHS,
+            protected_after_epochs: crunch_build::scheduling::DEFAULT_PROTECTED_AFTER_EPOCHS,
+        },
+        substituter_urls: input.substituter_urls.to_vec(),
+        hermeticity_mode: input.hermeticity_mode,
+        build_cores: 1,
+        keypair,
+        trusted_keys,
+        trust_unsigned: input.trust_unsigned,
+        root_retention_source: Some(GcRootSource::Build),
+        root_registration,
+        source_fetch_overrides,
+        remote_enabled: false,
+        compile_driver_runtime: None,
+        rust_wait_runtime: None,
+        interchange_dir: interchange_dir.map(Path::to_path_buf),
+        pool_executor_factory: None,
+        base_state_dirs: input.base_state_dirs,
+        source_admission: input.source_admission,
+    };
+    debug_assert_eq!(config.file.as_path(), input.file);
+    debug_assert_eq!(config.hermeticity_mode, input.hermeticity_mode);
+    Ok(config)
+}
+
 pub(crate) fn prepare_local_build_config(
     input: LocalBuildCommandConfig<'_>,
     output_mode: BuildOutputMode,
@@ -423,88 +396,18 @@ pub(crate) fn prepare_local_build_config(
 ) -> Result<BuildConfig, RunError> {
     let effects =
         crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Preparation)?;
-    let prepared: Result<BuildConfig, RunError> = (|| {
-        let LocalBuildCommandConfig {
-            file,
-            import_paths,
-            output_dir,
-            state_dir,
-            store_dir,
-            backend,
-            verbose,
-            max_jobs,
-            substituter_urls,
-            signing_key_path,
-            trusted_public_keys,
-            trust_unsigned,
-            hermeticity_mode,
-            base_state_dirs,
-            source_admission,
-        } = input;
-        crunch_store::StoreConfig::preflight_backend_identity_for(
-            backend,
-            state_dir,
-            store_dir,
-            &base_state_dirs,
-            source_admission.as_deref(),
-        )
-        .map_err(|error| RunError::Internal(format!("opening store: {error}")))?;
-        let keypair = load_or_generate_signing_keypair(signing_key_path, state_dir, output_mode.is_human())?;
-        let configured_trusted_keys = load_configured_trusted_public_keys(trusted_public_keys, state_dir)?;
-        let trusted_keys = signing::build_trusted_keys(&keypair, configured_trusted_keys.as_deref());
-
-        let config = BuildConfig {
-            file: file.to_path_buf(),
-            import_paths: import_paths.to_vec(),
-            output_dir: output_dir.to_path_buf(),
-            state_dir: state_dir.to_path_buf(),
-            backend,
-            store_dir: store_dir.to_string(),
-            verbose,
-            max_jobs,
-            scheduling_policy: crunch_pipeline::SchedulingPolicy {
-                schema: crunch_build::scheduling::SCHEDULING_POLICY_SCHEMA.to_string(),
-                policy_id: crunch_build::scheduling::DEFAULT_SCHEDULING_POLICY_ID.to_string(),
-                preference_order: vec![
-                    crunch_build::PreferenceField::KnownGraph,
-                    crunch_build::PreferenceField::ResourceFit,
-                    crunch_build::PreferenceField::LocalityTransfer,
-                ],
-                aged_after_epochs: crunch_build::scheduling::DEFAULT_AGED_AFTER_EPOCHS,
-                protected_after_epochs: crunch_build::scheduling::DEFAULT_PROTECTED_AFTER_EPOCHS,
-            },
-            substituter_urls: substituter_urls.to_vec(),
-            hermeticity_mode,
-            build_cores: 1,
-            keypair,
-            trusted_keys,
-            trust_unsigned,
-            root_retention_source: Some(GcRootSource::Build),
-            root_registration,
-            source_fetch_overrides,
-            remote_enabled: false,
-            compile_driver_runtime: None,
-            rust_wait_runtime: None,
-            interchange_dir: interchange_dir.map(Path::to_path_buf),
-            pool_executor_factory: None,
-            base_state_dirs,
-            source_admission,
-        };
-
-        debug_assert_eq!(config.file.as_path(), file);
-        debug_assert_eq!(config.hermeticity_mode, hermeticity_mode);
-        Ok(config)
-    })();
-    let signing_admitted =
+    let prepared =
+        assemble_local_build_config(input, output_mode, interchange_dir, source_fetch_overrides, root_registration);
+    let is_signing_admitted =
         matches!(&prepared, Ok(config) if config.trusted_keys.contains(&config.keypair.verifying_key));
     crate::build_observation::classify(
         &effects,
         "realization-preparation",
         mantle_application_contract::EffectKind::StoreAccess,
-        signing_admitted,
+        is_signing_admitted,
     )?;
     let config = prepared?;
-    if !signing_admitted {
+    if !is_signing_admitted {
         return Err(RunError::Build(
             "local signing identity was not admitted by the build trust configuration".to_string(),
         ));
@@ -526,6 +429,43 @@ fn print_evaluation_notice(
         diagnostics.evicted_roots,
         diagnostics.retained_value_bytes,
     )
+}
+
+fn print_watch_settled_notice(
+    output: &mut impl std::io::Write,
+    config: &BuildConfig,
+    effects: &mantle_application_contract::EffectPlan,
+    generation: u64,
+    outcomes_and_failed: (&[crunch_build::BuildOutcome], &[crunch_build::worker::FailedGoal]),
+) -> std::io::Result<()> {
+    let (outcomes, failed) = outcomes_and_failed;
+    let verified = crate::build_observation::verify_outputs(outcomes, &config.output_dir);
+    crate::build_observation::classify(
+        effects,
+        "realization-build",
+        mantle_application_contract::EffectKind::StoreAccess,
+        verified.is_ok() && failed.is_empty(),
+    )
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
+    verified.map_err(|error| std::io::Error::other(error.to_string()))?;
+    writeln!(
+        output,
+        "watch generation {generation}: settled {} successful, {} failed root(s)",
+        outcomes.len(),
+        failed.len()
+    )?;
+    let output_dir = config.output_dir.to_str().unwrap_or(&config.store_dir);
+    for outcome in outcomes {
+        let is_multi = outcome.outputs.len() > 1;
+        for (name, path_info) in &outcome.outputs {
+            let path = path_info.store_path.to_absolute_path_with_prefix(output_dir);
+            writeln!(output, "{path}{}", format_output_suffix(outcome, name, is_multi))?;
+        }
+    }
+    for failure in failed {
+        writeln!(output, "  failed {}: {}", failure.drv_key, failure.error)?;
+    }
+    Ok(())
 }
 
 fn print_watch_notice(
@@ -579,35 +519,73 @@ fn print_watch_notice(
             outcomes,
             failed,
         } => {
-            let verified = crate::build_observation::verify_outputs(&outcomes, &config.output_dir);
-            crate::build_observation::classify(
-                effects,
-                "realization-build",
-                mantle_application_contract::EffectKind::StoreAccess,
-                verified.is_ok() && failed.is_empty(),
-            )
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-            verified.map_err(|error| std::io::Error::other(error.to_string()))?;
-            writeln!(
-                output,
-                "watch generation {generation}: settled {} successful, {} failed root(s)",
-                outcomes.len(),
-                failed.len()
-            )?;
-            let output_dir = config.output_dir.to_str().unwrap_or(&config.store_dir);
-            for outcome in &outcomes {
-                let is_multi = outcome.outputs.len() > 1;
-                for (name, path_info) in &outcome.outputs {
-                    let path = path_info.store_path.to_absolute_path_with_prefix(output_dir);
-                    writeln!(output, "{path}{}", format_output_suffix(outcome, name, is_multi))?;
-                }
-            }
-            for failure in &failed {
-                writeln!(output, "  failed {}: {}", failure.drv_key, failure.error)?;
-            }
+            print_watch_settled_notice(&mut output, config, effects, generation, (&outcomes, &failed))?;
         }
     }
     output.flush()
+}
+
+async fn run_build_watch_loop(
+    config: &BuildConfig,
+    effects: &mantle_application_contract::EffectPlan,
+    run_identity: String,
+    is_incremental: bool,
+) -> Result<(Result<(), crunch_pipeline::Error>, bool, Option<RunError>), RunError> {
+    let mut signals = OperatorSignalMonitor::new()?;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel(16);
+    let watch = async {
+        if is_incremental {
+            crunch_pipeline::watch_build_incremental(config, run_identity, &mut shutdown_rx, &notice_tx).await
+        } else {
+            crunch_pipeline::watch_build(config, run_identity, &mut shutdown_rx, &notice_tx).await
+        }
+    };
+    tokio::pin!(watch);
+    let mut is_shutdown_requested = false;
+    let mut is_receiving_notices = true;
+    let mut output_error = None;
+    let result = loop {
+        tokio::select! {
+            biased;
+            signal = signals.receive(), if !is_shutdown_requested => {
+                is_shutdown_requested = true;
+                match signal {
+                    Ok(signal) => eprintln!("received {}; waiting for watched builds to stop", signal.name()),
+                    Err(error) => output_error = Some(error),
+                }
+                let _previous = shutdown_tx.send_replace(true);
+            }
+            notice = notice_rx.recv(), if is_receiving_notices => {
+                match notice {
+                    Some(notice) if output_error.is_none() => {
+                        if let Err(error) = print_watch_notice(config, effects, notice) {
+                            output_error = Some(RunError::Internal(format!("writing watch notice: {error}")));
+                            is_shutdown_requested = true;
+                            let _previous = shutdown_tx.send_replace(true);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        is_receiving_notices = false;
+                        output_error = Some(RunError::Internal("watch notice stream closed".to_string()));
+                        is_shutdown_requested = true;
+                        let _previous = shutdown_tx.send_replace(true);
+                    }
+                }
+            }
+            finished = &mut watch => break finished,
+        }
+    };
+    if output_error.is_none() {
+        while let Ok(notice) = notice_rx.try_recv() {
+            if let Err(error) = print_watch_notice(config, effects, notice) {
+                output_error = Some(RunError::Internal(format!("writing watch notice: {error}")));
+                break;
+            }
+        }
+    }
+    Ok((result, is_shutdown_requested, output_error))
 }
 
 /// Run the persistent local Worker until a signal has requested and completed
@@ -621,72 +599,20 @@ pub fn cmd_build_watch(input: LocalBuildCommandConfig<'_>, incremental: bool) ->
     let runtime =
         tokio::runtime::Runtime::new().map_err(|error| RunError::Internal(format!("watch runtime: {error}")))?;
     runtime.block_on(async {
-        let mut signals = OperatorSignalMonitor::new()?;
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel(16);
-        let watch = async {
-            if incremental {
-                crunch_pipeline::watch_build_incremental(&config, run_identity, &mut shutdown_rx, &notice_tx).await
-            } else {
-                crunch_pipeline::watch_build(&config, run_identity, &mut shutdown_rx, &notice_tx).await
-            }
-        };
-        tokio::pin!(watch);
-        let mut requested_shutdown = false;
-        let mut receiving_notices = true;
-        let mut output_error = None;
-        let result = loop {
-            tokio::select! {
-                biased;
-                signal = signals.receive(), if !requested_shutdown => {
-                    requested_shutdown = true;
-                    match signal {
-                        Ok(signal) => eprintln!("received {}; waiting for watched builds to stop", signal.name()),
-                        Err(error) => output_error = Some(error),
-                    }
-                    let _ = shutdown_tx.send(true);
-                }
-                notice = notice_rx.recv(), if receiving_notices => {
-                    match notice {
-                        Some(notice) if output_error.is_none() => {
-                            if let Err(error) = print_watch_notice(&config, &effects, notice) {
-                                output_error = Some(RunError::Internal(format!("writing watch notice: {error}")));
-                                requested_shutdown = true;
-                                let _ = shutdown_tx.send(true);
-                            }
-                        }
-                        Some(_) => {}
-                        None => {
-                            receiving_notices = false;
-                            output_error = Some(RunError::Internal("watch notice stream closed".to_string()));
-                            requested_shutdown = true;
-                            let _ = shutdown_tx.send(true);
-                        }
-                    }
-                }
-                finished = &mut watch => break finished,
-            }
-        };
-        if output_error.is_none() {
-            while let Ok(notice) = notice_rx.try_recv() {
-                if let Err(error) = print_watch_notice(&config, &effects, notice) {
-                    output_error = Some(RunError::Internal(format!("writing watch notice: {error}")));
-                    break;
-                }
-            }
-        }
-        let teardown_observed = requested_shutdown && result.is_ok() && output_error.is_none();
+        let (result, is_shutdown_requested, output_error) =
+            run_build_watch_loop(&config, &effects, run_identity, incremental).await?;
+        let is_teardown_observed = is_shutdown_requested && result.is_ok() && output_error.is_none();
         crate::build_observation::classify(
             &lifecycle,
             "realization-watch",
             mantle_application_contract::EffectKind::StoreAccess,
-            teardown_observed,
+            is_teardown_observed,
         )?;
         if let Some(error) = output_error {
             return Err(error);
         }
         result.map_err(RunError::from)?;
-        if !teardown_observed {
+        if !is_teardown_observed {
             return Err(RunError::Build("watch worker returned without requested shutdown".to_string()));
         }
         Ok(())
@@ -806,21 +732,21 @@ async fn run_pool_build_cancellable(config: &BuildConfig) -> Result<PipelineResu
     let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
     let build = crunch_pipeline::build_with_owned_cancellation(config, cancellation.clone(), stream_tx, None);
     tokio::pin!(build);
-    let mut requested = false;
-    let mut stream_open = true;
+    let mut is_requested = false;
+    let mut is_stream_open = true;
     loop {
         tokio::select! {
             biased;
-            signal = signals.receive(), if !requested => {
-                requested = true;
+            signal = signals.receive(), if !is_requested => {
+                is_requested = true;
                 cancellation.request();
                 if let Ok(signal) = signal {
                     eprintln!("received {}; requesting owned pool build cancellation", signal.name());
                 }
             }
-            record = stream_rx.recv(), if stream_open => {
+            record = stream_rx.recv(), if is_stream_open => {
                 if record.is_none() {
-                    stream_open = false;
+                    is_stream_open = false;
                 }
             }
             result = &mut build => return result.map_err(Into::into),
@@ -841,6 +767,83 @@ pub(crate) fn run_test_build(config: &BuildConfig) -> Result<TestBuildCompletion
     runtime.block_on(run_test_build_owned(config))
 }
 
+struct OwnedTestBuildState {
+    result: Option<Result<PipelineResult, crunch_pipeline::Error>>,
+    signal_error: Option<RunError>,
+    summary: Option<crunch_evaluation_stream_core::RootCounts>,
+    is_cancelled: bool,
+}
+
+fn finalize_test_build_owned(
+    effects: &mantle_application_contract::EffectPlan,
+    config: &BuildConfig,
+    state: OwnedTestBuildState,
+) -> Result<TestBuildCompletion, RunError> {
+    if let Some(error) = state.signal_error {
+        crate::build_observation::classify(
+            effects,
+            "realization-build",
+            mantle_application_contract::EffectKind::StoreAccess,
+            false,
+        )?;
+        return Err(error);
+    }
+    let result = state
+        .result
+        .ok_or_else(|| RunError::Internal("owned test build ended without a result".to_string()))?
+        .map_err(RunError::from);
+    let result = if state.is_cancelled {
+        crate::build_observation::classify(
+            effects,
+            "realization-build",
+            mantle_application_contract::EffectKind::StoreAccess,
+            false,
+        )?;
+        result?
+    } else {
+        crate::build_observation::pipeline(effects, config, result)?
+    };
+    let counts = state
+        .summary
+        .ok_or_else(|| RunError::Internal("test build ended without evaluation summary".into()))?;
+    if counts.worker_lost != 0 {
+        return Err(RunError::Internal(
+            "test evaluation worker lost; cancellation teardown is not a test report".into(),
+        ));
+    }
+    if state.is_cancelled {
+        return Ok(TestBuildCompletion::CancelledAfterTeardown);
+    }
+    Ok(TestBuildCompletion::Completed(Box::new(result)))
+}
+
+type WorkerLiveSnapshotRx = tokio::sync::mpsc::Receiver<Arc<crunch_pipeline::WorkerLiveSnapshot>>;
+
+fn setup_worker_live_observation(
+    socket_path: Option<&Path>,
+) -> (
+    Option<WorkerLiveSnapshotRx>,
+    Option<Arc<AtomicBool>>,
+    Option<crunch_pipeline::WorkerLiveObservation>,
+) {
+    let Some(_) = socket_path else {
+        return (None, None, None);
+    };
+    let degraded = Arc::new(AtomicBool::new(false));
+    let (worker_tx, receiver) = tokio::sync::mpsc::channel(16);
+    let observation = crunch_pipeline::WorkerLiveObservation::new(worker_tx, Arc::clone(&degraded));
+    (Some(receiver), Some(degraded), Some(observation))
+}
+
+async fn recv_optional_worker_snapshot(
+    worker_rx: &mut Option<WorkerLiveSnapshotRx>,
+) -> Option<Arc<crunch_pipeline::WorkerLiveSnapshot>> {
+    match worker_rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => None,
+    }
+}
+
 async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletion, RunError> {
     let effects = crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Build)?;
     let evaluation_effects = crate::evaluation_cmd::stream_plan()?;
@@ -848,37 +851,29 @@ async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletio
     let cancellation = crunch_pipeline::EvaluationCancellation::new();
     let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(STREAM_EVENT_CHANNEL_CAPACITY);
     let socket_path = configured_live_socket()?;
-    let mut worker_rx = None;
-    let worker_degraded = socket_path.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
-    let worker_observation = worker_degraded.as_ref().map(|degraded| {
-        let (worker_tx, receiver) = tokio::sync::mpsc::channel(16);
-        worker_rx = Some(receiver);
-        crunch_pipeline::WorkerLiveObservation::new(worker_tx, Arc::clone(degraded))
-    });
+    let (mut worker_rx, worker_degraded, worker_observation) = setup_worker_live_observation(socket_path.as_deref());
     let build =
         crunch_pipeline::build_with_owned_cancellation(config, cancellation.clone(), stream_tx, worker_observation);
     tokio::pin!(build);
     let mut result = None;
-    let mut stream_open = true;
-    let mut worker_open = worker_rx.is_some();
+    let mut is_stream_open = true;
+    let mut is_worker_open = worker_rx.is_some();
     let mut observer = None;
     let mut signal_error = None;
-    let mut listen_signals = true;
+    let mut is_listening_signals = true;
     let mut summary = None;
-    while stream_open || worker_open || result.is_none() {
+    while is_stream_open || is_worker_open || result.is_none() {
         tokio::select! {
             biased;
-            signal = signals.receive(), if listen_signals => {
-                // Tokio retains the installed handlers; repeated signals cannot
-                // force-drop the owner or starve its teardown acknowledgements.
-                listen_signals = false;
+            signal = signals.receive(), if is_listening_signals => {
+                is_listening_signals = false;
                 cancellation.request();
                 match signal {
                     Ok(signal) => eprintln!("received {}; requesting owned test build cancellation", signal.name()),
                     Err(error) => { signal_error = Some(error); }
                 }
             }
-            record = stream_rx.recv(), if stream_open => {
+            record = stream_rx.recv(), if is_stream_open => {
                 match record {
                     Some(record) => {
                         if let crunch_evaluation_stream_core::StreamRecordValue::RunSummary(run) = &record {
@@ -891,18 +886,13 @@ async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletio
                         }
                         observe_live_stream_record(&mut observer, socket_path.as_deref(), &record);
                     }
-                    None => stream_open = false,
+                    None => is_stream_open = false,
                 }
             }
-            snapshot = async {
-                match worker_rx.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => None,
-                }
-            }, if worker_open => {
+            snapshot = recv_optional_worker_snapshot(&mut worker_rx), if is_worker_open => {
                 match snapshot {
                     Some(snapshot) => observe_live_worker_snapshot(&mut observer, &snapshot),
-                    None => worker_open = false,
+                    None => is_worker_open = false,
                 }
             }
             completed = &mut build, if result.is_none() => { result = Some(completed); }
@@ -912,39 +902,12 @@ async fn run_test_build_owned(config: &BuildConfig) -> Result<TestBuildCompletio
         report_live_worker_degradation(&mut observer, degraded);
     }
     report_live_publisher_degradation(&mut observer);
-    // None of these errors can abandon a still-running build: the driver has
-    // drained both observation channels and awaited the pipeline above.
-    if let Some(error) = signal_error {
-        crate::build_observation::classify(
-            &effects,
-            "realization-build",
-            mantle_application_contract::EffectKind::StoreAccess,
-            false,
-        )?;
-        return Err(error);
-    }
-    let result = result.expect("owned test build completed").map_err(RunError::from);
-    let result = if cancellation.is_requested() {
-        crate::build_observation::classify(
-            &effects,
-            "realization-build",
-            mantle_application_contract::EffectKind::StoreAccess,
-            false,
-        )?;
-        result?
-    } else {
-        crate::build_observation::pipeline(&effects, config, result)?
-    };
-    let counts = summary.ok_or_else(|| RunError::Internal("test build ended without evaluation summary".into()))?;
-    if counts.worker_lost != 0 {
-        return Err(RunError::Internal(
-            "test evaluation worker lost; cancellation teardown is not a test report".into(),
-        ));
-    }
-    if cancellation.is_requested() {
-        return Ok(TestBuildCompletion::CancelledAfterTeardown);
-    }
-    Ok(TestBuildCompletion::Completed(Box::new(result)))
+    finalize_test_build_owned(&effects, config, OwnedTestBuildState {
+        result,
+        signal_error,
+        summary,
+        is_cancelled: cancellation.is_requested(),
+    })
 }
 
 fn run_build_with_causal_trace(
@@ -1020,6 +983,26 @@ struct LiveStreamObserver {
     degraded_reported: bool,
 }
 
+fn report_live_emit_observation<E: std::fmt::Debug>(
+    degraded_reported: &mut bool,
+    observation: Result<LivePublisherObservation, E>,
+) {
+    if *degraded_reported {
+        return;
+    }
+    match observation {
+        Ok(LivePublisherObservation::Degraded(reason)) => {
+            eprintln!("live build observation degraded: {reason:?}");
+            *degraded_reported = true;
+        }
+        Err(error) => {
+            eprintln!("live build observation degraded: {error:?}");
+            *degraded_reported = true;
+        }
+        Ok(_) => {}
+    }
+}
+
 fn observe_live_stream_record(
     observer: &mut Option<LiveStreamObserver>,
     socket_path: Option<&Path>,
@@ -1044,10 +1027,14 @@ fn observe_live_stream_record(
             eprintln!("live build observation degraded: cannot admit owner");
             return;
         };
+        let Ok(worker_snapshot) = LiveBuildSnapshot::empty(owner_run_id) else {
+            eprintln!("live build observation degraded: cannot initialize live snapshot");
+            return;
+        };
         *observer = Some(LiveStreamObserver {
             projection,
             publisher,
-            worker_snapshot: LiveBuildSnapshot::empty(owner_run_id).expect("admitted live owner"),
+            worker_snapshot,
             degraded_reported: false,
         });
     }
@@ -1070,7 +1057,8 @@ fn observe_live_stream_record(
         }
         LiveStreamFactTransition::Terminal { retract, fact_id, fact } => {
             if let Some(retracted_id) = retract {
-                let _ = active.publisher.enqueue(LiveBuildEmitAction::Retract { fact_id: &retracted_id });
+                let retract_obs = active.publisher.enqueue(LiveBuildEmitAction::Retract { fact_id: &retracted_id });
+                report_live_emit_observation(&mut active.degraded_reported, retract_obs);
             }
             active.publisher.enqueue(LiveBuildEmitAction::Publish {
                 fact_id: &fact_id,
@@ -1078,19 +1066,7 @@ fn observe_live_stream_record(
             })
         }
     };
-    if !active.degraded_reported {
-        match emit {
-            Ok(LivePublisherObservation::Degraded(reason)) => {
-                eprintln!("live build observation degraded: {reason:?}");
-                active.degraded_reported = true;
-            }
-            Err(error) => {
-                eprintln!("live build observation degraded: {error:?}");
-                active.degraded_reported = true;
-            }
-            _ => {}
-        }
-    }
+    report_live_emit_observation(&mut active.degraded_reported, emit);
 }
 
 fn observe_live_worker_snapshot(
@@ -1108,22 +1084,19 @@ fn observe_live_worker_snapshot(
             return;
         }
     };
-    let actions = plan_remote_live_fact_changes(&active.worker_snapshot, &next).expect("worker snapshot retains owner");
+    let actions = match plan_remote_live_fact_changes(&active.worker_snapshot, &next) {
+        Ok(actions) => actions,
+        Err(error) => {
+            if !active.degraded_reported {
+                eprintln!("live build observation degraded: planning worker snapshot changes {error:?}");
+                active.degraded_reported = true;
+            }
+            return;
+        }
+    };
     for action in actions {
         let observation = active.publisher.enqueue(action);
-        if !active.degraded_reported {
-            match observation {
-                Ok(LivePublisherObservation::Degraded(reason)) => {
-                    eprintln!("live build observation degraded: {reason:?}");
-                    active.degraded_reported = true;
-                }
-                Err(error) => {
-                    eprintln!("live build observation degraded: {error:?}");
-                    active.degraded_reported = true;
-                }
-                _ => {}
-            }
-        }
+        report_live_emit_observation(&mut active.degraded_reported, observation);
     }
     active.worker_snapshot = next;
 }
@@ -1172,25 +1145,25 @@ async fn run_build_with_live_observation(
     };
     tokio::pin!(build_future);
     let mut result = None;
-    let mut stream_open = true;
-    let mut worker_open = true;
+    let mut is_stream_open = true;
+    let mut is_worker_open = true;
     let mut observer = None;
     let mut observation_error = None;
-    while stream_open || worker_open || result.is_none() {
+    while is_stream_open || is_worker_open || result.is_none() {
         tokio::select! {
             biased;
-            record = stream_rx.recv(), if stream_open => match record {
+            record = stream_rx.recv(), if is_stream_open => match record {
                 Some(record) => {
                     match crate::evaluation_cmd::classify_stream_record(&evaluation_effects, &record) {
                         Ok(()) => observe_live_stream_record(&mut observer, Some(socket_path), &record),
                         Err(error) => { cancellation.request(); observation_error = Some(error); }
                     }
                 },
-                None => stream_open = false,
+                None => is_stream_open = false,
             },
-            snapshot = worker_rx.recv(), if worker_open => match snapshot {
+            snapshot = worker_rx.recv(), if is_worker_open => match snapshot {
                 Some(snapshot) => observe_live_worker_snapshot(&mut observer, &snapshot),
-                None => worker_open = false,
+                None => is_worker_open = false,
             },
             completed = &mut build_future, if result.is_none() => result = Some(completed),
         }
@@ -1200,7 +1173,9 @@ async fn run_build_with_live_observation(
     if let Some(error) = observation_error {
         return Err(error);
     }
-    result.expect("build future always completed").map_err(Into::into)
+    result
+        .ok_or_else(|| RunError::Internal("build future completed without a result".to_string()))?
+        .map_err(Into::into)
 }
 
 struct EvaluationStreamBuildCompletion {
@@ -1254,15 +1229,15 @@ async fn run_build_with_stream_output<W: std::io::Write>(
     let build_result = drive_stream_with_signals(
         &mut writer,
         config,
-        &mut stream_rx,
         LiveStreamDrive {
+            stream_rx: &mut stream_rx,
             worker_rx: worker_rx.as_mut(),
             observer: &mut observer,
             socket_path: socket_path.as_deref(),
             reporting,
+            cancellation: &cancellation,
+            signal_monitor: &mut signal_monitor,
         },
-        &cancellation,
-        &mut signal_monitor,
         build_future,
     )
     .await?;
@@ -1276,19 +1251,95 @@ async fn run_build_with_stream_output<W: std::io::Write>(
 }
 
 struct LiveStreamDrive<'a> {
+    stream_rx: &'a mut tokio::sync::mpsc::Receiver<crunch_evaluation_stream_core::StreamRecordValue>,
     worker_rx: Option<&'a mut tokio::sync::mpsc::Receiver<Arc<crunch_pipeline::WorkerLiveSnapshot>>>,
     observer: &'a mut Option<LiveStreamObserver>,
     socket_path: Option<&'a Path>,
     reporting: StreamReporting<'a>,
+    cancellation: &'a crunch_pipeline::EvaluationCancellation,
+    signal_monitor: &'a mut OperatorSignalMonitor,
+}
+
+struct StreamRecordState<'a, W: std::io::Write> {
+    writer: &'a mut EvaluationStreamWriter<W>,
+    evaluation_effects: &'a mantle_application_contract::EffectPlan,
+    observer: &'a mut Option<LiveStreamObserver>,
+    socket_path: Option<&'a Path>,
+    cancellation: &'a crunch_pipeline::EvaluationCancellation,
+    terminal_summary: Option<crunch_evaluation_stream_core::StreamRecordValue>,
+    port_error: Option<RunError>,
+}
+
+fn process_stream_record<W: std::io::Write>(
+    state: &mut StreamRecordState<'_, W>,
+    record: crunch_evaluation_stream_core::StreamRecordValue,
+) {
+    if state.port_error.is_some() {
+        return;
+    }
+    if matches!(record, crunch_evaluation_stream_core::StreamRecordValue::RunSummary(_)) {
+        if state.terminal_summary.replace(record).is_some() {
+            state.cancellation.request();
+            state.port_error = Some(stream_output_failure(EvaluationStreamOutputError::RecordAfterSummary));
+        }
+        return;
+    }
+    if state.terminal_summary.is_some() {
+        state.cancellation.request();
+        state.port_error = Some(stream_output_failure(EvaluationStreamOutputError::RecordAfterSummary));
+        return;
+    }
+    let observed = crate::evaluation_cmd::classify_stream_record(state.evaluation_effects, &record)
+        .and_then(|()| write_stream_record(state.writer, &record, state.cancellation));
+    match observed {
+        Ok(()) => observe_live_stream_record(state.observer, state.socket_path, &record),
+        Err(error) => {
+            state.cancellation.request();
+            state.port_error = Some(error);
+        }
+    }
+}
+
+fn finalize_stream_drive<W: std::io::Write>(
+    config: &BuildConfig,
+    effect_plan: &mantle_application_contract::EffectPlan,
+    reporting: StreamReporting<'_>,
+    state: StreamRecordState<'_, W>,
+    build_result: Option<Result<PipelineResult, crunch_pipeline::Error>>,
+) -> Result<Result<PipelineResult, crunch_pipeline::Error>, RunError> {
+    let result = build_result.ok_or_else(|| stream_output_failure(EvaluationStreamOutputError::MissingSummary))?;
+    let verified = result
+        .as_ref()
+        .ok()
+        .map(|result| crate::build_observation::verify_outputs(&result.outcomes, &config.output_dir));
+    let is_succeeded = matches!(&result, Ok(result) if result.failed.is_empty()) && matches!(&verified, Some(Ok(())));
+    crate::build_observation::classify(
+        effect_plan,
+        "realization-build",
+        mantle_application_contract::EffectKind::StoreAccess,
+        is_succeeded,
+    )?;
+    if let Some(Err(error)) = verified {
+        return Err(error);
+    }
+    if let Some(error) = state.port_error {
+        return Err(error);
+    }
+    if let Ok(result) = &result {
+        report_build_result(config, result, reporting.fix, BuildOutputMode::EvaluationStream, reporting.logs_dir)?;
+    }
+    if let Some(record) = state.terminal_summary {
+        crate::evaluation_cmd::classify_stream_record(state.evaluation_effects, &record)?;
+        write_stream_record(state.writer, &record, state.cancellation)?;
+        observe_live_stream_record(state.observer, state.socket_path, &record);
+    }
+    Ok(result)
 }
 
 async fn drive_stream_with_signals<W, F>(
     writer: &mut EvaluationStreamWriter<W>,
     config: &BuildConfig,
-    stream_rx: &mut tokio::sync::mpsc::Receiver<crunch_evaluation_stream_core::StreamRecordValue>,
     live: LiveStreamDrive<'_>,
-    cancellation: &crunch_pipeline::EvaluationCancellation,
-    signal_monitor: &mut OperatorSignalMonitor,
     build_future: F,
 ) -> Result<Result<PipelineResult, crunch_pipeline::Error>, RunError>
 where
@@ -1298,100 +1349,60 @@ where
     let effect_plan =
         crate::build_observation::plan(mantle_application_contract::realization::RealizationEffect::Build)?;
     let evaluation_effects = crate::evaluation_cmd::stream_plan()?;
-    let mut terminal_summary = None;
-    let mut port_error = None;
-    let mut listen_signals = true;
+    let mut is_listening_signals = true;
     tokio::pin!(build_future);
     let mut build_result = None;
     let mut is_stream_open = true;
     let mut observed_signal_count = 0_u32;
     let LiveStreamDrive {
+        stream_rx,
         mut worker_rx,
         observer,
         socket_path,
         reporting,
+        cancellation,
+        signal_monitor,
     } = live;
+    let mut state = StreamRecordState {
+        writer,
+        evaluation_effects: &evaluation_effects,
+        observer,
+        socket_path,
+        cancellation,
+        terminal_summary: None,
+        port_error: None,
+    };
     let mut is_worker_open = worker_rx.is_some();
     while is_stream_open || is_worker_open || build_result.is_none() {
         tokio::select! {
             biased;
-            signal = signal_monitor.receive(), if listen_signals => {
-                let observed = signal.and_then(|signal| handle_operator_signal(signal, &mut observed_signal_count, cancellation));
+            signal = signal_monitor.receive(), if is_listening_signals => {
+                let observed = signal.and_then(|signal| handle_operator_signal(signal, &mut observed_signal_count, state.cancellation));
                 if let Err(error) = observed {
-                    cancellation.request();
-                    listen_signals = false;
-                    if port_error.is_none() { port_error = Some(error); }
+                    state.cancellation.request();
+                    is_listening_signals = false;
+                    if state.port_error.is_none() { state.port_error = Some(error); }
                 }
             }
-            record = stream_rx.recv(), if is_stream_open => {
-                match record {
-                    Some(record) => {
-                        if port_error.is_some() { continue; }
-                        if matches!(record, crunch_evaluation_stream_core::StreamRecordValue::RunSummary(_)) {
-                            if terminal_summary.replace(record).is_some() {
-                                cancellation.request();
-                                port_error = Some(stream_output_failure(EvaluationStreamOutputError::RecordAfterSummary));
-                            }
-                        } else {
-                            if terminal_summary.is_some() {
-                                cancellation.request();
-                                port_error = Some(stream_output_failure(EvaluationStreamOutputError::RecordAfterSummary));
-                                continue;
-                            }
-                            let observed = crate::evaluation_cmd::classify_stream_record(&evaluation_effects, &record)
-                                .and_then(|()| write_stream_record(writer, &record, cancellation));
-                            match observed {
-                                Ok(()) => observe_live_stream_record(observer, socket_path, &record),
-                                Err(error) => { cancellation.request(); port_error = Some(error); }
-                            }
-                        }
-                    }
-                    None => is_stream_open = false,
-                }
-            }
+            record = stream_rx.recv(), if is_stream_open => match record {
+                Some(record) => process_stream_record(&mut state, record),
+                None => is_stream_open = false,
+            },
             snapshot = async {
                 match worker_rx.as_mut() {
                     Some(receiver) => receiver.recv().await,
                     None => None,
                 }
-            }, if is_worker_open => {
-                match snapshot {
-                    Some(snapshot) => observe_live_worker_snapshot(observer, &snapshot),
-                    None => is_worker_open = false,
-                }
-            }
+            }, if is_worker_open => match snapshot {
+                Some(snapshot) => observe_live_worker_snapshot(state.observer, &snapshot),
+                None => is_worker_open = false,
+            },
             result = &mut build_future, if build_result.is_none() => {
                 build_result = Some(result);
             }
         }
     }
-    let result = build_result.ok_or_else(|| stream_output_failure(EvaluationStreamOutputError::MissingSummary))?;
-    let verified = result
-        .as_ref()
-        .ok()
-        .map(|result| crate::build_observation::verify_outputs(&result.outcomes, &config.output_dir));
-    let succeeded = matches!(&result, Ok(result) if result.failed.is_empty()) && matches!(&verified, Some(Ok(())));
-    crate::build_observation::classify(
-        &effect_plan,
-        "realization-build",
-        mantle_application_contract::EffectKind::StoreAccess,
-        succeeded,
-    )?;
-    if let Some(Err(error)) = verified {
-        return Err(error);
-    }
-    if let Some(error) = port_error {
-        return Err(error);
-    }
-    if let Ok(result) = &result {
-        report_build_result(config, result, reporting.fix, BuildOutputMode::EvaluationStream, reporting.logs_dir)?;
-    }
-    if let Some(record) = terminal_summary {
-        crate::evaluation_cmd::classify_stream_record(&evaluation_effects, &record)?;
-        write_stream_record(writer, &record, cancellation)?;
-        observe_live_stream_record(observer, socket_path, &record);
-    }
-    Ok(result)
+    finalize_stream_drive(config, &effect_plan, reporting, state, build_result)
 }
 
 fn handle_operator_signal(
@@ -1455,17 +1466,17 @@ pub fn report_build_result(
     output_mode: BuildOutputMode,
     logs_dir: &Path,
 ) -> Result<(), RunError> {
-    report_build_result_with_substitution(config, result, fix, output_mode, logs_dir, None)
+    report_build_result_with_substitution(config, result, StreamReporting { fix, logs_dir }, output_mode, None)
 }
 
 fn report_build_result_with_substitution(
     config: &BuildConfig,
     result: &PipelineResult,
-    fix: bool,
+    reporting: StreamReporting<'_>,
     output_mode: BuildOutputMode,
-    logs_dir: &Path,
     prebuild_substitution: Option<&crate::cache_substitution::PreBuildSubstitutionReport>,
 ) -> Result<(), RunError> {
+    let StreamReporting { fix, logs_dir } = reporting;
     debug_assert!(!(output_mode.is_json() && output_mode.is_human()));
     debug_assert!(output_mode.is_human() || output_mode.is_json() || output_mode.is_evaluation_stream());
     debug_assert!(!config.store_dir.is_empty());

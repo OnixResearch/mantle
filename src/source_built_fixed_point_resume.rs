@@ -84,30 +84,35 @@ pub(crate) struct ResumePlan {
     pub(crate) blockers: Vec<ResumeBlocker>,
 }
 
+/// Shared identity and policy context for stage resume validation.
+pub(crate) struct StageResumeContext<'a> {
+    pub(crate) plan_digest_blake3: &'a str,
+    pub(crate) source_authority_digest_blake3: &'a str,
+    pub(crate) expected_producer_identity_digest_blake3: &'a str,
+    pub(crate) policies: &'a DevCachePolicies,
+}
+
 /// Validate one bundle against the current plan and add any blocker.
 fn validate_bundle(
     reference: &StageBundleReference,
-    plan_digest_blake3: &str,
-    source_authority_digest_blake3: &str,
-    policies: &DevCachePolicies,
-    expected_producer_identity_digest_blake3: &str,
+    context: &StageResumeContext<'_>,
     blockers: &mut Vec<ResumeBlocker>,
 ) {
     let stage_id = reference.stage_id.as_str();
     if reference.schema != RESUME_BUNDLE_SCHEMA {
         blockers.push(ResumeBlocker::new("resume-unknown-schema", stage_id, "bundle schema is unsupported"));
     }
-    if reference.plan_digest_blake3 != plan_digest_blake3 {
+    if reference.plan_digest_blake3 != context.plan_digest_blake3 {
         blockers.push(ResumeBlocker::new("resume-stale-plan", stage_id, "bundle belongs to another plan"));
     }
-    if reference.source_authority_digest_blake3 != source_authority_digest_blake3 {
+    if reference.source_authority_digest_blake3 != context.source_authority_digest_blake3 {
         blockers.push(ResumeBlocker::new(
             "resume-stale-source",
             stage_id,
             "bundle belongs to another source authority",
         ));
     }
-    if reference.producer_identity_digest_blake3 != expected_producer_identity_digest_blake3 {
+    if reference.producer_identity_digest_blake3 != context.expected_producer_identity_digest_blake3 {
         blockers.push(ResumeBlocker::new(
             "resume-producer-mismatch",
             stage_id,
@@ -152,7 +157,7 @@ fn validate_bundle(
             break;
         }
     }
-    let expected_policy_digest = policy_cohort_digest(policies);
+    let expected_policy_digest = policy_cohort_digest(context.policies);
     if reference.policy_cohort_digest_blake3 != expected_policy_digest {
         blockers.push(ResumeBlocker::new(
             "resume-stale-policy",
@@ -181,32 +186,25 @@ pub(crate) fn policy_cohort_digest(policies: &DevCachePolicies) -> String {
 /// Stages restore only while every earlier bundle revalidates; the first
 /// invalid or missing stage and every stage after it execute.
 pub(crate) fn plan_stage_resume(
-    plan_digest_blake3: &str,
-    source_authority_digest_blake3: &str,
+    context: &StageResumeContext<'_>,
     stage_ids: &[String],
-    expected_producer_identity_digest_blake3: &str,
-    policies: &DevCachePolicies,
     bundles: &[StageBundleReference],
 ) -> ResumePlan {
-    let mut blockers: Vec<ResumeBlocker> = Vec::new();
+    const MAX_STAGE_BLOCKERS: usize = 16;
+    let blockers_cap =
+        stage_ids.len().saturating_mul(MAX_STAGE_BLOCKERS).saturating_add(bundles.len()).saturating_add(1);
+    let mut blockers: Vec<ResumeBlocker> = Vec::with_capacity(blockers_cap);
     if u32::try_from(stage_ids.len()).map_or(true, |count| count > MAX_RESUME_STAGES) {
         blockers.push(ResumeBlocker::new("resume-stage-limit", "plan", "stage list exceeds the resume bound"));
     }
-    let mut restored_stages: Vec<ResumeStageDecision> = Vec::new();
+    let mut restored_stages: Vec<ResumeStageDecision> = Vec::with_capacity(stage_ids.len());
     let mut executed_stages: Vec<String> = Vec::with_capacity(stage_ids.len());
-    let mut resume_is_closed = false;
+    let mut is_resume_closed = false;
     for stage_id in stage_ids {
         let matching = bundles.iter().filter(|reference| &reference.stage_id == stage_id).collect::<Vec<_>>();
-        let mut stage_blockers: Vec<ResumeBlocker> = Vec::new();
+        let mut stage_blockers: Vec<ResumeBlocker> = Vec::with_capacity(MAX_STAGE_BLOCKERS);
         match matching.as_slice() {
-            [reference] => validate_bundle(
-                reference,
-                plan_digest_blake3,
-                source_authority_digest_blake3,
-                policies,
-                expected_producer_identity_digest_blake3,
-                &mut stage_blockers,
-            ),
+            [reference] => validate_bundle(reference, context, &mut stage_blockers),
             [] => stage_blockers.push(ResumeBlocker::new(
                 "resume-missing-bundle",
                 stage_id,
@@ -218,8 +216,8 @@ pub(crate) fn plan_stage_resume(
                 "more than one bundle claims this stage",
             )),
         }
-        if resume_is_closed || !stage_blockers.is_empty() {
-            resume_is_closed = true;
+        if is_resume_closed || !stage_blockers.is_empty() {
+            is_resume_closed = true;
             blockers.extend(stage_blockers);
             executed_stages.push(stage_id.clone());
             continue;
@@ -243,7 +241,7 @@ pub(crate) fn plan_stage_resume(
     debug_assert_eq!(restored_stages.len() + executed_stages.len(), stage_ids.len());
     ResumePlan {
         schema: RESUME_PLAN_SCHEMA.to_string(),
-        plan_digest_blake3: plan_digest_blake3.to_string(),
+        plan_digest_blake3: context.plan_digest_blake3.to_string(),
         restored_stages,
         executed_stages,
         blockers,
@@ -294,7 +292,14 @@ mod tests {
     }
 
     fn plan_with(bundles: &[StageBundleReference]) -> ResumePlan {
-        plan_stage_resume(DIGEST, DIGEST, &stage_ids(), DIGEST, &policies(), bundles)
+        let current_policies = policies();
+        let context = StageResumeContext {
+            plan_digest_blake3: DIGEST,
+            source_authority_digest_blake3: DIGEST,
+            expected_producer_identity_digest_blake3: DIGEST,
+            policies: &current_policies,
+        };
+        plan_stage_resume(&context, &stage_ids(), bundles)
     }
 
     #[test]

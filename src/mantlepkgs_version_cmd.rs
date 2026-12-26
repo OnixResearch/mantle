@@ -657,18 +657,21 @@ fn run_index_with_port(
 }
 
 fn observe_cohort(cohort: &VersionCohort, nix_program: &Path) -> Result<Vec<VersionObservation>, RunError> {
-    let mut observations = Vec::new();
-    for revision in &cohort.revisions {
-        let metadata = observe_metadata(nix_program, revision)?;
-        for attribute in &cohort.attributes {
-            observations.push(observe_one(cohort, revision, attribute, nix_program, metadata.as_ref())?);
-        }
-    }
     let expected = cohort
         .revisions
         .len()
         .checked_mul(cohort.attributes.len())
         .ok_or_else(|| RunError::Internal("version observation count overflow".into()))?;
+    let mut observations = Vec::with_capacity(expected);
+    for revision in &cohort.revisions {
+        let metadata = observe_metadata(nix_program, revision)?;
+        for attribute in &cohort.attributes {
+            if observations.len() >= expected {
+                return Err(RunError::Internal("version observation count exceeded cohort size".into()));
+            }
+            observations.push(observe_one(cohort, revision, attribute, nix_program, metadata.as_ref())?);
+        }
+    }
     assert_eq!(observations.len(), expected, "the shell must emit one observation for each declared pair");
     assert!(!observations.is_empty(), "the validated cohort must produce observations");
     Ok(observations)
@@ -828,8 +831,11 @@ fn parse_version_output(output: &Output) -> Result<ObservedVersion, RunError> {
         },
         _ => return Err(RunError::Eval("Nixpkgs version observation returned an unknown status".into())),
     };
-    assert!(observed.status != VersionObservationStatus::Success || observed.version.is_some());
-    assert!(observed.status == VersionObservationStatus::Success || !observed.reason_codes.is_empty());
+    if observed.status == VersionObservationStatus::Success {
+        assert!(observed.version.is_some());
+    } else {
+        assert!(!observed.reason_codes.is_empty());
+    }
     Ok(observed)
 }
 
@@ -852,17 +858,16 @@ fn run_resolve(
     output_root: &Path,
     json: bool,
 ) -> Result<(), RunError> {
-    run_resolve_with_port(&FsVersionPort, index_path, policy_path, request_path, output_root, json)
+    run_resolve_with_port(&FsVersionPort, (index_path, policy_path, request_path), output_root, json)
 }
 
 fn run_resolve_with_port(
     port: &impl VersionPort,
-    index_path: &Path,
-    policy_path: &Path,
-    request_path: &Path,
+    inputs: (&Path, &Path, &Path),
     output_root: &Path,
     json: bool,
 ) -> Result<(), RunError> {
+    let (index_path, policy_path, request_path) = inputs;
     let mut effects = VersionEffects::new(RESOLVE_EFFECTS)?;
     let (policy, requests, resolutions, plan) = effects.execute(
         "version-resolve-inputs",
@@ -930,17 +935,16 @@ fn run_recheck(
     output_root: &Path,
     json: bool,
 ) -> Result<(), RunError> {
-    run_recheck_with_port(&FsVersionPort, plan_path, template_manifest_path, nix_program, output_root, json)
+    run_recheck_with_port(&FsVersionPort, (plan_path, template_manifest_path, nix_program), output_root, json)
 }
 
 fn run_recheck_with_port(
     port: &impl VersionPort,
-    plan_path: &Path,
-    template_manifest_path: &Path,
-    nix_program: &Path,
+    inputs: (&Path, &Path, &Path),
     output_root: &Path,
     json: bool,
 ) -> Result<(), RunError> {
+    let (plan_path, template_manifest_path, nix_program) = inputs;
     let mut effects = VersionEffects::new(RECHECK_EFFECTS)?;
     let (plan, template) = effects.execute(
         "version-recheck-inputs",
@@ -1089,7 +1093,7 @@ fn hash_nixpkgs_source_tree(root: &Path) -> Result<String, RunError> {
     }
     let mut entries = Vec::new();
     let mut total_bytes = 0_u64;
-    collect_source_entries(root, root, 0, &mut entries, &mut total_bytes)?;
+    collect_source_entries(root, &mut entries, &mut total_bytes)?;
     entries.sort();
     let mut hasher = blake3::Hasher::new();
     hasher.update(SOURCE_TREE_IDENTITY_DOMAIN);
@@ -1097,58 +1101,62 @@ fn hash_nixpkgs_source_tree(root: &Path) -> Result<String, RunError> {
     for entry in &entries {
         hash_source_entry(root, entry, &mut hasher)?;
     }
-    assert!(u32::try_from(entries.len()).unwrap_or(u32::MAX) <= SOURCE_TREE_ENTRY_MAX);
+    let entry_count = u32::try_from(entries.len())
+        .map_err(|_| RunError::Eval("the Nixpkgs source tree exceeds its entry limit".into()))?;
+    assert!(entry_count <= SOURCE_TREE_ENTRY_MAX);
     assert!(total_bytes <= SOURCE_TREE_BYTES_MAX);
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn collect_source_entries(
-    root: &Path,
-    current: &Path,
-    depth: u32,
-    entries: &mut Vec<PathBuf>,
-    total_bytes: &mut u64,
-) -> Result<(), RunError> {
-    if depth > SOURCE_TREE_DEPTH_MAX {
-        return Err(RunError::Eval("the Nixpkgs source tree exceeds its depth limit".into()));
+fn collect_source_entries(root: &Path, entries: &mut Vec<PathBuf>, total_bytes: &mut u64) -> Result<(), RunError> {
+    let max_entries = usize::try_from(SOURCE_TREE_ENTRY_MAX)
+        .map_err(|_| RunError::Internal("source tree entry limit exceeded usize range".into()))?;
+    let mut pending_dirs: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
+    while let Some((current, depth)) = pending_dirs.pop() {
+        if depth > SOURCE_TREE_DEPTH_MAX {
+            return Err(RunError::Eval("the Nixpkgs source tree exceeds its depth limit".into()));
+        }
+        let mut children = fs::read_dir(&current)
+            .map_err(|error| {
+                RunError::Internal(format!("reading Nixpkgs source directory {}: {error}", current.display()))
+            })?
+            .map(|entry| {
+                entry
+                    .map(|value| value.path())
+                    .map_err(|error| RunError::Internal(format!("reading Nixpkgs source directory entry: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        children.sort();
+        for child in children {
+            if entries.len() >= max_entries {
+                return Err(RunError::Eval("the Nixpkgs source tree exceeds its entry limit".into()));
+            }
+            let metadata = fs::symlink_metadata(&child).map_err(|error| {
+                RunError::Internal(format!("reading Nixpkgs source entry {}: {error}", child.display()))
+            })?;
+            let payload_bytes = source_entry_payload_bytes(&child, &metadata)?;
+            let path_bytes = u64::try_from(child.as_os_str().as_bytes().len())
+                .map_err(|_| RunError::Eval("the Nixpkgs source path length overflowed".into()))?;
+            let entry_bytes = payload_bytes
+                .checked_add(path_bytes)
+                .ok_or_else(|| RunError::Eval("the Nixpkgs source entry byte count overflowed".into()))?;
+            *total_bytes = total_bytes
+                .checked_add(entry_bytes)
+                .ok_or_else(|| RunError::Eval("the Nixpkgs source byte count overflowed".into()))?;
+            if *total_bytes > SOURCE_TREE_BYTES_MAX {
+                return Err(RunError::Eval("the Nixpkgs source tree exceeds its byte limit".into()));
+            }
+            entries.push(child.clone());
+            if metadata.is_dir() {
+                if pending_dirs.len() >= max_entries {
+                    return Err(RunError::Eval("the Nixpkgs source tree exceeds its entry limit".into()));
+                }
+                pending_dirs.push((child, depth.saturating_add(1)));
+            }
+        }
+        assert!(current.starts_with(root));
+        assert!(depth <= SOURCE_TREE_DEPTH_MAX);
     }
-    let mut children = fs::read_dir(current)
-        .map_err(|error| {
-            RunError::Internal(format!("reading Nixpkgs source directory {}: {error}", current.display()))
-        })?
-        .map(|entry| {
-            entry
-                .map(|value| value.path())
-                .map_err(|error| RunError::Internal(format!("reading Nixpkgs source directory entry: {error}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    children.sort();
-    for child in children {
-        if u32::try_from(entries.len()).unwrap_or(u32::MAX) >= SOURCE_TREE_ENTRY_MAX {
-            return Err(RunError::Eval("the Nixpkgs source tree exceeds its entry limit".into()));
-        }
-        let metadata = fs::symlink_metadata(&child).map_err(|error| {
-            RunError::Internal(format!("reading Nixpkgs source entry {}: {error}", child.display()))
-        })?;
-        let payload_bytes = source_entry_payload_bytes(&child, &metadata)?;
-        let path_bytes = u64::try_from(child.as_os_str().as_bytes().len())
-            .map_err(|_| RunError::Eval("the Nixpkgs source path length overflowed".into()))?;
-        let entry_bytes = payload_bytes
-            .checked_add(path_bytes)
-            .ok_or_else(|| RunError::Eval("the Nixpkgs source entry byte count overflowed".into()))?;
-        *total_bytes = total_bytes
-            .checked_add(entry_bytes)
-            .ok_or_else(|| RunError::Eval("the Nixpkgs source byte count overflowed".into()))?;
-        if *total_bytes > SOURCE_TREE_BYTES_MAX {
-            return Err(RunError::Eval("the Nixpkgs source tree exceeds its byte limit".into()));
-        }
-        entries.push(child.clone());
-        if metadata.is_dir() {
-            collect_source_entries(root, &child, depth.saturating_add(1), entries, total_bytes)?;
-        }
-    }
-    assert!(current.starts_with(root));
-    assert!(depth <= SOURCE_TREE_DEPTH_MAX);
     Ok(())
 }
 
@@ -1242,7 +1250,7 @@ fn hash_framed(hasher: &mut blake3::Hasher, label: &[u8], value: &[u8]) -> Resul
     hasher.update(&length.to_le_bytes());
     hasher.update(value);
     assert!(!label.is_empty());
-    assert_eq!(length, u64::try_from(value.len()).expect("validated source hash field length"));
+    assert_eq!(usize::try_from(length), Ok(value.len()));
     Ok(())
 }
 
@@ -1341,7 +1349,9 @@ fn write_recheck_stage(
     }
     sync_directory(stage)?;
     assert!(stage.join(VERSION_RECHECKS_FILE).is_file());
-    assert!(manifests.is_some() || !stage.join(VERSION_MANIFESTS_DIRECTORY).exists());
+    if manifests.is_none() {
+        assert!(!stage.join(VERSION_MANIFESTS_DIRECTORY).exists());
+    }
     Ok(())
 }
 
@@ -1412,8 +1422,10 @@ fn write_or_confirm_policy(destination: &Path, bytes: &[u8]) -> Result<(), RunEr
         return Ok(());
     }
     write_bytes_new(destination, bytes)?;
+    let byte_len =
+        u64::try_from(bytes.len()).map_err(|_| RunError::Internal("manifest policy length overflowed u64".into()))?;
     assert!(destination.is_file());
-    assert!(u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= VERSION_INPUT_BYTES_MAX);
+    assert!(byte_len <= VERSION_INPUT_BYTES_MAX);
     Ok(())
 }
 
@@ -1508,7 +1520,9 @@ fn read_json_bounded<T: DeserializeOwned>(path: &Path) -> Result<T, RunError> {
         .map_err(|error| RunError::Internal(format!("reading version artifact {}: {error}", path.display())))?;
     let value = serde_json::from_slice(&bytes)
         .map_err(|error| RunError::Eval(format!("decoding version artifact {}: {error}", path.display())))?;
-    assert_eq!(u64::try_from(bytes.len()).unwrap_or(u64::MAX), metadata.len());
+    let byte_len =
+        u64::try_from(bytes.len()).map_err(|_| RunError::Internal("version artifact length overflowed u64".into()))?;
+    assert_eq!(byte_len, metadata.len());
     assert!(metadata.len() <= VERSION_INPUT_BYTES_MAX);
     Ok(value)
 }
@@ -1538,7 +1552,9 @@ fn publish_stage(stage: &Path, output_root: &Path) -> Result<(), RunError> {
     sync_directory(stage)?;
     rename_path_no_replace(stage, output_root)
         .map_err(|error| RunError::Internal(format!("publishing version output {}: {error}", output_root.display())))?;
-    let parent = output_root.parent().expect("validated output root has a parent");
+    let parent = output_root
+        .parent()
+        .ok_or_else(|| RunError::Internal("validated version output root has no parent".into()))?;
     sync_directory(parent)?;
     assert!(output_root.is_dir());
     assert!(!stage.exists());
@@ -1546,8 +1562,11 @@ fn publish_stage(stage: &Path, output_root: &Path) -> Result<(), RunError> {
 }
 
 fn cleanup_failed_stage(stage: &Path, failed: bool) {
-    if failed && stage.exists() {
-        let _ = fs::remove_dir_all(stage);
+    if failed
+        && stage.exists()
+        && let Err(error) = fs::remove_dir_all(stage)
+    {
+        eprintln!("warning: removing failed version stage {}: {error}", stage.display());
     }
     debug_assert!(!failed || !stage.exists());
     debug_assert!(failed || !stage.exists());
@@ -1579,8 +1598,10 @@ fn write_bytes_new(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
         .map_err(|error| RunError::Internal(format!("writing version artifact {}: {error}", path.display())))?;
     file.sync_all()
         .map_err(|error| RunError::Internal(format!("syncing version artifact {}: {error}", path.display())))?;
+    let expected_bytes =
+        u64::try_from(bytes.len()).map_err(|_| RunError::Internal("version artifact length overflowed u64".into()))?;
     assert!(path.is_file());
-    assert_eq!(fs::metadata(path).map_err(io_error)?.len(), u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    assert_eq!(fs::metadata(path).map_err(io_error)?.len(), expected_bytes);
     Ok(())
 }
 

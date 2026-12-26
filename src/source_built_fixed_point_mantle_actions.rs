@@ -51,6 +51,65 @@ impl PreparedMantleActions {
     }
 }
 
+fn bind_stage2_builtins(second: &mut PreparedRecipe, first_reference: &ArtifactRef) -> Result<(), RunError> {
+    let ArtifactRef::Produced { action_id, output_id } = first_reference else {
+        return Err(failure("stage1 Mantle is not individually produced".into()));
+    };
+    for step in &second.recipe.steps {
+        if matches!(step.operation, RecipeOperation::Exec { .. }) {
+            continue;
+        }
+        let id = format!("mantle-stage2/{}", step.id);
+        let action = second
+            .adapter
+            .actions
+            .iter_mut()
+            .find(|action| action.id == id)
+            .ok_or_else(|| failure("stage2 builtin lacks a canonical action".into()))?;
+        action.executable = ActionExecutable::Produced {
+            action_id: action_id.clone(),
+            output_id: output_id.clone(),
+        };
+        let input = ActionInput::Produced {
+            action_id: action_id.clone(),
+            output_id: output_id.clone(),
+        };
+        if !action.inputs.contains(&input) {
+            action.inputs.push(input);
+        }
+        if !action.producer_actions.contains(action_id) {
+            action.producer_actions.push(action_id.clone());
+            action.producer_actions.sort();
+        }
+    }
+    Ok(())
+}
+
+fn validate_stage_roots_and_names(first: &PreparedRecipe, second: &PreparedRecipe) -> Result<[PathBuf; 2], RunError> {
+    let stage_roots = [stage_root(first)?, stage_root(second)?];
+    if stage_roots[0].starts_with(&stage_roots[1])
+        || stage_roots[1].starts_with(&stage_roots[0])
+        || stage_roots[0].file_name() != Some(std::ffi::OsStr::new("stage1"))
+        || stage_roots[1].file_name() != Some(std::ffi::OsStr::new("stage2"))
+        || stage_roots[0].parent() != stage_roots[1].parent()
+        || stage_roots[0].parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("cargo-free-fixed-point"))
+    {
+        return Err(failure(
+            "Mantle stage roots must be independent cargo-free-fixed-point/stage1 and stage2 directories".into(),
+        ));
+    }
+    if first
+        .source_recipe()
+        .steps
+        .iter()
+        .chain(&second.source_recipe().steps)
+        .any(|step| step.id == "orchestrator")
+    {
+        return Err(failure("source recipe collides with mandatory orchestrator action".into()));
+    }
+    Ok(stage_roots)
+}
+
 /// Both source programs and both Cargo-free inventories are admitted before
 /// either stage executes. No future compiler or stage1 executable is queried.
 pub(crate) fn plan_actions(
@@ -66,8 +125,8 @@ pub(crate) fn plan_actions(
     {
         return Err(failure("stage1 and stage2 require independent fresh execution roots".into()));
     }
-    for paths in roots {
-        if paths.source_roots.get(&SourceAuthorityRole::MantleSource).map(PathBuf::as_path) != Some(source_root) {
+    for stage_path in roots {
+        if stage_path.source_roots.get(&SourceAuthorityRole::MantleSource).map(PathBuf::as_path) != Some(source_root) {
             return Err(failure("recipe source root differs from Cargo-free source inventory".into()));
         }
     }
@@ -97,56 +156,10 @@ pub(crate) fn plan_actions(
         &second_prior,
         host_mantle_digest,
     )?;
-    let first_count = validate_unit_inventory(
-        source_root,
-        paths.future_rustc,
-        paths.future_rustc_host,
-        paths.targets,
-        &paths.stage_paths[0],
-        &first,
-        &rustc.reference,
-    )?;
-    let second_count = validate_unit_inventory(
-        source_root,
-        paths.future_rustc,
-        paths.future_rustc_host,
-        paths.targets,
-        &paths.stage_paths[1],
-        &second,
-        &rustc.reference,
-    )?;
-    let first_binary = first.export("mantle-stage1")?;
-    let first_reference = first_binary.reference.clone();
-    for step in &second.recipe.steps {
-        if matches!(step.operation, RecipeOperation::Exec { .. }) {
-            continue;
-        }
-        let id = format!("mantle-stage2/{}", step.id);
-        let action = second
-            .adapter
-            .actions
-            .iter_mut()
-            .find(|action| action.id == id)
-            .ok_or_else(|| failure("stage2 builtin lacks a canonical action".into()))?;
-        let ArtifactRef::Produced { action_id, output_id } = &first_reference else {
-            return Err(failure("stage1 Mantle is not individually produced".into()));
-        };
-        action.executable = ActionExecutable::Produced {
-            action_id: action_id.clone(),
-            output_id: output_id.clone(),
-        };
-        let input = ActionInput::Produced {
-            action_id: action_id.clone(),
-            output_id: output_id.clone(),
-        };
-        if !action.inputs.contains(&input) {
-            action.inputs.push(input);
-        }
-        if !action.producer_actions.contains(action_id) {
-            action.producer_actions.push(action_id.clone());
-            action.producer_actions.sort();
-        }
-    }
+    let first_count = validate_unit_inventory(source_root, paths, 0, &first, &rustc.reference)?;
+    let second_count = validate_unit_inventory(source_root, paths, 1, &second, &rustc.reference)?;
+    let first_reference = first.export("mantle-stage1")?.reference.clone();
+    bind_stage2_builtins(&mut second, &first_reference)?;
     let mut first_adapter = first.adapter().clone();
     let mut second_adapter = second.adapter().clone();
     add_orchestrator(proof, &mut first_adapter, ActionExecutable::Fixed {
@@ -156,27 +169,7 @@ pub(crate) fn plan_actions(
         return Err(failure("stage1 binary lacks an actual producer".into()));
     };
     add_orchestrator(proof, &mut second_adapter, ActionExecutable::Produced { action_id, output_id });
-    let stage_roots = [stage_root(&first)?, stage_root(&second)?];
-    if stage_roots[0].starts_with(&stage_roots[1])
-        || stage_roots[1].starts_with(&stage_roots[0])
-        || stage_roots[0].file_name() != Some(std::ffi::OsStr::new("stage1"))
-        || stage_roots[1].file_name() != Some(std::ffi::OsStr::new("stage2"))
-        || stage_roots[0].parent() != stage_roots[1].parent()
-        || stage_roots[0].parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("cargo-free-fixed-point"))
-    {
-        return Err(failure(
-            "Mantle stage roots must be independent cargo-free-fixed-point/stage1 and stage2 directories".into(),
-        ));
-    }
-    if first
-        .source_recipe()
-        .steps
-        .iter()
-        .chain(&second.source_recipe().steps)
-        .any(|step| step.id == "orchestrator")
-    {
-        return Err(failure("source recipe collides with mandatory orchestrator action".into()));
-    }
+    let stage_roots = validate_stage_roots_and_names(&first, &second)?;
     let host_executable =
         std::env::current_exe().map_err(|error| failure(format!("resolving host Mantle: {error}")))?;
     Ok(PreparedMantleActions {
@@ -240,13 +233,12 @@ fn add_orchestrator(proof: &SourceBuiltFixedPointPlan, adapter: &mut StageAction
 
 fn validate_unit_inventory(
     source_root: &Path,
-    rustc: &Path,
-    compiler_host: &str,
-    targets: &[String],
-    paths: &RecipePaths<'_>,
+    adapter_paths: &AdapterPaths<'_>,
+    stage_index: usize,
     recipe: &PreparedRecipe,
     compiler: &ArtifactRef,
 ) -> Result<u32, RunError> {
+    let paths = &adapter_paths.stage_paths[stage_index];
     let vendor = paths
         .source_roots
         .get(&SourceAuthorityRole::VendorInputs)
@@ -254,9 +246,9 @@ fn validate_unit_inventory(
     let options = crate::rust_plan::RustPlanOptions {
         root: source_root.to_path_buf(),
         cargo: PathBuf::from("cargo-forbidden"),
-        rustc: rustc.to_path_buf(),
-        host_triple: compiler_host.to_string(),
-        targets: targets.to_vec(),
+        rustc: adapter_paths.future_rustc.to_path_buf(),
+        host_triple: adapter_paths.future_rustc_host.to_string(),
+        targets: adapter_paths.targets.to_vec(),
         profile: crate::rust_plan::default_profile(),
         profile_table: crate::rust_plan::load_root_profile_table(source_root)?,
         workspace_members: BTreeSet::new(),
@@ -268,13 +260,7 @@ fn validate_unit_inventory(
         path_remaps: crate::rust_plan::deterministic_release_path_remaps(source_root, Some(paths.runtime_root)),
     };
     let topology = crate::rust_plan::plan_cargo_free_unit_topology(&options, std::slice::from_ref(vendor))?;
-    let mut expected = BTreeSet::new();
-    for effect in &topology.effects {
-        expected.insert(format!("rust-unit:{}", effect.unit_id.0));
-        if effect.target_kind == "custom-build" {
-            expected.insert(format!("build-script:{}", effect.unit_id.0));
-        }
-    }
+    let expected = expected_semantic_root_keys(&topology.effects);
     if recipe.semantic_roots().keys().cloned().collect::<BTreeSet<_>>() != expected {
         return Err(failure("source recipe omits, duplicates, or adds Cargo-free semantic units/build scripts".into()));
     }
@@ -284,15 +270,54 @@ fn validate_unit_inventory(
         .iter()
         .map(|step| (format!("{}/{}", recipe.adapter().stage_id, step.id), step))
         .collect::<BTreeMap<_, _>>();
+    validate_topology_unit_bindings(&topology.effects, recipe, &steps, paths, compiler)?;
+    let binary = recipe.export(&recipe.adapter().stage_id)?;
+    if binary.kind != ArtifactKind::Executable
+        || !matches!(&binary.reference, ArtifactRef::Produced { output_id, .. } if output_id == &recipe.adapter().stage_id)
+    {
+        return Err(failure("Mantle stage output is not its canonical produced executable".into()));
+    }
+    let main = topology
+        .effects
+        .iter()
+        .filter(|effect| effect.target_name == "mantle" && effect.target_kind == "bin")
+        .collect::<Vec<_>>();
+    if main.len() != 1
+        || !recipe.semantic_roots()[&format!("rust-unit:{}", main[0].unit_id.0)].contains(&binary.reference)
+    {
+        return Err(failure("canonical Mantle binary does not match unique Cargo-free Mantle unit".into()));
+    }
+    validate_smoke(recipe, &steps, &binary.reference)?;
+    u32::try_from(topology.effects.len()).map_err(|_| failure("semantic unit count exceeds u32".into()))
+}
+
+fn expected_semantic_root_keys(effects: &[mantle_rust_plan_core::ExistingUnitEffect]) -> BTreeSet<String> {
+    let mut expected = BTreeSet::new();
+    for effect in effects {
+        expected.insert(format!("rust-unit:{}", effect.unit_id.0));
+        if effect.target_kind == "custom-build" {
+            expected.insert(format!("build-script:{}", effect.unit_id.0));
+        }
+    }
+    expected
+}
+
+fn validate_topology_unit_bindings(
+    effects: &[mantle_rust_plan_core::ExistingUnitEffect],
+    recipe: &PreparedRecipe,
+    steps: &BTreeMap<String, &RecipeStep>,
+    paths: &RecipePaths<'_>,
+    compiler: &ArtifactRef,
+) -> Result<(), RunError> {
     let stage = recipe.adapter().stage_id.as_str();
-    let compilers = compiler_actions(stage, &steps, compiler)?;
+    let compilers = compiler_actions(stage, steps, compiler)?;
     let mut claimed = BTreeSet::new();
-    for effect in &topology.effects {
+    for effect in effects {
         let references = &recipe.semantic_roots()[&format!("rust-unit:{}", effect.unit_id.0)];
         if references.is_empty() {
             return Err(failure("empty Rust unit product set".into()));
         }
-        let ancestry = ancestors(references, &steps)?;
+        let ancestry = ancestors(references, steps)?;
         let metadata = effect
             .arguments
             .iter()
@@ -322,30 +347,13 @@ fn validate_unit_inventory(
         }
         if effect.target_kind == "custom-build" {
             let generated = &recipe.semantic_roots()[&format!("build-script:{}", effect.unit_id.0)];
-            let generated_ancestry = ancestors(generated, &steps)?;
+            let generated_ancestry = ancestors(generated, steps)?;
             if !references.iter().any(|reference| matches!(reference, ArtifactRef::Produced { action_id, .. } if generated_ancestry.contains(action_id))) {
                 return Err(failure("build-script generated products omit compiled script producer".into()));
             }
         }
     }
-    let binary = recipe.export(&recipe.adapter().stage_id)?;
-    if binary.kind != ArtifactKind::Executable
-        || !matches!(&binary.reference, ArtifactRef::Produced { output_id, .. } if output_id == &recipe.adapter().stage_id)
-    {
-        return Err(failure("Mantle stage output is not its canonical produced executable".into()));
-    }
-    let main = topology
-        .effects
-        .iter()
-        .filter(|effect| effect.target_name == "mantle" && effect.target_kind == "bin")
-        .collect::<Vec<_>>();
-    if main.len() != 1
-        || !recipe.semantic_roots()[&format!("rust-unit:{}", main[0].unit_id.0)].contains(&binary.reference)
-    {
-        return Err(failure("canonical Mantle binary does not match unique Cargo-free Mantle unit".into()));
-    }
-    validate_smoke(recipe, &steps, &binary.reference)?;
-    u32::try_from(topology.effects.len()).map_err(|_| failure("semantic unit count exceeds u32".into()))
+    Ok(())
 }
 
 fn ancestors(references: &[ArtifactRef], steps: &BTreeMap<String, &RecipeStep>) -> Result<BTreeSet<String>, RunError> {
@@ -396,6 +404,9 @@ fn compiler_actions<'a>(
         }
         let words = compiler_words(stage, id, step, steps)?;
         let literal_words = words.iter().filter_map(literal_word).collect();
+        if actions.len() >= steps.len() {
+            return Err(failure("compiler actions exceeded recipe step bound".into()));
+        }
         actions.insert(id.clone(), CompilerAction {
             step,
             words,
@@ -403,6 +414,44 @@ fn compiler_actions<'a>(
         });
     }
     Ok(actions)
+}
+
+fn validate_templated_compiler_helper(
+    stage: &str,
+    action: &str,
+    ids: &metadata::CompilerInvocationIds,
+    steps: &BTreeMap<String, &RecipeStep>,
+) -> Result<(), RunError> {
+    let helper = steps
+        .get(&format!("{stage}/{}", ids.invocation))
+        .ok_or_else(|| failure(format!("templated compiler action {action} lacks its helper action")))?;
+    let template_ref = ArtifactRef::Produced {
+        action_id: format!("{stage}/{}", ids.template),
+        output_id: metadata::COMPILER_TEMPLATE_OUTPUT.into(),
+    };
+    let RecipeOperation::Exec {
+        executable_input,
+        arguments: helper_arguments,
+        invocation_input: None,
+        ..
+    } = &helper.operation
+    else {
+        return Err(failure(format!(
+            "templated compiler action {action} helper does not run the authored invocation mode"
+        )));
+    };
+    if helper_arguments != &metadata::compiler_invocation_arguments()
+        || helper.inputs.get(metadata::COMPILER_TEMPLATE_OUTPUT) != Some(&template_ref)
+        || !matches!(
+            helper.inputs.get(executable_input),
+            Some(ArtifactRef::Produced { action_id, .. }) if action_id.starts_with(&format!("{stage}/"))
+        )
+    {
+        return Err(failure(format!(
+            "templated compiler action {action} helper is not the stage-produced authored invocation helper"
+        )));
+    }
+    Ok(())
 }
 
 /// The words the compiler receives. A templated compile's words are the source
@@ -441,35 +490,7 @@ fn compiler_words(
     {
         return Err(failure(format!("templated compiler action {action} lacks its authored invocation products")));
     }
-    let helper = steps
-        .get(&format!("{stage}/{}", ids.invocation))
-        .ok_or_else(|| failure(format!("templated compiler action {action} lacks its helper action")))?;
-    let template_ref = ArtifactRef::Produced {
-        action_id: format!("{stage}/{}", ids.template),
-        output_id: metadata::COMPILER_TEMPLATE_OUTPUT.into(),
-    };
-    let RecipeOperation::Exec {
-        executable_input,
-        arguments: helper_arguments,
-        invocation_input: None,
-        ..
-    } = &helper.operation
-    else {
-        return Err(failure(format!(
-            "templated compiler action {action} helper does not run the authored invocation mode"
-        )));
-    };
-    if helper_arguments != &metadata::compiler_invocation_arguments()
-        || helper.inputs.get(metadata::COMPILER_TEMPLATE_OUTPUT) != Some(&template_ref)
-        || !matches!(
-            helper.inputs.get(executable_input),
-            Some(ArtifactRef::Produced { action_id, .. }) if action_id.starts_with(&format!("{stage}/"))
-        )
-    {
-        return Err(failure(format!(
-            "templated compiler action {action} helper is not the stage-produced authored invocation helper"
-        )));
-    }
+    validate_templated_compiler_helper(stage, action, &ids, steps)?;
     let template = steps
         .get(&format!("{stage}/{}", ids.template))
         .ok_or_else(|| failure(format!("templated compiler action {action} lacks its template action")))?;
@@ -762,23 +783,208 @@ pub(crate) fn run_with_action_observations(
     bwrap: &Path,
     emit: &mut dyn FnMut(crate::source_built_fixed_point_action_trust::ActionExecutionEvent) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
+    let context = ReplayStageContext {
+        proof_root,
+        action_plan_digest,
+        bwrap,
+    };
     for index in 0..2 {
-        run_stage(actions, index, proof_root, action_plan_digest, bwrap, emit)?;
+        run_stage(actions, index, &context, emit)?;
     }
     Ok(())
 }
 
-fn run_stage(
-    actions: &PreparedMantleActions,
-    index: usize,
-    proof_root: &Path,
-    action_plan_digest: &str,
-    bwrap: &Path,
+struct ReplayStageContext<'a> {
+    proof_root: &'a Path,
+    action_plan_digest: &'a str,
+    bwrap: &'a Path,
+}
+
+struct ReplayStreamOutcome {
+    completions: Vec<crate::source_built_recipe_exec::RecipeCompletion>,
+    normal_exits: BTreeMap<String, i32>,
+    guard_outcomes: BTreeMap<String, crate::source_built_fixed_point_action_trust::GuardOutcome>,
+}
+
+fn terminate_child_process(child: &mut Child) {
+    if let Err(error) = child.kill() {
+        eprintln!("warning: killing replay child failed: {error}");
+    }
+    if let Err(error) = child.wait() {
+        eprintln!("warning: waiting for killed replay child failed: {error}");
+    }
+}
+
+fn prepare_orchestrator_command(
+    executable: &Path,
+    prepared: &PreparedRecipe,
+    context: &ReplayStageContext<'_>,
+    streams: (std::fs::File, std::fs::File, std::os::fd::RawFd),
+) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let (stdout, stderr, fd) = streams;
+    let mut command = Command::new(executable);
+    command.env_clear();
+    command.stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr);
+    command
+        .args(["bootstrap", "source-built-replay", "--proof-root"])
+        .arg(context.proof_root)
+        .args([
+            "--stage-id",
+            prepared.adapter.stage_id.as_str(),
+            "--capture-fd",
+            &fd.to_string(),
+            "--expected-proof-digest",
+            prepared.proof.plan_digest_blake3.as_str(),
+            "--expected-action-plan-digest",
+            context.action_plan_digest,
+            "--host-mantle-digest",
+            prepared.host_digest.as_str(),
+            "--bwrap",
+        ])
+        .arg(context.bwrap);
+    let file_limit = prepared.proof.resource_bounds.disk_bytes_max;
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = libc::rlimit {
+                rlim_cur: file_limit,
+                rlim_max: file_limit,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+fn read_replay_frame(parent: &mut std::os::unix::net::UnixStream) -> Result<ReplayMessage, RunError> {
+    let mut length = [0u8; 4];
+    parent
+        .read_exact(&mut length)
+        .map_err(|error| failure(format!("reading live replay frame: {error}")))?;
+    let length = usize::try_from(u32::from_be_bytes(length))
+        .map_err(|_| failure("replay frame length exceeded usize".into()))?;
+    if length == 0 || length > REPLAY_FRAME_BYTES_MAX {
+        return Err(failure("invalid bounded replay frame".into()));
+    }
+    let mut bytes = vec![0u8; length];
+    parent.read_exact(&mut bytes).map_err(|error| failure(error.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|error| failure(format!("decoding live replay frame: {error}")))
+}
+
+fn record_replay_event(
+    event: crate::source_built_fixed_point_action_trust::ActionExecutionEvent,
+    stage_action_ids: &BTreeSet<&str>,
+    normal_exits: &mut BTreeMap<String, i32>,
+    guard_outcomes: &mut BTreeMap<String, crate::source_built_fixed_point_action_trust::GuardOutcome>,
     emit: &mut dyn FnMut(crate::source_built_fixed_point_action_trust::ActionExecutionEvent) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
+    use crate::source_built_fixed_point_action_trust::ExecutionEventKind;
+
+    if !stage_action_ids.contains(event.action_id.as_str()) {
+        emit(event)?;
+        return Err(failure("replay emitted an action outside its prepared stage".into()));
+    }
+    let max_actions = stage_action_ids.len();
+    match &event.kind {
+        ExecutionEventKind::GuardDecision { outcome, .. } => {
+            if !guard_outcomes.contains_key(&event.action_id) && guard_outcomes.len() >= max_actions {
+                return Err(failure("guard outcome table exceeded stage action bound".into()));
+            }
+            guard_outcomes.insert(event.action_id.clone(), *outcome);
+        }
+        ExecutionEventKind::BuildExecution => {
+            if let Some(code) = event.normal_exit_code {
+                if !normal_exits.contains_key(&event.action_id) && normal_exits.len() >= max_actions {
+                    return Err(failure("exit status table exceeded stage action bound".into()));
+                }
+                normal_exits.insert(event.action_id.clone(), code);
+            }
+        }
+        ExecutionEventKind::ProtectedExec => {}
+    }
+    emit(event)
+}
+
+fn drive_replay_stream(
+    parent: &mut std::os::unix::net::UnixStream,
+    stage_action_ids: &BTreeSet<&str>,
+    emit: &mut dyn FnMut(crate::source_built_fixed_point_action_trust::ActionExecutionEvent) -> Result<(), RunError>,
+) -> Result<ReplayStreamOutcome, RunError> {
     use std::io::Write;
+
+    let mut completions = None;
+    let mut normal_exits = BTreeMap::new();
+    let mut guard_outcomes = BTreeMap::new();
+    loop {
+        let message = read_replay_frame(parent)?;
+        let admitted = match message {
+            ReplayMessage::Event { event } => {
+                record_replay_event(*event, stage_action_ids, &mut normal_exits, &mut guard_outcomes, emit)
+            }
+            ReplayMessage::Completed { completions: observed } => {
+                completions = Some(observed);
+                Ok(())
+            }
+        };
+        let acknowledge = [u8::from(admitted.is_ok())];
+        parent.write_all(&acknowledge).map_err(|error| failure(error.to_string()))?;
+        admitted?;
+        if let Some(observed) = completions {
+            return Ok(ReplayStreamOutcome {
+                completions: observed,
+                normal_exits,
+                guard_outcomes,
+            });
+        }
+    }
+}
+
+fn wait_for_replay_child(
+    child: &mut Child,
+    started: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, RunError> {
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| failure(error.to_string()))? {
+            break status;
+        }
+        if crate::host_environment::monotonic_now().saturating_duration_since(started) >= timeout {
+            return Err(failure("Mantle replay wall-clock bound exceeded".into()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if !status.success() {
+        return Err(failure(format!("Mantle replay child exited {status}")));
+    }
+    Ok(status)
+}
+
+struct StageReplayLaunch {
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    expected: String,
+    inputs: Vec<String>,
+    parent: std::os::unix::net::UnixStream,
+    timeout: std::time::Duration,
+    started: std::time::Instant,
+    child: Child,
+}
+
+fn launch_stage_replay(
+    actions: &PreparedMantleActions,
+    index: usize,
+    context: &ReplayStageContext<'_>,
+    emit: &mut dyn FnMut(crate::source_built_fixed_point_action_trust::ActionExecutionEvent) -> Result<(), RunError>,
+) -> Result<StageReplayLaunch, RunError> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
 
     use crate::source_built_fixed_point_action_trust::ExecutionEventKind;
     let prepared = &actions.recipes[index];
@@ -812,53 +1018,16 @@ fn run_stage(
         return Err(failure("orchestrator executable identity changed before launch".into()));
     }
     let inputs = crate::source_built_recipe_exec::input_digests(prepared, orchestrator)?;
-    let (mut parent, child_stream) =
-        std::os::unix::net::UnixStream::pair().map_err(|error| failure(error.to_string()))?;
+    let (parent, child_stream) = std::os::unix::net::UnixStream::pair().map_err(|error| failure(error.to_string()))?;
     let timeout = std::time::Duration::from_secs(prepared.proof.resource_bounds.elapsed_seconds_max);
     parent
         .set_read_timeout(Some(timeout))
         .and_then(|()| parent.set_write_timeout(Some(timeout)))
         .map_err(|error| failure(error.to_string()))?;
-    let fd = child_stream.as_raw_fd();
-    let mut command = Command::new(executable);
-    command.env_clear();
-    command.stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr);
-    command
-        .args(["bootstrap", "source-built-replay", "--proof-root"])
-        .arg(proof_root)
-        .args([
-            "--stage-id",
-            prepared.adapter.stage_id.as_str(),
-            "--capture-fd",
-            &fd.to_string(),
-            "--expected-proof-digest",
-            prepared.proof.plan_digest_blake3.as_str(),
-            "--expected-action-plan-digest",
-            action_plan_digest,
-            "--host-mantle-digest",
-            prepared.host_digest.as_str(),
-            "--bwrap",
-        ])
-        .arg(bwrap);
-    let file_limit = prepared.proof.resource_bounds.disk_bytes_max;
-    unsafe {
-        command.pre_exec(move || {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let limit = libc::rlimit {
-                rlim_cur: file_limit,
-                rlim_max: file_limit,
-            };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let started = std::time::Instant::now();
-    let mut child = launch_orchestrator(&mut command, &expected, &mut |digest| {
+    let mut command =
+        prepare_orchestrator_command(executable, prepared, context, (stdout, stderr, child_stream.as_raw_fd()));
+    let started = crate::host_environment::monotonic_now();
+    let child = launch_orchestrator(&mut command, &expected, &mut |digest| {
         emit(crate::source_built_recipe_exec::event(
             orchestrator,
             ExecutionEventKind::ProtectedExec,
@@ -867,105 +1036,66 @@ fn run_stage(
             Vec::new(),
             digest == expected,
             digest != expected,
-            started.elapsed().as_secs(),
+            crate::host_environment::monotonic_now().saturating_duration_since(started).as_secs(),
             0,
         ))
     })?;
     drop(child_stream);
+    Ok(StageReplayLaunch {
+        stdout_path,
+        stderr_path,
+        expected,
+        inputs,
+        parent,
+        timeout,
+        started,
+        child,
+    })
+}
+
+fn run_stage(
+    actions: &PreparedMantleActions,
+    index: usize,
+    context: &ReplayStageContext<'_>,
+    emit: &mut dyn FnMut(crate::source_built_fixed_point_action_trust::ActionExecutionEvent) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    use crate::source_built_fixed_point_action_trust::ExecutionEventKind;
+    let prepared = &actions.recipes[index];
+    let orchestrator = &actions.adapters[index].actions[0];
+    let mut launch = launch_stage_replay(actions, index, context, emit)?;
     let stage_action_ids = prepared.adapter.actions.iter().map(|action| action.id.as_str()).collect::<BTreeSet<_>>();
     let result = (|| {
-        let mut completions = None;
-        let mut normal_exits = BTreeMap::new();
-        let mut guard_outcomes = BTreeMap::new();
-        loop {
-            let mut length = [0u8; 4];
-            parent
-                .read_exact(&mut length)
-                .map_err(|error| failure(format!("reading live replay frame: {error}")))?;
-            let length = u32::from_be_bytes(length) as usize;
-            if length == 0 || length > REPLAY_FRAME_BYTES_MAX {
-                return Err(failure("invalid bounded replay frame".into()));
-            }
-            let mut bytes = vec![0u8; length];
-            parent.read_exact(&mut bytes).map_err(|error| failure(error.to_string()))?;
-            let message: ReplayMessage = serde_json::from_slice(&bytes)
-                .map_err(|error| failure(format!("decoding live replay frame: {error}")))?;
-            let admitted = match message {
-                ReplayMessage::Event { event } => {
-                    let event = *event;
-                    if !stage_action_ids.contains(event.action_id.as_str()) {
-                        // Preserve unknown events in the root journal before admission fails.
-                        emit(event)?;
-                        return Err(failure("replay emitted an action outside its prepared stage".into()));
-                    }
-                    match &event.kind {
-                        ExecutionEventKind::GuardDecision { outcome, .. } => {
-                            guard_outcomes.insert(event.action_id.clone(), *outcome);
-                        }
-                        ExecutionEventKind::BuildExecution => {
-                            if let Some(code) = event.normal_exit_code {
-                                normal_exits.insert(event.action_id.clone(), code);
-                            }
-                        }
-                        ExecutionEventKind::ProtectedExec => {}
-                    }
-                    emit(event)
-                }
-                ReplayMessage::Completed { completions: observed } => {
-                    completions = Some(observed);
-                    Ok(())
-                }
-            };
-            let acknowledge = [u8::from(admitted.is_ok())];
-            parent.write_all(&acknowledge).map_err(|error| failure(error.to_string()))?;
-            admitted?;
-            if completions.is_some() {
-                break;
-            }
-        }
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|error| failure(error.to_string()))? {
-                break status;
-            }
-            if started.elapsed() >= timeout {
-                return Err(failure("Mantle replay wall-clock bound exceeded".into()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        if !status.success() {
-            return Err(failure(format!("Mantle replay child exited {status}")));
-        }
-        let mut commands = completions.ok_or_else(|| failure("replay omitted actual completion records".into()))?;
-        validate_completions(prepared, &commands, &normal_exits, &guard_outcomes)?;
-        let stdout_digest = source_built_recipe::digest(&stdout_path)?.1;
-        let stderr_digest = source_built_recipe::digest(&stderr_path)?.1;
+        let mut outcome = drive_replay_stream(&mut launch.parent, &stage_action_ids, emit)?;
+        let status = wait_for_replay_child(&mut launch.child, launch.started, launch.timeout)?;
+        validate_completions(prepared, &outcome.completions, &outcome.normal_exits, &outcome.guard_outcomes)?;
+        let stdout_digest = source_built_recipe::digest(&launch.stdout_path)?.1;
+        let stderr_digest = source_built_recipe::digest(&launch.stderr_path)?.1;
         emit(crate::source_built_recipe_exec::event(
             orchestrator,
             ExecutionEventKind::BuildExecution,
-            expected.clone(),
-            inputs.clone(),
+            launch.expected.clone(),
+            launch.inputs.clone(),
             vec![
                 ("stdout".into(), stdout_digest.clone()),
                 ("stderr".into(), stderr_digest.clone()),
             ],
             true,
             false,
-            started.elapsed().as_secs(),
-            source_built_recipe::digest(&stdout_path)?.0 + source_built_recipe::digest(&stderr_path)?.0,
+            crate::host_environment::monotonic_now().saturating_duration_since(launch.started).as_secs(),
+            source_built_recipe::digest(&launch.stdout_path)?.0 + source_built_recipe::digest(&launch.stderr_path)?.0,
         ))?;
-        commands.push(crate::source_built_recipe_exec::RecipeCompletion {
+        outcome.completions.push(crate::source_built_recipe_exec::RecipeCompletion {
             action_id: orchestrator.id.clone(),
             exit_code: status.code().ok_or_else(|| failure("replay died by signal".into()))?,
-            stdout_path: stdout_path.clone(),
+            stdout_path: launch.stdout_path,
             stdout_digest_blake3: stdout_digest,
-            stderr_path: stderr_path.clone(),
+            stderr_path: launch.stderr_path,
             stderr_digest_blake3: stderr_digest,
         });
-        write_stage_manifest(actions, index, action_plan_digest, &commands, &expected)
+        write_stage_manifest(actions, index, context.action_plan_digest, &outcome.completions, &launch.expected)
     })();
     if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_process(&mut launch.child);
     }
     result
 }
@@ -977,7 +1107,7 @@ fn validate_completions(
     guard_outcomes: &BTreeMap<String, crate::source_built_fixed_point_action_trust::GuardOutcome>,
 ) -> Result<(), RunError> {
     use crate::source_built_fixed_point_action_trust::GuardOutcome;
-    let mut expected = Vec::new();
+    let mut expected = Vec::with_capacity(prepared.recipe.steps.len());
     for step in &prepared.recipe.steps {
         let RecipeOperation::Exec { guard, .. } = &step.operation else {
             continue;
@@ -1014,27 +1144,26 @@ fn validate_completions(
     Ok(())
 }
 
-fn write_stage_manifest(
-    actions: &PreparedMantleActions,
-    index: usize,
-    action_plan_digest: &str,
+fn measure_stage_file(
+    root: &Path,
+    path: &Path,
+) -> Result<crate::source_built_fixed_point_trust_report::MantleMeasuredFile, RunError> {
+    let relative = path.strip_prefix(root).map_err(|_| failure("Mantle log escaped stage root".into()))?;
+    let path = relative.to_str().ok_or_else(|| failure("non-UTF8 Mantle artifact path".into()))?.to_string();
+    source_built_recipe::relative(&path, false)?;
+    Ok(crate::source_built_fixed_point_trust_report::MantleMeasuredFile {
+        path,
+        digest_blake3: source_built_recipe::digest(&root.join(relative))?.1,
+    })
+}
+
+fn write_command_receipts(
+    root: &Path,
     commands: &[crate::source_built_recipe_exec::RecipeCompletion],
-    orchestrator_digest: &str,
-) -> Result<(), RunError> {
+) -> Result<(crate::source_built_fixed_point_trust_report::MantleCommandReceipts, PathBuf, PathBuf), RunError> {
     use std::io::Write;
 
     use crate::source_built_fixed_point_trust_report::*;
-    let prepared = &actions.recipes[index];
-    let root = &actions.stage_roots[index];
-    let measure = |path: &Path| -> Result<MantleMeasuredFile, RunError> {
-        let relative = path.strip_prefix(root).map_err(|_| failure("Mantle log escaped stage root".into()))?;
-        let path = relative.to_str().ok_or_else(|| failure("non-UTF8 Mantle artifact path".into()))?.to_string();
-        source_built_recipe::relative(&path, false)?;
-        Ok(MantleMeasuredFile {
-            path,
-            digest_blake3: source_built_recipe::digest(&root.join(relative))?.1,
-        })
-    };
     let mut measured_commands = Vec::with_capacity(commands.len());
     let aggregate_path = root.join("all-stderr");
     let mut aggregate = std::fs::OpenOptions::new()
@@ -1043,8 +1172,8 @@ fn write_stage_manifest(
         .open(&aggregate_path)
         .map_err(|error| failure(error.to_string()))?;
     for command in commands {
-        let stdout = measure(&command.stdout_path)?;
-        let stderr = measure(&command.stderr_path)?;
+        let stdout = measure_stage_file(root, &command.stdout_path)?;
+        let stderr = measure_stage_file(root, &command.stderr_path)?;
         if stdout.digest_blake3 != command.stdout_digest_blake3 || stderr.digest_blake3 != command.stderr_digest_blake3
         {
             return Err(failure("completed command log changed before publication".into()));
@@ -1065,11 +1194,25 @@ fn write_stage_manifest(
     };
     let receipt_path = root.join("command-completions.json");
     crate::source_built_fixed_point_shell::write_json_create_new(&receipt_path, &receipts)?;
+    Ok((receipts, receipt_path, aggregate_path))
+}
+
+fn write_stage_manifest(
+    actions: &PreparedMantleActions,
+    index: usize,
+    action_plan_digest: &str,
+    commands: &[crate::source_built_recipe_exec::RecipeCompletion],
+    orchestrator_digest: &str,
+) -> Result<(), RunError> {
+    use crate::source_built_fixed_point_trust_report::*;
+    let prepared = &actions.recipes[index];
+    let root = &actions.stage_roots[index];
+    let (receipts, receipt_path, aggregate_path) = write_command_receipts(root, commands)?;
     let binary = prepared.export(&prepared.recipe.stage_id)?;
     let ArtifactRef::Produced { action_id, output_id } = &binary.reference else {
         return Err(failure("Mantle output lacks producer".into()));
     };
-    let measured_binary = measure(&binary.path)?;
+    let measured_binary = measure_stage_file(root, &binary.path)?;
     let smoke = prepared.export("mantle-smoke")?;
     let ArtifactRef::Produced {
         action_id: smoke_action,
@@ -1110,8 +1253,8 @@ fn write_stage_manifest(
             stdout: smoke.stdout.clone(),
             stderr: smoke.stderr.clone(),
         },
-        command_receipt: measure(&receipt_path)?,
-        stderr: measure(&aggregate_path)?,
+        command_receipt: measure_stage_file(root, &receipt_path)?,
+        stderr: measure_stage_file(root, &aggregate_path)?,
         semantic_unit_count: actions.semantic_unit_counts[index],
     };
     crate::source_built_fixed_point_shell::write_json_create_new(&root.join("stage-manifest.json"), &manifest)
@@ -1185,8 +1328,7 @@ fn launch_orchestrator(
         Ok(())
     })();
     if let Err(error) = admission {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_process(&mut child);
         return Err(error);
     }
     Ok(child)

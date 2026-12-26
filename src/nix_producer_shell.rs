@@ -24,7 +24,6 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use crate::nix_producer::BackendRegistration;
 use crate::nix_producer::BackendTrustPosture;
@@ -86,7 +85,7 @@ fn shell_error(class: ProducerErrorClass, detail: impl Into<String>) -> Producer
 
 fn backend_argv(request: &NixProducerRequest, expr_file: &Path, binary: &Path) -> Vec<String> {
     debug_assert!(binary.is_absolute(), "backend binary path must be absolute");
-    let mut argv: Vec<String> = Vec::new();
+    let mut argv = Vec::with_capacity(5usize.saturating_add(request.eval_args.len().saturating_mul(3)));
     argv.push(binary.display().to_string());
     match request.backend {
         ProducerBackendKind::Fix => argv.push("instantiate".to_string()),
@@ -114,9 +113,41 @@ fn read_capped(reader: impl Read + Send + 'static, cap: u64) -> thread::JoinHand
     thread::spawn(move || {
         let mut bounded = reader.take(cap.saturating_add(1));
         let mut buffer = Vec::new();
-        let _ = bounded.read_to_end(&mut buffer);
+        if let Err(err) = bounded.read_to_end(&mut buffer) {
+            tracing::debug!(%err, "capped producer pipe read ended with error");
+        }
         buffer
     })
+}
+
+fn terminate_producer_child(child: &mut std::process::Child) {
+    if let Err(err) = child.kill() {
+        tracing::debug!(%err, "killing timed-out producer child");
+    }
+    if let Err(err) = child.wait() {
+        tracing::debug!(%err, "reaping timed-out producer child");
+    }
+}
+
+fn spawn_producer_child(mut command: Command) -> Result<std::process::Child, ProducerError> {
+    let mut spawn_attempt: u32 = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR) && spawn_attempt < SPAWN_ETXTBSY_RETRIES =>
+            {
+                spawn_attempt += 1;
+                thread::sleep(SPAWN_RETRY_BACKOFF);
+            }
+            Err(error) => {
+                return Err(shell_error(
+                    ProducerErrorClass::BackendUnavailable,
+                    format!("failed to spawn backend: {error}"),
+                ));
+            }
+        }
+    }
 }
 
 fn execute_bounded(argv: &[String], budget: &ProducerBudget) -> Result<BoundedProcessOutput, ProducerError> {
@@ -140,34 +171,22 @@ fn execute_bounded(argv: &[String], budget: &ProducerBudget) -> Result<BoundedPr
             });
         }
     }
-    let mut spawn_attempt: u32 = 0;
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            Err(error)
-                if error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR) && spawn_attempt < SPAWN_ETXTBSY_RETRIES =>
-            {
-                spawn_attempt += 1;
-                thread::sleep(SPAWN_RETRY_BACKOFF);
-            }
-            Err(error) => {
-                return Err(shell_error(
-                    ProducerErrorClass::BackendUnavailable,
-                    format!("failed to spawn backend: {error}"),
-                ));
-            }
-        }
-    };
-    let stdout_handle = read_capped(child.stdout.take().expect("stdout piped"), MAX_STDOUT_BYTES);
-    let stderr_handle = read_capped(child.stderr.take().expect("stderr piped"), MAX_STDERR_BYTES);
-    let deadline = Instant::now() + Duration::from_millis(budget.wall_time_ms_max);
+    let mut child = spawn_producer_child(command)?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| {
+        shell_error(ProducerErrorClass::BackendUnavailable, "backend stdout pipe missing".to_string())
+    })?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| {
+        shell_error(ProducerErrorClass::BackendUnavailable, "backend stderr pipe missing".to_string())
+    })?;
+    let stdout_handle = read_capped(stdout_pipe, MAX_STDOUT_BYTES);
+    let stderr_handle = read_capped(stderr_pipe, MAX_STDERR_BYTES);
+    let deadline = crate::host_environment::monotonic_now() + Duration::from_millis(budget.wall_time_ms_max);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if crate::host_environment::monotonic_now() >= deadline {
+                    terminate_producer_child(&mut child);
                     return Err(shell_error(
                         ProducerErrorClass::BudgetTimeout,
                         format!("backend exceeded wall-time budget of {} ms", budget.wall_time_ms_max),
@@ -176,8 +195,7 @@ fn execute_bounded(argv: &[String], budget: &ProducerBudget) -> Result<BoundedPr
                 thread::sleep(WAIT_POLL);
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_producer_child(&mut child);
                 return Err(shell_error(
                     ProducerErrorClass::BackendUnavailable,
                     format!("failed to wait on backend: {error}"),

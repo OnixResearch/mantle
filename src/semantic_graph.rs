@@ -159,7 +159,7 @@ pub struct SemanticGraph {
     pub inspection: InspectionFacts,
 }
 
-fn empty_inspection_facts() -> InspectionFacts {
+pub(crate) fn empty_inspection_facts() -> InspectionFacts {
     InspectionFacts {
         state: EvaluationState::Partial,
         configured: BTreeMap::new(),

@@ -67,36 +67,15 @@ const LOCK_FILE: &str = "crunch.lock";
 const MAX_DIFF_ROWS_PER_LINE: usize = 2;
 
 #[derive(Clone, Copy)]
-struct AttestCommandContext<'a> {
-    current_dir: &'a Path,
-    output_dir: &'a Path,
-    state_dir: &'a Path,
-    backend: crunch_store::StoreBackend,
-    store_dir: &'a str,
-    base_state_dirs: &'a [PathBuf],
-    source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    is_json: bool,
-}
-
-struct ShowRequest<'a> {
-    output_dir: &'a Path,
-    state_dir: &'a Path,
-    backend: crunch_store::StoreBackend,
-    store_dir: &'a str,
-    base_state_dirs: &'a [PathBuf],
-    source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    selector: &'a str,
-}
-
-struct DiffRequest<'a> {
-    output_dir: &'a Path,
-    state_dir: &'a Path,
-    backend: crunch_store::StoreBackend,
-    store_dir: &'a str,
-    base_state_dirs: &'a [PathBuf],
-    source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    left: &'a str,
-    right: &'a str,
+pub struct AttestCommandContext<'a> {
+    pub current_dir: &'a Path,
+    pub output_dir: &'a Path,
+    pub state_dir: &'a Path,
+    pub backend: crunch_store::StoreBackend,
+    pub store_dir: &'a str,
+    pub base_state_dirs: &'a [PathBuf],
+    pub source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    pub is_json: bool,
 }
 
 struct WitnessCreateCommand<'a> {
@@ -195,11 +174,16 @@ impl AttestInvocation {
         self
     }
 
-    fn with_port_selection(mut self, target: AttestTarget, selected_bytes: u32, selected_inputs: usize) -> Self {
+    fn with_port_selection(
+        mut self,
+        target: AttestTarget,
+        selected_bytes: u32,
+        selected_inputs: usize,
+    ) -> Result<Self, RunError> {
         self.actual.target = target;
-        self.actual.limits.selected_inputs = u32::try_from(selected_inputs).unwrap_or(u32::MAX);
+        self.actual.limits.selected_inputs = attest_u32_count(selected_inputs, "selected attestation inputs")?;
         self.actual.limits.selected_bytes = self.authority_bytes.saturating_add(selected_bytes);
-        self
+        Ok(self)
     }
     fn returned_output(mut self, path: &Path, result_entries: u32) -> Self {
         self.actual.output_authority = attest_identity(path);
@@ -248,7 +232,9 @@ fn attest_completed(invocation: AttestInvocation, progress: AttestProgress) -> R
     let observation = attest_observation(invocation, progress, None, invocation.result_entries);
     match classify_attest(invocation.plan, observation) {
         AttestOutcome::Completed => Ok(()),
-        _ => Err(RunError::Internal("attestation port observation does not match its plan".to_string())),
+        AttestOutcome::Failed | AttestOutcome::Rejected => {
+            Err(RunError::Internal("attestation port observation does not match its plan".to_string()))
+        }
     }
 }
 
@@ -327,21 +313,29 @@ impl Hasher for AttestHasher {
 
     fn finish(&self) -> u64 {
         let digest = self.inner.finalize();
-        u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("blake3 digest has eight bytes"))
+        let bytes = digest.as_bytes();
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])
     }
 }
 
-fn attest_fingerprint<T: Hash + ?Sized>(value: &T) -> (AttestIdentity, u32) {
+fn attest_u32_count(value: usize, label: &str) -> Result<u32, RunError> {
+    u32::try_from(value).map_err(|_| RunError::Internal(format!("{label} exceeded u32 range: {value}")))
+}
+
+fn attest_fingerprint<T: Hash + ?Sized>(value: &T) -> Result<(AttestIdentity, u32), RunError> {
     let mut hasher = AttestHasher::default();
     value.hash(&mut hasher);
-    (
-        AttestIdentity(*hasher.inner.finalize().as_bytes()),
-        u32::try_from(hasher.written).unwrap_or(u32::MAX),
-    )
+    let written = u32::try_from(hasher.written)
+        .map_err(|_| RunError::Internal("attestation fingerprint input exceeded u32 byte range".to_string()))?;
+    Ok((AttestIdentity(*hasher.inner.finalize().as_bytes()), written))
 }
 
 fn attest_identity<T: Hash + ?Sized>(value: &T) -> AttestIdentity {
-    attest_fingerprint(value).0
+    let mut hasher = AttestHasher::default();
+    value.hash(&mut hasher);
+    AttestIdentity(*hasher.inner.finalize().as_bytes())
 }
 
 fn backend_code(backend: crunch_store::StoreBackend) -> u8 {
@@ -351,123 +345,250 @@ fn backend_code(backend: crunch_store::StoreBackend) -> u8 {
     }
 }
 
-fn attest_request_for_action(action: &crate::AttestAction, context: AttestCommandContext<'_>) -> (AttestRequest, u32) {
-    use crate::AttestAction;
-    use crate::AttestVerifyAction;
+struct AttestTargetSelection {
+    target: AttestTarget,
+    target_bytes: u32,
+    selected_inputs: u32,
+    max_result_entries: u32,
+    selected_output: AttestIdentity,
+}
 
-    let operation = operation_for_action(action);
-    let selected_config_dir = match action {
+fn attest_selected_config_dir(action: &crate::AttestAction, state_dir: &Path) -> Option<PathBuf> {
+    use crate::AttestAction;
+    match action {
         AttestAction::KeyShow { signing_key: None } | AttestAction::WitnessCreate { signing_key: None, .. } => {
-            Some(config_dir_or(context.state_dir))
+            Some(config_dir_or(state_dir))
         }
         AttestAction::ReleaseVerify {
             trusted_public_keys, ..
-        } if trusted_public_keys.is_empty() => Some(config_dir_or(context.state_dir)),
-        _ => None,
-    };
-    let (target, target_bytes, selected_inputs, max_result_entries, selected_output) = match action {
+        } if trusted_public_keys.is_empty() => Some(config_dir_or(state_dir)),
+        AttestAction::Show { .. }
+        | AttestAction::Closure { .. }
+        | AttestAction::Verify { .. }
+        | AttestAction::Diff { .. }
+        | AttestAction::Project { .. }
+        | AttestAction::ReleaseShow { .. }
+        | AttestAction::KeyShow { signing_key: Some(_) }
+        | AttestAction::WitnessCreate {
+            signing_key: Some(_), ..
+        }
+        | AttestAction::WitnessShow { .. }
+        | AttestAction::WitnessImport { .. }
+        | AttestAction::PolicyInit { .. }
+        | AttestAction::ReleaseVerify { .. } => None,
+    }
+}
+
+fn select_attest_target(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<AttestTargetSelection, RunError> {
+    use crate::AttestAction;
+    use crate::AttestVerifyAction;
+
+    match action {
         AttestAction::Show { path }
         | AttestAction::Verify {
             target: AttestVerifyAction::Artifact { path },
         } => {
-            let (id, bytes) = attest_fingerprint(path);
-            (AttestTarget::StoreSelector(id), bytes, 1, 1, attest_identity(context.state_dir))
+            let (id, target_bytes) = attest_fingerprint(path)?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::StoreSelector(id),
+                target_bytes,
+                selected_inputs: 1,
+                max_result_entries: 1,
+                selected_output: attest_identity(context.state_dir),
+            })
         }
         AttestAction::Closure { roots }
         | AttestAction::Project { roots }
         | AttestAction::Verify {
             target: AttestVerifyAction::Closure { roots },
         } => {
-            let (id, bytes) = attest_fingerprint(roots);
-            (
-                AttestTarget::StoreRoots(id),
-                bytes,
-                u32::try_from(roots.len()).unwrap_or(u32::MAX),
-                1,
-                attest_identity(context.state_dir),
-            )
+            let (id, target_bytes) = attest_fingerprint(roots)?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::StoreRoots(id),
+                target_bytes,
+                selected_inputs: attest_u32_count(roots.len(), "attestation roots")?,
+                max_result_entries: 1,
+                selected_output: attest_identity(context.state_dir),
+            })
         }
         AttestAction::Diff { left, right } => {
-            let (id, bytes) = attest_fingerprint(&(left, right));
-            (AttestTarget::StorePair(id), bytes, 2, 2, attest_identity(context.state_dir))
+            let (id, target_bytes) = attest_fingerprint(&(left, right))?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::StorePair(id),
+                target_bytes,
+                selected_inputs: 2,
+                max_result_entries: 2,
+                selected_output: attest_identity(context.state_dir),
+            })
         }
         AttestAction::Verify {
             target: AttestVerifyAction::Project { file, digest, roots },
         } => {
-            let (id, bytes) = attest_fingerprint(&(roots, file, digest));
+            let (id, target_bytes) = attest_fingerprint(&(roots, file, digest))?;
             let count = roots.len().saturating_add(usize::from(file.is_some() || digest.is_some()));
-            (
-                AttestTarget::ProjectVerification(id),
-                bytes,
-                u32::try_from(count).unwrap_or(u32::MAX),
-                1,
-                attest_identity(context.state_dir),
-            )
+            Ok(AttestTargetSelection {
+                target: AttestTarget::ProjectVerification(id),
+                target_bytes,
+                selected_inputs: attest_u32_count(count, "project verification inputs")?,
+                max_result_entries: 1,
+                selected_output: attest_identity(context.state_dir),
+            })
         }
-        AttestAction::ReleaseShow { verification_dir } => {
-            let (id, bytes) = attest_fingerprint(verification_dir);
-            (AttestTarget::VerificationDirectory(id), bytes, 1, 1, attest_identity(verification_dir))
-        }
-        AttestAction::KeyShow { signing_key } => {
-            let (id, bytes) = attest_fingerprint(&(context.current_dir, context.state_dir, signing_key));
-            let selected_path = signing_key
-                .as_deref()
-                .map(|path| resolve_cli_path(context.current_dir, path))
-                .unwrap_or_else(|| default_signing_key_path(context.state_dir));
-            (AttestTarget::SigningKey(id), bytes, 1, 1, attest_identity(&selected_path))
-        }
-        AttestAction::WitnessCreate {
-            verification_dir,
-            rebuilt_binary,
-            identity,
-            system,
-            toolchain,
-            host_class,
-            signing_key,
-        } => {
-            let (id, bytes) = attest_fingerprint(&(
-                context.current_dir,
-                context.state_dir,
-                verification_dir,
-                rebuilt_binary,
-                identity,
-                system,
-                toolchain,
-                host_class,
-                signing_key,
-            ));
-            let count = rebuilt_binary.len().saturating_add(1).saturating_add(usize::from(signing_key.is_some()));
-            (
-                AttestTarget::WitnessCreate(id),
-                bytes,
-                u32::try_from(count).unwrap_or(u32::MAX),
-                2,
-                attest_identity(
-                    &resolve_cli_path(context.current_dir, verification_dir)
-                        .join(crate::release_attestation::WITNESSES_DIR_NAME),
-                ),
-            )
-        }
+        AttestAction::ReleaseShow { .. }
+        | AttestAction::KeyShow { .. }
+        | AttestAction::WitnessCreate { .. }
+        | AttestAction::WitnessShow { .. }
+        | AttestAction::WitnessImport { .. }
+        | AttestAction::PolicyInit { .. }
+        | AttestAction::ReleaseVerify { .. } => select_release_attest_target(action, context),
+    }
+}
+
+fn select_witness_create_target(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<AttestTargetSelection, RunError> {
+    let crate::AttestAction::WitnessCreate {
+        verification_dir,
+        rebuilt_binary,
+        identity,
+        system,
+        toolchain,
+        host_class,
+        signing_key,
+    } = action
+    else {
+        return Err(RunError::Internal("expected witness create action".to_string()));
+    };
+    let (id, target_bytes) = attest_fingerprint(&(
+        context.current_dir,
+        context.state_dir,
+        verification_dir,
+        rebuilt_binary,
+        identity,
+        system,
+        toolchain,
+        host_class,
+        signing_key,
+    ))?;
+    let count = rebuilt_binary.len().saturating_add(1).saturating_add(usize::from(signing_key.is_some()));
+    Ok(AttestTargetSelection {
+        target: AttestTarget::WitnessCreate(id),
+        target_bytes,
+        selected_inputs: attest_u32_count(count, "witness create inputs")?,
+        max_result_entries: 2,
+        selected_output: attest_identity(
+            &resolve_cli_path(context.current_dir, verification_dir)
+                .join(crate::release_attestation::WITNESSES_DIR_NAME),
+        ),
+    })
+}
+
+fn select_witness_attest_target(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<AttestTargetSelection, RunError> {
+    use crate::AttestAction;
+
+    match action {
+        AttestAction::WitnessCreate { .. } => select_witness_create_target(action, context),
         AttestAction::WitnessShow {
             verification_dir,
             identity,
         } => {
-            let (id, bytes) = attest_fingerprint(&(verification_dir, identity));
-            (AttestTarget::WitnessShow(id), bytes, 1, 1_024, attest_identity(verification_dir))
+            let (id, target_bytes) = attest_fingerprint(&(verification_dir, identity))?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::WitnessShow(id),
+                target_bytes,
+                selected_inputs: 1,
+                max_result_entries: 1_024,
+                selected_output: attest_identity(verification_dir),
+            })
         }
         AttestAction::WitnessImport {
             verification_dir,
             source,
         } => {
-            let (id, bytes) = attest_fingerprint(&(context.current_dir, verification_dir, source));
-            (
-                AttestTarget::WitnessImport(id),
-                bytes,
-                2,
-                2_048,
-                attest_identity(&resolve_cli_path(context.current_dir, verification_dir)),
-            )
+            let (id, target_bytes) = attest_fingerprint(&(context.current_dir, verification_dir, source))?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::WitnessImport(id),
+                target_bytes,
+                selected_inputs: 2,
+                max_result_entries: 2_048,
+                selected_output: attest_identity(&resolve_cli_path(context.current_dir, verification_dir)),
+            })
         }
+        AttestAction::Show { .. }
+        | AttestAction::Closure { .. }
+        | AttestAction::Verify { .. }
+        | AttestAction::Diff { .. }
+        | AttestAction::Project { .. }
+        | AttestAction::ReleaseShow { .. }
+        | AttestAction::KeyShow { .. }
+        | AttestAction::PolicyInit { .. }
+        | AttestAction::ReleaseVerify { .. } => {
+            Err(RunError::Internal("unexpected non-witness attestation action".to_string()))
+        }
+    }
+}
+
+fn select_release_attest_target(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<AttestTargetSelection, RunError> {
+    use crate::AttestAction;
+
+    match action {
+        AttestAction::ReleaseShow { verification_dir } => {
+            let (id, target_bytes) = attest_fingerprint(verification_dir)?;
+            Ok(AttestTargetSelection {
+                target: AttestTarget::VerificationDirectory(id),
+                target_bytes,
+                selected_inputs: 1,
+                max_result_entries: 1,
+                selected_output: attest_identity(verification_dir),
+            })
+        }
+        AttestAction::KeyShow { signing_key } => {
+            let (id, target_bytes) = attest_fingerprint(&(context.current_dir, context.state_dir, signing_key))?;
+            let selected_path = signing_key
+                .as_deref()
+                .map(|path| resolve_cli_path(context.current_dir, path))
+                .unwrap_or_else(|| default_signing_key_path(context.state_dir));
+            Ok(AttestTargetSelection {
+                target: AttestTarget::SigningKey(id),
+                target_bytes,
+                selected_inputs: 1,
+                max_result_entries: 1,
+                selected_output: attest_identity(&selected_path),
+            })
+        }
+        AttestAction::WitnessCreate { .. } | AttestAction::WitnessShow { .. } | AttestAction::WitnessImport { .. } => {
+            select_witness_attest_target(action, context)
+        }
+        AttestAction::PolicyInit { .. } | AttestAction::ReleaseVerify { .. } => {
+            select_policy_or_verify_attest_target(action, context)
+        }
+        AttestAction::Show { .. }
+        | AttestAction::Closure { .. }
+        | AttestAction::Verify { .. }
+        | AttestAction::Diff { .. }
+        | AttestAction::Project { .. } => {
+            Err(RunError::Internal("unexpected store attestation action in release target selection".to_string()))
+        }
+    }
+}
+
+fn select_policy_or_verify_attest_target(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<AttestTargetSelection, RunError> {
+    use crate::AttestAction;
+
+    match action {
         AttestAction::PolicyInit {
             verification_dir,
             profile,
@@ -483,7 +604,7 @@ fn attest_request_for_action(action: &crate::AttestAction, context: AttestComman
                 crate::AttestPolicyProfileArg::SingleWitness => 3,
                 crate::AttestPolicyProfileArg::WitnessQuorum => 4,
             };
-            let (id, bytes) = attest_fingerprint(&(
+            let (id, target_bytes) = attest_fingerprint(&(
                 context.current_dir,
                 verification_dir,
                 profile_code,
@@ -492,32 +613,53 @@ fn attest_request_for_action(action: &crate::AttestAction, context: AttestComman
                 min_matching_witnesses,
                 independence_field,
                 force,
-            ));
+            ))?;
             let count =
                 1usize.saturating_add(trusted_release_signer.len()).saturating_add(trusted_witness_identity.len());
-            (
-                AttestTarget::PolicyInit(id),
-                bytes,
-                u32::try_from(count).unwrap_or(u32::MAX),
-                2,
-                attest_identity(&resolve_cli_path(context.current_dir, verification_dir)),
-            )
+            Ok(AttestTargetSelection {
+                target: AttestTarget::PolicyInit(id),
+                target_bytes,
+                selected_inputs: attest_u32_count(count, "policy init inputs")?,
+                max_result_entries: 2,
+                selected_output: attest_identity(&resolve_cli_path(context.current_dir, verification_dir)),
+            })
         }
         AttestAction::ReleaseVerify {
             verification_dir,
             trusted_public_keys,
         } => {
-            let (id, bytes) = attest_fingerprint(&(verification_dir, trusted_public_keys, context.state_dir));
+            let (id, target_bytes) = attest_fingerprint(&(verification_dir, trusted_public_keys, context.state_dir))?;
             let count = trusted_public_keys.len().saturating_add(1);
-            (
-                AttestTarget::ReleaseVerification(id),
-                bytes,
-                u32::try_from(count).unwrap_or(u32::MAX),
-                1,
-                attest_identity(verification_dir),
-            )
+            Ok(AttestTargetSelection {
+                target: AttestTarget::ReleaseVerification(id),
+                target_bytes,
+                selected_inputs: attest_u32_count(count, "release verification inputs")?,
+                max_result_entries: 1,
+                selected_output: attest_identity(verification_dir),
+            })
         }
-    };
+        AttestAction::Show { .. }
+        | AttestAction::Closure { .. }
+        | AttestAction::Verify { .. }
+        | AttestAction::Diff { .. }
+        | AttestAction::Project { .. }
+        | AttestAction::ReleaseShow { .. }
+        | AttestAction::KeyShow { .. }
+        | AttestAction::WitnessCreate { .. }
+        | AttestAction::WitnessShow { .. }
+        | AttestAction::WitnessImport { .. } => {
+            Err(RunError::Internal("unexpected attestation action in policy target selection".to_string()))
+        }
+    }
+}
+
+fn attest_request_for_action(
+    action: &crate::AttestAction,
+    context: AttestCommandContext<'_>,
+) -> Result<(AttestRequest, u32), RunError> {
+    let operation = operation_for_action(action);
+    let selected_config_dir = attest_selected_config_dir(action, context.state_dir);
+    let selection = select_attest_target(action, context)?;
     let authority = AttestAuthority {
         current_dir: attest_identity(context.current_dir),
         config_dir: selected_config_dir.as_deref().map(attest_identity),
@@ -533,53 +675,31 @@ fn attest_request_for_action(action: &crate::AttestAction, context: AttestComman
         context.store_dir,
         context.base_state_dirs,
         selected_config_dir.as_deref(),
-    ));
+    ))?;
     let min_result_entries = match operation {
         AttestOperation::WitnessShow | AttestOperation::WitnessImport => 0,
         AttestOperation::Diff | AttestOperation::WitnessCreate | AttestOperation::PolicyInit => 2,
         _ => 1,
     };
-    (
+    Ok((
         AttestRequest {
             operation,
             authority,
-            target,
+            target: selection.target,
             limits: AttestLimits {
-                selected_inputs,
-                selected_bytes: target_bytes.saturating_add(authority_bytes),
+                selected_inputs: selection.selected_inputs,
+                selected_bytes: selection.target_bytes.saturating_add(authority_bytes),
                 min_result_entries,
-                max_result_entries,
+                max_result_entries: selection.max_result_entries,
             },
-            output_authority: selected_output,
+            output_authority: selection.selected_output,
         },
         authority_bytes,
-    )
+    ))
 }
 
-// Stable CLI dispatch compatibility: `main.rs` supplies these independently
-// typed fields positionally, while the implementation immediately names them.
-pub fn cmd_attest(
-    action: crate::AttestAction,
-    current_dir: &Path,
-    output_dir: &Path,
-    state_dir: &Path,
-    backend: crunch_store::StoreBackend,
-    store_dir: &str,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    is_json: bool,
-) -> Result<(), RunError> {
-    let context = AttestCommandContext {
-        current_dir,
-        output_dir,
-        state_dir,
-        backend,
-        store_dir,
-        base_state_dirs,
-        source_admission,
-        is_json,
-    };
-    let (request, _) = attest_request_for_action(&action, context);
+pub fn cmd_attest(action: crate::AttestAction, context: AttestCommandContext<'_>) -> Result<(), RunError> {
+    let (request, _) = attest_request_for_action(&action, context)?;
     let plan = plan_attest(request).map_err(|blocker| {
         RunError::Internal(format!("attestation selected input or result exceeds admitted bound: {blocker:?}"))
     })?;
@@ -592,10 +712,7 @@ async fn cmd_attest_async(
     context: AttestCommandContext<'_>,
     plan: AttestPlan,
 ) -> Result<(), RunError> {
-    // This descriptor comes from the arguments actually dispatched into the
-    // port, independently of the earlier admitted plan. Store and publication
-    // receipts further replace its output authority with returned facts.
-    let (actual, authority_bytes) = attest_request_for_action(&action, context);
+    let (actual, authority_bytes) = attest_request_for_action(&action, context)?;
     let plan = AttestInvocation {
         plan,
         actual,
@@ -610,7 +727,13 @@ async fn cmd_attest_async(
         | crate::AttestAction::Verify { .. }
         | crate::AttestAction::Diff { .. }
         | crate::AttestAction::Project { .. } => dispatch_store_attest_action(action, context, plan).await,
-        _ => dispatch_release_attest_action(action, context, plan),
+        crate::AttestAction::ReleaseShow { .. }
+        | crate::AttestAction::KeyShow { .. }
+        | crate::AttestAction::WitnessCreate { .. }
+        | crate::AttestAction::WitnessShow { .. }
+        | crate::AttestAction::WitnessImport { .. }
+        | crate::AttestAction::PolicyInit { .. }
+        | crate::AttestAction::ReleaseVerify { .. } => dispatch_release_attest_action(action, context, plan),
     }
 }
 
@@ -619,81 +742,21 @@ async fn dispatch_store_attest_action(
     context: AttestCommandContext<'_>,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let AttestCommandContext {
-        current_dir,
-        output_dir,
-        state_dir,
-        backend,
-        store_dir,
-        base_state_dirs,
-        source_admission,
-        ..
-    } = context;
     match action {
-        crate::AttestAction::Show { path } => {
-            cmd_show(
-                ShowRequest {
-                    output_dir,
-                    state_dir,
-                    backend,
-                    store_dir,
-                    base_state_dirs,
-                    source_admission,
-                    selector: &path,
-                },
-                plan,
-            )
-            .await
+        crate::AttestAction::Show { path } => cmd_show(context, &path, plan).await,
+        crate::AttestAction::Closure { roots } => cmd_closure(context, &roots, plan).await,
+        crate::AttestAction::Verify { target } => cmd_verify(target, context, plan).await,
+        crate::AttestAction::Diff { left, right } => cmd_diff(context, &left, &right, plan).await,
+        crate::AttestAction::Project { roots } => cmd_project(context, &roots, plan).await,
+        crate::AttestAction::ReleaseShow { .. }
+        | crate::AttestAction::KeyShow { .. }
+        | crate::AttestAction::WitnessCreate { .. }
+        | crate::AttestAction::WitnessShow { .. }
+        | crate::AttestAction::WitnessImport { .. }
+        | crate::AttestAction::PolicyInit { .. }
+        | crate::AttestAction::ReleaseVerify { .. } => {
+            Err(RunError::Internal("unexpected non-store attestation action".to_string()))
         }
-        crate::AttestAction::Closure { roots } => {
-            cmd_closure(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission, &roots, plan)
-                .await
-        }
-        crate::AttestAction::Verify { target } => {
-            cmd_verify(
-                target,
-                current_dir,
-                output_dir,
-                state_dir,
-                store_dir,
-                backend,
-                base_state_dirs,
-                source_admission,
-                plan,
-            )
-            .await
-        }
-        crate::AttestAction::Diff { left, right } => {
-            cmd_diff(
-                DiffRequest {
-                    output_dir,
-                    state_dir,
-                    backend,
-                    store_dir,
-                    base_state_dirs,
-                    source_admission,
-                    left: &left,
-                    right: &right,
-                },
-                plan,
-            )
-            .await
-        }
-        crate::AttestAction::Project { roots } => {
-            cmd_project(
-                current_dir,
-                output_dir,
-                state_dir,
-                store_dir,
-                backend,
-                base_state_dirs,
-                source_admission,
-                &roots,
-                plan,
-            )
-            .await
-        }
-        _ => Err(RunError::Internal("unexpected non-store attestation action".to_string())),
     }
 }
 
@@ -709,17 +772,7 @@ fn dispatch_release_attest_action(
         ..
     } = context;
     match action {
-        crate::AttestAction::ReleaseShow { verification_dir } => {
-            let (selected, bytes) = attest_fingerprint(&verification_dir);
-            let plan = plan.with_port_selection(AttestTarget::VerificationDirectory(selected), bytes, 1);
-            let (attestation, stored_path) = load_release_attestation_document(&verification_dir)
-                .map_err(|error| attest_failed(plan, AttestProgress::ReadFailed, error))?;
-            let returned_directory = stored_path.parent().ok_or_else(|| {
-                RunError::Internal("release attestation port returned a path without a directory".to_string())
-            })?;
-            attest_completed(plan.returned_output(returned_directory, 1), AttestProgress::ReadReturned)?;
-            print_document(&AttestationDocument::Release(attestation), Some(stored_path))
-        }
+        crate::AttestAction::ReleaseShow { verification_dir } => cmd_release_show(&verification_dir, plan),
         crate::AttestAction::KeyShow { signing_key } => {
             cmd_key_show(current_dir, state_dir, is_json, signing_key.as_deref(), plan)
         }
@@ -754,6 +807,25 @@ fn dispatch_release_attest_action(
             verification_dir,
             source,
         } => cmd_witness_import(current_dir, is_json, &verification_dir, &source, plan),
+        crate::AttestAction::PolicyInit { .. } | crate::AttestAction::ReleaseVerify { .. } => {
+            dispatch_policy_or_verify_attest_action(action, context, plan)
+        }
+        crate::AttestAction::Show { .. }
+        | crate::AttestAction::Closure { .. }
+        | crate::AttestAction::Verify { .. }
+        | crate::AttestAction::Diff { .. }
+        | crate::AttestAction::Project { .. } => {
+            Err(RunError::Internal("unexpected store attestation action".to_string()))
+        }
+    }
+}
+
+fn dispatch_policy_or_verify_attest_action(
+    action: crate::AttestAction,
+    context: AttestCommandContext<'_>,
+    plan: AttestInvocation,
+) -> Result<(), RunError> {
+    match action {
         crate::AttestAction::PolicyInit {
             verification_dir,
             profile,
@@ -764,8 +836,8 @@ fn dispatch_release_attest_action(
             force,
         } => cmd_policy_init(
             PolicyInitCommand {
-                current_dir,
-                is_json,
+                current_dir: context.current_dir,
+                is_json: context.is_json,
                 verification_dir: &verification_dir,
                 profile: map_policy_profile(profile),
                 trusted_release_signers: &trusted_release_signer,
@@ -779,26 +851,42 @@ fn dispatch_release_attest_action(
         crate::AttestAction::ReleaseVerify {
             verification_dir,
             trusted_public_keys,
-        } => cmd_release_verify(&verification_dir, &trusted_public_keys, state_dir, is_json, plan),
-        _ => Err(RunError::Internal("unexpected store attestation action".to_string())),
+        } => cmd_release_verify(&verification_dir, &trusted_public_keys, context.state_dir, context.is_json, plan),
+        crate::AttestAction::Show { .. }
+        | crate::AttestAction::Closure { .. }
+        | crate::AttestAction::Verify { .. }
+        | crate::AttestAction::Diff { .. }
+        | crate::AttestAction::Project { .. }
+        | crate::AttestAction::ReleaseShow { .. }
+        | crate::AttestAction::KeyShow { .. }
+        | crate::AttestAction::WitnessCreate { .. }
+        | crate::AttestAction::WitnessShow { .. }
+        | crate::AttestAction::WitnessImport { .. } => {
+            Err(RunError::Internal("unexpected attestation action in policy dispatch".to_string()))
+        }
     }
 }
 
-async fn cmd_show(request: ShowRequest<'_>, plan: AttestInvocation) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(request.selector);
-    let plan = plan.with_port_selection(AttestTarget::StoreSelector(selected), bytes, 1);
-    let store = open_store(
-        request.output_dir,
-        request.state_dir,
-        request.store_dir,
-        request.backend,
-        request.base_state_dirs,
-        request.source_admission,
-    )
-    .await
-    .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
+fn cmd_release_show(verification_dir: &Path, plan: AttestInvocation) -> Result<(), RunError> {
+    let (selected, bytes) = attest_fingerprint(verification_dir)?;
+    let plan = plan.with_port_selection(AttestTarget::VerificationDirectory(selected), bytes, 1)?;
+    let (attestation, stored_path) = load_release_attestation_document(verification_dir)
+        .map_err(|error| attest_failed(plan, AttestProgress::ReadFailed, error))?;
+    let returned_directory = stored_path.parent().ok_or_else(|| {
+        RunError::Internal("release attestation port returned a path without a directory".to_string())
+    })?;
+    attest_completed(plan.returned_output(returned_directory, 1), AttestProgress::ReadReturned)?;
+    print_document(&AttestationDocument::Release(attestation), Some(stored_path))
+}
+
+async fn cmd_show(context: AttestCommandContext<'_>, selector: &str, plan: AttestInvocation) -> Result<(), RunError> {
+    let (selected, bytes) = attest_fingerprint(selector)?;
+    let plan = plan.with_port_selection(AttestTarget::StoreSelector(selected), bytes, 1)?;
+    let store = open_store(context)
+        .await
+        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
     let plan = plan.with_store(&store);
-    let (document, stored_path, selected_layer) = load_artifact_document(&store, request.selector)
+    let (document, stored_path, selected_layer) = load_artifact_document(&store, selector)
         .await
         .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
     attest_completed(plan.returned_entries(1), AttestProgress::StoreAccessReturned)?;
@@ -806,22 +894,17 @@ async fn cmd_show(request: ShowRequest<'_>, plan: AttestInvocation) -> Result<()
 }
 
 async fn cmd_closure(
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    context: AttestCommandContext<'_>,
     roots: &[String],
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(roots);
-    let plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len());
-    let store = open_store(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission)
+    let (selected, bytes) = attest_fingerprint(roots)?;
+    let plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len())?;
+    let store = open_store(context)
         .await
         .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
     let plan = plan.with_store(&store);
-    let root_paths = resolve_roots(roots, store_dir, output_dir)
+    let root_paths = resolve_roots(roots, context.store_dir, context.output_dir)
         .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
     let stored = store.runtime_closure_attestation(&root_paths).await.map_err(|error| {
         attest_failed(
@@ -841,48 +924,40 @@ async fn cmd_closure(
     )
 }
 
-async fn cmd_diff(request: DiffRequest<'_>, plan: AttestInvocation) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(&(request.left, request.right));
-    let plan = plan.with_port_selection(AttestTarget::StorePair(selected), bytes, 2);
-    let store = open_store(
-        request.output_dir,
-        request.state_dir,
-        request.store_dir,
-        request.backend,
-        request.base_state_dirs,
-        request.source_admission,
-    )
-    .await
-    .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
-    let plan = plan.with_store(&store);
-    let left_document = load_document_input(Some(&store), request.left)
-        .await
-        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
-    let right_document = load_document_input(Some(&store), request.right)
-        .await
-        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
-    attest_completed(plan.returned_entries(2), AttestProgress::StoreAccessReturned)?;
-    print_diff(request.left, &left_document, request.right, &right_document)
-}
-
-async fn cmd_project(
-    current_dir: &Path,
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    roots: &[String],
+async fn cmd_diff(
+    context: AttestCommandContext<'_>,
+    left: &str,
+    right: &str,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(roots);
-    let plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len());
-    let store = open_store(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission)
+    let (selected, bytes) = attest_fingerprint(&(left, right))?;
+    let plan = plan.with_port_selection(AttestTarget::StorePair(selected), bytes, 2)?;
+    let store = open_store(context)
         .await
         .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
     let plan = plan.with_store(&store);
-    let document = load_project_document(current_dir, &store, roots)
+    let left_document = load_document_input(Some(&store), left)
+        .await
+        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
+    let right_document = load_document_input(Some(&store), right)
+        .await
+        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
+    attest_completed(plan.returned_entries(2), AttestProgress::StoreAccessReturned)?;
+    print_diff(left, &left_document, right, &right_document)
+}
+
+async fn cmd_project(
+    context: AttestCommandContext<'_>,
+    roots: &[String],
+    plan: AttestInvocation,
+) -> Result<(), RunError> {
+    let (selected, bytes) = attest_fingerprint(roots)?;
+    let plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len())?;
+    let store = open_store(context)
+        .await
+        .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
+    let plan = plan.with_store(&store);
+    let document = load_project_document(context.current_dir, &store, roots)
         .await
         .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
     attest_completed(plan.returned_entries(1), AttestProgress::StoreAccessReturned)?;
@@ -891,20 +966,14 @@ async fn cmd_project(
 
 async fn cmd_verify(
     target: crate::AttestVerifyAction,
-    current_dir: &Path,
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
+    context: AttestCommandContext<'_>,
     mut plan: AttestInvocation,
 ) -> Result<(), RunError> {
     let text = match target {
         crate::AttestVerifyAction::Artifact { path } => {
-            let (selected, bytes) = attest_fingerprint(&path);
-            plan = plan.with_port_selection(AttestTarget::StoreSelector(selected), bytes, 1);
-            let store = open_store(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission)
+            let (selected, bytes) = attest_fingerprint(&path)?;
+            plan = plan.with_port_selection(AttestTarget::StoreSelector(selected), bytes, 1)?;
+            let store = open_store(context)
                 .await
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
             plan = plan.with_store(&store);
@@ -915,13 +984,13 @@ async fn cmd_verify(
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?
         }
         crate::AttestVerifyAction::Closure { roots } => {
-            let (selected, bytes) = attest_fingerprint(&roots);
-            plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len());
-            let store = open_store(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission)
+            let (selected, bytes) = attest_fingerprint(&roots)?;
+            plan = plan.with_port_selection(AttestTarget::StoreRoots(selected), bytes, roots.len())?;
+            let store = open_store(context)
                 .await
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
             plan = plan.with_store(&store);
-            let root_paths = resolve_roots(&roots, store_dir, output_dir)
+            let root_paths = resolve_roots(&roots, context.store_dir, context.output_dir)
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
             let stored = store.runtime_closure_attestation(&root_paths).await.map_err(|error| {
                 attest_failed(
@@ -940,14 +1009,14 @@ async fn cmd_verify(
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?
         }
         crate::AttestVerifyAction::Project { file, digest, roots } => {
-            let (selected, bytes) = attest_fingerprint(&(&roots, &file, &digest));
+            let (selected, bytes) = attest_fingerprint(&(&roots, &file, &digest))?;
             let selected_inputs = roots.len().saturating_add(usize::from(file.is_some() || digest.is_some()));
-            plan = plan.with_port_selection(AttestTarget::ProjectVerification(selected), bytes, selected_inputs);
-            let store = open_store(output_dir, state_dir, store_dir, backend, base_state_dirs, source_admission)
+            plan = plan.with_port_selection(AttestTarget::ProjectVerification(selected), bytes, selected_inputs)?;
+            let store = open_store(context)
                 .await
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenFailed, error))?;
             plan = plan.with_store(&store);
-            let document = load_project_document(current_dir, &store, &roots)
+            let document = load_project_document(context.current_dir, &store, &roots)
                 .await
                 .map_err(|error| attest_failed(plan, AttestProgress::StoreOpenedThenFailed, error))?;
             verify_project_document(&document, file.as_deref(), digest.as_deref())
@@ -966,8 +1035,8 @@ fn cmd_key_show(
     signing_key: Option<&Path>,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(&(current_dir, state_dir, signing_key));
-    let plan = plan.with_port_selection(AttestTarget::SigningKey(selected), bytes, 1);
+    let (selected, bytes) = attest_fingerprint(&(current_dir, state_dir, signing_key))?;
+    let plan = plan.with_port_selection(AttestTarget::SigningKey(selected), bytes, 1)?;
     let resolved_signing_key = signing_key.map(|path| resolve_cli_path(current_dir, path));
     let (keypair, source_path) = load_existing_signing_keypair(resolved_signing_key.as_deref(), state_dir)
         .map_err(|error| attest_failed(plan, AttestProgress::ReadFailed, error))?;
@@ -992,13 +1061,13 @@ fn cmd_witness_create(request: WitnessCreateCommand<'_>, plan: AttestInvocation)
         request.toolchain,
         request.host_class,
         request.signing_key,
-    ));
+    ))?;
     let input_count = request
         .rebuilt_binary
         .len()
         .saturating_add(1)
         .saturating_add(usize::from(request.signing_key.is_some()));
-    let plan = plan.with_port_selection(AttestTarget::WitnessCreate(selected), bytes, input_count);
+    let plan = plan.with_port_selection(AttestTarget::WitnessCreate(selected), bytes, input_count)?;
     let resolved_verification_dir = resolve_cli_path(request.current_dir, request.verification_dir);
     let resolved_binaries = resolve_cli_paths(request.current_dir, request.rebuilt_binary);
     let created = create_witness_attestation(crate::release_attestation::WitnessAttestationRequest {
@@ -1026,15 +1095,15 @@ fn cmd_witness_import(
     source: &Path,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(&(current_dir, verification_dir, source));
-    let plan = plan.with_port_selection(AttestTarget::WitnessImport(selected), bytes, 2);
+    let (selected, bytes) = attest_fingerprint(&(current_dir, verification_dir, source))?;
+    let plan = plan.with_port_selection(AttestTarget::WitnessImport(selected), bytes, 2)?;
     let resolved_verification_dir = resolve_cli_path(current_dir, verification_dir);
     let resolved_source = resolve_cli_path(current_dir, source);
     let handoff_receipt = import_witness_material(&resolved_verification_dir, &resolved_source)
         .map_err(|error| attest_failed(plan, AttestProgress::PublishFailed, error))?;
     let returned_count = handoff_receipt.imported_witness_identities.len().saturating_mul(2);
-    let plan =
-        plan.returned_output(&handoff_receipt.verification_dir, u32::try_from(returned_count).unwrap_or(u32::MAX));
+    let returned_entries = attest_u32_count(returned_count, "imported witness entries")?;
+    let plan = plan.returned_output(&handoff_receipt.verification_dir, returned_entries);
     attest_completed(plan, AttestProgress::PublishReturned)?;
     debug_assert_eq!(handoff_receipt.verification_dir, resolved_verification_dir);
     debug_assert!(
@@ -1086,11 +1155,11 @@ fn cmd_policy_init(request: PolicyInitCommand<'_>, plan: AttestInvocation) -> Re
         request.min_matching_witnesses,
         request.independence_field,
         request.is_force,
-    ));
+    ))?;
     let input_count = 1usize
         .saturating_add(request.trusted_release_signers.len())
         .saturating_add(request.trusted_witness_identities.len());
-    let plan = plan.with_port_selection(AttestTarget::PolicyInit(selected), bytes, input_count);
+    let plan = plan.with_port_selection(AttestTarget::PolicyInit(selected), bytes, input_count)?;
     let resolved_verification_dir = resolve_cli_path(request.current_dir, request.verification_dir);
     let created = create_policy_files(
         &resolved_verification_dir,
@@ -1132,8 +1201,8 @@ fn cmd_witness_show(
     requested_identity: Option<&str>,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(&(verification_dir, requested_identity));
-    let plan = plan.with_port_selection(AttestTarget::WitnessShow(selected), bytes, 1);
+    let (selected, bytes) = attest_fingerprint(&(verification_dir, requested_identity))?;
+    let plan = plan.with_port_selection(AttestTarget::WitnessShow(selected), bytes, 1)?;
     let documents = load_witness_documents(verification_dir)
         .map_err(|error| attest_failed(plan, AttestProgress::ReadFailed, error))?;
     debug_assert!(documents.capacity() >= documents.len());
@@ -1157,10 +1226,8 @@ fn cmd_witness_show(
         return print_document(&AttestationDocument::Witness(document.attestation), Some(document.attestation_path));
     }
 
-    attest_completed(
-        plan.returned_entries(u32::try_from(documents.len()).unwrap_or(u32::MAX)),
-        AttestProgress::ReadReturned,
-    )?;
+    let document_entries = attest_u32_count(documents.len(), "witness documents")?;
+    attest_completed(plan.returned_entries(document_entries), AttestProgress::ReadReturned)?;
     let document_count = documents.len();
     let mut rendered = Vec::with_capacity(document_count);
     for document in documents {
@@ -1189,9 +1256,9 @@ fn cmd_release_verify(
     is_json: bool,
     plan: AttestInvocation,
 ) -> Result<(), RunError> {
-    let (selected, bytes) = attest_fingerprint(&(verification_dir, explicit_trusted_public_keys, state_dir));
+    let (selected, bytes) = attest_fingerprint(&(verification_dir, explicit_trusted_public_keys, state_dir))?;
     let input_count = explicit_trusted_public_keys.len().saturating_add(1);
-    let plan = plan.with_port_selection(AttestTarget::ReleaseVerification(selected), bytes, input_count);
+    let plan = plan.with_port_selection(AttestTarget::ReleaseVerification(selected), bytes, input_count)?;
     let parsed_explicit_keys = parse_release_trusted_public_keys(explicit_trusted_public_keys)
         .map_err(|error| attest_failed(plan, AttestProgress::InputRejected, error))?;
     let configured = load_configured_trusted_public_keys(parsed_explicit_keys.as_deref(), state_dir)
@@ -1339,23 +1406,16 @@ fn agreement_status_label(status: IndependentAgreementStatus) -> &'static str {
     }
 }
 
-async fn open_store(
-    output_dir: &Path,
-    state_dir: &Path,
-    store_dir: &str,
-    backend: crunch_store::StoreBackend,
-    base_state_dirs: &[PathBuf],
-    source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-) -> Result<StoreHandle, RunError> {
+async fn open_store(context: AttestCommandContext<'_>) -> Result<StoreHandle, RunError> {
     let config = StoreConfig {
-        backend,
-        state_dir: state_dir.to_path_buf(),
-        output_dir: output_dir.to_path_buf(),
+        backend: context.backend,
+        state_dir: context.state_dir.to_path_buf(),
+        output_dir: context.output_dir.to_path_buf(),
         remote_cache_urls: Vec::new(),
         fallback_mode: crunch_store::StoreFallbackMode::Practical,
-        store_dir: store_dir.to_string(),
-        base_state_dirs: base_state_dirs.to_vec(),
-        source_admission: source_admission.cloned(),
+        store_dir: context.store_dir.to_string(),
+        base_state_dirs: context.base_state_dirs.to_vec(),
+        source_admission: context.source_admission.cloned(),
     };
     StoreHandle::open(config).await.map_err(|e| RunError::Internal(format!("opening store: {e}")))
 }

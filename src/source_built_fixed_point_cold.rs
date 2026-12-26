@@ -165,12 +165,14 @@ fn prepare_cold_actions(
         },
     ];
     let stagex = crate::source_built_fixed_point_stagex_actions::prepare_actions(
-        proof,
-        &route.stagex_transition,
-        &route.stagex_publication,
-        &stagex_paths,
-        &[],
-        host_digest,
+        crate::source_built_fixed_point_stagex_actions::StagexPrepareRequest {
+            proof,
+            transition_ref: &route.stagex_transition,
+            publication_ref: &route.stagex_publication,
+            paths: &stagex_paths,
+            prior: &[],
+            host_digest,
+        },
     )?;
     let stagex_recipes = [stagex.transition_recipe(), stagex.publication_recipe()];
     let native_root = runtime.join("full-source-native-provider");

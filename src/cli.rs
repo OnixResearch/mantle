@@ -4022,60 +4022,20 @@ fn run_local_file_build(
         signed_offline_vendor_overrides(prepared)?,
     )?;
     let fix_hashes_source = prepared.fix_hashes.then_some(path);
-    if !source_overrides.is_empty() || fix_hashes_source.is_some() {
-        return build_cmd::cmd_build_with_source_fetch_overrides_and_fix_hashes(
-            path,
-            import_entries,
-            &prepared.ctx.store,
-            &prepared.ctx.resolved_state_dir,
-            &prepared.ctx.resolved_log_dir,
-            &prepared.ctx.store_prefix,
-            prepared.ctx.store_backend,
-            prepared.ctx.verbose,
-            prepared.fix,
-            fix_hashes_source,
-            prepared.max_jobs,
-            &prepared.substituter_urls,
-            prepared.signing_key,
-            prepared.parsed_trusted.as_deref(),
-            prepared.trust_unsigned,
-            prepared.hermeticity_mode,
-            prepared.output_mode,
-            prepared.interchange_dir,
-            prepared.causal_trace,
-            source_overrides,
-            prepared.ctx.base_state_dirs.clone(),
-            None,
-            prepared.compile_driver_runtime.clone(),
-            prepared.rust_wait_runtime.clone(),
-            prepared.ctx.store_source_admission(),
-            prepared.pool_executor_factory.clone(),
-        );
-    }
-    build_cmd::cmd_build(
-        path,
-        import_entries,
-        &prepared.ctx.store,
-        &prepared.ctx.resolved_state_dir,
-        &prepared.ctx.resolved_log_dir,
-        &prepared.ctx.store_prefix,
-        prepared.ctx.store_backend,
-        prepared.ctx.verbose,
-        prepared.fix,
-        prepared.max_jobs,
-        &prepared.substituter_urls,
-        prepared.signing_key,
-        prepared.parsed_trusted.as_deref(),
-        prepared.trust_unsigned,
-        prepared.hermeticity_mode,
-        prepared.output_mode,
-        prepared.interchange_dir,
-        prepared.causal_trace,
-        prepared.compile_driver_runtime.clone(),
-        prepared.rust_wait_runtime.clone(),
-        prepared.ctx.store_source_admission(),
-        prepared.pool_executor_factory.clone(),
-    )
+    build_cmd::cmd_build(build_cmd::BuildCommandRequest {
+        local: local_watch_build_config(prepared, path, import_entries),
+        logs_dir: &prepared.ctx.resolved_log_dir,
+        is_fix: prepared.fix,
+        fix_hashes_source,
+        output_mode: prepared.output_mode,
+        interchange_dir: prepared.interchange_dir,
+        is_causal_trace: prepared.causal_trace,
+        source_fetch_overrides: source_overrides,
+        root_registration: None,
+        compile_driver_runtime: prepared.compile_driver_runtime.clone(),
+        rust_wait_runtime: prepared.rust_wait_runtime.clone(),
+        pool_executor_factory: prepared.pool_executor_factory.clone(),
+    })
 }
 
 fn run_project_build_target(prepared: &PreparedBuildCommand<'_>) -> Result<(), RunError> {
@@ -4803,17 +4763,17 @@ fn run_release_command(ctx: &RunContext, action: ReleaseAction) -> Result<(), Ru
 }
 
 fn run_attest_command(ctx: &RunContext, action: AttestAction) -> Result<(), RunError> {
-    attest_cmd::cmd_attest(
-        action,
-        &current_dir_or_error()?,
-        &ctx.store,
-        &ctx.resolved_state_dir,
-        ctx.store_backend,
-        &ctx.store_prefix,
-        &ctx.base_state_dirs,
-        ctx.store_source_admission().as_ref(),
-        ctx.json,
-    )
+    let (current_dir, source_admission) = (current_dir_or_error()?, ctx.store_source_admission());
+    attest_cmd::cmd_attest(action, attest_cmd::AttestCommandContext {
+        current_dir: &current_dir,
+        output_dir: &ctx.store,
+        state_dir: &ctx.resolved_state_dir,
+        backend: ctx.store_backend,
+        store_dir: &ctx.store_prefix,
+        base_state_dirs: &ctx.base_state_dirs,
+        source_admission: source_admission.as_ref(),
+        is_json: ctx.json,
+    })
 }
 
 struct RustPlanCaptureRequest<'a> {
@@ -5908,34 +5868,22 @@ fn build_from_expr(request: InlineBuildRequest<'_>) -> Result<(), RunError> {
     debug_assert!(request.prepared.max_jobs > 0, "max_jobs must be positive");
     debug_assert!(request.prepared.ctx.store_prefix.starts_with('/'), "store prefix must be absolute");
     let root = expression_scratch::InlineRoot::stage(request.expr)?;
-    build_cmd::cmd_build_with_source_fetch_overrides_and_fix_hashes(
-        root.path(),
-        request.import_entries,
-        &request.prepared.ctx.store,
-        &request.prepared.ctx.resolved_state_dir,
-        &request.prepared.ctx.resolved_log_dir,
-        &request.prepared.ctx.store_prefix,
-        request.prepared.ctx.store_backend,
-        request.prepared.ctx.verbose,
-        request.prepared.fix,
-        request.fix_hashes_source,
-        request.prepared.max_jobs,
-        &request.prepared.substituter_urls,
-        request.prepared.signing_key,
-        request.prepared.parsed_trusted.as_deref(),
-        request.prepared.trust_unsigned,
-        request.prepared.hermeticity_mode,
-        request.prepared.output_mode,
-        request.prepared.interchange_dir,
-        request.prepared.causal_trace,
-        request.source_fetch_overrides,
-        Vec::new(),
-        Some(request.root_registration),
-        request.prepared.compile_driver_runtime.clone(),
-        request.prepared.rust_wait_runtime.clone(),
-        request.prepared.ctx.store_source_admission(),
-        request.prepared.pool_executor_factory.clone(),
-    )
+    let mut local = local_watch_build_config(request.prepared, root.path(), request.import_entries);
+    local.base_state_dirs = Vec::new();
+    build_cmd::cmd_build(build_cmd::BuildCommandRequest {
+        local,
+        logs_dir: &request.prepared.ctx.resolved_log_dir,
+        is_fix: request.prepared.fix,
+        fix_hashes_source: request.fix_hashes_source,
+        output_mode: request.prepared.output_mode,
+        interchange_dir: request.prepared.interchange_dir,
+        is_causal_trace: request.prepared.causal_trace,
+        source_fetch_overrides: request.source_fetch_overrides,
+        root_registration: Some(request.root_registration),
+        compile_driver_runtime: request.prepared.compile_driver_runtime.clone(),
+        rust_wait_runtime: request.prepared.rust_wait_runtime.clone(),
+        pool_executor_factory: request.prepared.pool_executor_factory.clone(),
+    })
 }
 
 struct InlineBuildPlanRequest<'a> {

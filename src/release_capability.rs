@@ -31,9 +31,8 @@ pub(crate) enum ReleaseRootKind {
     ContentBoundRequirementEvidence,
     ReleaseTreeSource,
     ReleaseTreeDestination,
-    WitnessRebuild,
-    Bootstrap,
     BuildArtifact,
+    #[cfg(test)]
     Store,
     RemoteFailureCapture,
 }
@@ -81,6 +80,7 @@ impl ValidatedReleasePath {
 }
 
 impl ReleaseCapabilityRoot {
+    #[cfg(test)]
     pub(crate) fn open_ambient(kind: ReleaseRootKind, root_path: &Path) -> io::Result<Self> {
         Self::open_ambient_nofollow(kind, root_path)
     }
@@ -111,6 +111,7 @@ impl ReleaseCapabilityRoot {
         Ok(self.dir.entries()?.next().is_none())
     }
 
+    #[cfg(test)]
     pub(crate) fn read(&self, path: &ValidatedReleasePath) -> io::Result<Vec<u8>> {
         self.dir.read(path.as_str())
     }
@@ -126,6 +127,7 @@ impl ReleaseCapabilityRoot {
         self.dir.open_with(path.as_str(), &options)
     }
 
+    #[cfg(test)]
     pub(crate) fn write(&self, path: &ValidatedReleasePath, bytes: &[u8]) -> io::Result<()> {
         self.dir.write(path.as_str(), bytes)
     }

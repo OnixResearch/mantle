@@ -164,8 +164,8 @@ fn admit_foreign_audit(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let cache_only = plan.realization_route.as_deref() == Some(CACHE_ONLY_PRESERVE_ROUTE);
-    let (admitted_closure_paths, declared_references_by_output) = if cache_only {
+    let is_cache_only = plan.realization_route.as_deref() == Some(CACHE_ONLY_PRESERVE_ROUTE);
+    let (admitted_closure_paths, declared_references_by_output) = if is_cache_only {
         cache_only_audit_closure(receipt, &selected_root_paths)?
     } else {
         let units = selected_unit_closure(plan, &selected_roots)?;
@@ -180,7 +180,7 @@ fn admit_foreign_audit(
         }
     }
     let mut foreign_to_target_paths = plan.exact_path_maps.outputs.clone();
-    if cache_only {
+    if is_cache_only {
         for path in &admitted_closure_paths {
             foreign_to_target_paths.entry(path.clone()).or_insert_with(|| path.clone());
         }
@@ -207,13 +207,16 @@ fn admit_foreign_audit(
 }
 
 fn build_plan_unit_audit_closure(units: &[&ExecutableNativeUnit]) -> AuditClosure {
+    let output_bound = units.iter().map(|unit| unit.outputs.len()).fold(0usize, usize::saturating_add);
     let mut admitted_closure_paths = BTreeSet::new();
     let mut declared_references_by_output = BTreeMap::new();
     for unit in units {
         let declared = unit.declared_references.iter().cloned().collect::<BTreeSet<_>>();
         for output in unit.outputs.values() {
             admitted_closure_paths.insert(output.clone());
-            declared_references_by_output.insert(output.clone(), declared.clone());
+            if declared_references_by_output.len() < output_bound {
+                declared_references_by_output.insert(output.clone(), declared.clone());
+            }
         }
         for source in &unit.input_sources {
             admitted_closure_paths.insert(source.clone());
@@ -234,6 +237,7 @@ fn cache_only_audit_closure(
             "cache-only provenance audit requires receipt-bound closure policy and members".to_string(),
         ));
     }
+    let closure_bound = receipt.cache_closure.len();
     let mut admitted_closure_paths = BTreeSet::new();
     let mut declared_references_by_output = BTreeMap::new();
     for fact in &receipt.cache_closure {
@@ -243,8 +247,10 @@ fn cache_only_audit_closure(
                 fact.logical_path
             )));
         }
-        declared_references_by_output
-            .insert(fact.logical_path.clone(), fact.references.iter().cloned().collect::<BTreeSet<_>>());
+        if declared_references_by_output.len() < closure_bound {
+            declared_references_by_output
+                .insert(fact.logical_path.clone(), fact.references.iter().cloned().collect::<BTreeSet<_>>());
+        }
     }
     for root in selected_root_paths {
         if !admitted_closure_paths.contains(root) {
@@ -359,26 +365,35 @@ fn selected_unit_closure<'a>(
 }
 
 fn expected_path_info_facts(receipt: &ForeignRealizationReceipt) -> BTreeMap<String, ProvenanceExpectedPathInfo> {
+    let unit_outputs_bound = receipt.units.iter().map(|unit| unit.outputs.len()).fold(0usize, usize::saturating_add);
+    let total_bound =
+        receipt.sources.len().saturating_add(unit_outputs_bound).saturating_add(receipt.cache_closure.len());
     let mut facts = BTreeMap::new();
     for source in &receipt.sources {
-        facts.insert(source.target_path.clone(), ProvenanceExpectedPathInfo {
-            nar_sha256: source.nar_sha256.clone(),
-            nar_size: source.nar_size,
-        });
-    }
-    for unit in &receipt.units {
-        for output in &unit.outputs {
-            facts.insert(output.target_path.clone(), ProvenanceExpectedPathInfo {
-                nar_sha256: output.nar_sha256.clone(),
-                nar_size: output.nar_size,
+        if facts.len() < total_bound {
+            facts.insert(source.target_path.clone(), ProvenanceExpectedPathInfo {
+                nar_sha256: source.nar_sha256.clone(),
+                nar_size: source.nar_size,
             });
         }
     }
+    for unit in &receipt.units {
+        for output in &unit.outputs {
+            if facts.len() < total_bound {
+                facts.insert(output.target_path.clone(), ProvenanceExpectedPathInfo {
+                    nar_sha256: output.nar_sha256.clone(),
+                    nar_size: output.nar_size,
+                });
+            }
+        }
+    }
     for member in &receipt.cache_closure {
-        facts.insert(member.logical_path.clone(), ProvenanceExpectedPathInfo {
-            nar_sha256: member.nar_sha256.clone(),
-            nar_size: member.nar_size,
-        });
+        if facts.len() < total_bound {
+            facts.insert(member.logical_path.clone(), ProvenanceExpectedPathInfo {
+                nar_sha256: member.nar_sha256.clone(),
+                nar_size: member.nar_size,
+            });
+        }
     }
     facts
 }
@@ -403,11 +418,11 @@ fn build_foreign_provenance_receipt(
     }
     findings.sort();
     findings.dedup();
-    let passed = scan.preflight_complete
+    let is_passed = scan.preflight_complete
         && scan.traversal_complete
         && findings.is_empty()
         && reference_scans.iter().all(|report| report.status == "accepted");
-    let disposition = if passed { PASS_STATUS } else { FAIL_STATUS };
+    let disposition = if is_passed { PASS_STATUS } else { FAIL_STATUS };
     let observation_blake3 = domain_digest(
         FOREIGN_PROVENANCE_OBSERVATION_DIGEST_DOMAIN,
         &(scan.clone(), reference_scans.clone()),
@@ -424,7 +439,7 @@ fn build_foreign_provenance_receipt(
     let mut receipt = ForeignProvenanceAuditReceipt {
         schema: FOREIGN_PROVENANCE_AUDIT_SCHEMA.to_string(),
         status: disposition.to_string(),
-        strongest_state: if passed {
+        strongest_state: if is_passed {
             PROVENANCE_AUDITED_STATE.to_string()
         } else {
             FOREIGN_REALIZATION_REALIZED_STATE.to_string()
@@ -456,7 +471,7 @@ fn build_correctness_reference_scans(
     admitted: &AdmittedForeignAudit,
     scan: &CastoreProvenanceScan,
 ) -> Vec<OutputReferenceScanReport> {
-    let mut reports = Vec::new();
+    let mut reports = Vec::with_capacity(admitted.declared_references_by_output.len());
     for (output, declared) in &admitted.declared_references_by_output {
         let mut declared = declared.iter().cloned().collect::<Vec<_>>();
         declared.extend(policy.allowed_profile_paths.iter().cloned());

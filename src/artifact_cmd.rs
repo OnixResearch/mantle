@@ -144,6 +144,19 @@ pub fn cmd_artifact(
         crate::ArtifactAction::OciImport { layout, report_out } => {
             cmd_oci_import(current_dir, state_dir, json, &layout, &report_out)
         }
+        other @ (crate::ArtifactAction::OciPush { .. } | crate::ArtifactAction::OciPull { .. }) => {
+            dispatch_oci_registry_action(other, current_dir, state_dir, json)
+        }
+    }
+}
+
+fn dispatch_oci_registry_action(
+    action: crate::ArtifactAction,
+    current_dir: &Path,
+    state_dir: &Path,
+    json: bool,
+) -> Result<(), RunError> {
+    match action {
         crate::ArtifactAction::OciPush {
             layout,
             registry,
@@ -198,6 +211,12 @@ pub fn cmd_artifact(
             import_report_out: &report_out,
             receipt_out: &receipt_out,
         }),
+        crate::ArtifactAction::Export { .. }
+        | crate::ArtifactAction::Import { .. }
+        | crate::ArtifactAction::OciExport { .. }
+        | crate::ArtifactAction::OciImport { .. } => {
+            Err(RunError::Internal("unexpected non-registry artifact action".to_string()))
+        }
     }
 }
 
@@ -302,6 +321,56 @@ fn run_artifact_export(
         Receipt = FrontendArtifactExportReceipt,
     >,
 ) -> Result<(), RunError> {
+    let (source, plan) = plan_artifact_export(request, attestation_path, receipt_out)?;
+    let mut observations = [
+        skipped_observation(ARTIFACT_EXPORT_ATTESTATION_EFFECT, plan.effects[0].kind),
+        skipped_observation(ARTIFACT_EXPORT_CONTENT_EFFECT, plan.effects[1].kind),
+        skipped_observation(ARTIFACT_EXPORT_RECEIPT_EFFECT, EffectKind::WriteFiles),
+    ];
+    let attestation = read_export_attestation(port, &plan, &mut observations)?;
+    let provenance = match parse_content_provenance(request.content_provenance) {
+        Ok(provenance) => provenance,
+        Err(rejection) => return Err(rejected_export(&plan, &observations, rejection)),
+    };
+    let preflight = build_export_preflight(request, &attestation);
+    if let Some(rejection_result) = check_export_preflight(request, source, &preflight, &plan, &observations) {
+        return rejection_result;
+    }
+    assert!(
+        u32::try_from(provenance.len()).is_ok_and(|entry_count| entry_count <= CONTENT_PROVENANCE_ENTRY_COUNT_MAX),
+        "parsed provenance must stay within the shell bound"
+    );
+    assert!(!request.artifact_ref.is_empty(), "preflight-admitted artifact ref must not be empty");
+    let resolved = resolve_export_content(port, &plan, &mut observations)?;
+    let content = resolved.map(|resolved| FrontendArtifactExportContent {
+        artifact_ref: resolved.artifact_ref,
+        artifact_digest: resolved.artifact_digest,
+        materialized_path: resolved.materialized_path,
+        provenance,
+    });
+    let outcome = export_frontend_artifact(&FrontendArtifactExportRequest {
+        preflight,
+        content: content.as_ref(),
+    });
+    let session = ArtifactExportSession {
+        request,
+        receipt_out,
+        plan: &plan,
+    };
+    finalize_artifact_export(port, &session, &mut observations, outcome)
+}
+
+struct ArtifactExportSession<'a> {
+    request: &'a ArtifactExportShellRequest<'a>,
+    receipt_out: Option<&'a Path>,
+    plan: &'a mantle_application_contract::EffectPlan,
+}
+
+fn plan_artifact_export(
+    request: &ArtifactExportShellRequest<'_>,
+    attestation_path: &Path,
+    receipt_out: Option<&Path>,
+) -> Result<(ArtifactExportContentSource, mantle_application_contract::EffectPlan), RunError> {
     let content_destination = request
         .materialized_path
         .or(request.out_path)
@@ -320,33 +389,43 @@ fn run_artifact_export(
         receipt_identity,
     )
     .map_err(|error| RunError::Internal(format!("{}: {}", error.code, error.detail)))?;
-    let mut observations = [
-        skipped_observation(ARTIFACT_EXPORT_ATTESTATION_EFFECT, plan.effects[0].kind),
-        skipped_observation(ARTIFACT_EXPORT_CONTENT_EFFECT, plan.effects[1].kind),
-        skipped_observation(ARTIFACT_EXPORT_RECEIPT_EFFECT, EffectKind::WriteFiles),
-    ];
+    Ok((source, plan))
+}
+
+fn read_export_attestation(
+    port: &mut impl ArtifactExportPort<
+        Attestation = FrontendArtifactAdmissionAttestation,
+        Content = Option<ResolvedExportContent>,
+        Receipt = FrontendArtifactExportReceipt,
+    >,
+    plan: &mantle_application_contract::EffectPlan,
+    observations: &mut [Observation; 3],
+) -> Result<FrontendArtifactAdmissionAttestation, RunError> {
     let (read, observed) = observed_port_call(ARTIFACT_EXPORT_ATTESTATION_EFFECT, port.read_attestation());
     observations[0] = observed;
     let attestation = match read {
         Ok(attestation) => attestation,
         Err(error) => {
             return Err(stopped_export(
-                classify_export_observations(&plan, &observations),
+                classify_export_observations(plan, observations),
                 error,
                 ARTIFACT_EXPORT_ATTESTATION_EFFECT,
             ));
         }
     };
     ensure_artifact_prefix_consistent(
-        &plan,
+        plan,
         &observations[..plan.effects.len()],
         "artifact export",
         ARTIFACT_EXPORT_ATTESTATION_EFFECT,
     )?;
-    let provenance = match parse_content_provenance(request.content_provenance) {
-        Ok(provenance) => provenance,
-        Err(rejection) => return Err(rejected_export(&plan, &observations, rejection)),
-    };
+    Ok(attestation)
+}
+
+fn build_export_preflight<'a>(
+    request: &'a ArtifactExportShellRequest<'a>,
+    attestation: &'a FrontendArtifactAdmissionAttestation,
+) -> FrontendArtifactExportPreflightRequest<'a> {
     let expectation = FrontendArtifactExportExpectation {
         artifact_ref: request.artifact_ref,
         artifact_digest: Some(request.artifact_digest),
@@ -356,38 +435,55 @@ fn run_artifact_export(
     };
     let preflight = FrontendArtifactExportPreflightRequest {
         expectation,
-        attestation: Some(&attestation),
+        attestation: Some(attestation),
         destination_mode: request.destination_mode,
         supported_destination_modes: supported_destination_modes(),
         no_hidden_fallback: true,
     };
     assert_eq!(preflight.expectation.artifact_ref, request.artifact_ref);
     assert!(preflight.no_hidden_fallback, "artifact export shell must fail closed on fallback");
-    let preflight_diagnostics = validate_frontend_artifact_export_preflight(&preflight);
+    preflight
+}
+
+fn check_export_preflight(
+    request: &ArtifactExportShellRequest<'_>,
+    source: ArtifactExportContentSource,
+    preflight: &FrontendArtifactExportPreflightRequest<'_>,
+    plan: &mantle_application_contract::EffectPlan,
+    observations: &[Observation; 3],
+) -> Option<Result<(), RunError>> {
+    let preflight_diagnostics = validate_frontend_artifact_export_preflight(preflight);
     if !preflight_diagnostics.is_empty() {
-        return report_rejected_export(&plan, &observations, &failed_report(preflight_diagnostics), request.json);
+        return Some(report_rejected_export(plan, observations, &failed_report(preflight_diagnostics), request.json));
     }
     if let Some(diagnostics) = storage_ref_diagnostics(request) {
         let rejection = failed_report(diagnostics);
-        return report_rejected_export(&plan, &observations, &rejection, request.json);
+        return Some(report_rejected_export(plan, observations, &rejection, request.json));
     }
     if source == ArtifactExportContentSource::Store && request.out_path.is_none() {
         let rejection =
             RunError::Internal("artifact export requires --materialized-path or storage-backed --out".to_string());
-        return Err(rejected_export(&plan, &observations, rejection));
+        return Some(Err(rejected_export(plan, observations, rejection)));
     }
-    assert!(
-        u32::try_from(provenance.len()).is_ok_and(|entry_count| entry_count <= CONTENT_PROVENANCE_ENTRY_COUNT_MAX),
-        "parsed provenance must stay within the shell bound"
-    );
-    assert!(!request.artifact_ref.is_empty(), "preflight-admitted artifact ref must not be empty");
+    None
+}
+
+fn resolve_export_content(
+    port: &mut impl ArtifactExportPort<
+        Attestation = FrontendArtifactAdmissionAttestation,
+        Content = Option<ResolvedExportContent>,
+        Receipt = FrontendArtifactExportReceipt,
+    >,
+    plan: &mantle_application_contract::EffectPlan,
+    observations: &mut [Observation; 3],
+) -> Result<Option<ResolvedExportContent>, RunError> {
     let (resolution, observed) = observed_port_call(ARTIFACT_EXPORT_CONTENT_EFFECT, port.resolve_content());
     observations[1] = observed;
     let resolved = match resolution {
         Ok(resolved) => resolved,
         Err(error) => {
             return Err(stopped_export(
-                classify_export_observations(&plan, &observations),
+                classify_export_observations(plan, observations),
                 error,
                 ARTIFACT_EXPORT_CONTENT_EFFECT,
             ));
@@ -406,26 +502,34 @@ fn run_artifact_export(
         observations[1].status = ObservationStatus::Failed;
     }
     ensure_artifact_prefix_consistent(
-        &plan,
+        plan,
         &observations[..plan.effects.len()],
         "artifact export",
         ARTIFACT_EXPORT_CONTENT_EFFECT,
     )?;
-    let content = resolved.map(|resolved| FrontendArtifactExportContent {
-        artifact_ref: resolved.artifact_ref,
-        artifact_digest: resolved.artifact_digest,
-        materialized_path: resolved.materialized_path,
-        provenance,
-    });
-    let outcome = export_frontend_artifact(&FrontendArtifactExportRequest {
-        preflight,
-        content: content.as_ref(),
-    });
+    Ok(resolved)
+}
+
+fn finalize_artifact_export(
+    port: &mut impl ArtifactExportPort<
+        Attestation = FrontendArtifactAdmissionAttestation,
+        Content = Option<ResolvedExportContent>,
+        Receipt = FrontendArtifactExportReceipt,
+    >,
+    session: &ArtifactExportSession<'_>,
+    observations: &mut [Observation; 3],
+    outcome: crate::frontend_artifact_export::FrontendArtifactExportReport,
+) -> Result<(), RunError> {
+    let ArtifactExportSession {
+        request,
+        receipt_out,
+        plan,
+    } = *session;
     if !outcome.exported {
         let code = outcome.diagnostics.first().map_or(ARTIFACT_EXPORT_REJECTED_CODE, |diag| diag.code.as_str());
         observations[1].status = ObservationStatus::Failed;
         observations[1].diagnostics_code = Some(code.to_string());
-        return report_rejected_export(&plan, &observations, &outcome, request.json);
+        return report_rejected_export(plan, observations, &outcome, request.json);
     }
     let Some(receipt) = outcome.receipt.as_ref() else {
         return Err(RunError::Internal("frontend artifact export reported success without a receipt".to_string()));
@@ -437,13 +541,13 @@ fn run_artifact_export(
         observations[2] = observed;
         if let Err(error) = written {
             return Err(stopped_export(
-                classify_export_observations(&plan, &observations),
+                classify_export_observations(plan, observations),
                 error,
                 ARTIFACT_EXPORT_RECEIPT_EFFECT,
             ));
         }
     }
-    match classify_export_observations(&plan, &observations) {
+    match classify_export_observations(plan, observations) {
         ApplicationOutcome::Completed => emit_exported_report(&outcome, receipt, receipt_out, request.json),
         other => Err(contradictory_artifact_observation(
             "artifact export",

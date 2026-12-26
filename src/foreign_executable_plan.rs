@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use crunch_build::EXECUTION_PROFILE_BINDING_ENV;
 use crunch_build::ExecutionProfile;
+#[cfg(test)]
 use crunch_build::foreign_profile_for_producer;
 use data_encoding::HEXLOWER;
 use nix_compat::derivation::Derivation;
@@ -73,7 +74,7 @@ pub(crate) struct ForeignExecutablePlan {
     #[serde(rename = "roots")]
     pub(crate) selected_roots: Vec<ExecutableSelectedRoot>,
     pub(crate) target_store_prefix: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_realization_route", skip_serializing_if = "Option::is_none")]
     pub(crate) realization_route: Option<String>,
     pub(crate) native_units: Vec<ExecutableNativeUnit>,
     pub(crate) exact_path_maps: ExactForeignPathMaps,
@@ -84,6 +85,10 @@ pub(crate) struct ForeignExecutablePlan {
     pub(crate) substitution_audit: Vec<SubstitutionAuditEvent>,
     pub(crate) forbidden_process_invocations: Vec<String>,
     pub(crate) non_claims: Vec<String>,
+}
+
+fn absent_realization_route() -> Option<String> {
+    None
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -158,7 +163,17 @@ struct PlanIdentityMaterial<'a> {
     non_claims: &'a [String],
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // used by crate tests and other unit-test callers
+pub(crate) struct ForeignExecutablePlanCompileRequest<'a> {
+    pub(crate) graph: &'a ForeignDerivationGraph,
+    pub(crate) package_index: &'a PackageIndex,
+    pub(crate) policy: &'a TranslationPolicy,
+    pub(crate) package: &'a str,
+    pub(crate) system: &'a str,
+    pub(crate) execution_profile: &'a ExecutionProfile,
+    pub(crate) requested_route: Option<&'a str>,
+}
+
+#[cfg(test)]
 pub(crate) fn compile_foreign_executable_plan(
     graph: &ForeignDerivationGraph,
     package_index: &PackageIndex,
@@ -167,37 +182,35 @@ pub(crate) fn compile_foreign_executable_plan(
     system: &str,
 ) -> Result<(ForeignExecutablePlan, ImportReceipt), ImportDiagnostic> {
     let execution_profile = foreign_profile_for_producer(&graph.producer.kind);
-    compile_foreign_executable_plan_with_profile(graph, package_index, policy, package, system, &execution_profile)
+    compile_foreign_executable_plan_with_profile(&ForeignExecutablePlanCompileRequest {
+        graph,
+        package_index,
+        policy,
+        package,
+        system,
+        execution_profile: &execution_profile,
+        requested_route: None,
+    })
 }
 
 pub(crate) fn compile_foreign_executable_plan_with_profile(
-    graph: &ForeignDerivationGraph,
-    package_index: &PackageIndex,
-    policy: &TranslationPolicy,
-    package: &str,
-    system: &str,
-    execution_profile: &ExecutionProfile,
+    request: &ForeignExecutablePlanCompileRequest<'_>,
 ) -> Result<(ForeignExecutablePlan, ImportReceipt), ImportDiagnostic> {
-    compile_foreign_executable_plan_with_profile_and_route(
+    compile_foreign_executable_plan_with_profile_and_route(request)
+}
+
+pub(crate) fn compile_foreign_executable_plan_with_profile_and_route(
+    request: &ForeignExecutablePlanCompileRequest<'_>,
+) -> Result<(ForeignExecutablePlan, ImportReceipt), ImportDiagnostic> {
+    let ForeignExecutablePlanCompileRequest {
         graph,
         package_index,
         policy,
         package,
         system,
         execution_profile,
-        None,
-    )
-}
-
-pub(crate) fn compile_foreign_executable_plan_with_profile_and_route(
-    graph: &ForeignDerivationGraph,
-    package_index: &PackageIndex,
-    policy: &TranslationPolicy,
-    package: &str,
-    system: &str,
-    execution_profile: &ExecutionProfile,
-    requested_route: Option<&str>,
-) -> Result<(ForeignExecutablePlan, ImportReceipt), ImportDiagnostic> {
+        requested_route,
+    } = *request;
     let (_translated, receipt) = translate_foreign_graph(graph, Some(package_index), policy)?;
     let selected_entry = select_package_entry(package_index, package, system)?;
     if !graph.root_derivation_ids.contains(&selected_entry.root_derivation_id) {
@@ -215,22 +228,7 @@ pub(crate) fn compile_foreign_executable_plan_with_profile_and_route(
     )?;
     let accepted_import = accepted_import_identity(&receipt)?;
     let selected_roots = executable_roots(graph, package_index, selected_entry, &compiled)?;
-    let nodes = graph.nodes.iter().map(|node| (node.node_id.as_str(), node)).collect::<BTreeMap<_, _>>();
-    let native_units = compiled
-        .units
-        .iter()
-        .enumerate()
-        .map(|(sequence, unit)| {
-            let node = nodes.get(unit.node_id.as_str()).copied().ok_or_else(|| {
-                plan_diagnostic(
-                    "foreign-plan-unit-node-missing",
-                    Some(&unit.node_id),
-                    "compiled unit has no accepted graph node",
-                )
-            })?;
-            executable_unit(sequence, unit, node, &compiled.target_store_prefix)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let native_units = collect_executable_native_units(graph, &compiled)?;
     let execution_profiles = ExecutionProfileReferences {
         scheduler: SCHEDULER_PROFILE.to_string(),
         fetch: FETCH_PROFILE.to_string(),
@@ -270,6 +268,28 @@ pub(crate) fn compile_foreign_executable_plan_with_profile_and_route(
     debug_assert!(!plan.selected_roots.is_empty());
     debug_assert!(!plan.native_units.is_empty());
     Ok((plan, receipt))
+}
+
+fn collect_executable_native_units(
+    graph: &ForeignDerivationGraph,
+    compiled: &crate::foreign_graph_compiler::CompiledForeignGraph,
+) -> Result<Vec<ExecutableNativeUnit>, ImportDiagnostic> {
+    let nodes = graph.nodes.iter().map(|node| (node.node_id.as_str(), node)).collect::<BTreeMap<_, _>>();
+    compiled
+        .units
+        .iter()
+        .enumerate()
+        .map(|(sequence, unit)| {
+            let node = nodes.get(unit.node_id.as_str()).copied().ok_or_else(|| {
+                plan_diagnostic(
+                    "foreign-plan-unit-node-missing",
+                    Some(&unit.node_id),
+                    "compiled unit has no accepted graph node",
+                )
+            })?;
+            executable_unit(sequence, unit, node, &compiled.target_store_prefix)
+        })
+        .collect()
 }
 
 pub(crate) fn validate_foreign_executable_plan(plan: &ForeignExecutablePlan) -> Result<(), ImportDiagnostic> {
@@ -388,6 +408,24 @@ fn executable_roots(
     Ok(roots)
 }
 
+fn collect_unit_environment(
+    node_id: &str,
+    environment: &BTreeMap<String, bstr::BString>,
+) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    environment
+        .iter()
+        .map(|(key, value)| {
+            std::str::from_utf8(value).map(|text| (key.clone(), text.to_string())).map_err(|error| {
+                plan_diagnostic(
+                    "foreign-plan-environment-non-utf8",
+                    Some(node_id),
+                    &format!("native derivation environment is not UTF-8: {error}"),
+                )
+            })
+        })
+        .collect()
+}
+
 fn executable_unit(
     sequence: usize,
     unit: &CompiledForeignUnit,
@@ -402,20 +440,7 @@ fn executable_unit(
                 &format!("native derivation ATerm is not UTF-8: {error}"),
             )
         })?;
-    let environment = unit
-        .derivation
-        .environment
-        .iter()
-        .map(|(key, value)| {
-            std::str::from_utf8(value).map(|text| (key.clone(), text.to_string())).map_err(|error| {
-                plan_diagnostic(
-                    "foreign-plan-environment-non-utf8",
-                    Some(&unit.node_id),
-                    &format!("native derivation environment is not UTF-8: {error}"),
-                )
-            })
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let environment = collect_unit_environment(&unit.node_id, &unit.derivation.environment)?;
     let outputs = unit
         .derivation
         .outputs
@@ -544,9 +569,9 @@ fn resolve_realization_route(
     policy: &TranslationPolicy,
     requested_route: Option<&str>,
 ) -> Result<Option<String>, ImportDiagnostic> {
-    let preserve = policy.output_path_recompute_mode == PRESERVE_CACHE_PATHS_MODE;
+    let is_preserve = policy.output_path_recompute_mode == PRESERVE_CACHE_PATHS_MODE;
     let Some(route) = requested_route else {
-        return Ok(preserve.then(|| CACHE_ONLY_PRESERVE_ROUTE.to_string()));
+        return Ok(is_preserve.then(|| CACHE_ONLY_PRESERVE_ROUTE.to_string()));
     };
     if route != CACHE_INPUTS_BUILD_ROOTS_ROUTE && route != CACHE_INPUTS_BUILD_OR_REUSE_ROUTE {
         return Err(plan_diagnostic(
@@ -555,7 +580,7 @@ fn resolve_realization_route(
             "requested foreign executable plan realization route is unsupported",
         ));
     }
-    if !preserve {
+    if !is_preserve {
         return Err(plan_diagnostic(
             "foreign-plan-cache-inputs-requires-preserve",
             None,
@@ -744,12 +769,89 @@ fn validate_plan_units(plan: &ForeignExecutablePlan) -> Result<(), ImportDiagnos
             ));
         }
         seen_derivations.insert(unit.target_derivation.as_str());
-        known_hdms.insert(unit.target_derivation.clone(), declared_hdm);
+        if known_hdms.len() < plan.native_units.len() {
+            known_hdms.insert(unit.target_derivation.clone(), declared_hdm);
+        }
         validate_unit_identity(plan, unit)?;
         validate_unit_builtin(unit)?;
         validate_no_foreign_references(plan, unit)?;
     }
     Ok(())
+}
+
+struct ProjectedAtermFields {
+    builder: String,
+    system: String,
+    arguments: Vec<String>,
+    environment: BTreeMap<String, String>,
+    outputs: BTreeMap<String, String>,
+    input_derivations: BTreeMap<String, Vec<String>>,
+    input_sources: Vec<String>,
+}
+
+fn project_derivation_fields(
+    derivation: &Derivation,
+    node_id: &str,
+    target_store_prefix: &str,
+    is_nix_target_prefix: bool,
+) -> Result<ProjectedAtermFields, ImportDiagnostic> {
+    let restore = |value: &str| {
+        if is_nix_target_prefix {
+            value.to_string()
+        } else {
+            value
+                .replace(NIX_STORE_PREFIX, target_store_prefix)
+                .replace(SOURCE_STORE_LITERAL_SENTINEL, NIX_STORE_PREFIX)
+        }
+    };
+    let arguments = derivation.arguments.iter().map(|value| restore(value)).collect::<Vec<_>>();
+    let environment = derivation
+        .environment
+        .iter()
+        .map(|(key, value)| {
+            std::str::from_utf8(value).map(|text| (key.clone(), restore(text))).map_err(|error| {
+                plan_diagnostic(
+                    "foreign-plan-environment-non-utf8",
+                    Some(node_id),
+                    &format!("parsed native environment is not UTF-8: {error}"),
+                )
+            })
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let outputs = derivation
+        .outputs
+        .iter()
+        .map(|(name, output)| {
+            output
+                .path
+                .as_ref()
+                .map(|path| (name.clone(), path.to_absolute_path_with_prefix(target_store_prefix)))
+                .ok_or_else(|| {
+                    plan_diagnostic("foreign-plan-output-unresolved", Some(node_id), "parsed native output has no path")
+                })
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let input_derivations = derivation
+        .input_derivations
+        .iter()
+        .map(|(path, outputs)| {
+            (path.to_absolute_path_with_prefix(target_store_prefix), outputs.iter().cloned().collect::<Vec<_>>())
+        })
+        .collect::<BTreeMap<_, _>>();
+    let input_sources = derivation
+        .input_sources
+        .iter()
+        .map(|path| path.to_absolute_path_with_prefix(target_store_prefix))
+        .collect::<Vec<_>>();
+    Ok(ProjectedAtermFields {
+        builder: restore(&derivation.builder),
+        system: restore(&derivation.system),
+        arguments,
+        environment,
+        outputs,
+        input_derivations,
+        input_sources,
+    })
 }
 
 pub(crate) fn validate_unit_aterm_projection(
@@ -763,8 +865,8 @@ pub(crate) fn validate_unit_aterm_projection(
             "native unit ATerm contains the reserved source-store literal sentinel",
         ));
     }
-    let uses_nix_target_prefix = plan.target_store_prefix == NIX_STORE_PREFIX;
-    let parser_aterm = if uses_nix_target_prefix {
+    let is_nix_target_prefix = plan.target_store_prefix == NIX_STORE_PREFIX;
+    let parser_aterm = if is_nix_target_prefix {
         unit.derivation_aterm.clone()
     } else {
         unit.derivation_aterm
@@ -778,76 +880,21 @@ pub(crate) fn validate_unit_aterm_projection(
             &format!("native unit ATerm cannot be parsed: {error:?}"),
         )
     })?;
-    let restore = |value: &str| {
-        if uses_nix_target_prefix {
-            value.to_string()
-        } else {
-            value
-                .replace(NIX_STORE_PREFIX, &plan.target_store_prefix)
-                .replace(SOURCE_STORE_LITERAL_SENTINEL, NIX_STORE_PREFIX)
-        }
-    };
-    let arguments = derivation.arguments.iter().map(|value| restore(value)).collect::<Vec<_>>();
-    let environment = derivation
-        .environment
-        .iter()
-        .map(|(key, value)| {
-            std::str::from_utf8(value).map(|text| (key.clone(), restore(text))).map_err(|error| {
-                plan_diagnostic(
-                    "foreign-plan-environment-non-utf8",
-                    Some(&unit.node_id),
-                    &format!("parsed native environment is not UTF-8: {error}"),
-                )
-            })
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let outputs = derivation
-        .outputs
-        .iter()
-        .map(|(name, output)| {
-            output
-                .path
-                .as_ref()
-                .map(|path| (name.clone(), path.to_absolute_path_with_prefix(&plan.target_store_prefix)))
-                .ok_or_else(|| {
-                    plan_diagnostic(
-                        "foreign-plan-output-unresolved",
-                        Some(&unit.node_id),
-                        "parsed native output has no path",
-                    )
-                })
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let input_derivations = derivation
-        .input_derivations
-        .iter()
-        .map(|(path, outputs)| {
-            (
-                path.to_absolute_path_with_prefix(&plan.target_store_prefix),
-                outputs.iter().cloned().collect::<Vec<_>>(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let input_sources = derivation
-        .input_sources
-        .iter()
-        .map(|path| path.to_absolute_path_with_prefix(&plan.target_store_prefix))
-        .collect::<Vec<_>>();
-    let builder = restore(&derivation.builder);
-    let system = restore(&derivation.system);
-    let mismatch = if builder != unit.builder {
+    let projected =
+        project_derivation_fields(&derivation, &unit.node_id, &plan.target_store_prefix, is_nix_target_prefix)?;
+    let mismatch = if projected.builder != unit.builder {
         Some("builder")
-    } else if system != unit.system {
+    } else if projected.system != unit.system {
         Some("system")
-    } else if arguments != unit.arguments {
+    } else if projected.arguments != unit.arguments {
         Some("arguments")
-    } else if environment != unit.environment {
+    } else if projected.environment != unit.environment {
         Some("environment")
-    } else if outputs != unit.outputs {
+    } else if projected.outputs != unit.outputs {
         Some("outputs")
-    } else if input_derivations != unit.input_derivations {
+    } else if projected.input_derivations != unit.input_derivations {
         Some("input-derivations")
-    } else if input_sources != unit.input_sources {
+    } else if projected.input_sources != unit.input_sources {
         Some("input-sources")
     } else {
         None
@@ -860,11 +907,11 @@ pub(crate) fn validate_unit_aterm_projection(
         ));
     }
     let mut target_derivation = derivation;
-    target_derivation.builder = builder;
-    target_derivation.system = system;
-    target_derivation.arguments = arguments;
+    target_derivation.builder = projected.builder;
+    target_derivation.system = projected.system;
+    target_derivation.arguments = projected.arguments;
     target_derivation.environment =
-        environment.into_iter().map(|(key, value)| (key, value.into_bytes().into())).collect();
+        projected.environment.into_iter().map(|(key, value)| (key, value.into_bytes().into())).collect();
     Ok(target_derivation)
 }
 
@@ -1177,7 +1224,7 @@ fn validate_plan_claim_boundary(plan: &ForeignExecutablePlan) -> Result<(), Impo
         "not-reproducibility",
         "not-realization",
     ];
-    let cache_only_claim_missing = plan.realization_route.as_deref() == Some(CACHE_ONLY_PRESERVE_ROUTE)
+    let is_cache_only_claim_missing = plan.realization_route.as_deref() == Some(CACHE_ONLY_PRESERVE_ROUTE)
         && [
             "not-local-rebuild",
             "not-builder-execution",
@@ -1185,18 +1232,18 @@ fn validate_plan_claim_boundary(plan: &ForeignExecutablePlan) -> Result<(), Impo
         ]
         .iter()
         .any(|claim| !plan.non_claims.iter().any(|actual| actual == claim));
-    let build_route = matches!(
+    let is_build_route = matches!(
         plan.realization_route.as_deref(),
         Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE | CACHE_INPUTS_BUILD_OR_REUSE_ROUTE)
     );
-    let cache_inputs_claim_missing =
-        build_route && !plan.non_claims.iter().any(|claim| claim == "not-input-cache-completeness");
-    let build_or_reuse_claim_missing = plan.realization_route.as_deref() == Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE)
+    let is_cache_inputs_claim_missing =
+        is_build_route && !plan.non_claims.iter().any(|claim| claim == "not-input-cache-completeness");
+    let is_build_or_reuse_claim_missing = plan.realization_route.as_deref() == Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE)
         && !plan.non_claims.iter().any(|claim| claim == REUSE_NON_CLAIM);
     if !plan.forbidden_process_invocations.is_empty()
-        || cache_only_claim_missing
-        || cache_inputs_claim_missing
-        || build_or_reuse_claim_missing
+        || is_cache_only_claim_missing
+        || is_cache_inputs_claim_missing
+        || is_build_or_reuse_claim_missing
         || required.iter().any(|claim| !plan.non_claims.iter().any(|actual| actual == claim))
     {
         return Err(plan_diagnostic(
@@ -1441,15 +1488,15 @@ mod tests {
         policy.target_prefix = NIX_STORE_PREFIX.to_string();
         policy.output_path_recompute_mode = PRESERVE_CACHE_PATHS_MODE.to_string();
         let profile = crunch_build::foreign_profile_for_producer("nix");
-        let (plan, _) = compile_foreign_executable_plan_with_profile_and_route(
-            &graph,
-            &index,
-            &policy,
-            "two-node",
-            "x86_64-linux",
-            &profile,
-            Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE),
-        )
+        let (plan, _) = compile_foreign_executable_plan_with_profile_and_route(&ForeignExecutablePlanCompileRequest {
+            graph: &graph,
+            package_index: &index,
+            policy: &policy,
+            package: "two-node",
+            system: "x86_64-linux",
+            execution_profile: &profile,
+            requested_route: Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE),
+        })
         .expect("cache-inputs plan must compile");
         assert_eq!(plan.realization_route.as_deref(), Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE));
         assert!(plan.non_claims.iter().any(|claim| claim == "not-input-cache-completeness"));
@@ -1461,27 +1508,27 @@ mod tests {
                 .expect("policy fixture");
         recompute.trusted_cache_scopes.insert("trusted-binary-cache".to_string());
         assert_class(
-            compile_foreign_executable_plan_with_profile_and_route(
-                &graph,
-                &index,
-                &recompute,
-                "two-node",
-                "x86_64-linux",
-                &profile,
-                Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE),
-            ),
+            compile_foreign_executable_plan_with_profile_and_route(&ForeignExecutablePlanCompileRequest {
+                graph: &graph,
+                package_index: &index,
+                policy: &recompute,
+                package: "two-node",
+                system: "x86_64-linux",
+                execution_profile: &profile,
+                requested_route: Some(CACHE_INPUTS_BUILD_ROOTS_ROUTE),
+            }),
             "foreign-plan-cache-inputs-requires-preserve",
         );
         assert_class(
-            compile_foreign_executable_plan_with_profile_and_route(
-                &graph,
-                &index,
-                &policy,
-                "two-node",
-                "x86_64-linux",
-                &profile,
-                Some(CACHE_ONLY_PRESERVE_ROUTE),
-            ),
+            compile_foreign_executable_plan_with_profile_and_route(&ForeignExecutablePlanCompileRequest {
+                graph: &graph,
+                package_index: &index,
+                policy: &policy,
+                package: "two-node",
+                system: "x86_64-linux",
+                execution_profile: &profile,
+                requested_route: Some(CACHE_ONLY_PRESERVE_ROUTE),
+            }),
             "foreign-plan-route-unsupported",
         );
 
@@ -1516,15 +1563,15 @@ mod tests {
         policy.target_prefix = NIX_STORE_PREFIX.to_string();
         policy.output_path_recompute_mode = PRESERVE_CACHE_PATHS_MODE.to_string();
         let profile = crunch_build::foreign_profile_for_producer("nix");
-        let (plan, _) = compile_foreign_executable_plan_with_profile_and_route(
-            &graph,
-            &index,
-            &policy,
-            "two-node",
-            "x86_64-linux",
-            &profile,
-            Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE),
-        )
+        let (plan, _) = compile_foreign_executable_plan_with_profile_and_route(&ForeignExecutablePlanCompileRequest {
+            graph: &graph,
+            package_index: &index,
+            policy: &policy,
+            package: "two-node",
+            system: "x86_64-linux",
+            execution_profile: &profile,
+            requested_route: Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE),
+        })
         .expect("build-or-reuse plan must compile");
         assert_eq!(plan.realization_route.as_deref(), Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE));
         assert!(plan.non_claims.iter().any(|claim| claim == REUSE_NON_CLAIM));
@@ -1539,15 +1586,15 @@ mod tests {
         let mut recompute = policy.clone();
         recompute.output_path_recompute_mode = "recompute-blake3-v1".to_string();
         assert_class(
-            compile_foreign_executable_plan_with_profile_and_route(
-                &graph,
-                &index,
-                &recompute,
-                "two-node",
-                "x86_64-linux",
-                &profile,
-                Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE),
-            ),
+            compile_foreign_executable_plan_with_profile_and_route(&ForeignExecutablePlanCompileRequest {
+                graph: &graph,
+                package_index: &index,
+                policy: &recompute,
+                package: "two-node",
+                system: "x86_64-linux",
+                execution_profile: &profile,
+                requested_route: Some(CACHE_INPUTS_BUILD_OR_REUSE_ROUTE),
+            }),
             "foreign-plan-cache-inputs-requires-preserve",
         );
 

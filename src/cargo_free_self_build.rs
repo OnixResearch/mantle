@@ -1307,7 +1307,7 @@ pub(crate) fn cmd_cargo_free_self_build(options: CargoFreeSelfBuildOptions<'_>) 
     use mantle_application_contract::rust_operations::RustEvidence;
     use mantle_application_contract::rust_operations::RustOperation;
     let gate = crate::rust_plan_execution::RustOperationGate::plan(RustOperation::CargoFreeBuild)?;
-    let json = options.json;
+    let is_json = options.json;
     let result = mantle_application_contract::rust_operations::RustOperationPort::execute(|| {
         execute_cargo_free_self_build(options)
     });
@@ -1320,7 +1320,7 @@ pub(crate) fn cmd_cargo_free_self_build(options: CargoFreeSelfBuildOptions<'_>) 
     });
     let summary = result?;
     let classification = crate::rust_plan_execution::reportable_execution(classification, &summary.status)?;
-    print_summary(&summary, json)?;
+    print_summary(&summary, is_json)?;
     if let Some(blocker) = summary.blocker {
         return Err(RunError::Build(format!("Cargo-free self-build blocked: {blocker}")));
     }
@@ -1379,7 +1379,7 @@ pub(crate) fn cmd_cargo_free_fixed_point_self_build(options: CargoFreeSelfBuildO
     use mantle_application_contract::rust_operations::RustEvidence;
     use mantle_application_contract::rust_operations::RustOperation;
     let gate = crate::rust_plan_execution::RustOperationGate::plan(RustOperation::CargoFreeFixedPoint)?;
-    let json = options.json;
+    let is_json = options.json;
     let result = mantle_application_contract::rust_operations::RustOperationPort::execute(|| {
         execute_cargo_free_fixed_point(options)
     });
@@ -1396,7 +1396,7 @@ pub(crate) fn cmd_cargo_free_fixed_point_self_build(options: CargoFreeSelfBuildO
     });
     let summary = result?;
     let classification = crate::rust_plan_execution::reportable_execution(classification, &summary.status)?;
-    print_fixed_point_summary(&summary, json, &summary.bundle_dir)?;
+    print_fixed_point_summary(&summary, is_json, &summary.bundle_dir)?;
     if summary.status != SUCCESS_STATUS {
         return Err(RunError::Build(fixed_point_error_message(&summary)));
     }

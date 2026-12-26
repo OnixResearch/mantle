@@ -218,14 +218,43 @@ fn run_build_plan(config: &BuildPlanConfig<'_>) -> Result<BuildPlanReport, RunEr
         let rt = tokio::runtime::Runtime::new().map_err(|e| RunError::Internal(format!("tokio runtime: {e}")))?;
         rt.block_on(build_plan_report(config))
     })();
-    let succeeded = matches!(&result, Ok(report) if !report.has_preflight_errors());
+    let is_succeeded = matches!(&result, Ok(report) if !report.has_preflight_errors());
     crate::build_observation::classify(
         &effects,
         "build-plan-dispositions",
         mantle_application_contract::EffectKind::StoreAccess,
-        succeeded,
+        is_succeeded,
     )?;
     result
+}
+
+fn attach_remote_placement(
+    config: &BuildPlanConfig<'_>,
+    root: PlannedRoot,
+    action: &mut BuildPlanEntry,
+) -> Result<(), RunError> {
+    let Some(selection) = config.remote_placement else {
+        return Ok(());
+    };
+    let input = crate::remote_build::RemoteClientDerivationInput {
+        label: root.label,
+        drv_path: root.drv_path,
+        crunch_derivation: root
+            .crunch_derivation
+            .ok_or_else(|| RunError::Internal("quantified plan omitted its converted source derivation".into()))?,
+        nix_derivation: root.derivation,
+    };
+    let mut request = crate::remote_build::concrete_remote_derivation_request(&input, &selection.options)
+        .map_err(RunError::Internal)?;
+    request.resource_requirements = selection.resource_requirements.clone();
+    let placement = crate::remote_build::demand::plan_production_placement(config.state_dir, &request, selection)
+        .map_err(RunError::Internal)?;
+    if let Some(reason) = &placement.blocker_reason {
+        action.action = PlanAction::PreflightError;
+        action.detail = Some(format!("remote coordinator dispatch failed: {reason}"));
+    }
+    action.remote_placement = Some(placement);
+    Ok(())
 }
 
 async fn build_plan_report(config: &BuildPlanConfig<'_>) -> Result<BuildPlanReport, RunError> {
@@ -238,17 +267,7 @@ async fn build_plan_report(config: &BuildPlanConfig<'_>) -> Result<BuildPlanRepo
         state_dir: config.state_dir,
     })
     .map_err(|error| RunError::Internal(format!("build plan preflight: {}: {}", error.code, error.detail)))?;
-    let plan_store = PlanStore::open(
-        config.state_dir,
-        config.backend,
-        config.output_dir,
-        config.store_dir,
-        config.base_state_dirs,
-        config.substituter_urls,
-        config.source_admission,
-    )
-    .await?
-    .with_hermeticity_mode(config.hermeticity_mode);
+    let plan_store = PlanStore::open(config).await?.with_hermeticity_mode(config.hermeticity_mode);
     let trust = PlanTrust::load(
         config.signing_key_path,
         config.trusted_public_keys,
@@ -269,27 +288,7 @@ async fn build_plan_report(config: &BuildPlanConfig<'_>) -> Result<BuildPlanRepo
             root: &root,
         })
         .await?;
-        if let Some(selection) = config.remote_placement {
-            let input = crate::remote_build::RemoteClientDerivationInput {
-                label: root.label,
-                drv_path: root.drv_path,
-                crunch_derivation: root.crunch_derivation.ok_or_else(|| {
-                    RunError::Internal("quantified plan omitted its converted source derivation".into())
-                })?,
-                nix_derivation: root.derivation,
-            };
-            let mut request = crate::remote_build::concrete_remote_derivation_request(&input, &selection.options)
-                .map_err(RunError::Internal)?;
-            request.resource_requirements = selection.resource_requirements.clone();
-            let placement =
-                crate::remote_build::demand::plan_production_placement(config.state_dir, &request, selection)
-                    .map_err(RunError::Internal)?;
-            if let Some(reason) = &placement.blocker_reason {
-                action.action = PlanAction::PreflightError;
-                action.detail = Some(format!("remote coordinator dispatch failed: {reason}"));
-            }
-            action.remote_placement = Some(placement);
-        }
+        attach_remote_placement(config, root, &mut action)?;
         entries.push(action);
     }
     entries.sort_by(|left, right| left.label.cmp(&right.label).then(left.drv_key.cmp(&right.drv_key)));
@@ -632,16 +631,8 @@ struct PlanStore {
 }
 
 impl PlanStore {
-    async fn open(
-        state_dir: &Path,
-        backend: crunch_store::StoreBackend,
-        output_dir: &Path,
-        store_dir: &str,
-        base_state_dirs: &[PathBuf],
-        substituter_urls: &[String],
-        source_admission: Option<&std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
-    ) -> Result<Self, RunError> {
-        let ephemeral_state = if state_dir_is_empty(state_dir)? {
+    async fn open(config: &BuildPlanConfig<'_>) -> Result<Self, RunError> {
+        let ephemeral_state = if state_dir_is_empty(config.state_dir)? {
             Some(
                 tempfile::Builder::new()
                     .prefix("mantle-build-plan-state-")
@@ -651,22 +642,22 @@ impl PlanStore {
         } else {
             None
         };
-        let planning_state_dir = ephemeral_state.as_ref().map_or(state_dir, tempfile::TempDir::path);
+        let planning_state_dir = ephemeral_state.as_ref().map_or(config.state_dir, tempfile::TempDir::path);
         let store = crunch_store::StoreHandle::open(crunch_store::StoreConfig {
-            backend,
+            backend: config.backend,
             state_dir: planning_state_dir.to_path_buf(),
-            output_dir: output_dir.to_path_buf(),
-            remote_cache_urls: substituter_urls.to_vec(),
+            output_dir: config.output_dir.to_path_buf(),
+            remote_cache_urls: config.substituter_urls.to_vec(),
             fallback_mode: crunch_store::StoreFallbackMode::Practical,
-            store_dir: store_dir.to_string(),
-            base_state_dirs: base_state_dirs.to_vec(),
-            source_admission: source_admission.cloned(),
+            store_dir: config.store_dir.to_string(),
+            base_state_dirs: config.base_state_dirs.to_vec(),
+            source_admission: config.source_admission.cloned(),
         })
         .await
         .map_err(|error| RunError::Internal(format!("opening composed planning store: {error}")))?;
         let parts = store.into_pipeline_store_parts();
         Ok(Self {
-            store_dir: store_dir.to_string(),
+            store_dir: config.store_dir.to_string(),
             hermeticity_mode: HermeticityMode::Practical,
             output_lookup: parts.output_lookup,
             build_service_store: parts.build_service_store,
@@ -689,8 +680,12 @@ impl PlanStore {
             .output_lookup
             .overlay_report()
             .map_err(|error| RunError::Internal(format!("reading route overlay evidence: {error}")))?;
+        let path_bound = root.derivation.input_sources.len().saturating_add(root.derivation.outputs.len());
         let mut paths = BTreeMap::new();
         for input_source in &root.derivation.input_sources {
+            if paths.len() >= path_bound {
+                break;
+            }
             paths.insert(input_source.to_string(), input_source.clone());
         }
         let drv_abs = root.drv_path.to_absolute_path_with_prefix(&self.store_dir);
@@ -703,12 +698,13 @@ impl PlanStore {
                 output,
                 mapped_ca_path: ca_mapping.as_deref(),
                 store_dir: &self.store_dir,
-            })? {
+            })? && paths.len() < path_bound
+            {
                 paths.insert(output_path.to_string(), output_path);
             }
         }
 
-        let mut evidence = Vec::new();
+        let mut evidence = Vec::with_capacity(paths.len());
         for (store_path, path) in paths {
             let Some(layered) = self
                 .output_lookup

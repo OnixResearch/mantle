@@ -226,8 +226,11 @@ impl PublicationShellAdapter for ProductionPublicationShell {
     fn after_phase(
         &mut self,
         _phase: PublicationShellPhase,
-        _context: &PublicationShellContext<'_>,
+        context: &PublicationShellContext<'_>,
     ) -> Result<(), RunError> {
+        debug_assert!(!context.stage_path.as_os_str().is_empty());
+        debug_assert!(!context.final_path.as_os_str().is_empty());
+        debug_assert!(!context.plan_identity_blake3.is_empty());
         Ok(())
     }
 }
@@ -1136,7 +1139,10 @@ fn verify_cairn_handoff_bundle_bytes(
     let measured = crate::cairn_release_handoff::remeasure_cairn_handoff_from_bundle(bundle_dir, receipt)?;
     let projection = release_evidence_cairn_bundle_binding(manifest).map_err(core_error_to_run_error)?;
     manifest = projection.manifest;
-    let receipt = manifest.cairn_handoff_validation.take().expect("handoff receipt retained by binding projection");
+    let receipt = manifest
+        .cairn_handoff_validation
+        .take()
+        .ok_or_else(|| RunError::Internal("handoff receipt missing after binding projection".to_string()))?;
     let receipt =
         validate_cairn_release_evidence_validation_receipt(crunch_release_core::CairnReceiptValidationRequest {
             receipt,
@@ -1845,6 +1851,7 @@ fn hash_directory(path: &Path) -> Result<(u64, String), RunError> {
     crate::release_tree_copy::hash_directory_tree(path)
 }
 
+#[cfg(test)]
 fn write_manifest_file(bundle_dir: &Path, manifest: &ReleaseEvidenceManifest) -> Result<(), RunError> {
     let manifest_bytes = canonical_release_evidence_manifest(manifest.clone()).map_err(core_error_to_run_error)?;
     let manifest_path = bundle_dir.join("manifest.json");
@@ -2094,7 +2101,9 @@ fn read_source_review_file(root: &ReleaseCapabilityRoot, path: &ValidatedRelease
     if !metadata.is_file() || metadata.len() > bound as u64 {
         return Err(RunError::Internal("source-review artifact is not a bounded regular file".to_string()));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| RunError::Internal("source-review artifact size overflows usize".to_string()))?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(bound as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| RunError::Internal(format!("reading source-review artifact: {error}")))?;

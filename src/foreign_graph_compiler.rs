@@ -114,13 +114,17 @@ impl ExactPathIndex {
     }
 }
 
+fn default_expected_content_blake3() -> Option<String> {
+    None
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct CompiledSourceRequirement {
     pub(crate) payload_id: String,
     pub(crate) foreign_path: String,
     pub(crate) target_path: String,
     pub(crate) descriptor_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_expected_content_blake3", skip_serializing_if = "Option::is_none")]
     pub(crate) expected_content_blake3: Option<String>,
 }
 
@@ -157,6 +161,7 @@ pub(crate) struct CompiledForeignUnit {
     pub(crate) foreign_derivation: String,
     pub(crate) target_derivation: String,
     pub(crate) hdm: [u8; 32],
+    #[cfg(test)]
     pub(crate) aterm_digest: String,
     pub(crate) derivation: Derivation,
     pub(crate) execution_profile_id: String,
@@ -212,12 +217,20 @@ pub(crate) fn compile_foreign_graph_with_profile(
     )
 }
 
-pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
+struct ForeignGraphCompileState {
+    path_maps: ExactForeignPathMaps,
+    exact_index: ExactPathIndex,
+    identities: BTreeMap<String, CompiledIdentity>,
+    known_hdms: BTreeMap<String, [u8; 32]>,
+    units: Vec<CompiledForeignUnit>,
+}
+
+fn validate_foreign_compile_inputs(
     graph: &ForeignDerivationGraph,
     target_store_prefix: &str,
     execution_profile: &ExecutionProfile,
     output_path_mode: &str,
-) -> Result<CompiledForeignGraph, ImportDiagnostic> {
+) -> Result<bool, ImportDiagnostic> {
     validate_graph(graph)?;
     validate_execution_profile(execution_profile).map_err(|error| {
         compiler_diagnostic(
@@ -227,15 +240,15 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
         )
     })?;
     validate_target_store_prefix(target_store_prefix)?;
-    let preserve_cache_paths = output_path_mode == PRESERVE_CACHE_PATHS_MODE;
-    if output_path_mode != RECOMPUTE_BLAKE3_MODE && !preserve_cache_paths {
+    let is_preserve_cache_paths = output_path_mode == PRESERVE_CACHE_PATHS_MODE;
+    if output_path_mode != RECOMPUTE_BLAKE3_MODE && !is_preserve_cache_paths {
         return Err(compiler_diagnostic(
             "foreign-compiler-output-mode-unsupported",
             None,
             "foreign compiler output path mode is unsupported",
         ));
     }
-    if preserve_cache_paths
+    if is_preserve_cache_paths
         && (graph.source_store_prefixes.len() != 1 || graph.source_store_prefixes[0] != target_store_prefix)
     {
         return Err(compiler_diagnostic(
@@ -244,6 +257,67 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
             "preserved cache paths require one source prefix equal to the target prefix",
         ));
     }
+    Ok(is_preserve_cache_paths)
+}
+
+fn record_compiled_unit(
+    state: &mut ForeignGraphCompileState,
+    node: &ForeignDerivationNode,
+    mut unit: CompiledForeignUnit,
+    target_store_prefix: &str,
+    max_units: usize,
+) -> Result<(), ImportDiagnostic> {
+    let output_paths = exact_output_paths(&unit.derivation, target_store_prefix, &node.node_id)?;
+    insert_exact_path(
+        &mut state.path_maps.derivations,
+        &node.original_derivation,
+        &unit.target_derivation,
+        "derivation",
+        Some(&node.node_id),
+    )?;
+    state.exact_index.extend(&node.original_derivation, &unit.target_derivation, Some(&node.node_id))?;
+    for (output_name, foreign_output) in &node.outputs {
+        let target_output = output_paths.get(output_name).ok_or_else(|| {
+            compiler_diagnostic(
+                "foreign-compiler-output-name-drift",
+                Some(&node.node_id),
+                "resolved derivation omitted a declared output",
+            )
+        })?;
+        insert_exact_path(
+            &mut state.path_maps.outputs,
+            &foreign_output.path,
+            target_output,
+            "output",
+            Some(&node.node_id),
+        )?;
+        state.exact_index.extend(&foreign_output.path, target_output, Some(&node.node_id))?;
+    }
+    if state.known_hdms.len() >= max_units || state.identities.len() >= max_units {
+        return Err(compiler_diagnostic(
+            "foreign-compiler-node-limit-exceeded",
+            Some(&node.node_id),
+            "compiled unit table exceeded dependency order bound",
+        ));
+    }
+    state.known_hdms.insert(unit.target_derivation.clone(), unit.hdm);
+    state.identities.insert(node.node_id.clone(), CompiledIdentity {
+        target_derivation: unit.target_derivation.clone(),
+        outputs: output_paths,
+    });
+    unit.declared_references = node.declared_references.clone();
+    state.units.push(unit);
+    Ok(())
+}
+
+pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
+    graph: &ForeignDerivationGraph,
+    target_store_prefix: &str,
+    execution_profile: &ExecutionProfile,
+    output_path_mode: &str,
+) -> Result<CompiledForeignGraph, ImportDiagnostic> {
+    let is_preserve_cache_paths =
+        validate_foreign_compile_inputs(graph, target_store_prefix, execution_profile, output_path_mode)?;
     let dependency_order = foreign_dependency_order(graph)?;
     let nodes = graph.nodes.iter().map(|node| (node.node_id.as_str(), node)).collect::<BTreeMap<_, _>>();
     let payloads = graph
@@ -251,12 +325,16 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
         .iter()
         .map(|payload| (payload.payload_id.as_str(), payload))
         .collect::<BTreeMap<_, _>>();
-    let (mut path_maps, mut source_requirements) =
-        compile_source_requirements(graph, target_store_prefix, preserve_cache_paths)?;
-    let mut exact_index = ExactPathIndex::from_path_maps(&path_maps, None)?;
-    let mut identities = BTreeMap::new();
-    let mut known_hdms = BTreeMap::new();
-    let mut units = Vec::with_capacity(dependency_order.len());
+    let (path_maps, mut source_requirements) =
+        compile_source_requirements(graph, target_store_prefix, is_preserve_cache_paths)?;
+    let exact_index = ExactPathIndex::from_path_maps(&path_maps, None)?;
+    let mut state = ForeignGraphCompileState {
+        path_maps,
+        exact_index,
+        identities: BTreeMap::new(),
+        known_hdms: BTreeMap::new(),
+        units: Vec::with_capacity(dependency_order.len()),
+    };
 
     for node_id in &dependency_order {
         let node = nodes.get(node_id.as_str()).copied().ok_or_else(|| {
@@ -266,57 +344,25 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
                 "dependency order references an absent node",
             )
         })?;
-        let mut unit = compile_node(CompileNodeContext {
+        let unit = compile_node(CompileNodeContext {
             node,
             graph,
             target_store_prefix,
             execution_profile,
             payloads: &payloads,
-            identities: &identities,
-            known_hdms: &known_hdms,
-            path_maps: &path_maps,
-            exact_index: &exact_index,
-            preserve_cache_paths,
+            identities: &state.identities,
+            known_hdms: &state.known_hdms,
+            path_maps: &state.path_maps,
+            exact_index: &state.exact_index,
+            preserve_cache_paths: is_preserve_cache_paths,
         })?;
-        let output_paths = exact_output_paths(&unit.derivation, target_store_prefix, &node.node_id)?;
-        insert_exact_path(
-            &mut path_maps.derivations,
-            &node.original_derivation,
-            &unit.target_derivation,
-            "derivation",
-            Some(&node.node_id),
-        )?;
-        exact_index.extend(&node.original_derivation, &unit.target_derivation, Some(&node.node_id))?;
-        for (output_name, foreign_output) in &node.outputs {
-            let target_output = output_paths.get(output_name).ok_or_else(|| {
-                compiler_diagnostic(
-                    "foreign-compiler-output-name-drift",
-                    Some(&node.node_id),
-                    "resolved derivation omitted a declared output",
-                )
-            })?;
-            insert_exact_path(
-                &mut path_maps.outputs,
-                &foreign_output.path,
-                target_output,
-                "output",
-                Some(&node.node_id),
-            )?;
-            exact_index.extend(&foreign_output.path, target_output, Some(&node.node_id))?;
-        }
-        known_hdms.insert(unit.target_derivation.clone(), unit.hdm);
-        identities.insert(node.node_id.clone(), CompiledIdentity {
-            target_derivation: unit.target_derivation.clone(),
-            outputs: output_paths,
-        });
-        unit.declared_references = node.declared_references.clone();
-        units.push(unit);
+        record_compiled_unit(&mut state, node, unit, target_store_prefix, dependency_order.len())?;
     }
-    compile_fixed_output_seed_requirements(graph, &mut path_maps, &mut source_requirements)?;
-    let exact_index = ExactPathIndex::from_path_maps(&path_maps, None)?;
-    validate_compiled_coverage(&dependency_order, &units)?;
+    compile_fixed_output_seed_requirements(graph, &mut state.path_maps, &mut source_requirements)?;
+    let exact_index = ExactPathIndex::from_path_maps(&state.path_maps, None)?;
+    validate_compiled_coverage(&dependency_order, &state.units)?;
 
-    for unit in &mut units {
+    for unit in &mut state.units {
         unit.declared_references = rewrite_values(
             &unit.declared_references,
             &exact_index,
@@ -326,7 +372,25 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
         )?;
         validate_compiled_unit_references(unit, &graph.source_store_prefixes, &exact_index)?;
     }
-    let roots = graph
+    let roots = collect_compiled_roots(graph, &state.identities)?;
+    debug_assert_eq!(dependency_order.len(), state.units.len());
+    debug_assert_eq!(state.identities.len(), state.units.len());
+    debug_assert!(state.known_hdms.len() >= state.units.len());
+    Ok(CompiledForeignGraph {
+        target_store_prefix: target_store_prefix.to_string(),
+        dependency_order,
+        roots,
+        path_maps: state.path_maps,
+        source_requirements,
+        units: state.units,
+    })
+}
+
+fn collect_compiled_roots(
+    graph: &ForeignDerivationGraph,
+    identities: &BTreeMap<String, CompiledIdentity>,
+) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    graph
         .root_derivation_ids
         .iter()
         .map(|root| {
@@ -341,19 +405,7 @@ pub(crate) fn compile_foreign_graph_with_profile_and_output_mode(
                     )
                 })
         })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-
-    debug_assert_eq!(dependency_order.len(), units.len());
-    debug_assert_eq!(identities.len(), units.len());
-    debug_assert!(known_hdms.len() >= units.len());
-    Ok(CompiledForeignGraph {
-        target_store_prefix: target_store_prefix.to_string(),
-        dependency_order,
-        roots,
-        path_maps,
-        source_requirements,
-        units,
-    })
+        .collect()
 }
 
 pub(crate) fn foreign_dependency_order(graph: &ForeignDerivationGraph) -> Result<Vec<String>, ImportDiagnostic> {
@@ -381,8 +433,8 @@ pub(crate) fn foreign_dependency_order(graph: &ForeignDerivationGraph) -> Result
         .collect::<BTreeSet<_>>();
     let mut order = Vec::with_capacity(reachable.len());
     while let Some(node_id) = ready.iter().next().cloned() {
-        let removed = ready.remove(&node_id);
-        assert!(removed, "ready node must be removable");
+        let is_removed = ready.remove(&node_id);
+        assert!(is_removed, "ready node must be removable");
         order.push(node_id.clone());
         if let Some(node_dependents) = dependents.get(&node_id) {
             for dependent in node_dependents {
@@ -625,46 +677,33 @@ struct CompileNodeContext<'a> {
 }
 
 fn compile_node(ctx: CompileNodeContext<'_>) -> Result<CompiledForeignUnit, ImportDiagnostic> {
-    let CompileNodeContext {
-        node,
-        graph,
-        target_store_prefix,
-        execution_profile,
-        payloads,
-        identities,
-        known_hdms,
-        path_maps,
-        exact_index,
-        preserve_cache_paths,
-    } = ctx;
-    validate_node_compile_surface(node)?;
-    let builtin = lower_foreign_builtin(node, payloads)?;
+    validate_node_compile_surface(ctx.node)?;
+    let builtin = lower_foreign_builtin(ctx.node, ctx.payloads)?;
     let builder = rewrite_store_objects(
         &builtin.builder,
-        exact_index,
-        &graph.source_store_prefixes,
-        target_store_prefix,
-        Some(&node.node_id),
+        ctx.exact_index,
+        &ctx.graph.source_store_prefixes,
+        ctx.target_store_prefix,
+        Some(&ctx.node.node_id),
     )?;
     let arguments = rewrite_values(
         &builtin.arguments,
-        exact_index,
-        &graph.source_store_prefixes,
-        target_store_prefix,
-        Some(&node.node_id),
+        ctx.exact_index,
+        &ctx.graph.source_store_prefixes,
+        ctx.target_store_prefix,
+        Some(&ctx.node.node_id),
     )?;
     let system = rewrite_store_objects(
         &builtin.system,
-        exact_index,
-        &graph.source_store_prefixes,
-        target_store_prefix,
-        Some(&node.node_id),
+        ctx.exact_index,
+        &ctx.graph.source_store_prefixes,
+        ctx.target_store_prefix,
+        Some(&ctx.node.node_id),
     )?;
-    let outputs = compile_outputs(node)?;
-    let input_derivations = compile_input_derivations(node, identities, target_store_prefix)?;
-    let input_sources = compile_input_sources(node, payloads, path_maps, target_store_prefix)?;
-    let environment =
-        compile_environment(node, graph, target_store_prefix, exact_index, &builder, &system, &builtin.environment)?;
+    let outputs = compile_outputs(ctx.node)?;
+    let input_derivations = compile_input_derivations(ctx.node, ctx.identities, ctx.target_store_prefix)?;
+    let input_sources = compile_input_sources(ctx.node, ctx.payloads, ctx.path_maps, ctx.target_store_prefix)?;
+    let environment = compile_environment(&ctx, &builder, &system, &builtin.environment)?;
     let mut derivation = Derivation {
         arguments,
         builder,
@@ -675,13 +714,22 @@ fn compile_node(ctx: CompileNodeContext<'_>) -> Result<CompiledForeignUnit, Impo
         system,
     };
     let execution_profile_digest_blake3 =
-        bind_execution_profile(&mut derivation, execution_profile).map_err(|error| {
-            compiler_diagnostic(
-                "foreign-compiler-execution-profile-binding-invalid",
-                Some(&node.node_id),
-                &format!("execution profile binding failed: {error}"),
-            )
-        })?;
+        bind_node_execution_profile(&mut derivation, ctx.node, ctx.execution_profile)?;
+    register_compiled_node(&ctx, derivation, execution_profile_digest_blake3, builtin.fact)
+}
+
+fn bind_node_execution_profile(
+    derivation: &mut Derivation,
+    node: &ForeignDerivationNode,
+    execution_profile: &ExecutionProfile,
+) -> Result<String, ImportDiagnostic> {
+    let execution_profile_digest_blake3 = bind_execution_profile(derivation, execution_profile).map_err(|error| {
+        compiler_diagnostic(
+            "foreign-compiler-execution-profile-binding-invalid",
+            Some(&node.node_id),
+            &format!("execution profile binding failed: {error}"),
+        )
+    })?;
     let expected_profile_digest = execution_profile_digest(execution_profile).map_err(|error| {
         compiler_diagnostic(
             "foreign-compiler-execution-profile-invalid",
@@ -697,11 +745,20 @@ fn compile_node(ctx: CompileNodeContext<'_>) -> Result<CompiledForeignUnit, Impo
             .map(|value| String::from_utf8_lossy(value).into_owned()),
         Some(execution_profile_digest_blake3.clone())
     );
+    Ok(execution_profile_digest_blake3)
+}
+
+fn register_compiled_node(
+    ctx: &CompileNodeContext<'_>,
+    derivation: Derivation,
+    execution_profile_digest_blake3: String,
+    builtin_fact: CompiledForeignBuiltin,
+) -> Result<CompiledForeignUnit, ImportDiagnostic> {
     let registration = crunch_glue::resolve_derivation_registration(ResolvedDerivationRequest {
-        name: &node.name,
+        name: &ctx.node.name,
         derivation,
-        input_hdms: known_hdms,
-        store_dir: target_store_prefix,
+        input_hdms: ctx.known_hdms,
+        store_dir: ctx.target_store_prefix,
         addressing_mode: FOREIGN_INPUT_ADDRESSING_MODE,
         dynamic_plan_outputs: Vec::new(),
         provenance_claims: None,
@@ -709,39 +766,40 @@ fn compile_node(ctx: CompileNodeContext<'_>) -> Result<CompiledForeignUnit, Impo
     .map_err(|error| {
         compiler_diagnostic(
             "foreign-compiler-registration-failed",
-            Some(&node.node_id),
+            Some(&ctx.node.node_id),
             &format!("resolved registration failed: {error}"),
         )
     })?;
     let mut resolved_derivation = registration.derivation;
-    if preserve_cache_paths {
-        bind_preserved_output_paths(&mut resolved_derivation, node, target_store_prefix)?;
+    if ctx.preserve_cache_paths {
+        bind_preserved_output_paths(&mut resolved_derivation, ctx.node, ctx.target_store_prefix)?;
     }
     let resolved_hdm = registration.hdm;
     let target_drv_path = resolved_derivation
-        .calculate_derivation_path_with_store_dir(&node.name, target_store_prefix)
+        .calculate_derivation_path_with_store_dir(&ctx.node.name, ctx.target_store_prefix)
         .map_err(|error| {
             compiler_diagnostic(
                 "foreign-compiler-registration-failed",
-                Some(&node.node_id),
+                Some(&ctx.node.node_id),
                 &format!("resolved derivation path failed: {error}"),
             )
         })?;
-    let target_derivation = target_drv_path.to_absolute_path_with_prefix(target_store_prefix);
-    let aterm_hash = blake3::hash(&resolved_derivation.to_aterm_bytes_with_store_dir(target_store_prefix));
+    let target_derivation = target_drv_path.to_absolute_path_with_prefix(ctx.target_store_prefix);
+    let aterm_hash = blake3::hash(&resolved_derivation.to_aterm_bytes_with_store_dir(ctx.target_store_prefix));
     let aterm_digest = HEXLOWER.encode(aterm_hash.as_bytes());
-    let digest_facts = compiled_digest_facts(node.fixed_output.as_ref(), &resolved_hdm, &aterm_digest)?;
+    let digest_facts = compiled_digest_facts(ctx.node.fixed_output.as_ref(), &resolved_hdm, &aterm_digest)?;
     debug_assert!(resolved_derivation.outputs.values().all(|output| output.path.is_some()));
     Ok(CompiledForeignUnit {
-        node_id: node.node_id.clone(),
-        foreign_derivation: node.original_derivation.clone(),
+        node_id: ctx.node.node_id.clone(),
+        foreign_derivation: ctx.node.original_derivation.clone(),
         target_derivation,
         hdm: resolved_hdm,
+        #[cfg(test)]
         aterm_digest,
         derivation: resolved_derivation,
-        execution_profile_id: execution_profile.profile_id.clone(),
+        execution_profile_id: ctx.execution_profile.profile_id.clone(),
         execution_profile_digest_blake3,
-        builtin: builtin.fact,
+        builtin: builtin_fact,
         digest_facts,
         declared_references: Vec::new(),
     })
@@ -832,8 +890,8 @@ fn lower_download_builtin(
 ) -> Result<BuiltinLowering, ImportDiagnostic> {
     let fixed_output = required_sha256_fixed_output(node)?;
     let mode = required_fetch_mode(node, fixed_output)?;
-    let executable = required_boolean_environment(node, "executable")?;
-    lower_download_facts(node, payloads, fixed_output, mode, executable)
+    let is_executable = required_boolean_environment(node, "executable")?;
+    lower_download_facts(node, payloads, fixed_output, mode, is_executable)
 }
 
 fn lower_download_facts(
@@ -1077,14 +1135,14 @@ fn compiled_digest_facts(
 
 pub(crate) fn validate_digest_facts(facts: &[CompiledDigestFact]) -> Result<(), ImportDiagnostic> {
     for fact in facts {
-        let valid = match fact.role.as_str() {
+        let is_valid = match fact.role.as_str() {
             FIXED_OUTPUT_CONTENT_ROLE => fact.domain == FOREIGN_DIGEST_DOMAIN && fact.algorithm != BLAKE3_ALGORITHM,
             TARGET_HDM_ROLE | TARGET_ATERM_ROLE => {
                 fact.domain == MANTLE_TARGET_DIGEST_DOMAIN && fact.algorithm == BLAKE3_ALGORITHM
             }
             _ => false,
         };
-        if !valid {
+        if !is_valid {
             return Err(compiler_diagnostic(
                 "foreign-compiler-digest-domain-mismatch",
                 None,
@@ -1288,19 +1346,47 @@ fn validate_unique_source_ref<'a>(
     Ok(())
 }
 
+fn insert_bounded_environment_entry(
+    environment: &mut BTreeMap<String, BString>,
+    key: String,
+    value: BString,
+    max_entries: usize,
+    node_id: &str,
+) -> Result<(), ImportDiagnostic> {
+    if !environment.contains_key(&key) && environment.len() >= max_entries {
+        return Err(compiler_diagnostic(
+            "foreign-compiler-environment-limit-exceeded",
+            Some(node_id),
+            "compiled derivation environment exceeded entry bound",
+        ));
+    }
+    environment.insert(key, value);
+    Ok(())
+}
+
 fn compile_environment(
-    node: &ForeignDerivationNode,
-    graph: &ForeignDerivationGraph,
-    target_store_prefix: &str,
-    exact_index: &ExactPathIndex,
+    ctx: &CompileNodeContext<'_>,
     builder: &str,
     system: &str,
     builtin_environment: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, BString>, ImportDiagnostic> {
+    let node = ctx.node;
+    let max_entries = node
+        .env
+        .len()
+        .saturating_add(builtin_environment.len())
+        .saturating_add(node.outputs.len())
+        .saturating_add(4);
     let mut environment = BTreeMap::new();
     for (key, value) in &node.env {
         if node.outputs.contains_key(key) {
-            environment.insert(key.clone(), BString::from(""));
+            insert_bounded_environment_entry(
+                &mut environment,
+                key.clone(),
+                BString::from(""),
+                max_entries,
+                &node.node_id,
+            )?;
             continue;
         }
         if matches!(key.as_str(), "builder" | "name" | "outputs" | "system") {
@@ -1308,28 +1394,46 @@ fn compile_environment(
         }
         let rewritten = rewrite_environment_value(
             value,
-            exact_index,
-            &graph.source_store_prefixes,
-            target_store_prefix,
+            ctx.exact_index,
+            &ctx.graph.source_store_prefixes,
+            ctx.target_store_prefix,
             Some(&node.node_id),
         )?;
-        environment.insert(key.clone(), rewritten.into_bytes().into());
+        insert_bounded_environment_entry(
+            &mut environment,
+            key.clone(),
+            rewritten.into_bytes().into(),
+            max_entries,
+            &node.node_id,
+        )?;
     }
     for (key, value) in builtin_environment {
         let rewritten = rewrite_environment_value(
             value,
-            exact_index,
-            &graph.source_store_prefixes,
-            target_store_prefix,
+            ctx.exact_index,
+            &ctx.graph.source_store_prefixes,
+            ctx.target_store_prefix,
             Some(&node.node_id),
         )?;
-        environment.insert(key.clone(), rewritten.into_bytes().into());
+        insert_bounded_environment_entry(
+            &mut environment,
+            key.clone(),
+            rewritten.into_bytes().into(),
+            max_entries,
+            &node.node_id,
+        )?;
     }
     environment.insert("system".to_string(), system.as_bytes().into());
     environment.insert("builder".to_string(), builder.as_bytes().into());
     environment.insert("name".to_string(), node.name.as_bytes().into());
     for output_name in node.outputs.keys() {
-        environment.insert(output_name.clone(), BString::from(""));
+        insert_bounded_environment_entry(
+            &mut environment,
+            output_name.clone(),
+            BString::from(""),
+            max_entries,
+            &node.node_id,
+        )?;
     }
     environment.insert(
         "outputs".to_string(),
@@ -1411,6 +1515,11 @@ fn combined_path_map(
     path_maps: &ExactForeignPathMaps,
     node_id: Option<&str>,
 ) -> Result<BTreeMap<String, String>, ImportDiagnostic> {
+    let max_entries = path_maps
+        .derivations
+        .len()
+        .saturating_add(path_maps.outputs.len())
+        .saturating_add(path_maps.sources.len());
     let mut combined = BTreeMap::new();
     for map in [&path_maps.derivations, &path_maps.outputs, &path_maps.sources] {
         for (foreign_path, target_path) in map {
@@ -1424,6 +1533,13 @@ fn combined_path_map(
                 }
                 Some(_) => {}
                 None => {
+                    if combined.len() >= max_entries {
+                        return Err(compiler_diagnostic(
+                            "foreign-compiler-map-limit-exceeded",
+                            node_id,
+                            "combined foreign path map exceeded entry bound",
+                        ));
+                    }
                     combined.insert(foreign_path.clone(), target_path.clone());
                 }
             }
@@ -1700,10 +1816,6 @@ fn next_store_object<'a>(value: &str, cursor: usize, source_prefixes: &'a [Strin
         .min_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.len().cmp(&left.1.len())))
 }
 
-fn contains_foreign_store_object(value: &str, source_prefixes: &[String]) -> bool {
-    source_prefixes.iter().any(|prefix| value.contains(&format!("{prefix}/")))
-}
-
 fn contains_unmapped_source_store_object(
     value: &str,
     source_prefixes: &[String],
@@ -1793,7 +1905,11 @@ fn validate_compiled_unit_references(
     source_prefixes: &[String],
     exact_index: &ExactPathIndex,
 ) -> Result<(), ImportDiagnostic> {
-    let mut values = Vec::new();
+    let capacity = 3_usize
+        .saturating_add(unit.derivation.arguments.len())
+        .saturating_add(unit.declared_references.len())
+        .saturating_add(unit.derivation.environment.len());
+    let mut values = Vec::with_capacity(capacity);
     values.push(unit.target_derivation.as_str());
     values.push(unit.derivation.builder.as_str());
     values.push(unit.derivation.system.as_str());

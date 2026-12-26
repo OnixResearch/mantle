@@ -17,6 +17,7 @@ use std::process::Stdio;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 use std::time::Instant;
 
 use crunch_release_core::BUILD_EFFECT_POLICY_VERSION;
@@ -583,18 +584,31 @@ fn run_bounded_rebuild_child(
     let mut child = command.spawn().map_err(|err| {
         RunError::Internal(format!("running release reproducibility command {}: {err}", executable.display()))
     })?;
-    let stdout = child.stdout.take().expect("rebuild stdout was piped");
-    let stderr = child.stderr.take().expect("rebuild stderr was piped");
-    let captured = capture_rebuild_streams(&child, stdout, stderr, stream_limit, deadline, pipe_eof_grace);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RunError::Internal("release reproducibility stdout pipe missing".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RunError::Internal("release reproducibility stderr pipe missing".to_string()))?;
+    let captured = capture_rebuild_streams(&child, stdout, stderr, RebuildStreamBudget {
+        stream_limit,
+        deadline,
+        pipe_eof_grace,
+    });
     // The unreaped leader still owns this PGID. Kill it even after a clean
     // exit: a same-group descendant may have closed both pipes yet still be
     // mutating the output tree. bwrap's separate session needs its own proof.
     terminate_rebuild_process_group(&child)?;
-    let teardown_started = Instant::now();
+    let teardown_started = crate::host_environment::monotonic_now();
     loop {
         match rebuild_leader_exited_without_reaping(&child) {
             Ok(true) => break,
-            Ok(false) if teardown_started.elapsed() < REBUILD_TEARDOWN_GRACE => {
+            Ok(false)
+                if crate::host_environment::monotonic_now().saturating_duration_since(teardown_started)
+                    < REBUILD_TEARDOWN_GRACE =>
+            {
                 std::thread::sleep(Duration::from_millis(REBUILD_POLL_INTERVAL_MS as u64));
             }
             Ok(false) => {
@@ -620,25 +634,35 @@ fn run_bounded_rebuild_child(
 }
 
 #[cfg(target_os = "linux")]
+struct RebuildStreamBudget {
+    stream_limit: usize,
+    deadline: Duration,
+    pipe_eof_grace: Duration,
+}
+
+#[cfg(target_os = "linux")]
 fn capture_rebuild_streams(
     child: &Child,
     mut stdout: std::process::ChildStdout,
     mut stderr: std::process::ChildStderr,
-    stream_limit: usize,
-    deadline: Duration,
-    pipe_eof_grace: Duration,
+    budget: RebuildStreamBudget,
 ) -> Result<(RebuildStreamCapture, RebuildStreamCapture), RunError> {
+    let RebuildStreamBudget {
+        stream_limit,
+        deadline,
+        pipe_eof_grace,
+    } = budget;
     set_rebuild_pipe_nonblocking(stdout.as_raw_fd(), "stdout")?;
     set_rebuild_pipe_nonblocking(stderr.as_raw_fd(), "stderr")?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let mut stdout_capture = RebuildStreamCapture::new();
     let mut stderr_capture = RebuildStreamCapture::new();
-    let mut stdout_open = true;
-    let mut stderr_open = true;
+    let mut is_stdout_open = true;
+    let mut is_stderr_open = true;
     let mut exited_at = None;
     loop {
-        let now = Instant::now();
-        if now.duration_since(started) >= deadline {
+        let now = crate::host_environment::monotonic_now();
+        if now.saturating_duration_since(started) >= deadline {
             return Err(RunError::Internal(format!(
                 "release reproducibility command exceeded its {}-second deadline",
                 deadline.as_secs(),
@@ -647,10 +671,10 @@ fn capture_rebuild_streams(
         if exited_at.is_none() && rebuild_leader_exited_without_reaping(child)? {
             exited_at = Some(now);
         }
-        if !stdout_open && !stderr_open && exited_at.is_some() {
+        if !is_stdout_open && !is_stderr_open && exited_at.is_some() {
             return Ok((stdout_capture, stderr_capture));
         }
-        if exited_at.is_some_and(|exited| now.duration_since(exited) >= pipe_eof_grace) {
+        if exited_at.is_some_and(|exited| now.saturating_duration_since(exited) >= pipe_eof_grace) {
             return Err(RunError::Internal(format!(
                 "release reproducibility command pipes remained open after the {}-second leader-exit grace",
                 pipe_eof_grace.as_secs(),
@@ -658,12 +682,12 @@ fn capture_rebuild_streams(
         }
         let mut pipes = [
             libc::pollfd {
-                fd: if stdout_open { stdout.as_raw_fd() } else { -1 },
+                fd: if is_stdout_open { stdout.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
-                fd: if stderr_open { stderr.as_raw_fd() } else { -1 },
+                fd: if is_stderr_open { stderr.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -684,11 +708,11 @@ fn capture_rebuild_streams(
         if pipes.iter().any(|pipe| pipe.revents & libc::POLLERR != 0) {
             return Err(RunError::Internal("polling release rebuild pipes: pipe error".to_string()));
         }
-        if stdout_open && pipes[0].revents != 0 {
-            stdout_open = !drain_rebuild_stream(&mut stdout, &mut stdout_capture, "stdout", stream_limit)?;
+        if is_stdout_open && pipes[0].revents != 0 {
+            is_stdout_open = !drain_rebuild_stream(&mut stdout, &mut stdout_capture, "stdout", stream_limit)?;
         }
-        if stderr_open && pipes[1].revents != 0 {
-            stderr_open = !drain_rebuild_stream(&mut stderr, &mut stderr_capture, "stderr", stream_limit)?;
+        if is_stderr_open && pipes[1].revents != 0 {
+            is_stderr_open = !drain_rebuild_stream(&mut stderr, &mut stderr_capture, "stderr", stream_limit)?;
         }
     }
 }
@@ -1242,6 +1266,7 @@ fn configure_sandbox_umask(command: &mut ProcessCommand) {
 #[cfg(not(unix))]
 fn configure_sandbox_umask(_command: &mut ProcessCommand) {}
 
+#[cfg(test)]
 fn existing_absolute_rebuild_arg_paths(args: &[OsString]) -> Vec<PathBuf> {
     args.iter().map(PathBuf::from).filter(|path| path.is_absolute() && path.exists()).collect()
 }
@@ -1303,11 +1328,6 @@ fn bwrap_version(executor: &Path) -> Result<String, RunError> {
     } else {
         Ok(version)
     }
-}
-
-fn absolutize_existing_path(path: &Path, label: &str) -> Result<PathBuf, RunError> {
-    path.canonicalize()
-        .map_err(|err| RunError::Internal(format!("resolving {label} {}: {err}", path.display())))
 }
 
 fn absolutize_path(path: &Path) -> Result<PathBuf, RunError> {

@@ -6,13 +6,13 @@
 //!
 //! r[impl remote_builds.immutable_attempt_log_segments]
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use std::ffi::CString;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -76,6 +76,7 @@ const PRIVATE_TEMP_FILE_MODE: u32 = 0o600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImmutablePublicationBackend {
     Shared,
+    #[cfg(test)]
     Legacy,
 }
 
@@ -404,6 +405,7 @@ fn publish_immutable_file_with_backend(
 ) -> Result<(), String> {
     match backend {
         ImmutablePublicationBackend::Shared => publish_immutable_file_shared(path, bytes, bytes_max),
+        #[cfg(test)]
         ImmutablePublicationBackend::Legacy => {
             publish_immutable_file_with_hook(path, bytes, bytes_max, &mut no_publication_hook)
         }
@@ -563,6 +565,7 @@ fn cleanup_code(cleanup: CleanupDisposition) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn publish_immutable_file_with_hook(
     path: &Path,
     bytes: &[u8],
@@ -685,7 +688,7 @@ fn create_new_private_file(_path: &Path) -> std::io::Result<File> {
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt-log source contains NUL"))?;
@@ -694,7 +697,7 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     crate::linux_rename::rename_no_replace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, not(target_os = "linux")))]
 fn rename_no_replace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -834,10 +837,12 @@ fn canonical_json_bytes(value: &impl serde::Serialize, kind: &str) -> Result<Vec
     serde_json::to_vec(value).map_err(|error| format!("attempt-log-{kind}-serialize-failed: {error}"))
 }
 
+#[cfg(test)]
 pub(crate) fn remote_attempt_log_manifest_path(state_dir: &Path, scope: &RemoteAttemptLogScope) -> PathBuf {
     remote_attempt_log_paths(state_dir, scope).manifest
 }
 
+#[cfg(test)]
 pub(crate) fn remote_attempt_log_segment_path(
     state_dir: &Path,
     scope: &RemoteAttemptLogScope,
@@ -846,6 +851,7 @@ pub(crate) fn remote_attempt_log_segment_path(
     immutable_json_path(&remote_attempt_log_paths(state_dir, scope).segments, digest)
 }
 
+#[cfg(test)]
 pub(crate) fn remote_attempt_log_anchor_path(
     state_dir: &Path,
     scope: &RemoteAttemptLogScope,

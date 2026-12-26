@@ -80,10 +80,12 @@ fn extract_kind_and_locator(
     }
 }
 
+type GitFacts = (Option<crunch_source_core::GitObjectFormat>, Option<String>);
+
 fn extract_git_facts(
     kind: crunch_source_core::SourceKind,
     metadata: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<(Option<crunch_source_core::GitObjectFormat>, Option<String>)>, RunError> {
+) -> Result<Option<GitFacts>, RunError> {
     if kind == crunch_source_core::SourceKind::Git {
         let (Some(format), Some(revision)) = (metadata.get("git_object_format"), metadata.get("rev")) else {
             return Ok(None);

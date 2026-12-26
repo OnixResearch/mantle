@@ -56,14 +56,26 @@ pub(crate) struct ForeignRealizationReceipt {
     pub(crate) selected_root_paths: Vec<String>,
     pub(crate) execution_profiles: Vec<RealizedExecutionProfile>,
     pub(crate) cache_policy: RealizedCachePolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_string", skip_serializing_if = "Option::is_none")]
     pub(crate) cache_closure_policy_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "empty_cache_closure", skip_serializing_if = "Vec::is_empty")]
     pub(crate) cache_closure: Vec<ForeignCacheClosureFact>,
     pub(crate) sources: Vec<ForeignSourceStoreFact>,
     pub(crate) units: Vec<ForeignRealizedUnit>,
     pub(crate) failure: Option<ForeignRealizationFailure>,
     pub(crate) non_claims: Vec<String>,
+}
+
+fn absent_string() -> Option<String> {
+    None
+}
+
+fn absent_u32() -> Option<u32> {
+    None
+}
+
+fn empty_cache_closure() -> Vec<ForeignCacheClosureFact> {
+    Vec::new()
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -79,7 +91,7 @@ pub(crate) struct RealizedCachePolicy {
     pub(crate) substitution_enabled: bool,
     pub(crate) offline: bool,
     pub(crate) ordered_cache_urls: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_string", skip_serializing_if = "Option::is_none")]
     pub(crate) realization_route: Option<String>,
 }
 
@@ -133,9 +145,9 @@ pub(crate) struct ForeignRealizationReceiptV2 {
     pub(crate) selected_root_paths: Vec<String>,
     pub(crate) execution_profiles: Vec<RealizedExecutionProfile>,
     pub(crate) cache_policy: RealizedCachePolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_string", skip_serializing_if = "Option::is_none")]
     pub(crate) cache_closure_policy_blake3: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default = "empty_cache_closure", skip_serializing_if = "Vec::is_empty")]
     pub(crate) cache_closure: Vec<ForeignCacheClosureFact>,
     pub(crate) sources: Vec<ForeignSourceStoreFact>,
     pub(crate) units: Vec<ForeignRealizedUnit>,
@@ -177,7 +189,7 @@ pub(crate) struct ForeignRootBuilt {
     pub(crate) input_closure_blake3: String,
     /// `NIX_BUILD_CORES` the root was built with. Absent in receipts written before the
     /// field existed; serializing `None` keeps those receipts' digests unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "absent_u32", skip_serializing_if = "Option::is_none")]
     pub(crate) build_cores: Option<u32>,
 }
 
@@ -249,12 +261,12 @@ pub(crate) fn parse_foreign_realization_receipt_v2(bytes: &[u8]) -> Result<Forei
 /// Enforce that every root entry records exactly one of `built`/`reused`, matching its disposition.
 pub(crate) fn validate_receipt_v2_root_dispositions(receipt: &ForeignRealizationReceiptV2) -> Result<(), RunError> {
     for root in &receipt.roots {
-        let consistent = match root.disposition.as_str() {
+        let is_consistent = match root.disposition.as_str() {
             ROOT_DISPOSITION_BUILT => root.built.is_some() && root.reused.is_none(),
             ROOT_DISPOSITION_REUSED => root.built.is_none() && root.reused.is_some(),
             _ => false,
         };
-        if !consistent {
+        if !is_consistent {
             return Err(RunError::Internal(format!(
                 "foreign realization receipt v2 root {}:{} has an inconsistent disposition {}",
                 root.target_derivation, root.output_name, root.disposition
@@ -469,145 +481,174 @@ pub(crate) struct ForeignReceiptInput<'a> {
     pub(crate) allow_pruned_units: bool,
 }
 
+struct RealizedUnitLookup<'a> {
+    outcome_by_drv: BTreeMap<String, &'a crunch_build::BuildOutcome>,
+    failed_by_drv: BTreeMap<&'a str, &'a crunch_build::worker::FailedGoal>,
+    failed_by_origin: BTreeMap<&'a str, &'a crunch_build::worker::FailedGoal>,
+    failed_log_by_origin: BTreeMap<&'a str, &'a str>,
+    output_by_unit_and_name: BTreeMap<(&'a str, &'a str), &'a crunch_pipeline::RegisteredOutputResult>,
+    cache_fact_by_path: BTreeMap<&'a str, &'a ForeignCacheClosureFact>,
+}
+
+fn build_realized_unit_lookup<'a>(input: &ForeignReceiptInput<'a>) -> RealizedUnitLookup<'a> {
+    RealizedUnitLookup {
+        outcome_by_drv: input
+            .build_result
+            .outcomes
+            .iter()
+            .map(|outcome| (outcome.drv_path.to_absolute_path_with_prefix(&input.plan.target_store_prefix), outcome))
+            .collect(),
+        failed_by_drv: input.build_result.failed_roots.iter().map(|failed| (failed.drv_key.as_str(), failed)).collect(),
+        failed_by_origin: failures_by_origin(&input.build_result.failed_roots),
+        failed_log_by_origin: input
+            .build_result
+            .failed_roots
+            .iter()
+            .filter_map(|failed| {
+                failed.build_log.as_deref().map(|build_log| (failed.origin_drv_key.as_str(), build_log))
+            })
+            .collect(),
+        output_by_unit_and_name: input
+            .build_result
+            .outputs
+            .iter()
+            .map(|output| ((output.unit_id.as_str(), output.output_name.as_str()), output))
+            .collect(),
+        cache_fact_by_path: input
+            .cache_closure
+            .into_iter()
+            .flat_map(|hydration| hydration.facts.iter())
+            .map(|fact| (fact.logical_path.as_str(), fact))
+            .collect(),
+    }
+}
+
+fn collect_realized_unit_outputs(
+    unit: &crate::foreign_executable_plan::ExecutableNativeUnit,
+    outcome: Option<&crunch_build::BuildOutcome>,
+    lookup: &RealizedUnitLookup<'_>,
+) -> Result<Vec<ForeignRealizedOutput>, RunError> {
+    let mut outputs = Vec::with_capacity(unit.outputs.len());
+    for (output_name, target_path) in &unit.outputs {
+        let realized = lookup.output_by_unit_and_name.get(&(unit.node_id.as_str(), output_name.as_str())).copied();
+        let cache_fact = lookup.cache_fact_by_path.get(target_path.as_str()).copied();
+        if outcome.is_some() && realized.is_none() && cache_fact.is_none() {
+            return Err(RunError::Internal(format!(
+                "successful foreign realization has no output fact for {}:{}",
+                unit.node_id, output_name
+            )));
+        }
+        if let Some(realized) = realized {
+            let substitution = outcome.and_then(|value| value.substitutions.get(output_name));
+            outputs.push(ForeignRealizedOutput {
+                output_name: output_name.clone(),
+                target_path: target_path.clone(),
+                nar_sha256: HEXLOWER.encode(&realized.path_info.nar_sha256),
+                nar_size: realized.path_info.nar_size,
+                substitution_mode: substitution.map(|report| report.mode.as_str().to_string()),
+                substitution_transferred_bytes: substitution.map(|report| report.transferred_bytes),
+                substitution_reused_bytes: substitution.map(|report| report.reused_bytes),
+            });
+        } else if let Some(cache_fact) = cache_fact {
+            let is_remote = cache_fact.disposition == "remote-substituted";
+            outputs.push(ForeignRealizedOutput {
+                output_name: output_name.clone(),
+                target_path: target_path.clone(),
+                nar_sha256: cache_fact.nar_sha256.clone(),
+                nar_size: cache_fact.nar_size,
+                substitution_mode: Some("full".to_string()),
+                substitution_transferred_bytes: Some(if is_remote { cache_fact.nar_size } else { 0 }),
+                substitution_reused_bytes: Some(if is_remote { 0 } else { cache_fact.nar_size }),
+            });
+        }
+    }
+    Ok(outputs)
+}
+
+fn classify_realized_unit(
+    unit: &crate::foreign_executable_plan::ExecutableNativeUnit,
+    input: &ForeignReceiptInput<'_>,
+    lookup: &RealizedUnitLookup<'_>,
+) -> Result<ForeignRealizedUnit, RunError> {
+    let outcome = lookup.outcome_by_drv.get(&unit.target_derivation).copied();
+    let failed_root = lookup.failed_by_drv.get(unit.target_derivation.as_str()).copied();
+    let failed_origin = lookup.failed_by_origin.get(unit.target_derivation.as_str()).copied();
+    let failure = failed_origin
+        .map(|failed| failed.origin_error.as_str())
+        .or_else(|| failed_root.map(|failed| failed.error.as_str()));
+    let build_log = outcome
+        .and_then(|value| value.log.as_deref())
+        .or_else(|| lookup.failed_log_by_origin.get(unit.target_derivation.as_str()).copied());
+    let fetch_attempts = parse_fetch_attempts(build_log)?;
+    let outputs = collect_realized_unit_outputs(unit, outcome, lookup)?;
+    let effective_failure = failure.map(str::to_string).or_else(|| {
+        if input.cache_closure.is_none()
+            && outcome.is_none()
+            && outputs.is_empty()
+            && !input.build_result.failed_roots.is_empty()
+        {
+            Some("unit has no store output after a selected root failure".to_string())
+        } else {
+            None
+        }
+    });
+    let is_cache_only_not_required =
+        input.cache_closure.is_some() && outcome.is_none() && effective_failure.is_none() && outputs.is_empty();
+    if outcome.is_none()
+        && effective_failure.is_none()
+        && outputs.is_empty()
+        && !is_cache_only_not_required
+        && !input.allow_pruned_units
+    {
+        return Err(RunError::Internal(format!(
+            "foreign realization has no scheduler or store disposition for {}",
+            unit.node_id
+        )));
+    }
+    let execution_class = if effective_failure.is_some() {
+        "failed-or-blocked"
+    } else if is_cache_only_not_required {
+        "not-required-cache-only"
+    } else if outcome.is_none()
+        && outputs.iter().any(|output| output.substitution_transferred_bytes.is_some_and(|bytes| bytes != 0))
+    {
+        "substituted"
+    } else if outcome.is_none() {
+        "already-present"
+    } else if outcome.is_some_and(|value| !value.substitutions.is_empty()) {
+        "substituted"
+    } else if outcome.is_some_and(|value| value.cached) {
+        "already-present"
+    } else if matches!(
+        unit.builtin,
+        CompiledForeignBuiltin::Download { .. } | CompiledForeignBuiltin::GitDownload { .. }
+    ) {
+        "fetched"
+    } else {
+        "built"
+    };
+    Ok(ForeignRealizedUnit {
+        sequence: unit.sequence,
+        node_id: unit.node_id.clone(),
+        target_derivation: unit.target_derivation.clone(),
+        execution_profile_id: unit.execution_profile_id.clone(),
+        execution_profile_digest_blake3: unit.execution_profile_digest_blake3.clone(),
+        execution_class: execution_class.to_string(),
+        fetch_attempts,
+        outputs,
+        failure: effective_failure,
+    })
+}
+
 pub(crate) fn build_foreign_realization_receipt(
     input: ForeignReceiptInput<'_>,
 ) -> Result<ForeignRealizationReceipt, RunError> {
-    let outcome_by_drv = input
-        .build_result
-        .outcomes
-        .iter()
-        .map(|outcome| (outcome.drv_path.to_absolute_path_with_prefix(&input.plan.target_store_prefix), outcome))
-        .collect::<BTreeMap<_, _>>();
-    let failed_by_drv = input
-        .build_result
-        .failed_roots
-        .iter()
-        .map(|failed| (failed.drv_key.as_str(), failed))
-        .collect::<BTreeMap<_, _>>();
-    let failed_by_origin = failures_by_origin(&input.build_result.failed_roots);
-    let failed_log_by_origin = input
-        .build_result
-        .failed_roots
-        .iter()
-        .filter_map(|failed| failed.build_log.as_deref().map(|build_log| (failed.origin_drv_key.as_str(), build_log)))
-        .collect::<BTreeMap<_, _>>();
-    let output_by_unit_and_name = input
-        .build_result
-        .outputs
-        .iter()
-        .map(|output| ((output.unit_id.as_str(), output.output_name.as_str()), output))
-        .collect::<BTreeMap<_, _>>();
-    let cache_fact_by_path = input
-        .cache_closure
-        .into_iter()
-        .flat_map(|hydration| hydration.facts.iter())
-        .map(|fact| (fact.logical_path.as_str(), fact))
-        .collect::<BTreeMap<_, _>>();
+    let lookup = build_realized_unit_lookup(&input);
     let mut profiles = BTreeSet::new();
     let mut units = Vec::with_capacity(input.plan.native_units.len());
     for unit in &input.plan.native_units {
         profiles.insert((unit.execution_profile_id.clone(), unit.execution_profile_digest_blake3.clone()));
-        let outcome = outcome_by_drv.get(&unit.target_derivation).copied();
-        let failed_root = failed_by_drv.get(unit.target_derivation.as_str()).copied();
-        let failed_origin = failed_by_origin.get(unit.target_derivation.as_str()).copied();
-        let failure = failed_origin
-            .map(|failed| failed.origin_error.as_str())
-            .or_else(|| failed_root.map(|failed| failed.error.as_str()));
-        let build_log = outcome
-            .and_then(|value| value.log.as_deref())
-            .or_else(|| failed_log_by_origin.get(unit.target_derivation.as_str()).copied());
-        let fetch_attempts = parse_fetch_attempts(build_log)?;
-        let mut outputs = Vec::with_capacity(unit.outputs.len());
-        for (output_name, target_path) in &unit.outputs {
-            let realized = output_by_unit_and_name.get(&(unit.node_id.as_str(), output_name.as_str())).copied();
-            let cache_fact = cache_fact_by_path.get(target_path.as_str()).copied();
-            if outcome.is_some() && realized.is_none() && cache_fact.is_none() {
-                return Err(RunError::Internal(format!(
-                    "successful foreign realization has no output fact for {}:{}",
-                    unit.node_id, output_name
-                )));
-            }
-            if let Some(realized) = realized {
-                let substitution = outcome.and_then(|value| value.substitutions.get(output_name));
-                outputs.push(ForeignRealizedOutput {
-                    output_name: output_name.clone(),
-                    target_path: target_path.clone(),
-                    nar_sha256: HEXLOWER.encode(&realized.path_info.nar_sha256),
-                    nar_size: realized.path_info.nar_size,
-                    substitution_mode: substitution.map(|report| report.mode.as_str().to_string()),
-                    substitution_transferred_bytes: substitution.map(|report| report.transferred_bytes),
-                    substitution_reused_bytes: substitution.map(|report| report.reused_bytes),
-                });
-            } else if let Some(cache_fact) = cache_fact {
-                let is_remote = cache_fact.disposition == "remote-substituted";
-                outputs.push(ForeignRealizedOutput {
-                    output_name: output_name.clone(),
-                    target_path: target_path.clone(),
-                    nar_sha256: cache_fact.nar_sha256.clone(),
-                    nar_size: cache_fact.nar_size,
-                    substitution_mode: Some("full".to_string()),
-                    substitution_transferred_bytes: Some(if is_remote { cache_fact.nar_size } else { 0 }),
-                    substitution_reused_bytes: Some(if is_remote { 0 } else { cache_fact.nar_size }),
-                });
-            }
-        }
-        let effective_failure = failure.map(str::to_string).or_else(|| {
-            if input.cache_closure.is_none()
-                && outcome.is_none()
-                && outputs.is_empty()
-                && !input.build_result.failed_roots.is_empty()
-            {
-                Some("unit has no store output after a selected root failure".to_string())
-            } else {
-                None
-            }
-        });
-        let cache_only_not_required =
-            input.cache_closure.is_some() && outcome.is_none() && effective_failure.is_none() && outputs.is_empty();
-        if outcome.is_none()
-            && effective_failure.is_none()
-            && outputs.is_empty()
-            && !cache_only_not_required
-            && !input.allow_pruned_units
-        {
-            return Err(RunError::Internal(format!(
-                "foreign realization has no scheduler or store disposition for {}",
-                unit.node_id
-            )));
-        }
-        let execution_class = if effective_failure.is_some() {
-            "failed-or-blocked"
-        } else if cache_only_not_required {
-            "not-required-cache-only"
-        } else if outcome.is_none()
-            && outputs.iter().any(|output| output.substitution_transferred_bytes.is_some_and(|bytes| bytes != 0))
-        {
-            "substituted"
-        } else if outcome.is_none() {
-            "already-present"
-        } else if outcome.is_some_and(|value| !value.substitutions.is_empty()) {
-            "substituted"
-        } else if outcome.is_some_and(|value| value.cached) {
-            "already-present"
-        } else if matches!(
-            unit.builtin,
-            CompiledForeignBuiltin::Download { .. } | CompiledForeignBuiltin::GitDownload { .. }
-        ) {
-            "fetched"
-        } else {
-            "built"
-        };
-        units.push(ForeignRealizedUnit {
-            sequence: unit.sequence,
-            node_id: unit.node_id.clone(),
-            target_derivation: unit.target_derivation.clone(),
-            execution_profile_id: unit.execution_profile_id.clone(),
-            execution_profile_digest_blake3: unit.execution_profile_digest_blake3.clone(),
-            execution_class: execution_class.to_string(),
-            fetch_attempts,
-            outputs,
-            failure: effective_failure,
-        });
+        units.push(classify_realized_unit(unit, &input, &lookup)?);
     }
     let selected_root_paths = input
         .plan
@@ -616,27 +657,7 @@ pub(crate) fn build_foreign_realization_receipt(
         .filter(|root| input.selected_root_node_ids.binary_search(&root.node_id).is_ok())
         .flat_map(|root| root.target_outputs.values().cloned())
         .collect::<Vec<_>>();
-    let failure = if input.build_result.failed_roots.is_empty() {
-        None
-    } else {
-        Some(ForeignRealizationFailure {
-            class: "foreign-root-build-failed".to_string(),
-            message: input
-                .build_result
-                .failed_roots
-                .iter()
-                .map(|failed| {
-                    format!(
-                        "root {}: {}; origin {}: {}",
-                        failed.drv_key, failed.error, failed.origin_drv_key, failed.origin_error
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-            affected_roots: input.build_result.failed_roots.iter().map(|failed| failed.drv_key.clone()).collect(),
-            completed_unit_count: input.build_result.outcomes.len(),
-        })
-    };
+    let failure = build_realization_failure(input.build_result);
     let status = if failure.is_some() {
         PARTIAL_FAILURE_STATUS
     } else {
@@ -681,52 +702,78 @@ pub(crate) fn build_foreign_realization_receipt(
     Ok(receipt)
 }
 
-fn foreign_build_report_digest(result: &RegisteredBuildResult) -> Result<String, RunError> {
-    #[derive(Serialize)]
-    struct OutcomeMaterial {
-        drv_path: String,
-        cached: bool,
-        outputs: Vec<OutputMaterial>,
-        substitutions: Vec<SubstitutionMaterial>,
+fn build_realization_failure(build_result: &RegisteredBuildResult) -> Option<ForeignRealizationFailure> {
+    if build_result.failed_roots.is_empty() {
+        return None;
     }
-    #[derive(Serialize)]
-    struct OutputMaterial {
-        output_name: String,
-        store_path: String,
-        nar_sha256: String,
-        nar_size: u64,
-    }
-    #[derive(Serialize)]
-    struct SubstitutionMaterial {
-        output_name: String,
-        mode: String,
-        transferred_bytes: u64,
-        reused_bytes: u64,
-    }
-    #[derive(Serialize)]
-    struct FailureMaterial<'a> {
-        drv_key: &'a str,
-        origin_drv_key: &'a str,
-        error: &'a str,
-        origin_error: &'a str,
-        build_log: Option<&'a str>,
-    }
-    #[derive(Serialize)]
-    struct ReportMaterial<'a> {
-        outcomes: Vec<OutcomeMaterial>,
-        failures: Vec<FailureMaterial<'a>>,
-    }
+    Some(ForeignRealizationFailure {
+        class: "foreign-root-build-failed".to_string(),
+        message: build_result
+            .failed_roots
+            .iter()
+            .map(|failed| {
+                format!(
+                    "root {}: {}; origin {}: {}",
+                    failed.drv_key, failed.error, failed.origin_drv_key, failed.origin_error
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        affected_roots: build_result.failed_roots.iter().map(|failed| failed.drv_key.clone()).collect(),
+        completed_unit_count: build_result.outcomes.len(),
+    })
+}
 
+#[derive(Serialize)]
+struct ForeignOutcomeMaterial {
+    drv_path: String,
+    cached: bool,
+    outputs: Vec<ForeignOutputMaterial>,
+    substitutions: Vec<ForeignSubstitutionMaterial>,
+}
+
+#[derive(Serialize)]
+struct ForeignOutputMaterial {
+    output_name: String,
+    store_path: String,
+    nar_sha256: String,
+    nar_size: u64,
+}
+
+#[derive(Serialize)]
+struct ForeignSubstitutionMaterial {
+    output_name: String,
+    mode: String,
+    transferred_bytes: u64,
+    reused_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct ForeignFailureMaterial<'a> {
+    drv_key: &'a str,
+    origin_drv_key: &'a str,
+    error: &'a str,
+    origin_error: &'a str,
+    build_log: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ForeignReportMaterial<'a> {
+    outcomes: Vec<ForeignOutcomeMaterial>,
+    failures: Vec<ForeignFailureMaterial<'a>>,
+}
+
+fn foreign_build_report_digest(result: &RegisteredBuildResult) -> Result<String, RunError> {
     let outcomes = result
         .outcomes
         .iter()
-        .map(|outcome| OutcomeMaterial {
+        .map(|outcome| ForeignOutcomeMaterial {
             drv_path: outcome.drv_path.to_string(),
             cached: outcome.cached,
             outputs: outcome
                 .outputs
                 .iter()
-                .map(|(output_name, path_info)| OutputMaterial {
+                .map(|(output_name, path_info)| ForeignOutputMaterial {
                     output_name: output_name.clone(),
                     store_path: path_info.store_path.to_string(),
                     nar_sha256: HEXLOWER.encode(&path_info.nar_sha256),
@@ -736,7 +783,7 @@ fn foreign_build_report_digest(result: &RegisteredBuildResult) -> Result<String,
             substitutions: outcome
                 .substitutions
                 .iter()
-                .map(|(output_name, report)| SubstitutionMaterial {
+                .map(|(output_name, report)| ForeignSubstitutionMaterial {
                     output_name: output_name.clone(),
                     mode: report.mode.as_str().to_string(),
                     transferred_bytes: report.transferred_bytes,
@@ -748,7 +795,7 @@ fn foreign_build_report_digest(result: &RegisteredBuildResult) -> Result<String,
     let failures = result
         .failed_roots
         .iter()
-        .map(|failed| FailureMaterial {
+        .map(|failed| ForeignFailureMaterial {
             drv_key: &failed.drv_key,
             origin_drv_key: &failed.origin_drv_key,
             error: &failed.error,
@@ -756,7 +803,7 @@ fn foreign_build_report_digest(result: &RegisteredBuildResult) -> Result<String,
             build_log: failed.build_log.as_deref(),
         })
         .collect();
-    let canonical = serde_json::to_vec(&ReportMaterial { outcomes, failures })
+    let canonical = serde_json::to_vec(&ForeignReportMaterial { outcomes, failures })
         .map_err(|error| RunError::Internal(format!("serializing foreign build report: {error}")))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(FOREIGN_BUILD_REPORT_DIGEST_DOMAIN);

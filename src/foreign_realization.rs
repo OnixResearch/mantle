@@ -145,6 +145,42 @@ pub(crate) enum ForeignRealizationAdmissionError {
 impl fmt::Display for ForeignRealizationAdmissionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidPlan(_)
+            | Self::ImportReceiptDigestMismatch
+            | Self::ImportReceiptFieldMismatch
+            | Self::InvalidSelectedRoots
+            | Self::UnknownSelectedRoot(_)
+            | Self::ProfileCountLimit
+            | Self::ProfileKeyMismatch(_)
+            | Self::InvalidExecutionProfile { .. }
+            | Self::MissingExecutionProfile(_)
+            | Self::ExecutionProfileDigestMismatch(_)
+            | Self::ExecutionProfileBinding { .. }
+            | Self::InvalidNativeUnit { .. }
+            | Self::InvalidHdm(_)
+            | Self::InvalidTargetPath(_) => self.fmt_plan_and_profile(formatter),
+            Self::InvalidSourceBundle(_)
+            | Self::SourceBundleDigestMismatch
+            | Self::InvalidForeignSourceMetadata(_)
+            | Self::DuplicateForeignSource(_)
+            | Self::UnexpectedForeignSource(_)
+            | Self::MissingForeignSource(_)
+            | Self::ForeignSourceBindingMismatch(_)
+            | Self::InvalidCacheClosurePolicy(_)
+            | Self::CacheOnlySourceBundleNotEmpty
+            | Self::CacheInputsFixedOutputRoot(_)
+            | Self::CacheInputsRootOffered(_)
+            | Self::CacheInputsRootAlreadyPresent(_)
+            | Self::CacheInputsRootInSeedSet(_)
+            | Self::CacheInputsPathOutsideMap(_)
+            | Self::RemoteExecutionUnsupported => self.fmt_source_and_cache(formatter),
+        }
+    }
+}
+
+impl ForeignRealizationAdmissionError {
+    fn fmt_plan_and_profile(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::InvalidPlan(reason) => write!(formatter, "foreign executable plan is invalid: {reason}"),
             Self::ImportReceiptDigestMismatch => {
                 write!(formatter, "foreign import receipt digest does not match the executable plan")
@@ -181,6 +217,26 @@ impl fmt::Display for ForeignRealizationAdmissionError {
             Self::InvalidTargetPath(path) => {
                 write!(formatter, "foreign realization native unit target path is invalid: {path}")
             }
+            Self::InvalidSourceBundle(_)
+            | Self::SourceBundleDigestMismatch
+            | Self::InvalidForeignSourceMetadata(_)
+            | Self::DuplicateForeignSource(_)
+            | Self::UnexpectedForeignSource(_)
+            | Self::MissingForeignSource(_)
+            | Self::ForeignSourceBindingMismatch(_)
+            | Self::InvalidCacheClosurePolicy(_)
+            | Self::CacheOnlySourceBundleNotEmpty
+            | Self::CacheInputsFixedOutputRoot(_)
+            | Self::CacheInputsRootOffered(_)
+            | Self::CacheInputsRootAlreadyPresent(_)
+            | Self::CacheInputsRootInSeedSet(_)
+            | Self::CacheInputsPathOutsideMap(_)
+            | Self::RemoteExecutionUnsupported => Ok(()),
+        }
+    }
+
+    fn fmt_source_and_cache(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::InvalidSourceBundle(reason) => write!(formatter, "foreign source bundle is invalid: {reason}"),
             Self::SourceBundleDigestMismatch => {
                 write!(formatter, "foreign source bundle digest does not match the admitted digest")
@@ -222,6 +278,20 @@ impl fmt::Display for ForeignRealizationAdmissionError {
                 write!(formatter, "cache-inputs build route seed path is outside the exact path map: {path}")
             }
             Self::RemoteExecutionUnsupported => write!(formatter, "remote foreign realization is unsupported"),
+            Self::InvalidPlan(_)
+            | Self::ImportReceiptDigestMismatch
+            | Self::ImportReceiptFieldMismatch
+            | Self::InvalidSelectedRoots
+            | Self::UnknownSelectedRoot(_)
+            | Self::ProfileCountLimit
+            | Self::ProfileKeyMismatch(_)
+            | Self::InvalidExecutionProfile { .. }
+            | Self::MissingExecutionProfile(_)
+            | Self::ExecutionProfileDigestMismatch(_)
+            | Self::ExecutionProfileBinding { .. }
+            | Self::InvalidNativeUnit { .. }
+            | Self::InvalidHdm(_)
+            | Self::InvalidTargetPath(_) => Ok(()),
         }
     }
 }
@@ -438,6 +508,22 @@ pub(crate) fn classify_present_root(input: PresentRootInput<'_>) -> Result<Reuse
     {
         return Err(PresentRootRefusal::NarHashMismatch);
     }
+    verify_present_root_signature(&input, entry)?;
+    let references = verify_present_root_references(&input, entry)?;
+    Ok(ReusedRootFacts {
+        original_receipt_blake3: receipt.receipt_blake3.clone(),
+        signer_key_name: entry.signer.key_name.clone(),
+        signer_public_key_blake3: entry.signer.public_key_blake3.clone(),
+        nar_sha256: entry.nar_sha256.clone(),
+        nar_size: entry.nar_size,
+        references,
+    })
+}
+
+fn verify_present_root_signature(
+    input: &PresentRootInput<'_>,
+    entry: &crate::foreign_realization_receipt::ForeignRealizationRoot,
+) -> Result<(), PresentRootRefusal> {
     if input.builder_keys.is_empty() {
         return Err(PresentRootRefusal::BuilderKeyNotTrusted);
     }
@@ -456,6 +542,13 @@ pub(crate) fn classify_present_root(input: PresentRootInput<'_>) -> Result<Reuse
     if !valid.any(|key| key.public_key_blake3 == original_fingerprint) {
         return Err(PresentRootRefusal::SignerMismatch);
     }
+    Ok(())
+}
+
+fn verify_present_root_references(
+    input: &PresentRootInput<'_>,
+    entry: &crate::foreign_realization_receipt::ForeignRealizationRoot,
+) -> Result<Vec<String>, PresentRootRefusal> {
     let mut references = input
         .path_info
         .references
@@ -470,14 +563,7 @@ pub(crate) fn classify_present_root(input: PresentRootInput<'_>) -> Result<Reuse
     if references != recorded_references {
         return Err(PresentRootRefusal::DerivationMismatch);
     }
-    Ok(ReusedRootFacts {
-        original_receipt_blake3: receipt.receipt_blake3.clone(),
-        signer_key_name: entry.signer.key_name.clone(),
-        signer_public_key_blake3: entry.signer.public_key_blake3.clone(),
-        nar_sha256: entry.nar_sha256.clone(),
-        nar_size: entry.nar_size,
-        references,
-    })
+    Ok(references)
 }
 
 fn root_fingerprint(path_info: &PathInfo, store_dir: &str) -> String {
@@ -510,9 +596,13 @@ pub(crate) fn cache_inputs_closure(
     plan: &ForeignExecutablePlan,
     selected_root_node_ids: &[String],
 ) -> Result<Vec<String>, ForeignRealizationAdmissionError> {
+    let unit_bound = plan.native_units.len();
     let mut units_by_node = BTreeMap::new();
     let mut units_by_target = BTreeMap::new();
     for unit in &plan.native_units {
+        if units_by_node.len() >= unit_bound || units_by_target.len() >= unit_bound {
+            break;
+        }
         units_by_node.insert(unit.node_id.as_str(), unit);
         units_by_target.insert(unit.target_derivation.as_str(), unit);
     }
@@ -574,8 +664,7 @@ pub(crate) fn cache_inputs_closure(
         if root_outputs.contains(path) {
             return Err(ForeignRealizationAdmissionError::CacheInputsRootInSeedSet(path.clone()));
         }
-        let is_permitted = permitted_outputs.contains(path) || permitted_sources.contains(path);
-        if !is_permitted {
+        if !permitted_outputs.contains(path) && !permitted_sources.contains(path) {
             return Err(ForeignRealizationAdmissionError::CacheInputsPathOutsideMap(path.clone()));
         }
     }
@@ -673,6 +762,40 @@ pub(crate) fn validate_cache_only_source_bundle(
     Ok(())
 }
 
+fn index_foreign_source_requirements(
+    source_requirements: &[crate::foreign_graph_compiler::CompiledSourceRequirement],
+) -> Result<BTreeMap<&str, &crate::foreign_graph_compiler::CompiledSourceRequirement>, ForeignRealizationAdmissionError>
+{
+    let requirements = source_requirements
+        .iter()
+        .map(|requirement| (requirement.payload_id.as_str(), requirement))
+        .collect::<BTreeMap<_, _>>();
+    if requirements.len() != source_requirements.len() {
+        return Err(ForeignRealizationAdmissionError::InvalidPlan(
+            "foreign executable plan repeats a source payload ID".to_string(),
+        ));
+    }
+    let foreign_paths = source_requirements
+        .iter()
+        .map(|requirement| requirement.foreign_path.as_str())
+        .collect::<BTreeSet<_>>();
+    if foreign_paths.len() != source_requirements.len() {
+        return Err(ForeignRealizationAdmissionError::InvalidPlan(
+            "foreign executable plan repeats a foreign source path".to_string(),
+        ));
+    }
+    let target_paths = source_requirements
+        .iter()
+        .map(|requirement| requirement.target_path.as_str())
+        .collect::<BTreeSet<_>>();
+    if target_paths.len() != source_requirements.len() {
+        return Err(ForeignRealizationAdmissionError::InvalidPlan(
+            "foreign executable plan repeats a target source path".to_string(),
+        ));
+    }
+    Ok(requirements)
+}
+
 pub(crate) fn validate_foreign_source_admission(
     admission: ForeignSourceAdmission<'_>,
 ) -> Result<Vec<AdmittedForeignSource>, ForeignRealizationAdmissionError> {
@@ -681,37 +804,7 @@ pub(crate) fn validate_foreign_source_admission(
     if admission.source_bundle.manifest_blake3 != admission.expected_manifest_blake3 {
         return Err(ForeignRealizationAdmissionError::SourceBundleDigestMismatch);
     }
-    let requirements = admission
-        .source_requirements
-        .iter()
-        .map(|requirement| (requirement.payload_id.as_str(), requirement))
-        .collect::<BTreeMap<_, _>>();
-    let expected_payload_ids = requirements.keys().copied().collect::<BTreeSet<_>>();
-    if expected_payload_ids.len() != admission.source_requirements.len() {
-        return Err(ForeignRealizationAdmissionError::InvalidPlan(
-            "foreign executable plan repeats a source payload ID".to_string(),
-        ));
-    }
-    let foreign_paths = admission
-        .source_requirements
-        .iter()
-        .map(|requirement| requirement.foreign_path.as_str())
-        .collect::<BTreeSet<_>>();
-    if foreign_paths.len() != admission.source_requirements.len() {
-        return Err(ForeignRealizationAdmissionError::InvalidPlan(
-            "foreign executable plan repeats a foreign source path".to_string(),
-        ));
-    }
-    let target_paths = admission
-        .source_requirements
-        .iter()
-        .map(|requirement| requirement.target_path.as_str())
-        .collect::<BTreeSet<_>>();
-    if target_paths.len() != admission.source_requirements.len() {
-        return Err(ForeignRealizationAdmissionError::InvalidPlan(
-            "foreign executable plan repeats a target source path".to_string(),
-        ));
-    }
+    let requirements = index_foreign_source_requirements(admission.source_requirements)?;
 
     let mut admitted_by_payload = BTreeMap::<String, AdmittedForeignSource>::new();
     for (record_index, record) in admission.source_bundle.records.iter().enumerate() {
@@ -728,10 +821,10 @@ pub(crate) fn validate_foreign_source_admission(
             .get(payload_id.as_str())
             .copied()
             .ok_or_else(|| ForeignRealizationAdmissionError::UnexpectedForeignSource(payload_id.clone()))?;
-        let binding_matches = record.metadata[SOURCE_DESCRIPTOR_DIGEST_METADATA] == requirement.descriptor_digest
+        let is_binding_match = record.metadata[SOURCE_DESCRIPTOR_DIGEST_METADATA] == requirement.descriptor_digest
             && record.metadata[SOURCE_FOREIGN_PATH_METADATA] == requirement.foreign_path
             && record.metadata[SOURCE_TARGET_PATH_METADATA] == requirement.target_path;
-        if !binding_matches {
+        if !is_binding_match {
             return Err(ForeignRealizationAdmissionError::ForeignSourceBindingMismatch(payload_id.clone()));
         }
         let admitted = AdmittedForeignSource {
@@ -769,13 +862,13 @@ fn validate_import_receipt_link(
         return Err(ForeignRealizationAdmissionError::ImportReceiptDigestMismatch);
     }
     let package_index_digest = receipt.package_index_digest.as_deref();
-    let fields_match = receipt.schema == plan.accepted_import.receipt_schema
+    let is_field_match = receipt.schema == plan.accepted_import.receipt_schema
         && receipt.producer_identity == plan.accepted_import.producer_identity
         && receipt.raw_graph_digest == plan.accepted_import.raw_graph_digest_blake3
         && receipt.translation_policy_digest == plan.accepted_import.translation_policy_digest_blake3
         && receipt.translated_graph_digest == plan.accepted_import.translated_graph_digest_blake3
         && package_index_digest == Some(plan.accepted_import.package_index_digest_blake3.as_str());
-    if !fields_match {
+    if !is_field_match {
         return Err(ForeignRealizationAdmissionError::ImportReceiptFieldMismatch);
     }
     Ok(())

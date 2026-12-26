@@ -183,6 +183,15 @@ pub(crate) fn prepare_actions(
     if !paths.publication_path.is_absolute() {
         return Err(error("native publication requires an absolute artifact path"));
     }
+    build_prepared_native_actions(proof, paths, host_mantle_digest_blake3, prepared)
+}
+
+fn build_prepared_native_actions(
+    proof: &SourceBuiltFixedPointPlan,
+    paths: &AdapterPaths<'_>,
+    host_mantle_digest_blake3: &str,
+    prepared: PreparedRecipe,
+) -> Result<PreparedNativeActions, RunError> {
     let mut references = BTreeSet::new();
     for role in EXECUTABLE_EXPORTS.into_iter().chain(TREE_EXPORTS).chain(RUNTIME_EXPORTS) {
         references.insert(prepared.export(role)?.reference.clone());
@@ -257,7 +266,7 @@ pub(crate) fn run_with_action_observations(
     emit: &mut dyn FnMut(ActionExecutionEvent) -> Result<(), RunError>,
 ) -> Result<PathBuf, RunError> {
     let recipe = recipe::run(&actions.prepared, emit)?;
-    let started = std::time::Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let current_executable = std::env::current_exe().map_err(|failure| error(failure.to_string()))?;
     let host_digest = recipe::digest(&current_executable)?.1;
     let mut event = ActionExecutionEvent {
@@ -280,7 +289,7 @@ pub(crate) fn run_with_action_observations(
         disk_bytes: 0,
     };
     let result = publish(actions, &recipe, &mut event);
-    event.elapsed_seconds = started.elapsed().as_secs();
+    event.elapsed_seconds = crate::host_environment::monotonic_now().saturating_duration_since(started).as_secs();
     // Persist failure observations too; they intentionally cannot reconcile as
     // a completed local publication and cannot authorize a successful receipt.
     emit(event)?;
@@ -395,36 +404,45 @@ fn validate_expansion(
                 return Err(error(format!("native step missing or assigned to multiple derivations: {step}")));
             }
         }
-        for reference in expanded.outputs.values() {
-            let ArtifactRef::Produced { action_id, output_id } = reference else {
-                return Err(error("native derivation completion cannot be imported source"));
-            };
-            let id =
-                action_id.strip_prefix(&format!("{STAGE}/")).ok_or_else(|| error("cross-stage native completion"))?;
-            let step = local_steps.get(id).ok_or_else(|| error("unknown native completion producer"))?;
-            if !expanded.step_ids.contains(id) || !step.outputs.contains_key(output_id) {
-                return Err(error("native output lacks its exact local producer"));
-            }
-        }
-        // Preserve every original derivation edge in concrete expanded inputs.
-        for (dependency, selected) in &expanded.input_derivations {
-            let dependency = index.derivations.get(dependency).ok_or_else(|| error("unknown indexed dependency"))?;
-            for output in selected {
-                let reference = dependency.outputs.get(output).ok_or_else(|| error("unknown dependency output"))?;
-                if !expanded
-                    .step_ids
-                    .iter()
-                    .any(|id| local_steps[id.as_str()].inputs.values().any(|input| input == reference))
-                {
-                    return Err(error(format!(
-                        "native expanded commands omit selected producer output {output} consumed by {key}"
-                    )));
-                }
-            }
-        }
+        validate_expanded_node_edges(index, expanded, &key, &local_steps)?;
     }
     if assigned.len() != local_steps.len() {
         return Err(error("native source program has unclassified command/file-generator steps"));
+    }
+    Ok(())
+}
+
+fn validate_expanded_node_edges(
+    index: &NativeExpansionIndex,
+    expanded: &NativeExpandedDerivation,
+    key: &str,
+    local_steps: &BTreeMap<&str, &crate::source_built_recipe::RecipeStep>,
+) -> Result<(), RunError> {
+    for reference in expanded.outputs.values() {
+        let ArtifactRef::Produced { action_id, output_id } = reference else {
+            return Err(error("native derivation completion cannot be imported source"));
+        };
+        let id = action_id.strip_prefix(&format!("{STAGE}/")).ok_or_else(|| error("cross-stage native completion"))?;
+        let step = local_steps.get(id).ok_or_else(|| error("unknown native completion producer"))?;
+        if !expanded.step_ids.contains(id) || !step.outputs.contains_key(output_id) {
+            return Err(error("native output lacks its exact local producer"));
+        }
+    }
+    // Preserve every original derivation edge in concrete expanded inputs.
+    for (dependency, selected) in &expanded.input_derivations {
+        let dependency = index.derivations.get(dependency).ok_or_else(|| error("unknown indexed dependency"))?;
+        for output in selected {
+            let reference = dependency.outputs.get(output).ok_or_else(|| error("unknown dependency output"))?;
+            if !expanded
+                .step_ids
+                .iter()
+                .any(|id| local_steps[id.as_str()].inputs.values().any(|input| input == reference))
+            {
+                return Err(error(format!(
+                    "native expanded commands omit selected producer output {output} consumed by {key}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -476,15 +494,11 @@ pub(crate) struct NativeProviderPublication {
     pub(crate) artifacts: BTreeMap<String, NativePublishedArtifact>,
 }
 
-fn publish(
-    actions: &PreparedNativeActions,
+fn measure_publication_inputs(
     run: &RecipeRun,
     event: &mut ActionExecutionEvent,
-) -> Result<NativeProviderPublication, RunError> {
-    if !matches!(&actions.publication_action.executable, ActionExecutable::Fixed { digest_blake3 } if digest_blake3 == &event.executable_digest_blake3)
-    {
-        return Err(error("native publication host executable identity drift"));
-    }
+) -> Result<BTreeMap<ArtifactRef, (PathBuf, u64, String)>, RunError> {
+    let input_bound = event.inputs.len();
     let mut measured = BTreeMap::new();
     for input in &event.inputs {
         let ActionInput::Produced { action_id, output_id } = input else {
@@ -502,8 +516,25 @@ fn publish(
         if &digest != observed {
             return Err(error("native artifact changed after its observed publication"));
         }
+        if measured.len() >= input_bound {
+            return Err(error("measured native publication inputs exceeded declared input count"));
+        }
         measured.insert(reference, (path.clone(), size, digest));
     }
+    Ok(measured)
+}
+
+fn publish(
+    actions: &PreparedNativeActions,
+    run: &RecipeRun,
+    event: &mut ActionExecutionEvent,
+) -> Result<NativeProviderPublication, RunError> {
+    if !matches!(&actions.publication_action.executable, ActionExecutable::Fixed { digest_blake3 } if digest_blake3 == &event.executable_digest_blake3)
+    {
+        return Err(error("native publication host executable identity drift"));
+    }
+    let measured = measure_publication_inputs(run, event)?;
+    let export_bound = EXECUTABLE_EXPORTS.len() + TREE_EXPORTS.len() + RUNTIME_EXPORTS.len();
     let mut artifacts = BTreeMap::new();
     for role in EXECUTABLE_EXPORTS.into_iter().chain(TREE_EXPORTS).chain(RUNTIME_EXPORTS) {
         let binding = actions.export(role)?;
@@ -512,6 +543,9 @@ fn publish(
             .ok_or_else(|| error("native exported artifact absent from actual completion records"))?;
         if path != &binding.path || *size > binding.bytes_max {
             return Err(error("native producer physical binding or size bound drift"));
+        }
+        if artifacts.len() >= export_bound {
+            return Err(error("native publication artifacts exceeded static export count"));
         }
         artifacts.insert(role.to_string(), NativePublishedArtifact {
             producer: binding.reference.clone(),

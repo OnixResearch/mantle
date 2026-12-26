@@ -13,6 +13,7 @@ const MAX_REASON_CODE_BYTES: usize = 96;
 const MAX_DETAIL_BYTES: usize = 256;
 const MAX_UPLOAD_CLASSES: usize = 4;
 const MAX_UPLOAD_OBJECTS: u32 = 65_536;
+#[cfg(test)]
 const MAX_UPLOAD_BYTES: u64 = 1_099_511_627_776;
 const MIN_ROUTE_STORE_LAYER_INDEX: usize = 1;
 const MAX_ROUTE_STORE_BASES: usize = 8;
@@ -82,17 +83,21 @@ pub enum ClaimStrength {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UploadClass {
+    #[cfg(test)]
     Source,
+    #[cfg(test)]
     StoreObject,
     #[cfg(test)]
     SecretDescriptor,
 }
 
 impl UploadClass {
-    fn is_allowed_by(self, policy: UploadPolicy) -> bool {
+    fn is_allowed_by(self, _policy: UploadPolicy) -> bool {
         match self {
-            Self::Source => policy.allow_sources,
-            Self::StoreObject => policy.allow_store_objects,
+            #[cfg(test)]
+            Self::Source => _policy.allow_sources,
+            #[cfg(test)]
+            Self::StoreObject => _policy.allow_store_objects,
             #[cfg(test)]
             Self::SecretDescriptor => false,
         }
@@ -125,6 +130,7 @@ impl UploadPolicy {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutePlanError {
     TooManyUploadClasses { actual: usize, limit: usize },
@@ -145,6 +151,7 @@ impl UploadSummary {
         Self::try_new(classes, object_count, byte_count).expect("upload summary fixture within bounds")
     }
 
+    #[cfg(test)]
     pub fn try_new(mut classes: Vec<UploadClass>, object_count: u32, byte_count: u64) -> Result<Self, RoutePlanError> {
         if classes.len() > MAX_UPLOAD_CLASSES {
             return Err(RoutePlanError::TooManyUploadClasses {
@@ -189,6 +196,7 @@ pub struct RoutePolicy {
 
 impl RoutePolicy {
     /// Rewrite the network policy for explicit planner inputs.
+    #[cfg(test)]
     pub fn with_network(mut self, network: NetworkPolicy) -> Self {
         debug_assert!(matches!(network, NetworkPolicy::Offline | NetworkPolicy::Online));
         self.network = network;
@@ -464,13 +472,13 @@ impl RoutePlanReport {
         }) {
             return Err("route store layer label is invalid".to_string());
         }
-        let overlay_bases_invalid = overlay.as_ref().is_some_and(|overlay| {
+        let is_overlay_bases_invalid = overlay.as_ref().is_some_and(|overlay| {
             overlay.bases.len() > MAX_ROUTE_STORE_BASES
                 || overlay.bases.iter().any(|base| {
                     base.layer_index < MIN_ROUTE_STORE_LAYER_INDEX || base.layer_index > MAX_ROUTE_STORE_BASES
                 })
         });
-        if overlay_bases_invalid {
+        if is_overlay_bases_invalid {
             return Err("route overlay base evidence is invalid".to_string());
         }
         self.store_overlay = overlay;
@@ -574,6 +582,7 @@ fn classify_candidate(candidate: &RouteCandidateFacts, policy: RoutePolicy) -> C
 }
 
 /// Typed drift between a planned route and freshly observed facts.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RoutePlanDrift {
     pub code: &'static str,
@@ -589,6 +598,7 @@ pub struct RoutePlanDrift {
 /// Drift is reported, never silently re-planned: the caller decides whether to
 /// abandon the plan or replan explicitly. A stale plan must not execute
 /// effects that were authorized by facts which have since moved.
+#[cfg(test)]
 pub fn recheck_route_plan_freshness(plan: &RoutePlanReport, current: RoutePlannerInput) -> Result<(), RoutePlanDrift> {
     let observed = plan_realization_route(current);
     if observed.selected_route != plan.selected_route {
@@ -626,6 +636,7 @@ pub fn recheck_route_plan_freshness(plan: &RoutePlanReport, current: RoutePlanne
     Ok(())
 }
 
+#[cfg(test)]
 fn rejection_sets_match(planned: &[RouteRejection], observed: &[RouteRejection]) -> bool {
     if planned.len() != observed.len() {
         return false;
@@ -639,10 +650,12 @@ fn rejection_sets_match(planned: &[RouteRejection], observed: &[RouteRejection])
     planned_pairs == observed_pairs
 }
 
+#[cfg(test)]
 pub fn route_plan_for_existing_build_action(action: &str, detail: Option<&str>) -> RoutePlanReport {
     route_plan_for_build_action_with_remote(action, detail, None)
 }
 
+#[cfg(test)]
 pub fn route_plan_for_build_action_with_remote(
     action: &str,
     detail: Option<&str>,

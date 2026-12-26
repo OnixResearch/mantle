@@ -19,12 +19,15 @@ use crate::source_toolchain_closure::RustProviderObservedBuildReceipt;
 use crate::source_toolchain_closure::RustProviderRole;
 use crate::source_toolchain_closure::RustSourceProviderMetadata;
 use crate::source_toolchain_closure::ToolchainBuildReceiptKind;
+#[cfg(test)]
 use crate::source_toolchain_closure::ToolchainClosureManifest;
 use crate::source_toolchain_closure::enforce_observed_rust_source_provider_receipts;
 use crate::source_toolchain_closure::validate_rust_source_provider_metadata;
+#[cfg(test)]
 use crate::source_toolchain_closure::validate_toolchain_closure_manifest;
 
 pub(crate) const FULL_SOURCE_RUST_BINDING_SCHEMA: &str = "mantle-full-source-rust-provider-binding-v1";
+#[cfg(test)]
 pub(crate) const FULL_SOURCE_CLOSURE_BINDING_SCHEMA: &str = "mantle-full-source-toolchain-closure-binding-v1";
 pub(crate) const FULL_SOURCE_RUST_HOST_TOOL_SCHEMA: &str = "mantle-full-source-rust-host-tools-v1";
 pub(crate) const FULL_SOURCE_RUST_HOST_TOOL_RECEIPT_SCHEMA: &str = "mantle-full-source-rust-host-tool-construction-v1";
@@ -35,6 +38,7 @@ const FULL_SOURCE_PROVIDER_TARGET: &str = "x86_64-linux-musl";
 const FULL_SOURCE_COMPILER_TARGET: &str = "x86_64-unknown-linux-musl";
 const FULL_SOURCE_RUST_TRIPLE: &str = "x86_64-unknown-linux-musl";
 const FULL_SOURCE_POLICY: &str = "authenticated-offline-only";
+#[cfg(test)]
 const FULL_SOURCE_CLOSURE_DIGEST_CONTEXT: &str = "mantle-full-source-toolchain-closure-binding-digest-v1";
 const BLAKE3_HEX_LENGTH: usize = 64;
 const SOURCE_CLOSURE_RECORD_COUNT_MAX: u32 = 65_536;
@@ -168,13 +172,17 @@ pub(crate) struct FullSourceRustHostSupportInputBinding {
     pub(crate) attestation_digest_blake3: String,
 }
 
+fn default_host_support_inputs() -> Vec<FullSourceRustHostSupportInputBinding> {
+    Vec::new()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FullSourceRustHostToolManifest {
     pub(crate) schema: String,
     pub(crate) source_policy: String,
     pub(crate) ambient_tool_discovery: bool,
     pub(crate) tools: Vec<FullSourceRustHostToolBinding>,
-    #[serde(default)]
+    #[serde(default = "default_host_support_inputs")]
     pub(crate) support_inputs: Vec<FullSourceRustHostSupportInputBinding>,
 }
 
@@ -258,6 +266,7 @@ pub(crate) struct FullSourceRustProviderBindingReceipt {
     pub(crate) seed_exceptions: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FullSourceToolchainClosureBinding {
     pub(crate) schema: String,
@@ -280,6 +289,7 @@ pub(crate) struct FullSourceRustProviderBindingValidation {
     pub(crate) rust_artifact_count: usize,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FullSourceToolchainClosureBindingValidation {
     pub(crate) binding_digest_blake3: String,
@@ -290,6 +300,7 @@ pub(crate) struct FullSourceToolchainClosureBindingValidation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FullSourceRustBindingErrorKind {
+    #[cfg(test)]
     InvalidSchema,
     InvalidProviderIdentity,
     SourceMismatch,
@@ -311,14 +322,26 @@ pub(crate) struct FullSourceRustBindingError {
     message: String,
 }
 
+pub(crate) struct FullSourceRustProviderBindingValidationInput<'a> {
+    pub(crate) metadata: &'a RustSourceProviderMetadata,
+    pub(crate) observed_receipts: &'a [RustProviderObservedBuildReceipt],
+    pub(crate) binding: &'a FullSourceRustProviderBindingReceipt,
+    pub(crate) observed_admission: &'a FullSourceNativeProviderAdmissionIdentity,
+    pub(crate) observed_native_artifacts: &'a [FullSourceNativeArtifactBinding],
+    pub(crate) observed_host_tools: &'a FullSourceRustHostToolManifest,
+}
+
 pub(crate) fn validate_full_source_rust_provider_binding(
-    metadata: &RustSourceProviderMetadata,
-    observed_receipts: &[RustProviderObservedBuildReceipt],
-    binding: &FullSourceRustProviderBindingReceipt,
-    observed_admission: &FullSourceNativeProviderAdmissionIdentity,
-    observed_native_artifacts: &[FullSourceNativeArtifactBinding],
-    observed_host_tools: &FullSourceRustHostToolManifest,
+    input: FullSourceRustProviderBindingValidationInput<'_>,
 ) -> Result<FullSourceRustProviderBindingValidation, FullSourceRustBindingError> {
+    let FullSourceRustProviderBindingValidationInput {
+        metadata,
+        observed_receipts,
+        binding,
+        observed_admission,
+        observed_native_artifacts,
+        observed_host_tools,
+    } = input;
     let provider = validate_generic_rust_provider(metadata, observed_receipts)?;
     validate_binding_header(metadata, binding, &provider.policy_digest_blake3)?;
     let host_tool_manifest_digest_blake3 = validate_full_source_rust_host_tool_manifest(observed_host_tools)?;
@@ -365,6 +388,7 @@ pub(crate) fn validate_full_source_rust_provider_binding(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn validate_full_source_toolchain_closure_binding(
     closure: &ToolchainClosureManifest,
     binding: &FullSourceToolchainClosureBinding,
@@ -487,6 +511,7 @@ pub(crate) fn canonical_full_source_rust_binding_bytes(
     })
 }
 
+#[cfg(test)]
 impl FullSourceRustBindingError {
     pub(crate) fn kind(&self) -> FullSourceRustBindingErrorKind {
         self.kind
@@ -857,6 +882,7 @@ fn validate_zero_exceptions(binding: &FullSourceRustProviderBindingReceipt) -> R
     require_empty("seed_exceptions", &binding.seed_exceptions)
 }
 
+#[cfg(test)]
 fn validate_closure_binding_header(
     binding: &FullSourceToolchainClosureBinding,
 ) -> Result<(), FullSourceRustBindingError> {
@@ -920,6 +946,7 @@ fn digest_host_tool_manifest(manifest: &FullSourceRustHostToolManifest) -> Resul
     digest_payload("mantle-full-source-rust-host-tools-digest-v1", &normalize_host_tool_manifest(manifest))
 }
 
+#[cfg(test)]
 fn digest_closure_binding(binding: &FullSourceToolchainClosureBinding) -> Result<String, FullSourceRustBindingError> {
     digest_payload(FULL_SOURCE_CLOSURE_DIGEST_CONTEXT, binding)
 }
@@ -1102,9 +1129,9 @@ fn validate_authenticated_source_url(url: &str) -> Result<(), FullSourceRustBind
 }
 
 fn validate_sha256_digest(label: &str, digest: &str) -> Result<(), FullSourceRustBindingError> {
-    let valid_length = digest.len() == SHA256_HEX_LENGTH;
-    let valid_alphabet = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if valid_length && valid_alphabet {
+    let is_valid_length = digest.len() == SHA256_HEX_LENGTH;
+    let is_valid_alphabet = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if is_valid_length && is_valid_alphabet {
         return Ok(());
     }
     Err(binding_error(
@@ -1149,9 +1176,9 @@ fn validate_environmental_assumptions(assumptions: &[String]) -> Result<(), Full
 }
 
 fn validate_digest(label: &str, digest: &str) -> Result<(), FullSourceRustBindingError> {
-    let valid_length = digest.len() == BLAKE3_HEX_LENGTH;
-    let valid_alphabet = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if valid_length && valid_alphabet {
+    let is_valid_length = digest.len() == BLAKE3_HEX_LENGTH;
+    let is_valid_alphabet = digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if is_valid_length && is_valid_alphabet {
         return Ok(());
     }
     Err(binding_error(
@@ -1257,14 +1284,16 @@ mod tests {
         binding: &FullSourceRustProviderBindingReceipt,
         observed_admission: &FullSourceNativeProviderAdmissionIdentity,
     ) -> Result<FullSourceRustProviderBindingValidation, FullSourceRustBindingError> {
-        super::validate_full_source_rust_provider_binding(
+        let native_artifacts = valid_native_artifacts();
+        let host_tools = valid_host_tool_manifest();
+        super::validate_full_source_rust_provider_binding(super::FullSourceRustProviderBindingValidationInput {
             metadata,
             observed_receipts,
             binding,
             observed_admission,
-            &valid_native_artifacts(),
-            &valid_host_tool_manifest(),
-        )
+            observed_native_artifacts: &native_artifacts,
+            observed_host_tools: &host_tools,
+        })
     }
 
     #[test]

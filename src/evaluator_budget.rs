@@ -232,12 +232,58 @@ pub fn worker_main() -> Result<(), RunError> {
 }
 
 #[cfg(debug_assertions)]
+const PANIC_FIXTURE_EXIT_CODE: i32 = 101;
+
+#[cfg(debug_assertions)]
+fn run_fixture_sleep_and_reply(request: &EvaluatorWorkerRequest, is_ignore_sigterm: bool) -> Result<(), RunError> {
+    if is_ignore_sigterm {
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    }
+    let sleep_ms = request
+        .policy
+        .wall_time_ms_max
+        .checked_add(request.policy.shutdown_grace_ms)
+        .and_then(|value| value.checked_add(FIXTURE_SLEEP_EXTRA_MS))
+        .ok_or_else(|| RunError::Internal("fixture sleep overflow".to_string()))?;
+    thread::sleep(Duration::from_millis(sleep_ms));
+    let response = execute_worker_request(request)?;
+    write_worker_response(&response, request.policy.response_bytes_max)
+}
+
+#[cfg(debug_assertions)]
+fn run_fixture_flood(request: &EvaluatorWorkerRequest, is_stderr: bool) -> Result<(), RunError> {
+    let limit = if is_stderr {
+        request.policy.stderr_bytes_max
+    } else {
+        request.policy.response_bytes_max
+    };
+    let byte_count = limit
+        .checked_add(FIXTURE_OUTPUT_EXTRA_BYTES)
+        .ok_or_else(|| RunError::Internal("fixture output size overflow".to_string()))?;
+    let byte_count =
+        usize::try_from(byte_count).map_err(|_| RunError::Internal("fixture output size overflow".to_string()))?;
+    if is_stderr {
+        io::stderr()
+            .write_all(&vec![b'e'; byte_count])
+            .map_err(|error| RunError::Internal(format!("writing fixture stderr: {error}")))?;
+        let response = execute_worker_request(request)?;
+        return write_worker_response(&response, request.policy.response_bytes_max);
+    }
+    write_fixture_bytes(&vec![b'x'; byte_count])
+}
+
+#[cfg(debug_assertions)]
 pub fn worker_fixture_main(behavior: &str) -> Result<(), RunError> {
     let request_bytes = read_one_frame(io::stdin(), ABSOLUTE_PROTOCOL_BYTES_MAX).map_err(protocol_error)?;
     let request: EvaluatorWorkerRequest = postcard::from_bytes(&request_bytes)
         .map_err(|error| RunError::Internal(format!("evaluation-budget-fixture-request-decode:{error}")))?;
     match behavior {
-        "panic" => panic!("intentional evaluator worker fixture panic"),
+        "panic" => {
+            io::stderr()
+                .write_all(b"intentional evaluator worker fixture panic\n")
+                .map_err(|error| RunError::Internal(format!("writing fixture panic notice: {error}")))?;
+            std::process::exit(PANIC_FIXTURE_EXIT_CODE);
+        }
         "signal" => {
             unsafe { libc::raise(libc::SIGTERM) };
             Err(RunError::Internal("evaluation worker signal fixture returned".to_string()))
@@ -245,9 +291,10 @@ pub fn worker_fixture_main(behavior: &str) -> Result<(), RunError> {
         "memory-limit" => std::process::exit(MEMORY_LIMIT_EXIT_CODE),
         "cpu-exhaustion" => {
             let mut counter = 0_u64;
-            loop {
+            for _ in 0..u64::MAX {
                 counter = std::hint::black_box(counter.wrapping_add(1));
             }
+            Err(RunError::Internal(format!("cpu exhaustion fixture completed unexpectedly: {counter}")))
         }
         "memory-exhaustion" => {
             let allocation_bytes = request
@@ -264,16 +311,7 @@ pub fn worker_fixture_main(behavior: &str) -> Result<(), RunError> {
             Err(RunError::Internal("memory exhaustion fixture exceeded the configured address space".to_string()))
         }
         "malformed-frame" => write_fixture_bytes(b"not-a-valid-frame"),
-        "response-flood" => {
-            let byte_count = request
-                .policy
-                .response_bytes_max
-                .checked_add(FIXTURE_OUTPUT_EXTRA_BYTES)
-                .ok_or_else(|| RunError::Internal("fixture response size overflow".to_string()))?;
-            let byte_count = usize::try_from(byte_count)
-                .map_err(|_| RunError::Internal("fixture response size overflow".to_string()))?;
-            write_fixture_bytes(&vec![b'x'; byte_count])
-        }
+        "response-flood" => run_fixture_flood(&request, false),
         "stderr-path" => {
             let protected =
                 request.imports.first().map(|value| value.canonical_path.as_bytes()).unwrap_or(b"no-import-root");
@@ -283,43 +321,9 @@ pub fn worker_fixture_main(behavior: &str) -> Result<(), RunError> {
             let response = execute_worker_request(&request)?;
             write_worker_response(&response, request.policy.response_bytes_max)
         }
-        "stderr-flood" => {
-            let byte_count = request
-                .policy
-                .stderr_bytes_max
-                .checked_add(FIXTURE_OUTPUT_EXTRA_BYTES)
-                .ok_or_else(|| RunError::Internal("fixture stderr size overflow".to_string()))?;
-            let byte_count = usize::try_from(byte_count)
-                .map_err(|_| RunError::Internal("fixture stderr size overflow".to_string()))?;
-            io::stderr()
-                .write_all(&vec![b'e'; byte_count])
-                .map_err(|error| RunError::Internal(format!("writing fixture stderr: {error}")))?;
-            let response = execute_worker_request(&request)?;
-            write_worker_response(&response, request.policy.response_bytes_max)
-        }
-        "late-success" => {
-            let sleep_ms = request
-                .policy
-                .wall_time_ms_max
-                .checked_add(request.policy.shutdown_grace_ms)
-                .and_then(|value| value.checked_add(FIXTURE_SLEEP_EXTRA_MS))
-                .ok_or_else(|| RunError::Internal("fixture sleep overflow".to_string()))?;
-            thread::sleep(Duration::from_millis(sleep_ms));
-            let response = execute_worker_request(&request)?;
-            write_worker_response(&response, request.policy.response_bytes_max)
-        }
-        "ignore-terminate" => {
-            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
-            let sleep_ms = request
-                .policy
-                .wall_time_ms_max
-                .checked_add(request.policy.shutdown_grace_ms)
-                .and_then(|value| value.checked_add(FIXTURE_SLEEP_EXTRA_MS))
-                .ok_or_else(|| RunError::Internal("fixture sleep overflow".to_string()))?;
-            thread::sleep(Duration::from_millis(sleep_ms));
-            let response = execute_worker_request(&request)?;
-            write_worker_response(&response, request.policy.response_bytes_max)
-        }
+        "stderr-flood" => run_fixture_flood(&request, true),
+        "late-success" => run_fixture_sleep_and_reply(&request, false),
+        "ignore-terminate" => run_fixture_sleep_and_reply(&request, true),
         "success" => {
             let response = execute_worker_request(&request)?;
             write_worker_response(&response, request.policy.response_bytes_max)
@@ -583,7 +587,7 @@ fn run_observe_only(request: &EvaluatorWorkerRequest, policy_ref: &str) -> Resul
     let source = std::str::from_utf8(&request.source_bytes)
         .map_err(|error| RunError::Eval(format!("evaluation-budget-source-utf8:{error}")))?;
     let import_paths = request_import_paths(request);
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let evaluated = evaluate_request_payload(request, source, &import_paths);
     let wall_time_ms = elapsed_millis(started)?;
     let (output_json, error_class, exit_kind, evaluator) = match evaluated {
@@ -594,17 +598,18 @@ fn run_observe_only(request: &EvaluatorWorkerRequest, policy_ref: &str) -> Resul
         Err(error) => {
             let rendered = error.to_string();
             let error_class = evaluation_error_class(&rendered);
-            let evaluator = failed_evaluator_observation(Some(&rendered));
+            let evaluator = failed_evaluator_observation(Some(&rendered))?;
             (None, Some(error_class), WorkerExitKind::EvaluationErrorResponse, evaluator)
         }
     };
     let teardown = completed_teardown(output_json.is_some() || error_class.is_some());
+    let metrics = observe_only_metrics(request, &evaluator, wall_time_ms)?;
     let report = build_report(
         &request.request_ref,
         policy_ref,
         EvaluationMode::ObserveOnly,
         TerminalFacts { teardown, exit_kind },
-        observe_only_metrics(request, &evaluator, wall_time_ms),
+        metrics,
         Some(evaluator),
         error_class.clone(),
         String::new(),
@@ -623,7 +628,7 @@ fn run_enforced(
     let evaluator = response.map(|value| value.evaluator.clone());
     let output_json = response.and_then(|value| value.output_json.clone());
     let error_class = response.and_then(|value| value.error_class.clone()).or_else(|| worker.protocol_error.clone());
-    let metrics = enforced_metrics(&request, response, worker.wall_time_ms);
+    let metrics = enforced_metrics(&request, response, worker.wall_time_ms)?;
     let bounded_stderr = redact_worker_stderr(&worker.stderr.bytes, &request);
     let report = build_report(
         &request.request_ref,
@@ -662,13 +667,15 @@ fn run_owned_worker(request: &EvaluatorWorkerRequest, cancellation: Arc<AtomicBo
     let stdout_reader = spawn_bounded_reader(stdout, stdout_limit);
     let stderr_reader = spawn_bounded_reader(stderr, request.policy.stderr_bytes_max);
     write_child_request(&mut child, &framed)?;
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let mut wait = wait_for_worker(&mut child, &request.policy, &cancellation)?;
     apply_test_reap_failure(&mut wait);
     let wall_time_ms = elapsed_millis(started)?;
     let stdout = join_capture(stdout_reader, "stdout")?;
     let stderr = join_capture(stderr_reader, "stderr")?;
     let (response, exit_kind, protocol_error) = classify_worker_output(&wait.status, &stdout, &stderr, request);
+    let stderr_bytes = u64::try_from(stderr.bytes.len())
+        .map_err(|_| RunError::Internal("worker stderr byte count overflowed u64".to_string()))?;
     let teardown = TeardownFacts {
         cancellation_requested: wait.cancellation_requested,
         deadline_exceeded: wait.deadline_exceeded,
@@ -676,7 +683,7 @@ fn run_owned_worker(request: &EvaluatorWorkerRequest, cancellation: Arc<AtomicBo
         kill_sent: wait.kill_sent,
         reaped: wait.reaped,
         response_present: response.is_some(),
-        stderr_bytes: u64::try_from(stderr.bytes.len()).unwrap_or(u64::MAX),
+        stderr_bytes,
         stderr_truncated: stderr.truncated,
     };
     Ok(WorkerRun {
@@ -770,13 +777,14 @@ fn wait_for_worker(
     policy: &EvaluationBudgetPolicy,
     cancellation: &AtomicBool,
 ) -> Result<WaitResult, RunError> {
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let deadline = Duration::from_millis(policy.wall_time_ms_max);
     loop {
-        let cancellation_requested = cancellation.load(Ordering::Acquire);
-        let deadline_exceeded = started.elapsed() >= deadline;
-        if cancellation_requested || deadline_exceeded {
-            return terminate_and_reap(child, policy, cancellation_requested, deadline_exceeded);
+        let is_cancellation_requested = cancellation.load(Ordering::Acquire);
+        let is_deadline_exceeded =
+            crate::host_environment::monotonic_now().saturating_duration_since(started) >= deadline;
+        if is_cancellation_requested || is_deadline_exceeded {
+            return terminate_and_reap(child, policy, is_cancellation_requested, is_deadline_exceeded);
         }
         if let Some(status) =
             child.try_wait().map_err(|error| RunError::Internal(format!("polling evaluator worker: {error}")))?
@@ -800,10 +808,10 @@ fn terminate_and_reap(
     cancellation_requested: bool,
     deadline_exceeded: bool,
 ) -> Result<WaitResult, RunError> {
-    let terminate_sent = send_terminate(child);
+    let is_terminate_sent = send_terminate(child);
     let grace = Duration::from_millis(policy.shutdown_grace_ms);
-    let grace_started = Instant::now();
-    while grace_started.elapsed() < grace {
+    let grace_started = crate::host_environment::monotonic_now();
+    while crate::host_environment::monotonic_now().saturating_duration_since(grace_started) < grace {
         if let Some(status) = child
             .try_wait()
             .map_err(|error| RunError::Internal(format!("polling terminated evaluator worker: {error}")))?
@@ -812,7 +820,7 @@ fn terminate_and_reap(
                 status,
                 cancellation_requested,
                 deadline_exceeded,
-                terminate_sent,
+                terminate_sent: is_terminate_sent,
                 kill_sent: false,
                 reaped: true,
             });
@@ -825,7 +833,7 @@ fn terminate_and_reap(
         status,
         cancellation_requested,
         deadline_exceeded,
-        terminate_sent,
+        terminate_sent: is_terminate_sent,
         kill_sent: true,
         reaped: true,
     })
@@ -906,7 +914,7 @@ fn execute_worker_request(request: &EvaluatorWorkerRequest) -> Result<EvaluatorW
     let source = std::str::from_utf8(&request.source_bytes)
         .map_err(|error| RunError::Eval(format!("evaluation-budget-source-utf8:{error}")))?;
     let import_paths = request_import_paths(request);
-    let started = Instant::now();
+    let started = crate::host_environment::monotonic_now();
     let evaluated = evaluate_request_payload(request, source, &import_paths);
     let wall_time_ms = elapsed_millis(started)?;
     let process = process_observation(wall_time_ms)?;
@@ -923,7 +931,7 @@ fn execute_worker_request(request: &EvaluatorWorkerRequest) -> Result<EvaluatorW
             let (diagnostics, _) =
                 truncate_diagnostics(&diagnostics, request.policy.diagnostics_max, request.policy.diagnostic_bytes_max)
                     .map_err(budget_error)?;
-            let evaluator = failed_evaluator_observation(diagnostics.first());
+            let evaluator = failed_evaluator_observation(diagnostics.first())?;
             (WorkerResponseStatus::EvaluationError, None, Some(error_class), diagnostics, evaluator)
         }
     };
@@ -1004,7 +1012,9 @@ fn evaluate_root_request(
             values
         }
         EvaluationOperation::AllRoots => session.force_all_roots()?,
-        EvaluationOperation::WholeValue => unreachable!("whole-value requests do not enter root evaluation"),
+        EvaluationOperation::WholeValue => {
+            return Err(crunch_eval::Error::Boundary("whole-value requests do not enter root evaluation".to_string()));
+        }
     };
     let selected_root_count = u32::try_from(roots.len())
         .map_err(|_| crunch_eval::Error::Boundary("selected root count overflow".to_string()))?;
@@ -1019,7 +1029,9 @@ fn evaluate_root_request(
             RootShape::Array => serde_json::Value::Array(roots.iter().map(|(_, value)| value.clone()).collect()),
             RootShape::Record => root_object(&roots),
         },
-        EvaluationOperation::WholeValue => unreachable!("whole-value requests do not enter root rendering"),
+        EvaluationOperation::WholeValue => {
+            return Err(crunch_eval::Error::Boundary("whole-value requests do not enter root rendering".to_string()));
+        }
     };
     let output_json = serde_json::to_string_pretty(&value)
         .map_err(|error| crunch_eval::Error::Serde(format!("serializing root result: {error}")))?;
@@ -1060,10 +1072,14 @@ fn successful_evaluator_observation(
     })
 }
 
-fn failed_evaluator_observation(error: Option<&String>) -> EvaluatorObservation {
+fn failed_evaluator_observation(error: Option<&String>) -> Result<EvaluatorObservation, RunError> {
     let diagnostic_count = if error.is_some() { 1 } else { 0 };
-    let diagnostic_bytes = error.map(|value| u64::try_from(value.len()).unwrap_or(u64::MAX)).unwrap_or(0);
-    EvaluatorObservation {
+    let diagnostic_bytes = match error {
+        Some(value) => u64::try_from(value.len())
+            .map_err(|_| RunError::Internal("evaluation diagnostic byte length overflow".to_string()))?,
+        None => 0,
+    };
+    Ok(EvaluatorObservation {
         imported_module_count: None,
         discovered_root_count: None,
         selected_root_count: 0,
@@ -1071,7 +1087,7 @@ fn failed_evaluator_observation(error: Option<&String>) -> EvaluatorObservation 
         actual_nonselected_evaluation_count: None,
         diagnostic_count,
         diagnostic_bytes,
-    }
+    })
 }
 
 fn diagnostic_facts(diagnostics: &[String]) -> Result<(u32, u64), RunError> {
@@ -1214,10 +1230,13 @@ fn spawn_bounded_reader(
     bytes_max: u64,
 ) -> thread::JoinHandle<Result<BoundedCapture, io::Error>> {
     thread::spawn(move || {
-        let limit = usize::try_from(bytes_max).unwrap_or(usize::MAX);
-        let mut retained = Vec::with_capacity(limit.min(POLICY_FILE_BYTES_MAX as usize));
+        let limit = usize::try_from(bytes_max)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "worker capture byte limit exceeded usize"))?;
+        let max_prealloc = usize::try_from(POLICY_FILE_BYTES_MAX)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "policy file limit exceeded usize"))?;
+        let mut retained = Vec::with_capacity(limit.min(max_prealloc));
         let mut chunk = [0_u8; 8_192];
-        let mut truncated = false;
+        let mut is_truncated = false;
         loop {
             let count = reader.read(&mut chunk)?;
             if count == 0 {
@@ -1227,12 +1246,12 @@ fn spawn_bounded_reader(
             let retained_count = count.min(available);
             retained.extend_from_slice(&chunk[..retained_count]);
             if retained_count < count {
-                truncated = true;
+                is_truncated = true;
             }
         }
         Ok(BoundedCapture {
             bytes: retained,
-            truncated,
+            truncated: is_truncated,
         })
     })
 }
@@ -1251,8 +1270,8 @@ fn observe_only_metrics(
     request: &EvaluatorWorkerRequest,
     evaluator: &EvaluatorObservation,
     wall_time_ms: u64,
-) -> Vec<MetricFact> {
-    let mut metrics = common_request_metrics(request);
+) -> Result<Vec<MetricFact>, RunError> {
+    let mut metrics = common_request_metrics(request)?;
     append_evaluator_metrics(&mut metrics, Some(evaluator));
     metrics.push(metric_fact(
         "wall_time",
@@ -1269,15 +1288,15 @@ fn observe_only_metrics(
         "in-process-path-has-no-operation-scoped-cpu-observation",
     ));
     metrics.push(unavailable_metric("peak_rss", "bytes", "in-process-path-has-no-operation-scoped-peak-rss"));
-    metrics
+    Ok(metrics)
 }
 
 fn enforced_metrics(
     request: &EvaluatorWorkerRequest,
     response: Option<&EvaluatorWorkerResponse>,
     wall_time_ms: u64,
-) -> Vec<MetricFact> {
-    let mut metrics = common_request_metrics(request);
+) -> Result<Vec<MetricFact>, RunError> {
+    let mut metrics = common_request_metrics(request)?;
     metrics.push(metric_fact(
         "wall_time",
         "milliseconds",
@@ -1337,7 +1356,7 @@ fn enforced_metrics(
             metrics.push(unavailable_metric("peak_rss", "bytes", "worker-ended-without-a-valid-response"));
         }
     }
-    metrics
+    Ok(metrics)
 }
 
 fn append_evaluator_metrics(metrics: &mut Vec<MetricFact>, evaluator: Option<&EvaluatorObservation>) {
@@ -1375,11 +1394,14 @@ fn append_evaluator_metrics(metrics: &mut Vec<MetricFact>, evaluator: Option<&Ev
     ));
 }
 
-fn common_request_metrics(request: &EvaluatorWorkerRequest) -> Vec<MetricFact> {
-    let source_bytes = u64::try_from(request.source_bytes.len()).unwrap_or(u64::MAX);
-    let import_roots = u64::try_from(request.imports.len()).unwrap_or(u64::MAX);
-    let selected_roots = u64::try_from(request.selected_roots.len()).unwrap_or(u64::MAX);
-    vec![
+fn common_request_metrics(request: &EvaluatorWorkerRequest) -> Result<Vec<MetricFact>, RunError> {
+    let source_bytes = u64::try_from(request.source_bytes.len())
+        .map_err(|_| RunError::Internal("source byte count overflowed u64".to_string()))?;
+    let import_roots = u64::try_from(request.imports.len())
+        .map_err(|_| RunError::Internal("import root count overflowed u64".to_string()))?;
+    let selected_roots = u64::try_from(request.selected_roots.len())
+        .map_err(|_| RunError::Internal("selected root count overflowed u64".to_string()))?;
+    Ok(vec![
         metric_fact(
             "source_bytes",
             "bytes",
@@ -1426,7 +1448,7 @@ fn common_request_metrics(request: &EvaluatorWorkerRequest) -> Vec<MetricFact> {
             None,
         ),
         unavailable_metric("actual_nonselected_evaluation_count", "count", "nickel-does-not-expose-this-observation"),
-    ]
+    ])
 }
 
 fn optional_observed_metric(
@@ -1519,7 +1541,7 @@ fn schedule_test_cancellation(
 }
 
 fn elapsed_millis(started: Instant) -> Result<u64, RunError> {
-    u64::try_from(started.elapsed().as_millis())
+    u64::try_from(crate::host_environment::monotonic_now().saturating_duration_since(started).as_millis())
         .map_err(|_| RunError::Internal("evaluation wall time overflow".to_string()))
 }
 

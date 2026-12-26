@@ -157,6 +157,79 @@ pub(crate) struct ColdProviderObservation {
     pub(crate) toolchain_closure_path: PathBuf,
 }
 
+struct ColdStageEvidenceInput<'a> {
+    root: &'a Path,
+    plan: &'a SourceBuiltFixedPointPlan,
+    providers: &'a ColdProviderObservation,
+    fixed_point: &'a FixedPointObservation,
+    closure_digest: &'a str,
+    actions: &'a ActionEvidence,
+}
+
+struct MantleStageEvidenceSpec<'a> {
+    stage_id: &'a str,
+    role: ProofOutputRole,
+    orchestrator: &'a str,
+    observed: &'a FixedPointStageObservation,
+    closure_path: &'a str,
+    closure_digest: &'a str,
+}
+
+struct RebuildAuthorityInput<'a> {
+    proof_root: &'a Path,
+    plan: &'a SourceBuiltFixedPointPlan,
+    fixed_point: &'a FixedPointObservation,
+    rustc_path: &'a Path,
+    provider_size_bytes: u64,
+    rust_provider_digest_blake3: &'a str,
+    provider_identity_digest_blake3: &'a str,
+    extension: &'a SourceBuiltReceiptExtension,
+}
+
+struct RebuildAuthorityOutputs {
+    descriptor: ContentBoundRebuildDescriptor,
+    descriptor_digest: String,
+    authority_plan: RebuildAuthorityPlan,
+    authority_plan_digest: String,
+}
+
+struct DeterministicRunSpec<'a> {
+    run_id: &'a str,
+    perturbation_case: &'a str,
+    output_store_path: &'a str,
+    output_root_identity: &'a str,
+    sandbox_profile_identity: &'a str,
+    output_digest: &'a str,
+    descriptor_digest: &'a str,
+    authority_plan_digest: &'a str,
+    approved_reads: &'a [String],
+}
+
+fn assemble_cold_provider_evidence(
+    proof_root: &Path,
+    providers: &ColdProviderObservation,
+    stages: &[SourceBuiltStageEvidence],
+    actions: &ActionEvidence,
+) -> Result<ColdProviderEvidence, RunError> {
+    let rust_journal = &stages
+        .iter()
+        .find(|stage| stage.stage_id == "full-source-rust-provider")
+        .ok_or_else(|| receipt_error("missing actual Rust stage journal".into()))?
+        .execution_journal_path;
+    Ok(ColdProviderEvidence {
+        native_provider_path: relative_path(proof_root, &providers.native_provider_path)?,
+        rust_provider_path: relative_path(proof_root, &providers.rust_provider_path)?,
+        rustc: measured_binding(proof_root, &providers.rustc_path, "full-source-rust-provider", rust_journal, actions)?,
+        toolchain_closure: measured_binding(
+            proof_root,
+            &providers.toolchain_closure_path,
+            "full-source-rust-provider",
+            rust_journal,
+            actions,
+        )?,
+    })
+}
+
 pub(crate) fn write_cold_source_built_fixed_point_receipt(
     proof_root: &Path,
     plan: &SourceBuiltFixedPointPlan,
@@ -167,30 +240,15 @@ pub(crate) fn write_cold_source_built_fixed_point_receipt(
     let fixed_point = observe_fixed_point(proof_root, plan, &actions)?;
     let closure_digest =
         measure_artifact(proof_root, &relative_path(proof_root, &providers.toolchain_closure_path)?)?.1;
-    let stages = cold_stage_evidence(proof_root, plan, providers, &fixed_point, &closure_digest, &actions)?;
-    let rust_journal = &stages
-        .iter()
-        .find(|stage| stage.stage_id == "full-source-rust-provider")
-        .ok_or_else(|| receipt_error("missing actual Rust stage journal".into()))?
-        .execution_journal_path;
-    let cold_provider = ColdProviderEvidence {
-        native_provider_path: relative_path(proof_root, &providers.native_provider_path)?,
-        rust_provider_path: relative_path(proof_root, &providers.rust_provider_path)?,
-        rustc: measured_binding(
-            proof_root,
-            &providers.rustc_path,
-            "full-source-rust-provider",
-            rust_journal,
-            &actions,
-        )?,
-        toolchain_closure: measured_binding(
-            proof_root,
-            &providers.toolchain_closure_path,
-            "full-source-rust-provider",
-            rust_journal,
-            &actions,
-        )?,
-    };
+    let stages = cold_stage_evidence(&ColdStageEvidenceInput {
+        root: proof_root,
+        plan,
+        providers,
+        fixed_point: &fixed_point,
+        closure_digest: &closure_digest,
+        actions: &actions,
+    })?;
+    let cold_provider = assemble_cold_provider_evidence(proof_root, providers, &stages, &actions)?;
     let measured = verify_cold_provider(proof_root, plan, &stages, &cold_provider, &actions)?;
     write_json_create_new(&proof_root.join(STAGE_EVIDENCE_FILE), &stages)?;
     let stage_evidence_digest_blake3 = hash_file(&proof_root.join(STAGE_EVIDENCE_FILE))?;
@@ -221,25 +279,17 @@ pub(crate) fn write_cold_source_built_fixed_point_receipt(
         action_evidence: actions.binding,
         non_claims: NON_CLAIMS.iter().map(|value| (*value).to_string()).collect(),
     };
-    let (descriptor, descriptor_digest, authority_plan, authority_plan_digest) = rebuild_authority(
+    let authority = rebuild_authority(&RebuildAuthorityInput {
         proof_root,
         plan,
-        &fixed_point,
-        &providers.rustc_path,
-        measured.provider_size_bytes,
-        &extension.rust_provider_digest_blake3,
-        &identity,
-        &extension,
-    )?;
-    let core = deterministic_receipt(
-        plan,
-        &fixed_point,
-        &identity,
-        descriptor,
-        descriptor_digest,
-        authority_plan,
-        authority_plan_digest,
-    )?;
+        fixed_point: &fixed_point,
+        rustc_path: &providers.rustc_path,
+        provider_size_bytes: measured.provider_size_bytes,
+        rust_provider_digest_blake3: &extension.rust_provider_digest_blake3,
+        provider_identity_digest_blake3: &identity,
+        extension: &extension,
+    })?;
+    let core = deterministic_receipt(plan, &fixed_point, &identity, authority)?;
     let receipt_path = proof_root.join(FINAL_RECEIPT_FILE);
     write_extended_receipt(&receipt_path, &core, &extension)?;
     verify_source_built_fixed_point_receipt(proof_root, &receipt_path).map(|_| ())
@@ -290,121 +340,117 @@ fn measured_binding(
     Err(receipt_error(format!("actual artifact {} has no reconciled {stage_id} producer", path.display())))
 }
 
-fn cold_stage_evidence(
-    root: &Path,
-    plan: &SourceBuiltFixedPointPlan,
-    providers: &ColdProviderObservation,
-    fixed_point: &FixedPointObservation,
-    closure_digest: &str,
-    actions: &ActionEvidence,
-) -> Result<Vec<SourceBuiltStageEvidence>, RunError> {
-    if providers.stages.len() != plan.stages.len() {
+fn build_cold_stage_entry(
+    input: &ColdStageEvidenceInput<'_>,
+    closure_path: &str,
+    planned: &crate::source_built_fixed_point::SourceBuiltFixedPointStagePlan,
+    observed: &ColdStageObservation,
+) -> Result<SourceBuiltStageEvidence, RunError> {
+    if observed.stage_id != planned.stage_id {
+        return Err(receipt_error("cold observation stage order differs from proof".into()));
+    }
+    let journal = relative_path(input.root, &observed.execution_journal_path)?;
+    let output_path = relative_path(input.root, &observed.output_path)?;
+    let event = input
+        .actions
+        .events
+        .iter()
+        .find(|event| {
+            event.action_id == observed.producer_action_id
+                && event.kind == crate::source_built_fixed_point_action_trust::ExecutionEventKind::BuildExecution
+        })
+        .ok_or_else(|| receipt_error("cold output lacks an actual reconciled producer completion".into()))?;
+    let mut stage = match planned.output {
+        ProofOutputRole::MantleStage1 => mantle_stage_evidence(&MantleStageEvidenceSpec {
+            stage_id: "mantle-stage1",
+            role: planned.output,
+            orchestrator: "host-mantle",
+            observed: &input.fixed_point.stage1,
+            closure_path,
+            closure_digest: input.closure_digest,
+        }),
+        ProofOutputRole::MantleStage2 => mantle_stage_evidence(&MantleStageEvidenceSpec {
+            stage_id: "mantle-stage2",
+            role: planned.output,
+            orchestrator: "stage1-mantle",
+            observed: &input.fixed_point.stage2,
+            closure_path,
+            closure_digest: input.closure_digest,
+        }),
+        _ => SourceBuiltStageEvidence {
+            stage_id: observed.stage_id.clone(),
+            output_role: planned.output,
+            status: STAGE_STATUS_COMPLETE.into(),
+            orchestrator: "host-mantle".into(),
+            executable_identity: format!("blake3:{}", event.executable_digest_blake3),
+            transcript_path: journal.clone(),
+            transcript_digest_blake3: hash_file(&evidence_path(input.root, &journal)?)?,
+            audit_paths: Vec::new(),
+            audit_digests_blake3: Vec::new(),
+            output_path: output_path.clone(),
+            output_digest_blake3: measure_artifact(input.root, &output_path)?.1,
+            producer_action_id: String::new(),
+            output_id: String::new(),
+            execution_journal_path: String::new(),
+            execution_journal_digest_blake3: String::new(),
+            authority_violations: Vec::new(),
+            fallback_events: Vec::new(),
+        },
+    };
+    if stage.output_path != output_path {
+        return Err(receipt_error("cold Mantle output differs from actual manifest".into()));
+    }
+    stage.producer_action_id = observed.producer_action_id.clone();
+    stage.output_id = observed.output_id.clone();
+    stage.execution_journal_path = journal;
+    stage.execution_journal_digest_blake3 = hash_file(&observed.execution_journal_path)?;
+    if let Some(audit) = &observed.native_publication_audit_path {
+        if planned.output != ProofOutputRole::FullSourceNativeProvider {
+            return Err(receipt_error("native publication audit attached to a different stage".into()));
+        }
+        stage.audit_paths.push(relative_path(input.root, audit)?);
+        stage.audit_digests_blake3.push(hash_file(audit)?);
+    }
+    Ok(stage)
+}
+
+fn cold_stage_evidence(input: &ColdStageEvidenceInput<'_>) -> Result<Vec<SourceBuiltStageEvidence>, RunError> {
+    if input.providers.stages.len() != input.plan.stages.len() {
         return Err(receipt_error("cold observations omit or add stages".into()));
     }
     let mut stages = Vec::with_capacity(STAGE_EVIDENCE_COUNT);
-    let closure_path = relative_path(root, &providers.toolchain_closure_path)?;
-    for (planned, observed) in plan.stages.iter().zip(&providers.stages) {
-        if observed.stage_id != planned.stage_id {
-            return Err(receipt_error("cold observation stage order differs from proof".into()));
-        }
-        let journal = relative_path(root, &observed.execution_journal_path)?;
-        let output_path = relative_path(root, &observed.output_path)?;
-        let event = actions
-            .events
-            .iter()
-            .find(|event| {
-                event.action_id == observed.producer_action_id
-                    && event.kind == crate::source_built_fixed_point_action_trust::ExecutionEventKind::BuildExecution
-            })
-            .ok_or_else(|| receipt_error("cold output lacks an actual reconciled producer completion".into()))?;
-        let mut stage = match planned.output {
-            ProofOutputRole::MantleStage1 => mantle_stage_evidence(
-                "mantle-stage1",
-                planned.output,
-                "host-mantle",
-                &fixed_point.stage1,
-                &closure_path,
-                closure_digest,
-            ),
-            ProofOutputRole::MantleStage2 => mantle_stage_evidence(
-                "mantle-stage2",
-                planned.output,
-                "stage1-mantle",
-                &fixed_point.stage2,
-                &closure_path,
-                closure_digest,
-            ),
-            _ => SourceBuiltStageEvidence {
-                stage_id: observed.stage_id.clone(),
-                output_role: planned.output,
-                status: STAGE_STATUS_COMPLETE.into(),
-                orchestrator: "host-mantle".into(),
-                executable_identity: format!("blake3:{}", event.executable_digest_blake3),
-                transcript_path: journal.clone(),
-                transcript_digest_blake3: hash_file(&evidence_path(root, &journal)?)?,
-                audit_paths: Vec::new(),
-                audit_digests_blake3: Vec::new(),
-                output_path: output_path.clone(),
-                output_digest_blake3: measure_artifact(root, &output_path)?.1,
-                producer_action_id: String::new(),
-                output_id: String::new(),
-                execution_journal_path: String::new(),
-                execution_journal_digest_blake3: String::new(),
-                authority_violations: Vec::new(),
-                fallback_events: Vec::new(),
-            },
-        };
-        if stage.output_path != output_path {
-            return Err(receipt_error("cold Mantle output differs from actual manifest".into()));
-        }
-        stage.producer_action_id = observed.producer_action_id.clone();
-        stage.output_id = observed.output_id.clone();
-        stage.execution_journal_path = journal;
-        stage.execution_journal_digest_blake3 = hash_file(&observed.execution_journal_path)?;
-        if let Some(audit) = &observed.native_publication_audit_path {
-            if planned.output != ProofOutputRole::FullSourceNativeProvider {
-                return Err(receipt_error("native publication audit attached to a different stage".into()));
-            }
-            stage.audit_paths.push(relative_path(root, audit)?);
-            stage.audit_digests_blake3.push(hash_file(audit)?);
-        }
-        stages.push(stage);
+    let closure_path = relative_path(input.root, &input.providers.toolchain_closure_path)?;
+    for (planned, observed) in input.plan.stages.iter().zip(&input.providers.stages) {
+        stages.push(build_cold_stage_entry(input, &closure_path, planned, observed)?);
     }
     validate_stage_evidence(&stages)?;
-    validate_stage_plan_alignment(plan, &stages)?;
-    verify_cold_stage_artifacts(root, plan, &stages, actions)?;
+    validate_stage_plan_alignment(input.plan, &stages)?;
+    verify_cold_stage_artifacts(input.root, input.plan, &stages, input.actions)?;
     Ok(stages)
 }
 
-fn mantle_stage_evidence(
-    stage_id: &str,
-    role: ProofOutputRole,
-    orchestrator: &str,
-    observed: &FixedPointStageObservation,
-    closure_path: &str,
-    closure_digest: &str,
-) -> SourceBuiltStageEvidence {
-    let audit_count = observed.audit_files.len().saturating_add(1);
+fn mantle_stage_evidence(spec: &MantleStageEvidenceSpec<'_>) -> SourceBuiltStageEvidence {
+    let audit_count = spec.observed.audit_files.len().saturating_add(1);
     let mut audit_paths = Vec::with_capacity(audit_count);
     let mut audit_digests_blake3 = Vec::with_capacity(audit_count);
-    for (path, digest) in &observed.audit_files {
+    for (path, digest) in &spec.observed.audit_files {
         audit_paths.push(path.clone());
         audit_digests_blake3.push(digest.clone());
     }
-    audit_paths.push(closure_path.into());
-    audit_digests_blake3.push(closure_digest.into());
+    audit_paths.push(spec.closure_path.into());
+    audit_digests_blake3.push(spec.closure_digest.into());
     SourceBuiltStageEvidence {
-        stage_id: stage_id.into(),
-        output_role: role,
+        stage_id: spec.stage_id.into(),
+        output_role: spec.role,
         status: STAGE_STATUS_COMPLETE.into(),
-        orchestrator: orchestrator.into(),
-        executable_identity: format!("blake3:{}", observed.orchestrator_digest_blake3),
-        transcript_path: observed.manifest_relative_path.clone(),
-        transcript_digest_blake3: observed.manifest_digest_blake3.clone(),
+        orchestrator: spec.orchestrator.into(),
+        executable_identity: format!("blake3:{}", spec.observed.orchestrator_digest_blake3),
+        transcript_path: spec.observed.manifest_relative_path.clone(),
+        transcript_digest_blake3: spec.observed.manifest_digest_blake3.clone(),
         audit_paths,
         audit_digests_blake3,
-        output_path: observed.binary_relative_path.clone(),
-        output_digest_blake3: observed.binary_digest_blake3.clone(),
+        output_path: spec.observed.binary_relative_path.clone(),
+        output_digest_blake3: spec.observed.binary_digest_blake3.clone(),
         producer_action_id: String::new(),
         output_id: String::new(),
         execution_journal_path: String::new(),
@@ -414,64 +460,24 @@ fn mantle_stage_evidence(
     }
 }
 
-fn rebuild_authority(
-    proof_root: &Path,
-    plan: &SourceBuiltFixedPointPlan,
-    fixed_point: &FixedPointObservation,
-    rustc_path: &Path,
-    provider_size_bytes: u64,
-    rust_provider_digest_blake3: &str,
-    provider_identity_digest_blake3: &str,
-    extension: &SourceBuiltReceiptExtension,
-) -> Result<(ContentBoundRebuildDescriptor, String, RebuildAuthorityPlan, String), RunError> {
-    let arguments = receipt_arguments(plan, &fixed_point.closure_policy_digest_blake3, extension)?;
-    let stage1_binary_path = crate::source_built_fixed_point_trust_report::evidence_path(
-        proof_root,
-        &fixed_point.stage1.binary_relative_path,
-    )?;
-    let stage1_binary_size_bytes = file_size(&stage1_binary_path)?;
-    let arguments_blake3 = rebuild_arguments_digest_blake3(arguments.clone())
-        .map_err(|error| receipt_error(format!("digesting rebuild arguments: {error}")))?;
-    let source_inputs = plan.source_inputs.iter().map(rebuild_source_identity).collect::<Vec<_>>();
-    if source_inputs.len() != REQUIRED_SOURCE_COUNT {
-        return Err(receipt_error("rebuild descriptor source input count is incomplete".to_string()));
+fn rebuild_content_identity(
+    name: &str,
+    role: RebuildInputRole,
+    kind: RebuildContentKind,
+    digest_blake3: String,
+    size_bytes: u64,
+) -> RebuildContentIdentity {
+    RebuildContentIdentity {
+        name: name.to_string(),
+        role,
+        kind,
+        digest_blake3,
+        size_bytes,
     }
-    let target = RebuildContentIdentity {
-        name: MANTLE_OUTPUT_NAME.to_string(),
-        role: RebuildInputRole::PublishedTarget,
-        kind: RebuildContentKind::RegularFile,
-        digest_blake3: fixed_point.stage1.binary_digest_blake3.clone(),
-        size_bytes: stage1_binary_size_bytes,
-    };
-    let recipe = RebuildContentIdentity {
-        name: PROOF_PLAN_FILE.to_string(),
-        role: RebuildInputRole::Recipe,
-        kind: RebuildContentKind::RegularFile,
-        digest_blake3: plan.plan_digest_blake3.clone(),
-        size_bytes: 1,
-    };
-    let executable = RebuildContentIdentity {
-        name: "source-built-rustc".to_string(),
-        role: RebuildInputRole::Executable,
-        kind: RebuildContentKind::RegularFile,
-        digest_blake3: hash_file(rustc_path)?,
-        size_bytes: file_size(rustc_path)?,
-    };
-    let stage1_orchestrator = RebuildContentIdentity {
-        name: "stage1-mantle-orchestrator".to_string(),
-        role: RebuildInputRole::Tool,
-        kind: RebuildContentKind::RegularFile,
-        digest_blake3: fixed_point.stage1.binary_digest_blake3.clone(),
-        size_bytes: stage1_binary_size_bytes,
-    };
-    let provider = RebuildContentIdentity {
-        name: "source-built-native-and-rust-provider-closure".to_string(),
-        role: RebuildInputRole::Provider,
-        kind: RebuildContentKind::Directory,
-        digest_blake3: provider_identity_digest_blake3.to_string(),
-        size_bytes: provider_size_bytes,
-    };
-    let run_roots = vec![
+}
+
+fn rebuild_run_roots() -> Vec<RebuildRunRootIdentity> {
+    vec![
         RebuildRunRootIdentity {
             run_id: STAGE1_RUN_ID.to_string(),
             output_root_identity: STAGE1_OUTPUT_ROOT.to_string(),
@@ -482,8 +488,67 @@ fn rebuild_authority(
             output_root_identity: STAGE2_OUTPUT_ROOT.to_string(),
             store_root_identity: STAGE2_STORE_ROOT.to_string(),
         },
-    ];
-    let descriptor = ContentBoundRebuildDescriptor {
+    ]
+}
+
+fn rebuild_policy_identities(plan: &SourceBuiltFixedPointPlan) -> RebuildPolicyIdentities {
+    RebuildPolicyIdentities {
+        sandbox_policy_blake3: plan.policies.protected_execution_policy_digest_blake3.clone(),
+        effect_policy_blake3: plan.policies.effect_policy_digest_blake3.clone(),
+        normalization_policy_blake3: plan.policies.normalization_policy_digest_blake3.clone(),
+    }
+}
+
+fn build_rebuild_descriptor(input: &RebuildAuthorityInput<'_>) -> Result<ContentBoundRebuildDescriptor, RunError> {
+    let arguments = receipt_arguments(input.plan, &input.fixed_point.closure_policy_digest_blake3, input.extension)?;
+    let stage1_binary_path = crate::source_built_fixed_point_trust_report::evidence_path(
+        input.proof_root,
+        &input.fixed_point.stage1.binary_relative_path,
+    )?;
+    let stage1_binary_size_bytes = file_size(&stage1_binary_path)?;
+    let arguments_blake3 = rebuild_arguments_digest_blake3(arguments.clone())
+        .map_err(|error| receipt_error(format!("digesting rebuild arguments: {error}")))?;
+    let source_inputs = input.plan.source_inputs.iter().map(rebuild_source_identity).collect::<Vec<_>>();
+    if source_inputs.len() != REQUIRED_SOURCE_COUNT {
+        return Err(receipt_error("rebuild descriptor source input count is incomplete".to_string()));
+    }
+    let stage1_digest = input.fixed_point.stage1.binary_digest_blake3.clone();
+    let target = rebuild_content_identity(
+        MANTLE_OUTPUT_NAME,
+        RebuildInputRole::PublishedTarget,
+        RebuildContentKind::RegularFile,
+        stage1_digest.clone(),
+        stage1_binary_size_bytes,
+    );
+    let recipe = rebuild_content_identity(
+        PROOF_PLAN_FILE,
+        RebuildInputRole::Recipe,
+        RebuildContentKind::RegularFile,
+        input.plan.plan_digest_blake3.clone(),
+        1,
+    );
+    let executable = rebuild_content_identity(
+        "source-built-rustc",
+        RebuildInputRole::Executable,
+        RebuildContentKind::RegularFile,
+        hash_file(input.rustc_path)?,
+        file_size(input.rustc_path)?,
+    );
+    let stage1_orchestrator = rebuild_content_identity(
+        "stage1-mantle-orchestrator",
+        RebuildInputRole::Tool,
+        RebuildContentKind::RegularFile,
+        stage1_digest,
+        stage1_binary_size_bytes,
+    );
+    let provider = rebuild_content_identity(
+        "source-built-native-and-rust-provider-closure",
+        RebuildInputRole::Provider,
+        RebuildContentKind::Directory,
+        input.provider_identity_digest_blake3.to_string(),
+        input.provider_size_bytes,
+    );
+    Ok(ContentBoundRebuildDescriptor {
         schema: REBUILD_DESCRIPTOR_SCHEMA.to_string(),
         target_artifacts: vec![target],
         recipe,
@@ -493,16 +558,16 @@ fn rebuild_authority(
         arguments_blake3,
         source_inputs,
         provider,
-        policies: RebuildPolicyIdentities {
-            sandbox_policy_blake3: plan.policies.protected_execution_policy_digest_blake3.clone(),
-            effect_policy_blake3: plan.policies.effect_policy_digest_blake3.clone(),
-            normalization_policy_blake3: plan.policies.normalization_policy_digest_blake3.clone(),
-        },
-        run_roots,
-    };
+        policies: rebuild_policy_identities(input.plan),
+        run_roots: rebuild_run_roots(),
+    })
+}
+
+fn rebuild_authority(input: &RebuildAuthorityInput<'_>) -> Result<RebuildAuthorityOutputs, RunError> {
+    let descriptor = build_rebuild_descriptor(input)?;
     let descriptor_digest = content_bound_rebuild_descriptor_digest_blake3(descriptor.clone())
         .map_err(|error| receipt_error(format!("validating rebuild descriptor: {error}")))?;
-    let approved_read_identities = approved_read_identities(plan, &descriptor, rust_provider_digest_blake3);
+    let approved_read_identities = approved_read_identities(input.plan, &descriptor, input.rust_provider_digest_blake3);
     let approved_read_paths_blake3 = digest_string_set(APPROVED_READ_DIGEST_DOMAIN, &approved_read_identities);
     let authority_plan = RebuildAuthorityPlan {
         schema: REBUILD_AUTHORITY_SCHEMA.to_string(),
@@ -517,44 +582,56 @@ fn rebuild_authority(
         .map_err(|error| receipt_error(format!("validating rebuild authority plan: {error}")))?;
     assert!(authority_plan.target_authority_excluded);
     debug_assert!(authority_plan.blockers.is_empty());
-    Ok((descriptor, descriptor_digest, authority_plan, authority_plan_digest))
+    Ok(RebuildAuthorityOutputs {
+        descriptor,
+        descriptor_digest,
+        authority_plan,
+        authority_plan_digest,
+    })
+}
+
+fn build_deterministic_runs(
+    fixed_point: &FixedPointObservation,
+    authority: &RebuildAuthorityOutputs,
+) -> Vec<DeterministicBuildRunReceipt> {
+    let approved_reads = &authority.authority_plan.approved_read_identities;
+    let output_digest = &fixed_point.stage1.binary_digest_blake3;
+    let stage1_path = format!("proof://{}", fixed_point.stage1.binary_relative_path);
+    let stage2_path = format!("proof://{}", fixed_point.stage2.binary_relative_path);
+    vec![
+        deterministic_run(&DeterministicRunSpec {
+            run_id: STAGE1_RUN_ID,
+            perturbation_case: STAGE1_PERTURBATION,
+            output_store_path: &stage1_path,
+            output_root_identity: STAGE1_OUTPUT_ROOT,
+            sandbox_profile_identity: STAGE1_SANDBOX,
+            output_digest,
+            descriptor_digest: &authority.descriptor_digest,
+            authority_plan_digest: &authority.authority_plan_digest,
+            approved_reads,
+        }),
+        deterministic_run(&DeterministicRunSpec {
+            run_id: STAGE2_RUN_ID,
+            perturbation_case: STAGE2_PERTURBATION,
+            output_store_path: &stage2_path,
+            output_root_identity: STAGE2_OUTPUT_ROOT,
+            sandbox_profile_identity: STAGE2_SANDBOX,
+            output_digest,
+            descriptor_digest: &authority.descriptor_digest,
+            authority_plan_digest: &authority.authority_plan_digest,
+            approved_reads,
+        }),
+    ]
 }
 
 fn deterministic_receipt(
     plan: &SourceBuiltFixedPointPlan,
     fixed_point: &FixedPointObservation,
     provider_identity_digest_blake3: &str,
-    descriptor: ContentBoundRebuildDescriptor,
-    descriptor_digest: String,
-    authority_plan: RebuildAuthorityPlan,
-    authority_plan_digest: String,
+    authority: RebuildAuthorityOutputs,
 ) -> Result<DeterministicBuildProofReceipt, RunError> {
-    let approved_reads = authority_plan.approved_read_identities.clone();
-    let output_digest = fixed_point.stage1.binary_digest_blake3.clone();
-    let runs = vec![
-        deterministic_run(
-            STAGE1_RUN_ID,
-            STAGE1_PERTURBATION,
-            &format!("proof://{}", fixed_point.stage1.binary_relative_path),
-            STAGE1_OUTPUT_ROOT,
-            STAGE1_SANDBOX,
-            &output_digest,
-            &descriptor_digest,
-            &authority_plan_digest,
-            &approved_reads,
-        ),
-        deterministic_run(
-            STAGE2_RUN_ID,
-            STAGE2_PERTURBATION,
-            &format!("proof://{}", fixed_point.stage2.binary_relative_path),
-            STAGE2_OUTPUT_ROOT,
-            STAGE2_SANDBOX,
-            &output_digest,
-            &descriptor_digest,
-            &authority_plan_digest,
-            &approved_reads,
-        ),
-    ];
+    let runs = build_deterministic_runs(fixed_point, &authority);
+    let output_digest = &fixed_point.stage1.binary_digest_blake3;
     let toolchain_provider_identity = format!(
         "provider-kind={PROOF_PROVIDER_KIND};identity-blake3={provider_identity_digest_blake3};closure-policy-blake3={}",
         fixed_point.closure_policy_digest_blake3
@@ -593,10 +670,10 @@ fn deterministic_receipt(
         ambient_host_perturbations: REQUIRED_PERTURBATIONS.iter().map(|value| (*value).to_string()).collect(),
         sandbox_profile_identities: vec![STAGE1_SANDBOX.to_string(), STAGE2_SANDBOX.to_string()],
         runs,
-        rebuild_descriptor: descriptor,
-        rebuild_descriptor_blake3: descriptor_digest,
-        rebuild_authority_plan: authority_plan,
-        rebuild_authority_plan_blake3: authority_plan_digest,
+        rebuild_descriptor: authority.descriptor,
+        rebuild_descriptor_blake3: authority.descriptor_digest,
+        rebuild_authority_plan: authority.authority_plan,
+        rebuild_authority_plan_blake3: authority.authority_plan_digest,
     };
     let receipt = DeterministicBuildProofReceipt::new(init);
     if receipt.verdict != DeterministicBuildProofVerdict::SelfRebuildMatch || !receipt.blocking_reasons.is_empty() {
@@ -617,28 +694,18 @@ fn deterministic_receipt(
     Ok(canonical)
 }
 
-fn deterministic_run(
-    run_id: &str,
-    perturbation_case: &str,
-    output_store_path: &str,
-    output_root_identity: &str,
-    sandbox_profile_identity: &str,
-    output_digest: &str,
-    descriptor_digest: &str,
-    authority_plan_digest: &str,
-    approved_reads: &[String],
-) -> DeterministicBuildRunReceipt {
-    assert!(!approved_reads.is_empty());
-    assert_eq!(output_digest.len(), BLAKE3_HEX_LENGTH);
+fn deterministic_run(spec: &DeterministicRunSpec<'_>) -> DeterministicBuildRunReceipt {
+    assert!(!spec.approved_reads.is_empty());
+    assert_eq!(spec.output_digest.len(), BLAKE3_HEX_LENGTH);
     DeterministicBuildRunReceipt {
-        run_id: run_id.to_string(),
-        perturbation_case: perturbation_case.to_string(),
-        output_store_paths: vec![output_store_path.to_string()],
-        output_root_identity: output_root_identity.to_string(),
-        sandbox_profile_identity: sandbox_profile_identity.to_string(),
+        run_id: spec.run_id.to_string(),
+        perturbation_case: spec.perturbation_case.to_string(),
+        output_store_paths: vec![spec.output_store_path.to_string()],
+        output_root_identity: spec.output_root_identity.to_string(),
+        sandbox_profile_identity: spec.sandbox_profile_identity.to_string(),
         output_digests: vec![DeterministicOutputDigest {
             name: MANTLE_OUTPUT_NAME.to_string(),
-            digest_blake3: output_digest.to_string(),
+            digest_blake3: spec.output_digest.to_string(),
         }],
         substituted_dependency_identities: Vec::new(),
         hermeticity_audit_events: Vec::new(),
@@ -647,9 +714,9 @@ fn deterministic_run(
             BuildEffect::WriteOutput,
             BuildEffect::Environment,
         ]),
-        rebuild_descriptor_blake3: Some(descriptor_digest.to_string()),
-        rebuild_authority_plan_blake3: Some(authority_plan_digest.to_string()),
-        observed_read_identities: approved_reads.to_vec(),
+        rebuild_descriptor_blake3: Some(spec.descriptor_digest.to_string()),
+        rebuild_authority_plan_blake3: Some(spec.authority_plan_digest.to_string()),
+        observed_read_identities: spec.approved_reads.to_vec(),
         authority_violations: Vec::new(),
     }
 }

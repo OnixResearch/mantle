@@ -91,8 +91,9 @@ pub fn inspect_cargo_acquisition(lock: &[u8], full_table: &[u8]) -> Result<Cargo
         blocked("acquisition-planning", "shared-hash-table", "reviewed-table", format!("{error:?}"))
     })?;
     let limits = Limits {
+        lock_bytes: mantle_lock_vendor_core::MAX_LOCK_BYTES,
         artifacts: MAX_IMPORT_ARTIFACTS,
-        ..Limits::default()
+        plan_bytes: mantle_lock_vendor_core::MAX_PLAN_BYTES,
     };
     let plan = plan_cargo_vendor_with_table(lock, limits, Some(&table)).map_err(|error| {
         blocked(
@@ -295,15 +296,15 @@ fn validate_inputs(inputs: &CargoAcquisitionInputs, config: &crunch_pipeline::Bu
     Ok(())
 }
 
-fn quoted(value: &str) -> String {
+fn quoted(value: &str) -> Result<String> {
     // JSON string literals are a subset of Nickel literals except interpolation.
     // Store paths do not contain interpolation; reject it at the API boundary.
-    serde_json::to_string(value).expect("serializing a string cannot fail")
+    serde_json::to_string(value).map_err(|error| blocked("acquisition-realization", "recipe-quote", value, error))
 }
 
-fn acquisition_recipe(inputs: &CargoAcquisitionInputs) -> String {
-    let runtime = inputs.runtime.iter().map(|root| quoted(root)).collect::<Vec<_>>().join(", ");
-    format!(
+fn acquisition_recipe(inputs: &CargoAcquisitionInputs) -> Result<String> {
+    let runtime = inputs.runtime.iter().map(|root| quoted(root)).collect::<Result<Vec<_>>>()?.join(", ");
+    Ok(format!(
         r#"let mantle = import "lib.ncl" in
 let plan = {{
   name = "cargo-import-lock-vendor-plan",
@@ -321,25 +322,22 @@ let plan = {{
   addressing_mode = 'input-addressed, sandbox = 'native,
 }} | mantle.Derivation
 "#,
-        producer = quoted(&inputs.producer),
-        bundle = quoted(&inputs.bundle),
-        table = quoted(&inputs.selected_table),
-        python = quoted(&inputs.python),
-        rust = quoted(&inputs.rust)
-    )
+        producer = quoted(&inputs.producer)?,
+        bundle = quoted(&inputs.bundle)?,
+        table = quoted(&inputs.selected_table)?,
+        python = quoted(&inputs.python)?,
+        rust = quoted(&inputs.rust)?
+    ))
 }
 
-/// Realize declared fetches through the normal scheduler/admission path. No
-/// external receipt or JSON report is accepted as native admission evidence.
-pub fn realize_cargo_acquisition(
+fn prepare_acquisition_inspection(
     workspace: &Path,
     inputs: &CargoAcquisitionInputs,
-    mut config: crunch_pipeline::BuildConfig,
-) -> Result<(VerifiedCargoVendor, CargoAcquisitionReport)> {
-    validate_inputs(inputs, &config)?;
+    config: &crunch_pipeline::BuildConfig,
+) -> Result<CargoAcquisitionInspection> {
     let lock = bounded_read(&workspace.join("Cargo.lock"), mantle_lock_vendor_core::MAX_LOCK_BYTES as u64)?;
     let table = bounded_read(
-        &physical_root(&inputs.selected_table, &config)?,
+        &physical_root(&inputs.selected_table, config)?,
         mantle_lock_vendor_core::shared_table::MAX_TABLE_BYTES as u64,
     )?;
     let inspection = inspect_cargo_acquisition(&lock, &table)?;
@@ -360,7 +358,7 @@ pub fn realize_cargo_acquisition(
         ));
     }
     let bundled_lock = bounded_read(
-        &physical_root(&inputs.bundle, &config)?.join("workspace/Cargo.lock"),
+        &physical_root(&inputs.bundle, config)?.join("workspace/Cargo.lock"),
         mantle_lock_vendor_core::MAX_LOCK_BYTES as u64,
     )?;
     if lock != bundled_lock {
@@ -371,15 +369,27 @@ pub fn realize_cargo_acquisition(
             "workspace lock differs from the signed producer source",
         ));
     }
+    Ok(inspection)
+}
+
+/// Realize declared fetches through the normal scheduler/admission path. No
+/// external receipt or JSON report is accepted as native admission evidence.
+pub fn realize_cargo_acquisition(
+    workspace: &Path,
+    inputs: &CargoAcquisitionInputs,
+    mut config: crunch_pipeline::BuildConfig,
+) -> Result<(VerifiedCargoVendor, CargoAcquisitionReport)> {
+    validate_inputs(inputs, &config)?;
+    let inspection = prepare_acquisition_inspection(workspace, inputs, &config)?;
     let scratch =
         tempfile::tempdir().map_err(|error| blocked("acquisition-realization", "recipe-write", "scratch", error))?;
     config.file = scratch.path().join("acquire.ncl");
-    std::fs::write(&config.file, acquisition_recipe(inputs))
+    std::fs::write(&config.file, acquisition_recipe(inputs)?)
         .map_err(|error| blocked("acquisition-realization", "recipe-write", "acquire.ncl", error))?;
     let result = crate::build_cmd::run_build(&config)
         .map_err(|error| blocked("acquisition-realization", "native-build", "vendor.complete", error))?;
-    let admitted = admitted_vendor(&result, &config.store_dir, inspection.artifacts.len())?;
-    let (parent, digest, logical, plan_logical) = admitted;
+    let (parent, digest, logical, plan_logical) =
+        admitted_vendor(&result, &config.store_dir, inspection.artifacts.len())?;
     let output = verify_input(&logical, &config)?;
     let plan_output = verify_input(&plan_logical, &config)?;
     verify_emitted_plan(&plan_logical, &digest, &inspection, inputs, &config)?;
@@ -416,6 +426,88 @@ pub fn realize_cargo_acquisition(
     }))
 }
 
+fn verify_emitted_plan_sources(
+    logical: &str,
+    sources: &[crunch_build::dynamic_plan::DeclaredSourceInput],
+    inputs: &CargoAcquisitionInputs,
+) -> Result<()> {
+    for (id, path) in [
+        ("src.bundle", &inputs.bundle),
+        ("src.table", &inputs.selected_table),
+        ("src.python", &inputs.python),
+        ("src.rust", &inputs.rust),
+    ] {
+        if !sources.iter().any(|source| source.id.as_str() == id && source.path.as_str() == path) {
+            return Err(blocked(
+                "acquisition-admission",
+                "native-source-mismatch",
+                id,
+                "accepted plan source differs from declared signed root",
+            ));
+        }
+    }
+    if sources.len() != 4 + inputs.runtime.len() {
+        return Err(blocked(
+            "acquisition-admission",
+            "native-source-mismatch",
+            logical,
+            "accepted plan source closure differs from declared roots",
+        ));
+    }
+    for (index, path) in inputs.runtime.iter().enumerate() {
+        let id = format!("src.runtime.{index}");
+        if !sources.iter().any(|source| source.id.as_str() == id && source.path.as_str() == path) {
+            return Err(blocked(
+                "acquisition-admission",
+                "native-source-mismatch",
+                &id,
+                "accepted runtime source differs from declared signed root",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_emitted_fetch_unit(
+    artifact: &crate::cargo_acquisition::CargoAcquisitionArtifact,
+    derivation: &crunch_build::dynamic_plan::DynamicDerivation,
+) -> Result<()> {
+    use crunch_build::dynamic_plan::FixedOutputHashAlgo;
+    use crunch_build::dynamic_plan::FixedOutputMode;
+    let expected_mode = if artifact.git_revision.is_some() {
+        FixedOutputMode::Recursive
+    } else {
+        FixedOutputMode::Flat
+    };
+    let is_fixed_match = derivation.fixed_output.as_ref().is_some_and(|fixed| {
+        fixed.mode == expected_mode && fixed.algo == FixedOutputHashAlgo::Sha256 && fixed.hash == artifact.sha256
+    });
+    let mut is_env_match = derivation.env.get("url") == Some(&artifact.url);
+    is_env_match &= match &artifact.git_revision {
+        Some(revision) => {
+            derivation.env.len() == 3
+                && derivation.env.get("type").is_some_and(|kind| kind == "git")
+                && derivation.env.get("rev") == Some(revision)
+        }
+        None => derivation.env.len() == 1,
+    };
+    if !is_fixed_match
+        || !is_env_match
+        || !derivation.inputs.is_empty()
+        || !derivation.args.is_empty()
+        || derivation.outputs.len() != 1
+        || derivation.outputs[0].as_str() != "out"
+    {
+        return Err(blocked(
+            "acquisition-admission",
+            "lock-fetch-mismatch",
+            &artifact.name,
+            "accepted fixed-output URL/hash/mode/revision differs from selected lock and reviewed table",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_emitted_plan(
     logical: &str,
     digest: &str,
@@ -424,8 +516,6 @@ fn verify_emitted_plan(
     config: &crunch_pipeline::BuildConfig,
 ) -> Result<()> {
     use crunch_build::dynamic_plan::DynamicBuilder;
-    use crunch_build::dynamic_plan::FixedOutputHashAlgo;
-    use crunch_build::dynamic_plan::FixedOutputMode;
     let bytes = bounded_read(&physical_root(logical, config)?, crunch_build::dynamic_plan::MAX_DYNAMIC_PLAN_BYTES)?;
     let canonical = crunch_build::dynamic_plan::decode_validated_plan_v1(&bytes, &config.store_dir)
         .map_err(|error| blocked("acquisition-admission", "native-plan-decode", logical, error))?;
@@ -437,40 +527,7 @@ fn verify_emitted_plan(
             "signed producer bytes differ from accepted native canonical BLAKE3",
         ));
     }
-    for (id, path) in [
-        ("src.bundle", &inputs.bundle),
-        ("src.table", &inputs.selected_table),
-        ("src.python", &inputs.python),
-        ("src.rust", &inputs.rust),
-    ] {
-        if !canonical.plan.sources.iter().any(|source| source.id.as_str() == id && source.path.as_str() == path) {
-            return Err(blocked(
-                "acquisition-admission",
-                "native-source-mismatch",
-                id,
-                "accepted plan source differs from declared signed root",
-            ));
-        }
-    }
-    if canonical.plan.sources.len() != 4 + inputs.runtime.len() {
-        return Err(blocked(
-            "acquisition-admission",
-            "native-source-mismatch",
-            logical,
-            "accepted plan source closure differs from declared roots",
-        ));
-    }
-    for (index, path) in inputs.runtime.iter().enumerate() {
-        let id = format!("src.runtime.{index}");
-        if !canonical.plan.sources.iter().any(|source| source.id.as_str() == id && source.path.as_str() == path) {
-            return Err(blocked(
-                "acquisition-admission",
-                "native-source-mismatch",
-                &id,
-                "accepted runtime source differs from declared signed root",
-            ));
-        }
-    }
+    verify_emitted_plan_sources(logical, &canonical.plan.sources, inputs)?;
     let mut fetches = canonical
         .plan
         .units
@@ -485,38 +542,7 @@ fn verify_emitted_plan(
                 "no fixed-output fetch for selected lock artifact",
             )
         })?;
-        let derivation = &unit.derivation;
-        let expected_mode = if artifact.git_revision.is_some() {
-            FixedOutputMode::Recursive
-        } else {
-            FixedOutputMode::Flat
-        };
-        let fixed_matches = derivation.fixed_output.as_ref().is_some_and(|fixed| {
-            fixed.mode == expected_mode && fixed.algo == FixedOutputHashAlgo::Sha256 && fixed.hash == artifact.sha256
-        });
-        let mut env_matches = derivation.env.get("url") == Some(&artifact.url);
-        env_matches &= match &artifact.git_revision {
-            Some(revision) => {
-                derivation.env.len() == 3
-                    && derivation.env.get("type").is_some_and(|kind| kind == "git")
-                    && derivation.env.get("rev") == Some(revision)
-            }
-            None => derivation.env.len() == 1,
-        };
-        if !fixed_matches
-            || !env_matches
-            || !derivation.inputs.is_empty()
-            || !derivation.args.is_empty()
-            || derivation.outputs.len() != 1
-            || derivation.outputs[0].as_str() != "out"
-        {
-            return Err(blocked(
-                "acquisition-admission",
-                "lock-fetch-mismatch",
-                &artifact.name,
-                "accepted fixed-output URL/hash/mode/revision differs from selected lock and reviewed table",
-            ));
-        }
+        verify_emitted_fetch_unit(artifact, &unit.derivation)?;
     }
     if fetches.next().is_some() {
         return Err(blocked(
@@ -529,22 +555,9 @@ fn verify_emitted_plan(
     Ok(())
 }
 
-fn admitted_vendor(
+fn single_vendor_binding(
     result: &crunch_pipeline::PipelineResult,
-    prefix: &str,
-    artifacts: usize,
-) -> Result<(String, String, String, String)> {
-    if !result.failed.is_empty() || !result.fod_mismatches.is_empty() || !result.hermeticity_audit_events.is_empty() {
-        return Err(blocked(
-            "acquisition-realization",
-            "native-build-failed",
-            "vendor.complete",
-            format!(
-                "failed={:?}; fixed-output={:?}; audit={:?}",
-                result.failed, result.fod_mismatches, result.hermeticity_audit_events
-            ),
-        ));
-    }
+) -> Result<&crunch_build::worker::NativePlanOutputBindingReport> {
     let mut bindings = result
         .plan_output_bindings
         .iter()
@@ -565,6 +578,26 @@ fn admitted_vendor(
             "expected exactly one live native vendor output binding",
         ));
     }
+    Ok(binding)
+}
+
+fn admitted_vendor(
+    result: &crunch_pipeline::PipelineResult,
+    prefix: &str,
+    artifacts: usize,
+) -> Result<(String, String, String, String)> {
+    if !result.failed.is_empty() || !result.fod_mismatches.is_empty() || !result.hermeticity_audit_events.is_empty() {
+        return Err(blocked(
+            "acquisition-realization",
+            "native-build-failed",
+            "vendor.complete",
+            format!(
+                "failed={:?}; fixed-output={:?}; audit={:?}",
+                result.failed, result.fod_mismatches, result.hermeticity_audit_events
+            ),
+        ));
+    }
+    let binding = single_vendor_binding(result)?;
     let parent = binding.producer_drv_path.to_absolute_path_with_prefix(prefix);
     let mut plans = result
         .native_dynamic_plans
@@ -590,11 +623,17 @@ fn admitted_vendor(
     let digest = plan.canonical_plan_digest.as_ref().filter(|value| {
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     });
-    if digest.is_none()
-        || digest != binding.plan_digest.as_ref()
+    let Some((digest, plan_artifact_path)) = digest.zip(plan.plan_artifact_path.as_ref()) else {
+        return Err(blocked(
+            "acquisition-admission",
+            "native-plan-mismatch",
+            &parent,
+            "accepted plan digest, fetched closure, and bound vendor root must agree",
+        ));
+    };
+    if Some(digest) != binding.plan_digest.as_ref()
         || plan.rejection_reason.is_some()
         || plan.scheduler_action != "registered-roots"
-        || plan.plan_artifact_path.is_none()
         || plan.accepted_unit_ids.iter().filter(|id| id.starts_with("fetch.")).count() != artifacts
         || !plan.accepted_unit_ids.iter().any(|id| id == "vendor.complete")
     {
@@ -613,13 +652,8 @@ fn admitted_vendor(
             "native binding has no realized output",
         )
     })?;
-    let plan_path = plan.plan_artifact_path.as_ref().expect("checked above").to_absolute_path_with_prefix(prefix);
-    Ok((
-        parent,
-        digest.expect("checked above").clone(),
-        output.to_absolute_path_with_prefix(prefix),
-        plan_path,
-    ))
+    let plan_path = plan_artifact_path.to_absolute_path_with_prefix(prefix);
+    Ok((parent, digest.clone(), output.to_absolute_path_with_prefix(prefix), plan_path))
 }
 
 #[cfg(test)]
