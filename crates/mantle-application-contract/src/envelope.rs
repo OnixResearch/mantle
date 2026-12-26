@@ -193,13 +193,7 @@ pub fn plan_effects(family: CommandFamily, specs: &[EffectSpec<'_>]) -> Result<E
 }
 
 /// Observation status reported by an adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ObservationStatus {
-    Succeeded,
-    Failed,
-    Skipped,
-}
+pub use mantle_rust_plan_core::UnitObservationStatus as ObservationStatus;
 
 /// One typed observation supplied by the executed adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

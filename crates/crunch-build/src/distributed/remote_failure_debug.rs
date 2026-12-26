@@ -53,9 +53,10 @@ const REPLAY_COMPARISON_IDENTITY_DOMAIN: &str = "mantle-remote-failure-replay-co
 const SECRET_REDACTION: &str = "<redacted>";
 const _: () = assert!(usize::BITS <= u64::BITS);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteFailureDebugDigest(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteFailureDebugDigestTag;
+
+pub type RemoteFailureDebugDigest = super::remote_transfer::RemoteTransferToken<RemoteFailureDebugDigestTag>;
 
 impl RemoteFailureDebugDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteFailureDebugReasonCode> {
@@ -63,11 +64,7 @@ impl RemoteFailureDebugDigest {
         if !is_blake3_hex_digest(&value) {
             return Err(RemoteFailureDebugReasonCode::DigestInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self::from_raw(value))
     }
 }
 
@@ -1154,7 +1151,7 @@ fn domain_digest(domain: &str, bytes: &[u8]) -> RemoteFailureDebugDigest {
     let mut hasher = blake3::Hasher::new();
     hash_length_delimited(&mut hasher, domain.as_bytes());
     hash_length_delimited(&mut hasher, bytes);
-    RemoteFailureDebugDigest(hasher.finalize().to_hex().to_string())
+    RemoteFailureDebugDigest::from_raw(hasher.finalize().to_hex().to_string())
 }
 
 fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -1164,7 +1161,7 @@ fn hash_length_delimited(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 fn zero_digest() -> RemoteFailureDebugDigest {
-    RemoteFailureDebugDigest("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
+    RemoteFailureDebugDigest::from_raw("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
 }
 
 fn text_looks_secret_bearing(value: &str) -> bool {

@@ -180,21 +180,10 @@ pub(crate) fn parse_lower_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]
         return None;
     }
     let mut out = [0u8; N];
-    let bytes = hex.as_bytes();
     for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = decode_lower_hex_nibble(bytes[idx * 2])?;
-        let lo = decode_lower_hex_nibble(bytes[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
+        *slot = u8::from_str_radix(&hex[idx * 2..idx * 2 + 2], 16).ok()?;
     }
     Some(out)
-}
-
-fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,12 +547,108 @@ pub struct UnifiedMeshNode {
     pinned_cas_blobs: Arc<RwLock<BTreeMap<String, TempTag>>>,
 }
 
+/// Marker trait naming the mesh protocol served by a [`MeshClient`].
+pub trait MeshClientProtocol {
+    const DEBUG_NAME: &'static str;
+}
+
+/// Live Iroh QUIC client parameterized by its protocol marker.
+pub struct MeshClient<P> {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) policy: Arc<StoreMeshPeerPolicy>,
+    pub(crate) address_lookup: MemoryLookup,
+    pub(crate) rpc_timeout: Duration,
+    _protocol: std::marker::PhantomData<fn() -> P>,
+}
+
+impl<P> Clone for MeshClient<P> {
+    fn clone(&self) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+            policy: Arc::clone(&self.policy),
+            address_lookup: self.address_lookup.clone(),
+            rpc_timeout: self.rpc_timeout,
+            _protocol: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<P: MeshClientProtocol> fmt::Debug for MeshClient<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(P::DEBUG_NAME)
+            .field("endpoint_id", &self.endpoint.id().to_string())
+            .field("rpc_timeout", &self.rpc_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P> MeshClient<P> {
+    /// Construct a client sharing a live node's `Endpoint`, allowlist policy, and address lookup.
+    #[must_use]
+    pub fn new(
+        endpoint: Endpoint,
+        policy: Arc<StoreMeshPeerPolicy>,
+        address_lookup: MemoryLookup,
+        rpc_timeout: Duration,
+    ) -> Self {
+        Self {
+            endpoint,
+            policy,
+            address_lookup,
+            rpc_timeout,
+            _protocol: std::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) fn map_store_mesh_error<E>(
+    err: StoreMeshError,
+    not_allowlisted: impl FnOnce(String) -> E,
+    bao_failed: impl FnOnce(String) -> E,
+    digest_mismatch: impl FnOnce(String, String) -> E,
+    deadline: impl FnOnce() -> E,
+    transport: impl FnOnce(String) -> E,
+) -> E {
+    match err {
+        StoreMeshError::PeerNotAllowlisted { peer_id } => not_allowlisted(peer_id),
+        StoreMeshError::BaoVerificationFailed { detail } => bao_failed(detail),
+        StoreMeshError::HashMismatch { expected, actual } => digest_mismatch(expected, actual),
+        StoreMeshError::Deadline => deadline(),
+        other => transport(other.to_string()),
+    }
+}
+
+pub(crate) fn fmt_mesh_node_debug(
+    name: &str,
+    endpoint: &Endpoint,
+    policy: &StoreMeshPeerPolicy,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    f.debug_struct(name)
+        .field("endpoint_id", &endpoint.id().to_string())
+        .field("allowed_peers", &policy.allowed_peers().len())
+        .finish_non_exhaustive()
+}
+
+pub(crate) fn register_allowlisted_peer_addr(
+    policy: &StoreMeshPeerPolicy,
+    address_lookup: &MemoryLookup,
+    addr: &EndpointAddr,
+) -> Result<(), StoreMeshError> {
+    policy.check_allowed(&addr.id)?;
+    address_lookup.add_endpoint_info(addr.clone());
+    Ok(())
+}
+
+pub(crate) async fn shutdown_mesh_components(router: Router, store: MemStore, endpoint: Endpoint) {
+    let _ = router.shutdown().await;
+    let _ = store.shutdown().await;
+    endpoint.close().await;
+}
+
 impl fmt::Debug for UnifiedMeshNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnifiedMeshNode")
-            .field("endpoint_id", &self.endpoint.id().to_string())
-            .field("allowed_peers", &self.policy.allowed_peers().len())
-            .finish_non_exhaustive()
+        fmt_mesh_node_debug("UnifiedMeshNode", &self.endpoint, &self.policy, f)
     }
 }
 
@@ -726,9 +811,7 @@ impl UnifiedMeshNode {
 
     /// Register an allowlisted peer's [`EndpointAddr`] for direct QUIC dialing.
     pub fn register_peer_addr(&self, addr: &EndpointAddr) -> Result<(), StoreMeshError> {
-        self.policy.check_allowed(&addr.id)?;
-        self.address_lookup.add_endpoint_info(addr.clone());
-        Ok(())
+        register_allowlisted_peer_addr(&self.policy, &self.address_lookup, addr)
     }
 
     /// Publish raw bytes into this node's Bao-verified CAS (`MemStore`) so allowlisted
@@ -809,9 +892,7 @@ impl UnifiedMeshNode {
 
     /// Gracefully shut down the router, store, and underlying Iroh endpoint.
     pub async fn shutdown(self) {
-        let _ = self.router.shutdown().await;
-        let _ = self.store.shutdown().await;
-        self.endpoint.close().await;
+        shutdown_mesh_components(self.router, self.store, self.endpoint).await;
     }
 }
 

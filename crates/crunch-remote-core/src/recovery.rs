@@ -6,13 +6,7 @@ pub enum ReconnectDecision {
     BackoffRequired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoordinatorJobPhase {
-    Queued,
-    Running,
-    Finished,
-    Lost,
-}
+pub type CoordinatorJobPhase = crate::attempt::CoordinatorAttemptPhase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseReleaseDecision {

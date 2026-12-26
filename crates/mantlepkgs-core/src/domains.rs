@@ -28,6 +28,10 @@ use crate::Diagnostic;
 use crate::MantlepkgsCatalog;
 use crate::PackageDisposition;
 use crate::PlannedPackage;
+use crate::manifest::ExactFieldCheck;
+use crate::manifest::FieldPath;
+use crate::manifest::require_equal as require_equal_diagnostic;
+use crate::manifest::require_text as validate_text;
 use crate::validate_catalog_identity;
 
 pub const DOMAIN_MANIFEST_SCHEMA: &str = "mantlepkgs-domain-manifest-v1";
@@ -59,7 +63,6 @@ const VALIDATION_RECEIPT_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.validation
 const CORPUS_EVIDENCE_IDENTITY_DOMAIN: &[u8] = b"mantle.mantlepkgs.corpus-evidence.v1";
 const DOMAIN_SEPARATOR: u8 = 0;
 const MIN_ITEMS: u32 = 1;
-const MAX_TEXT_BYTES: usize = 4_096;
 const MAX_DOMAIN_SHARDS: u32 = 256;
 const MAX_DOMAIN_PACKAGES: u32 = 65_536;
 const MAX_DOMAIN_ALIASES: u32 = 65_536;
@@ -1815,22 +1818,12 @@ fn has_variant_cycle(start: &PackageVariant, variants: &BTreeMap<(String, String
 }
 
 #[derive(Clone, Copy)]
-struct FieldPath<'a>(&'a str);
-
-#[derive(Clone, Copy)]
 struct MaxLimit(u32);
 
 #[derive(Clone, Copy)]
 struct CountBound {
     policy_limit: u32,
     implementation_limit: u32,
-}
-
-struct ExactFieldCheck<'a> {
-    value: &'a str,
-    expected: &'a str,
-    path: &'a str,
-    code: &'a str,
 }
 
 struct SelectorLookup<'a> {
@@ -2076,16 +2069,6 @@ fn validate_relative_path(value: &str, path: FieldPath<'_>, diagnostics: &mut Ve
     }
 }
 
-fn validate_text(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
-    if value.is_empty() || value.len() > MAX_TEXT_BYTES || value.chars().any(char::is_control) {
-        diagnostics.push(Diagnostic::new(
-            "invalid-text-field",
-            path.0,
-            "the text field is empty, too large, or contains a control character",
-        ));
-    }
-}
-
 fn validate_digest(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if !is_lower_hex_length(value, BLAKE3_HEX_LENGTH) {
         diagnostics.push(Diagnostic::new(
@@ -2157,12 +2140,6 @@ fn require_equal(check: ExactFieldCheck<'_>) -> Result<(), CoreFailure> {
             check.path,
             "the value does not match the supported contract",
         )))
-    }
-}
-
-fn require_equal_diagnostic(check: ExactFieldCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
-    if check.value != check.expected {
-        diagnostics.push(Diagnostic::new(check.code, check.path, "the value does not match the supported contract"));
     }
 }
 

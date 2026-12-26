@@ -98,12 +98,7 @@ pub(crate) struct Args {
     pub(crate) command: Command,
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RustLocalCacheMode {
-    Off,
-    Read,
-    ReadWrite,
-}
+pub(crate) type RustLocalCacheMode = mantle_application_contract::SharedCacheMode;
 
 pub(crate) type RustSharedCacheMode = RustLocalCacheMode;
 
@@ -116,24 +111,49 @@ pub(crate) enum OperatorContractMode {
     Check,
 }
 
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MeshOffloadModeArg {
-    /// Execute locally only (unless `quorum_threshold >= 2` with configured peers).
-    LocalOnly,
-    /// Prefer remote gRPC peers; fall back to local execution if peers are unreachable.
-    Auto,
-    /// Always dispatch to remote gRPC peers (never build locally).
-    Always,
+pub(crate) type MeshOffloadModeArg = crate::nix_grpc_builder::MeshOffloadMode;
+
+impl crate::nix_grpc_builder::MeshOffloadMode {
+    pub(crate) fn into_mesh_offload_mode(self) -> crate::nix_grpc_builder::MeshOffloadMode {
+        self
+    }
 }
 
-impl MeshOffloadModeArg {
-    pub(crate) fn into_mesh_offload_mode(self) -> crate::nix_grpc_builder::MeshOffloadMode {
-        match self {
-            Self::LocalOnly => crate::nix_grpc_builder::MeshOffloadMode::LocalOnly,
-            Self::Auto => crate::nix_grpc_builder::MeshOffloadMode::Auto,
-            Self::Always => crate::nix_grpc_builder::MeshOffloadMode::Always,
-        }
-    }
+fn enum_value_parser<T: Copy + Send + Sync + 'static>(
+    variants: &'static [(&'static str, T)],
+) -> impl clap::builder::TypedValueParser<Value = T> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(variants.iter().map(|(name, _)| *name)).map(move |value| {
+        variants
+            .iter()
+            .find_map(|(name, variant)| (*name == value).then_some(*variant))
+            .expect("clap validated possible value")
+    })
+}
+
+fn rust_local_cache_mode_parser() -> impl clap::builder::TypedValueParser<Value = RustLocalCacheMode> {
+    enum_value_parser(&[
+        ("off", RustLocalCacheMode::Off),
+        ("read", RustLocalCacheMode::Read),
+        ("read-write", RustLocalCacheMode::ReadWrite),
+    ])
+}
+
+fn mesh_offload_mode_parser() -> impl clap::builder::TypedValueParser<Value = MeshOffloadModeArg> {
+    enum_value_parser(&[
+        ("local-only", MeshOffloadModeArg::LocalOnly),
+        ("auto", MeshOffloadModeArg::Auto),
+        ("always", MeshOffloadModeArg::Always),
+    ])
+}
+
+fn attest_policy_profile_parser() -> impl clap::builder::TypedValueParser<Value = AttestPolicyProfileArg> {
+    enum_value_parser(&[
+        ("self-proof-only", AttestPolicyProfileArg::SelfProofOnly),
+        ("optional-witness", AttestPolicyProfileArg::OptionalWitness),
+        ("single-witness", AttestPolicyProfileArg::SingleWitness),
+        ("witness-quorum", AttestPolicyProfileArg::WitnessQuorum),
+    ])
 }
 
 #[derive(Subcommand, Debug)]
@@ -1534,11 +1554,11 @@ pub(crate) struct RustPlanCommandArgs {
     pub(crate) rust_wait_diagnostics: Option<PathBuf>,
 
     /// Explicit local Rust unit cache policy
-    #[arg(long, value_enum, default_value = "off")]
+    #[arg(long, value_parser = rust_local_cache_mode_parser(), default_value = "off")]
     pub(crate) local_rust_cache: RustLocalCacheMode,
 
     /// Explicit shared Rust unit cache policy
-    #[arg(long, value_enum, default_value = "off")]
+    #[arg(long, value_parser = rust_local_cache_mode_parser(), default_value = "off")]
     pub(crate) shared_rust_cache: RustSharedCacheMode,
 
     /// Ordered shared Rust result source: an HTTP(S) base URL or directory
@@ -2751,7 +2771,7 @@ pub(crate) enum ServeAction {
         quorum_threshold: usize,
         #[arg(long = "quorum-peer")]
         quorum_peers: Vec<String>,
-        #[arg(long = "offload-mode", value_enum, default_value = "local-only")]
+        #[arg(long = "offload-mode", value_parser = mesh_offload_mode_parser(), default_value = "local-only")]
         offload_mode: MeshOffloadModeArg,
     },
     /// Serve the native Nix worker-protocol (`nix-daemon`) Unix socket
@@ -2762,7 +2782,7 @@ pub(crate) enum ServeAction {
         quorum_threshold: usize,
         #[arg(long = "quorum-peer")]
         quorum_peers: Vec<String>,
-        #[arg(long = "offload-mode", value_enum, default_value = "local-only")]
+        #[arg(long = "offload-mode", value_parser = mesh_offload_mode_parser(), default_value = "local-only")]
         offload_mode: MeshOffloadModeArg,
     },
     /// Start the persistent incremental Nickel evaluation daemon
@@ -3635,6 +3655,18 @@ pub struct ReleaseVerifyArgs {
 }
 
 #[derive(clap::Args, Debug, Clone)]
+pub struct ReleaseDeterministicProofArgs {
+    /// Run a repeated clean-store deterministic proof attempt after the main rebuild (0
+    /// disables)
+    #[arg(long, default_value_t = 0)]
+    pub deterministic_proof_runs: u32,
+
+    /// Empty directory for repeated deterministic proof run work areas
+    #[arg(long)]
+    pub deterministic_proof_dir: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
 pub struct ReleaseReproduceArgs {
     /// Bundle directory to verify and reproduce
     pub bundle_dir: PathBuf,
@@ -3659,14 +3691,8 @@ pub struct ReleaseReproduceArgs {
     #[arg(long)]
     pub report_path: Option<PathBuf>,
 
-    /// Run a repeated clean-store deterministic proof attempt after the main rebuild (0
-    /// disables)
-    #[arg(long, default_value_t = 0)]
-    pub deterministic_proof_runs: u32,
-
-    /// Empty directory for repeated deterministic proof run work areas
-    #[arg(long)]
-    pub deterministic_proof_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub deterministic_proof: ReleaseDeterministicProofArgs,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -4280,7 +4306,7 @@ pub enum AttestAction {
         verification_dir: PathBuf,
 
         /// Named policy profile to scaffold
-        #[arg(long, value_enum)]
+        #[arg(long, value_parser = attest_policy_profile_parser())]
         profile: AttestPolicyProfileArg,
 
         /// Trusted release signer names recorded in policy.json
@@ -4315,13 +4341,7 @@ pub enum AttestAction {
     },
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, clap::ValueEnum)]
-pub enum AttestPolicyProfileArg {
-    SelfProofOnly,
-    OptionalWitness,
-    SingleWitness,
-    WitnessQuorum,
-}
+pub use crunch_attestation::ReleasePolicyProfile as AttestPolicyProfileArg;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AttestVerifyAction {
@@ -4997,7 +5017,7 @@ pub enum StoreAction {
         quorum_peers: Vec<String>,
 
         /// Peer offload policy (`local-only`, `auto`, `always`)
-        #[arg(long, value_enum, default_value_t = MeshOffloadModeArg::LocalOnly)]
+        #[arg(long, value_parser = mesh_offload_mode_parser(), default_value = "local-only")]
         offload_mode: MeshOffloadModeArg,
 
         /// Per-peer gRPC RPC timeout in seconds (`0` disables timeout)
@@ -5040,7 +5060,7 @@ pub enum StoreAction {
         quorum_peers: Vec<String>,
 
         /// Peer offload policy (`local-only`, `auto`, `always`)
-        #[arg(long, value_enum, default_value_t = MeshOffloadModeArg::LocalOnly)]
+        #[arg(long, value_parser = mesh_offload_mode_parser(), default_value = "local-only")]
         offload_mode: MeshOffloadModeArg,
 
         /// Per-peer gRPC RPC timeout in seconds (`0` disables timeout)

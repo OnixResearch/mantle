@@ -201,14 +201,7 @@ pub struct ReferenceProfile {
     pub non_claims: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TargetFact {
-    pub role: TargetRole,
-    pub triple: String,
-    pub pointer_width_bits: u32,
-    pub features: Vec<String>,
-}
+pub type TargetFact = TargetProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -124,7 +124,7 @@ const MAX_SOURCE_ARCHIVE_FETCH_BYTES: u64 = 4_294_967_296;
 const SOURCE_FETCH_BUFFER_BYTES: usize = 65_536;
 const MAX_SCRATCH_ROOT_ENTRIES: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ExpectedRebuiltOutput {
     pub published_name: String,
     pub expected_digest_blake3: String,
@@ -260,11 +260,7 @@ pub(crate) struct WitnessBootstrapDivergenceDiagnostic {
     pub path_leak_scan_summary: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct WitnessExpectedOutputDiagnostic {
-    pub published_name: String,
-    pub expected_digest_blake3: String,
-}
+pub(crate) type WitnessExpectedOutputDiagnostic = ExpectedRebuiltOutput;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct WitnessAvailableProofDigest {
@@ -303,11 +299,7 @@ fn no_proof_bundle_binary() -> Option<ProofBundleBinary> {
     None
 }
 
-#[derive(Debug, Deserialize)]
-struct ProofBundleBinary {
-    path: String,
-    digest_blake3: String,
-}
+type ProofBundleBinary = crate::nickel_export::ExportSourceRef;
 
 #[derive(Debug, Deserialize)]
 struct ProofBundleStage {

@@ -198,12 +198,7 @@ pub struct TrustVerificationContext {
     pub trusted_public_keys: Vec<nix_compat::narinfo::VerifyingKey>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReceiptRecordSpec {
-    pub kind: ReceiptRecordKind,
-    pub identity: String,
-    pub digest: String,
-}
+pub type ReceiptRecordSpec = ReceiptRecordSummary;
 
 impl std::str::FromStr for ReceiptRecordKind {
     type Err = String;
@@ -1986,10 +1981,7 @@ pub fn cmd_receipt(
 ) -> Result<(), RunError> {
     let crate::ReceiptAction::Bundle { action } = action;
     let plan = receipt_effect_plan(&action, store_prefix)?;
-    let mut progress = ReceiptProgress {
-        observations: Vec::with_capacity(plan.effects.len()),
-        plan,
-    };
+    let mut progress = ReceiptProgress(Vec::with_capacity(plan.effects.len()), plan);
     let port = LocalReceiptPort;
     let now_unix_s = progress.step("receipt-clock", EffectKind::ReadClock, port.read_clock())?;
     let context = receipt_command_context(state_dir, store_prefix, json_output, now_unix_s);
@@ -2048,10 +2040,7 @@ fn receipt_effect_plan(action: &crate::ReceiptBundleAction, store_prefix: &str) 
         .map_err(|error| RunError::Internal(format!("receipt effect plan: {}", error.code())))
 }
 
-struct ReceiptProgress {
-    plan: EffectPlan,
-    observations: Vec<Observation>,
-}
+struct ReceiptProgress(Vec<Observation>, EffectPlan);
 
 impl ReceiptProgress {
     fn step<T>(&mut self, effect_id: &str, kind: EffectKind, result: Result<T, RunError>) -> Result<T, RunError> {
@@ -2060,7 +2049,7 @@ impl ReceiptProgress {
         } else {
             ObservationStatus::Failed
         };
-        self.observations.push(Observation {
+        self.0.push(Observation {
             effect_id: EffectId(effect_id.to_string()),
             kind,
             status,
@@ -2086,7 +2075,7 @@ impl ReceiptProgress {
         let output = result
             .as_ref()
             .map_or(EffectOutput::None, |archive| EffectOutput::Identity(archive.store_prefix.clone()));
-        self.observations.push(Observation {
+        self.0.push(Observation {
             effect_id: EffectId("read-receipt-archive".to_string()),
             kind: EffectKind::ReadFiles,
             status,
@@ -2101,8 +2090,8 @@ impl ReceiptProgress {
     }
 
     fn stop_unexecuted<T>(&mut self, error: RunError) -> Result<T, RunError> {
-        for remaining in self.plan.effects.iter().skip(self.observations.len()) {
-            self.observations.push(Observation {
+        for remaining in self.1.effects.iter().skip(self.0.len()) {
+            self.0.push(Observation {
                 effect_id: remaining.effect_id.clone(),
                 kind: remaining.kind,
                 status: ObservationStatus::Skipped,
@@ -2111,14 +2100,14 @@ impl ReceiptProgress {
                 diagnostics_code: None,
             });
         }
-        match classify_observations(&self.plan, &self.observations) {
+        match classify_observations(&self.1, &self.0) {
             ApplicationOutcome::Failed { .. } => Err(error),
             outcome => Err(RunError::Internal(format!("receipt observations were inconsistent: {outcome:?}"))),
         }
     }
 
     fn complete(&self) -> Result<(), RunError> {
-        match classify_observations(&self.plan, &self.observations) {
+        match classify_observations(&self.1, &self.0) {
             ApplicationOutcome::Completed => Ok(()),
             outcome => Err(RunError::Internal(format!("receipt observations were inconsistent: {outcome:?}"))),
         }

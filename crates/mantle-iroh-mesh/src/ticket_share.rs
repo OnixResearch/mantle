@@ -2,36 +2,52 @@
 //!
 //! Provides:
 //! - [`start_sharing_file_ticket`]: imports a local file into an in-memory `iroh-blobs`
-//!   [`MemStore`], mounts [`BlobsProtocol`] on a live [`iroh::Endpoint`] + [`Router`],
-//!   and mints a standard `iroh-blobs` [`BlobTicket`] ready for `mantle pull`.
-//! - [`pull_blob_ticket_to_file`]: parses a [`BlobTicket`], connects over live Iroh QUIC,
-//!   streams Bao-verified chunks, verifies the full BLAKE3 digest, and atomically writes
-//!   the verified bytes to the destination path.
+//!   [`MemStore`], mounts [`BlobsProtocol`] on a live [`iroh::Endpoint`] + [`Router`], and mints a
+//!   standard `iroh-blobs` [`BlobTicket`] ready for `mantle pull`.
+//! - [`pull_blob_ticket_to_file`]: parses a [`BlobTicket`], connects over live Iroh QUIC, streams
+//!   Bao-verified chunks, verifies the full BLAKE3 digest, and atomically writes the verified bytes
+//!   to the destination path.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::io::Read;
+use std::io::Write;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
+use std::net::SocketAddr;
+use std::net::SocketAddrV4;
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use iroh::Endpoint;
+use iroh::EndpointAddr;
+use iroh::RelayMode;
+use iroh::TransportAddr;
+use iroh::Watcher;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr, Watcher};
+use iroh_blobs::BlobFormat;
+use iroh_blobs::BlobsProtocol;
 use iroh_blobs::api::TempTag;
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::ticket::BlobTicket;
-use iroh_blobs::{BlobFormat, BlobsProtocol};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 use tokio::time::timeout;
 
 use crate::blake3_hash_hex;
-use crate::store_mesh::{
-    MAX_STORE_BLOB_BYTES, StoreMeshError, fetch_bao_verified_blob,
-    high_throughput_transport_config, wait_for_endpoint_addrs,
-};
+use crate::store_mesh::MAX_STORE_BLOB_BYTES;
+use crate::store_mesh::StoreMeshError;
+use crate::store_mesh::fetch_bao_verified_blob;
+use crate::store_mesh::high_throughput_transport_config;
+use crate::store_mesh::wait_for_endpoint_addrs;
 
 /// Hard upper bound on a single file shared or pulled via `BlobTicket` (256 MiB).
 pub const MAX_TICKET_BLOB_BYTES: usize = MAX_STORE_BLOB_BYTES;
@@ -91,15 +107,9 @@ impl std::error::Error for TicketShareError {}
 impl From<StoreMeshError> for TicketShareError {
     fn from(err: StoreMeshError) -> Self {
         match err {
-            StoreMeshError::PayloadTooLarge { actual, max } => {
-                Self::PayloadTooLarge { actual, max }
-            }
-            StoreMeshError::HashMismatch { expected, actual } => {
-                Self::HashMismatch { expected, actual }
-            }
-            StoreMeshError::BaoVerificationFailed { detail } => {
-                Self::BaoVerificationFailed { detail }
-            }
+            StoreMeshError::PayloadTooLarge { actual, max } => Self::PayloadTooLarge { actual, max },
+            StoreMeshError::HashMismatch { expected, actual } => Self::HashMismatch { expected, actual },
+            StoreMeshError::BaoVerificationFailed { detail } => Self::BaoVerificationFailed { detail },
             StoreMeshError::Deadline => Self::Deadline,
             StoreMeshError::Io { detail } => Self::Io { detail },
             other => Self::Transport {
@@ -143,9 +153,7 @@ impl SharedBlobHandle {
 
     /// Gracefully shut down the router, store, and underlying Iroh endpoint.
     pub async fn shutdown(self) {
-        let _ = self.router.shutdown().await;
-        let _ = self.store.shutdown().await;
-        self.endpoint.close().await;
+        crate::shutdown_mesh_components(self.router, self.store, self.endpoint).await;
     }
 }
 
@@ -182,14 +190,9 @@ pub async fn start_sharing_file_ticket_with_options(
     let addr = collect_direct_first_endpoint_addr(&endpoint, relay_enabled).await?;
 
     let store = MemStore::new();
-    let tag = store
-        .blobs()
-        .add_bytes(data)
-        .temp_tag()
-        .await
-        .map_err(|err| TicketShareError::Transport {
-            detail: format!("failed to import blob into MemStore: {err}"),
-        })?;
+    let tag = store.blobs().add_bytes(data).temp_tag().await.map_err(|err| TicketShareError::Transport {
+        detail: format!("failed to import blob into MemStore: {err}"),
+    })?;
     let hash = tag.hash();
     let hash_hex = hash.to_hex().to_string();
     if hash_hex != expected_hash_hex {
@@ -200,9 +203,7 @@ pub async fn start_sharing_file_ticket_with_options(
     }
 
     let blobs_protocol = BlobsProtocol::new(&store, None);
-    let router = Router::builder(endpoint.clone())
-        .accept(iroh_blobs::ALPN, blobs_protocol)
-        .spawn();
+    let router = Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, blobs_protocol).spawn();
 
     let endpoint_id = endpoint.id().to_string();
     let blob_ticket = BlobTicket::new(addr, hash, BlobFormat::Raw);
@@ -225,9 +226,7 @@ pub async fn start_sharing_file_ticket_with_options(
 /// (`RelayMode::Disabled`, no DNS/Pkarr overhead) in a few milliseconds for LAN,
 /// Tailscale, and loopback peers. When `true`, enables `presets::N0` relay/discovery
 /// fallback for NAT-traversed peers.
-pub async fn bind_fast_pull_endpoint(
-    allow_relay_fallback: bool,
-) -> Result<Endpoint, TicketShareError> {
+pub async fn bind_fast_pull_endpoint(allow_relay_fallback: bool) -> Result<Endpoint, TicketShareError> {
     let builder = if allow_relay_fallback {
         Endpoint::builder(presets::N0)
     } else {
@@ -235,12 +234,9 @@ pub async fn bind_fast_pull_endpoint(
     }
     .transport_config(high_throughput_transport_config());
 
-    builder
-        .bind()
-        .await
-        .map_err(|err| TicketShareError::Transport {
-            detail: format!("endpoint bind failed: {err}"),
-        })
+    builder.bind().await.map_err(|err| TicketShareError::Transport {
+        detail: format!("endpoint bind failed: {err}"),
+    })
 }
 
 /// Pull a [`BlobTicket`] reusing an already-bound [`Endpoint`], verify its Bao stream
@@ -250,8 +246,7 @@ pub async fn pull_file_with_endpoint(
     ticket: &BlobTicket,
     out_path: &Path,
 ) -> Result<PullBlobReport, TicketShareError> {
-    pull_file_with_endpoint_timeout(endpoint, ticket, out_path, DEFAULT_TICKET_TRANSFER_TIMEOUT)
-        .await
+    pull_file_with_endpoint_timeout(endpoint, ticket, out_path, DEFAULT_TICKET_TRANSFER_TIMEOUT).await
 }
 
 /// Same as [`pull_file_with_endpoint`], with an explicit transfer timeout.
@@ -261,8 +256,7 @@ pub async fn pull_file_with_endpoint_timeout(
     out_path: &Path,
     transfer_timeout: Duration,
 ) -> Result<PullBlobReport, TicketShareError> {
-    pull_file_with_endpoint_inner(endpoint, ticket, out_path, transfer_timeout, transfer_timeout)
-        .await
+    pull_file_with_endpoint_inner(endpoint, ticket, out_path, transfer_timeout, transfer_timeout).await
 }
 
 async fn pull_file_with_endpoint_inner(
@@ -284,15 +278,12 @@ async fn pull_file_with_endpoint_inner(
     let remote_id = remote_addr.id.to_string();
 
     let data = timeout(transfer_timeout, async {
-        let conn = timeout(
-            connect_timeout,
-            endpoint.connect(remote_addr, iroh_blobs::ALPN),
-        )
-        .await
-        .map_err(|_| TicketShareError::Deadline)?
-        .map_err(|err| TicketShareError::Transport {
-            detail: format!("failed to connect to peer {remote_id}: {err}"),
-        })?;
+        let conn = timeout(connect_timeout, endpoint.connect(remote_addr, iroh_blobs::ALPN))
+            .await
+            .map_err(|_| TicketShareError::Deadline)?
+            .map_err(|err| TicketShareError::Transport {
+                detail: format!("failed to connect to peer {remote_id}: {err}"),
+            })?;
         let data = fetch_bao_verified_blob(conn, expected_hash, MAX_TICKET_BLOB_BYTES).await?;
         Ok::<Vec<u8>, TicketShareError>(data)
     })
@@ -328,18 +319,8 @@ async fn pull_file_with_endpoint_inner(
 /// Uses direct-first fast connect when the ticket advertises direct IP addresses,
 /// falling back to a relay-enabled endpoint only if direct connect fails or no direct
 /// IP addresses are present.
-pub async fn pull_blob_ticket_to_file(
-    ticket: &str,
-    out_path: &Path,
-) -> Result<PullBlobReport, TicketShareError> {
-    pull_blob_ticket_to_file_with_options(
-        ticket,
-        out_path,
-        true,
-        false,
-        DEFAULT_TICKET_TRANSFER_TIMEOUT,
-    )
-    .await
+pub async fn pull_blob_ticket_to_file(ticket: &str, out_path: &Path) -> Result<PullBlobReport, TicketShareError> {
+    pull_blob_ticket_to_file_with_options(ticket, out_path, true, false, DEFAULT_TICKET_TRANSFER_TIMEOUT).await
 }
 
 /// Same as [`pull_blob_ticket_to_file`], with explicit relay, loopback, and timeout controls.
@@ -350,10 +331,8 @@ pub async fn pull_blob_ticket_to_file_with_options(
     loopback_only: bool,
     transfer_timeout: Duration,
 ) -> Result<PullBlobReport, TicketShareError> {
-    let parsed = BlobTicket::from_str(ticket.trim()).map_err(|err| {
-        TicketShareError::InvalidTicket {
-            detail: err.to_string(),
-        }
+    let parsed = BlobTicket::from_str(ticket.trim()).map_err(|err| TicketShareError::InvalidTicket {
+        detail: err.to_string(),
     })?;
     if parsed.format() != BlobFormat::Raw {
         return Err(TicketShareError::UnsupportedFormat {
@@ -363,18 +342,15 @@ pub async fn pull_blob_ticket_to_file_with_options(
 
     if loopback_only {
         let endpoint = bind_ticket_endpoint(false, true).await?;
-        let res =
-            pull_file_with_endpoint_timeout(&endpoint, &parsed, out_path, transfer_timeout).await;
+        let res = pull_file_with_endpoint_timeout(&endpoint, &parsed, out_path, transfer_timeout).await;
         endpoint.close().await;
         return res;
     }
 
     let has_direct_addrs = parsed.addr().ip_addrs().next().is_some();
     if has_direct_addrs {
-        let direct_addr = EndpointAddr::from_parts(
-            parsed.addr().id,
-            parsed.addr().ip_addrs().copied().map(TransportAddr::Ip),
-        );
+        let direct_addr =
+            EndpointAddr::from_parts(parsed.addr().id, parsed.addr().ip_addrs().copied().map(TransportAddr::Ip));
         let direct_ticket = BlobTicket::new(direct_addr, parsed.hash(), parsed.format());
         let direct_endpoint = bind_fast_pull_endpoint(false).await?;
         let connect_timeout = if relay_enabled {
@@ -394,23 +370,19 @@ pub async fn pull_blob_ticket_to_file_with_options(
 
         match direct_res {
             Ok(report) => return Ok(report),
-            Err(TicketShareError::Transport { .. } | TicketShareError::Deadline)
-                if relay_enabled =>
-            {
+            Err(TicketShareError::Transport { .. } | TicketShareError::Deadline) if relay_enabled => {
                 // Direct path failed; fall back to relay-enabled endpoint below.
             }
             Err(err) => return Err(err),
         }
     } else if !relay_enabled {
         return Err(TicketShareError::Transport {
-            detail: "BlobTicket contains no direct IP addresses and relay fallback is disabled"
-                .to_owned(),
+            detail: "BlobTicket contains no direct IP addresses and relay fallback is disabled".to_owned(),
         });
     }
 
     let relay_endpoint = bind_fast_pull_endpoint(true).await?;
-    let res =
-        pull_file_with_endpoint_timeout(&relay_endpoint, &parsed, out_path, transfer_timeout).await;
+    let res = pull_file_with_endpoint_timeout(&relay_endpoint, &parsed, out_path, transfer_timeout).await;
     relay_endpoint.close().await;
     res
 }
@@ -478,10 +450,7 @@ fn merge_bound_direct_sockets(endpoint: &Endpoint, mut addr: EndpointAddr) -> En
     addr
 }
 
-async fn bind_ticket_endpoint(
-    relay_enabled: bool,
-    loopback_only: bool,
-) -> Result<Endpoint, TicketShareError> {
+async fn bind_ticket_endpoint(relay_enabled: bool, loopback_only: bool) -> Result<Endpoint, TicketShareError> {
     let mut builder = if relay_enabled {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Default)
     } else {
@@ -490,18 +459,13 @@ async fn bind_ticket_endpoint(
     .transport_config(high_throughput_transport_config());
     if loopback_only {
         let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        builder = builder
-            .bind_addr(loopback_v4)
-            .map_err(|err| TicketShareError::Transport {
-                detail: format!("bind_addr failed: {err}"),
-            })?;
+        builder = builder.bind_addr(loopback_v4).map_err(|err| TicketShareError::Transport {
+            detail: format!("bind_addr failed: {err}"),
+        })?;
     }
-    builder
-        .bind()
-        .await
-        .map_err(|err| TicketShareError::Transport {
-            detail: format!("endpoint bind failed: {err}"),
-        })
+    builder.bind().await.map_err(|err| TicketShareError::Transport {
+        detail: format!("endpoint bind failed: {err}"),
+    })
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, TicketShareError> {
@@ -526,11 +490,9 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, TicketSha
     })?;
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024));
     let mut limited = file.take(max_u64.saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|err| TicketShareError::Io {
-            detail: format!("failed to read {}: {err}", path.display()),
-        })?;
+    limited.read_to_end(&mut buf).map_err(|err| TicketShareError::Io {
+        detail: format!("failed to read {}: {err}", path.display()),
+    })?;
     if buf.len() > max_bytes {
         return Err(TicketShareError::PayloadTooLarge {
             actual: buf.len() as u64,
@@ -546,20 +508,13 @@ fn write_atomic_file(dest: &Path, data: &[u8]) -> Result<(), TicketShareError> {
         detail: format!("failed to create directory {}: {err}", parent.display()),
     })?;
 
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mantle-pull");
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("mantle-pull");
     let pid = std::process::id();
 
     let (temp_path, mut temp_file) = loop {
         let nonce = TEMP_PULL_NONCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.mantle-pull.{pid}.{nonce}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -570,10 +525,7 @@ fn write_atomic_file(dest: &Path, data: &[u8]) -> Result<(), TicketShareError> {
         }
     };
 
-    if let Err(err) = temp_file
-        .write_all(data)
-        .and_then(|()| temp_file.sync_all())
-    {
+    if let Err(err) = temp_file.write_all(data).and_then(|()| temp_file.sync_all()) {
         drop(temp_file);
         let _ = fs::remove_file(&temp_path);
         return Err(TicketShareError::Io {
@@ -585,11 +537,7 @@ fn write_atomic_file(dest: &Path, data: &[u8]) -> Result<(), TicketShareError> {
     if let Err(err) = fs::rename(&temp_path, dest) {
         let _ = fs::remove_file(&temp_path);
         return Err(TicketShareError::Io {
-            detail: format!(
-                "failed to atomically move {} to {}: {err}",
-                temp_path.display(),
-                dest.display()
-            ),
+            detail: format!("failed to atomically move {} to {}: {err}", temp_path.display(), dest.display()),
         });
     }
 
@@ -619,9 +567,7 @@ mod tests {
         fs::write(&src_path, &payload).expect("write 16 MiB source payload");
 
         let share_start = Instant::now();
-        let handle = start_sharing_file_ticket(&src_path)
-            .await
-            .expect("start sharing 16 MiB ticket");
+        let handle = start_sharing_file_ticket(&src_path).await.expect("start sharing 16 MiB ticket");
         let share_elapsed = share_start.elapsed();
         assert_eq!(handle.hash_hex, expected_hash);
         assert_eq!(handle.bytes, PAYLOAD_BYTES as u64);
@@ -634,19 +580,16 @@ mod tests {
 
         // 1. Cold pull via default `pull_blob_ticket_to_file` (direct-first fast connect).
         let cold_start = Instant::now();
-        let cold_report = pull_blob_ticket_to_file(&handle.ticket, &cold_out)
-            .await
-            .expect("cold pull 16 MiB blob");
+        let cold_report = pull_blob_ticket_to_file(&handle.ticket, &cold_out).await.expect("cold pull 16 MiB blob");
         let cold_elapsed = cold_start.elapsed();
         assert_eq!(cold_report.hash_hex, expected_hash);
         assert_eq!(cold_report.bytes, PAYLOAD_BYTES as u64);
         assert_eq!(fs::read(&cold_out).expect("read cold output"), payload);
 
-        // 2. Warm pull via reusable direct-first endpoint (`bind_fast_pull_endpoint` + `pull_file_with_endpoint`).
+        // 2. Warm pull via reusable direct-first endpoint (`bind_fast_pull_endpoint` +
+        //    `pull_file_with_endpoint`).
         let bind_start = Instant::now();
-        let warm_endpoint = bind_fast_pull_endpoint(false)
-            .await
-            .expect("bind fast pull endpoint");
+        let warm_endpoint = bind_fast_pull_endpoint(false).await.expect("bind fast pull endpoint");
         let bind_elapsed = bind_start.elapsed();
 
         let warm_start = Instant::now();

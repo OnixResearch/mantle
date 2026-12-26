@@ -180,14 +180,7 @@ pub struct ExternalBatchReconcileFacts {
     pub overall_deadline_exceeded: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExternalBatchReconcileDecision {
-    Reattach,
-    AwaitWorkerRegistration,
-    PreserveUnknown,
-    Resubmit,
-    MarkLost,
-}
+pub type ExternalBatchReconcileDecision = core_batch::BatchDecision;
 
 const fn core_batch_limits(limits: ExternalBatchLimits) -> core_batch::BatchLimits {
     core_batch::BatchLimits {
@@ -233,16 +226,6 @@ fn core_response_facts(response: &ExternalBatchOperationResponse) -> core_batch:
         external_job_id: response.external_job_id.as_deref(),
         reason_code: &response.reason_code,
         non_claim: &response.non_claim,
-    }
-}
-
-fn host_reconcile_decision(decision: core_batch::BatchDecision) -> ExternalBatchReconcileDecision {
-    match decision {
-        core_batch::BatchDecision::Reattach => ExternalBatchReconcileDecision::Reattach,
-        core_batch::BatchDecision::AwaitWorkerRegistration => ExternalBatchReconcileDecision::AwaitWorkerRegistration,
-        core_batch::BatchDecision::PreserveUnknown => ExternalBatchReconcileDecision::PreserveUnknown,
-        core_batch::BatchDecision::Resubmit => ExternalBatchReconcileDecision::Resubmit,
-        core_batch::BatchDecision::MarkLost => ExternalBatchReconcileDecision::MarkLost,
     }
 }
 
@@ -366,7 +349,6 @@ pub fn decide_external_batch_reconciliation(
         },
         facts.overall_deadline_exceeded,
     )
-    .map(host_reconcile_decision)
     .map_err(core_batch::BatchError::diagnostic)
 }
 

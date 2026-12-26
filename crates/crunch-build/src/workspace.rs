@@ -40,13 +40,23 @@ const BLAKE3_HEX_LENGTH: usize = 64;
 const COMPATIBILITY_DIGEST_DOMAIN: &str = "mantle-workspace-compatibility-v1";
 const SNAPSHOT_DIGEST_DOMAIN: &str = "mantle-workspace-snapshot-v1";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
     #[default]
     None,
     ImmutableSnapshot,
     MutableSession,
+}
+
+impl WorkspaceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ImmutableSnapshot => "immutable-snapshot",
+            Self::MutableSession => "mutable-session",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

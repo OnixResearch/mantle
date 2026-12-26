@@ -1631,9 +1631,7 @@ impl StoreMeshNode {
 
     /// Register an allowlisted peer's [`EndpointAddr`] into local address lookup.
     pub fn register_peer_addr(&self, addr: &EndpointAddr) -> Result<(), StoreMeshError> {
-        self.policy.check_allowed(&addr.id)?;
-        self.address_lookup.add_endpoint_info(addr.clone());
-        Ok(())
+        crate::register_allowlisted_peer_addr(&self.policy, &self.address_lookup, addr)
     }
 
     /// Join allowlisted bootstrap peers on the `iroh-gossip` store-have topic so

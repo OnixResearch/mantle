@@ -35,16 +35,16 @@ pub const MAX_REMOTE_ATTEMPT_LOG_REPLAY_RECORDS_HARD: u32 = kernel::MAX_REPLAY_R
 pub const MAX_REMOTE_ATTEMPT_LOG_REPLAY_PAYLOAD_BYTES_HARD: u64 = kernel::MAX_REPLAY_PAYLOAD_BYTES;
 pub const MAX_REMOTE_ATTEMPT_LOG_EVENT_IDENTITIES_HARD: u32 = kernel::MAX_EVENT_IDENTITIES;
 
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_RECORD_PAYLOAD_BYTES: u32 = 65_536;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_RECORDS: u32 = 256;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_PAYLOAD_BYTES: u64 = 1_048_576;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_MANIFEST_SEGMENTS: u32 = 1_024;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_SEGMENTS: u32 = 256;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_RECORDS: u32 = 1_024;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_PAYLOAD_BYTES: u64 = 1_048_576;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_RECORDS: u32 = 256;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_PAYLOAD_BYTES: u64 = 262_144;
-pub const DEFAULT_REMOTE_ATTEMPT_LOG_EVENT_IDENTITIES: u32 = 1_024;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_RECORD_PAYLOAD_BYTES: u32 = kernel::DEFAULT_RECORD_PAYLOAD_BYTES;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_RECORDS: u32 = kernel::DEFAULT_SEGMENT_RECORDS;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_PAYLOAD_BYTES: u64 = kernel::DEFAULT_SEGMENT_PAYLOAD_BYTES;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_MANIFEST_SEGMENTS: u32 = kernel::DEFAULT_MANIFEST_SEGMENTS;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_SEGMENTS: u32 = kernel::DEFAULT_RETAINED_SEGMENTS;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_RECORDS: u32 = kernel::DEFAULT_RETAINED_RECORDS;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_PAYLOAD_BYTES: u64 = kernel::DEFAULT_RETAINED_PAYLOAD_BYTES;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_RECORDS: u32 = kernel::DEFAULT_REPLAY_RECORDS;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_PAYLOAD_BYTES: u64 = kernel::DEFAULT_REPLAY_PAYLOAD_BYTES;
+pub const DEFAULT_REMOTE_ATTEMPT_LOG_EVENT_IDENTITIES: u32 = kernel::DEFAULT_EVENT_IDENTITIES;
 pub const DEFAULT_REMOTE_ATTEMPT_LOG_POLICY_NAME: &str = "mantle-default-remote-attempt-log-v1";
 
 const BLAKE3_HEX_LENGTH_CHARS: usize = 64;
@@ -60,9 +60,10 @@ const REDACTED_PAYLOAD: &[u8] = kernel::REDACTED_PAYLOAD;
 #[cfg(test)]
 const MIN_REMOTE_ATTEMPT_LOG_RECORD_PAYLOAD_BYTES: u32 = REDACTED_PAYLOAD.len() as u32;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemoteAttemptLogDigest(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteAttemptLogDigestTag;
+
+pub type RemoteAttemptLogDigest = super::remote_transfer::RemoteTransferToken<RemoteAttemptLogDigestTag>;
 
 impl RemoteAttemptLogDigest {
     pub fn new(value: impl Into<String>) -> Result<Self, RemoteAttemptLogReasonCode> {
@@ -70,11 +71,7 @@ impl RemoteAttemptLogDigest {
         if !is_blake3_hex_digest(&value) {
             return Err(RemoteAttemptLogReasonCode::DigestInvalid);
         }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Ok(Self::from_raw(value))
     }
 }
 
@@ -176,41 +173,10 @@ pub struct RemoteAttemptLogSegmentRef {
     pub payload_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteAttemptLogPolicy {
-    pub record_payload_bytes_max: u32,
-    pub segment_record_count_max: u32,
-    pub segment_payload_bytes_max: u64,
-    pub manifest_segment_count_max: u32,
-    pub retained_segment_count_max: u32,
-    pub retained_record_count_max: u32,
-    pub retained_payload_bytes_max: u64,
-    pub replay_record_count_max: u32,
-    pub replay_payload_bytes_max: u64,
-    pub event_identity_count_max: u32,
-}
+pub type RemoteAttemptLogPolicy = kernel::Policy;
 
-impl Default for RemoteAttemptLogPolicy {
-    fn default() -> Self {
-        Self {
-            record_payload_bytes_max: DEFAULT_REMOTE_ATTEMPT_LOG_RECORD_PAYLOAD_BYTES,
-            segment_record_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_RECORDS,
-            segment_payload_bytes_max: DEFAULT_REMOTE_ATTEMPT_LOG_SEGMENT_PAYLOAD_BYTES,
-            manifest_segment_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_MANIFEST_SEGMENTS,
-            retained_segment_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_SEGMENTS,
-            retained_record_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_RECORDS,
-            retained_payload_bytes_max: DEFAULT_REMOTE_ATTEMPT_LOG_RETAINED_PAYLOAD_BYTES,
-            replay_record_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_RECORDS,
-            replay_payload_bytes_max: DEFAULT_REMOTE_ATTEMPT_LOG_REPLAY_PAYLOAD_BYTES,
-            event_identity_count_max: DEFAULT_REMOTE_ATTEMPT_LOG_EVENT_IDENTITIES,
-        }
-    }
-}
-
-impl RemoteAttemptLogPolicy {
-    pub fn validate(self) -> Result<(), RemoteAttemptLogReasonCode> {
-        kernel::validate_policy(kernel_policy(self)).map_err(RemoteAttemptLogReasonCode::from)
-    }
+pub fn validate_remote_attempt_log_policy(policy: RemoteAttemptLogPolicy) -> Result<(), RemoteAttemptLogReasonCode> {
+    kernel::validate_policy(policy).map_err(RemoteAttemptLogReasonCode::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,143 +302,7 @@ pub struct RemoteAttemptLogRetentionPlan {
     pub next_manifest: RemoteAttemptLogManifest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteAttemptLogReasonCode {
-    AppendAccepted,
-    AlreadyApplied,
-    EventDigestConflict,
-    EventIdentityCapacityExceeded,
-    RecordCanonical,
-    RecordSchemaUnsupported,
-    RecordPayloadTooLarge,
-    RecordPayloadMetadataMismatch,
-    RecordDigestMismatch,
-    RecordPositionMismatch,
-    PreviousRecordMismatch,
-    SegmentCanonical,
-    SegmentSchemaUnsupported,
-    SegmentEmpty,
-    SegmentBoundsExceeded,
-    SegmentDigestMismatch,
-    SegmentChainMismatch,
-    ManifestCanonical,
-    ManifestSchemaUnsupported,
-    ManifestBoundsExceeded,
-    ManifestDigestMismatch,
-    ManifestSummaryMismatch,
-    PolicyInvalid,
-    PolicyIdentityMismatch,
-    PolicySerializationFailed,
-    ScopeIdentityInvalid,
-    ScopeMismatch,
-    StaleFenceRejected,
-    UnknownFenceRejected,
-    AttemptIdentityMismatch,
-    AttemptPhaseMismatch,
-    DigestInvalid,
-    SerializationFailed,
-    ArithmeticOverflow,
-    CursorRetained,
-    CursorAtHead,
-    CursorTruncated,
-    CursorAfterHead,
-    ReplayRequestInvalid,
-    ReplayLimitTooSmall,
-    RetentionUnchanged,
-    RetentionPlanned,
-    RetentionAnchorInvalid,
-    RetentionWouldDropAll,
-}
-
-impl RemoteAttemptLogReasonCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AppendAccepted => "attempt-log-append-accepted",
-            Self::AlreadyApplied => "attempt-log-already-applied",
-            Self::EventDigestConflict => "attempt-log-event-digest-conflict",
-            Self::EventIdentityCapacityExceeded => "attempt-log-event-identity-capacity-exceeded",
-            Self::RecordCanonical => "attempt-log-record-canonical",
-            Self::RecordSchemaUnsupported => "attempt-log-record-schema-unsupported",
-            Self::RecordPayloadTooLarge => "attempt-log-record-payload-too-large",
-            Self::RecordPayloadMetadataMismatch => "attempt-log-record-payload-metadata-mismatch",
-            Self::RecordDigestMismatch => "attempt-log-record-digest-mismatch",
-            Self::RecordPositionMismatch => "attempt-log-record-position-mismatch",
-            Self::PreviousRecordMismatch => "attempt-log-previous-record-mismatch",
-            Self::SegmentCanonical => "attempt-log-segment-canonical",
-            Self::SegmentSchemaUnsupported => "attempt-log-segment-schema-unsupported",
-            Self::SegmentEmpty => "attempt-log-segment-empty",
-            Self::SegmentBoundsExceeded => "attempt-log-segment-bounds-exceeded",
-            Self::SegmentDigestMismatch => "attempt-log-segment-digest-mismatch",
-            Self::SegmentChainMismatch => "attempt-log-segment-chain-mismatch",
-            Self::ManifestCanonical => "attempt-log-manifest-canonical",
-            Self::ManifestSchemaUnsupported => "attempt-log-manifest-schema-unsupported",
-            Self::ManifestBoundsExceeded => "attempt-log-manifest-bounds-exceeded",
-            Self::ManifestDigestMismatch => "attempt-log-manifest-digest-mismatch",
-            Self::ManifestSummaryMismatch => "attempt-log-manifest-summary-mismatch",
-            Self::PolicyInvalid => "attempt-log-policy-invalid",
-            Self::PolicyIdentityMismatch => "attempt-log-policy-identity-mismatch",
-            Self::PolicySerializationFailed => "attempt-log-policy-serialization-failed",
-            Self::ScopeIdentityInvalid => "attempt-log-scope-identity-invalid",
-            Self::ScopeMismatch => "attempt-log-scope-mismatch",
-            Self::StaleFenceRejected => "attempt-log-stale-fence-rejected",
-            Self::UnknownFenceRejected => "attempt-log-unknown-fence-rejected",
-            Self::AttemptIdentityMismatch => "attempt-log-attempt-identity-mismatch",
-            Self::AttemptPhaseMismatch => "attempt-log-attempt-phase-mismatch",
-            Self::DigestInvalid => "attempt-log-digest-invalid",
-            Self::SerializationFailed => "attempt-log-serialization-failed",
-            Self::ArithmeticOverflow => "attempt-log-arithmetic-overflow",
-            Self::CursorRetained => "attempt-log-cursor-retained",
-            Self::CursorAtHead => "attempt-log-cursor-at-head",
-            Self::CursorTruncated => "attempt-log-cursor-truncated",
-            Self::CursorAfterHead => "attempt-log-cursor-after-head",
-            Self::ReplayRequestInvalid => "attempt-log-replay-request-invalid",
-            Self::ReplayLimitTooSmall => "attempt-log-replay-limit-too-small",
-            Self::RetentionUnchanged => "attempt-log-retention-unchanged",
-            Self::RetentionPlanned => "attempt-log-retention-planned",
-            Self::RetentionAnchorInvalid => "attempt-log-retention-anchor-invalid",
-            Self::RetentionWouldDropAll => "attempt-log-retention-would-drop-all",
-        }
-    }
-}
-
-impl From<kernel::AttemptLogError> for RemoteAttemptLogReasonCode {
-    fn from(reason: kernel::AttemptLogError) -> Self {
-        match reason {
-            kernel::AttemptLogError::ScopeMismatch => Self::ScopeMismatch,
-            kernel::AttemptLogError::StaleFenceRejected => Self::StaleFenceRejected,
-            kernel::AttemptLogError::UnknownFenceRejected => Self::UnknownFenceRejected,
-            kernel::AttemptLogError::AttemptIdentityMismatch => Self::AttemptIdentityMismatch,
-            kernel::AttemptLogError::AttemptPhaseMismatch => Self::AttemptPhaseMismatch,
-            kernel::AttemptLogError::EventDigestConflict => Self::EventDigestConflict,
-            kernel::AttemptLogError::EventIdentityCapacityExceeded => Self::EventIdentityCapacityExceeded,
-            kernel::AttemptLogError::RecordPositionMismatch => Self::RecordPositionMismatch,
-            kernel::AttemptLogError::PreviousRecordMismatch => Self::PreviousRecordMismatch,
-            kernel::AttemptLogError::SegmentChainMismatch => Self::SegmentChainMismatch,
-            kernel::AttemptLogError::SegmentBoundsExceeded => Self::SegmentBoundsExceeded,
-            kernel::AttemptLogError::ManifestSummaryMismatch => Self::ManifestSummaryMismatch,
-            kernel::AttemptLogError::ManifestBoundsExceeded => Self::ManifestBoundsExceeded,
-            kernel::AttemptLogError::RetentionAnchorInvalid => Self::RetentionAnchorInvalid,
-            kernel::AttemptLogError::RecordSchemaUnsupported => Self::RecordSchemaUnsupported,
-            kernel::AttemptLogError::SegmentSchemaUnsupported => Self::SegmentSchemaUnsupported,
-            kernel::AttemptLogError::ManifestSchemaUnsupported => Self::ManifestSchemaUnsupported,
-            kernel::AttemptLogError::RecordDigestMismatch => Self::RecordDigestMismatch,
-            kernel::AttemptLogError::SegmentDigestMismatch => Self::SegmentDigestMismatch,
-            kernel::AttemptLogError::ManifestDigestMismatch => Self::ManifestDigestMismatch,
-            kernel::AttemptLogError::DigestInvalid => Self::DigestInvalid,
-            kernel::AttemptLogError::ArithmeticOverflow => Self::ArithmeticOverflow,
-            kernel::AttemptLogError::CursorAfterHead => Self::CursorAfterHead,
-            kernel::AttemptLogError::PolicyInvalid => Self::PolicyInvalid,
-            kernel::AttemptLogError::PolicyIdentityMismatch => Self::PolicyIdentityMismatch,
-            kernel::AttemptLogError::RecordPayloadTooLarge => Self::RecordPayloadTooLarge,
-            kernel::AttemptLogError::ScopeIdentityInvalid => Self::ScopeIdentityInvalid,
-            kernel::AttemptLogError::RecordPayloadMetadataMismatch => Self::RecordPayloadMetadataMismatch,
-            kernel::AttemptLogError::ReplayRequestInvalid => Self::ReplayRequestInvalid,
-            kernel::AttemptLogError::ReplayLimitTooSmall => Self::ReplayLimitTooSmall,
-            kernel::AttemptLogError::RetentionWouldDropAll => Self::RetentionWouldDropAll,
-        }
-    }
-}
+pub use kernel::RemoteAttemptLogReasonCode;
 
 fn borrowed_scope(scope: &RemoteAttemptLogScope) -> kernel::Scope<'_> {
     kernel::Scope {
@@ -482,26 +312,11 @@ fn borrowed_scope(scope: &RemoteAttemptLogScope) -> kernel::Scope<'_> {
     }
 }
 
-fn kernel_policy(policy: RemoteAttemptLogPolicy) -> kernel::Policy {
-    kernel::Policy {
-        record_payload_bytes_max: policy.record_payload_bytes_max,
-        segment_record_count_max: policy.segment_record_count_max,
-        segment_payload_bytes_max: policy.segment_payload_bytes_max,
-        manifest_segment_count_max: policy.manifest_segment_count_max,
-        retained_segment_count_max: policy.retained_segment_count_max,
-        retained_record_count_max: policy.retained_record_count_max,
-        retained_payload_bytes_max: policy.retained_payload_bytes_max,
-        replay_record_count_max: policy.replay_record_count_max,
-        replay_payload_bytes_max: policy.replay_payload_bytes_max,
-        event_identity_count_max: policy.event_identity_count_max,
-    }
-}
-
 pub fn canonical_remote_attempt_log_policy_identity(
     name: impl Into<String>,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<RemoteAttemptLogPolicyIdentity, RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     let name = name.into();
     kernel::validate_policy_name(&name).map_err(RemoteAttemptLogReasonCode::from)?;
     let digest_blake3 = policy_digest(policy)?;
@@ -519,7 +334,7 @@ pub fn redact_remote_attempt_log_payload(
     payload: &[u8],
     policy: RemoteAttemptLogPolicy,
 ) -> Result<RemoteAttemptLogRedactionPlan, RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     let redacted =
         kernel::redact_payload(payload, policy.record_payload_bytes_max).map_err(RemoteAttemptLogReasonCode::from)?;
     Ok(RemoteAttemptLogRedactionPlan {
@@ -536,7 +351,7 @@ pub fn seal_remote_attempt_log_record(
     input: RemoteAttemptLogRecordInput,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<RemoteAttemptLogRecord, RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     validate_scope(&input.scope)?;
     validate_event_id(&input.event_id)?;
     kernel::check_record_position(kernel::RecordPosition {
@@ -574,7 +389,7 @@ pub fn validate_remote_attempt_log_record(
     record: &RemoteAttemptLogRecord,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<(), RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     kernel::check_schema(
         kernel::DigestComparison {
             actual: &record.schema,
@@ -611,7 +426,7 @@ pub fn seal_remote_attempt_log_segment(
     previous_segment_blake3: Option<RemoteAttemptLogDigest>,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<RemoteAttemptLogSegment, RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     let summary = summarize_segment_records(&records, policy)?;
     validate_optional_digest(&previous_segment_blake3)?;
     let mut segment = RemoteAttemptLogSegment {
@@ -639,7 +454,7 @@ pub fn validate_remote_attempt_log_segment(
     segment: &RemoteAttemptLogSegment,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<(), RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     kernel::check_schema(
         kernel::DigestComparison {
             actual: &segment.schema,
@@ -1125,7 +940,7 @@ fn validate_manifest_shape(
     manifest: &RemoteAttemptLogManifest,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<(), RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     kernel::check_schema(
         kernel::DigestComparison {
             actual: &manifest.schema,
@@ -1156,7 +971,7 @@ fn validate_policy_identity(
     identity: &RemoteAttemptLogPolicyIdentity,
     policy: RemoteAttemptLogPolicy,
 ) -> Result<(), RemoteAttemptLogReasonCode> {
-    policy.validate()?;
+    validate_remote_attempt_log_policy(policy)?;
     kernel::validate_policy_name(&identity.name).map_err(RemoteAttemptLogReasonCode::from)?;
     kernel::check_policy_identity(kernel::DigestComparison {
         expected: policy_digest(policy)?.as_str(),
@@ -1181,7 +996,7 @@ fn validate_manifest_bounds(
             head_segment_present: manifest.head_segment_blake3.is_some(),
             anchor_present: manifest.truncation_anchor.is_some(),
         },
-        kernel_policy(policy),
+        policy,
     )
     .map_err(RemoteAttemptLogReasonCode::from)
 }
@@ -1788,7 +1603,7 @@ fn validate_optional_digest(digest: &Option<RemoteAttemptLogDigest>) -> Result<(
 }
 
 fn content_hash(bytes: &[u8]) -> RemoteAttemptLogDigest {
-    RemoteAttemptLogDigest(blake3::hash(bytes).to_hex().to_string())
+    RemoteAttemptLogDigest::from_raw(blake3::hash(bytes).to_hex().to_string())
 }
 
 fn domain_hash(domain: &str, bytes: &[u8]) -> Result<RemoteAttemptLogDigest, RemoteAttemptLogReasonCode> {
@@ -1798,14 +1613,14 @@ fn domain_hash(domain: &str, bytes: &[u8]) -> Result<RemoteAttemptLogDigest, Rem
     hasher.update(&domain_length_bytes.to_le_bytes());
     hasher.update(domain.as_bytes());
     hasher.update(bytes);
-    let digest_blake3 = RemoteAttemptLogDigest(hasher.finalize().to_hex().to_string());
+    let digest_blake3 = RemoteAttemptLogDigest::from_raw(hasher.finalize().to_hex().to_string());
     debug_assert!(!domain.is_empty());
     debug_assert!(is_blake3_hex_digest(digest_blake3.as_str()));
     Ok(digest_blake3)
 }
 
 fn zero_digest() -> RemoteAttemptLogDigest {
-    RemoteAttemptLogDigest("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
+    RemoteAttemptLogDigest::from_raw("0".repeat(BLAKE3_HEX_LENGTH_CHARS))
 }
 
 fn is_blake3_hex_digest(value: &str) -> bool {
@@ -2191,7 +2006,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(malformed.validate(), Err(RemoteAttemptLogReasonCode::PolicyInvalid));
+        assert_eq!(validate_remote_attempt_log_policy(malformed), Err(RemoteAttemptLogReasonCode::PolicyInvalid));
         assert_eq!(
             plan_remote_attempt_log_append(&manifest, &current(&manifest), &forged_position, policy()).unwrap_err(),
             RemoteAttemptLogReasonCode::RecordPositionMismatch

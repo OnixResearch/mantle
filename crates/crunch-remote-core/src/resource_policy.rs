@@ -54,29 +54,11 @@ pub enum Reason {
     CasUnavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-pub struct Quantities {
-    pub cpu_units: u32,
-    pub memory_bytes: u64,
-    pub scratch_bytes: u64,
-}
+pub type Quantities = Capacity;
+
 impl Quantities {
     pub fn fits(self, required: Self) -> bool {
-        reserve_capacity(
-            Capacity {
-                cpu_units: self.cpu_units,
-                memory_bytes: self.memory_bytes,
-                scratch_bytes: self.scratch_bytes,
-            },
-            Capacity {
-                cpu_units: required.cpu_units,
-                memory_bytes: required.memory_bytes,
-                scratch_bytes: required.scratch_bytes,
-            },
-        )
-        .is_ok()
+        reserve_capacity(self, required).is_ok()
     }
     pub fn valid(self) -> bool {
         self.cpu_units > 0 && self.memory_bytes > 0 && self.scratch_bytes > 0

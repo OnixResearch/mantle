@@ -284,7 +284,19 @@ const SECRET_MARKERS: [&[u8]; 6] = [
     b"credential",
 ];
 
+pub const DEFAULT_RECORD_PAYLOAD_BYTES: u32 = 65_536;
+pub const DEFAULT_SEGMENT_RECORDS: u32 = 256;
+pub const DEFAULT_SEGMENT_PAYLOAD_BYTES: u64 = 1_048_576;
+pub const DEFAULT_MANIFEST_SEGMENTS: u32 = 1_024;
+pub const DEFAULT_RETAINED_SEGMENTS: u32 = 256;
+pub const DEFAULT_RETAINED_RECORDS: u32 = 1_024;
+pub const DEFAULT_RETAINED_PAYLOAD_BYTES: u64 = 1_048_576;
+pub const DEFAULT_REPLAY_RECORDS: u32 = 256;
+pub const DEFAULT_REPLAY_PAYLOAD_BYTES: u64 = 262_144;
+pub const DEFAULT_EVENT_IDENTITIES: u32 = 1_024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Policy {
     pub record_payload_bytes_max: u32,
     pub segment_record_count_max: u32,
@@ -296,6 +308,168 @@ pub struct Policy {
     pub replay_record_count_max: u32,
     pub replay_payload_bytes_max: u64,
     pub event_identity_count_max: u32,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            record_payload_bytes_max: DEFAULT_RECORD_PAYLOAD_BYTES,
+            segment_record_count_max: DEFAULT_SEGMENT_RECORDS,
+            segment_payload_bytes_max: DEFAULT_SEGMENT_PAYLOAD_BYTES,
+            manifest_segment_count_max: DEFAULT_MANIFEST_SEGMENTS,
+            retained_segment_count_max: DEFAULT_RETAINED_SEGMENTS,
+            retained_record_count_max: DEFAULT_RETAINED_RECORDS,
+            retained_payload_bytes_max: DEFAULT_RETAINED_PAYLOAD_BYTES,
+            replay_record_count_max: DEFAULT_REPLAY_RECORDS,
+            replay_payload_bytes_max: DEFAULT_REPLAY_PAYLOAD_BYTES,
+            event_identity_count_max: DEFAULT_EVENT_IDENTITIES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum RemoteAttemptLogReasonCode {
+    AppendAccepted,
+    AlreadyApplied,
+    EventDigestConflict,
+    EventIdentityCapacityExceeded,
+    RecordCanonical,
+    RecordSchemaUnsupported,
+    RecordPayloadTooLarge,
+    RecordPayloadMetadataMismatch,
+    RecordDigestMismatch,
+    RecordPositionMismatch,
+    PreviousRecordMismatch,
+    SegmentCanonical,
+    SegmentSchemaUnsupported,
+    SegmentEmpty,
+    SegmentBoundsExceeded,
+    SegmentDigestMismatch,
+    SegmentChainMismatch,
+    ManifestCanonical,
+    ManifestSchemaUnsupported,
+    ManifestBoundsExceeded,
+    ManifestDigestMismatch,
+    ManifestSummaryMismatch,
+    PolicyInvalid,
+    PolicyIdentityMismatch,
+    PolicySerializationFailed,
+    ScopeIdentityInvalid,
+    ScopeMismatch,
+    StaleFenceRejected,
+    UnknownFenceRejected,
+    AttemptIdentityMismatch,
+    AttemptPhaseMismatch,
+    DigestInvalid,
+    SerializationFailed,
+    ArithmeticOverflow,
+    CursorRetained,
+    CursorAtHead,
+    CursorTruncated,
+    CursorAfterHead,
+    ReplayRequestInvalid,
+    ReplayLimitTooSmall,
+    RetentionUnchanged,
+    RetentionPlanned,
+    RetentionAnchorInvalid,
+    RetentionWouldDropAll,
+}
+
+impl RemoteAttemptLogReasonCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppendAccepted => "attempt-log-append-accepted",
+            Self::AlreadyApplied => "attempt-log-already-applied",
+            Self::EventDigestConflict => "attempt-log-event-digest-conflict",
+            Self::EventIdentityCapacityExceeded => "attempt-log-event-identity-capacity-exceeded",
+            Self::RecordCanonical => "attempt-log-record-canonical",
+            Self::RecordSchemaUnsupported => "attempt-log-record-schema-unsupported",
+            Self::RecordPayloadTooLarge => "attempt-log-record-payload-too-large",
+            Self::RecordPayloadMetadataMismatch => "attempt-log-record-payload-metadata-mismatch",
+            Self::RecordDigestMismatch => "attempt-log-record-digest-mismatch",
+            Self::RecordPositionMismatch => "attempt-log-record-position-mismatch",
+            Self::PreviousRecordMismatch => "attempt-log-previous-record-mismatch",
+            Self::SegmentCanonical => "attempt-log-segment-canonical",
+            Self::SegmentSchemaUnsupported => "attempt-log-segment-schema-unsupported",
+            Self::SegmentEmpty => "attempt-log-segment-empty",
+            Self::SegmentBoundsExceeded => "attempt-log-segment-bounds-exceeded",
+            Self::SegmentDigestMismatch => "attempt-log-segment-digest-mismatch",
+            Self::SegmentChainMismatch => "attempt-log-segment-chain-mismatch",
+            Self::ManifestCanonical => "attempt-log-manifest-canonical",
+            Self::ManifestSchemaUnsupported => "attempt-log-manifest-schema-unsupported",
+            Self::ManifestBoundsExceeded => "attempt-log-manifest-bounds-exceeded",
+            Self::ManifestDigestMismatch => "attempt-log-manifest-digest-mismatch",
+            Self::ManifestSummaryMismatch => "attempt-log-manifest-summary-mismatch",
+            Self::PolicyInvalid => "attempt-log-policy-invalid",
+            Self::PolicyIdentityMismatch => "attempt-log-policy-identity-mismatch",
+            Self::PolicySerializationFailed => "attempt-log-policy-serialization-failed",
+            Self::ScopeIdentityInvalid => "attempt-log-scope-identity-invalid",
+            Self::ScopeMismatch => "attempt-log-scope-mismatch",
+            Self::StaleFenceRejected => "attempt-log-stale-fence-rejected",
+            Self::UnknownFenceRejected => "attempt-log-unknown-fence-rejected",
+            Self::AttemptIdentityMismatch => "attempt-log-attempt-identity-mismatch",
+            Self::AttemptPhaseMismatch => "attempt-log-attempt-phase-mismatch",
+            Self::DigestInvalid => "attempt-log-digest-invalid",
+            Self::SerializationFailed => "attempt-log-serialization-failed",
+            Self::ArithmeticOverflow => "attempt-log-arithmetic-overflow",
+            Self::CursorRetained => "attempt-log-cursor-retained",
+            Self::CursorAtHead => "attempt-log-cursor-at-head",
+            Self::CursorTruncated => "attempt-log-cursor-truncated",
+            Self::CursorAfterHead => "attempt-log-cursor-after-head",
+            Self::ReplayRequestInvalid => "attempt-log-replay-request-invalid",
+            Self::ReplayLimitTooSmall => "attempt-log-replay-limit-too-small",
+            Self::RetentionUnchanged => "attempt-log-retention-unchanged",
+            Self::RetentionPlanned => "attempt-log-retention-planned",
+            Self::RetentionAnchorInvalid => "attempt-log-retention-anchor-invalid",
+            Self::RetentionWouldDropAll => "attempt-log-retention-would-drop-all",
+        }
+    }
+}
+
+impl From<AttemptLogError> for RemoteAttemptLogReasonCode {
+    fn from(reason: AttemptLogError) -> Self {
+        match reason {
+            AttemptLogError::ScopeMismatch => Self::ScopeMismatch,
+            AttemptLogError::StaleFenceRejected => Self::StaleFenceRejected,
+            AttemptLogError::UnknownFenceRejected => Self::UnknownFenceRejected,
+            AttemptLogError::AttemptIdentityMismatch => Self::AttemptIdentityMismatch,
+            AttemptLogError::AttemptPhaseMismatch => Self::AttemptPhaseMismatch,
+            AttemptLogError::EventDigestConflict => Self::EventDigestConflict,
+            AttemptLogError::EventIdentityCapacityExceeded => Self::EventIdentityCapacityExceeded,
+            AttemptLogError::RecordPositionMismatch => Self::RecordPositionMismatch,
+            AttemptLogError::PreviousRecordMismatch => Self::PreviousRecordMismatch,
+            AttemptLogError::SegmentChainMismatch => Self::SegmentChainMismatch,
+            AttemptLogError::SegmentBoundsExceeded => Self::SegmentBoundsExceeded,
+            AttemptLogError::ManifestSummaryMismatch => Self::ManifestSummaryMismatch,
+            AttemptLogError::ManifestBoundsExceeded => Self::ManifestBoundsExceeded,
+            AttemptLogError::RetentionAnchorInvalid => Self::RetentionAnchorInvalid,
+            AttemptLogError::RecordSchemaUnsupported => Self::RecordSchemaUnsupported,
+            AttemptLogError::SegmentSchemaUnsupported => Self::SegmentSchemaUnsupported,
+            AttemptLogError::ManifestSchemaUnsupported => Self::ManifestSchemaUnsupported,
+            AttemptLogError::RecordDigestMismatch => Self::RecordDigestMismatch,
+            AttemptLogError::SegmentDigestMismatch => Self::SegmentDigestMismatch,
+            AttemptLogError::ManifestDigestMismatch => Self::ManifestDigestMismatch,
+            AttemptLogError::DigestInvalid => Self::DigestInvalid,
+            AttemptLogError::ArithmeticOverflow => Self::ArithmeticOverflow,
+            AttemptLogError::CursorAfterHead => Self::CursorAfterHead,
+            AttemptLogError::PolicyInvalid => Self::PolicyInvalid,
+            AttemptLogError::PolicyIdentityMismatch => Self::PolicyIdentityMismatch,
+            AttemptLogError::RecordPayloadTooLarge => Self::RecordPayloadTooLarge,
+            AttemptLogError::ScopeIdentityInvalid => Self::ScopeIdentityInvalid,
+            AttemptLogError::RecordPayloadMetadataMismatch => Self::RecordPayloadMetadataMismatch,
+            AttemptLogError::ReplayRequestInvalid => Self::ReplayRequestInvalid,
+            AttemptLogError::ReplayLimitTooSmall => Self::ReplayLimitTooSmall,
+            AttemptLogError::RetentionWouldDropAll => Self::RetentionWouldDropAll,
+        }
+    }
+}
+
+impl Policy {
+    pub fn validate(self) -> Result<(), RemoteAttemptLogReasonCode> {
+        validate_policy(self).map_err(RemoteAttemptLogReasonCode::from)
+    }
 }
 
 pub fn validate_policy(policy: Policy) -> Result<(), AttemptLogError> {

@@ -7,7 +7,6 @@ use crunch_release_core::AST_GREP_STRUCTURAL_CLAIM_SCOPE;
 use crunch_release_core::AST_GREP_STRUCTURAL_EVIDENCE_SCHEMA;
 use crunch_release_core::DeterministicBuildProofReceipt;
 use crunch_release_core::DeterministicSandboxIsolationEvidence;
-use crunch_release_core::KaniSolverIdentity;
 use crunch_release_core::ReleaseVerificationDecision;
 use crunch_release_core::ReleaseVerificationFact;
 use crunch_release_core::ReleaseVerificationFacts;
@@ -660,94 +659,12 @@ fn release_create_command(action: crate::ReleaseAction) -> Result<ReleaseCreateC
     let crate::ReleaseAction::Create(args) = action else {
         return Err(RunError::Internal("expected release create action".to_string()));
     };
-    let crate::cli::ReleaseCreateArgs {
-        release_id,
-        bundle_dir,
-        binary,
-        proof_bundle,
-        provider_fixed_point_proof,
-        reproducibility_report,
-        source_acquisition_url,
-        source_observation,
-        git_source_url,
-        git_source_commit,
-        git_source_ref,
-        git_source_tag,
-        cairn_handoff,
-        external_evidence,
-        external_evidence_role,
-        external_evidence_schema,
-        external_evidence_claim_scope,
-        external_evidence_non_claim,
-        kani_toolchain_evidence,
-        stack_provenance_sidecar,
-        stack_provenance_valence_receipt,
-        stack_provenance_binary,
-        requirement_evidence_root,
-        requirement_evidence_input,
-        workflow_command,
-        workflow_version,
-    } = *args;
-    debug_assert!(binary.capacity() >= binary.len());
-    debug_assert!(external_evidence.capacity() >= external_evidence.len());
-    Ok(ReleaseCreateCommand {
-        release_id,
-        bundle_dir,
-        binary,
-        proof_bundle,
-        provider_fixed_point_proof,
-        reproducibility_report,
-        source_acquisition_url,
-        source_observation,
-        git_source_url,
-        git_source_commit,
-        git_source_ref,
-        git_source_tag,
-        cairn_handoff,
-        external_evidence,
-        external_evidence_role,
-        external_evidence_schema,
-        external_evidence_claim_scope,
-        external_evidence_non_claim,
-        kani_toolchain_evidence,
-        stack_provenance_sidecar,
-        stack_provenance_valence_receipt,
-        stack_provenance_binary,
-        requirement_evidence_root,
-        requirement_evidence_input,
-        workflow_command,
-        workflow_version,
-    })
+    debug_assert!(args.binary.capacity() >= args.binary.len());
+    debug_assert!(args.external_evidence.capacity() >= args.external_evidence.len());
+    Ok(*args)
 }
 
-struct ReleaseCreateCommand {
-    release_id: String,
-    bundle_dir: Option<PathBuf>,
-    binary: Vec<PathBuf>,
-    proof_bundle: PathBuf,
-    provider_fixed_point_proof: Option<PathBuf>,
-    reproducibility_report: Option<PathBuf>,
-    source_acquisition_url: Option<String>,
-    source_observation: Option<PathBuf>,
-    git_source_url: Option<String>,
-    git_source_commit: Option<String>,
-    git_source_ref: Option<String>,
-    git_source_tag: Option<String>,
-    cairn_handoff: Option<PathBuf>,
-    external_evidence: Vec<PathBuf>,
-    external_evidence_role: Vec<String>,
-    external_evidence_schema: Vec<String>,
-    external_evidence_claim_scope: Vec<String>,
-    external_evidence_non_claim: Vec<String>,
-    kani_toolchain_evidence: Vec<PathBuf>,
-    stack_provenance_sidecar: Option<PathBuf>,
-    stack_provenance_valence_receipt: Option<PathBuf>,
-    stack_provenance_binary: Option<PathBuf>,
-    requirement_evidence_root: Option<PathBuf>,
-    requirement_evidence_input: Option<String>,
-    workflow_command: String,
-    workflow_version: String,
-}
+type ReleaseCreateCommand = crate::cli::ReleaseCreateArgs;
 
 fn cmd_release_create(context: ReleaseCommandContext<'_>, command: ReleaseCreateCommand) -> Result<(), RunError> {
     let kind = ReleaseEffectOperation::Create;
@@ -1055,17 +972,22 @@ fn ast_grep_attachment_marker_present(request: &ExternalEvidenceCreateRequest) -
     request.claim_scope == AST_GREP_STRUCTURAL_CLAIM_SCOPE
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct KaniToolchainEvidenceFile {
-    receipt_role: String,
-    kani_version: String,
-    rust_toolchain: String,
-    cbmc_version: String,
-    solver: KaniSolverIdentity,
-    invocation_wrapper: String,
-    closure_identity_blake3: String,
-    expected_closure_identity_blake3: String,
-    non_claims: Vec<String>,
+fn parse_kani_toolchain_evidence_file(bytes: &[u8]) -> Result<KaniToolchainEvidenceCreateRequest, serde_json::Error> {
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+    let mut take = |field: &'static str| -> Result<serde_json::Value, serde_json::Error> {
+        map.remove(field).ok_or_else(|| serde::de::Error::missing_field(field))
+    };
+    Ok(KaniToolchainEvidenceCreateRequest {
+        receipt_role: serde_json::from_value(take("receipt_role")?)?,
+        kani_version: serde_json::from_value(take("kani_version")?)?,
+        rust_toolchain: serde_json::from_value(take("rust_toolchain")?)?,
+        cbmc_version: serde_json::from_value(take("cbmc_version")?)?,
+        solver: serde_json::from_value(take("solver")?)?,
+        invocation_wrapper: serde_json::from_value(take("invocation_wrapper")?)?,
+        closure_identity_blake3: serde_json::from_value(take("closure_identity_blake3")?)?,
+        expected_closure_identity_blake3: serde_json::from_value(take("expected_closure_identity_blake3")?)?,
+        non_claims: serde_json::from_value(take("non_claims")?)?,
+    })
 }
 
 fn release_create_stack_provenance(
@@ -1100,19 +1022,9 @@ fn release_create_kani_toolchain_evidence(
         let resolved = resolve_input_path(current_dir, path);
         let bytes = std::fs::read(&resolved)
             .map_err(|error| RunError::Internal(format!("reading {}: {error}", resolved.display())))?;
-        let file: KaniToolchainEvidenceFile = serde_json::from_slice(&bytes)
+        let record = parse_kani_toolchain_evidence_file(&bytes)
             .map_err(|error| RunError::Internal(format!("parsing {}: {error}", resolved.display())))?;
-        records.push(KaniToolchainEvidenceCreateRequest {
-            receipt_role: file.receipt_role,
-            kani_version: file.kani_version,
-            rust_toolchain: file.rust_toolchain,
-            cbmc_version: file.cbmc_version,
-            solver: file.solver,
-            invocation_wrapper: file.invocation_wrapper,
-            closure_identity_blake3: file.closure_identity_blake3,
-            expected_closure_identity_blake3: file.expected_closure_identity_blake3,
-            non_claims: file.non_claims,
-        });
+        records.push(record);
     }
     debug_assert_eq!(records.len(), evidence_path_count);
     debug_assert!(records.capacity() >= records.len());
@@ -2284,43 +2196,15 @@ fn compute_artifact_set_digest(binaries: &[crate::release_evidence::BundledArtif
     hasher.finalize().to_hex().to_string()
 }
 
-struct ReleaseReproduceCommand {
-    bundle_dir: PathBuf,
-    rebuild_output_dir: PathBuf,
-    rebuild_command: PathBuf,
-    rebuild_args: Vec<std::ffi::OsString>,
-    workflow_version: String,
-    report_path: Option<PathBuf>,
-    deterministic_proof_runs: u32,
-    deterministic_proof_dir: Option<PathBuf>,
-}
+type ReleaseReproduceCommand = crate::cli::ReleaseReproduceArgs;
 
 fn release_reproduce_command(action: crate::ReleaseAction) -> Result<ReleaseReproduceCommand, RunError> {
     let crate::ReleaseAction::Reproduce(args) = action else {
         return Err(RunError::Internal("expected release reproduce action".to_string()));
     };
-    let crate::cli::ReleaseReproduceArgs {
-        bundle_dir,
-        rebuild_output_dir,
-        rebuild_command,
-        rebuild_args,
-        workflow_version,
-        report_path,
-        deterministic_proof_runs,
-        deterministic_proof_dir,
-    } = *args;
-    debug_assert!(rebuild_args.capacity() >= rebuild_args.len());
-    debug_assert!(workflow_version.capacity() >= workflow_version.len());
-    Ok(ReleaseReproduceCommand {
-        bundle_dir,
-        rebuild_output_dir,
-        rebuild_command,
-        rebuild_args,
-        workflow_version,
-        report_path,
-        deterministic_proof_runs,
-        deterministic_proof_dir,
-    })
+    debug_assert!(args.rebuild_args.capacity() >= args.rebuild_args.len());
+    debug_assert!(args.workflow_version.capacity() >= args.workflow_version.len());
+    Ok(*args)
 }
 
 fn cmd_release_reproduce(context: ReleaseCommandContext<'_>, command: ReleaseReproduceCommand) -> Result<(), RunError> {
@@ -2331,8 +2215,9 @@ fn cmd_release_reproduce(context: ReleaseCommandContext<'_>, command: ReleaseRep
         rebuild_args: command.rebuild_args,
         workflow_version: normalize_workflow_value(&command.workflow_version, DEFAULT_REPRODUCIBILITY_WORKFLOW_VERSION),
         report_path: command.report_path.map(|path| resolve_input_path(context.current_dir, path)),
-        deterministic_proof_runs: command.deterministic_proof_runs,
+        deterministic_proof_runs: command.deterministic_proof.deterministic_proof_runs,
         deterministic_proof_dir: command
+            .deterministic_proof
             .deterministic_proof_dir
             .map(|path| resolve_input_path(context.current_dir, path)),
     };
@@ -2922,12 +2807,7 @@ fn normalize_workflow_value<V: AsRef<str>, D: AsRef<str>>(value: V, default_valu
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WitnessRebuildMetadata {
-    system: String,
-    toolchain: String,
-    host_class: String,
-}
+type WitnessRebuildMetadata = crunch_attestation::release::RebuildEnvironmentSummary;
 
 fn required_witness_rebuild_metadata(
     system: Option<String>,

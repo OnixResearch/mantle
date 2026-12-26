@@ -128,7 +128,7 @@ fn os_err(code: libc::c_int) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
+pub(crate) fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
     let bad = |why: &str| RunError::Build(format!("invalid manifest rel_path '{rel_path}': {why}"));
     if rel_path.is_empty() {
         return Err(bad("empty"));
@@ -149,6 +149,52 @@ fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
         }
     }
     Ok(components)
+}
+
+pub(crate) fn shutdown_runtime_slot(slot: &mut Mutex<Option<tokio::runtime::Runtime>>) {
+    let runtime = slot.get_mut().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(runtime) = runtime {
+        // Shut down in background so dropping inside an outer Tokio runtime never panics.
+        runtime.shutdown_background();
+    }
+}
+
+pub(crate) fn readonly_opendir<T>(dir_check: io::Result<T>) -> io::Result<(Option<u64>, OpenOptions)> {
+    dir_check?;
+    Ok((None, OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR))
+}
+
+pub(crate) fn readonly_readdir(
+    children: &BTreeMap<String, u64>,
+    offset: u64,
+    mut dirent_type_for: impl FnMut(u64) -> io::Result<u32>,
+    add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
+) -> io::Result<()> {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    for (idx, (name, ino)) in children.iter().enumerate().skip(start) {
+        let written = add_entry(DirEntry {
+            ino: *ino,
+            offset: (idx as u64).saturating_add(1),
+            type_: dirent_type_for(*ino)?,
+            name: name.as_bytes(),
+        })?;
+        if written == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn fmt_fuse_mount_handle(
+    name: &str,
+    mountpoint: &Path,
+    metrics: &dyn std::fmt::Debug,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    f.debug_struct(name)
+        .field("mountpoint", &mountpoint)
+        .field("metrics", metrics)
+        .finish_non_exhaustive()
 }
 
 enum NodeKind {
@@ -187,11 +233,7 @@ impl std::fmt::Debug for BaoRangeFuseFs {
 
 impl Drop for BaoRangeFuseFs {
     fn drop(&mut self) {
-        let runtime = self.runtime.get_mut().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(runtime) = runtime {
-            // Shut down in background so dropping inside an outer Tokio runtime never panics.
-            runtime.shutdown_background();
-        }
+        shutdown_runtime_slot(&mut self.runtime);
     }
 }
 
@@ -518,8 +560,7 @@ impl FileSystem for BaoRangeFuseFs {
         inode: Self::Inode,
         _flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
-        self.dir_children(inode)?;
-        Ok((None, OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR))
+        readonly_opendir(self.dir_children(inode))
     }
 
     fn readdir(
@@ -532,20 +573,12 @@ impl FileSystem for BaoRangeFuseFs {
         add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
     ) -> io::Result<()> {
         let children = self.dir_children(inode)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (idx, (name, ino)) in children.iter().enumerate().skip(start) {
-            let node = self.node(*ino).ok_or_else(|| os_err(libc::EIO))?;
-            let written = add_entry(DirEntry {
-                ino: *ino,
-                offset: (idx as u64).saturating_add(1),
-                type_: Self::dirent_type(node),
-                name: name.as_bytes(),
-            })?;
-            if written == 0 {
-                break;
-            }
-        }
-        Ok(())
+        readonly_readdir(
+            children,
+            offset,
+            |ino| self.node(ino).map(Self::dirent_type).ok_or_else(|| os_err(libc::EIO)),
+            add_entry,
+        )
     }
 
     fn readdirplus(
@@ -654,10 +687,7 @@ pub struct BaoRangeMountHandle {
 
 impl std::fmt::Debug for BaoRangeMountHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BaoRangeMountHandle")
-            .field("mountpoint", &self.mountpoint)
-            .field("metrics", &self.fs.metrics())
-            .finish_non_exhaustive()
+        fmt_fuse_mount_handle("BaoRangeMountHandle", &self.mountpoint, &self.fs.metrics(), f)
     }
 }
 

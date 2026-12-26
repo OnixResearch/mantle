@@ -361,7 +361,133 @@ fn hash_transfer_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
+pub const DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES: u32 = 65_536;
+pub const DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES: u64 = 1_048_576;
+pub const DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS: u32 = 16;
+pub const DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS: u32 = 16;
+pub const DEFAULT_REMOTE_TRANSFER_ARTIFACTS: u32 = 4_096;
+pub const DEFAULT_REMOTE_TRANSFER_CHUNKS: u32 = 65_536;
+pub const DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES: u64 = 1_073_741_824;
+pub const DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES: u32 = 262_144;
+pub const DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS: u32 = 1_024;
+pub const DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS: u32 = 4;
+pub const DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES: u32 = 1_048_576;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum RemoteTransferReasonCode {
+    ManifestCanonical,
+    ManifestSchemaUnsupported,
+    ManifestSerializationFailed,
+    ManifestIdentityMismatch,
+    ManifestBoundsExceeded,
+    ArtifactIdentityInvalid,
+    ArtifactDuplicate,
+    ArtifactSizeInvalid,
+    ArtifactDigestConflict,
+    ArtifactUnknown,
+    ChunkIndexInvalid,
+    ChunkOffsetInvalid,
+    ChunkSizeInvalid,
+    ChunkDigestConflict,
+    ChunkUnknown,
+    ChunkNotDemanded,
+    ChunkSequenceInvalid,
+    DigestInvalid,
+    NarSha256Invalid,
+    StorePrefixInvalid,
+    SessionIdentityInvalid,
+    PolicyInvalid,
+    PolicySerializationFailed,
+    PolicyDigestMismatch,
+    ArithmeticOverflow,
+    TotalBytesExceeded,
+    ReceiverFactsInvalid,
+    CheckpointSchemaUnsupported,
+    CheckpointSerializationFailed,
+    CheckpointTooLarge,
+    CheckpointDigestMismatch,
+    CheckpointScopeMismatch,
+    CheckpointAcknowledgementRegressed,
+    CheckpointCounterRegressed,
+    CheckpointCounterInvalid,
+    CheckpointCursorForged,
+    AcknowledgedChunkMissing,
+    CreditGrantInvalid,
+    CreditExceeded,
+    BufferedChunkLimitExceeded,
+    ChunkAlreadyInFlight,
+    ChunkDigestMismatch,
+    AcknowledgementUnknown,
+    AcknowledgementMismatch,
+    IdleProgressExceeded,
+    ProgressCounterRegressed,
+    TransferContinue,
+    TransferAlreadyPresent,
+    TransferDemandSatisfied,
+    TransferRejected,
+}
+
+impl RemoteTransferReasonCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManifestCanonical => "manifest-canonical",
+            Self::ManifestSchemaUnsupported => "manifest-schema-unsupported",
+            Self::ManifestSerializationFailed => "manifest-serialization-failed",
+            Self::ManifestIdentityMismatch => "manifest-identity-mismatch",
+            Self::ManifestBoundsExceeded => "manifest-bounds-exceeded",
+            Self::ArtifactIdentityInvalid => "artifact-identity-invalid",
+            Self::ArtifactDuplicate => "artifact-duplicate",
+            Self::ArtifactSizeInvalid => "artifact-size-invalid",
+            Self::ArtifactDigestConflict => "artifact-digest-conflict",
+            Self::ArtifactUnknown => "artifact-unknown",
+            Self::ChunkIndexInvalid => "chunk-index-invalid",
+            Self::ChunkOffsetInvalid => "chunk-offset-invalid",
+            Self::ChunkSizeInvalid => "chunk-size-invalid",
+            Self::ChunkDigestConflict => "chunk-digest-conflict",
+            Self::ChunkUnknown => "chunk-unknown",
+            Self::ChunkNotDemanded => "chunk-not-demanded",
+            Self::ChunkSequenceInvalid => "chunk-sequence-invalid",
+            Self::DigestInvalid => "digest-invalid",
+            Self::NarSha256Invalid => "nar-sha256-invalid",
+            Self::StorePrefixInvalid => "store-prefix-invalid",
+            Self::SessionIdentityInvalid => "session-identity-invalid",
+            Self::PolicyInvalid => "transfer-policy-invalid",
+            Self::PolicySerializationFailed => "transfer-policy-serialization-failed",
+            Self::PolicyDigestMismatch => "transfer-policy-digest-mismatch",
+            Self::ArithmeticOverflow => "transfer-arithmetic-overflow",
+            Self::TotalBytesExceeded => "transfer-total-bytes-exceeded",
+            Self::ReceiverFactsInvalid => "receiver-facts-invalid",
+            Self::CheckpointSchemaUnsupported => "checkpoint-schema-unsupported",
+            Self::CheckpointSerializationFailed => "checkpoint-serialization-failed",
+            Self::CheckpointTooLarge => "checkpoint-too-large",
+            Self::CheckpointDigestMismatch => "checkpoint-digest-mismatch",
+            Self::CheckpointScopeMismatch => "checkpoint-scope-mismatch",
+            Self::CheckpointAcknowledgementRegressed => "checkpoint-acknowledgement-regressed",
+            Self::CheckpointCounterRegressed => "checkpoint-counter-regressed",
+            Self::CheckpointCounterInvalid => "checkpoint-counter-invalid",
+            Self::CheckpointCursorForged => "checkpoint-cursor-forged",
+            Self::AcknowledgedChunkMissing => "acknowledged-chunk-missing",
+            Self::CreditGrantInvalid => "credit-grant-invalid",
+            Self::CreditExceeded => "receiver-credit-exceeded",
+            Self::BufferedChunkLimitExceeded => "buffered-chunk-limit-exceeded",
+            Self::ChunkAlreadyInFlight => "chunk-already-in-flight",
+            Self::ChunkDigestMismatch => "chunk-digest-mismatch",
+            Self::AcknowledgementUnknown => "acknowledgement-unknown",
+            Self::AcknowledgementMismatch => "acknowledgement-mismatch",
+            Self::IdleProgressExceeded => "idle-progress-exceeded",
+            Self::ProgressCounterRegressed => "progress-counter-regressed",
+            Self::TransferContinue => "transfer-continue",
+            Self::TransferAlreadyPresent => "transfer-already-present",
+            Self::TransferDemandSatisfied => "transfer-demand-satisfied",
+            Self::TransferRejected => "transfer-rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TransferPolicyFacts {
     pub chunk_bytes_max: u32,
     pub in_flight_bytes_max: u64,
@@ -374,6 +500,33 @@ pub struct TransferPolicyFacts {
     pub idle_progress_steps_max: u32,
     pub replay_rounds_max: u32,
     pub control_bytes_max: u32,
+}
+
+impl Default for TransferPolicyFacts {
+    fn default() -> Self {
+        Self {
+            chunk_bytes_max: DEFAULT_REMOTE_TRANSFER_CHUNK_BYTES,
+            in_flight_bytes_max: DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_BYTES,
+            in_flight_chunks_max: DEFAULT_REMOTE_TRANSFER_IN_FLIGHT_CHUNKS,
+            buffered_chunks_max: DEFAULT_REMOTE_TRANSFER_BUFFERED_CHUNKS,
+            artifact_count_max: DEFAULT_REMOTE_TRANSFER_ARTIFACTS,
+            chunk_count_max: DEFAULT_REMOTE_TRANSFER_CHUNKS,
+            total_bytes_max: DEFAULT_REMOTE_TRANSFER_TOTAL_BYTES,
+            checkpoint_bytes_max: DEFAULT_REMOTE_TRANSFER_CHECKPOINT_BYTES,
+            idle_progress_steps_max: DEFAULT_REMOTE_TRANSFER_IDLE_PROGRESS_STEPS,
+            replay_rounds_max: DEFAULT_REMOTE_TRANSFER_REPLAY_ROUNDS,
+            control_bytes_max: DEFAULT_REMOTE_TRANSFER_CONTROL_BYTES,
+        }
+    }
+}
+
+impl TransferPolicyFacts {
+    pub fn validate(self) -> Result<(), RemoteTransferReasonCode> {
+        if !validate_transfer_policy(self) {
+            return Err(RemoteTransferReasonCode::PolicyInvalid);
+        }
+        Ok(())
+    }
 }
 
 /// All hard limits belong to core. The std adapter retains its public
@@ -1222,12 +1375,7 @@ impl ProductionOutputManifestBlocker {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ProductionManifestAttempt<'a> {
-    pub job_id: &'a str,
-    pub attempt_id: &'a str,
-    pub fence_generation: u64,
-}
+pub type ProductionManifestAttempt<'a> = crate::attempt_log::Scope<'a>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProductionOutputManifestFacts<'a> {

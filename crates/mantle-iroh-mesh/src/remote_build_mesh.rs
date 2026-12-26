@@ -181,15 +181,14 @@ impl std::error::Error for RemoteBuildMeshError {}
 
 impl From<StoreMeshError> for RemoteBuildMeshError {
     fn from(err: StoreMeshError) -> Self {
-        match err {
-            StoreMeshError::PeerNotAllowlisted { peer_id } => Self::PeerNotAllowlisted { peer_id },
-            StoreMeshError::BaoVerificationFailed { detail } => Self::BaoVerificationFailed { detail },
-            StoreMeshError::HashMismatch { expected, actual } => Self::DigestMismatch { expected, actual },
-            StoreMeshError::Deadline => Self::Deadline,
-            other => Self::Transport {
-                detail: other.to_string(),
-            },
-        }
+        crate::map_store_mesh_error(
+            err,
+            |peer_id| Self::PeerNotAllowlisted { peer_id },
+            |detail| Self::BaoVerificationFailed { detail },
+            |expected, actual| Self::DigestMismatch { expected, actual },
+            || Self::Deadline,
+            |detail| Self::Transport { detail },
+        )
     }
 }
 
@@ -1282,42 +1281,18 @@ impl ProtocolHandler for RemoteBuildMeshHandler {
     }
 }
 
+/// Protocol marker for [`RemoteBuildMeshClient`].
+pub struct RemoteBuildMeshProtocol;
+
+impl crate::MeshClientProtocol for RemoteBuildMeshProtocol {
+    const DEBUG_NAME: &'static str = "RemoteBuildMeshClient";
+}
+
 /// Live Iroh QUIC client for querying, routing, and submitting P2P builds over
 /// `/onix/mantle-remote-build/1` with Bao CAS verification over `/onix/store-blobs/1`.
-#[derive(Clone)]
-pub struct RemoteBuildMeshClient {
-    endpoint: Endpoint,
-    policy: Arc<StoreMeshPeerPolicy>,
-    address_lookup: MemoryLookup,
-    rpc_timeout: Duration,
-}
-
-impl fmt::Debug for RemoteBuildMeshClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteBuildMeshClient")
-            .field("endpoint_id", &self.endpoint.id().to_string())
-            .field("rpc_timeout", &self.rpc_timeout)
-            .finish_non_exhaustive()
-    }
-}
+pub type RemoteBuildMeshClient = crate::MeshClient<RemoteBuildMeshProtocol>;
 
 impl RemoteBuildMeshClient {
-    /// Construct a client sharing a live node's `Endpoint`, allowlist policy, and address lookup.
-    #[must_use]
-    pub fn new(
-        endpoint: Endpoint,
-        policy: Arc<StoreMeshPeerPolicy>,
-        address_lookup: MemoryLookup,
-        rpc_timeout: Duration,
-    ) -> Self {
-        Self {
-            endpoint,
-            policy,
-            address_lookup,
-            rpc_timeout,
-        }
-    }
-
     /// Query a worker's live target triples, remaining capacity, and Bao CAS warmth.
     pub async fn query_worker_status(
         &self,
@@ -1735,11 +1710,10 @@ fn hash_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    use fmt::Write as _;
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }

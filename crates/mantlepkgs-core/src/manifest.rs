@@ -419,16 +419,16 @@ fn validate_limits(limits: &ManifestLimits, diagnostics: &mut Vec<Diagnostic>) {
 }
 
 #[derive(Clone, Copy)]
-struct FieldPath<'a>(&'a str);
+pub(crate) struct FieldPath<'a>(pub(crate) &'a str);
 
 #[derive(Clone, Copy)]
 struct MaxLimit<T>(T);
 
-struct ExactFieldCheck<'a> {
-    value: &'a str,
-    expected: &'a str,
-    path: &'a str,
-    code: &'a str,
+pub(crate) struct ExactFieldCheck<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) expected: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) code: &'a str,
 }
 
 fn validate_u32_limit(value: u32, maximum: MaxLimit<u32>, path: &str, diagnostics: &mut Vec<Diagnostic>) {
@@ -481,13 +481,13 @@ fn validate_relative_path(value: &str, path: FieldPath<'_>, diagnostics: &mut Ve
     }
 }
 
-fn require_equal(check: ExactFieldCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn require_equal(check: ExactFieldCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if check.value != check.expected {
         diagnostics.push(Diagnostic::new(check.code, check.path, "the value does not match the supported contract"));
     }
 }
 
-fn require_text(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn require_text(value: &str, path: FieldPath<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if value.is_empty() || value.len() > MAX_TEXT_BYTES || value.chars().any(char::is_control) {
         diagnostics.push(Diagnostic::new(
             "invalid-text-field",

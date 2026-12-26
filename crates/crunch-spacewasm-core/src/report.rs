@@ -58,11 +58,7 @@ pub struct MaterializationReport {
     pub report_identity_blake3: Blake3Digest,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReportValidation {
-    pub valid: bool,
-    pub diagnostics: Vec<Diagnostic>,
-}
+pub type ReportValidation = crate::bundle::BundleVerification;
 
 pub fn build_materialization_report(mut input: ReportBuildInput) -> Result<MaterializationReport, Vec<Diagnostic>> {
     let mut diagnostics = input.diagnostics.clone();

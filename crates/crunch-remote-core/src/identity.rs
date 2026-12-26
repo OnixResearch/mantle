@@ -4,26 +4,9 @@ use alloc::string::ToString;
 const BUILD_KEY_DOMAIN: &str = "remote-coordinator-build-key";
 const ALLOCATION_DOMAIN: &str = "mantle-external-batch-allocation-identity-v1";
 
-#[derive(Debug, Clone, Copy)]
-pub enum BuildKeySource<'a> {
-    Action {
-        action_id: &'a str,
-        schema: &'a str,
-        spec_digest_blake3: &'a str,
-    },
-    Derivation {
-        declared_drv_path: &'a str,
-        computed_drv_path: &'a str,
-        drv_name: &'a str,
-        drv_digest_blake3: &'a str,
-    },
-}
+pub type BuildKeySource<'a> = crate::receipt::ExecutableSourceFacts<'a>;
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExpectedOutputKeyFacts<'a> {
-    pub name: &'a str,
-    pub logical_path: Option<&'a str>,
-}
+pub type ExpectedOutputKeyFacts<'a> = crate::receipt::ExpectedOutputFacts<'a>;
 
 pub struct NormalizedBuildKeyFacts<'a, A, E, I, SI, O, F, C> {
     pub store_prefix: &'a str,

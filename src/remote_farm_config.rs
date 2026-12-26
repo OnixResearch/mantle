@@ -54,13 +54,7 @@ pub enum RemoteTransportMode {
 }
 
 /// Sandbox enforcement mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteSandboxMode {
-    #[default]
-    Practical,
-    Strict,
-}
+pub type RemoteSandboxMode = crunch_release_core::GauntletMode;
 
 /// Network access policy during remote builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -82,24 +76,7 @@ pub enum RemoteFallbackPolicy {
     TrustedOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteWorkspaceMode {
-    #[default]
-    None,
-    ImmutableSnapshot,
-    MutableSession,
-}
-
-impl RemoteWorkspaceMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::ImmutableSnapshot => "immutable-snapshot",
-            Self::MutableSession => "mutable-session",
-        }
-    }
-}
+pub type RemoteWorkspaceMode = crunch_build::workspace::WorkspaceMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteWorkspacePolicy {
@@ -773,7 +750,7 @@ pub(crate) const fn remote_batch_command_arg_limit() -> usize {
 fn validate_remote_batch_dispatchers(dispatchers: &[RemoteBatchDispatcherProfile]) -> Result<(), String> {
     let mut instance_ids = std::collections::BTreeSet::new();
     for dispatcher in dispatchers {
-        validate_remote_batch_identifier(ConfigField::new("instance", &dispatcher.instance_id))?;
+        validate_remote_batch_identifier("instance", &dispatcher.instance_id)?;
         if !instance_ids.insert(dispatcher.instance_id.clone()) {
             return Err(format!("duplicate remote batch dispatcher instance id {:?}", dispatcher.instance_id));
         }
@@ -787,8 +764,8 @@ fn validate_remote_batch_dispatchers(dispatchers: &[RemoteBatchDispatcherProfile
 pub(crate) fn validate_remote_batch_dispatcher_profile(
     dispatcher: &RemoteBatchDispatcherProfile,
 ) -> Result<(), String> {
-    validate_remote_batch_identifier(ConfigField::new("instance", &dispatcher.instance_id))?;
-    validate_remote_batch_identifier(ConfigField::new("provider class", &dispatcher.provider_class))?;
+    validate_remote_batch_identifier("instance", &dispatcher.instance_id)?;
+    validate_remote_batch_identifier("provider class", &dispatcher.provider_class)?;
     if dispatcher.generation == 0 {
         return Err(format!("remote batch dispatcher {:?} generation must be positive", dispatcher.instance_id));
     }
@@ -804,10 +781,10 @@ pub(crate) fn validate_remote_batch_dispatcher_profile(
     validate_remote_batch_command(RemoteBatchCommandValidation::new(dispatcher, "reconcile", &dispatcher.reconcile))?;
     let worker_context = RemoteBatchOperationContext::new(&dispatcher.instance_id, "worker");
     validate_absolute_program(worker_context, &dispatcher.worker_program)?;
-    validate_blake3_digest(ConfigField::new(
+    validate_blake3_digest(
         &format!("remote batch dispatcher {:?} worker executable", dispatcher.instance_id),
         &dispatcher.worker_program_digest_blake3,
-    ))?;
+    )?;
     validate_remote_batch_args(worker_context, &dispatcher.worker_args)?;
     validate_remote_batch_secret_free_args(worker_context, &dispatcher.worker_args)?;
     validate_remote_batch_environment_handles(dispatcher)?;
@@ -940,26 +917,14 @@ impl<'a> RemoteBatchCommandValidation<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ConfigField<'a> {
-    label: &'a str,
-    value: &'a str,
-}
-
-impl<'a> ConfigField<'a> {
-    fn new(label: &'a str, value: &'a str) -> Self {
-        Self { label, value }
-    }
-}
-
 fn validate_remote_batch_command(request: RemoteBatchCommandValidation<'_>) -> Result<(), String> {
     let context = request.context;
     let command = request.command;
     validate_absolute_program(context, &command.program)?;
-    validate_blake3_digest(ConfigField::new(
+    validate_blake3_digest(
         &format!("remote batch dispatcher {:?} {} executable", context.instance_id, context.operation),
         &command.expected_digest_blake3,
-    ))?;
+    )?;
     validate_remote_batch_args(context, &command.args)?;
     validate_remote_batch_secret_free_args(context, &command.args)?;
     debug_assert!(command.program.is_absolute());
@@ -1060,21 +1025,18 @@ fn validate_remote_batch_limits(dispatcher: &RemoteBatchDispatcherProfile) -> Re
     Ok(())
 }
 
-fn validate_remote_batch_identifier(field: ConfigField<'_>) -> Result<(), String> {
-    if field.value.is_empty()
-        || field.value.len() > MAX_REMOTE_BATCH_ARGUMENT_BYTES
-        || field.value.chars().any(char::is_control)
-    {
-        return Err(format!("remote batch dispatcher {} is invalid", field.label));
+fn validate_remote_batch_identifier(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_REMOTE_BATCH_ARGUMENT_BYTES || value.chars().any(char::is_control) {
+        return Err(format!("remote batch dispatcher {label} is invalid"));
     }
     Ok(())
 }
 
-fn validate_blake3_digest(field: ConfigField<'_>) -> Result<(), String> {
-    let is_valid = field.value.len() == BLAKE3_HEX_LENGTH_CHARS
-        && field.value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+fn validate_blake3_digest(label: &str, value: &str) -> Result<(), String> {
+    let is_valid = value.len() == BLAKE3_HEX_LENGTH_CHARS
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
     if !is_valid {
-        return Err(format!("{} digest is not lowercase BLAKE3 hex", field.label));
+        return Err(format!("{label} digest is not lowercase BLAKE3 hex"));
     }
     Ok(())
 }

@@ -250,10 +250,7 @@ impl IrohTicketBaoFetcher {
 
 impl Drop for IrohTicketBaoFetcher {
     fn drop(&mut self) {
-        let runtime = self.runtime.get_mut().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(runtime) = runtime {
-            runtime.shutdown_background();
-        }
+        crate::bao_range_fuse::shutdown_runtime_slot(&mut self.runtime);
     }
 }
 
@@ -348,29 +345,7 @@ struct Node {
     kind: NodeKind,
 }
 
-/// Validate a manifest relative path and split it into components.
-fn split_rel_path(rel_path: &str) -> Result<Vec<&str>, RunError> {
-    let bad = |why: &str| RunError::Build(format!("invalid manifest rel_path '{rel_path}': {why}"));
-    if rel_path.is_empty() {
-        return Err(bad("empty"));
-    }
-    let components: Vec<&str> = rel_path.split('/').collect();
-    for component in &components {
-        if component.is_empty() {
-            return Err(bad("empty component (leading, trailing or doubled '/')"));
-        }
-        if *component == "." || *component == ".." {
-            return Err(bad("'.' and '..' components are forbidden"));
-        }
-        if component.contains('\0') {
-            return Err(bad("NUL byte"));
-        }
-        if component.len() > MAX_COMPONENT_BYTES {
-            return Err(bad("component exceeds 255 bytes"));
-        }
-    }
-    Ok(components)
-}
+use crate::bao_range_fuse::split_rel_path;
 
 /// Read-only FUSE 3 filesystem lazily exposing a [`VirtualOutputManifest`].
 pub struct ZeroMatFuseFs {
@@ -636,8 +611,7 @@ impl FileSystem for ZeroMatFuseFs {
         inode: Self::Inode,
         _flags: u32,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
-        self.dir_children(inode)?;
-        Ok((None, OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR))
+        crate::bao_range_fuse::readonly_opendir(self.dir_children(inode))
     }
 
     fn readdir(
@@ -650,20 +624,12 @@ impl FileSystem for ZeroMatFuseFs {
         add_entry: &mut dyn FnMut(DirEntry) -> io::Result<usize>,
     ) -> io::Result<()> {
         let children = self.dir_children(inode)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (idx, (name, ino)) in children.iter().enumerate().skip(start) {
-            let node = self.node(*ino).ok_or_else(|| os_err(libc::EIO))?;
-            let written = add_entry(DirEntry {
-                ino: *ino,
-                offset: (idx as u64).saturating_add(1),
-                type_: Self::dirent_type(node),
-                name: name.as_bytes(),
-            })?;
-            if written == 0 {
-                break;
-            }
-        }
-        Ok(())
+        crate::bao_range_fuse::readonly_readdir(
+            children,
+            offset,
+            |ino| self.node(ino).map(Self::dirent_type).ok_or_else(|| os_err(libc::EIO)),
+            add_entry,
+        )
     }
 
     fn readdirplus(
@@ -893,10 +859,7 @@ pub struct ZeroMatMountHandle {
 
 impl std::fmt::Debug for ZeroMatMountHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZeroMatMountHandle")
-            .field("mountpoint", &self.mountpoint)
-            .field("metrics", &self.fs.metrics())
-            .finish_non_exhaustive()
+        crate::bao_range_fuse::fmt_fuse_mount_handle("ZeroMatMountHandle", &self.mountpoint, &self.fs.metrics(), f)
     }
 }
 

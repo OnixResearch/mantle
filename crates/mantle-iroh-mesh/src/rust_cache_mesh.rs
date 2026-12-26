@@ -17,10 +17,8 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 
-use iroh::Endpoint;
 use iroh::EndpointAddr;
 use iroh::EndpointId;
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::endpoint::RecvStream;
 use iroh::endpoint::SendStream;
@@ -134,15 +132,14 @@ impl std::error::Error for RustCacheMeshError {}
 
 impl From<StoreMeshError> for RustCacheMeshError {
     fn from(err: StoreMeshError) -> Self {
-        match err {
-            StoreMeshError::PeerNotAllowlisted { peer_id } => Self::PeerNotAllowlisted { peer_id },
-            StoreMeshError::BaoVerificationFailed { detail } => Self::BaoVerificationFailed { detail },
-            StoreMeshError::HashMismatch { expected, actual } => Self::DigestMismatch { expected, actual },
-            StoreMeshError::Deadline => Self::Deadline,
-            other => Self::Transport {
-                detail: other.to_string(),
-            },
-        }
+        crate::map_store_mesh_error(
+            err,
+            |peer_id| Self::PeerNotAllowlisted { peer_id },
+            |detail| Self::BaoVerificationFailed { detail },
+            |expected, actual| Self::DigestMismatch { expected, actual },
+            || Self::Deadline,
+            |detail| Self::Transport { detail },
+        )
     }
 }
 
@@ -588,40 +585,17 @@ impl ProtocolHandler for RustCacheMeshHandler {
     }
 }
 
-/// Live Iroh QUIC client for `/onix/rust-cache/1` + Bao-verified `/onix/store-blobs/1`.
-#[derive(Clone)]
-pub struct RustCacheMeshClient {
-    endpoint: Endpoint,
-    policy: Arc<StoreMeshPeerPolicy>,
-    address_lookup: MemoryLookup,
-    rpc_timeout: Duration,
+/// Protocol marker for [`RustCacheMeshClient`].
+pub struct RustCacheMeshProtocol;
+
+impl crate::MeshClientProtocol for RustCacheMeshProtocol {
+    const DEBUG_NAME: &'static str = "RustCacheMeshClient";
 }
 
-impl fmt::Debug for RustCacheMeshClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RustCacheMeshClient")
-            .field("endpoint_id", &self.endpoint.id().to_string())
-            .field("rpc_timeout", &self.rpc_timeout)
-            .finish_non_exhaustive()
-    }
-}
+/// Live Iroh QUIC client for `/onix/rust-cache/1` + Bao-verified `/onix/store-blobs/1`.
+pub type RustCacheMeshClient = crate::MeshClient<RustCacheMeshProtocol>;
 
 impl RustCacheMeshClient {
-    #[must_use]
-    pub fn new(
-        endpoint: Endpoint,
-        policy: Arc<StoreMeshPeerPolicy>,
-        address_lookup: MemoryLookup,
-        rpc_timeout: Duration,
-    ) -> Self {
-        Self {
-            endpoint,
-            policy,
-            address_lookup,
-            rpc_timeout,
-        }
-    }
-
     /// Look up candidate claims for `action_ref` on `peer_addr`.
     pub async fn lookup_candidates(
         &self,
