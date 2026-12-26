@@ -67,11 +67,7 @@ const GREP_LITERAL_OBSERVATION_BLAKE3: &str = "8e4c7c1b99dbfd50e7a95185fead5ee14
 const GREP_QUIET_OBSERVATION_BLAKE3: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 const GREP_ANCHORED_OBSERVATION_BLAKE3: &str = "aa95faeede7041e63c6056bdcf10e6fbf709a355e539259da51a067e5dd27802";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GrepExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GrepExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GREP_EXPECTED_OUTPUTS: [GrepExpectedOutput; GREP_OUTPUT_COUNT] = [
     GrepExpectedOutput {
@@ -104,25 +100,9 @@ pub(crate) const GREP_EXPECTED_OUTPUTS: [GrepExpectedOutput; GREP_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GrepSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GrepSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GrepOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GrepOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GrepInventoryReport {
@@ -136,39 +116,9 @@ pub(crate) struct GrepInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GrepInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GrepInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGrepError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGrepError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU grep source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU grep materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU grep runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGrepError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGrepError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexGrepError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GREP_SOURCE_ARTIFACT_COUNT] {
     [

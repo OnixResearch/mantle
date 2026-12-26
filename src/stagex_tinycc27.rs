@@ -34,11 +34,7 @@ pub(crate) const TINYCC27_FINAL_BLAKE3: &str = "51a5345bd89dbdb0537340f90151c663
 pub(crate) const TINYCC27_PATCHED_SOURCE_BLAKE3: &str =
     "684632508d70bc1cfd9941cb8f3ceea609507347f677eb29f148d86000d29711";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tinycc27ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type Tinycc27ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const TINYCC27_EXPECTED_OUTPUTS: [Tinycc27ExpectedOutput; TINYCC27_OUTPUT_COUNT] = [
     Tinycc27ExpectedOutput {
@@ -127,17 +123,7 @@ pub(crate) const TINYCC27_POSITIVE_SMOKE_SOURCE: &[u8] =
     b"int stagex_tinycc27_add(int left, int right) { return left + right; }\n";
 pub(crate) const TINYCC27_MALFORMED_SMOKE_SOURCE: &[u8] = b"int stagex_tinycc27_broken( {\n";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Tinycc27SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type Tinycc27SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Tinycc27InventoryRequest<'a> {
@@ -148,13 +134,7 @@ pub(crate) struct Tinycc27InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Tinycc27Output {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type Tinycc27Output = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Tinycc27InventoryReport {
@@ -171,44 +151,7 @@ pub(crate) struct Tinycc27InventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum Tinycc27Error {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Tinycc27Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading TinyCC 0.9.27 source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid TinyCC 0.9.27 source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing TinyCC 0.9.27 source: {message}"),
-            Self::Runtime(error) => write!(formatter, "building TinyCC 0.9.27: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Tinycc27Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Tinycc27Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Tinycc27Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::RunError> for Tinycc27Error {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type Tinycc27Error = crate::stagex_common::StagexBundleRuntimeError;
 
 pub(crate) fn source_artifact_digest() -> (&'static str, &'static str) {
     (TINYCC27_SOURCE_ARTIFACT_ID, TINYCC27_SOURCE_CONTENT_BLAKE3)

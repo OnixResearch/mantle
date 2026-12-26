@@ -157,13 +157,7 @@ pub(crate) struct MesRuntimeInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MesRuntimeOutput {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type MesRuntimeOutput = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct MesRuntimeInventoryReport {

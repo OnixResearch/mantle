@@ -4,8 +4,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use serde::Serialize;
-
 use crate::source_bundle::SourceRecord;
 #[cfg(test)]
 use crate::source_bundle::read_source_bundle;
@@ -131,23 +129,9 @@ pub(crate) const FLEX_PROGRAM_SOURCES: &[&str] = &[
     "yylex",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct FlexSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type FlexSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FlexExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type FlexExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const FLEX_EXPECTED_OUTPUTS: [FlexExpectedOutput; FLEX_OUTPUT_COUNT] = [
     FlexExpectedOutput {
@@ -180,62 +164,13 @@ pub(crate) const FLEX_EXPECTED_OUTPUTS: [FlexExpectedOutput; FLEX_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct FlexOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type FlexOutputReport = crate::stagex_common::StagexOutputReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct FlexInventoryReport {
-    pub format: &'static str,
-    pub configured_source_digest_blake3: String,
-    pub source_compile_count: u32,
-    pub build_command_count: u32,
-    pub smoke_command_count: u32,
-    pub negative_exit_code: i32,
-    pub outputs: Vec<FlexOutputReport>,
-    pub protected_exec_enforced: bool,
-    pub fallback_events: Vec<String>,
-    pub non_claim: &'static str,
-}
+pub(crate) type FlexInventoryReport = crate::stagex_common::StagexNegativeSmokeInventoryReport;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FlexInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub m4_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type FlexInventoryRequest<'a> = crate::stagex_common::StagexM4MuslInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexFlexError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexFlexError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU Flex source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU Flex materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU Flex runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexFlexError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexFlexError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexFlexError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); FLEX_SOURCE_ARTIFACT_COUNT] {
     [

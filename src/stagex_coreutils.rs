@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::path::PathBuf;
 
 use serde::Serialize;
 
@@ -324,11 +323,7 @@ const UTILITY_SPECS: [UtilitySpec; COREUTILS_UTILITY_LINK_COUNT as usize] = [
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CoreutilsExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type CoreutilsExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const COREUTILS_EXPECTED_OUTPUTS: [CoreutilsExpectedOutput; COREUTILS_OUTPUT_COUNT] = [
     CoreutilsExpectedOutput {
@@ -441,25 +436,9 @@ pub(crate) const COREUTILS_EXPECTED_OUTPUTS: [CoreutilsExpectedOutput; COREUTILS
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CoreutilsSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type CoreutilsSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct CoreutilsOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type CoreutilsOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CoreutilsInventoryReport {
@@ -478,45 +457,9 @@ pub(crate) struct CoreutilsInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CoreutilsInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub patch_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type CoreutilsInventoryRequest<'a> = crate::stagex_common::StagexPatchedInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexCoreutilsError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexCoreutilsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "coreutils source record was not found"),
-            Self::Materialization(message) => write!(formatter, "coreutils materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "coreutils runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexCoreutilsError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexCoreutilsError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexCoreutilsError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexCoreutilsError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     let mut artifacts = Vec::with_capacity(COREUTILS_SOURCE_ARTIFACT_COUNT);
@@ -1023,6 +966,8 @@ fn validate_nonempty_file(path: &Path, label: &str) -> Result<(), StagexCoreutil
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     const RETAINED_SOURCE_BUNDLE_ENV: &str = "MANTLE_STAGE_X_SOURCE_BUNDLE";

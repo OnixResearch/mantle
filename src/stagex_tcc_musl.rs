@@ -24,11 +24,7 @@ const TCC_MUSL_POSITIVE_BINARY_BLAKE3: &str = "92ebe6be234ab289a07f5560ce0f25b1a
 const POSITIVE_SMOKE_SOURCE: &[u8] = b"int main(void) { return 0; }\n";
 const MALFORMED_SMOKE_SOURCE: &[u8] = b"int broken( {\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TccMuslExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type TccMuslExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const TCC_MUSL_EXPECTED_OUTPUTS: [TccMuslExpectedOutput; TCC_MUSL_OUTPUT_COUNT] = [
     TccMuslExpectedOutput {
@@ -53,13 +49,7 @@ pub(crate) const TCC_MUSL_EXPECTED_OUTPUTS: [TccMuslExpectedOutput; TCC_MUSL_OUT
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TccMuslOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type TccMuslOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TccMuslInventoryReport {
@@ -82,46 +72,7 @@ pub(crate) struct TccMuslInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum TccMuslError {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for TccMuslError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "musl-linked TinyCC materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "musl-linked TinyCC runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for TccMuslError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for TccMuslError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for TccMuslError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc27::Tinycc27Error> for TccMuslError {
-    fn from(error: crate::stagex_tinycc27::Tinycc27Error) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tcc_musl_prep::TccMuslPrepError> for TccMuslError {
-    fn from(error: crate::stagex_tcc_musl_prep::TccMuslPrepError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type TccMuslError = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(TCC_MUSL_RECIPE_ARTIFACT_ID, TCC_MUSL_RECIPE_BLAKE3)]

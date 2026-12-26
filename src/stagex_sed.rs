@@ -57,11 +57,7 @@ const SED_LIB_SOURCES: [&str; SED_LIB_COMPILE_COUNT as usize] = [
 ];
 const SED_APP_SOURCES: [&str; SED_APP_COMPILE_COUNT as usize] = ["compile", "execute", "regexp", "fmt", "sed"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SedExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type SedExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const SED_EXPECTED_OUTPUTS: [SedExpectedOutput; SED_OUTPUT_COUNT] = [
     SedExpectedOutput {
@@ -74,25 +70,9 @@ pub(crate) const SED_EXPECTED_OUTPUTS: [SedExpectedOutput; SED_OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct SedSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type SedSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct SedOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type SedOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct SedInventoryReport {
@@ -107,44 +87,9 @@ pub(crate) struct SedInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SedInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type SedInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexSedError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexSedError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU sed source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU sed materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU sed runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexSedError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexSedError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexSedError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexSedError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); SED_SOURCE_ARTIFACT_COUNT] {
     [(SED_SOURCE_ARTIFACT_ID, SED_SOURCE_CONTENT_BLAKE3)]

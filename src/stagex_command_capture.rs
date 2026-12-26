@@ -67,12 +67,7 @@ pub(crate) struct PlannedCommand {
     pub expected_exit_code: i32,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct FileObservation {
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type FileObservation = crate::stagex_common::StagexFileObservation;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CommandObservation {

@@ -80,11 +80,7 @@ const DIFFUTILS_DIFF_OBSERVATION_BLAKE3: &str = "db3c58f16a007600d256c0be6306d55
 const DIFFUTILS_CMP_OBSERVATION_BLAKE3: &str = "5d5856604bb2fa260c00b5ed8bcaa9a6b0bb89a644c7b23a2b678bf0e9127f6e";
 const DIFFUTILS_REJECTION_BLAKE3: &str = "202fa55131223d7bc743f2ff8d6896e001df815d001f698d58be1bc451ea5725";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiffutilsExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type DiffutilsExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const DIFFUTILS_EXPECTED_OUTPUTS: [DiffutilsExpectedOutput; DIFFUTILS_OUTPUT_COUNT] = [
     DiffutilsExpectedOutput {
@@ -113,25 +109,9 @@ pub(crate) const DIFFUTILS_EXPECTED_OUTPUTS: [DiffutilsExpectedOutput; DIFFUTILS
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct DiffutilsSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type DiffutilsSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct DiffutilsOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type DiffutilsOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct DiffutilsInventoryReport {
@@ -146,45 +126,9 @@ pub(crate) struct DiffutilsInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DiffutilsInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type DiffutilsInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexDiffutilsError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexDiffutilsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU diffutils source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU diffutils materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU diffutils runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexDiffutilsError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexDiffutilsError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexDiffutilsError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexDiffutilsError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); DIFFUTILS_SOURCE_ARTIFACT_COUNT] {
     [

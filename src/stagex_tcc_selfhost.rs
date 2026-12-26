@@ -35,11 +35,7 @@ const COMPILER_SOURCES: [&str; COMPILER_SOURCE_COUNT as usize] = [
     "i386-asm.c",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     ExpectedOutput {
@@ -72,13 +68,7 @@ pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -100,34 +90,7 @@ pub(crate) struct InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "TinyCC self-host materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "TinyCC self-host runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type Error = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 1] {
     [(RECIPE_ARTIFACT_ID, RECIPE_BLAKE3)]

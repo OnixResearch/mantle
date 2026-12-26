@@ -29,11 +29,7 @@ pub(crate) const POSITIVE_BINARY_BLAKE3: &str = "2a6733b887417ec6f848ece381d125e
 const POSITIVE_SOURCE: &[u8] = b"#include \"tcc-stdarg-prefix.h\"\nenum { EXPECTED_VARIADIC_VALUE = 7 };\nstatic int first_variadic(int ignored, ...) { va_list arguments; int value; va_start(arguments, ignored); value = va_arg(arguments, int); va_end(arguments); return value; }\nint main(void) { return first_variadic(0, EXPECTED_VARIADIC_VALUE) == EXPECTED_VARIADIC_VALUE ? 0 : 1; }\n";
 const MALFORMED_SOURCE: &[u8] = b"#include \"tcc-stdarg-prefix.h\"\nstatic int malformed_variadic(int ignored, ...) { va_list arguments; va_start(arguments, ignored); return va_arg(arguments, ); }\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     ExpectedOutput {
@@ -70,13 +66,7 @@ pub(crate) const EXPECTED_OUTPUTS: [ExpectedOutput; OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -100,46 +90,7 @@ pub(crate) struct InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum Error {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "TinyCC musl-v2 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "TinyCC musl-v2 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tinycc27::Tinycc27Error> for Error {
-    fn from(error: crate::stagex_tinycc27::Tinycc27Error) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
-
-impl From<crate::stagex_tcc_musl_prep::TccMuslPrepError> for Error {
-    fn from(error: crate::stagex_tcc_musl_prep::TccMuslPrepError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type Error = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); 2] {
     [

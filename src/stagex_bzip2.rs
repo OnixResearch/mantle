@@ -63,11 +63,7 @@ const BZIP2_REWRITES: [(&str, &str); BZIP2_REWRITE_COMMAND_COUNT as usize] = [
     ),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bzip2ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type Bzip2ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BZIP2_EXPECTED_OUTPUTS: [Bzip2ExpectedOutput; BZIP2_OUTPUT_COUNT] = [
     Bzip2ExpectedOutput {
@@ -84,25 +80,9 @@ pub(crate) const BZIP2_EXPECTED_OUTPUTS: [Bzip2ExpectedOutput; BZIP2_OUTPUT_COUN
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Bzip2SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type Bzip2SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Bzip2OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type Bzip2OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Bzip2InventoryReport {
@@ -127,36 +107,7 @@ pub(crate) struct Bzip2InventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexBzip2Error {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBzip2Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "bzip2 source record was not found"),
-            Self::Materialization(message) => write!(formatter, "bzip2 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "bzip2 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBzip2Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBzip2Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexBzip2Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexBzip2Error = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); BZIP2_SOURCE_ARTIFACT_COUNT] {
     [

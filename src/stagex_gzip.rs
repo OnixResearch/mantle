@@ -40,11 +40,7 @@ const GZIP_SOURCE_NAMES: [&str; GZIP_SOURCE_COMPILE_COUNT as usize] = [
     "util", "zip",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GzipExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GzipExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GZIP_EXPECTED_OUTPUTS: [GzipExpectedOutput; GZIP_OUTPUT_COUNT] = [
     GzipExpectedOutput {
@@ -69,25 +65,9 @@ pub(crate) const GZIP_EXPECTED_OUTPUTS: [GzipExpectedOutput; GZIP_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GzipSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GzipSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GzipOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GzipOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GzipInventoryReport {
@@ -104,44 +84,9 @@ pub(crate) struct GzipInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GzipInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GzipInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGzipError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGzipError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "gzip source record was not found"),
-            Self::Materialization(message) => write!(formatter, "gzip materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "gzip runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGzipError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGzipError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexGzipError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexGzipError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GZIP_SOURCE_ARTIFACT_COUNT] {
     [

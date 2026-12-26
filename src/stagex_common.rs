@@ -3,6 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::source_bundle::SourceFileType;
 use crate::source_bundle::SourceRecord;
 use crate::source_bundle::SourceRecordKind;
@@ -12,9 +15,237 @@ use crate::stagex_mes_lib::MesLibraryPlanError;
 
 const SOURCE_RECORD_NAME_KEY: &str = "name";
 
-pub(crate) enum ProcessFailureCheckError {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagexOutputReport {
+    pub artifact_id: String,
+    pub path: PathBuf,
+    pub bytes_len: u64,
+    pub digest_blake3: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagexExpectedOutput {
+    pub artifact_id: &'static str,
+    pub digest_blake3: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StagexSourceMaterializationReport {
+    pub format: &'static str,
+    pub source_bundle_manifest_blake3: String,
+    pub artifact_id: &'static str,
+    pub record_name: &'static str,
+    pub record_identity: String,
+    pub record_content_blake3: String,
+    pub output_path: PathBuf,
+    pub non_claim: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StagexInventoryRequest<'a> {
+    pub source_root: &'a Path,
+    pub tinycc27_root: &'a Path,
+    pub scratch_dir: &'a Path,
+    pub protected_exec_enforced: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StagexMuslNativeInventoryRequest<'a> {
+    pub source_root: &'a Path,
+    pub tcc_musl_v2_root: &'a Path,
+    pub musl_native_root: &'a Path,
+    pub scratch_dir: &'a Path,
+    pub protected_exec_enforced: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StagexPatchedInventoryRequest<'a> {
+    pub source_root: &'a Path,
+    pub tinycc27_root: &'a Path,
+    pub patch_root: &'a Path,
+    pub scratch_dir: &'a Path,
+    pub protected_exec_enforced: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StagexM4MuslInventoryRequest<'a> {
+    pub source_root: &'a Path,
+    pub tcc_musl_v2_root: &'a Path,
+    pub musl_native_root: &'a Path,
+    pub m4_root: &'a Path,
+    pub scratch_dir: &'a Path,
+    pub protected_exec_enforced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagexPlannedExecutable {
+    pub authorization_id: String,
+    pub source_stage_id: String,
+    pub path: PathBuf,
+    pub digest_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagexFileObservation {
+    pub path: PathBuf,
+    pub bytes_len: u64,
+    pub digest_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StagexNegativeSmokeInventoryReport {
+    pub format: &'static str,
+    pub configured_source_digest_blake3: String,
+    pub source_compile_count: u32,
+    pub build_command_count: u32,
+    pub smoke_command_count: u32,
+    pub negative_exit_code: i32,
+    pub outputs: Vec<StagexOutputReport>,
+    pub protected_exec_enforced: bool,
+    pub fallback_events: Vec<String>,
+    pub non_claim: &'static str,
+}
+
+#[derive(Debug)]
+pub enum StagexPlanError {
+    SourceRecordNotFound,
     Materialization(String),
     Runtime(MesLibraryPlanError),
+}
+
+impl std::fmt::Display for StagexPlanError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceRecordNotFound => write!(formatter, "StageX source record was not found"),
+            Self::Materialization(message) => write!(formatter, "StageX materialization failed: {message}"),
+            Self::Runtime(error) => write!(formatter, "StageX runtime failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StagexPlanError {}
+
+impl From<MesLibraryPlanError> for StagexPlanError {
+    fn from(error: MesLibraryPlanError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<StagexBundleRuntimeError> for StagexPlanError {
+    fn from(error: StagexBundleRuntimeError) -> Self {
+        Self::Materialization(error.to_string())
+    }
+}
+
+impl From<StagexRuntimeError> for StagexPlanError {
+    fn from(error: StagexRuntimeError) -> Self {
+        match error {
+            StagexRuntimeError::Materialization(message) => Self::Materialization(message),
+            StagexRuntimeError::Runtime(runtime) => Self::Runtime(runtime),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum StagexRuntimeError {
+    Materialization(String),
+    Runtime(MesLibraryPlanError),
+}
+
+impl std::fmt::Display for StagexRuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Materialization(message) => write!(formatter, "StageX materialization failed: {message}"),
+            Self::Runtime(error) => write!(formatter, "StageX runtime failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StagexRuntimeError {}
+
+impl From<MesLibraryPlanError> for StagexRuntimeError {
+    fn from(error: MesLibraryPlanError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<StagexPlanError> for StagexRuntimeError {
+    fn from(error: StagexPlanError) -> Self {
+        Self::Materialization(error.to_string())
+    }
+}
+
+impl From<StagexBundleRuntimeError> for StagexRuntimeError {
+    fn from(error: StagexBundleRuntimeError) -> Self {
+        Self::Materialization(error.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub enum StagexBundleRuntimeError {
+    Bundle(crate::RunError),
+    InvalidAuthority(String),
+    Materialization(String),
+    Runtime(MesLibraryPlanError),
+}
+
+impl std::fmt::Display for StagexBundleRuntimeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bundle(error) => write!(formatter, "reading StageX source bundle: {error}"),
+            Self::InvalidAuthority(message) => write!(formatter, "invalid StageX source authority: {message}"),
+            Self::Materialization(message) => write!(formatter, "materializing StageX source: {message}"),
+            Self::Runtime(error) => write!(formatter, "StageX runtime failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StagexBundleRuntimeError {}
+
+impl From<crate::RunError> for StagexBundleRuntimeError {
+    fn from(error: crate::RunError) -> Self {
+        Self::Bundle(error)
+    }
+}
+
+impl From<MesLibraryPlanError> for StagexBundleRuntimeError {
+    fn from(error: MesLibraryPlanError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<StagexRuntimeError> for StagexBundleRuntimeError {
+    fn from(error: StagexRuntimeError) -> Self {
+        match error {
+            StagexRuntimeError::Materialization(message) => Self::Materialization(message),
+            StagexRuntimeError::Runtime(runtime) => Self::Runtime(runtime),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum StagexBundleSourceError {
+    Bundle(crate::RunError),
+    InvalidAuthority(String),
+    Materialization(String),
+}
+
+impl std::fmt::Display for StagexBundleSourceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bundle(error) => write!(formatter, "reading StageX source bundle: {error}"),
+            Self::InvalidAuthority(message) => write!(formatter, "invalid StageX source authority: {message}"),
+            Self::Materialization(message) => write!(formatter, "materializing StageX sources: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StagexBundleSourceError {}
+
+impl From<crate::RunError> for StagexBundleSourceError {
+    fn from(error: crate::RunError) -> Self {
+        Self::Bundle(error)
+    }
 }
 
 pub(crate) struct SourceFileCheckError(String);
@@ -39,40 +270,40 @@ pub(crate) trait OutputValidationError {
     fn materialization(message: String) -> Self;
 }
 
-macro_rules! impl_output_validation {
-    ($($module:ident => $expected:ident, $report:ident, $err:ident;)+) => {
-        $(
-            impl ExpectedOutputEntry for crate::$module::$expected {
-                fn artifact_id(&self) -> &'static str { self.artifact_id }
-                fn digest_blake3(&self) -> &'static str { self.digest_blake3 }
-            }
+impl ExpectedOutputEntry for StagexExpectedOutput {
+    fn artifact_id(&self) -> &'static str {
+        self.artifact_id
+    }
 
-            impl OutputReportEntry for crate::$module::$report {
-                fn artifact_id(&self) -> &str { &self.artifact_id }
-                fn digest_blake3(&self) -> &str { &self.digest_blake3 }
-                fn bytes_len(&self) -> u64 { self.bytes_len }
-            }
-
-            impl OutputValidationError for crate::$module::$err {
-                fn materialization(message: String) -> Self { Self::Materialization(message) }
-            }
-        )+
-    };
+    fn digest_blake3(&self) -> &'static str {
+        self.digest_blake3
+    }
 }
 
-macro_rules! impl_expected_failure_error {
-    ($($ty:path),+ $(,)?) => {
-        $(
-            impl From<ProcessFailureCheckError> for $ty {
-                fn from(error: ProcessFailureCheckError) -> Self {
-                    match error {
-                        ProcessFailureCheckError::Materialization(message) => Self::Materialization(message),
-                        ProcessFailureCheckError::Runtime(runtime) => Self::Runtime(runtime),
-                    }
-                }
-            }
-        )+
-    };
+impl OutputReportEntry for StagexOutputReport {
+    fn artifact_id(&self) -> &str {
+        &self.artifact_id
+    }
+
+    fn digest_blake3(&self) -> &str {
+        &self.digest_blake3
+    }
+
+    fn bytes_len(&self) -> u64 {
+        self.bytes_len
+    }
+}
+
+impl OutputValidationError for StagexPlanError {
+    fn materialization(message: String) -> Self {
+        Self::Materialization(message)
+    }
+}
+
+impl OutputValidationError for StagexRuntimeError {
+    fn materialization(message: String) -> Self {
+        Self::Materialization(message)
+    }
 }
 
 macro_rules! impl_source_materialization_error {
@@ -97,65 +328,7 @@ macro_rules! impl_source_materialization_error {
     };
 }
 
-impl_expected_failure_error!(
-    crate::stagex_bash::StagexBashError,
-    crate::stagex_bzip2::StagexBzip2Error,
-    crate::stagex_coreutils::StagexCoreutilsError,
-    crate::stagex_gnu_patch::StagexGnuPatchError,
-    crate::stagex_gzip::StagexGzipError,
-    crate::stagex_make::StagexMakeError,
-    crate::stagex_musl::StagexMuslError,
-    crate::stagex_musl_native::Error,
-    crate::stagex_oyacc::StagexOyaccError,
-    crate::stagex_sed::StagexSedError,
-    crate::stagex_tar::StagexTarError,
-    crate::stagex_tcc_musl::TccMuslError,
-    crate::stagex_tcc_musl_prep::TccMuslPrepError,
-    crate::stagex_tcc_musl_v2::Error,
-    crate::stagex_tinycc27::Tinycc27Error,
-);
-
-impl_source_materialization_error!(
-    crate::stagex_bash::StagexBashError,
-    crate::stagex_binutils::StagexBinutilsError,
-    crate::stagex_bison::StagexBisonError,
-    crate::stagex_bzip2::StagexBzip2Error,
-    crate::stagex_coreutils::StagexCoreutilsError,
-    crate::stagex_diffutils::StagexDiffutilsError,
-    crate::stagex_flex::StagexFlexError,
-    crate::stagex_gawk::StagexGawkError,
-    crate::stagex_gnu_patch::StagexGnuPatchError,
-    crate::stagex_grep::StagexGrepError,
-    crate::stagex_gzip::StagexGzipError,
-    crate::stagex_m4::StagexM4Error,
-    crate::stagex_musl::StagexMuslError,
-    crate::stagex_oyacc::StagexOyaccError,
-    crate::stagex_sed::StagexSedError,
-    crate::stagex_tar::StagexTarError,
-);
-
-impl_output_validation! {
-    stagex_bash => BashExpectedOutput, BashOutputReport, StagexBashError;
-    stagex_bison => BisonExpectedOutput, BisonOutputReport, StagexBisonError;
-    stagex_bzip2 => Bzip2ExpectedOutput, Bzip2OutputReport, StagexBzip2Error;
-    stagex_coreutils => CoreutilsExpectedOutput, CoreutilsOutputReport, StagexCoreutilsError;
-    stagex_diffutils => DiffutilsExpectedOutput, DiffutilsOutputReport, StagexDiffutilsError;
-    stagex_flex => FlexExpectedOutput, FlexOutputReport, StagexFlexError;
-    stagex_gawk => GawkExpectedOutput, GawkOutputReport, StagexGawkError;
-    stagex_gnu_patch => GnuPatchExpectedOutput, GnuPatchOutputReport, StagexGnuPatchError;
-    stagex_grep => GrepExpectedOutput, GrepOutputReport, StagexGrepError;
-    stagex_gzip => GzipExpectedOutput, GzipOutputReport, StagexGzipError;
-    stagex_m4 => M4ExpectedOutput, M4OutputReport, StagexM4Error;
-    stagex_musl => MuslExpectedOutput, MuslOutputReport, StagexMuslError;
-    stagex_musl_native => ExpectedOutput, OutputReport, Error;
-    stagex_oyacc => OyaccExpectedOutput, OyaccOutputReport, StagexOyaccError;
-    stagex_sed => SedExpectedOutput, SedOutputReport, StagexSedError;
-    stagex_tar => TarExpectedOutput, TarOutputReport, StagexTarError;
-    stagex_tcc_musl => TccMuslExpectedOutput, TccMuslOutputReport, TccMuslError;
-    stagex_tcc_musl_prep => TccMuslPrepExpectedOutput, TccMuslPrepOutputReport, TccMuslPrepError;
-    stagex_tcc_musl_v2 => ExpectedOutput, OutputReport, Error;
-    stagex_tcc_selfhost => ExpectedOutput, OutputReport, Error;
-}
+impl_source_materialization_error!(StagexPlanError, crate::stagex_binutils::StagexBinutilsError);
 
 #[derive(Clone, Copy)]
 pub(crate) enum BundlePathCheck {
@@ -225,7 +398,7 @@ pub(crate) fn require_expected_process_failure(
     current_dir: &Path,
     stderr_path: &Path,
     unexpected_success_message: &str,
-) -> Result<(), ProcessFailureCheckError> {
+) -> Result<(), StagexRuntimeError> {
     match crate::stagex_mes_lib::run_bounded_process(
         executable,
         args,
@@ -242,8 +415,8 @@ pub(crate) fn require_expected_process_failure(
             assert!(!stderr.trim().is_empty());
             Ok(())
         }
-        Ok(()) => Err(ProcessFailureCheckError::Materialization(unexpected_success_message.to_string())),
-        Err(error) => Err(ProcessFailureCheckError::Runtime(error)),
+        Ok(()) => Err(StagexRuntimeError::Materialization(unexpected_success_message.to_string())),
+        Err(error) => Err(StagexRuntimeError::Runtime(error)),
     }
 }
 

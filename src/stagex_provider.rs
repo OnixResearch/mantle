@@ -230,12 +230,7 @@ pub(crate) struct StagexProviderCommandInput {
     pub identity: Option<(u64, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StagexProviderCommandOutput {
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type StagexProviderCommandOutput = crate::stagex_common::StagexFileObservation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StagexProviderExecutionObservations {
@@ -403,13 +398,7 @@ struct TransitionEvidence {
     manifest_outputs: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct ObservedTransitionOutput {
-    artifact_id: String,
-    path: PathBuf,
-    bytes_len: u64,
-    digest_blake3: String,
-}
+type ObservedTransitionOutput = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ProviderPayloadObservation {

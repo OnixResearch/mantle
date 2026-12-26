@@ -182,13 +182,7 @@ pub(crate) const STAGE0_FULL_EXPECTED_EXECUTABLES: [Stage0FullExpectedExecutable
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Stage0FullPlannedExecutable {
-    pub authorization_id: String,
-    pub source_stage_id: String,
-    pub path: PathBuf,
-    pub digest_blake3: String,
-}
+pub(crate) type Stage0FullPlannedExecutable = crate::stagex_common::StagexPlannedExecutable;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Stage0FullInventoryRequest<'a> {

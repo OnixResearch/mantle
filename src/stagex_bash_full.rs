@@ -133,11 +133,7 @@ pub(crate) struct BashFullInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BashFullExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type BashFullExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BASH_FULL_EXPECTED_OUTPUTS: [BashFullExpectedOutput; BASH_FULL_OUTPUT_COUNT] = [
     BashFullExpectedOutput {
@@ -166,13 +162,7 @@ pub(crate) const BASH_FULL_EXPECTED_OUTPUTS: [BashFullExpectedOutput; BASH_FULL_
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct BashFullOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type BashFullOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct BashFullInventoryReport {
@@ -192,28 +182,7 @@ pub(crate) struct BashFullInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexBashFullError {
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBashFullError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Materialization(message) => write!(formatter, "full Bash materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "full Bash runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBashFullError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBashFullError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexBashFullError = crate::stagex_common::StagexRuntimeError;
 
 pub(crate) fn derive_bash_full_generator(
     request: BashFullGeneratorRequest<'_>,

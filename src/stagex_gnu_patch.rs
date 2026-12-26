@@ -94,11 +94,7 @@ const GNU_PATCH_POSITIVE_EXPECTED: &[u8] = b"new\n";
 const GNU_PATCH_POSITIVE_DIFF: &[u8] = b"--- smoke.txt\n+++ smoke.txt\n@@ -1 +1 @@\n-old\n+new\n";
 const GNU_PATCH_MALFORMED_DIFF: &[u8] = b"this is not a patch\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GnuPatchExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GnuPatchExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GNU_PATCH_EXPECTED_OUTPUTS: [GnuPatchExpectedOutput; GNU_PATCH_OUTPUT_COUNT] = [
     GnuPatchExpectedOutput {
@@ -111,25 +107,9 @@ pub(crate) const GNU_PATCH_EXPECTED_OUTPUTS: [GnuPatchExpectedOutput; GNU_PATCH_
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GnuPatchSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GnuPatchSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GnuPatchOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GnuPatchOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GnuPatchInventoryReport {
@@ -144,44 +124,9 @@ pub(crate) struct GnuPatchInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GnuPatchInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GnuPatchInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGnuPatchError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGnuPatchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU patch source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU patch source materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU patch runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGnuPatchError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGnuPatchError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexGnuPatchError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexGnuPatchError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digest() -> (&'static str, &'static str) {
     (GNU_PATCH_SOURCE_ARTIFACT_ID, GNU_PATCH_SOURCE_CONTENT_BLAKE3)

@@ -58,30 +58,7 @@ pub(crate) struct MesSourceMaterializationReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum MesSourceError {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-}
-
-impl std::fmt::Display for MesSourceError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading Mes source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid Mes source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing Mes sources: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for MesSourceError {}
-
-impl From<crate::RunError> for MesSourceError {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type MesSourceError = crate::stagex_common::StagexBundleSourceError;
 
 pub(crate) fn expected_mes_source_artifact_digests() -> [(&'static str, &'static str); STAGEX_MES_SOURCE_COUNT] {
     MES_SOURCE_SPECS.map(|spec| (spec.artifact_id, spec.record_content_blake3))

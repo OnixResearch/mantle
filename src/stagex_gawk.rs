@@ -100,11 +100,7 @@ const REQUIRED_SOURCE_FILES: &[&str] = &[
     "version.c",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GawkExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type GawkExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const GAWK_EXPECTED_OUTPUTS: [GawkExpectedOutput; GAWK_OUTPUT_COUNT] = [
     GawkExpectedOutput {
@@ -145,25 +141,9 @@ pub(crate) const GAWK_EXPECTED_OUTPUTS: [GawkExpectedOutput; GAWK_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GawkSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type GawkSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct GawkOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type GawkOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GawkInventoryReport {
@@ -178,39 +158,9 @@ pub(crate) struct GawkInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GawkInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type GawkInventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexGawkError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexGawkError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU Gawk source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU Gawk materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU Gawk runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexGawkError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexGawkError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
+pub(crate) type StagexGawkError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); GAWK_SOURCE_ARTIFACT_COUNT] {
     [

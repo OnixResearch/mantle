@@ -109,11 +109,7 @@ const M4_MACRO_BLAKE3: &str = "f737ffa0d1bffb14295a97110f43d0f9cf059d5cbffc7ff61
 const M4_PREFIX_BLAKE3: &str = "6277dd4b0cbd4b080f3a4c4e561d05f128ffee445dadefa2116cc8e3b079e26c";
 const M4_REJECTION_BLAKE3: &str = "675bd6ec5c382c78909a394f1f5a59e8b51e7e617f9ad9537e466fd799553420";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct M4ExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type M4ExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const M4_EXPECTED_OUTPUTS: [M4ExpectedOutput; M4_OUTPUT_COUNT] = [
     M4ExpectedOutput {
@@ -138,25 +134,9 @@ pub(crate) const M4_EXPECTED_OUTPUTS: [M4ExpectedOutput; M4_OUTPUT_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct M4SourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type M4SourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct M4OutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type M4OutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct M4InventoryReport {
@@ -171,45 +151,9 @@ pub(crate) struct M4InventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct M4InventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tcc_musl_v2_root: &'a Path,
-    pub musl_native_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type M4InventoryRequest<'a> = crate::stagex_common::StagexMuslNativeInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexM4Error {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexM4Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "GNU M4 source record was not found"),
-            Self::Materialization(message) => write!(formatter, "GNU M4 materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "GNU M4 runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexM4Error {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexM4Error {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexM4Error {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexM4Error = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); M4_SOURCE_ARTIFACT_COUNT] {
     [

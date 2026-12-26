@@ -50,11 +50,7 @@ const OYACC_SOURCES: [&str; OYACC_SOURCE_COMPILE_COUNT as usize] = [
     "warshall", "portable",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OyaccExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type OyaccExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const OYACC_EXPECTED_OUTPUTS: [OyaccExpectedOutput; OYACC_OUTPUT_COUNT] = [
     OyaccExpectedOutput {
@@ -67,25 +63,9 @@ pub(crate) const OYACC_EXPECTED_OUTPUTS: [OyaccExpectedOutput; OYACC_OUTPUT_COUN
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OyaccSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type OyaccSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct OyaccOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type OyaccOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct OyaccInventoryReport {
@@ -101,45 +81,9 @@ pub(crate) struct OyaccInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct OyaccInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub patch_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type OyaccInventoryRequest<'a> = crate::stagex_common::StagexPatchedInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexOyaccError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexOyaccError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "oyacc source record was not found"),
-            Self::Materialization(message) => write!(formatter, "oyacc materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "oyacc runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexOyaccError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexOyaccError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexOyaccError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexOyaccError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> [(&'static str, &'static str); OYACC_SOURCE_ARTIFACT_COUNT] {
     [

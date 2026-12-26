@@ -148,13 +148,7 @@ pub(crate) const STAGE0_EXPECTED_EXECUTABLES: [Stage0ExpectedExecutable; STAGE0_
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Stage0PlannedExecutable {
-    pub authorization_id: String,
-    pub source_stage_id: String,
-    pub path: PathBuf,
-    pub digest_blake3: String,
-}
+pub(crate) type Stage0PlannedExecutable = crate::stagex_common::StagexPlannedExecutable;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Stage0MiniInventoryRequest<'a> {

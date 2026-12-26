@@ -40,11 +40,7 @@ const TCC_MES_COMPILE_COMMAND_COUNT: u32 = 2;
 const TCC_RUNTIME_REFRESH_COMMAND_COUNT: u32 = 7;
 const TCC_BOOT0_COMMAND_COUNT: u32 = 2;
 const TCC_FINAL_COMMAND_COUNT: u32 = 3;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TinyccExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type TinyccExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 const TINYCC_EXPECTED_OUTPUT_COUNT: usize = 7;
 pub(crate) const TINYCC_EXPECTED_OUTPUTS: [TinyccExpectedOutput; TINYCC_EXPECTED_OUTPUT_COUNT] = [
@@ -106,13 +102,7 @@ pub(crate) struct TccMesInventoryRequest<'a> {
     pub protected_exec_enforced: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TccMesOutput {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type TccMesOutput = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct TccMesInventoryReport {
@@ -129,38 +119,7 @@ pub(crate) struct TccMesInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug)]
-pub(crate) enum TinyccError {
-    Bundle(crate::RunError),
-    InvalidAuthority(String),
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for TinyccError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bundle(error) => write!(formatter, "reading TinyCC source bundle: {error}"),
-            Self::InvalidAuthority(message) => write!(formatter, "invalid TinyCC source authority: {message}"),
-            Self::Materialization(message) => write!(formatter, "materializing TinyCC source: {message}"),
-            Self::Runtime(error) => write!(formatter, "building Mes-linked TinyCC: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for TinyccError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for TinyccError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::RunError> for TinyccError {
-    fn from(error: crate::RunError) -> Self {
-        Self::Bundle(error)
-    }
-}
+pub(crate) type TinyccError = crate::stagex_common::StagexBundleRuntimeError;
 
 pub(crate) fn tinycc_source_artifact_digests() -> [(&'static str, &'static str); TINYCC_SOURCE_RECORD_COUNT] {
     [

@@ -203,17 +203,7 @@ const GENERATED_SOURCE_REMOVAL_COUNT: usize = 31;
 const HEX_CHARS_PER_BYTE: usize = 2;
 const BLAKE3_HEX_CHAR_COUNT: usize = blake3::OUT_LEN * HEX_CHARS_PER_BYTE;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BinutilsSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type BinutilsSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
 #[derive(Debug)]
 pub(crate) enum StagexBinutilsError {
@@ -390,13 +380,7 @@ pub(crate) struct ConfigureProbeOutcome {
     pub stderr_path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BinutilsOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type BinutilsOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BinutilsInventoryReport {

@@ -212,11 +212,7 @@ const BUILTIN_SOURCES: [&str; BASH_BUILTIN_COMPILE_COUNT as usize] = [
     "builtins/getopt",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BashExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type BashExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const BASH_EXPECTED_OUTPUTS: [BashExpectedOutput; BASH_OUTPUT_COUNT] = [
     BashExpectedOutput {
@@ -233,25 +229,9 @@ pub(crate) const BASH_EXPECTED_OUTPUTS: [BashExpectedOutput; BASH_OUTPUT_COUNT] 
     },
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BashSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type BashSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct BashOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type BashOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BashInventoryReport {
@@ -267,44 +247,9 @@ pub(crate) struct BashInventoryReport {
     pub non_claim: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BashInventoryRequest<'a> {
-    pub source_root: &'a Path,
-    pub tinycc27_root: &'a Path,
-    pub scratch_dir: &'a Path,
-    pub protected_exec_enforced: bool,
-}
+pub(crate) type BashInventoryRequest<'a> = crate::stagex_common::StagexInventoryRequest<'a>;
 
-#[derive(Debug)]
-pub(crate) enum StagexBashError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexBashError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "bash source record was not found"),
-            Self::Materialization(message) => write!(formatter, "bash materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "bash runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexBashError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexBashError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexBashError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexBashError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     let mut artifacts = Vec::with_capacity(BASH_SOURCE_ARTIFACT_COUNT);

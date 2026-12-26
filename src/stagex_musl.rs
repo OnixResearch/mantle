@@ -376,11 +376,7 @@ const MUSL_PASS2_HELPERS: [MuslHelperSpec; MUSL_PASS2_HELPER_COUNT] = [
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MuslExpectedOutput {
-    pub artifact_id: &'static str,
-    pub digest_blake3: &'static str,
-}
+pub(crate) type MuslExpectedOutput = crate::stagex_common::StagexExpectedOutput;
 
 pub(crate) const MUSL_EXPECTED_OUTPUTS: [MuslExpectedOutput; MUSL_OUTPUT_COUNT] = [
     MuslExpectedOutput {
@@ -506,25 +502,9 @@ pub(crate) enum MuslProfile {
     Second,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MuslSourceMaterializationReport {
-    pub format: &'static str,
-    pub source_bundle_manifest_blake3: String,
-    pub artifact_id: &'static str,
-    pub record_name: &'static str,
-    pub record_identity: String,
-    pub record_content_blake3: String,
-    pub output_path: PathBuf,
-    pub non_claim: &'static str,
-}
+pub(crate) type MuslSourceMaterializationReport = crate::stagex_common::StagexSourceMaterializationReport;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MuslOutputReport {
-    pub artifact_id: String,
-    pub path: PathBuf,
-    pub bytes_len: u64,
-    pub digest_blake3: String,
-}
+pub(crate) type MuslOutputReport = crate::stagex_common::StagexOutputReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct MuslInventoryReport {
@@ -629,36 +609,7 @@ impl MuslProfile {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum StagexMuslError {
-    SourceRecordNotFound,
-    Materialization(String),
-    Runtime(crate::stagex_mes_lib::MesLibraryPlanError),
-}
-
-impl std::fmt::Display for StagexMuslError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceRecordNotFound => write!(formatter, "musl source record was not found"),
-            Self::Materialization(message) => write!(formatter, "musl materialization failed: {message}"),
-            Self::Runtime(error) => write!(formatter, "musl runtime failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for StagexMuslError {}
-
-impl From<crate::stagex_mes_lib::MesLibraryPlanError> for StagexMuslError {
-    fn from(error: crate::stagex_mes_lib::MesLibraryPlanError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
-impl From<crate::stagex_tinycc::TinyccError> for StagexMuslError {
-    fn from(error: crate::stagex_tinycc::TinyccError) -> Self {
-        Self::Materialization(error.to_string())
-    }
-}
+pub(crate) type StagexMuslError = crate::stagex_common::StagexPlanError;
 
 pub(crate) fn source_artifact_digests() -> Vec<(&'static str, &'static str)> {
     profile_source_artifact_digests(MuslProfile::First, true)
