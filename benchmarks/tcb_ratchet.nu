@@ -548,11 +548,11 @@ def main [repo_root: string = "."] {
     let m3_count = ($m3_files | length)
     print $"  [PASS] Gate 22: CanonicalStorePrefix waist verified [0 ad-hoc /nix/store checks across ($m3_count) collapsed files]"
 
-    # Gate 23: Wave M4+M6B+M7+M8+L6+OV1-10+P2+P3 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
+    # Gate 23: Wave M4+M6B+M7+M8+L6+OV1-10+P2+P3+P4 Monotonic #[allow(...)] Suppression Ceilings (Zero Headroom)
     print "[tcb-ratchet] Gate 23: Monotonic #[allow(...)] Suppression Ceilings"
-    let max_src_allows = 56
+    let max_src_allows = 4
     let max_crates_allows = 2
-    let max_total_allows = 58
+    let max_total_allows = 6
     let max_crate_level_allows = 0
     let src_rs_files = (glob ($repo_root | path join "src/**/*.rs"))
     let crate_rs_files = (glob ($repo_root | path join "crates/*/src/**/*.rs"))
@@ -579,7 +579,7 @@ def main [repo_root: string = "."] {
     let god_file_caps = [
         { path: "src/remote_build.rs", max_loc: 9523 }
         { path: "src/rust_plan.rs", max_loc: 6601 }
-        { path: "src/cli.rs", max_loc: 6286 }
+        { path: "src/cli.rs", max_loc: 6281 }
         { path: "src/source_bundle.rs", max_loc: 4367 }
         { path: "src/rust_source_provider.rs", max_loc: 3245 }
         { path: "crates/crunch-build/src/worker.rs", max_loc: 3154 }
@@ -1124,13 +1124,14 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 34: 6 frontier linear witnesses + zero-sorry Lean 4 spec + 5/5 frontier proof bundle sealed [schema=mantle.frontier-determinism-bundle.v1, #![forbid(unsafe_code)]]'
 
-    # Gate 35: Monotonic Octet & Vein Seams Ceilings (Passes 1-10 + Pass 2 + Pass 3 Zero Headroom)
+    # Gate 35: Monotonic Octet & Vein Seams Ceilings (Passes 1-10 + Pass 2-4 Zero Headroom)
     print "[tcb-ratchet] Gate 35: Monotonic Octet & Vein Seams Ceilings"
     let max_nickel_drift = 1
     let max_raw_domain_validators = 0
+    let max_raw_domain_string_fields = 7
     let max_near_clones = 0
-    let max_type_shape_clones = 338
-    let max_total_seams = 580
+    let max_type_shape_clones = 295
+    let max_total_seams = 503
     let octet_bins = (which cargo-octet)
     if ($octet_bins | is-empty) {
         print "  [PASS] Gate 35: cargo-octet not on PATH; static structural ceilings deferred to octet CI"
@@ -1144,6 +1145,7 @@ def main [repo_root: string = "."] {
         let rc = $seams.rule_counts
         let actual_nickel = ($rc | get -o "vein/nickel-drift" | default 0)
         let actual_validators = ($rc | get -o "octet.seams.raw_domain_validator" | default 0)
+        let actual_raw_strings = ($rc | get -o "octet.seams.raw_domain_string_field" | default 0)
         let actual_near = ($rc | get -o "vein/near-clone" | default 0)
         let actual_types = ($rc | get -o "vein/type-shape-clone" | default 0)
         let actual_total = ($seams.diagnostics | length)
@@ -1152,6 +1154,9 @@ def main [repo_root: string = "."] {
         }
         if $actual_validators > $max_raw_domain_validators {
             error make { msg: $"[tcb-ratchet] FAIL: octet.seams.raw_domain_validator ($actual_validators) exceeds ceiling ($max_raw_domain_validators)" }
+        }
+        if $actual_raw_strings > $max_raw_domain_string_fields {
+            error make { msg: $"[tcb-ratchet] FAIL: octet.seams.raw_domain_string_field ($actual_raw_strings) exceeds ceiling ($max_raw_domain_string_fields)" }
         }
         if $actual_near > $max_near_clones {
             error make { msg: $"[tcb-ratchet] FAIL: vein/near-clone ($actual_near) exceeds ceiling ($max_near_clones)" }
@@ -1162,7 +1167,7 @@ def main [repo_root: string = "."] {
         if $actual_total > $max_total_seams {
             error make { msg: $"[tcb-ratchet] FAIL: total Octet/Vein seams ($actual_total) exceeds ceiling ($max_total_seams)" }
         }
-        print $"  [PASS] Gate 35: Octet/Vein seams locked [nickel_drift=($actual_nickel)/($max_nickel_drift), raw_validators=($actual_validators)/($max_raw_domain_validators), near=($actual_near)/($max_near_clones), type_shape=($actual_types)/($max_type_shape_clones), total=($actual_total)/($max_total_seams)]"
+        print $"  [PASS] Gate 35: Octet/Vein seams locked [nickel_drift=($actual_nickel)/($max_nickel_drift), raw_validators=($actual_validators)/($max_raw_domain_validators), raw_strings=($actual_raw_strings)/($max_raw_domain_string_fields), near=($actual_near)/($max_near_clones), type_shape=($actual_types)/($max_type_shape_clones), total=($actual_total)/($max_total_seams)]"
     }
 
     # Gate 36: SOTA External Benchmarks Bundle (Duels 18-21)

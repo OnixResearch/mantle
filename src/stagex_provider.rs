@@ -6,7 +6,6 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crunch_bootstrap_core::STAGEX_RECEIPT_SCHEMA_V1;
 use crunch_bootstrap_core::STAGEX_RECEIPT_STATUS_COMPLETE;
@@ -25,6 +24,8 @@ use mantle_application_contract::bootstrap_effects::BootstrapEffect;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::host_environment::MonotonicInstant;
 
 fn stagex_capability<T>(
     effect: BootstrapEffect,
@@ -244,7 +245,7 @@ struct ProviderCommandCompletion<'a, S> {
     current_dir: &'a Path,
     label: &'a str,
     exit_status: i32,
-    started: Instant,
+    started: MonotonicInstant,
     executable_digest_blake3: String,
     inputs: Vec<StagexProviderCommandInput>,
 }
