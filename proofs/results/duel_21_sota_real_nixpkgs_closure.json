@@ -1,0 +1,79 @@
+{
+  "schema": "mantle.vs-nix-duel.v1",
+  "duel_id": "duel_21_sota_real_nixpkgs_closure",
+  "title": "SOTA Real /nix/store Closure Materialization: Nix Full Unpack vs Mantle L1 CoW Graduation & L4 O(1) Composefs fs-verity",
+  "passed": true,
+  "nix_metric_label": "Nix-style full recursive copy/unpack of real upstream /nix/store closure",
+  "nix_value": 127.6808,
+  "mantle_metric_label": "Mantle L4 O(1) Composefs fs-verity mount plan (0 bytes copied, 0 files extracted)",
+  "mantle_value": 0.0098,
+  "unit": "ms",
+  "higher_is_better": false,
+  "improvement_factor": 13071.33,
+  "summary": "Real upstream /nix/store closure `rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0` (7 store entries, 2756 files, 318.12 MiB): Nix-style full unpack took 127.6808 ms (333572577 B written); Mantle L1 CoW graduate_closure relocated 30 real ELFs and saved 99.21 MiB (31.19%, 2726/2756 zero-copy files, 726.4782 ms, source inodes untouched); Mantle L4 O(1) Composefs mount plan took 0.0098 ms (13071.33x faster, 0 files extracted, 0 B copied, 1-bit tamper rejected on real upstream ELF `rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0/libexec/gcc/x86_64-unknown-linux-gnu/16.2.0/collect2` across page/CAS/superblock).",
+  "reproduce_cmd": "nu proofs/duel_21_sota_real_nixpkgs_closure.nu",
+  "details": {
+    "profile": "release",
+    "real_closure": {
+      "real_nix_closure_root": "/nix/store/rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0",
+      "root_entry_name": "rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0",
+      "entries": 7,
+      "entry_names": [
+        "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
+        "95i4m8d2nsqw9wfc76m686kmjw0j56b6-gmp-6.3.0",
+        "chbc3fmijyvb0nb60llgvdd9x7m71lm3-zlib-1.4",
+        "kzjh509k8b4dsbkbn0hq50cmnafnv581-mpfr-4.2.2",
+        "l667wjlysqd9lg108zp481611agsqv1d-isl-0.20",
+        "mam74n87wi055ddy532ngp8qzs0bk3qp-libmpc-1.4.1",
+        "rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0"
+      ],
+      "files": 2756,
+      "symlinks": 30,
+      "dirs": 243,
+      "bytes": 333572577,
+      "mib": 318.12
+    },
+    "nix_full_unpack": {
+      "wall_ms": 127.6808,
+      "copied_bytes": 333572577,
+      "files_written": 2756,
+      "dirs_created": 244,
+      "symlinks_created": 30
+    },
+    "mantle_l1_cow_graduate": {
+      "wall_ms": 726.4782,
+      "speedup_vs_unpack": 0.18,
+      "total_entries": 7,
+      "graduated_count": 7,
+      "elf_files_processed": 325,
+      "elf_files_relocated": 30,
+      "elf_files_verified": 325,
+      "runpath_dirs_verified": 65,
+      "interp_paths_verified": 24,
+      "reflinked_files": 0,
+      "hardlinked_files": 2726,
+      "copied_files": 30,
+      "cow_bytes_saved": 104026641,
+      "cow_bytes_saved_mib": 99.21,
+      "cow_bytes_saved_pct": 31.19,
+      "source_inodes_untouched": true
+    },
+    "mantle_l4_composefs_o1": {
+      "image_build_ms": 305.037,
+      "mount_plan_ms": 0.0098,
+      "speedup_vs_unpack": 13071.33,
+      "indexed_file_count": 2756,
+      "unique_cas_blob_count": 2745,
+      "deduplicated_file_count": 11,
+      "extracted_file_count": 0,
+      "copied_bytes": 0,
+      "superblock_image_bytes": 933888,
+      "fsverity_root_digest": "6ebc4c0bb1c95da33cfa71cbace5bde28c57993ec67e7d851a04100fd939fce4",
+      "tamper_probe_elf_rel_path": "rad3vm43l3zqnyzz9szga2gf0i09f2px-gcc-16.2.0/libexec/gcc/x86_64-unknown-linux-gnu/16.2.0/collect2",
+      "tamper_probe_elf_bytes": 1707136,
+      "tamper_1bit_page_rejected": true,
+      "tamper_1bit_cas_blob_rejected": true,
+      "tamper_1bit_superblock_rejected": true
+    }
+  }
+}

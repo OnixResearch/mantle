@@ -1165,5 +1165,33 @@ def main [repo_root: string = "."] {
         print $"  [PASS] Gate 35: Octet/Vein seams locked [nickel_drift=($actual_nickel)/($max_nickel_drift), raw_validators=($actual_validators)/($max_raw_domain_validators), near=($actual_near)/($max_near_clones), type_shape=($actual_types)/($max_type_shape_clones), total=($actual_total)/($max_total_seams)]"
     }
 
-    print "[tcb-ratchet] ALL 35 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 36: SOTA External Benchmarks Bundle (Duels 18-21)
+    print "[tcb-ratchet] Gate 36: SOTA External Benchmarks Bundle (Duels 18-21)"
+    for s_file in [
+        "proofs/run_sota_duels.nu"
+        "proofs/duel_18_sota_10k_catalog_eval.nu"
+        "proofs/duel_19_sota_128crate_rust.nu"
+        "proofs/duel_20_sota_loopback_cache.nu"
+        "proofs/duel_21_sota_real_nixpkgs_closure.nu"
+        "proofs/results/sota-proof-bundle.json"
+        "proofs/results/SOTA_SCOREBOARD.md"
+    ] {
+        let fp = ($repo_root | path join $s_file)
+        if not ($fp | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing required Gate 36 SOTA artifact: ($s_file)" }
+        }
+    }
+    let s_bundle = (open ($repo_root | path join "proofs/results/sota-proof-bundle.json"))
+    if ($s_bundle.schema? | default "") != "mantle.sota-vs-nix-bundle.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: sota-proof-bundle.json schema mismatch" }
+    }
+    if not ($s_bundle.passed? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: sota-proof-bundle.json passed != true" }
+    }
+    if ($s_bundle.duels_passed? | default 0) != 4 or ($s_bundle.duels_total? | default 0) != 4 {
+        error make { msg: "[tcb-ratchet] FAIL: sota-proof-bundle.json must record 4/4 passed duels" }
+    }
+    print "  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, schema=mantle.sota-vs-nix-bundle.v1]"
+
+    print "[tcb-ratchet] ALL 36 MONOTONIC TCB RATCHETS PASSED."
 }

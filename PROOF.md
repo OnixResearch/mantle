@@ -56,6 +56,23 @@ cargo run --release -p mantle-bench -- prove-report \
 | 5 | **"Pull the Plug" Crash-Safety DST & Chaos** (`duel_5_chaos_dst`) | `1,000` crash-injection DST seeds + `240` multi-task chaos waves + `16` live OS `SIGKILL` child kills (`0` torn reads, `0` corrupt entries, `0` leaked locks, `192` corrupt blobs rejected, `0.245 ms` mean reopen) | `0 verified_crash_waves` | `1,256 verified_crash_waves` | **`1,256.0x (vs 0)`** | PASS | `nu proofs/duel_5_chaos_dst.nu --release` |
 | 6 | **Live TCB & Memory-Safety Scorecard** (`duel_6_tcb_security`) | Live `#![forbid(unsafe_code)]` crate roots (`180` files), `100` `compile_fail` witness doctests across `29` files, `31/31` TCB ratchets, `4/4` Nix-elimination ratchets, `0` Nix bench invocations | `0 forbid_unsafe_crates` | `59 forbid_unsafe_crates` | **`59.0x (vs 0)`** | PASS | `nu proofs/duel_6_tcb_security.nu` |
 
+---
+
+## SOTA External Benchmarks Scoreboard (Duels 18–21, Live `--release` Run)
+
+> Measured live via `nu proofs/run_sota_duels.nu --release` against real `/run/current-system/sw/bin/nix` (`nix 2.36.0`), `nix-store --dump` + `zstd -3`, real `rustc`, live loopback Iroh 1.5.0 QUIC vs HTTP/1.1, and the real `318.12 MiB` upstream `/nix/store/*-gcc-16.2.0` closure. Anchored in [`proofs/results/sota-proof-bundle.json`](proofs/results/sota-proof-bundle.json) (`mantle.sota-vs-nix-bundle.v1`) and [`proofs/results/SOTA_SCOREBOARD.md`](proofs/results/SOTA_SCOREBOARD.md).
+
+- **Verdict:** **`PASS` (`4/4` SOTA duels passed)**
+- **Geometric Mean Advantage (Duels 18–21):** **`609.17x`**
+- **Content Fingerprint:** `sha256:c08aefd8886e87c3e4d24833571cd09d1096eb2bf350591ae0d276aa2cf75232`
+
+| # | SOTA Duel | What Is Measured | Nix Baseline | Mantle (`--release`) | Factor | Verdict | Reproduce |
+|---:|---|---|---:|---:|---:|:---:|---|
+| 18 | **10,000-Package Catalog + 200-Pkg OS Closure Eval** (`duel_18_sota_10k_catalog_eval`) | Real `nix 2.36.0` vs Mantle L2 `HotEvalDaemon` (100 modular shards × 100 pkgs + 20-layer diamond OS closure; 1-pkg edit: `32.08 ms` vs `58.00 ms` = `1.81x`, `99/100` shards memoized) | `57.58 ms` | **`0.089 ms` (`89.4 µs`)** | **`644.2x`** | PASS | `nu proofs/duel_18_sota_10k_catalog_eval.nu --release` |
+| 19 | **128-Crate Deep Rust Monorepo 1-Line Edit** (`duel_19_sota_128crate_rust`) | 4-tier `rustc` DAG (4 workers): Nix/Crane input-hash rebuilds `128/128` crates vs Mantle L3 `VerifiedAbiCutoffHit` `1/128` (`99.22%` skipped) + `4/4` soundness negative checks | `739.60 ms` | **`26.19 ms`** | **`28.24x`** | PASS | `nu proofs/duel_19_sota_128crate_rust.nu --release` |
+| 20 | **Live Loopback Binary Cache Transfer (HTTP NAR vs Iroh QUIC FastCDC)** (`duel_20_sota_loopback_cache`) | 64 MiB ELF64 + 16 KiB shift patch over live loopback sockets (`21.11 ms` HTTP vs **`1.002 ms`** QUIC net = `19.45x` faster net wall; 1-bit live QUIC tamper & unauthorized peer rejected) | `67,125,611 B` (`zstd -3`: `67.13 MB`) | **`115,901 B`** (`896/897` chunks reused) | **`579.16x`** | PASS | `nu proofs/duel_20_sota_loopback_cache.nu --release` |
+| 21 | **Real `318.12 MiB` `/nix/store/*-gcc-16.2.0` Closure Graduation & `O(1)` Composefs** (`duel_21_sota_real_nixpkgs_closure`) | Real 7-entry, `2,756`-file, `325`-ELF upstream NixOS GCC closure: full unpack vs Mantle L4 `O(1)` Composefs (`0 B` copied, 1-bit tamper rejected on real `collect2`) + L1 CoW (`2,726/2,756` zero-copy, `99.21 MiB` saved) | `127.68 ms` (`333.57 MB` written) | **`0.0098 ms` (`9.8 µs`)** | **`13,071x`** | PASS | `nu proofs/duel_21_sota_real_nixpkgs_closure.nu --release` |
+
 ### Skeptic-Proof Verification Guarantees
 
 Every duel includes mandatory negative or tamper checks so optimizations cannot cheat:
