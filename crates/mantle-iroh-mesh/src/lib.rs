@@ -64,6 +64,7 @@ pub mod eval_cache_mesh;
 pub mod remote_build_mesh;
 pub mod rust_cache_mesh;
 pub mod store_mesh;
+pub mod striped_swarm;
 pub mod ticket_share;
 
 pub use bao_outboard_cas::BAO_BLOCK_SIZE;
