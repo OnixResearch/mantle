@@ -1,29 +1,312 @@
 {
-  "schema": "mantle.corpus-compatibility-gaps.v1",
-  "live_execution": true,
-  "count": 2,
+  "by_arm": {
+    "arm_build": 5,
+    "arm_nixpkgs": 6,
+    "arm_top100": 21
+  },
   "by_class": [
     {
-      "taxonomy_class": "ParityMismatch",
-      "count": 2
-    }
-  ],
-  "gaps": [
-    {
-      "repo": "n0-computer/iroh",
-      "commit_sha": "8c8b4be4f95fda1309dbd78e74f050322cac2b6f",
-      "flake_pattern": "flake-utils",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch",
-      "error": "no flake.nix in repository root"
+      "count": 13,
+      "taxonomy_class": "MissingNativeTool"
     },
     {
-      "repo": "oxc-project/oxc",
-      "commit_sha": "a04b1cdf1bb04a6e20924ddcb9d078e7f89bf71d",
-      "flake_pattern": "flake-utils",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch",
-      "error": "no flake.nix in repository root"
+      "count": 19,
+      "taxonomy_class": "ParityMismatch"
     }
-  ]
+  ],
+  "commit_sha": "00005316f5ef0084927b4ec1e99b601bed482474",
+  "corpus_blake3": "32b2dd1eb67d30544fc3b8ae1eac80dd2464686e6366b7a355eb149455d2796c",
+  "count": 32,
+  "gaps": [
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "b6cc56a63aff4bbf35f9b147820d3ff55a4acdce",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "flake_pattern": "nixos-module",
+      "repo": "nix-community/home-manager",
+      "stage": "mantle_migrate_hollow",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "cd489559845d81f673a12885576016c65cbe9363",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/numtide__flake-utils' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-utils",
+      "repo": "numtide/flake-utils",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "d34be037e76a38deabf3b0e5605781e667f806f0",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "flake_pattern": "crane",
+      "repo": "ipetkov/crane",
+      "stage": "mantle_migrate_hollow",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "c29c9fd2322467c490bd254fbc8bd44c25051aa3",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__fenix' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "custom-overlay",
+      "repo": "nix-community/fenix",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "7828e422d32532c83895af707f10d21153cbf40e",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "flake_pattern": "flake-utils",
+      "repo": "nix-community/nix-direnv",
+      "stage": "mantle_migrate_hollow",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "01dde221faa09bec1d8a34520c7dfba645eacb13",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/LnL7__nix-darwin' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "nixos-module",
+      "repo": "LnL7/nix-darwin",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "flake_pattern": "nixos-module",
+      "repo": "nix-community/disko",
+      "stage": "mantle_migrate_hollow",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "d6754e6ceac9fcbb19c7fd573799d457400b2a3e",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "flake_pattern": "crane",
+      "repo": "YaLTeR/niri",
+      "stage": "mantle_migrate_hollow",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "1c46bfbb6a39db1364c96661c47e79a1b739abf0",
+      "error": "{\"error\":\"static flake migration resolved 0 store paths for 1 tools (kind=devshell, unresolved: cspell); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "mkShell",
+      "repo": "sxyazi/yazi",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "d14e81525b1f74b15e2f5dc5a8faf1ff884bd1b8",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nurl' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "mkShell",
+      "repo": "nix-community/nurl",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "dd8a3ebbbfcfafc139dba1323a6c443ec034c9f5",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__dream2nix' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-parts",
+      "repo": "nix-community/dream2nix",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "88bc42d9c5909c2ef279c8231f6f128805dae3a8",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/oxalica__rust-overlay' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "custom-overlay",
+      "repo": "oxalica/rust-overlay",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "bdb15b4c7e0cb49ae091dd43113d0a938afae02c",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nixpkgs-fmt' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-utils",
+      "repo": "nix-community/nixpkgs-fmt",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "2d2055b71d42671d37737ca52deb45851d4ed51b",
+      "error": "{\"error\":\"static flake migration resolved 0 store paths for 1 tools (kind=devshell, unresolved: nixpkgs-fmt); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "nixos-module",
+      "repo": "nix-community/impermanence",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "653d9b9fb1201edc55902db5996e190e260f720c",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/zed-industries__zed' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-utils",
+      "repo": "zed-industries/zed",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "864e9270e048cc52349bfb616f76a8565081ed1e",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/DeterminateSystems__flake-schemas' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "mkShell",
+      "repo": "DeterminateSystems/flake-schemas",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/astro__microvm.nix' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "nixos-module",
+      "repo": "astro/microvm.nix",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "9e29c63dde99a2d80c94b3d024c9768c01544558",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/numtide__devshell' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "mkShell",
+      "repo": "numtide/devshell",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "60b6a60f2503f93d131b74c2f7f8600dc6ffbb28",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/ryantm__agenix' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "nixos-module",
+      "repo": "ryantm/agenix",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "16019d3366f609c2fe854f37c7adc62b35090ff2",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__naersk' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "naersk",
+      "repo": "nix-community/naersk",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "c9ac4ad6463f8ad06d145ba850c41260a1048df6",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/NixOS__nixos-hardware' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "nixos-module",
+      "repo": "NixOS/nixos-hardware",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'sd' (top result: \"SDL_sound\")",
+      "stage": "mantle_search_exact",
+      "target": "sd",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'xh' (top result: \"rust_xhcid\")",
+      "stage": "mantle_search_exact",
+      "target": "xh",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'entr' (top result: \"rbw-pinentry\")",
+      "stage": "mantle_search_exact",
+      "target": "entr",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'ccache' (top result: \"swig\")",
+      "stage": "mantle_search_exact",
+      "target": "ccache",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'jdk' (top result: \"openjdk\")",
+      "stage": "mantle_search_exact",
+      "target": "jdk",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_nixpkgs",
+      "error": "no exact attr/binary match for 'iperf3' (top result: <empty>)",
+      "stage": "mantle_search_exact",
+      "target": "iperf3",
+      "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_build",
+      "error": "exit=0 mode=mismatch nix='fd 10.5.1' mantle='fd 10.4.2' ",
+      "stage": "mantle_try_version_parity",
+      "target": "fd",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_build",
+      "error": "exit=0 mode=mismatch nix='starship 1.27.0' mantle='starship 1.26.0' ",
+      "stage": "mantle_try_version_parity",
+      "target": "starship",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_build",
+      "error": "exit=0 mode=mismatch nix='curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0 OpenSSL/3.5.9 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.23.0 nghttp3/1.18.0 mit-krb5/1.22.2' mantle='curl 8.20.0 (x86_64-pc-linux-gnu) libcurl/8.20.0 OpenSSL/3.6.2 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.69.0 ngtcp2/1.22.1 nghttp3/1.15.0 mit-krb5/1.22.1' ",
+      "stage": "mantle_try_version_parity",
+      "target": "curl",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_build",
+      "error": "exit=0 mode=mismatch nix='nickel-lang-cli nickel 1.18.0 (rev cargore)' mantle='nickel-lang-cli nickel 1.16.0 (rev cargore)' ",
+      "stage": "mantle_try_version_parity",
+      "target": "nickel",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_build",
+      "error": "exit=0 mode=mismatch nix='0.116.1' mantle='0.114.1' ",
+      "stage": "mantle_try_version_parity",
+      "target": "nushell",
+      "taxonomy_class": "ParityMismatch"
+    }
+  ],
+  "live_execution": true,
+  "schema": "mantle.corpus-compatibility-gaps.v1",
+  "zero_nushell": true
 }

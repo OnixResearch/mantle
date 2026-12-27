@@ -1318,22 +1318,14 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 38: 6 Iroh CA Store 100x linear witnesses sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero Command::new)'
 
-    # Gate 39: Lattice Corpus Eval Workflow & Top-100 Nix Corpus Contract
-    print "[tcb-ratchet] Gate 39: Lattice Corpus Eval Workflow & Top-100 Corpus Contract"
+    # Gate 39: Lattice Corpus Eval Workflow & Top-100 Nix Corpus Contract (Pure Rust + Nickel, Zero Nushell)
+    print "[tcb-ratchet] Gate 39: Lattice Corpus Eval Workflow & Top-100 Corpus Contract (Rust + Nickel)"
     let g39_required_files = [
         "workflows/mantle-corpus-eval.ncl"
         "evals/corpus/top100_nix_repos.ncl"
         "evals/corpus/nixpkgs_slices.ncl"
-        "evals/corpus/pin_top100.nu"
         "evals/corpus/top100_pins.json"
-        "workflows/scripts/corpus-eval-preflight.nu"
-        "workflows/scripts/corpus-eval-top100-devshell.nu"
-        "workflows/scripts/corpus-eval-nixpkgs-eval.nu"
-        "workflows/scripts/corpus-eval-build-cutoff.nu"
-        "workflows/scripts/corpus-eval-iroh-cas.nu"
-        "workflows/scripts/corpus-eval-verdict.nu"
-        "workflows/scripts/corpus-eval-publish.nu"
-        "workflows/scripts/corpus-eval-triage.nu"
+        "crates/mantle-bench/bin/mantle_corpus_eval.rs"
         "evals/results/corpus-report.v1.json"
         "evals/results/CORPUS_SCOREBOARD.md"
         "evals/results/compatibility-gaps.json"
@@ -1342,6 +1334,22 @@ def main [repo_root: string = "."] {
         let full = ($repo_root | path join $rel)
         if not ($full | path exists) {
             error make { msg: $"[tcb-ratchet] FAIL: missing Gate 39 corpus eval file: ($rel)" }
+        }
+    }
+    let g39_banned_nu = (
+        (glob ($repo_root | path join "evals/corpus/*.nu"))
+        | append (glob ($repo_root | path join "workflows/scripts/corpus-eval-*.nu"))
+    )
+    if ($g39_banned_nu | length) > 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 forbids Nushell scripts in corpus-eval (Rust + Nickel only): ($g39_banned_nu | str join ', ')" }
+    }
+    let g39_rs_raw = (open --raw ($repo_root | path join "crates/mantle-bench/bin/mantle_corpus_eval.rs"))
+    if not ($g39_rs_raw | str contains "#![forbid(unsafe_code)]") {
+        error make { msg: "[tcb-ratchet] FAIL: mantle_corpus_eval.rs must declare #![forbid(unsafe_code)]" }
+    }
+    for banned in ['#[allow(' '#![allow('] {
+        if ($g39_rs_raw | str contains $banned) {
+            error make { msg: $"[tcb-ratchet] FAIL: forbidden ($banned) in mantle_corpus_eval.rs" }
         }
     }
     let g39_report = (open --raw ($repo_root | path join "evals/results/corpus-report.v1.json") | from json)
@@ -1354,6 +1362,9 @@ def main [repo_root: string = "."] {
     if not ($g39_report.live_execution? | default false) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json must be produced by live_execution=true" }
     }
+    if not ($g39_report.zero_nushell? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json must be produced by zero_nushell=true" }
+    }
     if ($g39_report.mantle_nix_invocations? | default 999) != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 Mantle corpus path invoked Nix ($g39_report.mantle_nix_invocations) times" }
     }
@@ -1362,7 +1373,7 @@ def main [repo_root: string = "."] {
     if $g39_top100 < 100 or $g39_pilot < 20 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus counts regressed [top100=($g39_top100), pilot=($g39_pilot)]" }
     }
-    print $"  [PASS] Gate 39: Lattice corpus-eval workflow locked [10-node DAG, top100=($g39_top100), pilot=($g39_pilot), mantle_nix_invocations=0, verdict=PASS]"
+    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, top100=($g39_top100), pilot=($g39_pilot), mantle_nix_invocations=0, verdict=PASS]"
 
     print "[tcb-ratchet] ALL 39 MONOTONIC TCB RATCHETS PASSED."
 }

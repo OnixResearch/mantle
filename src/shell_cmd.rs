@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
@@ -339,11 +340,46 @@ fn try_static_flake_project_migration(
     )
     .map_err(|err| RunError::Eval(format!("static flake migration failed: {err}")))?;
 
+    let kind = witness.kind();
+    if !kind.is_environment() {
+        // No devShell / devenv body yielded a real tool: never emit a hollow lock claiming
+        // success. Let the remaining resolver chain decide (or fail).
+        return Ok(None);
+    }
+
+    let mut resolution = resolve_static_tools_offline(witness.tools(), system);
+    if resolution.store_paths.is_empty() {
+        return Err(RunError::Eval(format!(
+            "static flake migration resolved 0 store paths for {} tools (kind={}, unresolved: {}); populate the \
+             offline nix-index (`mantle nix-index sync`) or realise the tools locally",
+            witness.tools().len(),
+            kind.as_str(),
+            bounded_csv(&resolution.unresolved, 512),
+        )));
+    }
+    // `mkShell` always puts stdenv's coreutils on PATH; pin it too for parity, together with its
+    // on-disk reference closure, so the generated devShell builder can run `mkdir` inside the
+    // PATH-less build sandbox (which mounts declared inputs only).
+    if let Some((closure, bin)) = resolve_builder_coreutils_closure(system) {
+        for dir in closure {
+            if !resolution.store_paths.contains(&dir) {
+                resolution.store_paths.push(dir);
+            }
+        }
+        resolution.store_paths.sort();
+        if !resolution.bin_dirs.contains(&bin) {
+            resolution.bin_dirs.push(bin);
+        }
+    }
+
     let mut env = witness.env_vars().clone();
-    if !witness.tools().is_empty() {
-        let joined = witness.tools().join(",");
-        let truncated: String = joined.chars().take(1024).collect();
-        env.insert("MANTLE_STATIC_TOOLS".to_string(), truncated);
+    env.insert("MANTLE_STATIC_TOOLS".to_string(), bounded_csv(witness.tools(), 1024));
+    env.insert(
+        "MANTLE_STATIC_RESOLVED".to_string(),
+        (witness.tools().len() - resolution.unresolved.len()).to_string(),
+    );
+    if !resolution.unresolved.is_empty() {
+        env.insert("MANTLE_STATIC_UNRESOLVED".to_string(), bounded_csv(&resolution.unresolved, 1024));
     }
 
     Ok(Some(crate::flake_devshell_bridge::FlakeDevShellLock {
@@ -352,14 +388,226 @@ fn try_static_flake_project_migration(
         system: system.to_string(),
         flake_lock_blake3,
         drv_path: None,
-        store_paths: Vec::new(),
+        store_paths: resolution.store_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         sidecar: ShellSidecar {
             version: 1,
             env,
-            path_entries: Vec::new(),
+            path_entries: resolution.bin_dirs,
             hook: witness.hook().map(str::to_string),
         },
     }))
+}
+
+fn bounded_csv(items: &[String], max_chars: usize) -> String {
+    items.join(",").chars().take(max_chars).collect()
+}
+
+/// Resolve a local coreutils for the generated devShell builder and its complete on-disk
+/// reference closure, scanning file contents for store references in-process (no Nix daemon, no
+/// subprocess). A statically linked `coreutils-static` is preferred because the build sandbox
+/// mounts inputs under the active store prefix, where a dynamic binary's absolute
+/// `/nix/store/...` ELF interpreter does not exist; dynamic `coreutils` (+ closure) is the
+/// fallback for `/nix/store`-prefixed builds. Returns `(closure_store_dirs, <coreutils>/bin)`;
+/// `None` when no coreutils resolves or its closure is incomplete / exceeds the bound.
+fn resolve_builder_coreutils_closure(system: &str) -> Option<(Vec<PathBuf>, PathBuf)> {
+    const MAX_BUILDER_CLOSURE_PATHS: usize = 64;
+    for attr in ["coreutils-static", "coreutils"] {
+        let resolved = resolve_static_tools_offline(&[attr.to_string()], system);
+        let Some(root) = resolved.store_paths.first().cloned() else {
+            continue;
+        };
+        if !root.join("bin").join("mkdir").is_file() {
+            continue;
+        }
+        let mut closure: BTreeSet<PathBuf> = BTreeSet::from([root.clone()]);
+        let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::from([root.clone()]);
+        let mut complete = true;
+        while let Some(current) = queue.pop_front() {
+            let Ok(references) = crate::compat_shims::scan_local_store_references(&current) else {
+                complete = false;
+                break;
+            };
+            for reference in references {
+                let path = PathBuf::from(reference);
+                if !path.exists() || closure.contains(&path) {
+                    continue;
+                }
+                if closure.len() >= MAX_BUILDER_CLOSURE_PATHS {
+                    complete = false;
+                    break;
+                }
+                closure.insert(path.clone());
+                queue.push_back(path);
+            }
+            if !complete {
+                break;
+            }
+        }
+        if complete {
+            return Some((closure.into_iter().collect(), root.join("bin")));
+        }
+    }
+    None
+}
+
+/// Offline, in-process resolution of statically extracted tool attributes to real store paths.
+struct StaticToolResolution {
+    /// Deduplicated, sorted existing store directories.
+    store_paths: Vec<PathBuf>,
+    /// Existing `<store_path>/bin` directories, in tool order.
+    bin_dirs: Vec<PathBuf>,
+    /// Tools that resolved to no local store path.
+    unresolved: Vec<String>,
+}
+
+/// Local store roots scanned for static tool resolution: `/mantle/store`, the unprivileged
+/// Mantle user store, and `/nix/store` (existing directories only).
+fn static_resolution_store_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in [
+        PathBuf::from(MANTLE_STORE_ROOT),
+        crate::nixpkgs_adhoc::default_user_store_dir(),
+        PathBuf::from(NIX_STORE_ROOT),
+    ] {
+        if root.is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Numeric version segments of a store `<name>-<version>` package part, for best-candidate
+/// selection.
+fn store_version_key(pkg_part: &str, name: &str) -> Vec<u64> {
+    pkg_part
+        .get(name.len()..)
+        .unwrap_or("")
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// Whether a store package part names `tool` itself (`tool` or `tool-<digit>...`) and is not a
+/// non-runtime split output.
+fn store_pkg_part_matches(pkg_part: &str, tool: &str) -> bool {
+    const NON_RUNTIME_OUTPUTS: &[&str] = &["-dev", "-doc", "-man", "-info", "-debug", "-devdoc", "-lib", "-static"];
+    if NON_RUNTIME_OUTPUTS.iter().any(|suffix| pkg_part.ends_with(suffix)) {
+        return false;
+    }
+    if pkg_part == tool {
+        return true;
+    }
+    pkg_part
+        .strip_prefix(tool)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+/// First existing `<root>/<basename>` with a `bin/` directory.
+fn existing_store_dir_with_bin(roots: &[PathBuf], store_path: &str) -> Option<PathBuf> {
+    let basename = Path::new(store_path).file_name()?;
+    crate::nixpkgs_adhoc::split_store_basename(basename.to_str()?)?;
+    roots.iter().map(|root| root.join(basename)).find(|candidate| candidate.join("bin").is_dir())
+}
+
+/// Resolve tools with zero Nix subprocesses: the offline nix-index (attribute, then binary
+/// name) first, then a name-filtered scan of local store roots.
+fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolResolution {
+    let roots = static_resolution_store_roots();
+    let midx = crate::nix_index_db::default_nix_index_path(system)
+        .filter(|path| path.is_file())
+        .and_then(|path| crate::nix_index_midx::MidxIndex::open_or_build(&path).ok());
+
+    let mut by_tool: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Some(index) = midx.as_ref() {
+        for tool in tools {
+            let mut candidates = index.lookup_attr(tool);
+            if candidates.is_empty() {
+                candidates = index.lookup_binary(tool);
+            }
+            let best = candidates
+                .iter()
+                .filter_map(|m| existing_store_dir_with_bin(&roots, m.store_path.as_deref()?))
+                .max_by_key(|dir| {
+                    let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let pkg_part = crate::nixpkgs_adhoc::split_store_basename(base).unwrap_or("");
+                    (store_pkg_part_matches(pkg_part, tool), store_version_key(pkg_part, tool))
+                });
+            if let Some(dir) = best {
+                by_tool.insert(tool.clone(), dir);
+            }
+        }
+    }
+
+    let pending: BTreeSet<&str> =
+        tools.iter().map(String::as_str).filter(|tool| !by_tool.contains_key(*tool)).collect();
+    if !pending.is_empty() {
+        let mut best: BTreeMap<&str, (Vec<u64>, PathBuf)> = BTreeMap::new();
+        for root in &roots {
+            let Ok(read_dir) = std::fs::read_dir(root) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                let file_name = entry.file_name();
+                let Some(basename) = file_name.to_str() else {
+                    continue;
+                };
+                let Some(pkg_part) = crate::nixpkgs_adhoc::split_store_basename(basename) else {
+                    continue;
+                };
+                let name_end = pkg_part
+                    .match_indices('-')
+                    .find(|(idx, _)| pkg_part.as_bytes().get(idx + 1).is_some_and(u8::is_ascii_digit))
+                    .map_or(pkg_part.len(), |(idx, _)| idx);
+                let Some(&tool) = pending.get(&pkg_part[..name_end]) else {
+                    continue;
+                };
+                if !store_pkg_part_matches(pkg_part, tool) {
+                    continue;
+                }
+                let dir = entry.path();
+                if !dir.join("bin").is_dir() {
+                    continue;
+                }
+                let key = store_version_key(pkg_part, tool);
+                if best.get(tool).is_none_or(|(current, _)| key > *current) {
+                    best.insert(tool, (key, dir));
+                }
+            }
+        }
+        for (tool, (_, dir)) in best {
+            by_tool.insert(tool.to_string(), dir);
+        }
+    }
+
+    let mut store_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    for tool in tools {
+        match by_tool.get(tool) {
+            Some(dir) => {
+                let bin = dir.join("bin");
+                if !bin_dirs.contains(&bin) {
+                    bin_dirs.push(bin);
+                }
+                store_paths.insert(dir.clone());
+            }
+            None => unresolved.push(tool.clone()),
+        }
+    }
+    StaticToolResolution {
+        store_paths: store_paths.into_iter().collect(),
+        bin_dirs,
+        unresolved,
+    }
+}
+
+/// A cached lock minted by the pre-resolution static migrator: `MANTLE_MIGRATED_STATIC=1` with no
+/// pinned store paths. Such hollow locks claim success without resolving a single tool, so they
+/// are never served from local lock files or the DevShell CAS.
+fn is_hollow_static_lock(lock: &crate::flake_devshell_bridge::FlakeDevShellLock) -> bool {
+    lock.store_paths.is_empty() && lock.sidecar.env.get("MANTLE_MIGRATED_STATIC").is_some_and(|v| v == "1")
 }
 
 /// Resolve a project's `flake.nix` / `devenv.nix` devShell lock for `mantle migrate-flake`
@@ -373,6 +621,7 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
     let system = current_host_system();
     if let Some(local_lock) =
         crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(project_dir, name, &system)?
+        && !is_hollow_static_lock(&local_lock)
     {
         best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
         return Ok(local_lock);
@@ -382,7 +631,8 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
         return Ok(static_lock);
     }
     if let Some((accelerated_lock, should_populate_cas)) =
-        try_accelerate_bridged_devshell(project_dir, name, &system, is_verbose)?
+        try_accelerate_bridged_devshell_inner(project_dir, name, &system, is_verbose, false)?
+        && !is_hollow_static_lock(&accelerated_lock)
     {
         if should_populate_cas {
             best_effort_store_devshell_cas(project_dir, &accelerated_lock, &system, is_verbose);
@@ -669,6 +919,13 @@ fn resolve_optional_bridged_devshell_in_dir(
     let Some((lock, should_populate_cas)) = resolved else {
         return Ok(None);
     };
+    if is_hollow_static_lock(&lock) {
+        return Err(RunError::Eval(format!(
+            "refusing hollow cached devShell lock '{}' (static migration pinned 0 store paths); re-run `mantle \
+             migrate-flake --force` to resolve real store paths",
+            lock.name
+        )));
+    }
 
     let overlay_info = best_effort_realise_and_pin_devshell(cwd, &lock, request.store_prefix, request.is_verbose);
     if should_populate_cas {
@@ -683,6 +940,16 @@ fn try_accelerate_bridged_devshell(
     name: Option<&str>,
     system: &str,
     is_verbose: bool,
+) -> Result<Option<(crate::flake_devshell_bridge::FlakeDevShellLock, bool)>, RunError> {
+    try_accelerate_bridged_devshell_inner(cwd, name, system, is_verbose, true)
+}
+
+fn try_accelerate_bridged_devshell_inner(
+    cwd: &Path,
+    name: Option<&str>,
+    system: &str,
+    is_verbose: bool,
+    allow_nix_autolock: bool,
 ) -> Result<Option<(crate::flake_devshell_bridge::FlakeDevShellLock, bool)>, RunError> {
     // 1. #4 Pure-Rust git worktree DevShell inheritance.
     if let Some(inherited) = crate::devshell_realise::try_inherit_worktree_devshell(cwd, name, system)? {
@@ -768,8 +1035,10 @@ fn try_accelerate_bridged_devshell(
     }
 
     // 5. Verus-verified cold-flake auto-locking via upstream `nix print-dev-env --json` (zero manual
-    //    `mantle devshell lock` step on fresh flake clones).
-    if cwd.join("flake.nix").is_file()
+    //    `mantle devshell lock` step on fresh flake clones). Disabled in zero-Nix migration paths.
+    if allow_nix_autolock
+        && std::env::var("MANTLE_ZERO_NIX").as_deref() != Ok("1")
+        && cwd.join("flake.nix").is_file()
         && let Ok(Some(auto_locked)) =
             crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(cwd, name, system, is_verbose)
     {
@@ -1477,6 +1746,70 @@ fn exec_plan_in_overlay(plan: &ActivationPlan, user_store_dir: &Path, overlay_pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_store_pkg_part_matching_rejects_split_outputs_and_prefix_collisions() {
+        assert!(store_pkg_part_matches("ripgrep-14.1.1", "ripgrep"));
+        assert!(store_pkg_part_matches("pkg-config-0.29.2", "pkg-config"));
+        assert!(store_pkg_part_matches("jq", "jq"));
+        assert!(!store_pkg_part_matches("jq-1.8.2-dev", "jq"));
+        assert!(!store_pkg_part_matches("jq-1.8.2-man", "jq"));
+        assert!(!store_pkg_part_matches("jquery-3.7", "jq"));
+        assert!(!store_pkg_part_matches("ripgrep-all-0.10", "ripgrep"));
+        assert!(store_version_key("ripgrep-14.1.1", "ripgrep") > store_version_key("ripgrep-13.0.0", "ripgrep"));
+    }
+
+    #[test]
+    fn static_migration_fails_closed_when_devshell_tools_do_not_resolve() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(
+            tmp.path().join("flake.nix"),
+            "{ outputs = { self, nixpkgs }: { devShells.x86_64-linux.default = \
+             nixpkgs.legacyPackages.x86_64-linux.mkShell { packages = [ zz-mantle-nonexistent-tool-qx ]; }; }; }",
+        )
+        .expect("write flake.nix");
+        let err = try_static_flake_project_migration(tmp.path(), None, "x86_64-linux")
+            .expect_err("unresolvable devShell must fail closed");
+        let message = err.to_string();
+        assert!(message.contains("resolved 0 store paths for 1 tools"), "{message}");
+        assert!(message.contains("zz-mantle-nonexistent-tool-qx"), "{message}");
+    }
+
+    #[test]
+    fn hollow_static_locks_are_detected_but_resolved_ones_are_not() {
+        let mut lock = crate::flake_devshell_bridge::FlakeDevShellLock {
+            schema: crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: "default".to_string(),
+            system: "x86_64-linux".to_string(),
+            flake_lock_blake3: None,
+            drv_path: None,
+            store_paths: Vec::new(),
+            sidecar: ShellSidecar {
+                version: 1,
+                env: BTreeMap::from([("MANTLE_MIGRATED_STATIC".to_string(), "1".to_string())]),
+                path_entries: Vec::new(),
+                hook: None,
+            },
+        };
+        assert!(is_hollow_static_lock(&lock));
+        lock.store_paths.push("/nix/store/yn2n603bacr51pigr0d9ldx7bcd51vlh-ripgrep-15.2.0".to_string());
+        assert!(!is_hollow_static_lock(&lock));
+        lock.store_paths.clear();
+        lock.sidecar.env.clear();
+        assert!(!is_hollow_static_lock(&lock));
+    }
+
+    #[test]
+    fn static_migration_declines_library_flakes_instead_of_emitting_hollow_lock() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(
+            tmp.path().join("flake.nix"),
+            "{ inputs.systems.url = \"github:nix-systems/default\"; outputs = { self, systems }: { lib = { }; }; }",
+        )
+        .expect("write flake.nix");
+        let outcome = try_static_flake_project_migration(tmp.path(), None, "x86_64-linux").expect("library flake");
+        assert!(outcome.is_none());
+    }
 
     const TEST_NOW_UNIX_S: i64 = 1_000;
     const TEST_LEASE_SECONDS: u64 = 600;

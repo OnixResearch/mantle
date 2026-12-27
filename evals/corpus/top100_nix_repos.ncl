@@ -3,11 +3,15 @@
 # Stratified across 3 ecosystem categories to prevent cherry-picking:
 #   - framework (15): flake frameworks, builders, toolchains, formatters
 #   - infra_os  (20): NixOS/nix-darwin/deployment/secrets/VM modules
-#   - app       (65): high-star real-world applications shipping root flake.nix
+#   - app       (65): high-star real-world applications (not every app repo ships a
+#                     root flake.nix; the runner records `has_flake` per cloned repo and
+#                     never counts a flake-less repo as a migration success or failure)
 #
-# Refresh pinned SHAs & BLAKE3 tree roots into Iroh CAS via:
-#   nu evals/corpus/pin_top100.nu --pilot-only   # fast 20-repo pilot
-#   nu evals/corpus/pin_top100.nu                # full 100-repo corpus
+# All 20 `pilot = true` repos were verified to ship a root flake.nix.
+#
+# Refresh the pinned commit SHAs in `evals/corpus/top100_pins.json` (pure Rust, no Nushell):
+#   mantle-corpus-eval pin-top100 --pilot-only   # fast 20-repo pilot
+#   mantle-corpus-eval pin-top100                # full 100-repo corpus
 let NonEmptyString =
   std.contract.from_predicate (fun s => std.is_string s && std.string.length s > 0)
 in
@@ -99,8 +103,8 @@ in
       { rank = 40, owner = "sxyazi", repo = "yazi", category = "app", flake_pattern = "mkShell", pilot = true },
       { rank = 41, owner = "jj-vcs", repo = "jj", category = "app", flake_pattern = "flake-utils", pilot = true },
       { rank = 42, owner = "atuinsh", repo = "atuin", category = "app", flake_pattern = "crane", pilot = true },
-      { rank = 43, owner = "n0-computer", repo = "iroh", category = "app", flake_pattern = "flake-utils", pilot = true },
-      { rank = 44, owner = "oxc-project", repo = "oxc", category = "app", flake_pattern = "flake-utils", pilot = true },
+      { rank = 43, owner = "nix-community", repo = "comma", category = "app", flake_pattern = "naersk", pilot = true },
+      { rank = 44, owner = "nix-community", repo = "nurl", category = "app", flake_pattern = "mkShell", pilot = true },
       { rank = 45, owner = "tweag", repo = "nickel", category = "app", flake_pattern = "flake-utils", pilot = true },
       { rank = 46, owner = "zellij-org", repo = "zellij", category = "app", flake_pattern = "flake-utils" },
       { rank = 47, owner = "wezterm", repo = "wezterm", category = "app", flake_pattern = "flake-utils" },

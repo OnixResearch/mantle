@@ -1,12 +1,21 @@
-# Typed Lattice 10-node parallel fail-closed DAG for Mantle vs. Nixpkgs & Top-100 Nix GitHub Repos.
+# Typed Lattice 10-node fail-closed DAG for Mantle vs. Nixpkgs & Top-100 Nix GitHub Repos.
 #
-#   Node 0: Preflight & Pinned Corpus BLAKE3 Binding (top100_nix_repos.ncl + nixpkgs_slices.ncl)
-#   Parallel Arms (fan-out from Node 0):
-#     Node 1 (Arm 0 — Tier 0+1): Top-100 Nix Repos Static Flake Ingest & Zero-Nix DevShell Parity
-#     Node 2 (Arm 1 — Tier 2):   Nixpkgs Top-50 Cold/Warm Eval & Hot Daemon Speedup vs nix 2.36
-#     Node 3 (Arm 2 — Tier 3):   Real Build, Public-ABI Early-Cutoff & Closure Graduation
-#     Node 4 (Arm 3 — Tier 4):   Iroh CA Store Bao Page-Fault, Striped Swarm & FastCDC Delta
-#   Node 5: Merge(collect) all 4 parallel corpus trial arms
+# Timed arms run SERIALLY (0 -> 1 -> 2 -> 3 -> 4) so Nix and Mantle benchmarks never compete for
+# CPU/IO. Each arm reads the previous node's JSON on stdin and fails closed unless its corpus,
+# pins and Mantle-binary BLAKE3 binding matches its own recomputation.
+#
+# Every command is the `mantle-corpus-eval` runner, which refuses to run unless it executes from a
+# content-addressed Mantle-store entry (`<store>/<blake3[..32]>-mantle-corpus-eval/bin/...`) and
+# only drives a Mantle binary that is likewise verified. Mantle invocations run behind a counting
+# Nix shim on PATH plus a /proc descendant watch, so `mantle_nix_invocations` is measured.
+#
+#   Node 0: Preflight & Pinned Corpus BLAKE3 Binding (manifests, pins, runner source)
+#   Serial Arms:
+#     Node 1 (Arm 0 — Tier 0+1): Top-100 Repos Real DevShell Migration & Activation Duel
+#     Node 2 (Arm 1 — Tier 2):   Nixpkgs Strict Search & Catalog Eval Duel (cold + warm)
+#     Node 3 (Arm 2 — Tier 3):   Package Fetch/Run Parity, Relocation, ABI & Composefs
+#     Node 4 (Arm 3 — Tier 4):   Iroh QUIC Per-Tier Transfer & Payload Measurements
+#   Node 5: Merge(collect) all 4 corpus trial arms
 #   Node 6: Monotonic Corpus Ratchet & Failure Taxonomy Verdict (emits CORPUS_ROUTE=PASS|REGRESS)
 #   Node 7: Condition router (pass -> Node 8, regress -> Node 9)
 #     Node 8 (pass):    Seal Corpus Scoreboard & Emit CORPUS_VERDICT=PASS
@@ -81,39 +90,39 @@ let make_condition = fun id branches => {
   subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
   timeout_secs = 0, pipe_stdin = false,
 } in
-let preflight_cmd = "nu --stdin \"workflows/scripts/corpus-eval-preflight.nu\"" in
-let arm_top100_cmd = "nu --stdin \"workflows/scripts/corpus-eval-top100-devshell.nu\"" in
-let arm_nixpkgs_cmd = "nu --stdin \"workflows/scripts/corpus-eval-nixpkgs-eval.nu\"" in
-let arm_build_cmd = "nu --stdin \"workflows/scripts/corpus-eval-build-cutoff.nu\"" in
-let arm_iroh_cmd = "nu --stdin \"workflows/scripts/corpus-eval-iroh-cas.nu\"" in
-let verdict_cmd = "nu --stdin \"workflows/scripts/corpus-eval-verdict.nu\"" in
-let publish_cmd = "nu --stdin \"workflows/scripts/corpus-eval-publish.nu\"" in
-let triage_cmd = "nu --stdin \"workflows/scripts/corpus-eval-triage.nu\"" in
+let preflight_cmd = "mantle-corpus-eval preflight" in
+let arm_top100_cmd = "mantle-corpus-eval arm-top100" in
+let arm_nixpkgs_cmd = "mantle-corpus-eval arm-nixpkgs" in
+let arm_build_cmd = "mantle-corpus-eval arm-build" in
+let arm_iroh_cmd = "mantle-corpus-eval arm-iroh" in
+let verdict_cmd = "mantle-corpus-eval verdict" in
+let publish_cmd = "mantle-corpus-eval publish" in
+let triage_cmd = "mantle-corpus-eval triage" in
 (
   {
     meta = {
       name = "mantle-corpus-eval",
-      description = "Typed Lattice 10-node parallel fail-closed evaluation DAG trialing Mantle against NixOS/nixpkgs slices and the Top-100 popular Nix GitHub repositories (Tiers 0-4, zero Python/POSIX, BLAKE3-pinned corpus, monotonic compatibility & speedup ratchet).",
+      description = "Typed Lattice 10-node fail-closed evaluation DAG with serially chained timed arms, trialing Mantle against NixOS/nixpkgs slices and the Top-100 popular Nix GitHub repositories (Tiers 0-4, zero Python/POSIX/Nushell, BLAKE3-bound corpus and binaries, measured Nix invocations, like-for-like gated ratios).",
       created = "2026-12-26T21:20:00+00:00",
-      modified = "2026-12-26T21:20:00+00:00",
+      modified = "2026-12-27T05:00:00+00:00",
     },
     nodes = [
       { id = 0, label = "Preflight & Pinned Corpus BLAKE3 Binding", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
-      { id = 1, label = "Arm 0 (Tier 0+1): Top-100 Nix Repos Flake Ingest & DevShell Parity", x = 400, y = -270, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
-      { id = 2, label = "Arm 1 (Tier 2): Nixpkgs Top-50 Eval & Hot Daemon Speedup", x = 400, y = -90, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
-      { id = 3, label = "Arm 2 (Tier 3): Build, Public-ABI Early-Cutoff & Closure Graduation", x = 400, y = 90, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
-      { id = 4, label = "Arm 3 (Tier 4): Iroh CA Store Bao Page-Fault, Swarm & FastCDC Delta", x = 400, y = 270, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
-      { id = 5, label = "Collect Parallel Corpus Trial Arms", x = 800, y = 0, input_ports = [{ id = 20, label = "arm_top100", type_tag = "any" }, { id = 21, label = "arm_nixpkgs", type_tag = "any" }, { id = 22, label = "arm_build", type_tag = "any" }, { id = 23, label = "arm_iroh", type_tag = "any" }], output_ports = [{ id = 24, label = "merged", type_tag = "any" }] },
-      { id = 6, label = "Monotonic Corpus Ratchet & Failure Taxonomy Verdict", x = 1180, y = 0, input_ports = [{ id = 25, label = "stdin", type_tag = "string" }], output_ports = [{ id = 26, label = "stdout", type_tag = "string" }, { id = 27, label = "stderr", type_tag = "string" }, { id = 28, label = "exit", type_tag = "exitcode" }] },
-      { id = 7, label = "Route Corpus Verdict (PASS vs REGRESS)", x = 1540, y = 0, input_ports = [{ id = 29, label = "input", type_tag = "string" }], output_ports = [{ id = 30, label = "pass", type_tag = "string" }, { id = 31, label = "regress", type_tag = "string" }] },
-      { id = 8, label = "Seal Signed Corpus Scoreboard (CORPUS_VERDICT=PASS)", x = 1900, y = -110, input_ports = [{ id = 32, label = "stdin", type_tag = "string" }], output_ports = [{ id = 33, label = "stdout", type_tag = "string" }, { id = 34, label = "stderr", type_tag = "string" }, { id = 35, label = "exit", type_tag = "exitcode" }] },
-      { id = 9, label = "Emit Compatibility Gap Backlog & Fail Closed (CORPUS_VERDICT=FAIL)", x = 1900, y = 110, input_ports = [{ id = 36, label = "stdin", type_tag = "string" }], output_ports = [{ id = 37, label = "stdout", type_tag = "string" }, { id = 38, label = "stderr", type_tag = "string" }, { id = 39, label = "exit", type_tag = "exitcode" }] },
+      { id = 1, label = "Arm 0 (Tier 0+1): Top-100 Repos Real DevShell Migration & Activation Duel", x = 400, y = 0, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
+      { id = 2, label = "Arm 1 (Tier 2): Nixpkgs Strict Search & Catalog Eval Duel", x = 800, y = 0, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
+      { id = 3, label = "Arm 2 (Tier 3): Package Fetch/Run Parity, Relocation, ABI & Composefs", x = 1200, y = 0, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
+      { id = 4, label = "Arm 3 (Tier 4): Iroh QUIC Per-Tier Transfer & Payload Measurements", x = 1600, y = 0, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
+      { id = 5, label = "Collect Serial Corpus Trial Arms", x = 2000, y = 0, input_ports = [{ id = 20, label = "arm_top100", type_tag = "any" }, { id = 21, label = "arm_nixpkgs", type_tag = "any" }, { id = 22, label = "arm_build", type_tag = "any" }, { id = 23, label = "arm_iroh", type_tag = "any" }], output_ports = [{ id = 24, label = "merged", type_tag = "any" }] },
+      { id = 6, label = "Monotonic Corpus Ratchet & Failure Taxonomy Verdict", x = 2380, y = 0, input_ports = [{ id = 25, label = "stdin", type_tag = "string" }], output_ports = [{ id = 26, label = "stdout", type_tag = "string" }, { id = 27, label = "stderr", type_tag = "string" }, { id = 28, label = "exit", type_tag = "exitcode" }] },
+      { id = 7, label = "Route Corpus Verdict (PASS vs REGRESS)", x = 2740, y = 0, input_ports = [{ id = 29, label = "input", type_tag = "string" }], output_ports = [{ id = 30, label = "pass", type_tag = "string" }, { id = 31, label = "regress", type_tag = "string" }] },
+      { id = 8, label = "Seal Corpus Scoreboard (CORPUS_VERDICT=PASS)", x = 3100, y = -110, input_ports = [{ id = 32, label = "stdin", type_tag = "string" }], output_ports = [{ id = 33, label = "stdout", type_tag = "string" }, { id = 34, label = "stderr", type_tag = "string" }, { id = 35, label = "exit", type_tag = "exitcode" }] },
+      { id = 9, label = "Emit Compatibility Gap Backlog & Fail Closed (CORPUS_VERDICT=FAIL)", x = 3100, y = 110, input_ports = [{ id = 36, label = "stdin", type_tag = "string" }], output_ports = [{ id = 37, label = "stdout", type_tag = "string" }, { id = 38, label = "stderr", type_tag = "string" }, { id = 39, label = "exit", type_tag = "exitcode" }] },
     ],
     edges = [
       { source = 1, target = 4 },
-      { source = 1, target = 8 },
-      { source = 1, target = 12 },
-      { source = 1, target = 16 },
+      { source = 5, target = 8 },
+      { source = 9, target = 12 },
+      { source = 13, target = 16 },
       { source = 5, target = 20 },
       { source = 9, target = 21 },
       { source = 13, target = 22 },
@@ -125,10 +134,10 @@ let triage_cmd = "nu --stdin \"workflows/scripts/corpus-eval-triage.nu\"" in
     ],
     configs = [
       make_shell 0 preflight_cmd 120 true,
-      make_shell 1 arm_top100_cmd 900 true,
-      make_shell 2 arm_nixpkgs_cmd 600 true,
-      make_shell 3 arm_build_cmd 900 true,
-      make_shell 4 arm_iroh_cmd 600 true,
+      make_shell 1 arm_top100_cmd 2400 true,
+      make_shell 2 arm_nixpkgs_cmd 1200 true,
+      make_shell 3 arm_build_cmd 1800 true,
+      make_shell 4 arm_iroh_cmd 900 true,
       make_merge 5 ["arm_top100", "arm_nixpkgs", "arm_build", "arm_iroh"],
       make_shell 6 verdict_cmd 120 true,
       make_condition 7 [

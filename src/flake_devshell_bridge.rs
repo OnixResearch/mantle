@@ -2158,7 +2158,33 @@ pub fn render_crunch_devshell_ncl(lock: &FlakeDevShellLock) -> String {
     out.push_str("      builder = \"/bin/sh\",\n");
     out.push_str("      args = [\n");
     out.push_str("        \"-c\",\n");
-    out.push_str("        \"set -eu\\nmkdir -p \\\"$out\\\"\\nprintf '%s\\\\n' \\\"$MANTLE_SHELL_SIDECAR\\\" > \\\"$out/.crunch-shell.json\\\"\\n\",\n");
+    // The build sandbox has no ambient PATH / coreutils and mounts declared inputs under the
+    // active store prefix: when the lock pins a coreutils, put its `bin` under both the Mantle and
+    // Nix store roots on PATH so `mkdir` resolves for either prefix.
+    let builder_coreutils = lock.store_paths.iter().find_map(|store_path| {
+        let basename = store_path.rsplit('/').next().unwrap_or("");
+        let pkg_part = crate::nixpkgs_adhoc::split_store_basename(basename)?;
+        let is_coreutils = ["coreutils-", "coreutils-full-", "coreutils-static-"].iter().any(|prefix| {
+            pkg_part
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        });
+        let is_shell_safe = basename.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b));
+        (is_coreutils && is_shell_safe).then_some(basename)
+    });
+    let builder_path_prelude = builder_coreutils.map_or_else(String::new, |basename| {
+        format!(
+            "PATH={}/{basename}/bin:{}/{basename}/bin\nexport PATH\n",
+            crunch_store::store_prefix::MANTLE_STORE_ROOT,
+            crunch_store::store_prefix::NIX_STORE_ROOT,
+        )
+    });
+    let builder_script = format!(
+        "set -eu\n{builder_path_prelude}mkdir -p \"$out\"\nprintf '%s\\n' \"$MANTLE_SHELL_SIDECAR\" > \"$out/.crunch-shell.json\"\n"
+    );
+    out.push_str("        ");
+    out.push_str(&nickel_string_literal(&builder_script));
+    out.push_str(",\n");
     out.push_str("      ],\n");
     out.push_str("      outputs = [\"out\"],\n");
 

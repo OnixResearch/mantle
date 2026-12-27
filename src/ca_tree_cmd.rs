@@ -241,7 +241,18 @@ pub fn try_dispatch_tree_cli() -> Option<ExitCode> {
     }
 
     let sub_args = &raw_args[idx.saturating_add(1)..];
+    if !is_ca_tree_subcommand(sub_args.first().map(String::as_str)) {
+        // `mantle tree <store-path> [--depth N]` is the clap-parsed closure size tree
+        // (`Command::Tree`); only the CA-tree subcommands are intercepted here.
+        return None;
+    }
     Some(dispatch_tree_subcommand(sub_args, is_json))
+}
+
+/// Whether the first `mantle tree` argument selects a CA-tree subcommand (or help) rather than
+/// a store path for the closure size tree.
+fn is_ca_tree_subcommand(first: Option<&str>) -> bool {
+    matches!(first, None | Some("snapshot" | "materialize" | "verify" | "eval" | "help" | "-h" | "--help"))
 }
 
 fn dispatch_tree_subcommand(args: &[String], global_json: bool) -> ExitCode {
@@ -823,6 +834,16 @@ mod tests {
     use crunch_store::ca_tree::encode_blob_object;
 
     use super::*;
+
+    #[test]
+    fn ca_tree_intercept_leaves_store_path_closure_tree_to_clap() {
+        assert!(is_ca_tree_subcommand(None));
+        assert!(is_ca_tree_subcommand(Some("snapshot")));
+        assert!(is_ca_tree_subcommand(Some("eval")));
+        assert!(is_ca_tree_subcommand(Some("--help")));
+        assert!(!is_ca_tree_subcommand(Some("/nix/store/0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin")));
+        assert!(!is_ca_tree_subcommand(Some("--depth")));
+    }
 
     fn start_loopback_cas() -> (tempfile::TempDir, crunch_rust_cache::cas_server::CasServerHandle, String) {
         let store_dir = tempfile::tempdir().expect("cas store tempdir");

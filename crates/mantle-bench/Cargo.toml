@@ -8,7 +8,12 @@ license.workspace = true
 name = "mantle-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "mantle-corpus-eval"
+path = "bin/mantle_corpus_eval.rs"
+
 [dependencies]
+blake3 = "1.8"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -8,6 +8,16 @@
 //! - Multi-file devShell delegations (`nix/devShell.nix`, `nix/shell.nix`, `shell.nix`)
 //! - `devenv.nix` (`packages = [...]`, `languages.<lang>.enable = true`, `env = { ... }`)
 //! - Library / overlay / OS module flakes (`flake-utils`, `fenix`, `nix-darwin`)
+//!
+//! Tools are only extracted from real devShell bodies (`mkShell { ... }`, `craneLib.devShell
+//! { ... }`, `devenv.shells.<name> = { ... }`, and dedicated `shell.nix` / `devShell.nix` /
+//! `devenv.nix` files). Nix helper / library identifiers (`writeShellScriptBin`, `fetchurl`,
+//! `rustPlatform`, `lib`, `python3Packages`, ...) are rejected so only plausible nixpkgs package
+//! attributes survive. A flake is classified [`StaticFlakeKind::DevShell`] /
+//! [`StaticFlakeKind::Devenv`] only when such a body yields at least one real tool.
+//!
+//! `flake.lock` provenance is kept per locked node (`rev`, `narHash`, `type`, `owner`, `repo`,
+//! `url`, `lastModified`) instead of bare input names.
 
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
@@ -23,16 +33,55 @@ const MAX_AUX_FILES: usize = 8;
 const MAX_TOOLS: usize = 256;
 const MAX_LOCKED_INPUTS: usize = 128;
 const MAX_ENV_VARS: usize = 128;
+const MAX_DEVSHELL_REGIONS: usize = 64;
+const MAX_REGION_BYTES: usize = 128 * 1024;
+const MAX_ANCHOR_GAP_BYTES: usize = 256;
+const MAX_REGION_CONTINUATIONS: usize = 3;
+const MAX_LOCK_FIELD_BYTES: usize = 256;
+const MAX_PROVENANCE_ENV_BYTES: usize = 2048;
+
+/// `pkgs.<ident>.<suffix>` selectors that still denote the package `<ident>` itself.
+const PACKAGE_SELECTOR_SUFFIXES: &[&str] = &[
+    "bin",
+    "out",
+    "withPackages",
+    "withPlugins",
+    "override",
+    "overrideAttrs",
+    "unwrapped",
+];
+
+/// Toolchain overlay inputs that imply concrete devShell tools, but only when the input is
+/// declared (flake.nix `inputs` or a root `flake.lock` input, by name or upstream repo) AND one of
+/// the needles is referenced inside a real devShell body.
+const TOOLCHAIN_INPUTS: &[(&str, &[&str], &[&str])] = &[
+    ("rust-overlay", &["rust-bin", "rust-overlay"], &["rustc", "cargo"]),
+    ("fenix", &["fenix"], &["rustc", "cargo"]),
+    ("crane", &["craneLib"], &["rustc", "cargo"]),
+    ("zig-overlay", &["zigpkgs", "zig-overlay"], &["zig"]),
+];
+
+/// devenv `languages.<lang>.enable` toggles mapped to the nixpkgs tools devenv installs.
+const DEVENV_LANGUAGE_TOOLS: &[(&str, &[&str])] = &[
+    ("languages.rust.enable", &["rustc", "cargo"]),
+    ("languages.zig.enable", &["zig"]),
+    ("languages.python.enable", &["python3"]),
+    ("languages.go.enable", &["go"]),
+    ("languages.javascript.enable", &["nodejs"]),
+    ("languages.typescript.enable", &["nodejs"]),
+    ("languages.c.enable", &["gcc"]),
+    ("languages.cplusplus.enable", &["gcc", "clang"]),
+];
 
 /// Static structural classification of a migrated Nix flake repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StaticFlakeKind {
-    /// Flake declares a `devShells` / `devShell` / `mkShell` environment.
+    /// Flake declares a `devShells` / `mkShell` environment whose body yields real tools.
     DevShell,
-    /// Repository declares a `devenv.nix` environment.
+    /// Repository declares a `devenv` environment whose body yields real tools.
     Devenv,
-    /// Flake exports `packages` / `apps` without a standalone `devShells` block.
+    /// Flake exports `packages` / `apps` without a devShell body that yields real tools.
     PackageFlake,
     /// Flake is a library, overlay, or NixOS/Darwin module collection (`lib`, `overlays`,
     /// `darwinModules`).
@@ -49,6 +98,12 @@ impl StaticFlakeKind {
             Self::PackageFlake => "package_flake",
             Self::LibraryModule => "library_module",
         }
+    }
+
+    /// Whether this kind represents an activatable development environment.
+    #[must_use]
+    pub const fn is_environment(self) -> bool {
+        matches!(self, Self::DevShell | Self::Devenv)
     }
 }
 
@@ -83,6 +138,81 @@ impl core::fmt::Display for StaticFlakeError {
     }
 }
 
+/// Provenance of one locked `flake.lock` node (`nodes.<name>.locked`).
+///
+/// String fields are bounded and free of control characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LockedInput {
+    name: String,
+    direct: bool,
+    #[serde(rename = "type")]
+    source_type: Option<String>,
+    owner: Option<String>,
+    repo: Option<String>,
+    url: Option<String>,
+    rev: Option<String>,
+    #[serde(rename = "narHash")]
+    nar_hash: Option<String>,
+    #[serde(rename = "lastModified")]
+    last_modified: Option<u64>,
+}
+
+impl LockedInput {
+    /// Lock node key (e.g. `"nixpkgs"`, `"flake-utils_2"`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the node is a direct input of the root flake.
+    #[must_use]
+    pub const fn direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Locked fetcher type (`github`, `git`, `tarball`, `path`, ...).
+    #[must_use]
+    pub fn source_type(&self) -> Option<&str> {
+        self.source_type.as_deref()
+    }
+
+    /// Upstream owner for forge-hosted inputs.
+    #[must_use]
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    /// Upstream repository name for forge-hosted inputs.
+    #[must_use]
+    pub fn repo(&self) -> Option<&str> {
+        self.repo.as_deref()
+    }
+
+    /// Locked URL for `git` / `tarball` inputs.
+    #[must_use]
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// Locked revision.
+    #[must_use]
+    pub fn rev(&self) -> Option<&str> {
+        self.rev.as_deref()
+    }
+
+    /// Locked NAR hash (`sha256-...`).
+    #[must_use]
+    pub fn nar_hash(&self) -> Option<&str> {
+        self.nar_hash.as_deref()
+    }
+
+    /// Locked `lastModified` UNIX timestamp.
+    #[must_use]
+    pub const fn last_modified(&self) -> Option<u64> {
+        self.last_modified
+    }
+}
+
 /// Sealed linear witness proving a Nix flake repository was analyzed statically with zero Nix
 /// subprocesses and bounded resource usage.
 ///
@@ -102,7 +232,8 @@ pub struct VerifiedStaticFlakeProject {
     kind: StaticFlakeKind,
     selector: String,
     tools: Vec<String>,
-    locked_inputs: Vec<String>,
+    declared_inputs: Vec<String>,
+    locked_inputs: Vec<LockedInput>,
     env_vars: BTreeMap<String, String>,
     hook: Option<String>,
     #[serde(skip)]
@@ -122,15 +253,26 @@ impl VerifiedStaticFlakeProject {
         &self.selector
     }
 
-    /// Deterministically sorted nixpkgs tool / package attribute names extracted statically.
+    /// Deterministically sorted nixpkgs package attribute names.
+    ///
+    /// For [`StaticFlakeKind::DevShell`] / [`StaticFlakeKind::Devenv`] these are the tools found in
+    /// real devShell bodies; otherwise they are the `pkgs.<attr>` package references found anywhere
+    /// in the flake (informational only).
     #[must_use]
     pub fn tools(&self) -> &[String] {
         &self.tools
     }
 
-    /// Deterministically sorted input names extracted from `flake.lock` or `inputs.*`.
+    /// Deterministically sorted input names declared in `flake.nix` (`inputs.<name>` /
+    /// `inputs = { <name> = ...; }`).
     #[must_use]
-    pub fn locked_inputs(&self) -> &[String] {
+    pub fn declared_inputs(&self) -> &[String] {
+        &self.declared_inputs
+    }
+
+    /// Per-node `flake.lock` provenance, sorted by node name.
+    #[must_use]
+    pub fn locked_inputs(&self) -> &[LockedInput] {
         &self.locked_inputs
     }
 
@@ -145,6 +287,12 @@ impl VerifiedStaticFlakeProject {
     pub fn hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+}
+
+/// A brace-delimited devShell body and whether it is a devenv module.
+struct DevShellRegion<'a> {
+    is_devenv: bool,
+    body: &'a str,
 }
 
 /// Analyze a Nix flake repository (`flake.nix`, bounded auxiliary `.nix` files, and optional
@@ -186,18 +334,20 @@ pub fn analyze_static_flake_project(
         return Err(StaticFlakeError::EmptyProject);
     }
 
-    let mut tool_set: BTreeSet<String> = BTreeSet::new();
+    let mut shell_tools: BTreeSet<String> = BTreeSet::new();
+    let mut devenv_tools: BTreeSet<String> = BTreeSet::new();
+    let mut package_refs: BTreeSet<String> = BTreeSet::new();
     let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
-    let mut input_set: BTreeSet<String> = BTreeSet::new();
+    let mut declared_set: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Fast-path reuse of strict `flake_migrate::migrate_flake_nix` on any matching source.
+    // 1. Strict `flake_migrate::migrate_flake_nix` (devShell-scoped token parser) on any source.
     for &(_, src) in &combined_sources {
         if let Ok(strict_witness) = crate::flake_migrate::migrate_flake_nix(src, "migrated/flake") {
             for tool in strict_witness.tools() {
-                insert_bounded(&mut tool_set, tool.source_attr.as_str(), MAX_TOOLS);
+                insert_tool(&mut shell_tools, tool.source_attr.as_str());
             }
             for pkg in strict_witness.pkgconfig_deps() {
-                insert_bounded(&mut tool_set, pkg.source_attr.as_str(), MAX_TOOLS);
+                insert_tool(&mut shell_tools, pkg.source_attr.as_str());
             }
             for (k, v) in strict_witness.env_vars() {
                 if env_vars.len() < MAX_ENV_VARS {
@@ -207,68 +357,90 @@ pub fn analyze_static_flake_project(
         }
     }
 
-    // 2. General multi-file static extraction across flake.nix, nix/devShell.nix, shell.nix,
-    //    devenv.nix.
-    let mut has_devenv = false;
-    let mut has_devshell = false;
+    // 2. Locate real devShell bodies across flake.nix, nix/devShell.nix, shell.nix, devenv.nix.
+    let cleaned: Vec<(&str, String)> =
+        combined_sources.iter().map(|&(label, src)| (label, strip_line_comments(src))).collect();
+    let mut regions: Vec<DevShellRegion<'_>> = Vec::new();
     let mut has_packages = false;
-
-    for &(label, src) in &combined_sources {
-        if label.ends_with("devenv.nix") || src.contains("devenv.shells") {
-            has_devenv = true;
+    for (label, text) in &cleaned {
+        if label.ends_with("devenv.nix") {
+            push_region(&mut regions, true, text);
+        } else if label.ends_with("shell.nix") || label.ends_with("Shell.nix") {
+            push_region(&mut regions, false, text);
         }
-        if src.contains("devShells")
-            || src.contains("devShell")
-            || src.contains("mkShell")
-            || src.contains("craneLib.devShell")
-            || label.ends_with("shell.nix")
-            || label.ends_with("devShell.nix")
-        {
-            has_devshell = true;
+        for region in find_devshell_regions(text) {
+            push_region(&mut regions, region.is_devenv, region.body);
         }
-        if src.contains("packages") || src.contains("mkDerivation") || src.contains("buildRustPackage") {
+        if declares_packages(text) {
             has_packages = true;
         }
-
-        extract_tools_from_nix(src, &mut tool_set);
-        extract_devenv_languages(src, &mut tool_set);
+        extract_pkgs_refs(text, &mut package_refs);
+        extract_declared_inputs(text, &mut declared_set);
+    }
+    for &(_, src) in &combined_sources {
         extract_env_from_nix(src, &mut env_vars);
-        extract_flake_input_names(src, &mut input_set);
     }
 
-    if let Some(lock_json) = flake_lock_json
-        && lock_json.len() <= MAX_FLAKE_FILE_BYTES
-        && !lock_json.as_bytes().contains(&0)
-    {
-        extract_lock_nodes(lock_json, &mut input_set);
+    for region in &regions {
+        let target = if region.is_devenv {
+            &mut devenv_tools
+        } else {
+            &mut shell_tools
+        };
+        extract_region_tools(region.body, target);
+        extract_devenv_languages(region.body, target);
     }
 
-    let kind = if has_devenv && !has_devshell {
-        StaticFlakeKind::Devenv
-    } else if has_devshell {
+    let locked_inputs = flake_lock_json
+        .filter(|lock| lock.len() <= MAX_FLAKE_FILE_BYTES && !lock.as_bytes().contains(&0))
+        .map(parse_lock_provenance)
+        .unwrap_or_default();
+
+    // 3. Toolchain overlays only count when declared AND referenced inside a devShell body.
+    for &(input_key, needles, implied) in TOOLCHAIN_INPUTS {
+        if !is_input_declared(input_key, &declared_set, &locked_inputs) {
+            continue;
+        }
+        let referenced = regions.iter().any(|r| needles.iter().any(|needle| contains_word(r.body, needle)));
+        if referenced {
+            for &tool in implied {
+                insert_tool(&mut shell_tools, tool);
+            }
+        }
+    }
+
+    let kind = if !shell_tools.is_empty() {
         StaticFlakeKind::DevShell
+    } else if !devenv_tools.is_empty() {
+        StaticFlakeKind::Devenv
     } else if has_packages {
         StaticFlakeKind::PackageFlake
     } else {
         StaticFlakeKind::LibraryModule
     };
 
-    if env_vars.len() < MAX_ENV_VARS {
-        env_vars.insert("MANTLE_FLAKE_KIND".to_string(), kind.as_str().to_string());
+    let tools: Vec<String> = if kind.is_environment() {
+        shell_tools.into_iter().chain(devenv_tools).collect::<BTreeSet<_>>().into_iter().collect()
+    } else {
+        package_refs.into_iter().collect()
+    };
+
+    insert_env(&mut env_vars, "MANTLE_FLAKE_KIND", kind.as_str().to_string());
+    insert_env(&mut env_vars, "MANTLE_MIGRATED_STATIC", "1".to_string());
+    let mut input_names: BTreeSet<String> = declared_set.clone();
+    for locked in locked_inputs.iter().filter(|l| l.direct) {
+        input_names.insert(locked.name.clone());
     }
-    if env_vars.len() < MAX_ENV_VARS {
-        env_vars.insert("MANTLE_MIGRATED_STATIC".to_string(), "1".to_string());
+    if !input_names.is_empty() {
+        let joined = input_names.into_iter().collect::<Vec<_>>().join(",");
+        insert_env(&mut env_vars, "MANTLE_FLAKE_INPUTS", joined.chars().take(512).collect());
     }
-    let locked_inputs: Vec<String> = input_set.into_iter().collect();
-    if !locked_inputs.is_empty() && env_vars.len() < MAX_ENV_VARS {
-        let joined = locked_inputs.join(",");
-        let truncated: String = joined.chars().take(512).collect();
-        env_vars.insert("MANTLE_FLAKE_INPUTS".to_string(), truncated);
+    if let Some(provenance) = render_lock_provenance(&locked_inputs) {
+        insert_env(&mut env_vars, "MANTLE_FLAKE_LOCK_PROVENANCE", provenance);
     }
 
-    let tools: Vec<String> = tool_set.into_iter().collect();
     let hook = Some(format!(
-        "# static zero-Nix migration (kind={}, tools={}, inputs={})",
+        "# static zero-Nix migration (kind={}, tools={}, locked_inputs={})",
         kind.as_str(),
         tools.len(),
         locked_inputs.len()
@@ -278,11 +450,24 @@ pub fn analyze_static_flake_project(
         kind,
         selector: trimmed_sel.to_string(),
         tools,
+        declared_inputs: declared_set.into_iter().collect(),
         locked_inputs,
         env_vars,
         hook,
         _seal: (),
     })
+}
+
+fn insert_env(env_vars: &mut BTreeMap<String, String>, key: &str, value: String) {
+    if env_vars.len() < MAX_ENV_VARS || env_vars.contains_key(key) {
+        env_vars.insert(key.to_string(), value);
+    }
+}
+
+fn push_region<'a>(regions: &mut Vec<DevShellRegion<'a>>, is_devenv: bool, body: &'a str) {
+    if regions.len() < MAX_DEVSHELL_REGIONS {
+        regions.push(DevShellRegion { is_devenv, body });
+    }
 }
 
 fn validate_nix_bytes(src: &str) -> Result<(), StaticFlakeError> {
@@ -298,10 +483,14 @@ fn validate_nix_bytes(src: &str) -> Result<(), StaticFlakeError> {
     Ok(())
 }
 
-fn insert_bounded(set: &mut BTreeSet<String>, value: &str, max: usize) {
-    if set.len() < max && is_safe_pkg_ident(value) {
+fn insert_tool(set: &mut BTreeSet<String>, value: &str) {
+    if set.len() < MAX_TOOLS && is_real_pkg_ident(value) {
         set.insert(value.to_string());
     }
+}
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
 fn is_safe_pkg_ident(s: &str) -> bool {
@@ -312,7 +501,7 @@ fn is_safe_pkg_ident(s: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
-    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !s.bytes().all(is_ident_byte) {
         return false;
     }
     !matches!(
@@ -320,12 +509,16 @@ fn is_safe_pkg_ident(s: &str) -> bool {
         "let"
             | "in"
             | "with"
+            | "rec"
+            | "or"
+            | "assert"
             | "pkgs"
-            | "lib"
             | "self"
+            | "super"
             | "inputs"
             | "system"
             | "config"
+            | "options"
             | "true"
             | "false"
             | "null"
@@ -337,10 +530,6 @@ fn is_safe_pkg_ident(s: &str) -> bool {
             | "builtins"
             | "final"
             | "prev"
-            | "stdenv"
-            | "callPackage"
-            | "mkShell"
-            | "mkShellNoCC"
             | "optionals"
             | "optional"
             | "packages"
@@ -358,6 +547,108 @@ fn is_safe_pkg_ident(s: &str) -> bool {
     )
 }
 
+/// Nix helper / library / package-set identifiers that are never runnable tools.
+fn is_nix_helper_ident(s: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "lib",
+        "darwin",
+        "xorg",
+        "gnome",
+        "qt5",
+        "qt6",
+        "nixos",
+        "testers",
+        "writers",
+        "formats",
+        "path",
+        "hostPlatform",
+        "targetPlatform",
+        "buildPlatform",
+        "symlinkJoin",
+        "linkFarm",
+        "nixosTest",
+        "dockerTools",
+        "substitute",
+        "substituteAll",
+        "replaceVars",
+        "nix-gitignore",
+        "gitignoreSource",
+        "newScope",
+        "recurseIntoAttrs",
+        "emptyDirectory",
+        "emptyFile",
+        "importCargoLock",
+        "craneLib",
+        "rust-bin",
+        "fenix",
+        "zigpkgs",
+        "callPackage",
+        "callPackages",
+        "fetchurl",
+        "fetchgit",
+        "fetchzip",
+        "fetchpatch",
+        "fetchpatch2",
+        "fetchsvn",
+        "fetchhg",
+        "fetchcvs",
+        "fetchdarcs",
+        "fetchtorrent",
+        "fetchipfs",
+        "fetchs3",
+        "fetchdocker",
+        "haskell",
+        "nodePackages",
+        "nodePackages_latest",
+        "vimPlugins",
+        "vimUtils",
+        "srcOnly",
+        "cleanSource",
+        "cleanSourceWith",
+        "overrideCC",
+        "wrapCC",
+        "wrapBintoolsWith",
+        "requireFile",
+        "autoPatchelfHook",
+        "copyDesktopItems",
+        "makeDesktopItem",
+        "installShellFiles",
+        "nix-update-script",
+        "unstableGitUpdater",
+    ];
+    if EXACT.contains(&s) {
+        return true;
+    }
+    const UPPER_PREFIXES: &[&str] = &[
+        "write", "fetch", "build", "make", "mk", "run", "with", "import", "wrap", "link",
+    ];
+    let bytes = s.as_bytes();
+    for prefix in UPPER_PREFIXES {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        {
+            return true;
+        }
+    }
+    if s.starts_with("stdenv") || s.starts_with("callPackage") || s.starts_with("runCommand") {
+        return true;
+    }
+    if s.starts_with("pkgs") && bytes.get(4).is_some_and(u8::is_ascii_uppercase) {
+        return true;
+    }
+    s.ends_with("Packages")
+        || s.ends_with("Plugins")
+        || s.ends_with("Platform")
+        || s.ends_with("Stdenv")
+        || s.ends_with("Tools")
+        || s.ends_with("Hook")
+        || s.contains("Packages_")
+}
+
+fn is_real_pkg_ident(s: &str) -> bool {
+    is_safe_pkg_ident(s) && !is_nix_helper_ident(s)
+}
+
 fn strip_line_comment(line: &str) -> &str {
     let mut in_quote = false;
     for (idx, b) in line.bytes().enumerate() {
@@ -370,41 +661,215 @@ fn strip_line_comment(line: &str) -> &str {
     line
 }
 
-fn extract_tools_from_nix(src: &str, out: &mut BTreeSet<String>) {
+fn strip_line_comments(src: &str) -> String {
     let mut cleaned = String::with_capacity(src.len());
     for line in src.lines() {
         cleaned.push_str(strip_line_comment(line));
         cleaned.push('\n');
     }
+    cleaned
+}
 
-    // Pattern A: explicit `pkgs.<ident>` references anywhere in the file.
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    while i + 5 < bytes.len() {
-        if &bytes[i..i + 5] == b"pkgs." && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
-            let start = i + 5;
-            let mut end = start;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_')
-            {
-                end += 1;
+/// True when `needle` occurs in `haystack` delimited by non-identifier bytes.
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack.get(from..).and_then(|tail| tail.find(needle)) {
+        let at = from + rel;
+        let end = at + needle.len();
+        let left_ok = at == 0 || !is_ident_byte(bytes[at - 1]);
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+/// Index of the `}` matching the `{` at `open`, bounded by [`MAX_REGION_BYTES`].
+fn match_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let limit = open.saturating_add(MAX_REGION_BYTES).min(bytes.len());
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().take(limit).skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
             }
-            if end > start {
-                insert_bounded(out, &cleaned[start..end], MAX_TOOLS);
-            }
-            i = end;
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+/// The anchor text (from `anchor_start`) plus the `{ ... }` attrset body following byte `start`,
+/// extended over `{ args }: { ... }` lambdas and `.override { ... } { ... }` chains.
+fn brace_region_after(text: &str, anchor_start: usize, start: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let limit = start.saturating_add(MAX_ANCHOR_GAP_BYTES).min(bytes.len());
+    let mut idx = start;
+    let open = loop {
+        if idx >= limit {
+            return None;
+        }
+        match bytes[idx] {
+            b'{' => break idx,
+            b';' | b'}' | b']' => return None,
+            _ => idx += 1,
+        }
+    };
+    let mut close = match_brace(bytes, open)?;
+    for _ in 0..MAX_REGION_CONTINUATIONS {
+        let mut next = skip_ws(bytes, close + 1);
+        if next < bytes.len() && bytes[next] == b':' {
+            next = skip_ws(bytes, next + 1);
+        }
+        if next < bytes.len() && bytes[next] == b'{' && next - open < MAX_REGION_BYTES {
+            close = match_brace(bytes, next)?;
+        } else {
+            break;
+        }
+    }
+    text.get(anchor_start.min(open)..=close)
+}
+
+/// Locate devShell bodies: `mkShell*` / `devenv.lib.mkShell` / `<x>Lib.devShell` / `devenv.shells`.
+fn find_devshell_regions(text: &str) -> Vec<DevShellRegion<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+
+    let mut from = 0;
+    while let Some(rel) = text.get(from..).and_then(|tail| tail.find("mkShell")) {
+        let at = from + rel;
+        let mut end = at + "mkShell".len();
+        from = end;
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
             continue;
         }
-        i += 1;
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        let is_devenv = text[..at].ends_with("devenv.lib.");
+        if let Some(body) = brace_region_after(text, at, end) {
+            out.push(DevShellRegion { is_devenv, body });
+        }
+        if out.len() >= MAX_DEVSHELL_REGIONS {
+            return out;
+        }
     }
 
-    // Pattern B: `packages = with pkgs; [ ... ]` / `buildInputs = [ ... ]` / `nativeBuildInputs = [ ...
-    // ]`.
-    for anchor in ["packages", "buildInputs", "nativeBuildInputs", "checkInputs"] {
+    for (anchor, is_devenv) in [("Lib.devShell", false), ("devenv.shells", true)] {
+        let mut from = 0;
+        while let Some(rel) = text.get(from..).and_then(|tail| tail.find(anchor)) {
+            let at = from + rel;
+            let end = at + anchor.len();
+            from = end;
+            if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                continue;
+            }
+            let mut receiver_start = at;
+            while receiver_start > 0 && is_ident_byte(bytes[receiver_start - 1]) {
+                receiver_start -= 1;
+            }
+            if let Some(body) = brace_region_after(text, receiver_start, end) {
+                out.push(DevShellRegion { is_devenv, body });
+            }
+            if out.len() >= MAX_DEVSHELL_REGIONS {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn declares_packages(text: &str) -> bool {
+    const BUILDERS: &[&str] = &[
+        "mkDerivation",
+        "buildRustPackage",
+        "buildGoModule",
+        "buildNpmPackage",
+        "buildPythonPackage",
+        "buildPythonApplication",
+        "buildPackage",
+        "callPackage",
+        "apps.",
+    ];
+    text.contains("packages.")
+        || text.contains("packages =")
+        || text.contains("packages=")
+        || BUILDERS.iter().any(|needle| text.contains(needle))
+}
+
+/// `pkgs.<attr>` references (word-bounded `pkgs`, rejecting deeper attrset selections).
+fn extract_pkgs_refs(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text.get(from..).and_then(|tail| tail.find("pkgs.")) {
+        let at = from + rel;
+        let start = at + "pkgs.".len();
+        let mut end = start;
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        from = end.max(start);
+        let bounded = at == 0 || !(is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'\'');
+        if !bounded || end == start {
+            continue;
+        }
+        let selects_deeper = if end < bytes.len() && bytes[end] == b'.' {
+            let seg_start = end + 1;
+            let mut seg_end = seg_start;
+            while seg_end < bytes.len() && is_ident_byte(bytes[seg_end]) {
+                seg_end += 1;
+            }
+            !PACKAGE_SELECTOR_SUFFIXES.contains(&&text[seg_start..seg_end])
+        } else {
+            false
+        };
+        if !selects_deeper {
+            insert_tool(out, &text[start..end]);
+        }
+    }
+}
+
+/// Tools inside one devShell body: `pkgs.<attr>` refs plus top-level elements of
+/// `packages` / `buildInputs` / `nativeBuildInputs` / `checkInputs` lists.
+fn extract_region_tools(region: &str, out: &mut BTreeSet<String>) {
+    extract_pkgs_refs(region, out);
+    let bytes = region.as_bytes();
+    for anchor in [
+        "packages",
+        "buildInputs",
+        "nativeBuildInputs",
+        "checkInputs",
+        "propagatedBuildInputs",
+    ] {
         let mut search_from = 0;
-        while let Some(rel_pos) = cleaned[search_from..].find(anchor) {
-            let pos = search_from + rel_pos + anchor.len();
+        while let Some(rel_pos) = region.get(search_from..).and_then(|tail| tail.find(anchor)) {
+            let at = search_from + rel_pos;
+            let pos = at + anchor.len();
             search_from = pos;
-            let tail = &cleaned[pos..];
+            if at > 0 && (is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'.') {
+                continue;
+            }
+            if pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                continue;
+            }
+            let tail = &region[pos..];
             let Some(eq_pos) = tail.find('=') else {
                 break;
             };
@@ -415,63 +880,120 @@ fn extract_tools_from_nix(src: &str, out: &mut BTreeSet<String>) {
             let Some(open_pos) = after_eq.find('[') else {
                 continue;
             };
-            if open_pos > 48 || after_eq[..open_pos].contains(';') && !after_eq[..open_pos].contains("with") {
+            let prefix = &after_eq[..open_pos];
+            if open_pos > 48 || !is_list_binding_prefix(prefix) {
                 continue;
             }
             let list_body = &after_eq[open_pos + 1..];
-            let mut depth = 1usize;
-            let mut close_idx = None;
-            for (k, ch) in list_body.char_indices() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close_idx = Some(k);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end_idx) = close_idx else {
+            extract_list_tools(list_body, out);
+        }
+    }
+}
+
+/// Text between `<anchor> =` and `[` that still denotes a direct list binding: nothing, `(`,
+/// `<expr> ++`, or `with <scope>;` (e.g. `packages = with pkgs; [`). Rejects shell text such as
+/// `local packages=() excludes=() ... [[`.
+fn is_list_binding_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim().trim_start_matches('(').trim();
+    if trimmed.is_empty() || (trimmed.ends_with("++") && !trimmed.contains(';')) {
+        return true;
+    }
+    let Some(scopes) = trimmed.strip_suffix(';') else {
+        return false;
+    };
+    scopes.split(';').all(|clause| {
+        clause.trim().strip_prefix("with ").is_some_and(|scope| {
+            let scope = scope.trim();
+            !scope.is_empty() && scope.bytes().all(|b| is_ident_byte(b) || b == b'.' || b == b'\'')
+        })
+    })
+}
+
+/// Top-level identifiers of a Nix list body (up to its closing `]`), skipping strings and
+/// parenthesised / nested expressions.
+fn extract_list_tools(list_body: &str, out: &mut BTreeSet<String>) {
+    let bytes = list_body.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_string = false;
+    let mut tok_start: Option<usize> = None;
+    let mut idx = 0;
+    while idx <= bytes.len() {
+        let b = bytes.get(idx).copied().unwrap_or(b' ');
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
                 continue;
-            };
-            for tok in
-                list_body[..end_idx].split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
-            {
-                let candidate = tok.strip_prefix("pkgs.").unwrap_or(tok);
-                if !candidate.contains('.') {
-                    insert_bounded(out, candidate, MAX_TOOLS);
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        let is_tok = is_ident_byte(b) || b == b'.' || b == b'\'';
+        if is_tok && idx < bytes.len() {
+            if tok_start.is_none() {
+                tok_start = Some(idx);
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(start) = tok_start.take()
+            && paren == 0
+            && bracket == 0
+            && brace == 0
+        {
+            accept_list_token(&list_body[start..idx], out);
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    return;
                 }
+                bracket -= 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+fn accept_list_token(token: &str, out: &mut BTreeSet<String>) {
+    // `.attr` continues a dynamic selection such as `pkgsFor.${system}.clang-tools`; a bare
+    // output selector (`${drv}.dev`) is not a package.
+    let token = match token.strip_prefix('.') {
+        Some("dev" | "out" | "bin" | "lib" | "man" | "doc" | "info" | "static") => return,
+        Some(rest) => rest,
+        None => token,
+    };
+    let candidate = token.strip_prefix("pkgs.").unwrap_or(token);
+    match candidate.split_once('.') {
+        None => insert_tool(out, candidate),
+        Some((head, tail)) if PACKAGE_SELECTOR_SUFFIXES.contains(&tail) => insert_tool(out, head),
+        Some(_) => {}
+    }
+}
+
+fn extract_devenv_languages(src: &str, out: &mut BTreeSet<String>) {
+    for &(needle, tools) in DEVENV_LANGUAGE_TOOLS {
+        if src.contains(needle) {
+            for &t in tools {
+                insert_tool(out, t);
             }
         }
     }
 }
 
-fn extract_devenv_languages(src: &str, out: &mut BTreeSet<String>) {
-    let mappings: &[(&str, &[&str])] = &[
-        ("languages.rust.enable", &["rustc", "cargo"]),
-        ("languages.zig.enable", &["zig"]),
-        ("languages.python.enable", &["python3"]),
-        ("languages.go.enable", &["go"]),
-        ("languages.javascript.enable", &["nodejs"]),
-        ("languages.typescript.enable", &["nodejs"]),
-        ("languages.c.enable", &["gcc"]),
-        ("languages.cplusplus.enable", &["gcc", "clang"]),
-        ("languages.nix.enable", &["nickel"]),
-        ("rust-overlay", &["rustc", "cargo"]),
-        ("fenix", &["rustc", "cargo"]),
-        ("crane", &["rustc", "cargo"]),
-        ("zig-overlay", &["zig"]),
-    ];
-    for &(needle, tools) in mappings {
-        if src.contains(needle) {
-            for &t in tools {
-                insert_bounded(out, t, MAX_TOOLS);
-            }
-        }
-    }
+fn is_input_declared(key: &str, declared: &BTreeSet<String>, locked: &[LockedInput]) -> bool {
+    declared.contains(key) || locked.iter().any(|l| l.direct && (l.name == key || l.repo.as_deref() == Some(key)))
 }
 
 fn extract_env_from_nix(src: &str, env_vars: &mut BTreeMap<String, String>) {
@@ -499,36 +1021,185 @@ fn is_safe_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn extract_flake_input_names(src: &str, inputs: &mut BTreeSet<String>) {
-    for raw_line in src.lines() {
-        let line = strip_line_comment(raw_line).trim();
-        if let Some(rest) = line.strip_prefix("inputs.") {
-            let name: String =
-                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-            if !name.is_empty() && inputs.len() < MAX_LOCKED_INPUTS {
-                inputs.insert(name);
-            }
-        }
+fn insert_input_name(inputs: &mut BTreeSet<String>, name: &str) {
+    if !name.is_empty() && name.len() <= 64 && inputs.len() < MAX_LOCKED_INPUTS && name != "self" {
+        inputs.insert(name.to_string());
     }
 }
 
-fn extract_lock_nodes(lock_json: &str, inputs: &mut BTreeSet<String>) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(lock_json) else {
-        return;
-    };
-    let Some(nodes) = val.get("nodes").and_then(serde_json::Value::as_object) else {
-        return;
-    };
-    for key in nodes.keys() {
-        if key != "root" && !key.is_empty() && key.len() <= 64 && inputs.len() < MAX_LOCKED_INPUTS {
-            inputs.insert(key.clone());
+/// Input names from `inputs.<name>...` lines and `inputs = { <name> = ...; <name>.url = ...; }`.
+fn extract_declared_inputs(text: &str, inputs: &mut BTreeSet<String>) {
+    for raw_line in text.lines() {
+        if let Some(rest) = raw_line.trim().strip_prefix("inputs.") {
+            let name: String =
+                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            insert_input_name(inputs, &name);
         }
     }
+
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text.get(from..).and_then(|tail| tail.find("inputs")) {
+        let at = from + rel;
+        let after = at + "inputs".len();
+        from = after;
+        if at > 0 && (is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'.') {
+            continue;
+        }
+        let eq = skip_ws(bytes, after);
+        if eq >= bytes.len() || bytes[eq] != b'=' {
+            continue;
+        }
+        let open = skip_ws(bytes, eq + 1);
+        if open >= bytes.len() || bytes[open] != b'{' {
+            continue;
+        }
+        let Some(close) = match_brace(bytes, open) else {
+            continue;
+        };
+        collect_top_level_attr_names(&text[open + 1..close], inputs);
+        from = close;
+    }
+}
+
+fn collect_top_level_attr_names(body: &str, out: &mut BTreeSet<String>) {
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut at_statement_start = true;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if depth == 0 && at_statement_start && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = idx;
+            while idx < bytes.len() && is_ident_byte(bytes[idx]) {
+                idx += 1;
+            }
+            let name = &body[start..idx];
+            let next = skip_ws(bytes, idx);
+            if next < bytes.len() && (bytes[next] == b'.' || bytes[next] == b'=') {
+                insert_input_name(out, name);
+            }
+            at_statement_start = false;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => at_statement_start = true,
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+fn bounded_lock_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    let value = obj.get(key)?.as_str()?;
+    if value.is_empty() || value.len() > MAX_LOCK_FIELD_BYTES || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Per-node provenance from `flake.lock` `nodes.<name>.locked`.
+fn parse_lock_provenance(lock_json: &str) -> Vec<LockedInput> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(lock_json) else {
+        return Vec::new();
+    };
+    let Some(nodes) = val.get("nodes").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let root_key = val.get("root").and_then(serde_json::Value::as_str).unwrap_or("root");
+    let direct_nodes: BTreeSet<&str> = nodes
+        .get(root_key)
+        .and_then(|root| root.get("inputs"))
+        .and_then(serde_json::Value::as_object)
+        .map(|inputs| inputs.values().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for (key, node) in nodes {
+        if key == root_key || key.is_empty() || key.len() > 64 || key.chars().any(char::is_control) {
+            continue;
+        }
+        let Some(locked) = node.get("locked").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        if out.len() >= MAX_LOCKED_INPUTS {
+            break;
+        }
+        out.push(LockedInput {
+            name: key.clone(),
+            direct: direct_nodes.contains(key.as_str()),
+            source_type: bounded_lock_str(locked, "type"),
+            owner: bounded_lock_str(locked, "owner"),
+            repo: bounded_lock_str(locked, "repo"),
+            url: bounded_lock_str(locked, "url"),
+            rev: bounded_lock_str(locked, "rev"),
+            nar_hash: bounded_lock_str(locked, "narHash"),
+            last_modified: locked.get("lastModified").and_then(serde_json::Value::as_u64),
+        });
+    }
+    out
+}
+
+/// `name:rev:narHash` entries (direct inputs first), comma-joined and bounded.
+fn render_lock_provenance(locked: &[LockedInput]) -> Option<String> {
+    let mut rendered = String::new();
+    let ordered = locked.iter().filter(|l| l.direct).chain(locked.iter().filter(|l| !l.direct));
+    for input in ordered {
+        let entry = format!(
+            "{}:{}:{}",
+            input.name,
+            input.rev.as_deref().unwrap_or("-"),
+            input.nar_hash.as_deref().unwrap_or("-")
+        );
+        let extra = entry.len() + usize::from(!rendered.is_empty());
+        if rendered.len() + extra > MAX_PROVENANCE_ENV_BYTES {
+            break;
+        }
+        if !rendered.is_empty() {
+            rendered.push(',');
+        }
+        rendered.push_str(&entry);
+    }
+    if rendered.is_empty() { None } else { Some(rendered) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FLAKE_UTILS_LOCK: &str = r#"{
+      "nodes": {
+        "root": { "inputs": { "systems": "systems" } },
+        "systems": {
+          "locked": {
+            "lastModified": 1681028828,
+            "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+            "owner": "nix-systems",
+            "repo": "default",
+            "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+            "type": "github"
+          },
+          "original": { "owner": "nix-systems", "repo": "default", "type": "github" }
+        }
+      },
+      "root": "root",
+      "version": 7
+    }"#;
 
     #[test]
     fn analyzes_library_flake_like_flake_utils_without_devshell() {
@@ -539,11 +1210,37 @@ mod tests {
           outputs = { self, systems }: { lib = import ./lib.nix { defaultSystems = import systems; }; };
         }
         "#;
-        let lock = r#"{"nodes":{"root":{"inputs":{"systems":"systems"}},"systems":{}}}"#;
-        let witness = analyze_static_flake_project(Some(flake), &[], Some(lock), "default").unwrap();
+        let witness = analyze_static_flake_project(Some(flake), &[], Some(FLAKE_UTILS_LOCK), "default").unwrap();
         assert_eq!(witness.kind(), StaticFlakeKind::LibraryModule);
-        assert_eq!(witness.locked_inputs(), &["systems"]);
+        assert_eq!(witness.locked_inputs().len(), 1);
+        assert_eq!(witness.locked_inputs()[0].name(), "systems");
+        assert_eq!(witness.declared_inputs(), &["systems"]);
         assert_eq!(witness.env_vars().get("MANTLE_FLAKE_KIND").map(String::as_str), Some("library_module"));
+    }
+
+    #[test]
+    fn lock_provenance_keeps_rev_nar_hash_and_forge_coordinates() {
+        let witness = analyze_static_flake_project(
+            Some("{ inputs.systems.url = \"github:nix-systems/default\"; outputs = _: {}; }"),
+            &[],
+            Some(FLAKE_UTILS_LOCK),
+            "default",
+        )
+        .unwrap();
+        let node = &witness.locked_inputs()[0];
+        assert!(node.direct());
+        assert_eq!(node.source_type(), Some("github"));
+        assert_eq!(node.owner(), Some("nix-systems"));
+        assert_eq!(node.repo(), Some("default"));
+        assert_eq!(node.rev(), Some("da67096a3b9bf56a91d16901293e51ba5b49a27e"));
+        assert_eq!(node.nar_hash(), Some("sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768="));
+        assert_eq!(node.last_modified(), Some(1_681_028_828));
+        assert_eq!(
+            witness.env_vars().get("MANTLE_FLAKE_LOCK_PROVENANCE").map(String::as_str),
+            Some(
+                "systems:da67096a3b9bf56a91d16901293e51ba5b49a27e:sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768="
+            )
+        );
     }
 
     #[test]
@@ -570,6 +1267,183 @@ mod tests {
         assert!(witness.tools().iter().any(|t| t == "zig"));
         assert!(witness.tools().iter().any(|t| t == "gtk4"));
         assert_eq!(witness.env_vars().get("GHOSTTY_LOG").map(String::as_str), Some("info"));
+    }
+
+    #[test]
+    fn denylists_nix_helpers_and_library_identifiers() {
+        let flake = r#"
+        {
+          inputs.nixpkgs.url = "github:NixOS/nixpkgs";
+          outputs = { self, nixpkgs }: let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {
+            devShells.x86_64-linux.default = pkgs.mkShell {
+              packages = with pkgs; [
+                ripgrep
+                jq
+                (writeShellScriptBin "hello" "echo hi")
+                rustPlatform.rustcSrc
+                python3Packages.pip
+                "not-a-package"
+              ] ++ lib.optionals stdenv.isDarwin [ darwin.apple_sdk.frameworks.Security ];
+              buildInputs = [ pkgs.fetchurl pkgs.symlinkJoin pkgs.makeWrapper pkgs.openssl.dev pkgs.git ];
+              nativeBuildInputs = [ pkgs.callPackage pkgs.runCommandLocal pkgs.dockerTools pkgs.haskellPackages ];
+              shellHook = "${pkgs.writeText "x" "y"} ${pkgs.lib.getExe pkgs.hello}";
+            };
+          };
+        }
+        "#;
+        let witness = analyze_static_flake_project(Some(flake), &[], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(witness.tools(), &["git", "hello", "jq", "ripgrep"]);
+        for helper in [
+            "writeShellScriptBin",
+            "writeText",
+            "fetchurl",
+            "rustPlatform",
+            "buildRustPackage",
+            "mkDerivation",
+            "stdenvNoCC",
+            "symlinkJoin",
+            "makeWrapper",
+            "runCommand",
+            "runCommandLocal",
+            "callPackage",
+            "linkFarm",
+            "nixosTest",
+            "dockerTools",
+            "lib",
+            "darwin",
+            "buildPackages",
+            "haskellPackages",
+            "python3Packages",
+            "nodePackages",
+            "mkShellNoCC",
+            "fetchFromGitHub",
+            "fetchgit",
+            "fetchzip",
+            "writeShellApplication",
+            "writeScriptBin",
+            "pkgsStatic",
+            "llvmPackages_18",
+        ] {
+            assert!(!is_real_pkg_ident(helper), "{helper} must be denylisted");
+        }
+        for real in [
+            "ripgrep",
+            "libiconv",
+            "pkg-config",
+            "python3",
+            "nodejs_20",
+            "fetchmail",
+            "mkcert",
+        ] {
+            assert!(is_real_pkg_ident(real), "{real} must survive");
+        }
+    }
+
+    #[test]
+    fn devshell_without_real_tools_classifies_as_package_flake() {
+        let flake = r#"
+        {
+          description = "uses crane and fenix and rust-overlay words only in prose";
+          inputs.nixpkgs.url = "github:NixOS/nixpkgs";
+          outputs = { self, nixpkgs }: let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {
+            packages.x86_64-linux.default = pkgs.writeShellScriptBin "hello" "echo hi";
+            devShells.x86_64-linux.default = pkgs.mkShell {
+              inputsFrom = [ self.packages.x86_64-linux.default ];
+            };
+          };
+        }
+        "#;
+        let witness = analyze_static_flake_project(Some(flake), &[], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::PackageFlake);
+        assert!(!witness.tools().iter().any(|t| t == "rustc" || t == "cargo"));
+        assert!(!witness.tools().iter().any(|t| t == "writeShellScriptBin"));
+    }
+
+    #[test]
+    fn devenv_nix_language_does_not_imply_nickel() {
+        let devenv = r#"
+        { pkgs, ... }: {
+          languages.nix.enable = true;
+          packages = [ pkgs.git ];
+        }
+        "#;
+        let witness = analyze_static_flake_project(None, &[("devenv.nix", devenv)], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::Devenv);
+        assert_eq!(witness.tools(), &["git"]);
+    }
+
+    #[test]
+    fn devenv_without_packages_is_not_an_environment() {
+        let devenv = "{ pkgs, ... }: { languages.nix.enable = true; }";
+        let witness = analyze_static_flake_project(None, &[("devenv.nix", devenv)], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::LibraryModule);
+        assert!(witness.tools().is_empty());
+    }
+
+    #[test]
+    fn crane_toolchain_requires_declared_input_and_devshell_reference() {
+        let declared_and_used = r#"
+        {
+          inputs = {
+            nixpkgs.url = "github:NixOS/nixpkgs";
+            crane.url = "github:ipetkov/crane";
+          };
+          outputs = { self, nixpkgs, crane }: let craneLib = crane.mkLib pkgs; in {
+            devShells.x86_64-linux.default = craneLib.devShell { };
+          };
+        }
+        "#;
+        let witness = analyze_static_flake_project(Some(declared_and_used), &[], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(witness.tools(), &["cargo", "rustc"]);
+        assert_eq!(witness.declared_inputs(), &["crane", "nixpkgs"]);
+
+        let mentioned_only = r#"
+        {
+          description = "crane craneLib fenix rust-overlay";
+          inputs.nixpkgs.url = "github:NixOS/nixpkgs";
+          outputs = { self, nixpkgs }: { lib = { }; };
+        }
+        "#;
+        let witness = analyze_static_flake_project(Some(mentioned_only), &[], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::LibraryModule);
+        assert!(witness.tools().is_empty());
+    }
+
+    #[test]
+    fn concatenated_lists_and_dynamic_system_selectors_yield_tools() {
+        let flake = r#"
+        {
+          outputs = { self, nixpkgs }: {
+            devShells = eachSystem (system: {
+              default = pkgsFor.${system}.mkShell.override { inherit stdenv; } {
+                packages = [ pkgsFor.${system}.clang-tools pkgsFor.${system}.hyprland.dev ];
+              };
+            });
+          };
+        }
+        "#;
+        let shell = "{ mkShell, yazi, cspell }:\nmkShell { packages = yazi.passthru.runtimePaths ++ [ cspell ]; }";
+        let witness = analyze_static_flake_project(Some(flake), &[("nix/shell.nix", shell)], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(witness.tools(), &["clang-tools", "cspell"]);
+    }
+
+    #[test]
+    fn shell_script_text_in_devshell_body_is_not_a_package_list() {
+        let devenv = r#"
+        { pkgs, ... }: {
+          packages = with pkgs; with lib; [ git ];
+          scripts.t.exec = ''
+            local packages=() excludes=() filters=()
+            while [[ $# -gt 0 ]]; do case $1 in -p) shift ;; esac; done
+          '';
+        }
+        "#;
+        let witness = analyze_static_flake_project(None, &[("devenv.nix", devenv)], None, "default").unwrap();
+        assert_eq!(witness.kind(), StaticFlakeKind::Devenv);
+        assert_eq!(witness.tools(), &["git"]);
     }
 
     #[test]
