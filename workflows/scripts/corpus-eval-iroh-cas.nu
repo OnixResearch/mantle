@@ -8,12 +8,25 @@
 #   5. Compute REAL wire_reduction_x = binary_bytes / 16384
 #   6. Probe live production `mantle-cas-http.service` (`iroh-only`) + verify all 6 Iroh 100x linear witness modules
 
+def find-mantle [] {
+    for root in ["/mantle/store", ($env.HOME | path join ".local/share/mantle/user-store")] {
+        if ($root | path exists) {
+            let hits = (glob $"($root)/*-mantle*/bin/mantle")
+            if ($hits | length) > 0 {
+                return ($hits | sort | last)
+            }
+        }
+    }
+    let from_path = (which mantle | get -o 0.path | default "")
+    if not ($from_path | is-empty) {
+        return $from_path
+    }
+    error make { msg: "fail-closed: mantle binary not found in Mantle store or PATH" }
+}
+
 def main [] {
     let _in = ($in | default "")
-    let mantle_bin = (which mantle | get -o 0.path | default "")
-    if ($mantle_bin | is-empty) {
-        error make { msg: "fail-closed: mantle binary not found on PATH" }
-    }
+    let mantle_bin = (find-mantle)
 
     let rg_dir = (^nix build --no-link --print-out-paths nixpkgs#ripgrep | str trim | lines | first)
     let rg_bin = ($rg_dir | path join "bin/rg")

@@ -23,6 +23,22 @@ def find-nickel [] {
     error make { msg: "fail-closed: nickel binary not found on PATH or in {/mantle/store,/nix/store}" }
 }
 
+def find-mantle [] {
+    for root in ["/mantle/store", ($env.HOME | path join ".local/share/mantle/user-store")] {
+        if ($root | path exists) {
+            let hits = (glob $"($root)/*-mantle*/bin/mantle")
+            if ($hits | length) > 0 {
+                return ($hits | sort | last)
+            }
+        }
+    }
+    let from_path = (which mantle | get -o 0.path | default "")
+    if not ($from_path | is-empty) {
+        return $from_path
+    }
+    error make { msg: "fail-closed: mantle binary not found in Mantle store or PATH" }
+}
+
 def main [] {
     let raw_in = ($in | default "" | str trim)
     let preflight = if ($raw_in | is-empty) {
@@ -31,10 +47,7 @@ def main [] {
         try { $raw_in | from json } catch { {} }
     }
     let nickel_bin = ($preflight.nickel_bin? | default (find-nickel))
-    let mantle_bin = (which mantle | get -o 0.path | default "")
-    if ($mantle_bin | is-empty) {
-        error make { msg: "fail-closed: mantle binary not found on PATH" }
-    }
+    let mantle_bin = (find-mantle)
 
     let slices = (^$nickel_bin export "evals/corpus/nixpkgs_slices.ncl" | from json)
     let top50 = $slices.eval_top50_packages

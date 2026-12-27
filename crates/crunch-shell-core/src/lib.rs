@@ -3,6 +3,7 @@ extern crate alloc;
 
 mod error;
 pub mod flake_migrate;
+pub mod flake_static_project;
 mod limits;
 mod plan;
 mod print_env;

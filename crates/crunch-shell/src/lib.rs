@@ -5,6 +5,7 @@ pub use adapter::apply_activation_env;
 pub use adapter::compute_activation;
 pub use adapter::compute_activation_with_options;
 pub use adapter::render_print_env;
+pub use crunch_shell_core::flake_static_project;
 pub use types::ActivationPlan;
 pub use types::EnvIsolationMode;
 pub use types::ExecMode;

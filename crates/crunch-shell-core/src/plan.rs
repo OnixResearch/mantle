@@ -294,16 +294,13 @@ mod tests {
         let host_env = host(&[("PATH", "/usr/bin:/bin")], &["/usr/bin", "/bin"]);
         let with_paths = vec!["/store/A/bin".into(), "/store/B/bin".into()];
         let plan = compute_activation(sidecar, host_env, "/out".to_string(), with_paths).unwrap();
-        assert_eq!(
-            plan.path_entries,
-            vec![
-                "/store/A/bin".to_string(),
-                "/store/B/bin".to_string(),
-                "/store/C/bin".to_string(),
-                "/usr/bin".to_string(),
-                "/bin".to_string(),
-            ]
-        );
+        assert_eq!(plan.path_entries, vec![
+            "/store/A/bin".to_string(),
+            "/store/B/bin".to_string(),
+            "/store/C/bin".to_string(),
+            "/usr/bin".to_string(),
+            "/bin".to_string(),
+        ]);
     }
 
     #[test]
@@ -439,14 +436,11 @@ mod tests {
         assert!(plan.clear_host_env);
         assert_eq!(plan.keep_env, vec!["PATH".to_string()]);
         assert!(!plan.env.contains_key("PATH"));
-        assert_eq!(
-            plan.path_entries,
-            vec![
-                "/store/tool/bin".to_string(),
-                "/usr/bin".to_string(),
-                "/bin".to_string(),
-            ]
-        );
+        assert_eq!(plan.path_entries, vec![
+            "/store/tool/bin".to_string(),
+            "/usr/bin".to_string(),
+            "/bin".to_string(),
+        ]);
     }
 
     #[test]
@@ -468,12 +462,9 @@ mod tests {
             let err =
                 compute_activation_with_options(sidecar, host_env, "/store/myshell".to_string(), Vec::new(), options)
                     .unwrap_err();
-            assert_eq!(
-                err,
-                ShellError::InvalidEnvVarName {
-                    name: invalid.to_string(),
-                }
-            );
+            assert_eq!(err, ShellError::InvalidEnvVarName {
+                name: invalid.to_string(),
+            });
         }
     }
 

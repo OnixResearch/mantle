@@ -1,98 +1,14 @@
 {
   "schema": "mantle.corpus-compatibility-gaps.v1",
   "live_execution": true,
-  "count": 11,
+  "count": 2,
   "by_class": [
-    {
-      "taxonomy_class": "BuildTimeout",
-      "count": 4
-    },
-    {
-      "taxonomy_class": "NetworkFetchRequired",
-      "count": 4
-    },
-    {
-      "taxonomy_class": "UnmappedFlakePartsModule",
-      "count": 1
-    },
     {
       "taxonomy_class": "ParityMismatch",
       "count": 2
     }
   ],
   "gaps": [
-    {
-      "repo": "cachix/devenv",
-      "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
-      "flake_pattern": "devenv",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout",
-      "error": "timeout after 25s in mantle migrate-flake"
-    },
-    {
-      "repo": "numtide/flake-utils",
-      "commit_sha": "cd489559845d81f673a12885576016c65cbe9363",
-      "flake_pattern": "flake-utils",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "NetworkFetchRequired",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/numtide__flake-utils' for migration\",\"code\":2,\"kind\":\"eval\"}"
-    },
-    {
-      "repo": "nix-community/fenix",
-      "commit_sha": "c29c9fd2322467c490bd254fbc8bd44c25051aa3",
-      "flake_pattern": "custom-overlay",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "NetworkFetchRequired",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__fenix' for migration\",\"code\":2,\"kind\":\"eval\"}"
-    },
-    {
-      "repo": "LnL7/nix-darwin",
-      "commit_sha": "01dde221faa09bec1d8a34520c7dfba645eacb13",
-      "flake_pattern": "nixos-module",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "UnmappedFlakePartsModule",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/LnL7__nix-darwin' for migration\",\"code\":2,\"kind\":\"eval\"}"
-    },
-    {
-      "repo": "helix-editor/helix",
-      "commit_sha": "ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4",
-      "flake_pattern": "crane",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "NetworkFetchRequired",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/helix-editor__helix' for migration\",\"code\":2,\"kind\":\"eval\"}"
-    },
-    {
-      "repo": "ghostty-org/ghostty",
-      "commit_sha": "277bf810a6c08c4e8460c2afd7d2d00ce92bfb6d",
-      "flake_pattern": "mkShell",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout",
-      "error": "timeout after 25s in mantle migrate-flake"
-    },
-    {
-      "repo": "hyprwm/Hyprland",
-      "commit_sha": "264cd9e680cbdf243ba23946e6e56c5574e21d93",
-      "flake_pattern": "mkShell",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "NetworkFetchRequired",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/hyprwm__Hyprland' for migration\",\"code\":2,\"kind\":\"eval\"}"
-    },
-    {
-      "repo": "sxyazi/yazi",
-      "commit_sha": "1c46bfbb6a39db1364c96661c47e79a1b739abf0",
-      "flake_pattern": "mkShell",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout",
-      "error": "timeout after 25s in mantle migrate-flake"
-    },
-    {
-      "repo": "atuinsh/atuin",
-      "commit_sha": "1c0ee691f91544d0debcaef1bf234ca9e5eb602d",
-      "flake_pattern": "crane",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout",
-      "error": "timeout after 25s in mantle migrate-flake"
-    },
     {
       "repo": "n0-computer/iroh",
       "commit_sha": "8c8b4be4f95fda1309dbd78e74f050322cac2b6f",

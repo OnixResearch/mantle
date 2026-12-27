@@ -208,22 +208,16 @@ mod tests {
         let with_paths = vec![PathBuf::from("/store/alpha"), PathBuf::from("/store/beta")];
         let plan =
             compute_activation(&sidecar, &host_env, "/store/shell", &with_paths, &ExecMode::Interactive).unwrap();
-        assert_eq!(
-            plan.path,
-            vec![
-                PathBuf::from("/store/alpha/bin"),
-                PathBuf::from("/store/beta/bin"),
-                PathBuf::from("/store/tool/bin"),
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-            ]
-        );
-        assert_eq!(
-            plan.exec_target,
-            ExecTarget::Interactive {
-                shell: PathBuf::from("/bin/bash"),
-            }
-        );
+        assert_eq!(plan.path, vec![
+            PathBuf::from("/store/alpha/bin"),
+            PathBuf::from("/store/beta/bin"),
+            PathBuf::from("/store/tool/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ]);
+        assert_eq!(plan.exec_target, ExecTarget::Interactive {
+            shell: PathBuf::from("/bin/bash"),
+        });
     }
 
     #[test]
@@ -254,23 +248,14 @@ mod tests {
     fn exec_target_run() {
         let sidecar = sidecar_v1(BTreeMap::new(), vec![PathBuf::from("/bin")], None);
         let host_env = host(&[("PATH", "/usr/bin")], "/bin/bash");
-        let plan = compute_activation(
-            &sidecar,
-            &host_env,
-            "/out",
-            &[],
-            &ExecMode::Run {
-                script: "echo $X".into(),
-            },
-        )
+        let plan = compute_activation(&sidecar, &host_env, "/out", &[], &ExecMode::Run {
+            script: "echo $X".into(),
+        })
         .unwrap();
-        assert_eq!(
-            plan.exec_target,
-            ExecTarget::Run {
-                shell: PathBuf::from("/bin/bash"),
-                script: "echo $X".into(),
-            }
-        );
+        assert_eq!(plan.exec_target, ExecTarget::Run {
+            shell: PathBuf::from("/bin/bash"),
+            script: "echo $X".into(),
+        });
     }
 
     #[cfg(unix)]

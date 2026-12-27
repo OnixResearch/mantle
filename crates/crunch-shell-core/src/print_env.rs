@@ -770,12 +770,9 @@ mod tests {
             assert_eq!(PrintEnvFormat::from_str(json_alias).unwrap(), PrintEnvFormat::Json);
         }
         let err = PrintEnvFormat::from_str("fish").unwrap_err();
-        assert_eq!(
-            err,
-            ShellError::UnsupportedPrintEnvFormat {
-                format: "fish".to_string(),
-            }
-        );
+        assert_eq!(err, ShellError::UnsupportedPrintEnvFormat {
+            format: "fish".to_string(),
+        });
     }
 
     #[test]
@@ -812,12 +809,9 @@ mod tests {
         let mut plan = sample_pure_plan();
         plan.env.insert("BAD-KEY".to_string(), "value".to_string());
         let err = render_print_env(&plan, PrintEnvFormat::Sh, &[]).unwrap_err();
-        assert_eq!(
-            err,
-            ShellError::InvalidEnvVarName {
-                name: "BAD-KEY".to_string(),
-            }
-        );
+        assert_eq!(err, ShellError::InvalidEnvVarName {
+            name: "BAD-KEY".to_string(),
+        });
     }
 
     #[test]
@@ -901,10 +895,8 @@ mod tests {
         use std::process::Command;
         use std::process::Stdio;
 
-        let shellcheck_available = Command::new("shellcheck")
-            .arg("--version")
-            .output()
-            .is_ok_and(|out| out.status.success());
+        let shellcheck_available =
+            Command::new("shellcheck").arg("--version").output().is_ok_and(|out| out.status.success());
         if !shellcheck_available {
             return;
         }
@@ -1043,10 +1035,7 @@ esac
     fn direnv_stdlib_executes_live_with_real_direnv_when_available() {
         use std::process::Command;
 
-        let direnv_available = Command::new("direnv")
-            .arg("version")
-            .output()
-            .is_ok_and(|out| out.status.success());
+        let direnv_available = Command::new("direnv").arg("version").output().is_ok_and(|out| out.status.success());
         if !direnv_available {
             return;
         }

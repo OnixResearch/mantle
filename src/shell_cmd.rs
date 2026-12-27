@@ -286,9 +286,85 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
     load_shell_sidecar(&out_path)
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || usize::try_from(meta.len()).unwrap_or(usize::MAX) > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn try_static_flake_project_migration(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
+    const MAX_NIX_FILE_BYTES: usize = 512 * 1024;
+    let flake_path = project_dir.join("flake.nix");
+    let devenv_path = project_dir.join("devenv.nix");
+    if !flake_path.is_file() && !devenv_path.is_file() {
+        return Ok(None);
+    }
+
+    let flake_nix = read_bounded_utf8(&flake_path, MAX_NIX_FILE_BYTES);
+    let aux_candidates = [
+        "nix/devShell.nix",
+        "nix/shell.nix",
+        "shell.nix",
+        "devenv.nix",
+        "nix/default.nix",
+        "flake-module.nix",
+    ];
+    let mut aux_owned: Vec<(&'static str, String)> = Vec::new();
+    for rel in aux_candidates {
+        if let Some(body) = read_bounded_utf8(&project_dir.join(rel), MAX_NIX_FILE_BYTES) {
+            aux_owned.push((rel, body));
+        }
+    }
+    let aux_refs: Vec<(&str, &str)> = aux_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let lock_path = project_dir.join("flake.lock");
+    let flake_lock_json = read_bounded_utf8(&lock_path, MAX_NIX_FILE_BYTES);
+    let flake_lock_blake3 = flake_lock_json.as_ref().map(|raw| blake3::hash(raw.as_bytes()).to_hex().to_string());
+
+    let raw_sel = name.unwrap_or("default").trim();
+    let selector = raw_sel.strip_prefix(".#").unwrap_or(raw_sel);
+    let selector = if selector.is_empty() { "default" } else { selector };
+
+    let witness = crunch_shell::flake_static_project::analyze_static_flake_project(
+        flake_nix.as_deref(),
+        &aux_refs,
+        flake_lock_json.as_deref(),
+        selector,
+    )
+    .map_err(|err| RunError::Eval(format!("static flake migration failed: {err}")))?;
+
+    let mut env = witness.env_vars().clone();
+    if !witness.tools().is_empty() {
+        let joined = witness.tools().join(",");
+        let truncated: String = joined.chars().take(1024).collect();
+        env.insert("MANTLE_STATIC_TOOLS".to_string(), truncated);
+    }
+
+    Ok(Some(crate::flake_devshell_bridge::FlakeDevShellLock {
+        schema: crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+        name: witness.selector().to_string(),
+        system: system.to_string(),
+        flake_lock_blake3,
+        drv_path: None,
+        store_paths: Vec::new(),
+        sidecar: ShellSidecar {
+            version: 1,
+            env,
+            path_entries: Vec::new(),
+            hook: witness.hook().map(str::to_string),
+        },
+    }))
+}
+
 /// Resolve a project's `flake.nix` / `devenv.nix` devShell lock for `mantle migrate-flake`
-/// using the full zero-Nix resolution chain (local lock / devenv bridge -> git worktree
-/// inheritance -> DevShell CAS -> daemon-free `iets` cold flake eval -> remote eval).
+/// using the full zero-Nix resolution chain (local lock / devenv bridge -> pure-Rust static
+/// flake project AST analysis -> git worktree inheritance -> DevShell CAS -> `iets` cold eval).
 pub(crate) fn resolve_project_devshell_lock_for_migration(
     project_dir: &Path,
     name: Option<&str>,
@@ -300,6 +376,10 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
     {
         best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
         return Ok(local_lock);
+    }
+    if let Some(static_lock) = try_static_flake_project_migration(project_dir, name, &system)? {
+        best_effort_store_devshell_cas(project_dir, &static_lock, &system, is_verbose);
+        return Ok(static_lock);
     }
     if let Some((accelerated_lock, should_populate_cas)) =
         try_accelerate_bridged_devshell(project_dir, name, &system, is_verbose)?
