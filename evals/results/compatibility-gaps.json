@@ -2,30 +2,44 @@
   "by_arm": {
     "arm_build": 5,
     "arm_nixpkgs": 6,
-    "arm_top100": 21
+    "arm_top100": 24
   },
   "by_class": [
     {
-      "count": 13,
+      "count": 10,
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 19,
+      "count": 24,
       "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "count": 1,
+      "taxonomy_class": "UnmappedFlakePartsModule"
     }
   ],
-  "commit_sha": "00005316f5ef0084927b4ec1e99b601bed482474",
-  "corpus_blake3": "32b2dd1eb67d30544fc3b8ae1eac80dd2464686e6366b7a355eb149455d2796c",
-  "count": 32,
+  "commit_sha": "a64e3493dd7466bf29359246d81726bca8538988",
+  "corpus_blake3": "6ccce74cbaf06ae4e8c9ca31c61f8c268d3b501482605f30d406b71eae20b7b3",
+  "count": 35,
   "gaps": [
     {
       "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "b6cc56a63aff4bbf35f9b147820d3ff55a4acdce",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__home-manager' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "nixos-module",
       "repo": "nix-community/home-manager",
-      "stage": "mantle_migrate_hollow",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
+      "error": "{\"error\":\"static flake migration resolved 4/12 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,hare,lychee,prek,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the t",
+      "flake_pattern": "devenv",
+      "repo": "cachix/devenv",
+      "stage": "mantle_migrate_flake",
       "taxonomy_class": "MissingNativeTool"
     },
     {
@@ -41,12 +55,12 @@
     {
       "arm": "arm_top100",
       "category": "framework",
-      "commit_sha": "d34be037e76a38deabf3b0e5605781e667f806f0",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
-      "flake_pattern": "crane",
-      "repo": "ipetkov/crane",
-      "stage": "mantle_migrate_hollow",
-      "taxonomy_class": "MissingNativeTool"
+      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/hercules-ci__flake-parts' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-parts",
+      "repo": "hercules-ci/flake-parts",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "UnmappedFlakePartsModule"
     },
     {
       "arm": "arm_top100",
@@ -62,11 +76,11 @@
       "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "7828e422d32532c83895af707f10d21153cbf40e",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nix-direnv' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "flake-utils",
       "repo": "nix-community/nix-direnv",
-      "stage": "mantle_migrate_hollow",
-      "taxonomy_class": "MissingNativeTool"
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
@@ -82,31 +96,31 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__disko' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "nixos-module",
       "repo": "nix-community/disko",
-      "stage": "mantle_migrate_hollow",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "d6754e6ceac9fcbb19c7fd573799d457400b2a3e",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
-      "flake_pattern": "crane",
-      "repo": "YaLTeR/niri",
-      "stage": "mantle_migrate_hollow",
-      "taxonomy_class": "MissingNativeTool"
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
       "category": "app",
       "commit_sha": "1c46bfbb6a39db1364c96661c47e79a1b739abf0",
-      "error": "{\"error\":\"static flake migration resolved 0 store paths for 1 tools (kind=devshell, unresolved: cspell); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
+      "error": "{\"error\":\"static flake migration resolved 0/1 tools (<50% threshold; kind=devshell, unresolved: cspell); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "mkShell",
       "repo": "sxyazi/yazi",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "MissingNativeTool"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "7aa808ddc635c079ad44363596b3f58c9c9410b3",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/jj-vcs__jj' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-utils",
+      "repo": "jj-vcs/jj",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
@@ -140,6 +154,16 @@
     },
     {
       "arm": "arm_top100",
+      "category": "app",
+      "commit_sha": "b72ec21e2ad4a499d8c11f44408120d7cad8bc55",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nushell__nushell' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-utils",
+      "repo": "nushell/nushell",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "bdb15b4c7e0cb49ae091dd43113d0a938afae02c",
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nixpkgs-fmt' for migration\",\"code\":2,\"kind\":\"eval\"}",
@@ -152,7 +176,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2d2055b71d42671d37737ca52deb45851d4ed51b",
-      "error": "{\"error\":\"static flake migration resolved 0 store paths for 1 tools (kind=devshell, unresolved: nixpkgs-fmt); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
+      "error": "{\"error\":\"static flake migration resolved 0/1 tools (<50% threshold; kind=devshell, unresolved: nixpkgs-fmt); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "nixos-module",
       "repo": "nix-community/impermanence",
       "stage": "mantle_migrate_flake",
@@ -217,6 +241,16 @@
       "repo": "nix-community/naersk",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "infra_os",
+      "commit_sha": "0780d2a09dc4b658c0a18194533eea1458a18e9a",
+      "error": "{\"error\":\"static flake migration resolved 2/8 tools (<50% threshold; kind=devshell, unresolved: cargo-bloat,cargo-edit,cargo-machete,cargo-release,lon,sbsigntool); populate the offline nix-index (`mantle nix-index sync`) or realise the tool",
+      "flake_pattern": "flake-parts",
+      "repo": "nix-community/lanzaboote",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "MissingNativeTool"
     },
     {
       "arm": "arm_top100",
