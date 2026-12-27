@@ -1,28 +1,31 @@
 {
   "by_arm": {
-    "arm_build": 2,
-    "arm_nixpkgs": 6,
-    "arm_top100": 18
+    "arm_nixpkgs": 2,
+    "arm_top100": 16
   },
   "by_class": [
     {
-      "count": 11,
+      "count": 5,
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 15,
+      "count": 12,
       "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "count": 1,
+      "taxonomy_class": "UnmappedFlakePartsModule"
     }
   ],
-  "commit_sha": "0aa7e14128b56d1d60fc0aec438748fed17fe0dc",
-  "corpus_blake3": "5a0f4b3650dcfc48694062a090e2bc6ae8e7d22e4a7638dab6ed1551918f6f6f",
-  "count": 26,
+  "commit_sha": "3cdbc04e2e2a219854260f5ce73a554db3767044",
+  "corpus_blake3": "b5af66112c7cafc63b03baba7ed3bc5822f8483975660b40eb7838a82907b3ed",
+  "count": 18,
   "gaps": [
     {
       "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
-      "error": "{\"error\":\"static flake migration resolved 4/12 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,hare,lychee,prek,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the t",
+      "error": "{\"error\":\"static flake migration resolved 5/12 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,hare,lychee,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the tools ",
       "flake_pattern": "devenv",
       "repo": "cachix/devenv",
       "stage": "mantle_migrate_flake",
@@ -37,6 +40,16 @@
       "repo": "numtide/flake-utils",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
+    },
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/hercules-ci__flake-parts' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "flake_pattern": "flake-parts",
+      "repo": "hercules-ci/flake-parts",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "UnmappedFlakePartsModule"
     },
     {
       "arm": "arm_top100",
@@ -72,21 +85,11 @@
       "arm": "arm_top100",
       "category": "app",
       "commit_sha": "277bf810a6c08c4e8460c2afd7d2d00ce92bfb6d",
-      "error": "{\"error\":\"static flake migration resolved 33/68 tools (<50% threshold; kind=devshell, unresolved: alejandra,bashInteractive,blueprint-compiler,expat,flatpak-builder,freetype,glycin-loaders,gobject-introspection,gtk4-layer-shell,harfbuzz,kai",
+      "error": "{\"error\":\"static flake migration resolved 31/68 tools (<50% threshold; kind=devshell, unresolved: alejandra,bashInteractive,blueprint-compiler,expat,flatpak-builder,freetype,glycin-loaders,gobject-introspection,gtk4-layer-shell,harfbuzz,kai",
       "flake_pattern": "mkShell",
       "repo": "ghostty-org/ghostty",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "d14e81525b1f74b15e2f5dc5a8faf1ff884bd1b8",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nurl' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "mkShell",
-      "repo": "nix-community/nurl",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
@@ -120,16 +123,6 @@
     },
     {
       "arm": "arm_top100",
-      "category": "infra_os",
-      "commit_sha": "2d2055b71d42671d37737ca52deb45851d4ed51b",
-      "error": "{\"error\":\"static flake migration resolved 0/1 tools (<50% threshold; kind=devshell, unresolved: nixpkgs-fmt); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "nixos-module",
-      "repo": "nix-community/impermanence",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "864e9270e048cc52349bfb616f76a8565081ed1e",
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/DeterminateSystems__flake-schemas' for migration\",\"code\":2,\"kind\":\"eval\"}",
@@ -147,16 +140,6 @@
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "9e29c63dde99a2d80c94b3d024c9768c01544558",
-      "error": "{\"error\":\"static flake migration resolved 4/10 tools (<50% threshold; kind=devshell, unresolved: golangci-lint,goreleaser,hub,mdsh,nixpkgs-fmt,webfs); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"c",
-      "flake_pattern": "mkShell",
-      "repo": "numtide/devshell",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "MissingNativeTool"
     },
     {
       "arm": "arm_top100",
@@ -200,30 +183,9 @@
     },
     {
       "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'sd' (top result: \"SDL_sound\")",
+      "error": "no exact attr/binary match for 'erlang' (top result: \"erlang-language-platform\")",
       "stage": "mantle_search_exact",
-      "target": "sd",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'xh' (top result: \"rust_xhcid\")",
-      "stage": "mantle_search_exact",
-      "target": "xh",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'entr' (top result: \"rbw-pinentry\")",
-      "stage": "mantle_search_exact",
-      "target": "entr",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'ccache' (top result: \"swig\")",
-      "stage": "mantle_search_exact",
-      "target": "ccache",
+      "target": "erlang",
       "taxonomy_class": "MissingNativeTool"
     },
     {
@@ -232,27 +194,6 @@
       "stage": "mantle_search_exact",
       "target": "jdk",
       "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'iperf3' (top result: <empty>)",
-      "stage": "mantle_search_exact",
-      "target": "iperf3",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0 OpenSSL/3.5.9 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.23.0 nghttp3/1.18.0 mit-krb5/1.22.2' mantle='curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0 OpenSSL/3.6.5 zlib/1.3.2 brotli/1.2.1 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.69.0 ngtcp2/1.22.1 nghttp3/1.15.0 mit-krb5/1.22.2' ",
-      "stage": "mantle_try_version_parity",
-      "target": "curl",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='git version 2.56.0' mantle='git version 2.56.1' ",
-      "stage": "mantle_try_version_parity",
-      "target": "git",
-      "taxonomy_class": "ParityMismatch"
     }
   ],
   "live_execution": true,
