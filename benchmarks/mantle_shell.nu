@@ -609,7 +609,14 @@ def resolve-devshell [
     }
 
     let current_path_list = ($env.PATH? | default [])
-    let merged_path = ($prepend_bin_dirs | append $current_path_list | uniq)
+    # Preserve user-local override directories (~/.local/bin, ~/.cargo/bin) ahead of system profile
+    # directories so newer user-installed tools (e.g. mantle, cargo-octet) are never shadowed by
+    # stale /etc/profiles/per-user/* entries.
+    let user_local_dirs = (
+        $current_path_list
+        | where {|d| ($d | str ends-with "/.local/bin") or ($d | str ends-with "/.cargo/bin") }
+    )
+    let merged_path = ($user_local_dirs | append $prepend_bin_dirs | append $current_path_list | uniq)
 
     mut pc_dirs = []
     if $spec.env_policy.OPENSSL_PKG_CONFIG_AUTO {

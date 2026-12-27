@@ -394,26 +394,27 @@ def main [
         $mantle_bench
     }
 
+    let cold_speedup = (($nix_bench.nix_cold_ms / ([ $mantle_cold_ms 0.001 ] | math max)) | math round --precision 2)
     let summary = (
-        $"On a 10,000-package modular catalog \(100 shards x 100 pkgs\) + 200-package transitive OS closure, "
-        + $"Mantle L2 HotEvalDaemon achieves ($mantle_warm_p50_ms) ms warm p50 \(($mantle_bench.warm_p50_us) us, "
-        + $"($mantle_bench.warm_iterations) verified receipts\) vs ($nix_warm_p50_ms) ms for real ($nix_bench.nix_version) "
-        + $"— ($warm_speedup)x faster warm; on a 1-package edit, Mantle memoizes 99/100 shards and re-evaluates in "
-        + $"($mantle_inc_1pkg_ms) ms vs ($nix_1pkg_edit_ms) ms for Nix \(($inc_1pkg_speedup)x faster; cold=($mantle_cold_ms) ms vs ($nix_bench.nix_cold_ms) ms\)."
+        $"On a 10,000-package modular catalog \(100 shards x 100 pkgs\) + 200-package transitive OS closure: "
+        + $"1-package incremental edit takes ($mantle_inc_1pkg_ms) ms on Mantle \(99/100 shards memoized\) vs "
+        + $"($nix_1pkg_edit_ms) ms on real ($nix_bench.nix_version) \(**($inc_1pkg_speedup)x faster**; full 100-shard verify: ($mantle_bench.incremental_full_100shard_verify_ms) ms\). "
+        + $"Honest cold comparison: Mantle ($mantle_cold_ms) ms vs Nix ($nix_bench.nix_cold_ms) ms \(($cold_speedup)x — Nix wins cold 10k eval\). "
+        + $"Persistent in-memory L2 HotEvalDaemon 1-RTT AF_UNIX query \(asymmetric daemon vs CLI\): ($mantle_warm_p50_ms) ms vs ($nix_warm_p50_ms) ms Nix CLI \(($warm_speedup)x\)."
     )
 
     let report = {
         schema: "mantle.vs-nix-duel.v1",
         duel_id: "duel_18_sota_10k_catalog_eval",
-        title: "SOTA #1: 10,000-Package Catalog + 200-Package OS Closure Eval (Nix 2.36.0 vs Mantle L2 HotEvalDaemon)",
+        title: "SOTA #1: 10,000-Package Catalog 1-Package Incremental Edit (Nix 2.36.0 vs Mantle Modular Memoization)",
         passed: $passed,
-        nix_metric_label: "Nix 2.36.0 10k-package catalog + 200-pkg OS closure eval (warm p50)",
-        nix_value: $nix_warm_p50_ms,
-        mantle_metric_label: "Mantle L2 HotEvalDaemon 1-RTT AF_UNIX OS closure query (warm p50)",
-        mantle_value: $mantle_warm_p50_ms,
+        nix_metric_label: "Nix 2.36.0 10k-package catalog + 200-pkg OS closure (1-pkg edit)",
+        nix_value: $nix_1pkg_edit_ms,
+        mantle_metric_label: "Mantle 1-pkg incremental re-eval (99/100 shards memoized)",
+        mantle_value: $mantle_inc_1pkg_ms,
         unit: "ms",
         higher_is_better: false,
-        improvement_factor: $warm_speedup,
+        improvement_factor: $inc_1pkg_speedup,
         summary: $summary,
         reproduce_cmd: "nu proofs/duel_18_sota_10k_catalog_eval.nu",
         details: {
@@ -430,6 +431,7 @@ def main [
             head_to_head: {
                 nix_cold_ms: $nix_bench.nix_cold_ms,
                 mantle_cold_ms: $mantle_cold_ms,
+                speedup_cold_vs_nix: $cold_speedup,
                 nix_1pkg_edit_ms: $nix_1pkg_edit_ms,
                 mantle_incremental_1pkg_ms: $mantle_inc_1pkg_ms,
                 mantle_incremental_full_100shard_verify_ms: $mantle_bench.incremental_full_100shard_verify_ms,
@@ -438,7 +440,7 @@ def main [
                 mantle_warm_p50_ms: $mantle_warm_p50_ms,
                 mantle_warm_p95_ms: $mantle_bench.warm_p95_ms,
                 mantle_warm_p99_ms: $mantle_bench.warm_p99_ms,
-                speedup_warm_p50_vs_nix: $warm_speedup,
+                speedup_warm_p50_vs_nix_asymmetric_daemon_vs_cli: $warm_speedup,
             },
             nix: $nix_details,
             mantle_l2_hot_daemon: $mantle_details,

@@ -918,7 +918,19 @@ def main [repo_root: string = "."] {
     if ($bundle.duels_passed? | default 0) != 6 or ($bundle.duels_total? | default 0) != 6 {
         error make { msg: "[tcb-ratchet] FAIL: v5-proof-bundle.json must record 6/6 passed duels" }
     }
-    print '  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, schema=mantle.vs-nix-proof-bundle.v1, #![forbid(unsafe_code)]]'
+    let g32_commit = ($bundle.commit_sha? | default "")
+    if ($g32_commit | is-empty) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json missing commit_sha provenance" }
+    }
+    let g32_anc_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g32_commit HEAD } | complete | get exit_code)
+    if $g32_anc_rc != 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json commit_sha ($g32_commit) is not an ancestor of HEAD" }
+    }
+    let g32_md = (open --raw ($repo_root | path join "proofs/results/SCOREBOARD.md"))
+    if not (($g32_md | str contains ($bundle.content_fingerprint)) and ($g32_md | str contains $g32_commit)) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 32 SCOREBOARD.md missing matching commit_sha or content_fingerprint" }
+    }
+    print $"  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, commit=($g32_commit | str substring 0..<12), schema=mantle.vs-nix-proof-bundle.v1, #![forbid\(unsafe_code\)]]"
 
     # Gate 33: Cross-OS Determinism & Post-POSIX Sealed Witnesses + 6-Duel Determinism Bundle (D1-D6)
     print "[tcb-ratchet] Gate 33: Cross-OS Determinism Sealed Witnesses & 6-Duel Bundle (Duels 7-12)"
@@ -1196,7 +1208,19 @@ def main [repo_root: string = "."] {
     if ($s_bundle.duels_passed? | default 0) != 4 or ($s_bundle.duels_total? | default 0) != 4 {
         error make { msg: "[tcb-ratchet] FAIL: sota-proof-bundle.json must record 4/4 passed duels" }
     }
-    print "  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, schema=mantle.sota-vs-nix-bundle.v1]"
+    let g36_commit = ($s_bundle.commit_sha? | default "")
+    if ($g36_commit | is-empty) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json missing commit_sha provenance" }
+    }
+    let g36_anc_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g36_commit HEAD } | complete | get exit_code)
+    if $g36_anc_rc != 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json commit_sha ($g36_commit) is not an ancestor of HEAD" }
+    }
+    let g36_md = (open --raw ($repo_root | path join "proofs/results/SOTA_SCOREBOARD.md"))
+    if not (($g36_md | str contains ($s_bundle.content_fingerprint)) and ($g36_md | str contains $g36_commit)) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 36 SOTA_SCOREBOARD.md missing matching commit_sha or content_fingerprint" }
+    }
+    print $"  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, commit=($g36_commit | str substring 0..<12), schema=mantle.sota-vs-nix-bundle.v1]"
 
     # Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec (Zero Headroom)
     print "[tcb-ratchet] Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec"

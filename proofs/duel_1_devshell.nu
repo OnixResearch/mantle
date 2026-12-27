@@ -316,9 +316,13 @@ def main [
 
     let nix_value = $nix_bench.warm_flake_p50_ms
     let mantle_l2_ms_exact = (($l2_bench.warm_p50_us | into float) / 1000.0)
-    let mantle_value = ($mantle_l2_ms_exact | math round --precision 4)
-    let improvement_factor = (($nix_value / ([ $mantle_l2_ms_exact 0.0001 ] | math max)) | math round --precision 1)
+    let mantle_l2_ms = ($mantle_l2_ms_exact | math round --precision 4)
+    let l2_vs_nix_factor = (($nix_value / ([ $mantle_l2_ms_exact 0.0001 ] | math max)) | math round --precision 1)
     let cli_vs_nix_factor = (($nix_value / ([ $cli_bench.wall_p50_ms 0.001 ] | math max)) | math round --precision 2)
+    # Headline compares like-for-like CLI process invocations (mantle_shell.nu vs nix eval);
+    # persistent AF_UNIX L2 HotEvalDaemon RPC latency is reported separately.
+    let mantle_value = $cli_bench.wall_p50_ms
+    let improvement_factor = $cli_vs_nix_factor
 
     let passed = (
         $nix_bench.ok
@@ -327,26 +331,27 @@ def main [
         and ($cli_bench.config_source == "nickel_export")
         and ($mantle_l2_ms_exact < 1.0)
         and (($l2_bench.speedup_cold_vs_warm_p50 | into float) >= 50.0)
-        and ($improvement_factor >= 50.0)
+        and ($l2_vs_nix_factor >= 50.0)
+        and ($cli_vs_nix_factor >= 1.1)
         and (($l2_bench.warm_iterations | into int) >= 50)
     )
 
     let summary = (
-        $"Mantle L2 HotEvalDaemon 1-RTT AF_UNIX devshell export achieves ($mantle_value) ms warm p50 "
-        + $"\(($l2_bench.warm_p50_us) us, ($l2_bench.warm_iterations) verified receipts\) vs "
-        + $"($nix_value) ms for offline Nix flake eval — ($improvement_factor)x faster than Nix "
-        + $"\(and ($l2_bench.speedup_cold_vs_warm_p50)x faster than cold Nickel eval at ($l2_bench.cold_eval_ms) ms\); "
-        + $"cold CLI mantle_shell.nu completes in ($cli_bench.wall_p50_ms) ms with 0 nix invocations."
+        $"Like-for-like CLI devShell activation: Mantle zero-Nix CLI `mantle_shell.nu` warm p50 ($mantle_value) ms "
+        + $"\(internal=($cli_bench.internal_p50_ms) ms, 0 nix invocations\) vs offline `nix eval` CLI warm p50 ($nix_value) ms "
+        + $"\(($cli_vs_nix_factor)x faster CLI-to-CLI; cold Nickel ($l2_bench.cold_eval_ms) ms vs cold Nix ($nix_bench.cold_flake_ms) ms\). "
+        + $"Persistent in-memory L2 HotEvalDaemon 1-RTT AF_UNIX RPC \(asymmetric daemon vs CLI\): ($mantle_l2_ms) ms "
+        + $"\(($l2_bench.warm_p50_us) us, ($l2_bench.warm_iterations) receipts, ($l2_vs_nix_factor)x vs CLI spawn\)."
     )
 
     let report = {
         schema: "mantle.vs-nix-duel.v1",
         duel_id: "duel_1_devshell",
-        title: "Instant DevShell Duel: Nix Offline Flake Eval vs Mantle L2 HotEvalDaemon & Zero-Nix DevShell",
+        title: "DevShell Activation Duel: Offline Nix CLI vs Mantle Zero-Nix CLI (+ L2 HotEvalDaemon RPC)",
         passed: $passed,
-        nix_metric_label: "Nix offline flake devShell eval (warm p50)",
+        nix_metric_label: "Nix offline flake devShell eval CLI (warm p50)",
         nix_value: $nix_value,
-        mantle_metric_label: "Mantle L2 HotEvalDaemon 1-RTT AF_UNIX shell export (warm p50)",
+        mantle_metric_label: "Mantle zero-Nix CLI mantle_shell.nu (warm p50, 0 nix calls)",
         mantle_value: $mantle_value,
         unit: "ms",
         higher_is_better: false,
@@ -357,7 +362,7 @@ def main [
             profile: $profile,
             nix: $nix_bench,
             mantle_cli_shell: ($cli_bench | upsert speedup_vs_nix_flake $cli_vs_nix_factor),
-            mantle_l2_hot_daemon: $l2_bench,
+            mantle_l2_hot_daemon: ($l2_bench | upsert speedup_vs_nix_cli_asymmetric $l2_vs_nix_factor),
         },
     }
 
@@ -369,8 +374,8 @@ def main [
     print $"[duel-1] Verdict: (if $passed { 'PASS' } else { 'FAIL' })"
     print $"  Nix offline flake eval \(warm p50\):      ($nix_value) ms \(cold=($nix_bench.cold_flake_ms) ms, --file p50=($nix_bench.file_eval_p50_ms) ms\)"
     print $"  Mantle CLI mantle_shell.nu \(warm p50\):  ($cli_bench.wall_p50_ms) ms \(internal=($cli_bench.internal_p50_ms) ms, nix_invocations=($cli_bench.nix_invocations)\)"
-    print $"  Mantle L2 HotEvalDaemon \(warm p50\):     ($mantle_value) ms \(($l2_bench.warm_p50_us) us, p95=($l2_bench.warm_p95_us) us, p99=($l2_bench.warm_p99_us) us, cold=($l2_bench.cold_eval_ms) ms\)"
-    print $"  Improvement vs Nix flake eval:          ($improvement_factor)x faster"
+    print $"  Mantle L2 HotEvalDaemon \(warm p50\):     ($mantle_l2_ms) ms \(($l2_bench.warm_p50_us) us, p95=($l2_bench.warm_p95_us) us, p99=($l2_bench.warm_p99_us) us, cold=($l2_bench.cold_eval_ms) ms\)"
+    print $"  CLI-to-CLI speedup vs Nix flake eval:   ($cli_vs_nix_factor)x faster \(L2 daemon RPC: ($l2_vs_nix_factor)x vs CLI spawn\)"
     print $"  Wrote: ($out_file)"
 
     if not $passed {

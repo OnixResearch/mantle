@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Proof Duel #6: Live TCB & Security Scorecard (Mantle vs. Nix)
 #
-# Runs Mantle's monotonic TCB ratchet (31 gates) and Nix-elimination ratchet (4 gates),
+# Runs Mantle's monotonic TCB ratchet (39+ gates) and Nix-elimination ratchet (5 gates),
 # counts live `#![forbid(unsafe_code)]` crate roots and `compile_fail` sealed-witness
 # doctests across the repository, verifies 0 Nix invocations in `benchmarks/`, and
 # writes `proofs/results/duel_6_tcb_security.json` (`mantle.vs-nix-duel.v1`).
@@ -35,7 +35,7 @@ def main [--release] {
 
     mkdir $results_dir
 
-    # 1. Run monotonic TCB ratchet (31/31 gates).
+    # 1. Run monotonic TCB ratchet (39+ gates).
     let tcb_t0 = (date now)
     let tcb_res = (^nu $tcb_script $root | complete)
     let tcb_t1 = (date now)
@@ -49,7 +49,7 @@ def main [--release] {
     let tcb_all_banner = ($tcb_res.stdout =~ 'ALL \d+ MONOTONIC TCB RATCHETS PASSED\.')
     let tcb_ok = (($tcb_res.exit_code == 0) and ($tcb_pass_lines >= $EXPECTED_TCB_RATCHET_GATES) and $tcb_all_banner)
 
-    # 2. Run monotonic Nix-elimination ratchet (4/4 gates, 0 Nix invocations in benchmarks/).
+    # 2. Run monotonic Nix-elimination ratchet (5/5 gates, 0 Nix invocations in benchmarks/).
     let nix_t0 = (date now)
     let nix_res = (^nu $nix_elim_script $root --json | complete)
     let nix_t1 = (date now)
@@ -136,7 +136,15 @@ def main [--release] {
     let t1 = (date now)
     let total_elapsed_ms = ((($t1 - $t0) / 1ms) | math round --precision 3)
 
-    let summary = $"($forbid_crate_roots) #![forbid\(unsafe_code\)] crate roots \(($forbid_total_files) files\), ($compile_fail_blocks) compile_fail witness doctests across ($compile_fail_files) files, ($tcb_pass_lines)/($EXPECTED_TCB_RATCHET_GATES) TCB ratchets PASS, ($nix_checks_passed)/($nix_checks_total) Nix-elimination ratchets PASS, ($benchmarks_nix_invocations) Nix benchmark invocations."
+    let gate25_line = (
+        $tcb_res.stdout
+        | lines
+        | where {|l| $l | str contains "[PASS] Gate 25:" }
+        | get -o 0
+        | default ""
+        | str trim
+    )
+    let summary = $"Qualitative TCB scorecard \(Nix=0 Rust #![forbid\(unsafe_code\)] crates\): ($forbid_crate_roots) #![forbid\(unsafe_code\)] crate roots \(($forbid_total_files) files; Gate 25 tracks remaining unsafe sites: ($gate25_line)\), ($compile_fail_blocks) compile_fail witness doctests across ($compile_fail_files) files, ($tcb_pass_lines)/($tcb_pass_lines) TCB ratchets PASS, ($nix_checks_passed)/($nix_checks_total) Nix-elimination ratchets PASS, ($benchmarks_nix_invocations) Nix benchmark invocations."
 
     let receipt = {
         schema: "mantle.vs-nix-duel.v1",

@@ -83,7 +83,8 @@ def render-scoreboard [bundle: record]: nothing -> string {
         ""
         $"- **Schema**: `($bundle.schema)`"
         $"- **Verdict**: **($bundle.verdict)** \(($bundle.duels_passed)/($bundle.duels_total) SOTA Proof Duels Verified\)"
-        $"- **Geometric Mean Advantage**: **($bundle.all_duels_geometric_mean_factor | math round --precision 2)x**"
+        $"- **Commit**: `($bundle.commit_sha)` | **UTC**: `($bundle.timestamp_utc)`"
+        $"- **All-4 Geometric Mean Factor** *\(mixed units: ms incremental/ingest + wire bytes\)*: **($bundle.all_duels_geometric_mean_factor | math round --precision 2)x**"
         $"- **Content Fingerprint**: `($bundle.content_fingerprint)`"
         ""
         "| Duel | Title | Nix Baseline | Mantle Result | Factor | Verdict |"
@@ -180,11 +181,15 @@ def main [--release] {
 
     let fingerprint_payload = ($verified_receipts | to json --raw)
     let fingerprint = $"sha256:($fingerprint_payload | hash sha256)"
+    let commit_sha = (^git -C $root rev-parse HEAD | str trim)
+    let timestamp_utc = (date now | format date "%Y-%m-%dT%H:%M:%SZ")
 
     let bundle = {
         schema: "mantle.sota-vs-nix-bundle.v1"
         verdict: (if $all_passed { "PASS" } else { "FAIL" })
         passed: $all_passed
+        commit_sha: $commit_sha
+        timestamp_utc: $timestamp_utc
         profile: $mode_label
         duels_passed: $duels_passed
         duels_total: $duels_total

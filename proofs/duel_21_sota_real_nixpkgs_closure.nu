@@ -9,9 +9,9 @@
 
 const DUEL_SCHEMA = "mantle.vs-nix-duel.v1"
 const DUEL_ID = "duel_21_sota_real_nixpkgs_closure"
-const DUEL_TITLE = "SOTA Real /nix/store Closure Materialization: Nix Full Unpack vs Mantle L1 CoW Graduation & L4 O(1) Composefs fs-verity"
+const DUEL_TITLE = "SOTA Real /nix/store Closure Ingest & Verification: Nix Full Unpack vs Mantle Composefs Image Build + L1 CoW Relocation"
 const NIX_METRIC_LABEL = "Nix-style full recursive copy/unpack of real upstream /nix/store closure"
-const MANTLE_METRIC_LABEL = "Mantle L4 O(1) Composefs fs-verity mount plan (0 bytes copied, 0 files extracted)"
+const MANTLE_METRIC_LABEL = "Mantle L4 full Composefs fs-verity CAS image build + mount plan (honest first-ingest wall time)"
 const REPRODUCE_CMD = "nu proofs/duel_21_sota_real_nixpkgs_closure.nu"
 
 def resolve-repo-root []: nothing -> string {
@@ -76,10 +76,13 @@ def main [
     let parsed = ($raw_payload | from json)
 
     let unpack_ms = ($parsed.nix_unpack_wall_ms | math round --precision 4)
+    let image_build_ms = ($parsed.composefs_image_build_ms | math round --precision 3)
     let mount_plan_ms = ($parsed.composefs_mount_plan_ms | math round --precision 4)
+    let composefs_total_ms = (($parsed.composefs_image_build_ms + $parsed.composefs_mount_plan_ms) | math round --precision 3)
     let cow_ms = ($parsed.cow_graduate_wall_ms | math round --precision 4)
-    let safe_mantle_ms = (if $parsed.composefs_mount_plan_ms > 0.0001 { $parsed.composefs_mount_plan_ms } else { 0.0001 })
-    let improvement_factor = (($parsed.nix_unpack_wall_ms / $safe_mantle_ms) | math round --precision 2)
+    let safe_total_ms = (if $composefs_total_ms > 0.001 { $composefs_total_ms } else { 0.001 })
+    # Honest first-ingest wall comparison (image build + plan vs raw copy): do NOT report in-memory mount_plan_ms alone as 14,000x.
+    let improvement_factor = (($parsed.nix_unpack_wall_ms / $safe_total_ms) | math round --precision 2)
     let closure_mib = ($parsed.closure_mib | math round --precision 2)
     let cow_saved_mib = ($parsed.cow_bytes_saved_mib | math round --precision 2)
     let cow_saved_pct = ($parsed.cow_bytes_saved_pct | math round --precision 2)
@@ -107,7 +110,7 @@ def main [
         error make { msg: $"[duel_21] invariant verification failed: ($raw_payload)" }
     }
 
-    let summary = $"Real upstream /nix/store closure `($parsed.root_entry_name)` \(($parsed.closure_entries) store entries, ($parsed.closure_files) files, ($closure_mib) MiB\): Nix-style full unpack took ($unpack_ms) ms \(($parsed.nix_unpack_copied_bytes) B written\); Mantle L1 CoW graduate_closure relocated ($parsed.cow_elf_files_relocated) real ELFs and saved ($cow_saved_mib) MiB \(($cow_saved_pct)%, ($cow_zero_copy_files)/($parsed.closure_files) zero-copy files, ($cow_ms) ms, source inodes untouched\); Mantle L4 O\(1\) Composefs mount plan took ($mount_plan_ms) ms \(($improvement_factor)x faster, 0 files extracted, 0 B copied, 1-bit tamper rejected on real upstream ELF `($parsed.tamper_probe_elf_rel_path)` across page/CAS/superblock\)."
+    let summary = $"Real upstream /nix/store closure `($parsed.root_entry_name)` \(($parsed.closure_entries) store entries, ($parsed.closure_files) files, ($closure_mib) MiB\): Nix-style raw copy took ($unpack_ms) ms \(($parsed.nix_unpack_copied_bytes) B written\); Mantle L4 full Composefs fs-verity CAS image build + plan took ($composefs_total_ms) ms \(($improvement_factor)x — honest first-ingest overhead vs raw copy; in-memory mount plan alone is ($mount_plan_ms) ms with zero kernel mount\(2\) syscall, 0 B extracted on mount, 1-bit tamper rejected on `($parsed.tamper_probe_elf_rel_path)`\); Mantle L1 graduate_closure relocated ($parsed.cow_elf_files_relocated) real ELFs in ($cow_ms) ms saving ($cow_saved_mib) MiB \(($cow_saved_pct)%, ($parsed.cow_reflinked_files) reflink + ($parsed.cow_hardlinked_files) hardlink, source inodes untouched\)."
 
     let receipt = {
         schema: $DUEL_SCHEMA
@@ -117,7 +120,7 @@ def main [
         nix_metric_label: $NIX_METRIC_LABEL
         nix_value: $unpack_ms
         mantle_metric_label: $MANTLE_METRIC_LABEL
-        mantle_value: $mount_plan_ms
+        mantle_value: $composefs_total_ms
         unit: "ms"
         higher_is_better: false
         improvement_factor: $improvement_factor
@@ -162,8 +165,10 @@ def main [
                 source_inodes_untouched: $parsed.cow_source_inodes_untouched
             }
             mantle_l4_composefs_o1: {
-                image_build_ms: ($parsed.composefs_image_build_ms | math round --precision 3)
+                note: "mount_plan_ms measures in-memory mount-plan construction + JSON hashing only (no kernel mount(2) syscall); headline uses honest total_build_plus_plan_ms"
+                image_build_ms: $image_build_ms
                 mount_plan_ms: $mount_plan_ms
+                total_build_plus_plan_ms: $composefs_total_ms
                 speedup_vs_unpack: $improvement_factor
                 indexed_file_count: $parsed.composefs_indexed_file_count
                 unique_cas_blob_count: $parsed.composefs_unique_cas_blob_count

@@ -52,12 +52,69 @@ pub struct DuelReceipt {
     pub details: serde_json::Value,
 }
 
+/// Validated 20-byte (40 lowercase hex character) git commit revision stamped onto a proof bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedGitCommit {
+    sha1_bytes: [u8; 20],
+}
+
+impl VerifiedGitCommit {
+    /// Parse a full 40-character lowercase hexadecimal git commit SHA.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().as_bytes();
+        if trimmed.len() != 40 {
+            return None;
+        }
+        let mut sha1_bytes = [0u8; 20];
+        for (i, pair) in trimmed.chunks_exact(2).enumerate() {
+            let hi = decode_lower_hex_nibble(pair[0])?;
+            let lo = decode_lower_hex_nibble(pair[1])?;
+            sha1_bytes[i] = (hi << 4) | lo;
+        }
+        Some(Self { sha1_bytes })
+    }
+}
+
+fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+impl std::fmt::Display for VerifiedGitCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.sha1_bytes {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for VerifiedGitCommit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for VerifiedGitCommit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).ok_or_else(|| serde::de::Error::custom("expected 40-char lowercase hex git commit SHA"))
+    }
+}
+
 /// Verified aggregated proof bundle conforming to `mantle.vs-nix-proof-bundle.v1`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofBundle {
     pub schema: String,
     pub verdict: String,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<VerifiedGitCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_utc: Option<String>,
     pub duels_passed: usize,
     pub duels_total: usize,
     pub quantitative_duel_ids: Vec<String>,
@@ -95,9 +152,66 @@ pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
             usage: "usage: mantle-bench prove-report --input-dir <dir> [--out-json <bundle.json>] [--out-md <SCOREBOARD.md>]",
             bundle_label: "proof bundle",
         },
-        load_and_verify_dir,
+        load_and_verify_dir_with_provenance,
         render_markdown,
     )
+}
+
+fn current_git_commit_sha() -> Option<VerifiedGitCommit> {
+    let out = std::process::Command::new("git").args(["rev-parse", "HEAD"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    VerifiedGitCommit::parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn format_epoch_rfc3339_utc(epoch_secs: u64) -> String {
+    let mut rem_days = epoch_secs / 86_400;
+    let day_secs = epoch_secs % 86_400;
+    let mut year = 1970u64;
+    loop {
+        let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+        let year_days = if leap { 366 } else { 365 };
+        if rem_days < year_days {
+            let month_lengths = [
+                31u64,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            let mut month = 1u64;
+            for len in month_lengths {
+                if rem_days < len {
+                    break;
+                }
+                rem_days -= len;
+                month += 1;
+            }
+            let day = rem_days + 1;
+            let hour = day_secs / 3_600;
+            let minute = (day_secs % 3_600) / 60;
+            let second = day_secs % 60;
+            return format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
+        }
+        rem_days -= year_days;
+        year += 1;
+    }
+}
+
+fn load_and_verify_dir_with_provenance(input_dir: &Path) -> Result<ProofBundle, String> {
+    let mut bundle = load_and_verify_dir(input_dir)?;
+    bundle.commit_sha = current_git_commit_sha();
+    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    bundle.timestamp_utc = Some(format_epoch_rfc3339_utc(now_secs));
+    Ok(bundle)
 }
 
 pub(crate) fn run_report_cli<B, FLoad, FRender>(
@@ -280,6 +394,8 @@ pub fn build_proof_bundle(receipts: Vec<DuelReceipt>) -> Result<ProofBundle, Str
         schema: PROOF_BUNDLE_SCHEMA_V1.to_string(),
         verdict: "PASS".to_string(),
         passed: true,
+        commit_sha: None,
+        timestamp_utc: None,
         duels_passed: ordered.len(),
         duels_total: EXPECTED_DUEL_IDS.len(),
         quantitative_duel_ids,
@@ -490,12 +606,17 @@ pub fn render_markdown(bundle: &ProofBundle) -> String {
         "- **Verdict:** `{}` ({}/{} duels passed)\n",
         bundle.verdict, bundle.duels_passed, bundle.duels_total
     ));
+    if let Some(sha) = &bundle.commit_sha {
+        out.push_str(&format!("- **Commit:** `{sha}`\n"));
+    }
+    if let Some(ts) = &bundle.timestamp_utc {
+        out.push_str(&format!("- **UTC:** `{ts}`\n"));
+    }
     out.push_str(&format!(
-        "- **Geometric Mean Improvement ({} quantitative duels):** **{:.2}x**\n",
+        "- **Quantitative Head-to-Head Geometric Mean ({} duels with Nix > 0 baseline; excludes qualitative vs-0 counts):** **{:.2}x**\n",
         bundle.quantitative_duel_ids.len(),
         bundle.geometric_mean_improvement_factor
     ));
-    out.push_str(&format!("- **All-6 Geometric Mean Factor:** **{:.2}x**\n", bundle.all_duels_geometric_mean_factor));
     out.push_str(&format!("- **Schema:** `{}`\n", bundle.schema));
     out.push_str(&format!("- **Content Fingerprint:** `{}`\n\n", bundle.content_fingerprint));
 
@@ -580,11 +701,13 @@ fn format_metric(value: f64, unit: &str) -> String {
 }
 
 fn format_factor(factor: f64, nix_zero: bool) -> String {
-    let suffix = if nix_zero { " (vs 0)" } else { "" };
+    if nix_zero {
+        return format!("{factor:.0} (qualitative, Nix=0)");
+    }
     if factor >= 100.0 {
-        format!("{factor:.1}x{suffix}")
+        format!("{factor:.1}x")
     } else {
-        format!("{factor:.2}x{suffix}")
+        format!("{factor:.2}x")
     }
 }
 

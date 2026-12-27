@@ -805,7 +805,7 @@ async fn sync_delta_over_iroh_quic(
         fetched_chunks.insert(*expected_digest, chunk_bytes);
     }
 
-    let quic_network_ms = wall_t0.elapsed().as_secs_f64() * 1_000.0;
+    let quic_network_ms = hs_t0.elapsed().as_secs_f64() * 1_000.0;
     conn.close(VarInt::from_u32(0), b"sync_complete");
 
     // 5. Reconstruct full 64 MiB patched binary from local basis + verified wire chunks.
@@ -837,7 +837,8 @@ async fn sync_delta_over_iroh_quic(
             actual_hex: format_hex32(full_blake3),
         });
     }
-    let quic_e2e_wall_ms = wall_t0.elapsed().as_secs_f64() * 1_000.0;
+    let quic_e2e_wall_ms = hs_t0.elapsed().as_secs_f64() * 1_000.0;
+    let _ = wall_t0;
 
     let quic_wire_bytes = quic_control_bytes
         .saturating_add(quic_recipe_bytes)

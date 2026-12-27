@@ -199,20 +199,19 @@ def main [
         }
 
         let summary = (
-            $"64 MiB ELF64 + 16 KiB mid-file shift patch over live loopback sockets: "
+            $"Synthetic incompressible 64 MiB PRNG ELF64 + 16 KiB mid-file shift patch over live loopback sockets: "
             + $"Nix HTTP/1.1 NAR transfers ($nix_http_wire_bytes) B in ($duel.nix_http_baseline.http_wall_ms) ms "
             + $"\(($duel.nix_http_baseline.http_throughput_mb_s) MB/s; real nix-store --dump+zstd -3: ($zstd_nar_bytes) B\) "
             + $"vs Mantle L5 FastCDC over live Iroh QUIC ($mantle_quic_wire_bytes) B in "
-            + $"($duel.mantle_quic_delta.quic_network_ms) ms net / ($duel.mantle_quic_delta.quic_e2e_wall_ms) ms e2e "
-            + $"\(($improvement_factor)x wire reduction vs HTTP NAR, ($improvement_vs_zstd)x vs NAR+zstd, "
-            + $"($duel.wall_speedup_network_x)x network wall speedup, ($duel.wall_speedup_e2e_x)x e2e wall speedup, "
-            + $"1-bit wire tamper rejected fail-closed\)."
+            + $"($duel.mantle_quic_delta.quic_network_ms) ms net \(incl. ($duel.mantle_quic_delta.quic_handshake_ms) ms QUIC handshake\) / ($duel.mantle_quic_delta.quic_e2e_wall_ms) ms e2e "
+            + $"\(($improvement_factor)x wire reduction vs HTTP NAR on synthetic shift payload, ($improvement_vs_zstd)x vs NAR+zstd, "
+            + $"($duel.wall_speedup_e2e_x)x e2e loopback wall speedup, 1-bit wire tamper + unauthorized peer rejected fail-closed\)."
         )
 
         {
             schema: "mantle.vs-nix-duel.v1",
             duel_id: "duel_20_sota_loopback_cache",
-            title: "Live Loopback Network Binary Cache Transfer Duel: Real nix-store --dump NAR+zstd over HTTP vs Mantle L5 FastCDC over Live Loopback Iroh QUIC Mesh",
+            title: "Live Loopback Binary Cache Wire Duel (Synthetic 64 MiB Shift): Nix HTTP NAR vs Mantle FastCDC Iroh QUIC",
             passed: $passed,
             nix_metric_label: "Nix HTTP/1.1 NAR live loopback wire bytes",
             nix_value: $nix_http_wire_bytes,
