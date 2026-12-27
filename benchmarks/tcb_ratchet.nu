@@ -1461,7 +1461,7 @@ def main [repo_root: string = "."] {
     if ($g39_gaps_doc.corpus_blake3 != $g39_recomputed_b3) or ($g39_gaps_doc.commit_sha != $g39_commit) or ($g39_gaps_doc.count != $g39_report.compatibility_gaps_count) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 compatibility-gaps.json disagrees with corpus-report.v1.json" }
     }
-    if not (($g39_scoreboard_txt | str contains $g39_commit) and ($g39_scoreboard_txt | str contains ($g39_recomputed_b3 | str substring 0..16))) {
+    if not (($g39_scoreboard_txt | str contains $g39_commit) and ($g39_scoreboard_txt | str contains ($g39_recomputed_b3 | str substring 0..<16))) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 CORPUS_SCOREBOARD.md missing matching commit_sha or corpus_blake3" }
     }
     let g39_ancestor_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g39_commit HEAD } | complete | get exit_code)

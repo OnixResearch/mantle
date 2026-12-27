@@ -1,7 +1,7 @@
 {
   "by_arm": {
     "arm_nixpkgs": 2,
-    "arm_top100": 16
+    "arm_top100": 15
   },
   "by_class": [
     {
@@ -9,7 +9,7 @@
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 12,
+      "count": 11,
       "taxonomy_class": "ParityMismatch"
     },
     {
@@ -17,15 +17,15 @@
       "taxonomy_class": "UnmappedFlakePartsModule"
     }
   ],
-  "commit_sha": "3cdbc04e2e2a219854260f5ce73a554db3767044",
-  "corpus_blake3": "b5af66112c7cafc63b03baba7ed3bc5822f8483975660b40eb7838a82907b3ed",
-  "count": 18,
+  "commit_sha": "7876413d085a295dbae1007ca96e6131bc3c548b",
+  "corpus_blake3": "7ee23373f13ace02afa2bb616f77427f2acd5d9420b266069f2db6c0debd2e0a",
+  "count": 17,
   "gaps": [
     {
       "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
-      "error": "{\"error\":\"static flake migration resolved 5/12 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,hare,lychee,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the tools ",
+      "error": "{\"error\":\"static flake migration resolved 5/11 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,lychee,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the tools local",
       "flake_pattern": "devenv",
       "repo": "cachix/devenv",
       "stage": "mantle_migrate_flake",
@@ -108,16 +108,6 @@
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/oxalica__rust-overlay' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "custom-overlay",
       "repo": "oxalica/rust-overlay",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "bdb15b4c7e0cb49ae091dd43113d0a938afae02c",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nixpkgs-fmt' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-utils",
-      "repo": "nix-community/nixpkgs-fmt",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
     },
