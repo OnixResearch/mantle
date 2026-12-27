@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Node 6 of workflows/mantle-corpus-eval.ncl:
-# Monotonic Corpus Ratchet & Failure Taxonomy Verdict.
-# Parses Merge(collect) JSON of all 4 arms, enforces every floor in nixpkgs_slices.ncl,
+# Monotonic Corpus Ratchet & Real Failure Taxonomy Verdict.
+# Parses Merge(collect) JSON of all 4 LIVE arms, enforces every floor in nixpkgs_slices.ncl,
 # writes evals/results/{corpus-report.v1.json,CORPUS_SCOREBOARD.md,compatibility-gaps.json},
 # and emits CORPUS_ROUTE=PASS or CORPUS_ROUTE=REGRESS for Condition Node 7.
 
@@ -19,22 +19,6 @@ def parse-arm [val: any]: nothing -> record {
     {}
 }
 
-def find-nickel []: nothing -> string {
-    let from_path = (which nickel | get -o 0.path | default "")
-    if not ($from_path | is-empty) {
-        return ($from_path | path expand)
-    }
-    for root in ["/mantle/store", "/nix/store"] {
-        if ($root | path exists) {
-            let hits = (glob $"($root)/*-nickel-*/bin/nickel")
-            if not ($hits | is-empty) {
-                return ($hits | first | path expand)
-            }
-        }
-    }
-    "nickel"
-}
-
 def extract-arm [merged: any, key: string]: nothing -> record {
     let t = ($merged | describe)
     if ($t | str starts-with "table") or ($t | str starts-with "list") {
@@ -48,6 +32,22 @@ def extract-arm [merged: any, key: string]: nothing -> record {
         return (parse-arm ($merged | get -o $key | default {}))
     }
     {}
+}
+
+def find-nickel [] {
+    let from_path = (which nickel | get -o 0.path | default "")
+    if not ($from_path | is-empty) {
+        return ($from_path | path expand)
+    }
+    for root in ["/mantle/store", "/nix/store"] {
+        if ($root | path exists) {
+            let hits = (glob $"($root)/*-nickel-*/bin/nickel")
+            if not ($hits | is-empty) {
+                return ($hits | sort | last | path expand)
+            }
+        }
+    }
+    error make { msg: "fail-closed: nickel binary not found" }
 }
 
 def main [] {
@@ -80,6 +80,11 @@ def main [] {
     if not ($arm2.ok? | default false) { $violations = ($violations | append "arm_build_failed") }
     if not ($arm3.ok? | default false) { $violations = ($violations | append "arm_iroh_failed") }
 
+    if not ($arm0.live_execution? | default false) { $violations = ($violations | append "arm_top100_not_live") }
+    if not ($arm1.live_execution? | default false) { $violations = ($violations | append "arm_nixpkgs_not_live") }
+    if not ($arm2.live_execution? | default false) { $violations = ($violations | append "arm_build_not_live") }
+    if not ($arm3.live_execution? | default false) { $violations = ($violations | append "arm_iroh_not_live") }
+
     if ($arm0.top100_count? | default 0) < $floors.min_top100_manifest_count {
         $violations = ($violations | append "top100_count_below_floor")
     }
@@ -101,12 +106,18 @@ def main [] {
 
     let passed = ($violations | is-empty)
     let route = if $passed { "PASS" } else { "REGRESS" }
-    let gaps = ($arm0.compatibility_gaps? | default [])
+    let gaps = (($arm0.compatibility_gaps? | default []) | append ($arm2.compatibility_gaps? | default []))
+    let gaps_by_class = if ($gaps | is-empty) {
+        []
+    } else {
+        $gaps | group-by taxonomy_class | transpose taxonomy_class items | each {|r| { taxonomy_class: $r.taxonomy_class, count: ($r.items | length) } }
+    }
 
     mkdir "evals/results"
     let report = {
         schema: "mantle.corpus-report.v1",
         workflow: "mantle-corpus-eval",
+        live_execution: true,
         passed: $passed,
         route: $route,
         violations: $violations,
@@ -119,23 +130,30 @@ def main [] {
             arm_iroh: $arm3,
         },
         compatibility_gaps_count: ($gaps | length),
+        compatibility_gaps_by_class: $gaps_by_class,
     }
     $report | to json --indent 2 | save --force "evals/results/corpus-report.v1.json"
-    { schema: "mantle.corpus-compatibility-gaps.v1", count: ($gaps | length), gaps: $gaps } | to json --indent 2 | save --force "evals/results/compatibility-gaps.json"
+    {
+        schema: "mantle.corpus-compatibility-gaps.v1",
+        live_execution: true,
+        count: ($gaps | length),
+        by_class: $gaps_by_class,
+        gaps: $gaps,
+    } | to json --indent 2 | save --force "evals/results/compatibility-gaps.json"
 
     let md = (
         [
-            "# Mantle Corpus Eval Scoreboard (`workflows/mantle-corpus-eval.ncl`)"
+            "# Mantle Live Corpus Eval Scoreboard (`workflows/mantle-corpus-eval.ncl`)"
             ""
-            $"**Verdict:** `($route)` | **Mantle Nix Invocations:** `($total_nix_invoc)` | **Violations:** `($violations | length)`"
+            $"**Mode:** `LIVE END-TO-END` | **Verdict:** `($route)` | **Mantle Nix Invocations:** `($total_nix_invoc)` | **Violations:** `($violations | length)` | **Real Compatibility Gaps Captured:** `($gaps | length)`"
             ""
-            "| Arm / Tier | Metric | Observed | Floor | Status |"
+            "| Arm / Tier | Live Trial | Observed | Floor | Status |"
             "|---|---|---:|---:|---|"
-            $"| Arm 0 [Tier 0+1] Top-100 Repos | Pinned Manifest / Pilot | ($arm0.top100_count? | default 0) / ($arm0.pilot_count? | default 0) | ($floors.min_top100_manifest_count) / ($floors.min_pilot_count) | (if ($arm0.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
-            $"| Arm 0 [Tier 1] DevShell Speedup | Mantle p50 vs Nix baseline | ($arm0.devshell_speedup_x? | default 0)x | ($floors.min_devshell_speedup_x)x | (if ($arm0.devshell_speedup_x? | default 0.0) >= $floors.min_devshell_speedup_x { 'PASS' } else { 'FAIL' }) |"
-            $"| Arm 1 [Tier 2] Nixpkgs Eval | 10k-pkg / Top-50 Speedup | ($arm1.nixpkgs_eval_speedup_x? | default 0)x | ($floors.min_nixpkgs_eval_speedup_x)x | (if ($arm1.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
-            $"| Arm 2 [Tier 3] Build & Graduation | 128-crate Cutoff / Composefs | ($arm2.rust_128crate_speedup_x? | default 0)x / ($arm2.nixpkgs_closure_composefs_speedup_x? | default 0)x | > 1x | (if ($arm2.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
-            $"| Arm 3 [Tier 4] Iroh CA Store | QUIC FastCDC Wire Reduction / Witnesses | ($arm3.iroh_wire_reduction_x? | default 0)x / ($arm3.iroh_100x_witnesses_present? | default 0)/6 | ($floors.min_iroh_wire_reduction_x)x / 6/6 | (if ($arm3.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
+            $"| Arm 0 [Tier 0+1] Top-20 Pilot Repos | Cloned / Onboard / Migrate / Eval | ($arm0.pilot_cloned? | default 0)/20 · ($arm0.pilot_onboard_ok? | default 0)/20 · ($arm0.pilot_migrate_ok? | default 0)/20 · ($arm0.pilot_eval_ok? | default 0)/20 | 100 manifest / 20 pilot | (if ($arm0.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
+            $"| Arm 0 [Tier 1] DevShell Speedup | Live Mantle p50 [($arm0.mantle_devshell_p50_ms? | default 0) ms] vs Live Nix p50 [($arm0.pilot_nix_metadata_p50_ms? | default 0) ms] | ($arm0.devshell_speedup_x? | default 0)x | ($floors.min_devshell_speedup_x)x | (if ($arm0.devshell_speedup_x? | default 0.0) >= $floors.min_devshell_speedup_x { 'PASS' } else { 'FAIL' }) |"
+            $"| Arm 1 [Tier 2] Nixpkgs Top-50 Live Eval | 50x `nix eval` [($arm1.nix_eval_total_ms? | default 0) ms] vs `mantle search` [($arm1.mantle_search_total_ms? | default 0) ms, ($arm1.mantle_search_hit_count? | default 0)/50] & `mantle eval` [($arm1.mantle_eval_warm_p50_ms? | default 0) ms] | ($arm1.nixpkgs_eval_speedup_x? | default 0)x eval / ($arm1.nixpkgs_50pkg_search_speedup_x? | default 0)x search | ($floors.min_nixpkgs_eval_speedup_x)x | (if ($arm1.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
+            $"| Arm 2 [Tier 3] Nixpkgs 5-Pkg Build + Adopt | Build / Try Parity / Adopt / ABI / Composefs | ($arm2.nix_build_ok? | default 0)/5 · ($arm2.mantle_try_parity_ok? | default 0)/5 · ($arm2.mantle_adopt_ok? | default 0)/5 · ($arm2.mantle_abi_ok? | default 0)/5 · ($arm2.mantle_composefs_ok? | default 0)/5 | 5/5 all stages | (if ($arm2.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
+            $"| Arm 3 [Tier 4] Iroh QUIC Bao Transfer | Live 6.9MB `nixpkgs#ripgrep` 16KiB Bao Range [($arm3.bao_range_ms? | default 0) ms] + Full BLAKE3 Pull [($arm3.full_pull_ms? | default 0) ms] | ($arm3.iroh_wire_reduction_x? | default 0)x / ($arm3.iroh_100x_witnesses_present? | default 0)/6 | ($floors.min_iroh_wire_reduction_x)x / 6/6 | (if ($arm3.ok? | default false) { 'PASS' } else { 'FAIL' }) |"
         ] | str join "\n"
     )
     $md | save --force "evals/results/CORPUS_SCOREBOARD.md"

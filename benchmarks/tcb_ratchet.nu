@@ -1351,6 +1351,9 @@ def main [repo_root: string = "."] {
     if not ($g39_report.passed? | default false) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json verdict is not passed" }
     }
+    if not ($g39_report.live_execution? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json must be produced by live_execution=true" }
+    }
     if ($g39_report.mantle_nix_invocations? | default 999) != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 Mantle corpus path invoked Nix ($g39_report.mantle_nix_invocations) times" }
     }
