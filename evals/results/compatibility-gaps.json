@@ -1,37 +1,23 @@
 {
   "by_arm": {
-    "arm_build": 5,
+    "arm_build": 2,
     "arm_nixpkgs": 6,
-    "arm_top100": 24
+    "arm_top100": 18
   },
   "by_class": [
     {
-      "count": 10,
+      "count": 11,
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 24,
+      "count": 15,
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "count": 1,
-      "taxonomy_class": "UnmappedFlakePartsModule"
     }
   ],
-  "commit_sha": "dd253f9f9ee3f1687dd309236d76ffd9a21b76b4",
-  "corpus_blake3": "bd12c41f3227c3ccd40ccc0a47ff18eaa317aee1a7084e464a1ddc66adee7b2b",
-  "count": 35,
+  "commit_sha": "0aa7e14128b56d1d60fc0aec438748fed17fe0dc",
+  "corpus_blake3": "5a0f4b3650dcfc48694062a090e2bc6ae8e7d22e4a7638dab6ed1551918f6f6f",
+  "count": 26,
   "gaps": [
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "b6cc56a63aff4bbf35f9b147820d3ff55a4acdce",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__home-manager' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "nixos-module",
-      "repo": "nix-community/home-manager",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
     {
       "arm": "arm_top100",
       "category": "framework",
@@ -55,30 +41,10 @@
     {
       "arm": "arm_top100",
       "category": "framework",
-      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/hercules-ci__flake-parts' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-parts",
-      "repo": "hercules-ci/flake-parts",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "UnmappedFlakePartsModule"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
       "commit_sha": "c29c9fd2322467c490bd254fbc8bd44c25051aa3",
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__fenix' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "custom-overlay",
       "repo": "nix-community/fenix",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "7828e422d32532c83895af707f10d21153cbf40e",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nix-direnv' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-utils",
-      "repo": "nix-community/nix-direnv",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
     },
@@ -105,22 +71,12 @@
     {
       "arm": "arm_top100",
       "category": "app",
-      "commit_sha": "1c46bfbb6a39db1364c96661c47e79a1b739abf0",
-      "error": "{\"error\":\"static flake migration resolved 0/1 tools (<50% threshold; kind=devshell, unresolved: cspell); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"code\":2,\"kind\":\"eval\"}",
+      "commit_sha": "277bf810a6c08c4e8460c2afd7d2d00ce92bfb6d",
+      "error": "{\"error\":\"static flake migration resolved 33/68 tools (<50% threshold; kind=devshell, unresolved: alejandra,bashInteractive,blueprint-compiler,expat,flatpak-builder,freetype,glycin-loaders,gobject-introspection,gtk4-layer-shell,harfbuzz,kai",
       "flake_pattern": "mkShell",
-      "repo": "sxyazi/yazi",
+      "repo": "ghostty-org/ghostty",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "7aa808ddc635c079ad44363596b3f58c9c9410b3",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/jj-vcs__jj' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-utils",
-      "repo": "jj-vcs/jj",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
@@ -154,16 +110,6 @@
     },
     {
       "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "b72ec21e2ad4a499d8c11f44408120d7cad8bc55",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nushell__nushell' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-utils",
-      "repo": "nushell/nushell",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "bdb15b4c7e0cb49ae091dd43113d0a938afae02c",
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__nixpkgs-fmt' for migration\",\"code\":2,\"kind\":\"eval\"}",
@@ -181,16 +127,6 @@
       "repo": "nix-community/impermanence",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "653d9b9fb1201edc55902db5996e190e260f720c",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/zed-industries__zed' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-utils",
-      "repo": "zed-industries/zed",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_top100",
@@ -216,11 +152,11 @@
       "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "9e29c63dde99a2d80c94b3d024c9768c01544558",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/numtide__devshell' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "error": "{\"error\":\"static flake migration resolved 4/10 tools (<50% threshold; kind=devshell, unresolved: golangci-lint,goreleaser,hub,mdsh,nixpkgs-fmt,webfs); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",\"c",
       "flake_pattern": "mkShell",
       "repo": "numtide/devshell",
       "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
+      "taxonomy_class": "MissingNativeTool"
     },
     {
       "arm": "arm_top100",
@@ -306,37 +242,16 @@
     },
     {
       "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='fd 10.5.1' mantle='fd 10.4.2' ",
-      "stage": "mantle_try_version_parity",
-      "target": "fd",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='starship 1.27.0' mantle='starship 1.26.0' ",
-      "stage": "mantle_try_version_parity",
-      "target": "starship",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0 OpenSSL/3.5.9 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.23.0 nghttp3/1.18.0 mit-krb5/1.22.2' mantle='curl 8.20.0 (x86_64-pc-linux-gnu) libcurl/8.20.0 OpenSSL/3.6.2 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.69.0 ngtcp2/1.22.1 nghttp3/1.15.0 mit-krb5/1.22.1' ",
+      "error": "exit=0 mode=mismatch nix='curl 8.22.0 (x86_64-pc-linux-gnu) libcurl/8.22.0 OpenSSL/3.5.9 zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.70.0 ngtcp2/1.23.0 nghttp3/1.18.0 mit-krb5/1.22.2' mantle='curl 8.23.0 (x86_64-pc-linux-gnu) libcurl/8.23.0 OpenSSL/3.6.5 zlib/1.3.2 brotli/1.2.1 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 nghttp2/1.69.0 ngtcp2/1.22.1 nghttp3/1.15.0 mit-krb5/1.22.2' ",
       "stage": "mantle_try_version_parity",
       "target": "curl",
       "taxonomy_class": "ParityMismatch"
     },
     {
       "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='nickel-lang-cli nickel 1.18.0 (rev cargore)' mantle='nickel-lang-cli nickel 1.16.0 (rev cargore)' ",
+      "error": "exit=0 mode=mismatch nix='git version 2.56.0' mantle='git version 2.56.1' ",
       "stage": "mantle_try_version_parity",
-      "target": "nickel",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_build",
-      "error": "exit=0 mode=mismatch nix='0.116.1' mantle='0.114.1' ",
-      "stage": "mantle_try_version_parity",
-      "target": "nushell",
+      "target": "git",
       "taxonomy_class": "ParityMismatch"
     }
   ],
