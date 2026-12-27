@@ -295,28 +295,9 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn strip_nix_line_comments_for_refs(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    for line in source.lines() {
-        let mut in_quote = false;
-        let mut cut = line.len();
-        for (idx, b) in line.bytes().enumerate() {
-            if b == b'"' {
-                in_quote = !in_quote;
-            } else if b == b'#' && !in_quote {
-                cut = idx;
-                break;
-            }
-        }
-        out.push_str(&line[..cut]);
-        out.push('\n');
-    }
-    out
-}
-
 fn extract_relative_nix_refs(source: &str, base_dir: &Path, canon_root: &Path) -> Vec<(String, PathBuf)> {
     const MAX_REFS_PER_FILE: usize = 16;
-    let cleaned = strip_nix_line_comments_for_refs(source);
+    let cleaned = crunch_shell::flake_static_project::strip_comments_and_multiline_strings(source);
     let bytes = cleaned.as_bytes();
     let mut found = Vec::new();
     let mut idx = 0usize;

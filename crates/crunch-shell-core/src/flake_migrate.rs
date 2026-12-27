@@ -547,20 +547,19 @@ fn parse_double_quoted_string(source: &str, start: usize) -> Result<(String, boo
                     "unterminated escape in double-quoted string".to_string(),
                 ));
             }
-            let esc = bytes[i + 1];
-            match esc {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'$' => out.push('$'),
-                other => {
-                    let ch = char::from(other);
-                    out.push(ch);
-                }
+            let esc_ch = source[i + 1..].chars().next().ok_or_else(|| {
+                FlakeMigrateError::MalformedSyntax("unterminated escape in double-quoted string".to_string())
+            })?;
+            match esc_ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '$' => out.push('$'),
+                other => out.push(other),
             }
-            i += 2;
+            i += 1 + esc_ch.len_utf8();
             continue;
         }
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
@@ -626,13 +625,16 @@ fn parse_indented_string(source: &str, start: usize) -> Result<(String, bool, us
                                 "unterminated escape in ''...'' string".to_string(),
                             ));
                         }
-                        match bytes[i + 3] {
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            other => out.push(char::from(other)),
+                        let esc_ch = source[i + 3..].chars().next().ok_or_else(|| {
+                            FlakeMigrateError::MalformedSyntax("unterminated escape in ''...'' string".to_string())
+                        })?;
+                        match esc_ch {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => out.push(other),
                         }
-                        i += 4;
+                        i += 3 + esc_ch.len_utf8();
                         continue;
                     }
                     _ => {}

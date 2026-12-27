@@ -1468,7 +1468,7 @@ def main [repo_root: string = "."] {
     if $g39_ancestor_rc != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 report commit_sha ($g39_commit) is not an ancestor of HEAD" }
     }
-    let g39_runtime_drift = (^git -C $repo_root diff --name-only $g39_commit HEAD -- src/ux_packages.rs src/shell_cmd.rs src/cli/ux_dispatch.rs crates/crunch-shell-core/src/flake_static_project.rs | str trim)
+    let g39_runtime_drift = (^git -C $repo_root diff --name-only $g39_commit -- src/ crates/crunch-shell-core/src/ crates/mantle-iroh-mesh/src/ | str trim)
     if not ($g39_runtime_drift | is-empty) {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 runtime code modified since report commit ($g39_commit): ($g39_runtime_drift)" }
     }

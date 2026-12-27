@@ -754,9 +754,10 @@ fn strip_line_comments(src: &str) -> String {
 }
 
 /// Strip `# ...` line comments, `/* ... */` block comments, and blank out `'' ... ''` indented
-/// multiline string interiors (`'' ''`) while respecting double-quoted strings and Nix `''`
-/// escapes (`'''`, `''$`, `''\`).
-fn strip_comments_and_multiline_strings(src: &str) -> String {
+/// multiline string interiors (`'' ''`) while respecting double-quoted strings, multi-byte UTF-8
+/// characters, and Nix `''` escapes (`'''`, `''$`, `''\`).
+#[must_use]
+pub fn strip_comments_and_multiline_strings(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
@@ -764,9 +765,13 @@ fn strip_comments_and_multiline_strings(src: &str) -> String {
     while i < bytes.len() {
         if in_dq {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i] as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+                out.push('\\');
+                if let Some(next_ch) = src[i + 1..].chars().next() {
+                    out.push(next_ch);
+                    i += 1 + next_ch.len_utf8();
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             if bytes[i] == b'"' {
@@ -809,7 +814,11 @@ fn strip_comments_and_multiline_strings(src: &str) -> String {
                             continue;
                         }
                         Some(b'\\') => {
-                            i = (i + 4).min(bytes.len());
+                            if let Some(next_ch) = src.get(i + 3..).and_then(|s| s.chars().next()) {
+                                i += 3 + next_ch.len_utf8();
+                            } else {
+                                i = bytes.len();
+                            }
                             continue;
                         }
                         _ => {
@@ -2106,6 +2115,13 @@ mod tests {
         let w8 = analyze_static_flake_project(Some(file_a), &[("shell.nix", file_b)], None, "default").unwrap();
         assert_eq!(w8.kind(), StaticFlakeKind::DevShell);
         assert_eq!(w8.tools(), &["git"]);
+
+        // Multi-byte UTF-8 after backslash inside double-quoted and multiline strings must never panic.
+        let utf8_escapes =
+            "{ pkgs }: pkgs.mkShell { name = \"\\é\"; shellHook = '' ''\\é ''; packages = [ pkgs.jq ]; }";
+        let w9 = analyze_static_flake_project(Some(utf8_escapes), &[], None, "default").unwrap();
+        assert_eq!(w9.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w9.tools(), &["jq"]);
     }
 
     #[test]

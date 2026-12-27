@@ -3009,10 +3009,18 @@ fn cmd_verdict() -> Result<(), String> {
             "min_catalog_eval_cold_speedup_x",
         ),
     ];
-    let min_src_repeats = floors["min_source_compile_repeats"].as_u64().unwrap_or(3);
+    let min_src_repeats = floor_f(&floors, "min_source_compile_repeats")? as u64;
     let src_repeats = arm2["source_compile_duel"]["repeats"].as_u64().unwrap_or(0);
     if !arm2["source_compile_duel"]["ok"].as_bool().unwrap_or(false) || src_repeats < min_src_repeats {
         violations.push("source_compile_duel_failed_or_insufficient_repeats".to_string());
+    }
+    let min_iroh_ratio = floor_f(&floors, "min_iroh_range_payload_ratio_x")?;
+    let iroh_min_ratio = arm3["tiers"]
+        .as_array()
+        .and_then(|tiers| tiers.iter().filter_map(|t| t["range_payload_ratio_x"].as_f64()).reduce(f64::min))
+        .unwrap_or(0.0);
+    if iroh_min_ratio < min_iroh_ratio {
+        violations.push("iroh_range_payload_ratio_below_floor".to_string());
     }
     let mut floor_rows = Vec::new();
     for (metric, observed, floor_key) in checks {
@@ -3025,7 +3033,7 @@ fn cmd_verdict() -> Result<(), String> {
             json!({ "metric": metric, "observed": observed, "floor": floor, "floor_key": floor_key, "pass": pass }),
         );
     }
-    let max_nix = floors["max_nix_invocations_in_mantle_path"].as_u64().unwrap_or(0);
+    let max_nix = floor_f(&floors, "max_nix_invocations_in_mantle_path")? as u64;
     if total_nix > max_nix {
         violations.push("nix_invocations_nonzero".to_string());
     }
