@@ -4,13 +4,13 @@
   "title": "Instant O(1) Closure Materialization: Nix-style Full Unpack vs Mantle L4 Composefs fs-verity + L1 FICLONE CoW",
   "passed": true,
   "nix_metric_label": "Full closure copy/unpack materialization (1,000 files, 64 MiB)",
-  "nix_value": 32.8153,
+  "nix_value": 36.8722,
   "mantle_metric_label": "Mantle L4 O(1) Composefs mount plan (0 bytes copied)",
-  "mantle_value": 0.0083,
+  "mantle_value": 0.0074,
   "unit": "ms",
   "higher_is_better": false,
-  "improvement_factor": 3960.33,
-  "summary": "1,000-file (64.56 MiB) closure: Nix-style full unpack took 32.8153 ms (67698494 B written); Mantle L1 CoW graduate_closure saved 64.53 MiB (99.95%, 943/1000 zero-copy files, 24.6745 ms, source inodes untouched); Mantle L4 O(1) Composefs mount plan took 0.0083 ms (3960.33x faster, 0 files extracted, 0 B copied, 1-bit tamper rejected across page/CAS/superblock).",
+  "improvement_factor": 5007.09,
+  "summary": "1,000-file (64.56 MiB) closure: Nix-style full unpack took 36.8722 ms (67698494 B written); Mantle L1 CoW graduate_closure saved 64.53 MiB (99.95%, 943/1000 zero-copy files, 26.4304 ms, source inodes untouched); Mantle L4 O(1) Composefs mount plan took 0.0074 ms (5007.09x faster, 0 files extracted, 0 B copied, 1-bit tamper rejected across page/CAS/superblock).",
   "reproduce_cmd": "nu proofs/duel_4_composefs_cow.nu",
   "details": {
     "profile": "release",
@@ -22,15 +22,15 @@
       "mib": 64.56
     },
     "nix_full_unpack": {
-      "wall_ms": 32.8153,
+      "wall_ms": 36.8722,
       "copied_bytes": 67698494,
       "files_written": 1000,
       "dirs_created": 121,
       "symlinks_created": 20
     },
     "mantle_l1_cow_graduate": {
-      "wall_ms": 24.6745,
-      "speedup_vs_unpack": 1.33,
+      "wall_ms": 26.4304,
+      "speedup_vs_unpack": 1.4,
       "total_entries": 20,
       "graduated_count": 20,
       "reflinked_files": 0,
@@ -45,9 +45,9 @@
       "interp_paths_verified": 19
     },
     "mantle_l4_composefs_o1": {
-      "image_build_ms": 56.743,
-      "mount_plan_ms": 0.0083,
-      "speedup_vs_unpack": 3960.33,
+      "image_build_ms": 58.838,
+      "mount_plan_ms": 0.0074,
+      "speedup_vs_unpack": 5007.09,
       "indexed_file_count": 1000,
       "unique_cas_blob_count": 810,
       "deduplicated_file_count": 190,

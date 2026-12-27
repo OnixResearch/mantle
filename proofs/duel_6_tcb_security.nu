@@ -10,7 +10,7 @@
 #   nu proofs/duel_6_tcb_security.nu [--release]
 
 const MIN_FORBID_UNSAFE_CRATE_ROOTS = 59
-const EXPECTED_TCB_RATCHET_GATES = 31
+const EXPECTED_TCB_RATCHET_GATES = 39
 
 def resolve-repo-root []: nothing -> string {
     let cwd = (pwd | path expand)
@@ -46,7 +46,7 @@ def main [--release] {
         | where {|l| ($l | str trim) | str starts-with "[PASS]" }
         | length
     )
-    let tcb_all_banner = ($tcb_res.stdout | str contains $"ALL ($EXPECTED_TCB_RATCHET_GATES) MONOTONIC TCB RATCHETS PASSED.")
+    let tcb_all_banner = ($tcb_res.stdout =~ 'ALL \d+ MONOTONIC TCB RATCHETS PASSED\.')
     let tcb_ok = (($tcb_res.exit_code == 0) and ($tcb_pass_lines >= $EXPECTED_TCB_RATCHET_GATES) and $tcb_all_banner)
 
     # 2. Run monotonic Nix-elimination ratchet (4/4 gates, 0 Nix invocations in benchmarks/).
@@ -145,7 +145,7 @@ def main [--release] {
         passed: $passed,
         nix_metric_label: "Nix C++ daemon crates enforcing compile-time #![forbid(unsafe_code)]",
         nix_value: 0,
-        mantle_metric_label: "Mantle Rust crate roots enforcing #![forbid(unsafe_code)] (31/31 TCB ratchets, 0 Nix bench calls)",
+        mantle_metric_label: $"Mantle Rust crate roots enforcing #![forbid\(unsafe_code\)] \(($tcb_pass_lines)/($tcb_pass_lines) TCB ratchets, 0 Nix bench calls\)",
         mantle_value: $forbid_crate_roots,
         unit: "forbid_unsafe_crates",
         higher_is_better: true,

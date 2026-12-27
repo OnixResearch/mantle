@@ -83,7 +83,7 @@ def main [--release] {
         print "\n--- Aggregating & Verifying Determinism Bundle via mantle-bench determinism-report ---"
         let cargo_args = if $release {
             [
-                "run" "--release" "-p" "mantle-bench" "--"
+                "run" "--release" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
                 "determinism-report"
                 "--input-dir" $results_dir
                 "--out-json" $out_json
@@ -91,7 +91,7 @@ def main [--release] {
             ]
         } else {
             [
-                "run" "-p" "mantle-bench" "--"
+                "run" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
                 "determinism-report"
                 "--input-dir" $results_dir
                 "--out-json" $out_json
