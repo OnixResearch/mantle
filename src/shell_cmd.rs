@@ -295,33 +295,63 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+fn strip_nix_line_comments_for_refs(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let mut in_quote = false;
+        let mut cut = line.len();
+        for (idx, b) in line.bytes().enumerate() {
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if b == b'#' && !in_quote {
+                cut = idx;
+                break;
+            }
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
 fn extract_relative_nix_refs(source: &str, base_dir: &Path, canon_root: &Path) -> Vec<(String, PathBuf)> {
     const MAX_REFS_PER_FILE: usize = 16;
-    let bytes = source.as_bytes();
+    let cleaned = strip_nix_line_comments_for_refs(source);
+    let bytes = cleaned.as_bytes();
     let mut found = Vec::new();
-    let mut from = 0usize;
-    while found.len() < MAX_REFS_PER_FILE
-        && let Some(rel) = source.get(from..).and_then(|tail| tail.find("./"))
-    {
-        let at = from + rel;
-        from = at + 2;
-        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'-' | b'/' | b'.')) {
+    let mut idx = 0usize;
+    while found.len() < MAX_REFS_PER_FILE && idx + 2 < bytes.len() {
+        let is_dot_slash = bytes[idx] == b'.' && bytes[idx + 1] == b'/';
+        let is_dotdot_slash =
+            idx + 3 < bytes.len() && bytes[idx] == b'.' && bytes[idx + 1] == b'.' && bytes[idx + 2] == b'/';
+        if !is_dot_slash && !is_dotdot_slash {
+            idx += 1;
             continue;
         }
-        let mut end = at + 2;
+        if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || matches!(bytes[idx - 1], b'_' | b'-' | b'/' | b'.')) {
+            idx += 1;
+            continue;
+        }
+        let mut end = idx + if is_dotdot_slash { 3 } else { 2 };
         while end < bytes.len()
             && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.' | b'/'))
         {
             end += 1;
         }
-        let raw_rel = &source[at..end];
-        if !(raw_rel.ends_with(".nix") || raw_rel.ends_with("devshell.toml")) || raw_rel.contains("..") {
-            continue;
-        }
+        let raw_rel = &cleaned[idx..end];
+        idx = end;
         let candidate = base_dir.join(raw_rel);
-        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+        let resolved_candidate = if raw_rel.ends_with(".nix") || raw_rel.ends_with("devshell.toml") {
+            candidate
+        } else if candidate.is_dir() && candidate.join("default.nix").is_file() {
+            candidate.join("default.nix")
+        } else {
             continue;
         };
+        let Ok(canon) = std::fs::canonicalize(&resolved_candidate) else {
+            continue;
+        };
+        // Fail-closed sandbox check: resolved canonical path must remain inside project_dir.
         if !canon.starts_with(canon_root) || !canon.is_file() {
             continue;
         }
@@ -373,12 +403,15 @@ fn try_static_flake_project_migration(
         }
     }
 
-    // Bounded 2-hop discovery of relative `./...nix` / `./devshell.toml` modules referenced from
-    // `flake.nix` and its first-hop imported modules (e.g. `flake-parts` partitions or
-    // `pkgs.callPackage ./home-manager/devShell.nix`).
+    // Bounded 2-hop discovery of relative `./...nix` / `../...nix` / `./devshell.toml` modules
+    // referenced from `flake.nix`, loaded `aux_candidates`, and their first-hop imported modules.
     let mut hop_sources: Vec<(PathBuf, String)> = Vec::new();
     if let Some(ref src) = flake_nix {
         hop_sources.push((canon_root.clone(), src.clone()));
+    }
+    for (_, path, body) in &aux_owned {
+        let parent = path.parent().unwrap_or(&canon_root).to_path_buf();
+        hop_sources.push((parent, body.clone()));
     }
     for _hop in 0..2 {
         let mut next_hop: Vec<(PathBuf, String)> = Vec::new();
@@ -609,19 +642,30 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
             if candidates.is_empty() {
                 candidates = index.lookup_binary(tool);
             }
-            let active_dir = candidates
-                .first()
-                .and_then(|m| crate::ux_packages::active_profile_store_dir_for_binary(&m.binary))
-                .or_else(|| crate::ux_packages::active_profile_store_dir_for_binary(tool));
+            let tool_active = crate::ux_packages::active_profile_store_dir_for_binary(tool);
+            let mut active_by_bin: BTreeMap<&str, Option<PathBuf>> = BTreeMap::new();
+            for m in &candidates {
+                active_by_bin
+                    .entry(m.binary.as_str())
+                    .or_insert_with(|| crate::ux_packages::active_profile_store_dir_for_binary(&m.binary));
+            }
             let best = candidates
                 .iter()
-                .filter_map(|m| existing_store_dir_with_bin(&roots, m.store_path.as_deref()?))
-                .max_by_key(|dir| {
+                .filter_map(|m| {
+                    let dir = existing_store_dir_with_bin(&roots, m.store_path.as_deref()?)?;
+                    let is_active = active_by_bin
+                        .get(m.binary.as_str())
+                        .and_then(Option::as_ref)
+                        .or(tool_active.as_ref())
+                        .is_some_and(|act| act == &dir);
+                    Some((dir, is_active))
+                })
+                .max_by_key(|(dir, is_active)| {
                     let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let pkg_part = crate::nixpkgs_adhoc::split_store_basename(base).unwrap_or("");
-                    let is_active = active_dir.as_ref().is_some_and(|act| act == dir);
-                    (store_pkg_part_matches(pkg_part, tool), is_active, store_version_key(pkg_part, tool))
-                });
+                    (store_pkg_part_matches(pkg_part, tool), *is_active, store_version_key(pkg_part, tool))
+                })
+                .map(|(dir, _)| dir);
             if let Some(dir) = best {
                 by_tool.insert(tool.clone(), dir);
             }

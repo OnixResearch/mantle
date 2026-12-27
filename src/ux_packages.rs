@@ -355,7 +355,12 @@ fn select_best_index_match<'a>(
     matches: &'a [crate::nix_index_db::NixIndexMatch],
     store_dirs: &[PathBuf],
 ) -> Option<&'a crate::nix_index_db::NixIndexMatch> {
-    let active_dir = matches.first().and_then(|m| active_profile_store_dir_for_binary(&m.binary));
+    let mut active_by_bin: BTreeMap<&str, Option<PathBuf>> = BTreeMap::new();
+    for m in matches {
+        active_by_bin
+            .entry(m.binary.as_str())
+            .or_insert_with(|| active_profile_store_dir_for_binary(&m.binary));
+    }
     matches.iter().min_by(|a, b| {
         let a_exact = a.attr != bare;
         let b_exact = b.attr != bare;
@@ -379,8 +384,14 @@ fn select_best_index_match<'a>(
             .as_deref()
             .or_else(|| b.store_path.as_deref().map(Path::new))
             .map_or((false, Vec::new()), store_path_version_key);
-        let a_active = active_dir.as_ref().is_some_and(|act| a_resolved.as_ref() == Some(act));
-        let b_active = active_dir.as_ref().is_some_and(|act| b_resolved.as_ref() == Some(act));
+        let a_active = active_by_bin
+            .get(a.binary.as_str())
+            .and_then(Option::as_ref)
+            .is_some_and(|act| a_resolved.as_ref() == Some(act));
+        let b_active = active_by_bin
+            .get(b.binary.as_str())
+            .and_then(Option::as_ref)
+            .is_some_and(|act| b_resolved.as_ref() == Some(act));
         b_exists
             .cmp(&a_exists)
             .then_with(|| b_runtime.cmp(&a_runtime))
@@ -1683,6 +1694,9 @@ impl StorePrefixMatcher {
                 other_prefixes.push(p.clone());
             }
         }
+        // Sort heads longest-first so shorter prefixes (e.g. `/nix/`) never shadow custom nested
+        // prefixes ending in `/nix/store/`.
+        store_suffix_heads.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let min_ref_len = if min_prefix == usize::MAX {
             usize::MAX
         } else {

@@ -1327,6 +1327,7 @@ fn devshell_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<DevShellDuel, Str
             "nix_tools_on_path": nix_tools,
             "tool_jaccard": tool_jaccard,
             "exact_store_path_matches": exact_store_match,
+            "active_profile_oracle_note": "offline resolution prefers the host active NixOS/user profile over stale /nix/store GC generations (matching host-pinned nixpkgs without evaluating flake.lock rev/narHash)",
             "parity_ok": parity_ok,
             "mantle_error": mantle_fail,
             "nix_error": nix_fail,
@@ -1358,6 +1359,36 @@ fn collect_store_path_bins(path_var: &str) -> BTreeSet<String> {
     bins
 }
 
+/// Parse `<name>` from `/nix/store/<32-char-hash>-<name>[-<version>]` entries on `PATH`
+/// (exact basename segment parsing, never raw substring matching).
+fn collect_store_path_pkg_names(path_var: &str) -> BTreeSet<String> {
+    let mut pkgs = BTreeSet::new();
+    for dir in env::split_paths(path_var) {
+        let store_dir = if dir.file_name() == Some(OsStr::new("bin")) {
+            dir.parent().unwrap_or(&dir)
+        } else {
+            &dir
+        };
+        let Some(base) = store_dir.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let bytes = base.as_bytes();
+        if bytes.len() <= 33 || bytes[32] != b'-' {
+            continue;
+        }
+        let pkg_full = &base[33..];
+        let name_end = pkg_full
+            .match_indices('-')
+            .find(|(idx, _)| pkg_full.as_bytes().get(idx + 1).is_some_and(u8::is_ascii_digit))
+            .map_or(pkg_full.len(), |(idx, _)| idx);
+        let name = &pkg_full[..name_end];
+        if !name.is_empty() {
+            pkgs.insert(name.to_string());
+        }
+    }
+    pkgs
+}
+
 /// Real `nix print-dev-env` vs `mantle shell --print-env json` parity diff on migrated external
 /// GitHub repositories (bounded sample to keep wall time predictable).
 fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -> Value {
@@ -1367,6 +1398,7 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
     let mut mantle_env_ok = 0usize;
     let mut jaccards = Vec::new();
     let mut declared_overlaps = Vec::new();
+    let mut pkg_recalls = Vec::new();
 
     for (slug, repo_dir) in repos.iter().take(MAX_DIFF_REPOS) {
         let m = mantle.run(&["shell", "--print-env", "json"], Some(repo_dir), 60);
@@ -1377,6 +1409,7 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
         };
         let m_path = find_env_path(&m_env).unwrap_or_default();
         let m_bins = collect_store_path_bins(&m_path);
+        let m_pkgs = collect_store_path_pkg_names(&m_path);
         let m_ok = m.ok() && !m_bins.is_empty();
         if m_ok {
             mantle_env_ok += 1;
@@ -1397,6 +1430,7 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
         };
         let n_path = find_env_path(&n_env).unwrap_or_default();
         let n_bins = collect_store_path_bins(&n_path);
+        let n_pkgs = collect_store_path_pkg_names(&n_path);
         let n_ok = n.ok() && !n_bins.is_empty();
 
         if m_ok && n_ok {
@@ -1410,10 +1444,18 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
             };
             jaccards.push(jaccard);
 
-            // Check how many of Mantle's store-path bins (or declared tool names) appear in Nix's PATH.
+            let pkg_inter = m_pkgs.intersection(&n_pkgs).count();
+            let pkg_recall = if !n_pkgs.is_empty() {
+                round3(pkg_inter as f64 / n_pkgs.len() as f64)
+            } else {
+                0.0
+            };
+            pkg_recalls.push(pkg_recall);
+
+            // Exact match against Nix's store PATH binary names OR parsed store-path package
+            // basenames (no raw substring matching).
             let m_non_core_overlap = if !declared_tools.is_empty() {
-                let matched =
-                    declared_tools.iter().filter(|t| n_bins.contains(*t) || n_path.contains(t.as_str())).count();
+                let matched = declared_tools.iter().filter(|t| n_bins.contains(*t) || n_pkgs.contains(*t)).count();
                 let ov = round3(matched as f64 / declared_tools.len() as f64);
                 declared_overlaps.push(ov);
                 Some((matched, declared_tools.len(), ov))
@@ -1432,6 +1474,9 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
                 "nix_store_bins": n_bins.len(),
                 "intersection_bins": inter.len(),
                 "path_bin_jaccard": jaccard,
+                "mantle_store_pkgs": m_pkgs.len(),
+                "nix_store_pkgs": n_pkgs.len(),
+                "store_pkg_recall": pkg_recall,
                 "declared_tools_matched_in_nix": m_non_core_overlap.map(|(a, _, _)| a),
                 "declared_tools_total": m_non_core_overlap.map(|(_, b, _)| b),
                 "declared_tool_precision": m_non_core_overlap.map(|(_, _, r)| r),
@@ -1453,11 +1498,12 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
     }
 
     json!({
-        "note": "live tool-set diff between migrated `mantle shell --print-env json` and `nix print-dev-env --json` on real external GitHub repos; raw PATH binary Jaccard honestly reflects Nix's full stdenv/transitive closure vs Mantle's statically extracted tool closure",
+        "note": "live tool-set diff between migrated `mantle shell --print-env json` and `nix print-dev-env --json` on real external GitHub repos; declared_tool_precision matches exact Nix PATH bin names or parsed store-path package names (no substring matching); store_pkg_recall and path_bin_jaccard honestly reflect Nix's full stdenv/transitive closure vs Mantle's statically extracted tool closure",
         "repos_sampled": repos.len().min(MAX_DIFF_REPOS),
         "mantle_env_ok": mantle_env_ok,
         "nix_compared_ok": nix_eval_ok,
         "mean_path_bin_jaccard": round3(mean(&jaccards)),
+        "mean_store_pkg_recall": round3(mean(&pkg_recalls)),
         "mean_declared_tool_precision": round3(mean(&declared_overlaps)),
         "repos": rows,
     })
@@ -1970,71 +2016,105 @@ fn nix_build_out(nixpkgs_url: &str, pkg: &str, bin: &str) -> (CmdOut, String) {
 
 /// Real cold from-source compilation + ABI-preserving incremental rebuild duel:
 /// compiles an identical 4-target C++20 DAG (`libcore.so` -> `libmid1.so`, `libmid2.so` ->
-/// `app_bin`, `-std=c++20 -O2`) with a unique per-run salt so neither side can hit a prior cache.
+/// `app_bin`, `-std=c++20 -O2`) across `SOURCE_COMPILE_REPEATS` uniquely salted runs so neither
+/// side can hit a prior cache. Each Nix derivation gets its own isolated source subdir (`src-core`,
+/// `src-mid1`, `src-mid2`, `src-app`) so editing `core.cpp` does NOT invalidate downstream `src`
+/// hashes directly — Nix cascades purely due to `${core}`'s changed output hash.
 fn run_source_compile_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<(Value, Vec<Value>), String> {
-    let scratch = ScratchDir::new("src-compile-duel")?;
-    let root = scratch.path();
-    let src_dir = root.join("src");
-    let inc_dir = src_dir.join("include");
-    let mantle_out = root.join("mantle-out");
-    let nix_dir = root.join("nix-flake");
-    fs::create_dir_all(&inc_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&mantle_out).map_err(|e| e.to_string())?;
-    fs::create_dir_all(nix_dir.join("include")).map_err(|e| e.to_string())?;
-
-    let salt = (now_nanos() % 900_000) as i64 + 100_000;
+    const SOURCE_COMPILE_REPEATS: usize = 3;
     let core_hpp = "extern \"C\" int core_compute(int x);\n";
     let mid1_hpp = "extern \"C\" int mid1_compute(int x);\n";
     let mid2_hpp = "extern \"C\" int mid2_compute(int x);\n";
-    let core_cpp_v1 = format!(
-        "#include \"core.hpp\"\n#include <array>\nnamespace {{\nint priv_fold(int x) {{\n  std::array<int, 4> a{{x, x + 1, x + 2, {}}};\n  return a[0] + a[1] + a[2] + (a[3] % 97);\n}}\n}}\nextern \"C\" int core_compute(int x) {{ return priv_fold(x); }}\n",
-        salt
-    );
-    let core_cpp_v2 = format!(
-        "#include \"core.hpp\"\n#include <array>\nnamespace {{\nint priv_fold_v2(int x) {{\n  std::array<int, 4> a{{x * 2, x + 3, x + 5, {}}};\n  return a[0] + a[1] + a[2] + (a[3] % 89) + 17;\n}}\n}}\nextern \"C\" int core_compute(int x) {{ return priv_fold_v2(x); }}\n",
-        salt
-    );
     let mid1_cpp = "#include \"core.hpp\"\n#include \"mid1.hpp\"\nextern \"C\" int mid1_compute(int x) { return core_compute(x) + 1; }\n";
     let mid2_cpp = "#include \"core.hpp\"\n#include \"mid2.hpp\"\nextern \"C\" int mid2_compute(int x) { return core_compute(x) + 2; }\n";
     let app_cpp = "#include \"mid1.hpp\"\n#include \"mid2.hpp\"\n#include <iostream>\nint main() { std::cout << \"duel=\" << mid1_compute(10) << \":\" << mid2_compute(10) << \"\\n\"; return 0; }\n";
 
-    let write_sources = |base: &Path, core_body: &str| -> Result<(), String> {
-        fs::write(base.join("include/core.hpp"), core_hpp).map_err(|e| e.to_string())?;
-        fs::write(base.join("include/mid1.hpp"), mid1_hpp).map_err(|e| e.to_string())?;
-        fs::write(base.join("include/mid2.hpp"), mid2_hpp).map_err(|e| e.to_string())?;
-        fs::write(base.join("core.cpp"), core_body).map_err(|e| e.to_string())?;
-        fs::write(base.join("mid1.cpp"), mid1_cpp).map_err(|e| e.to_string())?;
-        fs::write(base.join("mid2.cpp"), mid2_cpp).map_err(|e| e.to_string())?;
-        fs::write(base.join("app.cpp"), app_cpp).map_err(|e| e.to_string())?;
-        Ok(())
-    };
-    write_sources(&src_dir, &core_cpp_v1)?;
-    write_sources(&nix_dir, &core_cpp_v1)?;
+    let mut m_cold_times = Vec::new();
+    let mut n_cold_times = Vec::new();
+    let mut m_inc_times = Vec::new();
+    let mut n_inc_times = Vec::new();
+    let mut all_cold_ok = true;
+    let mut all_inc_ok = true;
+    let mut min_abi_skipped = u64::MAX;
+    let mut last_cold_stdout = String::new();
+    let mut last_inc_stdout = String::new();
+    let mut gaps = Vec::new();
+    let sys = format!("{}-{}", env::consts::ARCH, env::consts::OS);
 
-    let manifest_path = root.join("cpp-manifest.json");
-    let flags = json!(["-std=c++20", "-O2"]);
-    let manifest = json!({
-        "libs": [
-            { "name": "core", "sources": [src_dir.join("core.cpp")], "include_dirs": [&inc_dir], "dep_libs": [], "cflags": flags },
-            { "name": "mid1", "sources": [src_dir.join("mid1.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["core"], "cflags": flags },
-            { "name": "mid2", "sources": [src_dir.join("mid2.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["core"], "cflags": flags },
-        ],
-        "bins": [
-            { "name": "app_bin", "sources": [src_dir.join("app.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["mid1", "mid2"], "cflags": flags },
-        ],
-    });
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    for run_idx in 0..SOURCE_COMPILE_REPEATS {
+        let scratch = ScratchDir::new(&format!("src-compile-duel-{run_idx}"))?;
+        let root = scratch.path();
+        let src_dir = root.join("src");
+        let inc_dir = src_dir.join("include");
+        let mantle_out = root.join("mantle-out");
+        let nix_dir = root.join("nix-flake");
+        fs::create_dir_all(&inc_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&mantle_out).map_err(|e| e.to_string())?;
+        for sub in [
+            "src-core/include",
+            "src-mid1/include",
+            "src-mid2/include",
+            "src-app/include",
+        ] {
+            fs::create_dir_all(nix_dir.join(sub)).map_err(|e| e.to_string())?;
+        }
 
-    let flake_nix = format!(
-        r#"{{
+        let salt = (now_nanos() % 900_000) as i64 + 100_000 + (run_idx as i64 * 17);
+        let core_cpp_v1 = format!(
+            "#include \"core.hpp\"\n#include <array>\nnamespace {{\nint priv_fold(int x) {{\n  std::array<int, 4> a{{x, x + 1, x + 2, {}}};\n  return a[0] + a[1] + a[2] + (a[3] % 97);\n}}\n}}\nextern \"C\" int core_compute(int x) {{ return priv_fold(x); }}\n",
+            salt
+        );
+        let core_cpp_v2 = format!(
+            "#include \"core.hpp\"\n#include <array>\nnamespace {{\nint priv_fold_v2(int x) {{\n  std::array<int, 4> a{{x * 2, x + 3, x + 5, {}}};\n  return a[0] + a[1] + a[2] + (a[3] % 89) + 17;\n}}\n}}\nextern \"C\" int core_compute(int x) {{ return priv_fold_v2(x); }}\n",
+            salt
+        );
+
+        fs::write(inc_dir.join("core.hpp"), core_hpp).map_err(|e| e.to_string())?;
+        fs::write(inc_dir.join("mid1.hpp"), mid1_hpp).map_err(|e| e.to_string())?;
+        fs::write(inc_dir.join("mid2.hpp"), mid2_hpp).map_err(|e| e.to_string())?;
+        fs::write(src_dir.join("core.cpp"), &core_cpp_v1).map_err(|e| e.to_string())?;
+        fs::write(src_dir.join("mid1.cpp"), mid1_cpp).map_err(|e| e.to_string())?;
+        fs::write(src_dir.join("mid2.cpp"), mid2_cpp).map_err(|e| e.to_string())?;
+        fs::write(src_dir.join("app.cpp"), app_cpp).map_err(|e| e.to_string())?;
+
+        // Per-target isolated Nix source subdirs (editing src-core/core.cpp leaves
+        // src-mid1/src-mid2/src-app untouched)
+        fs::write(nix_dir.join("src-core/include/core.hpp"), core_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-core/core.cpp"), &core_cpp_v1).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid1/include/core.hpp"), core_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid1/include/mid1.hpp"), mid1_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid1/mid1.cpp"), mid1_cpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid2/include/core.hpp"), core_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid2/include/mid2.hpp"), mid2_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-mid2/mid2.cpp"), mid2_cpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-app/include/mid1.hpp"), mid1_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-app/include/mid2.hpp"), mid2_hpp).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-app/app.cpp"), app_cpp).map_err(|e| e.to_string())?;
+
+        let manifest_path = root.join("cpp-manifest.json");
+        let flags = json!(["-std=c++20", "-O2"]);
+        let manifest = json!({
+            "libs": [
+                { "name": "core", "sources": [src_dir.join("core.cpp")], "include_dirs": [&inc_dir], "dep_libs": [], "cflags": flags },
+                { "name": "mid1", "sources": [src_dir.join("mid1.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["core"], "cflags": flags },
+                { "name": "mid2", "sources": [src_dir.join("mid2.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["core"], "cflags": flags },
+            ],
+            "bins": [
+                { "name": "app_bin", "sources": [src_dir.join("app.cpp")], "include_dirs": [&inc_dir], "dep_libs": ["mid1", "mid2"], "cflags": flags },
+            ],
+        });
+        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+
+        let flake_nix = format!(
+            r#"{{
   inputs.nixpkgs.url = "{nixpkgs_url}";
   outputs = {{ self, nixpkgs }}:
     let
       pkgs = nixpkgs.legacyPackages.{sys};
       core = pkgs.stdenv.mkDerivation {{
         name = "duel-core-{salt}";
-        src = ./.;
+        src = ./src-core;
         dontUnpack = true;
         buildPhase = ''
           $CXX -std=c++20 -O2 -fPIC -shared -I$src/include $src/core.cpp -o libcore.so
@@ -2046,7 +2126,7 @@ fn run_source_compile_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<(Value,
       }};
       mid1 = pkgs.stdenv.mkDerivation {{
         name = "duel-mid1-{salt}";
-        src = ./.;
+        src = ./src-mid1;
         dontUnpack = true;
         buildPhase = ''
           $CXX -std=c++20 -O2 -fPIC -shared -I$src/include $src/mid1.cpp -L${{core}}/lib -lcore -Wl,-rpath,${{core}}/lib -o libmid1.so
@@ -2058,7 +2138,7 @@ fn run_source_compile_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<(Value,
       }};
       mid2 = pkgs.stdenv.mkDerivation {{
         name = "duel-mid2-{salt}";
-        src = ./.;
+        src = ./src-mid2;
         dontUnpack = true;
         buildPhase = ''
           $CXX -std=c++20 -O2 -fPIC -shared -I$src/include $src/mid2.cpp -L${{core}}/lib -lcore -Wl,-rpath,${{core}}/lib -o libmid2.so
@@ -2070,7 +2150,7 @@ fn run_source_compile_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<(Value,
       }};
       app_bin = pkgs.stdenv.mkDerivation {{
         name = "duel-app-{salt}";
-        src = ./.;
+        src = ./src-app;
         dontUnpack = true;
         buildPhase = ''
           $CXX -std=c++20 -O2 -I$src/include $src/app.cpp -L${{mid1}}/lib -L${{mid2}}/lib -L${{core}}/lib -lmid1 -lmid2 -lcore -Wl,-rpath,${{mid1}}/lib:${{mid2}}/lib:${{core}}/lib -o app_bin
@@ -2085,110 +2165,132 @@ fn run_source_compile_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<(Value,
     }};
 }}
 "#,
-        sys = format!("{}-{}", env::consts::ARCH, env::consts::OS),
-    );
-    fs::write(nix_dir.join("flake.nix"), &flake_nix).map_err(|e| e.to_string())?;
-    let nix_path_ref = format!("path:{}", nix_dir.display());
-    let _ = run_host("nix", &["flake", "lock", &nix_path_ref], Some(&nix_dir), 120);
+        );
+        fs::write(nix_dir.join("flake.nix"), &flake_nix).map_err(|e| e.to_string())?;
+        let nix_path_ref = format!("path:{}", nix_dir.display());
+        let _ = run_host("nix", &["flake", "lock", &nix_path_ref], Some(&nix_dir), 120);
 
-    let mf_s = manifest_path.to_string_lossy().into_owned();
-    let mo_s = mantle_out.to_string_lossy().into_owned();
-    let nix_target = format!("{nix_path_ref}#app_bin");
-    let mut gaps = Vec::new();
+        let mf_s = manifest_path.to_string_lossy().into_owned();
+        let mo_s = mantle_out.to_string_lossy().into_owned();
+        let nix_target = format!("{nix_path_ref}#app_bin");
 
-    // 1. Cold from-source compile (both sides build 3 .so libs + 1 binary with unique salt).
-    let m_cold = mantle.run(&["elf", "cpp-build", "--manifest", &mf_s, "--out-dir", &mo_s, "--json"], None, 180);
-    let m_cold_json: Value = serde_json::from_str(&m_cold.stdout).unwrap_or(Value::Null);
-    let n_cold = run_host("nix", &["build", "--no-link", "--print-out-paths", &nix_target], Some(&nix_dir), 300);
+        let m_cold = mantle.run(&["elf", "cpp-build", "--manifest", &mf_s, "--out-dir", &mo_s, "--json"], None, 180);
+        let m_cold_json: Value = serde_json::from_str(&m_cold.stdout).unwrap_or(Value::Null);
+        let n_cold = run_host("nix", &["build", "--no-link", "--print-out-paths", &nix_target], Some(&nix_dir), 300);
 
-    let m_bin = mantle_out.join("app_bin");
-    let n_cold_out = first_line(&n_cold.stdout);
-    let n_cold_bin = Path::new(&n_cold_out).join("bin/app_bin");
-    let m_cold_stdout = if m_cold.ok() && m_bin.is_file() {
-        first_line(&run_host(&m_bin.to_string_lossy(), &[], None, 30).stdout)
-    } else {
-        String::new()
-    };
-    let n_cold_stdout = if n_cold.ok() && n_cold_bin.is_file() {
-        first_line(&run_host(&n_cold_bin.to_string_lossy(), &[], None, 30).stdout)
-    } else {
-        String::new()
-    };
-    let cold_compiled_libs = m_cold_json["compiled_libs"].as_u64().unwrap_or(0);
-    let cold_linked_bins = m_cold_json["linked_bins"].as_u64().unwrap_or(0);
-    let cold_parity = !m_cold_stdout.is_empty() && m_cold_stdout == n_cold_stdout;
-    let cold_ok = m_cold.ok() && n_cold.ok() && cold_compiled_libs == 3 && cold_linked_bins == 1 && cold_parity;
+        let m_bin = mantle_out.join("app_bin");
+        let n_cold_out = first_line(&n_cold.stdout);
+        let n_cold_bin = Path::new(&n_cold_out).join("bin/app_bin");
+        let m_cold_stdout = if m_cold.ok() && m_bin.is_file() {
+            first_line(&run_host(&m_bin.to_string_lossy(), &[], None, 30).stdout)
+        } else {
+            String::new()
+        };
+        let n_cold_stdout = if n_cold.ok() && n_cold_bin.is_file() {
+            first_line(&run_host(&n_cold_bin.to_string_lossy(), &[], None, 30).stdout)
+        } else {
+            String::new()
+        };
+        let cold_compiled_libs = m_cold_json["compiled_libs"].as_u64().unwrap_or(0);
+        let cold_linked_bins = m_cold_json["linked_bins"].as_u64().unwrap_or(0);
+        let cold_parity = !m_cold_stdout.is_empty() && m_cold_stdout == n_cold_stdout;
+        let cold_ok = m_cold.ok() && n_cold.ok() && cold_compiled_libs == 3 && cold_linked_bins == 1 && cold_parity;
+        if cold_ok {
+            m_cold_times.push(m_cold.ms);
+            n_cold_times.push(n_cold.ms);
+            last_cold_stdout = m_cold_stdout.clone();
+        } else {
+            all_cold_ok = false;
+            gaps.push(json!({
+                "arm": "arm_build",
+                "target": "cpp20-4target-dag",
+                "stage": "source_compile_duel_cold",
+                "taxonomy_class": "ParityMismatch",
+                "error": format!("run={run_idx} m='{}' n='{}' m_err='{}' n_err='{}'", m_cold_stdout, n_cold_stdout, m_cold.err_text(100), n_cold.err_text(100)),
+            }));
+        }
 
-    // 2. Private implementation edit in core.cpp (preserves extern "C" ABI).
-    fs::write(src_dir.join("core.cpp"), &core_cpp_v2).map_err(|e| e.to_string())?;
-    fs::write(nix_dir.join("core.cpp"), &core_cpp_v2).map_err(|e| e.to_string())?;
+        // Private implementation edit in core.cpp only (downstream src-mid1/src-mid2/src-app untouched)
+        fs::write(src_dir.join("core.cpp"), &core_cpp_v2).map_err(|e| e.to_string())?;
+        fs::write(nix_dir.join("src-core/core.cpp"), &core_cpp_v2).map_err(|e| e.to_string())?;
 
-    let m_inc = mantle.run(&["elf", "cpp-build", "--manifest", &mf_s, "--out-dir", &mo_s, "--json"], None, 180);
-    let m_inc_json: Value = serde_json::from_str(&m_inc.stdout).unwrap_or(Value::Null);
-    let n_inc = run_host("nix", &["build", "--no-link", "--print-out-paths", &nix_target], Some(&nix_dir), 300);
+        let m_inc = mantle.run(&["elf", "cpp-build", "--manifest", &mf_s, "--out-dir", &mo_s, "--json"], None, 180);
+        let m_inc_json: Value = serde_json::from_str(&m_inc.stdout).unwrap_or(Value::Null);
+        let n_inc = run_host("nix", &["build", "--no-link", "--print-out-paths", &nix_target], Some(&nix_dir), 300);
 
-    let n_inc_out = first_line(&n_inc.stdout);
-    let n_inc_bin = Path::new(&n_inc_out).join("bin/app_bin");
-    let m_inc_stdout = if m_inc.ok() && m_bin.is_file() {
-        first_line(&run_host(&m_bin.to_string_lossy(), &[], None, 30).stdout)
-    } else {
-        String::new()
-    };
-    let n_inc_stdout = if n_inc.ok() && n_inc_bin.is_file() {
-        first_line(&run_host(&n_inc_bin.to_string_lossy(), &[], None, 30).stdout)
-    } else {
-        String::new()
-    };
-    let inc_compiled_libs = m_inc_json["compiled_libs"].as_u64().unwrap_or(99);
-    let inc_linked_bins = m_inc_json["linked_bins"].as_u64().unwrap_or(99);
-    let abi_skipped = m_inc_json["skipped_downstream_via_abi_cutoff"].as_u64().unwrap_or(0);
-    let inc_changed = !m_inc_stdout.is_empty() && m_inc_stdout != m_cold_stdout;
-    let inc_parity = inc_changed && m_inc_stdout == n_inc_stdout;
-    let inc_ok =
-        m_inc.ok() && n_inc.ok() && inc_compiled_libs == 1 && inc_linked_bins == 0 && abi_skipped >= 2 && inc_parity;
-
-    let ok = cold_ok && inc_ok;
-    if !ok {
-        gaps.push(json!({
-            "arm": "arm_build",
-            "target": "cpp20-4target-dag",
-            "stage": "source_compile_duel",
-            "taxonomy_class": "ParityMismatch",
-            "error": format!(
-                "cold_ok={cold_ok} (m='{}' n='{}' m_err='{}' n_err='{}') inc_ok={inc_ok} (m='{}' n='{}' skipped={abi_skipped})",
-                m_cold_stdout, n_cold_stdout, m_cold.err_text(100), n_cold.err_text(100), m_inc_stdout, n_inc_stdout
-            ),
-        }));
+        let n_inc_out = first_line(&n_inc.stdout);
+        let n_inc_bin = Path::new(&n_inc_out).join("bin/app_bin");
+        let m_inc_stdout = if m_inc.ok() && m_bin.is_file() {
+            first_line(&run_host(&m_bin.to_string_lossy(), &[], None, 30).stdout)
+        } else {
+            String::new()
+        };
+        let n_inc_stdout = if n_inc.ok() && n_inc_bin.is_file() {
+            first_line(&run_host(&n_inc_bin.to_string_lossy(), &[], None, 30).stdout)
+        } else {
+            String::new()
+        };
+        let inc_compiled_libs = m_inc_json["compiled_libs"].as_u64().unwrap_or(99);
+        let inc_linked_bins = m_inc_json["linked_bins"].as_u64().unwrap_or(99);
+        let abi_skipped = m_inc_json["skipped_downstream_via_abi_cutoff"].as_u64().unwrap_or(0);
+        let inc_changed = !m_inc_stdout.is_empty() && m_inc_stdout != m_cold_stdout;
+        let inc_parity = inc_changed && m_inc_stdout == n_inc_stdout;
+        let inc_ok = m_inc.ok()
+            && n_inc.ok()
+            && inc_compiled_libs == 1
+            && inc_linked_bins == 0
+            && abi_skipped >= 2
+            && inc_parity;
+        if inc_ok {
+            m_inc_times.push(m_inc.ms);
+            n_inc_times.push(n_inc.ms);
+            min_abi_skipped = min_abi_skipped.min(abi_skipped);
+            last_inc_stdout = m_inc_stdout;
+        } else {
+            all_inc_ok = false;
+            gaps.push(json!({
+                "arm": "arm_build",
+                "target": "cpp20-4target-dag",
+                "stage": "source_compile_duel_incremental",
+                "taxonomy_class": "ParityMismatch",
+                "error": format!("run={run_idx} m='{}' n='{}' skipped={abi_skipped}", m_inc_stdout, n_inc_stdout),
+            }));
+        }
     }
-    let cold_speedup = if cold_ok { ratio(n_cold.ms, m_cold.ms) } else { 0.0 };
-    let inc_speedup = if inc_ok { ratio(n_inc.ms, m_inc.ms) } else { 0.0 };
+
+    let ok = all_cold_ok && all_inc_ok && m_cold_times.len() == SOURCE_COMPILE_REPEATS;
+    let cold_m_p50 = percentile(&m_cold_times, 0.5);
+    let cold_n_p50 = percentile(&n_cold_times, 0.5);
+    let inc_m_p50 = percentile(&m_inc_times, 0.5);
+    let inc_n_p50 = percentile(&n_inc_times, 0.5);
+    let cold_speedup = if ok { ratio(cold_n_p50, cold_m_p50) } else { 0.0 };
+    let inc_speedup = if ok { ratio(inc_n_p50, inc_m_p50) } else { 0.0 };
 
     Ok((
         json!({
-            "note": "real uncached from-source C++20 compilation (3 shared libs + 1 binary, unique per-run salt); Nix runs 4 sandboxed stdenv.mkDerivation builds while `mantle elf cpp-build` compiles directly with local c++ + ELF .dynsym ABI early cutoff CAS",
-            "salt": salt,
+            "note": "real uncached from-source C++20 compilation across 3 uniquely salted repeats (per-target Nix src subdirs so private core.cpp edits cascade purely via output-hash, not src=./.); asymmetric isolation (sandboxed stdenv.mkDerivation vs local c++ + .dynsym ABI early cutoff CAS), so correctness & ABI early cutoff are gated while speed ratios are informational",
+            "repeats": SOURCE_COMPILE_REPEATS,
+            "asymmetric_isolation": true,
             "cold": {
-                "mantle_ms": m_cold.ms,
-                "nix_ms": n_cold.ms,
+                "mantle": stats(&m_cold_times),
+                "nix": stats(&n_cold_times),
+                "mantle_ms": cold_m_p50,
+                "nix_ms": cold_n_p50,
                 "speedup_x": cold_speedup,
-                "mantle_compiled_libs": cold_compiled_libs,
-                "mantle_linked_bins": cold_linked_bins,
-                "mantle_stdout": m_cold_stdout,
-                "nix_stdout": n_cold_stdout,
-                "output_parity_ok": cold_parity,
-                "ok": cold_ok,
+                "sample_stdout": last_cold_stdout,
+                "output_parity_ok": all_cold_ok,
+                "ok": all_cold_ok,
             },
             "incremental_private_edit": {
-                "mantle_ms": m_inc.ms,
-                "nix_ms": n_inc.ms,
+                "mantle": stats(&m_inc_times),
+                "nix": stats(&n_inc_times),
+                "mantle_ms": inc_m_p50,
+                "nix_ms": inc_n_p50,
                 "speedup_x": inc_speedup,
-                "mantle_compiled_libs": inc_compiled_libs,
-                "mantle_linked_bins": inc_linked_bins,
-                "abi_early_cutoff_skipped": abi_skipped,
-                "mantle_stdout": m_inc_stdout,
-                "nix_stdout": n_inc_stdout,
-                "output_parity_ok": inc_parity,
-                "ok": inc_ok,
+                "abi_early_cutoff_skipped": if min_abi_skipped == u64::MAX { 0 } else { min_abi_skipped },
+                "sample_stdout": last_inc_stdout,
+                "output_parity_ok": all_inc_ok,
+                "ok": all_inc_ok,
             },
             "ok": ok,
         }),
@@ -2415,6 +2517,7 @@ fn cmd_arm_build() -> Result<(), String> {
         "targets_total": n,
         "nix_fetch_ok": c("nix_fetch"),
         "mantle_try_parity_ok": c("try_parity"),
+        "active_profile_oracle_note": "mantle try prefers active host NixOS/user profile store paths over stale /nix/store GC generations (matches host-pinned nixpkgs without evaluating flake.lock rev/narHash)",
         "mantle_adopt_ok": c("adopt"),
         "mantle_abi_ok": c("abi"),
         "mantle_composefs_ok": c("composefs"),
@@ -2864,11 +2967,12 @@ fn cmd_verdict() -> Result<(), String> {
         violations.push("mantle_bin_not_in_mantle_store".to_string());
     }
 
-    // Strictly like-for-like / precision-verified gated metrics ONLY (warm catalog & Iroh payload
-    // ratio are informational).
+    // Strictly like-for-like / functional / precision-verified gated metrics ONLY (warm catalog,
+    // Iroh payload ratio, and asymmetric-isolation C++20 speed ratios are informational).
     let checks: [(&str, f64, &str); 10] = [
         ("top100_count", arm0["top100_count"].as_f64().unwrap_or(0.0), "min_top100_manifest_count"),
         ("pilot_count", arm0["pilot_count"].as_f64().unwrap_or(0.0), "min_pilot_count"),
+        ("trial_cloned", arm0["trial_cloned"].as_f64().unwrap_or(0.0), "min_trial_cloned"),
         (
             "search_exact_hits",
             arm1["mantle_search_hit_count"].as_f64().unwrap_or(0.0),
@@ -2885,6 +2989,11 @@ fn cmd_verdict() -> Result<(), String> {
             "min_real_devshell_migrations",
         ),
         (
+            "migrated_devshell_compared",
+            arm0["migrated_devshell_parity_diff"]["nix_compared_ok"].as_f64().unwrap_or(0.0),
+            "min_migrated_devshell_compared",
+        ),
+        (
             "migrated_devshell_precision",
             arm0["migrated_devshell_parity_diff"]["mean_declared_tool_precision"].as_f64().unwrap_or(0.0),
             "min_migrated_devshell_precision",
@@ -2899,17 +3008,12 @@ fn cmd_verdict() -> Result<(), String> {
             arm1["catalog_eval_cold_speedup_x"].as_f64().unwrap_or(0.0),
             "min_catalog_eval_cold_speedup_x",
         ),
-        (
-            "source_compile_cold_speedup_x",
-            arm2["source_compile_duel"]["cold"]["speedup_x"].as_f64().unwrap_or(0.0),
-            "min_source_compile_cold_speedup_x",
-        ),
-        (
-            "source_compile_incremental_speedup_x",
-            arm2["source_compile_duel"]["incremental_private_edit"]["speedup_x"].as_f64().unwrap_or(0.0),
-            "min_source_compile_incremental_speedup_x",
-        ),
     ];
+    let min_src_repeats = floors["min_source_compile_repeats"].as_u64().unwrap_or(3);
+    let src_repeats = arm2["source_compile_duel"]["repeats"].as_u64().unwrap_or(0);
+    if !arm2["source_compile_duel"]["ok"].as_bool().unwrap_or(false) || src_repeats < min_src_repeats {
+        violations.push("source_compile_duel_failed_or_insufficient_repeats".to_string());
+    }
     let mut floor_rows = Vec::new();
     for (metric, observed, floor_key) in checks {
         let floor = floor_f(&floors, floor_key)?;
@@ -3055,7 +3159,7 @@ fn render_scoreboard(r: &Value) -> String {
         pf(a0["ok"].as_bool().unwrap_or(false)),
     ));
     md.push_str(&format!(
-        "| Arm 0 DevShell activation | `mantle shell --print-env json` p50 {} ms (σ {}) vs `nix print-dev-env --json` p50 {} ms (σ {}), same pinned fixture, {} warmup + {} runs, tool parity {} (jaccard {}, exact store paths {}/3) | {}x | {}x | {} |\n",
+        "| Arm 0 DevShell activation | `mantle shell --print-env json` p50 {} ms (σ {}) vs `nix print-dev-env --json` p50 {} ms (σ {}), same pinned fixture, {} warmup + {} runs, tool parity {} (jaccard {}, exact store paths {}/3 via active-profile preference) | {}x | {}x | {} |\n",
         fnum(&d["mantle"]["p50_ms"]),
         fnum(&d["mantle"]["stddev_ms"]),
         fnum(&d["nix"]["p50_ms"]),
@@ -3070,14 +3174,17 @@ fn render_scoreboard(r: &Value) -> String {
         pf(d["ok"].as_bool().unwrap_or(false) && fnum(&a0["devshell_speedup_x"]) >= fnum(&f["min_devshell_activation_speedup_x"])),
     ));
     md.push_str(&format!(
-        "| Arm 0 Migrated DevShell diff | live `mantle shell --print-env json` vs `nix print-dev-env --json` across {} migrated external repos ({} Nix-compared): mean declared-tool precision {} · mean raw PATH bin Jaccard {} | {} prec | {} | {} |\n",
+        "| Arm 0 Migrated DevShell diff | live `mantle shell --print-env json` vs `nix print-dev-env --json` across {} migrated external repos ({} Nix-compared, min {}): mean declared-tool precision {} (exact bin/pkg match) · mean store-pkg recall {} · mean raw PATH bin Jaccard {} | {} prec | {} | {} |\n",
         unum(&md_diff["repos_sampled"]),
         unum(&md_diff["nix_compared_ok"]),
+        unum(&f["min_migrated_devshell_compared"]),
         fnum(&md_diff["mean_declared_tool_precision"]),
+        fnum(&md_diff["mean_store_pkg_recall"]),
         fnum(&md_diff["mean_path_bin_jaccard"]),
         fnum(&md_diff["mean_declared_tool_precision"]),
         fnum(&f["min_migrated_devshell_precision"]),
-        pf(fnum(&md_diff["mean_declared_tool_precision"]) >= fnum(&f["min_migrated_devshell_precision"])),
+        pf(fnum(&md_diff["mean_declared_tool_precision"]) >= fnum(&f["min_migrated_devshell_precision"])
+            && unum(&md_diff["nix_compared_ok"]) >= unum(&f["min_migrated_devshell_compared"])),
     ));
     md.push_str(&format!(
         "| Arm 1 Catalog eval (cold) | `mantle eval --no-cache` p50 {} ms vs `nix eval --json --expr` p50 {} ms, identical data, output parity {} | {}x | {}x | {} |\n",
@@ -3110,9 +3217,12 @@ fn render_scoreboard(r: &Value) -> String {
         fnum(&l["lookup_ratio_x"]),
     ));
     md.push_str(&format!(
-        "| Arm 2 Cold + Incremental C++20 Compile | uncached 4-target C++20 DAG (3 `.so` + 1 bin, salted): cold `mantle elf cpp-build` {} ms vs `nix build` {} ms (**{}x**, stdout parity {}) · private-edit incremental {} ms ({} downstream skipped via `.dynsym` ABI early cutoff) vs `nix build` {} ms (**{}x**, stdout parity {}) | {}x / {}x | {}x / {}x | {} |\n",
+        "| Arm 2 Cold + Incremental C++20 Compile *(speed ratio informational; asymmetric isolation, parity & ABI cutoff gated)* | {} salted repeats, per-target Nix `src` subdirs: cold `mantle elf cpp-build` p50 {} ms (σ {}) vs sandboxed `nix build` p50 {} ms (σ {}, **{}x**, stdout parity {}) · private-edit incremental p50 {} ms ({} downstream skipped via `.dynsym` ABI early cutoff) vs `nix build` p50 {} ms (**{}x**, stdout parity {}) | {}x / {}x (info) | {} runs + parity | {} |\n",
+        unum(&sc["repeats"]),
         fnum(&sc["cold"]["mantle_ms"]),
+        fnum(&sc["cold"]["mantle"]["stddev_ms"]),
         fnum(&sc["cold"]["nix_ms"]),
+        fnum(&sc["cold"]["nix"]["stddev_ms"]),
         fnum(&sc["cold"]["speedup_x"]),
         pf(sc["cold"]["output_parity_ok"].as_bool().unwrap_or(false)),
         fnum(&sc["incremental_private_edit"]["mantle_ms"]),
@@ -3122,11 +3232,8 @@ fn render_scoreboard(r: &Value) -> String {
         pf(sc["incremental_private_edit"]["output_parity_ok"].as_bool().unwrap_or(false)),
         fnum(&sc["cold"]["speedup_x"]),
         fnum(&sc["incremental_private_edit"]["speedup_x"]),
-        fnum(&f["min_source_compile_cold_speedup_x"]),
-        fnum(&f["min_source_compile_incremental_speedup_x"]),
-        pf(sc["ok"].as_bool().unwrap_or(false)
-            && fnum(&sc["cold"]["speedup_x"]) >= fnum(&f["min_source_compile_cold_speedup_x"])
-            && fnum(&sc["incremental_private_edit"]["speedup_x"]) >= fnum(&f["min_source_compile_incremental_speedup_x"])),
+        unum(&f["min_source_compile_repeats"]),
+        pf(sc["ok"].as_bool().unwrap_or(false) && unum(&sc["repeats"]) >= unum(&f["min_source_compile_repeats"])),
     ));
     md.push_str(&format!(
         "| Arm 2 Closure inspection *(informational)* | `mantle tree --depth 2` p50 {} ms (max {} ms) vs `nix path-info -Sh` p50 {} ms (max {} ms) across {} packages | {}x | — | {} |\n",
@@ -3139,7 +3246,7 @@ fn render_scoreboard(r: &Value) -> String {
         pf(unum(&a2["mantle_tree_ok"]) == unum(&a2["targets_total"])),
     ));
     md.push_str(&format!(
-        "| Arm 2 Package Fetch/Run Parity, Relocation, ABI & Composefs | same Nix output path: nix fetch {} · adopt {} · ABI digest equal {} · composefs {} · `mantle tree` {} (of {}, all required) · strict `mantle try` version parity vs pinned nixpkgs **{}/{}** (ratchet floor {}; every drift listed in gaps) | {}/{} parity | {} | {} |\n",
+        "| Arm 2 Package Fetch/Run Parity, Relocation, ABI & Composefs | same Nix output path: nix fetch {} · adopt {} · ABI digest equal {} · composefs {} · `mantle tree` {} (of {}, all required) · strict `mantle try` version parity vs host-pinned nixpkgs **{}/{}** *(prefers active host profile over stale `/nix/store` generations; not `flake.lock` rev eval)* | {}/{} parity | {} | {} |\n",
         unum(&a2["nix_fetch_ok"]),
         unum(&a2["mantle_adopt_ok"]),
         unum(&a2["mantle_abi_ok"]),
@@ -3148,7 +3255,6 @@ fn render_scoreboard(r: &Value) -> String {
         unum(&a2["targets_total"]),
         unum(&a2["mantle_try_parity_ok"]),
         unum(&a2["targets_total"]),
-        fnum(&f["min_try_pinned_version_parity"]),
         unum(&a2["mantle_try_parity_ok"]),
         unum(&a2["targets_total"]),
         fnum(&f["min_try_pinned_version_parity"]),

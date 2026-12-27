@@ -352,13 +352,26 @@ pub fn analyze_static_flake_project(
     let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut declared_set: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Strict `flake_migrate::migrate_flake_nix` (devShell-scoped token parser) on any source that is
-    //    not a NixOS/flake-parts option-definition module (`mkOption`).
-    for &(_, src) in &combined_sources {
-        if is_option_schema_module(src) {
+    // 1. Clean comments (`# ...`, `/* ... */`) and blank out `'' ... ''` multiline string interiors
+    //    (e.g. `shellHook` bash text and `mkOption` doc examples) so they never leak fake tools or
+    //    corrupt brace/bracket depth, while raw source is still used for `export VAR=...` env.
+    let cleaned: Vec<(&str, String)> = combined_sources
+        .iter()
+        .map(|&(label, src)| {
+            if label.ends_with("devshell.toml") {
+                (label, strip_line_comments(src))
+            } else {
+                (label, strip_comments_and_multiline_strings(src))
+            }
+        })
+        .collect();
+
+    // 2. Strict `flake_migrate::migrate_flake_nix` (devShell-scoped token parser) on cleaned Nix.
+    for (label, text) in &cleaned {
+        if label.ends_with("devshell.toml") {
             continue;
         }
-        if let Ok(strict_witness) = crate::flake_migrate::migrate_flake_nix(src, "migrated/flake") {
+        if let Ok(strict_witness) = crate::flake_migrate::migrate_flake_nix(text, "migrated/flake") {
             for tool in strict_witness.tools() {
                 insert_tool(&mut shell_tools, tool.source_attr.as_str());
             }
@@ -373,58 +386,56 @@ pub fn analyze_static_flake_project(
         }
     }
 
-    // 2. Locate real devShell bodies across flake.nix, nix/devShell.nix, shell.nix, devenv.nix,
-    //    devshell.toml, and bounded relative `.nix` imports.
-    let cleaned: Vec<(&str, String)> =
-        combined_sources.iter().map(|&(label, src)| (label, strip_line_comments(src))).collect();
-    let mut regions: Vec<DevShellRegion<'_>> = Vec::new();
+    // 3. Locate real devShell bodies per file with file-local `let` scoping (preventing cross-file
+    //    `let` variable collisions).
+    let mut regions: Vec<(usize, DevShellRegion<'_>)> = Vec::new();
+    let mut per_file_lets: Vec<(BTreeMap<String, Vec<String>>, BTreeSet<String>)> = Vec::with_capacity(cleaned.len());
     let mut has_packages = false;
-    let mut let_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut local_let_names: BTreeSet<String> = BTreeSet::new();
-    for (label, text) in &cleaned {
+    for (file_idx, (label, text)) in cleaned.iter().enumerate() {
+        let mut file_let_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut file_local_names: BTreeSet<String> = BTreeSet::new();
         if label.ends_with("devshell.toml") {
             extract_devshell_toml_tools(text, &mut shell_tools);
-            continue;
-        }
-        if is_option_schema_module(text) {
-            extract_declared_inputs(text, &mut declared_set);
+            per_file_lets.push((file_let_bindings, file_local_names));
             continue;
         }
         if label.ends_with("devenv.nix") {
-            push_region(&mut regions, true, text);
-        } else if is_dedicated_shell_file(label) {
-            push_region(&mut regions, false, text);
+            push_indexed_region(&mut regions, file_idx, true, text);
+        } else if is_dedicated_shell_file(label) && !is_option_schema_module(text) {
+            push_indexed_region(&mut regions, file_idx, false, text);
         }
         for region in find_devshell_regions(text) {
-            push_region(&mut regions, region.is_devenv, region.body);
+            push_indexed_region(&mut regions, file_idx, region.is_devenv, region.body);
         }
-        extract_let_bindings(text, &mut let_bindings, &mut local_let_names);
+        extract_let_bindings(text, &mut file_let_bindings, &mut file_local_names);
         if declares_packages(text) {
             has_packages = true;
         }
         extract_pkgs_refs(text, &mut package_refs);
         extract_declared_inputs(text, &mut declared_set);
+        per_file_lets.push((file_let_bindings, file_local_names));
     }
     for &(_, src) in &combined_sources {
         extract_env_from_nix(src, &mut env_vars);
     }
 
-    for region in &regions {
+    for (file_idx, region) in &regions {
+        let (file_let_bindings, file_local_names) = &per_file_lets[*file_idx];
+        let mut region_tools: BTreeSet<String> = BTreeSet::new();
+        extract_region_tools(region.body, file_let_bindings, file_local_names, &mut region_tools);
+        extract_devenv_languages(region.body, &mut region_tools);
+        for local_name in file_local_names {
+            if file_let_bindings.get(local_name).is_some_and(|v| !v.is_empty()) {
+                region_tools.remove(local_name);
+            }
+        }
         let target = if region.is_devenv {
             &mut devenv_tools
         } else {
             &mut shell_tools
         };
-        extract_region_tools(region.body, &let_bindings, &local_let_names, target);
-        extract_devenv_languages(region.body, target);
-    }
-
-    // Remove local `let`-bound helper names (e.g. `wrappedCargo`, `formatter`) unless explicitly
-    // resolved via `pkgs.<name>` or `inherit (pkgs) <name>` (which don't add local-only wrappers).
-    for local_name in &local_let_names {
-        if let_bindings.get(local_name).is_some_and(|v| !v.is_empty()) {
-            shell_tools.remove(local_name);
-            devenv_tools.remove(local_name);
+        for tool in region_tools {
+            insert_tool(target, &tool);
         }
     }
 
@@ -433,15 +444,16 @@ pub fn analyze_static_flake_project(
         .map(parse_lock_provenance)
         .unwrap_or_default();
 
-    // 3. Toolchain overlays only count when declared AND referenced inside a devShell body (or a `let`
-    //    binding pulled into that devShell body).
+    // 4. Toolchain overlays only count when declared AND referenced inside a devShell body (or a
+    //    same-file `let` binding pulled into that devShell body).
     for &(input_key, needles, implied) in TOOLCHAIN_INPUTS {
         if !is_input_declared(input_key, &declared_set, &locked_inputs) {
             continue;
         }
-        let referenced = regions.iter().any(|r| {
+        let referenced = regions.iter().any(|(file_idx, r)| {
+            let (file_let_bindings, _) = &per_file_lets[*file_idx];
             needles.iter().any(|needle| contains_word(r.body, needle))
-                || let_bindings.iter().any(|(var, raw_items)| {
+                || file_let_bindings.iter().any(|(var, raw_items)| {
                     contains_word(r.body, var) && raw_items.iter().any(|item| needles.contains(&item.as_str()))
                 })
         });
@@ -519,9 +531,14 @@ fn is_option_schema_module(text: &str) -> bool {
     contains_word(text, "mkOption") || contains_word(text, "mkFlakeOption")
 }
 
-fn push_region<'a>(regions: &mut Vec<DevShellRegion<'a>>, is_devenv: bool, body: &'a str) {
+fn push_indexed_region<'a>(
+    regions: &mut Vec<(usize, DevShellRegion<'a>)>,
+    file_idx: usize,
+    is_devenv: bool,
+    body: &'a str,
+) {
     if regions.len() < MAX_DEVSHELL_REGIONS {
-        regions.push(DevShellRegion { is_devenv, body });
+        regions.push((file_idx, DevShellRegion { is_devenv, body }));
     }
 }
 
@@ -734,6 +751,91 @@ fn strip_line_comments(src: &str) -> String {
         cleaned.push('\n');
     }
     cleaned
+}
+
+/// Strip `# ...` line comments, `/* ... */` block comments, and blank out `'' ... ''` indented
+/// multiline string interiors (`'' ''`) while respecting double-quoted strings and Nix `''`
+/// escapes (`'''`, `''$`, `''\`).
+fn strip_comments_and_multiline_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        if in_dq {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_dq = false;
+            }
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Line comment `# ...`
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        // Indented multiline string `'' ... ''`
+        if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+            out.push_str("'' ''");
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    match bytes.get(i + 2) {
+                        Some(b'\'' | b'$') => {
+                            i += 3;
+                            continue;
+                        }
+                        Some(b'\\') => {
+                            i = (i + 4).min(bytes.len());
+                            continue;
+                        }
+                        _ => {
+                            i += 2;
+                            break;
+                        }
+                    }
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_dq = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// True when `needle` occurs in `haystack` delimited by non-identifier bytes.
@@ -1979,6 +2081,31 @@ mod tests {
         )
         .unwrap();
         assert!(!w6.kind().is_environment());
+
+        // File with BOTH mkOption AND a real devShell must still extract the real devShell,
+        // while ignoring block comments and multiline string interiors.
+        let mixed_option_and_shell = r#"
+        { pkgs, lib, ... }: {
+          options.foo = lib.mkOption { description = '' pkgs.mkShell { packages = [ pkgs.wget ]; } ''; };
+          /* pkgs.mkShell { packages = [ pkgs.bat ]; } */
+          devShells.default = pkgs.mkShell {
+            packages = [ pkgs.ripgrep ];
+            shellHook = ''
+              let fake = [ pkgs.curl ]; in { [ }
+            '';
+          };
+        }
+        "#;
+        let w7 = analyze_static_flake_project(Some(mixed_option_and_shell), &[], None, "default").unwrap();
+        assert_eq!(w7.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w7.tools(), &["ripgrep"]);
+
+        // Per-file `let` scoping: a `let git = [ ... ];` in aux file A must not strip `git` in file B.
+        let file_a = "let git = [ pkgs.bat ]; in { foo = git; }";
+        let file_b = "{ pkgs }: pkgs.mkShell { packages = [ pkgs.git ]; }";
+        let w8 = analyze_static_flake_project(Some(file_a), &[("shell.nix", file_b)], None, "default").unwrap();
+        assert_eq!(w8.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w8.tools(), &["git"]);
     }
 
     #[test]

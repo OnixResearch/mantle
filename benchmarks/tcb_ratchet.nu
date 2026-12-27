@@ -1412,42 +1412,67 @@ def main [repo_root: string = "."] {
             error make { msg: $"[tcb-ratchet] FAIL: Gate 39 ($arm_key).runner_verified is not true" }
         }
     }
-    let g39_top100 = ($g39_report.arms?.arm_top100?.top100_count? | default 0)
-    let g39_pilot = ($g39_report.arms?.arm_top100?.pilot_count? | default 0)
-    let g39_real_mig = ($g39_report.arms?.arm_top100?.trial_real_devshell_migrations? | default 0)
-    let g39_ds_x = ($g39_report.arms?.arm_top100?.devshell_speedup_x? | default 0.0)
-    let g39_cold_x = ($g39_report.arms?.arm_nixpkgs?.catalog_eval_cold_speedup_x? | default 0.0)
-    let g39_search_hits = ($g39_report.arms?.arm_nixpkgs?.mantle_search_hit_count? | default 0)
-    let g39_try_parity = ($g39_report.arms?.arm_build?.mantle_try_parity_ok? | default 0)
-    let g39_tree_ok = ($g39_report.arms?.arm_build?.mantle_tree_ok? | default 0)
-    if $g39_top100 < ($g39_floors.min_top100_manifest_count? | default 100) or $g39_pilot < ($g39_floors.min_pilot_count? | default 20) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus counts regressed [top100=($g39_top100), pilot=($g39_pilot)]" }
+    let g39_top100 = ($g39_report.arms.arm_top100.top100_count)
+    let g39_pilot = ($g39_report.arms.arm_top100.pilot_count)
+    let g39_cloned = ($g39_report.arms.arm_top100.trial_cloned)
+    let g39_real_mig = ($g39_report.arms.arm_top100.trial_real_devshell_migrations)
+    let g39_ds_x = ($g39_report.arms.arm_top100.devshell_speedup_x)
+    let g39_cold_x = ($g39_report.arms.arm_nixpkgs.catalog_eval_cold_speedup_x)
+    let g39_search_hits = ($g39_report.arms.arm_nixpkgs.mantle_search_hit_count)
+    let g39_try_parity = ($g39_report.arms.arm_build.mantle_try_parity_ok)
+    let g39_tree_ok = ($g39_report.arms.arm_build.mantle_tree_ok)
+    let g39_mig_compared = ($g39_report.arms.arm_top100.migrated_devshell_parity_diff.nix_compared_ok)
+    let g39_mig_prec = ($g39_report.arms.arm_top100.migrated_devshell_parity_diff.mean_declared_tool_precision)
+    let g39_src_duel_ok = ($g39_report.arms.arm_build.source_compile_duel.ok)
+    let g39_src_repeats = ($g39_report.arms.arm_build.source_compile_duel.repeats)
+    let g39_iroh_min_ratio = ($g39_report.arms.arm_iroh.tiers | each {|t| $t.range_payload_ratio_x } | math min)
+    # Fail-closed strict floor lookups (no silent fallback defaults on key drift)
+    if $g39_top100 < $g39_floors.min_top100_manifest_count or $g39_pilot < $g39_floors.min_pilot_count or $g39_cloned < $g39_floors.min_trial_cloned {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus counts regressed [top100=($g39_top100), pilot=($g39_pilot), cloned=($g39_cloned)]" }
     }
-    if $g39_real_mig < ($g39_floors.min_real_devshell_migrations? | default 5) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 real_devshell_migrations ($g39_real_mig) below floor" }
+    if $g39_real_mig < $g39_floors.min_real_devshell_migrations {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 real_devshell_migrations ($g39_real_mig) below floor ($g39_floors.min_real_devshell_migrations)" }
     }
-    if $g39_ds_x < ($g39_floors.min_devshell_activation_speedup_x? | default 3.0) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 devshell_speedup_x ($g39_ds_x) below floor" }
+    if $g39_ds_x < $g39_floors.min_devshell_activation_speedup_x {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 devshell_speedup_x ($g39_ds_x) below floor ($g39_floors.min_devshell_activation_speedup_x)" }
     }
-    if $g39_cold_x < ($g39_floors.min_catalog_eval_cold_speedup_x? | default 1.5) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 catalog_eval_cold_speedup_x ($g39_cold_x) below floor" }
+    if $g39_cold_x < $g39_floors.min_catalog_eval_cold_speedup_x {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 catalog_eval_cold_speedup_x ($g39_cold_x) below floor ($g39_floors.min_catalog_eval_cold_speedup_x)" }
     }
-    if $g39_search_hits < ($g39_floors.min_search_exact_hits? | default 90) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 search_exact_hits ($g39_search_hits) below floor" }
+    if $g39_search_hits < $g39_floors.min_search_exact_hits {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 search_exact_hits ($g39_search_hits) below floor ($g39_floors.min_search_exact_hits)" }
     }
-    if $g39_try_parity < ($g39_floors.min_try_pinned_version_parity? | default 4) or $g39_tree_ok < 10 {
+    if $g39_try_parity < $g39_floors.min_try_pinned_version_parity or $g39_tree_ok < 10 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 arm_build parity/tree regressed [try=($g39_try_parity), tree=($g39_tree_ok)]" }
     }
-    let g39_mig_prec = ($g39_report.arms?.arm_top100?.migrated_devshell_parity_diff?.mean_declared_tool_precision? | default 0.0)
-    let g39_src_cold_x = ($g39_report.arms?.arm_build?.source_compile_duel?.cold?.speedup_x? | default 0.0)
-    let g39_src_inc_x = ($g39_report.arms?.arm_build?.source_compile_duel?.incremental_private_edit?.speedup_x? | default 0.0)
-    if $g39_mig_prec < ($g39_floors.min_migrated_devshell_precision? | default 0.80) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 migrated_devshell_precision ($g39_mig_prec) below floor" }
+    if $g39_mig_compared < $g39_floors.min_migrated_devshell_compared or $g39_mig_prec < $g39_floors.min_migrated_devshell_precision {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 migrated_devshell_diff regressed [compared=($g39_mig_compared), prec=($g39_mig_prec)]" }
     }
-    if $g39_src_cold_x < ($g39_floors.min_source_compile_cold_speedup_x? | default 2.5) or $g39_src_inc_x < ($g39_floors.min_source_compile_incremental_speedup_x? | default 10.0) {
-        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 source_compile_duel regressed [cold=($g39_src_cold_x)x, inc=($g39_src_inc_x)x]" }
+    if (not $g39_src_duel_ok) or $g39_src_repeats < $g39_floors.min_source_compile_repeats {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 source_compile_duel regressed [ok=($g39_src_duel_ok), repeats=($g39_src_repeats)]" }
     }
-    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, clean_head=true, corpus_b3=($g39_recomputed_b3 | str substring 0..12), real_mig=($g39_real_mig), prec=($g39_mig_prec), cold=($g39_cold_x)x, ds=($g39_ds_x)x, cpp=($g39_src_cold_x)x/($g39_src_inc_x)x, nix=0, verdict=PASS]"
+    if $g39_iroh_min_ratio < $g39_floors.min_iroh_range_payload_ratio_x {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 iroh min range payload ratio ($g39_iroh_min_ratio) below floor ($g39_floors.min_iroh_range_payload_ratio_x)" }
+    }
+    # Cross-check compatibility-gaps.json & CORPUS_SCOREBOARD.md consistency + runtime code freshness
+    let g39_gaps_doc = (open ($repo_root | path join "evals/results/compatibility-gaps.json"))
+    let g39_scoreboard_txt = (open --raw ($repo_root | path join "evals/results/CORPUS_SCOREBOARD.md"))
+    let g39_commit = ($g39_report.commit_sha)
+    if ($g39_gaps_doc.corpus_blake3 != $g39_recomputed_b3) or ($g39_gaps_doc.commit_sha != $g39_commit) or ($g39_gaps_doc.count != $g39_report.compatibility_gaps_count) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 compatibility-gaps.json disagrees with corpus-report.v1.json" }
+    }
+    if not (($g39_scoreboard_txt | str contains $g39_commit) and ($g39_scoreboard_txt | str contains ($g39_recomputed_b3 | str substring 0..16))) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 CORPUS_SCOREBOARD.md missing matching commit_sha or corpus_blake3" }
+    }
+    let g39_ancestor_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g39_commit HEAD } | complete | get exit_code)
+    if $g39_ancestor_rc != 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 report commit_sha ($g39_commit) is not an ancestor of HEAD" }
+    }
+    let g39_runtime_drift = (^git -C $repo_root diff --name-only $g39_commit HEAD -- src/ux_packages.rs src/shell_cmd.rs src/cli/ux_dispatch.rs crates/crunch-shell-core/src/flake_static_project.rs | str trim)
+    if not ($g39_runtime_drift | is-empty) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 runtime code modified since report commit ($g39_commit): ($g39_runtime_drift)" }
+    }
+    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, clean_head=true, corpus_b3=($g39_recomputed_b3 | str substring 0..12), real_mig=($g39_real_mig), prec=($g39_mig_prec) n=($g39_mig_compared), cold=($g39_cold_x)x, ds=($g39_ds_x)x, cpp_repeats=($g39_src_repeats), nix=0, verdict=PASS]"
 
     print "[tcb-ratchet] ALL 39 MONOTONIC TCB RATCHETS PASSED."
 }
