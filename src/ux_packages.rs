@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
@@ -23,9 +22,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use bstr::Finder;
 use crunch_store::store_prefix::CANONICAL_STORE_PREFIXES;
 use crunch_store::store_prefix::CanonicalStorePrefix;
 use crunch_store::store_prefix::NIX_STORE_ROOT;
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -236,7 +237,7 @@ pub fn resolve_try_spec_with_command_hint(
         index_matches = lookup_attr_in_nix_index(bare, system, index_path).unwrap_or_default();
     }
 
-    if let Some(best) = select_best_index_match(bare, &index_matches) {
+    if let Some(best) = select_best_index_match(bare, &index_matches, store_dirs) {
         let local_store_path = best
             .store_path
             .as_deref()
@@ -275,18 +276,117 @@ pub fn resolve_try_spec_with_command_hint(
     }
 }
 
+fn is_non_runtime_store_output(pkg_full: &str) -> bool {
+    const NON_RUNTIME_SUFFIXES: &[&str] = &[
+        "-dev",
+        "-doc",
+        "-man",
+        "-info",
+        "-debug",
+        "-devdoc",
+        "-lib",
+        "-static",
+        "-fish-completions",
+        "-zsh-completions",
+        "-bash-completions",
+    ];
+    NON_RUNTIME_SUFFIXES.iter().any(|suffix| pkg_full.ends_with(suffix))
+}
+
+fn numeric_version_segments(version: &str) -> Vec<u64> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+fn store_path_version_key(store_path: &Path) -> (bool, Vec<u64>) {
+    let Some(base) = store_path.file_name().and_then(OsStr::to_str) else {
+        return (false, Vec::new());
+    };
+    let Some((_, pkg_full)) = split_store_basename(base) else {
+        return (false, Vec::new());
+    };
+    let runtime = !is_non_runtime_store_output(pkg_full);
+    let (_, version) = split_package_name_version(pkg_full);
+    (runtime, version.map_or_else(Vec::new, numeric_version_segments))
+}
+
+/// Active system or user profile store directory providing `bin_name`, if symlinked into a
+/// standard NixOS / Nix user profile (`O(1)` canonicalize of at most 3 paths).
+pub(crate) fn active_profile_store_dir_for_binary(bin_name: &str) -> Option<PathBuf> {
+    if bin_name.is_empty() || bin_name.contains('/') || bin_name.contains('\0') {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(user) = std::env::var("USER")
+        && !user.is_empty()
+        && !user.contains('/')
+    {
+        candidates.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin/{bin_name}")));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        candidates.push(PathBuf::from(home).join(".nix-profile/bin").join(bin_name));
+    }
+    candidates.push(PathBuf::from("/run/current-system/sw/bin").join(bin_name));
+
+    for link in candidates {
+        let Ok(real) = fs::canonicalize(&link) else {
+            continue;
+        };
+        let Some(bin_dir) = real.parent() else {
+            continue;
+        };
+        if bin_dir.file_name() == Some(OsStr::new("bin"))
+            && let Some(store_dir) = bin_dir.parent()
+            && store_dir.file_name().and_then(OsStr::to_str).is_some_and(|n| split_store_basename(n).is_some())
+        {
+            return Some(store_dir.to_path_buf());
+        }
+    }
+    None
+}
+
 fn select_best_index_match<'a>(
     bare: &str,
     matches: &'a [crate::nix_index_db::NixIndexMatch],
+    store_dirs: &[PathBuf],
 ) -> Option<&'a crate::nix_index_db::NixIndexMatch> {
+    let active_dir = matches.first().and_then(|m| active_profile_store_dir_for_binary(&m.binary));
     matches.iter().min_by(|a, b| {
         let a_exact = a.attr != bare;
         let b_exact = b.attr != bare;
-        a_exact
+        let primary = a_exact
             .cmp(&b_exact)
             .then_with(|| a.attr.contains('.').cmp(&b.attr.contains('.')))
             .then_with(|| a.attr.len().cmp(&b.attr.len()))
-            .then_with(|| a.attr.cmp(&b.attr))
+            .then_with(|| a.attr.cmp(&b.attr));
+        if primary != Ordering::Equal {
+            return primary;
+        }
+        let a_resolved = a.store_path.as_deref().and_then(|sp| resolve_existing_store_path(sp, store_dirs));
+        let b_resolved = b.store_path.as_deref().and_then(|sp| resolve_existing_store_path(sp, store_dirs));
+        let a_exists = a_resolved.as_ref().is_some_and(|p| p.join("bin").is_dir());
+        let b_exists = b_resolved.as_ref().is_some_and(|p| p.join("bin").is_dir());
+        let (a_runtime, a_ver) = a_resolved
+            .as_deref()
+            .or_else(|| a.store_path.as_deref().map(Path::new))
+            .map_or((false, Vec::new()), store_path_version_key);
+        let (b_runtime, b_ver) = b_resolved
+            .as_deref()
+            .or_else(|| b.store_path.as_deref().map(Path::new))
+            .map_or((false, Vec::new()), store_path_version_key);
+        let a_active = active_dir.as_ref().is_some_and(|act| a_resolved.as_ref() == Some(act));
+        let b_active = active_dir.as_ref().is_some_and(|act| b_resolved.as_ref() == Some(act));
+        b_exists
+            .cmp(&a_exists)
+            .then_with(|| b_runtime.cmp(&a_runtime))
+            .then_with(|| b_ver.cmp(&a_ver))
+            .then_with(|| b_active.cmp(&a_active))
+            .then_with(|| a.store_path.cmp(&b.store_path))
     })
 }
 
@@ -307,7 +407,8 @@ fn resolve_existing_store_path(store_path: &str, store_dirs: &[PathBuf]) -> Opti
 
 fn find_local_store_path_for_attr(attr: &str, preferred_bin: Option<&str>, store_dirs: &[PathBuf]) -> Option<PathBuf> {
     let attr_tail = attr.rsplit('.').next().unwrap_or(attr);
-    let mut fallback: Option<PathBuf> = None;
+    let active_dir = preferred_bin.and_then(active_profile_store_dir_for_binary);
+    let mut best: Option<((bool, bool, bool, Vec<u64>, bool), PathBuf)> = None;
 
     for dir in store_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -321,27 +422,24 @@ fn find_local_store_path_for_attr(attr: &str, preferred_bin: Option<&str>, store
             let Some((_, pkg_full)) = split_store_basename(name_str) else {
                 continue;
             };
-            let (pkg_name, _) = split_package_name_version(pkg_full);
+            let (pkg_name, version) = split_package_name_version(pkg_full);
             if pkg_name != attr && pkg_name != attr_tail {
                 continue;
             }
             let path = entry.path();
-            if let Some(bin) = preferred_bin
-                && path.join("bin").join(bin).exists()
-            {
-                return Some(path);
-            }
-            if path.join("bin").is_dir() {
-                if fallback.as_ref().is_none_or(|p| !p.join("bin").is_dir()) {
-                    fallback = Some(path);
-                }
-            } else if fallback.is_none() {
-                fallback = Some(path);
+            let has_preferred = preferred_bin.is_some_and(|bin| path.join("bin").join(bin).exists());
+            let has_bin = has_preferred || path.join("bin").is_dir();
+            let runtime = !is_non_runtime_store_output(pkg_full);
+            let ver = version.map_or_else(Vec::new, numeric_version_segments);
+            let is_active = active_dir.as_ref().is_some_and(|act| act == &path);
+            let key = (has_preferred, has_bin, runtime, ver, is_active);
+            if best.as_ref().is_none_or(|(cur_key, _)| key > *cur_key) {
+                best = Some((key, path));
             }
         }
     }
 
-    fallback
+    best.map(|(_, path)| path)
 }
 
 fn find_local_store_path_for_spec(bare: &str, store_dirs: &[PathBuf]) -> Option<(String, PathBuf, Option<String>)> {
@@ -1249,25 +1347,42 @@ pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureT
 
     let root = normalize_closure_root(root_path);
     let store_prefixes = detect_store_prefixes(&root);
+    let matcher = StorePrefixMatcher::new(&store_prefixes);
 
     let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut frontier: Vec<PathBuf> = Vec::new();
     let mut raw_nodes: HashMap<PathBuf, (u64, Vec<PathBuf>)> = HashMap::new();
 
     visited.insert(root.clone());
-    queue.push_back(root.clone());
+    frontier.push(root.clone());
 
-    while let Some(current) = queue.pop_front() {
-        let (self_bytes, mut refs) = scan_node_size_and_refs(&current, &store_prefixes)?;
-        refs.retain(|r| r != &current);
-        refs.sort();
-        refs.dedup();
-        for ref_path in &refs {
-            if visited.len() < MAX_CLOSURE_NODES && visited.insert(ref_path.clone()) {
-                queue.push_back(ref_path.clone());
+    while !frontier.is_empty() {
+        let scanned: Vec<(PathBuf, u64, Vec<PathBuf>)> = if frontier.len() == 1 {
+            let node = frontier.pop().unwrap_or_default();
+            let (self_bytes, refs) = scan_node_size_and_refs(&node, &matcher)?;
+            vec![(node, self_bytes, refs)]
+        } else {
+            let batch = std::mem::take(&mut frontier);
+            batch
+                .into_par_iter()
+                .map(|node| {
+                    let (self_bytes, refs) = scan_node_size_and_refs(&node, &matcher)?;
+                    Ok((node, self_bytes, refs))
+                })
+                .collect::<Result<Vec<_>, RunError>>()?
+        };
+
+        for (current, self_bytes, mut refs) in scanned {
+            refs.retain(|r| r != &current);
+            refs.sort();
+            refs.dedup();
+            for ref_path in &refs {
+                if visited.len() < MAX_CLOSURE_NODES && visited.insert(ref_path.clone()) {
+                    frontier.push(ref_path.clone());
+                }
             }
+            raw_nodes.insert(current, (self_bytes, refs));
         }
-        raw_nodes.insert(current, (self_bytes, refs));
     }
 
     // Filter direct_refs to nodes present in raw_nodes (in case MAX_CLOSURE_NODES capped BFS).
@@ -1275,25 +1390,49 @@ pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureT
         refs.retain(|r| visited.contains(r));
     }
 
-    let mut nodes_by_path: HashMap<PathBuf, ClosureNode> = HashMap::with_capacity(raw_nodes.len());
-    let total_closure_bytes: u64 = raw_nodes.values().map(|(sz, _)| *sz).fold(0u64, u64::saturating_add);
+    // Assign compact integer indices so reachability runs over `Vec<bool>` without PathBuf clones.
+    let mut ordered_paths: Vec<PathBuf> = raw_nodes.keys().cloned().collect();
+    ordered_paths.sort();
+    let path_to_idx: HashMap<&Path, usize> = ordered_paths.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
+    let node_count = ordered_paths.len();
+    let mut sizes: Vec<u64> = Vec::with_capacity(node_count);
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(node_count);
+    for path in &ordered_paths {
+        let (sz, refs) = &raw_nodes[path];
+        sizes.push(*sz);
+        adj.push(refs.iter().filter_map(|r| path_to_idx.get(r.as_path()).copied()).collect());
+    }
+    let root_idx = path_to_idx.get(root.as_path()).copied().unwrap_or(0);
 
-    for (path, (self_bytes, direct_refs)) in &raw_nodes {
-        let reachable = collect_reachable(path, &raw_nodes, None);
-        let closure_bytes: u64 =
-            reachable.iter().filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz)).fold(0u64, u64::saturating_add);
+    let mut nodes_by_path: HashMap<PathBuf, ClosureNode> = HashMap::with_capacity(node_count);
+    let total_closure_bytes: u64 = sizes.iter().copied().fold(0u64, u64::saturating_add);
+    let mut reachable_buf = vec![false; node_count];
+    let mut without_buf = vec![false; node_count];
+    let mut dfs_stack: Vec<usize> = Vec::with_capacity(node_count);
 
-        let unique_bytes = if path == &root {
+    for (idx, path) in ordered_paths.iter().enumerate() {
+        collect_reachable_idx(idx, &adj, None, &mut reachable_buf, &mut dfs_stack);
+        let mut closure_bytes = 0u64;
+        for (i, &is_reach) in reachable_buf.iter().enumerate() {
+            if is_reach {
+                closure_bytes = closure_bytes.saturating_add(sizes[i]);
+            }
+        }
+
+        let unique_bytes = if idx == root_idx {
             closure_bytes
         } else {
-            let without = collect_reachable(&root, &raw_nodes, Some(path));
-            reachable
-                .iter()
-                .filter(|p| !without.contains(*p))
-                .filter_map(|p| raw_nodes.get(p).map(|(sz, _)| *sz))
-                .fold(0u64, u64::saturating_add)
+            collect_reachable_idx(root_idx, &adj, Some(idx), &mut without_buf, &mut dfs_stack);
+            let mut uniq = 0u64;
+            for i in 0..node_count {
+                if reachable_buf[i] && !without_buf[i] {
+                    uniq = uniq.saturating_add(sizes[i]);
+                }
+            }
+            uniq
         };
         let shared_bytes = closure_bytes.saturating_sub(unique_bytes);
+        let (self_bytes, direct_refs) = &raw_nodes[path];
 
         nodes_by_path.insert(path.clone(), ClosureNode {
             store_path: path.clone(),
@@ -1517,12 +1656,130 @@ fn detect_store_prefixes(root: &Path) -> Vec<Vec<u8>> {
     prefixes
 }
 
-fn scan_node_size_and_refs(node_path: &Path, store_prefixes: &[Vec<u8>]) -> Result<(u64, Vec<PathBuf>), RunError> {
+/// Precompiled SIMD matcher for store-path prefixes.
+///
+/// Prefixes ending with `store/` (e.g. `/nix/store/`, `/mantle/store/`, `.../user-store/`) are
+/// matched in a **single** SIMD pass for `b"store/"` followed by a backward prefix check,
+/// eliminating redundant multi-pass scans over large ELF binaries.
+struct StorePrefixMatcher {
+    store_suffix_heads: Vec<Vec<u8>>,
+    other_prefixes: Vec<Vec<u8>>,
+    min_ref_len: usize,
+}
+
+impl StorePrefixMatcher {
+    fn new(prefixes: &[Vec<u8>]) -> Self {
+        let mut store_suffix_heads = Vec::new();
+        let mut other_prefixes = Vec::new();
+        let mut min_prefix = usize::MAX;
+        for p in prefixes {
+            if p.is_empty() {
+                continue;
+            }
+            min_prefix = min_prefix.min(p.len());
+            if let Some(head) = p.strip_suffix(b"store/") {
+                store_suffix_heads.push(head.to_vec());
+            } else {
+                other_prefixes.push(p.clone());
+            }
+        }
+        let min_ref_len = if min_prefix == usize::MAX {
+            usize::MAX
+        } else {
+            min_prefix + NIX_BASE32_HASH_LEN + 2
+        };
+        Self {
+            store_suffix_heads,
+            other_prefixes,
+            min_ref_len,
+        }
+    }
+
+    fn extract_refs_from_slice(
+        &self,
+        data: &[u8],
+        out: &mut BTreeSet<PathBuf>,
+        stat_cache: &mut HashMap<PathBuf, bool>,
+    ) {
+        if data.len() < self.min_ref_len {
+            return;
+        }
+        if !self.store_suffix_heads.is_empty() {
+            let finder = Finder::new(b"store/");
+            let mut pos = 0usize;
+            while pos < data.len()
+                && let Some(rel) = finder.find(&data[pos..])
+            {
+                let suffix_pos = pos + rel;
+                let hash_start = suffix_pos + 6;
+                for head in &self.store_suffix_heads {
+                    if suffix_pos >= head.len() && &data[suffix_pos - head.len()..suffix_pos] == head.as_slice() {
+                        let match_start = suffix_pos - head.len();
+                        try_record_store_ref(data, match_start, hash_start, out, stat_cache);
+                        break;
+                    }
+                }
+                pos = suffix_pos + 6;
+            }
+        }
+        for prefix in &self.other_prefixes {
+            if data.len() < prefix.len() + NIX_BASE32_HASH_LEN + 2 {
+                continue;
+            }
+            let finder = Finder::new(prefix);
+            let mut pos = 0usize;
+            while pos < data.len()
+                && let Some(rel) = finder.find(&data[pos..])
+            {
+                let match_start = pos + rel;
+                let hash_start = match_start + prefix.len();
+                try_record_store_ref(data, match_start, hash_start, out, stat_cache);
+                pos = match_start + 1;
+            }
+        }
+    }
+}
+
+fn try_record_store_ref(
+    data: &[u8],
+    match_start: usize,
+    hash_start: usize,
+    out: &mut BTreeSet<PathBuf>,
+    stat_cache: &mut HashMap<PathBuf, bool>,
+) {
+    let hash_end = hash_start + NIX_BASE32_HASH_LEN;
+    if hash_end + 1 < data.len()
+        && data[hash_end] == b'-'
+        && data[hash_start..hash_end].iter().all(|&b| is_nix_base32(b))
+    {
+        let name_start = hash_end + 1;
+        let mut name_end = name_start;
+        while name_end < data.len() && name_end - name_start < 211 && is_store_name_byte(data[name_end]) {
+            name_end += 1;
+        }
+        if name_end > name_start
+            && let Ok(candidate_str) = std::str::from_utf8(&data[match_start..name_end])
+        {
+            let candidate = PathBuf::from(candidate_str);
+            if !out.contains(&candidate) {
+                let exists =
+                    *stat_cache.entry(candidate.clone()).or_insert_with(|| fs::symlink_metadata(&candidate).is_ok());
+                if exists {
+                    out.insert(candidate);
+                }
+            }
+        }
+    }
+}
+
+fn scan_node_size_and_refs(node_path: &Path, matcher: &StorePrefixMatcher) -> Result<(u64, Vec<PathBuf>), RunError> {
     let mut total_bytes: u64 = 0;
     let mut refs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stat_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut stack: Vec<PathBuf> = vec![node_path.to_path_buf()];
+    let mut files_to_scan: Vec<(PathBuf, usize)> = Vec::new();
     let mut visited_entries: usize = 0;
-    let mut scanned_bytes: usize = 0;
+    let mut planned_scan_bytes: usize = 0;
 
     while let Some(current) = stack.pop() {
         if visited_entries >= MAX_WALK_ENTRIES_PER_NODE {
@@ -1538,7 +1795,7 @@ fn scan_node_size_and_refs(node_path: &Path, store_prefixes: &[Vec<u8>]) -> Resu
             total_bytes = total_bytes.saturating_add(meta.len());
             if let Ok(target) = fs::read_link(&current) {
                 let target_bytes = target.to_string_lossy();
-                extract_store_refs_from_slice(target_bytes.as_bytes(), store_prefixes, &mut refs);
+                matcher.extract_refs_from_slice(target_bytes.as_bytes(), &mut refs, &mut stat_cache);
             }
         } else if ft.is_dir() {
             if let Ok(entries) = fs::read_dir(&current) {
@@ -1547,23 +1804,63 @@ fn scan_node_size_and_refs(node_path: &Path, store_prefixes: &[Vec<u8>]) -> Resu
                 }
             }
         } else if ft.is_file() {
-            total_bytes = total_bytes.saturating_add(meta.len());
-            if scanned_bytes < MAX_SCAN_BYTES_PER_NODE {
-                let budget = (MAX_SCAN_BYTES_PER_NODE - scanned_bytes).min(MAX_SCAN_BYTES_PER_FILE);
-                scanned_bytes =
-                    scanned_bytes.saturating_add(scan_file_for_refs(&current, store_prefixes, budget, &mut refs));
+            let file_len = meta.len();
+            total_bytes = total_bytes.saturating_add(file_len);
+            if file_len >= matcher.min_ref_len as u64 && planned_scan_bytes < MAX_SCAN_BYTES_PER_NODE {
+                let remaining = MAX_SCAN_BYTES_PER_NODE - planned_scan_bytes;
+                let file_cap = usize::try_from(file_len).unwrap_or(MAX_SCAN_BYTES_PER_FILE);
+                let budget = remaining.min(MAX_SCAN_BYTES_PER_FILE).min(file_cap);
+                if budget >= matcher.min_ref_len {
+                    planned_scan_bytes = planned_scan_bytes.saturating_add(budget);
+                    files_to_scan.push((current, budget));
+                }
             }
         }
+    }
+
+    if files_to_scan.len() <= 1 || planned_scan_bytes <= 512 * 1024 {
+        let mut buf = vec![0u8; SCAN_CHUNK_BYTES + SCAN_OVERLAP_BYTES];
+        for (path, budget) in &files_to_scan {
+            scan_file_for_refs(path, matcher, *budget, &mut buf, &mut refs, &mut stat_cache);
+        }
+    } else {
+        let merged = files_to_scan
+            .par_iter()
+            .fold(
+                || {
+                    (
+                        vec![0u8; SCAN_CHUNK_BYTES + SCAN_OVERLAP_BYTES],
+                        BTreeSet::<PathBuf>::new(),
+                        HashMap::<PathBuf, bool>::new(),
+                    )
+                },
+                |(mut buf, mut local_refs, mut local_cache), (path, budget)| {
+                    scan_file_for_refs(path, matcher, *budget, &mut buf, &mut local_refs, &mut local_cache);
+                    (buf, local_refs, local_cache)
+                },
+            )
+            .map(|(_, local_refs, _)| local_refs)
+            .reduce(BTreeSet::new, |mut acc, set| {
+                acc.extend(set);
+                acc
+            });
+        refs.extend(merged);
     }
 
     Ok((total_bytes, refs.into_iter().collect()))
 }
 
-fn scan_file_for_refs(path: &Path, store_prefixes: &[Vec<u8>], max_bytes: usize, out: &mut BTreeSet<PathBuf>) -> usize {
+fn scan_file_for_refs(
+    path: &Path,
+    matcher: &StorePrefixMatcher,
+    max_bytes: usize,
+    buf: &mut [u8],
+    out: &mut BTreeSet<PathBuf>,
+    stat_cache: &mut HashMap<PathBuf, bool>,
+) {
     let Ok(mut file) = fs::File::open(path) else {
-        return 0;
+        return;
     };
-    let mut buf = vec![0u8; SCAN_CHUNK_BYTES + SCAN_OVERLAP_BYTES];
     let mut carry = 0usize;
     let mut total_read = 0usize;
 
@@ -1577,7 +1874,7 @@ fn scan_file_for_refs(path: &Path, store_prefixes: &[Vec<u8>], max_bytes: usize,
         }
         total_read += n;
         let window_len = carry + n;
-        extract_store_refs_from_slice(&buf[..window_len], store_prefixes, out);
+        matcher.extract_refs_from_slice(&buf[..window_len], out, stat_cache);
 
         if window_len > SCAN_OVERLAP_BYTES {
             let keep_start = window_len - SCAN_OVERLAP_BYTES;
@@ -1587,89 +1884,32 @@ fn scan_file_for_refs(path: &Path, store_prefixes: &[Vec<u8>], max_bytes: usize,
             carry = window_len;
         }
     }
-
-    total_read
 }
 
-fn extract_store_refs_from_slice(data: &[u8], store_prefixes: &[Vec<u8>], out: &mut BTreeSet<PathBuf>) {
-    for prefix in store_prefixes {
-        if prefix.is_empty() || data.len() < prefix.len() + NIX_BASE32_HASH_LEN + 2 {
-            continue;
-        }
-        let mut search_start = 0usize;
-        while search_start + prefix.len() + NIX_BASE32_HASH_LEN + 2 <= data.len() {
-            let Some(rel) = find_subslice(&data[search_start..], prefix) else {
-                break;
-            };
-            let match_start = search_start + rel;
-            let hash_start = match_start + prefix.len();
-            let hash_end = hash_start + NIX_BASE32_HASH_LEN;
-            if hash_end + 1 < data.len()
-                && data[hash_end] == b'-'
-                && data[hash_start..hash_end].iter().all(|&b| is_nix_base32(b))
-            {
-                let name_start = hash_end + 1;
-                let mut name_end = name_start;
-                while name_end < data.len() && name_end - name_start < 211 && is_store_name_byte(data[name_end]) {
-                    name_end += 1;
-                }
-                if name_end > name_start
-                    && let Ok(candidate_str) = std::str::from_utf8(&data[match_start..name_end])
-                {
-                    let candidate = PathBuf::from(candidate_str);
-                    if !out.contains(&candidate) && fs::symlink_metadata(&candidate).is_ok() {
-                        out.insert(candidate);
-                    }
-                }
+fn collect_reachable_idx(
+    start: usize,
+    adj: &[Vec<usize>],
+    forbidden: Option<usize>,
+    visited: &mut [bool],
+    stack: &mut Vec<usize>,
+) {
+    visited.fill(false);
+    stack.clear();
+    if forbidden == Some(start) || start >= adj.len() {
+        return;
+    }
+    visited[start] = true;
+    stack.push(start);
+
+    while let Some(curr) = stack.pop() {
+        for &next in &adj[curr] {
+            if forbidden == Some(next) || visited[next] {
+                continue;
             }
-            search_start = match_start + 1;
+            visited[next] = true;
+            stack.push(next);
         }
     }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let first = *needle.first()?;
-    let mut pos = 0usize;
-    while pos + needle.len() <= haystack.len() {
-        let rel = haystack[pos..].iter().position(|&b| b == first)?;
-        let candidate = pos + rel;
-        if candidate + needle.len() > haystack.len() {
-            return None;
-        }
-        if &haystack[candidate..candidate + needle.len()] == needle {
-            return Some(candidate);
-        }
-        pos = candidate + 1;
-    }
-    None
-}
-
-fn collect_reachable(
-    start: &Path,
-    graph: &HashMap<PathBuf, (u64, Vec<PathBuf>)>,
-    forbidden: Option<&Path>,
-) -> HashSet<PathBuf> {
-    let mut visited = HashSet::new();
-    if forbidden.is_some_and(|f| f == start) {
-        return visited;
-    }
-    let mut queue = VecDeque::new();
-    visited.insert(start.to_path_buf());
-    queue.push_back(start.to_path_buf());
-
-    while let Some(curr) = queue.pop_front() {
-        if let Some((_, refs)) = graph.get(&curr) {
-            for next in refs {
-                if forbidden.is_some_and(|f| f == next.as_path()) {
-                    continue;
-                }
-                if visited.insert(next.clone()) {
-                    queue.push_back(next.clone());
-                }
-            }
-        }
-    }
-    visited
 }
 
 fn build_tree_lines(

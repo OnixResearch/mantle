@@ -29,16 +29,17 @@ use alloc::vec::Vec;
 use serde::Serialize;
 
 const MAX_FLAKE_FILE_BYTES: usize = 512 * 1024;
-const MAX_AUX_FILES: usize = 8;
+const MAX_AUX_FILES: usize = 16;
 const MAX_TOOLS: usize = 256;
 const MAX_LOCKED_INPUTS: usize = 128;
 const MAX_ENV_VARS: usize = 128;
 const MAX_DEVSHELL_REGIONS: usize = 64;
 const MAX_REGION_BYTES: usize = 128 * 1024;
 const MAX_ANCHOR_GAP_BYTES: usize = 256;
-const MAX_REGION_CONTINUATIONS: usize = 3;
+const MAX_REGION_CONTINUATIONS: usize = 4;
 const MAX_LOCK_FIELD_BYTES: usize = 256;
 const MAX_PROVENANCE_ENV_BYTES: usize = 2048;
+const MAX_LET_BINDINGS: usize = 128;
 
 /// `pkgs.<ident>.<suffix>` selectors that still denote the package `<ident>` itself.
 const PACKAGE_SELECTOR_SUFFIXES: &[&str] = &[
@@ -55,9 +56,20 @@ const PACKAGE_SELECTOR_SUFFIXES: &[&str] = &[
 /// declared (flake.nix `inputs` or a root `flake.lock` input, by name or upstream repo) AND one of
 /// the needles is referenced inside a real devShell body.
 const TOOLCHAIN_INPUTS: &[(&str, &[&str], &[&str])] = &[
-    ("rust-overlay", &["rust-bin", "rust-overlay"], &["rustc", "cargo"]),
-    ("fenix", &["fenix"], &["rustc", "cargo"]),
-    ("crane", &["craneLib"], &["rustc", "cargo"]),
+    (
+        "rust-overlay",
+        &[
+            "rust-bin",
+            "rust-overlay",
+            "rustToolchain",
+            "rustShellToolchain",
+            "mkRustBin",
+            "toolchain",
+        ],
+        &["rustc", "cargo"],
+    ),
+    ("fenix", &["fenix", "rustToolchain", "toolchain"], &["rustc", "cargo"]),
+    ("crane", &["craneLib", "rustToolchain"], &["rustc", "cargo"]),
     ("zig-overlay", &["zigpkgs", "zig-overlay"], &["zig"]),
 ];
 
@@ -357,20 +369,28 @@ pub fn analyze_static_flake_project(
         }
     }
 
-    // 2. Locate real devShell bodies across flake.nix, nix/devShell.nix, shell.nix, devenv.nix.
+    // 2. Locate real devShell bodies across flake.nix, nix/devShell.nix, shell.nix, devenv.nix,
+    //    devshell.toml, and bounded relative `.nix` imports.
     let cleaned: Vec<(&str, String)> =
         combined_sources.iter().map(|&(label, src)| (label, strip_line_comments(src))).collect();
     let mut regions: Vec<DevShellRegion<'_>> = Vec::new();
     let mut has_packages = false;
+    let mut let_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut local_let_names: BTreeSet<String> = BTreeSet::new();
     for (label, text) in &cleaned {
+        if label.ends_with("devshell.toml") {
+            extract_devshell_toml_tools(text, &mut shell_tools);
+            continue;
+        }
         if label.ends_with("devenv.nix") {
             push_region(&mut regions, true, text);
-        } else if label.ends_with("shell.nix") || label.ends_with("Shell.nix") {
+        } else if label.ends_with("shell.nix") || label.ends_with("Shell.nix") || label.ends_with("shells.nix") {
             push_region(&mut regions, false, text);
         }
         for region in find_devshell_regions(text) {
             push_region(&mut regions, region.is_devenv, region.body);
         }
+        extract_let_bindings(text, &mut let_bindings, &mut local_let_names);
         if declares_packages(text) {
             has_packages = true;
         }
@@ -387,8 +407,17 @@ pub fn analyze_static_flake_project(
         } else {
             &mut shell_tools
         };
-        extract_region_tools(region.body, target);
+        extract_region_tools(region.body, &let_bindings, &local_let_names, target);
         extract_devenv_languages(region.body, target);
+    }
+
+    // Remove local `let`-bound helper names (e.g. `wrappedCargo`, `formatter`) unless explicitly
+    // resolved via `pkgs.<name>` or `inherit (pkgs) <name>` (which don't add local-only wrappers).
+    for local_name in &local_let_names {
+        if let_bindings.get(local_name).is_some_and(|v| !v.is_empty()) {
+            shell_tools.remove(local_name);
+            devenv_tools.remove(local_name);
+        }
     }
 
     let locked_inputs = flake_lock_json
@@ -396,12 +425,18 @@ pub fn analyze_static_flake_project(
         .map(parse_lock_provenance)
         .unwrap_or_default();
 
-    // 3. Toolchain overlays only count when declared AND referenced inside a devShell body.
+    // 3. Toolchain overlays only count when declared AND referenced inside a devShell body (or a `let`
+    //    binding pulled into that devShell body).
     for &(input_key, needles, implied) in TOOLCHAIN_INPUTS {
         if !is_input_declared(input_key, &declared_set, &locked_inputs) {
             continue;
         }
-        let referenced = regions.iter().any(|r| needles.iter().any(|needle| contains_word(r.body, needle)));
+        let referenced = regions.iter().any(|r| {
+            needles.iter().any(|needle| contains_word(r.body, needle))
+                || let_bindings.iter().any(|(var, raw_items)| {
+                    contains_word(r.body, var) && raw_items.iter().any(|item| needles.contains(&item.as_str()))
+                })
+        });
         if referenced {
             for &tool in implied {
                 insert_tool(&mut shell_tools, tool);
@@ -621,12 +656,16 @@ fn is_nix_helper_ident(s: &str) -> bool {
         "commonArgs",
         "nativeDeps",
         "checkTools",
+        "shellHook",
+        "runtimeInputs",
+        "propagatedBuildInputs",
+        "checkInputs",
     ];
     if EXACT.contains(&s) {
         return true;
     }
     const UPPER_PREFIXES: &[&str] = &[
-        "write", "fetch", "build", "make", "mk", "run", "with", "import", "wrap", "link",
+        "write", "fetch", "build", "make", "mk", "run", "with", "import", "wrap", "wrapped", "link",
     ];
     let bytes = s.as_bytes();
     for prefix in UPPER_PREFIXES {
@@ -648,6 +687,7 @@ fn is_nix_helper_ident(s: &str) -> bool {
         || s.ends_with("Stdenv")
         || s.ends_with("Tools")
         || s.ends_with("Hook")
+        || s.ends_with("Toolchain")
         || s.contains("Packages_")
 }
 
@@ -741,7 +781,7 @@ fn brace_region_after(text: &str, anchor_start: usize, start: usize) -> Option<&
     let mut close = match_brace(bytes, open)?;
     for _ in 0..MAX_REGION_CONTINUATIONS {
         let mut next = skip_ws(bytes, close + 1);
-        if next < bytes.len() && bytes[next] == b':' {
+        if next < bytes.len() && (bytes[next] == b':' || bytes[next] == b')') {
             next = skip_ws(bytes, next + 1);
         }
         if next < bytes.len() && bytes[next] == b'{' && next - open < MAX_REGION_BYTES {
@@ -852,10 +892,18 @@ fn extract_pkgs_refs(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Tools inside one devShell body: `pkgs.<attr>` refs plus top-level elements of
-/// `packages` / `buildInputs` / `nativeBuildInputs` / `checkInputs` lists.
-fn extract_region_tools(region: &str, out: &mut BTreeSet<String>) {
+/// Tools inside one devShell body: `pkgs.<attr>` refs, `inherit (pkgs) ...;` lists, top-level
+/// elements of `packages` / `buildInputs` / `nativeBuildInputs` / `checkInputs` chained list
+/// expressions (including `++ [ ... ]` and `++ lib.optionals ... [ ... ]`), and referenced
+/// `let`-bound package lists.
+fn extract_region_tools(
+    region: &str,
+    let_bindings: &BTreeMap<String, Vec<String>>,
+    local_let_names: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     extract_pkgs_refs(region, out);
+    extract_inherit_pkgs(region, out);
     let bytes = region.as_bytes();
     for anchor in [
         "packages",
@@ -883,41 +931,401 @@ fn extract_region_tools(region: &str, out: &mut BTreeSet<String>) {
                 continue;
             }
             let after_eq = &tail[eq_pos + 1..];
-            let Some(open_pos) = after_eq.find('[') else {
-                continue;
-            };
-            let prefix = &after_eq[..open_pos];
-            if open_pos > 48 || !is_list_binding_prefix(prefix) {
+            if after_eq.trim_start().starts_with('(') && after_eq.trim_start().starts_with("()") {
+                // Reject bash `local packages=()` lines inside shellHook.
                 continue;
             }
-            let list_body = &after_eq[open_pos + 1..];
-            extract_list_tools(list_body, out);
+            let rhs = slice_nix_statement(after_eq);
+            extract_expr_lists_and_refs(rhs, let_bindings, local_let_names, out);
         }
     }
 }
 
-/// Text between `<anchor> =` and `[` that still denotes a direct list binding: nothing, `(`,
-/// `<expr> ++`, or `with <scope>;` (e.g. `packages = with pkgs; [`). Rejects shell text such as
-/// `local packages=() excludes=() ... [[`.
-fn is_list_binding_prefix(prefix: &str) -> bool {
-    let trimmed = prefix.trim().trim_start_matches('(').trim();
-    if trimmed.is_empty() || (trimmed.ends_with("++") && !trimmed.contains(';')) {
-        return true;
+/// Slice a Nix attribute assignment RHS up to its terminating `;` at depth 0 (skipping `with ...;`
+/// prefixes, strings, and nested brackets/braces/parens).
+fn slice_nix_statement(after_eq: &str) -> &str {
+    let bytes = after_eq.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_string = false;
+    let mut idx = 0usize;
+    let limit = bytes.len().min(MAX_REGION_BYTES);
+    while idx < limit {
+        let b = bytes[idx];
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 && paren == 0 && bracket == 0 {
+                    return &after_eq[..idx];
+                }
+                brace = brace.saturating_sub(1);
+            }
+            b';' if paren == 0 && bracket == 0 && brace == 0 => {
+                // Keep going past `with <scope>;` prefixes (e.g. `packages = with pkgs; [ ... ];`).
+                let before = after_eq[..idx].trim_end();
+                if ends_with_nix_with_clause(before) {
+                    idx += 1;
+                    continue;
+                }
+                return &after_eq[..idx];
+            }
+            _ => {}
+        }
+        idx += 1;
     }
-    let Some(scopes) = trimmed.strip_suffix(';') else {
-        return false;
-    };
-    scopes.split(';').all(|clause| {
-        clause.trim().strip_prefix("with ").is_some_and(|scope| {
-            let scope = scope.trim();
-            !scope.is_empty() && scope.bytes().all(|b| is_ident_byte(b) || b == b'.' || b == b'\'')
-        })
+    &after_eq[..limit]
+}
+
+fn ends_with_nix_with_clause(prefix: &str) -> bool {
+    // Check the last segment after `;`, `++`, `(`, or start of string for `with <ident(.ident)*>`.
+    let tail = prefix.rsplit(|c| matches!(c, ';' | '(' | '\n')).next().unwrap_or(prefix).trim();
+    let tail = tail.rsplit("++").next().unwrap_or(tail).trim();
+    tail.strip_prefix("with ").is_some_and(|scope| {
+        let scope = scope.trim();
+        !scope.is_empty() && scope.bytes().all(|b| is_ident_byte(b) || b == b'.' || b == b'\'')
     })
 }
 
-/// Top-level identifiers of a Nix list body (up to its closing `]`), skipping strings and
-/// parenthesised / nested expressions.
-fn extract_list_tools(list_body: &str, out: &mut BTreeSet<String>) {
+/// Extract every `[ ... ]` list in a Nix RHS expression (`[ a b ] ++ lib.optionals ... [ c ]`),
+/// plus expand any referenced `let`-bound package list variable (`packages = nativeDeps ++ ...`).
+fn extract_expr_lists_and_refs(
+    rhs: &str,
+    let_bindings: &BTreeMap<String, Vec<String>>,
+    local_let_names: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let bytes = rhs.as_bytes();
+    let mut in_string = false;
+    let mut idx = 0usize;
+    let mut brace = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' if brace == 0 && bytes.get(idx + 1) != Some(&b'[') => {
+                let mut local_raw = BTreeSet::new();
+                let consumed = extract_list_tools_bounded(&rhs[idx + 1..], &mut local_raw);
+                for item in local_raw {
+                    if let Some(expanded) = let_bindings.get(&item) {
+                        for tool in expanded {
+                            if !local_let_names.contains(tool) {
+                                insert_tool(out, tool);
+                            }
+                        }
+                    } else if !local_let_names.contains(&item) {
+                        insert_tool(out, &item);
+                    }
+                }
+                idx += 1 + consumed;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    // Expand `let`-bound package list identifiers referenced at top level of `rhs`
+    // (e.g. `packages = packages ++ ...`, `packages = runtimeInputs pkgs`, `++ nativeDeps`).
+    for (var, items) in let_bindings {
+        if !items.is_empty() && contains_word(rhs, var) {
+            for item in items {
+                if !local_let_names.contains(item) {
+                    insert_tool(out, item);
+                }
+            }
+        }
+    }
+}
+
+/// Extract `inherit (pkgs) tool1 tool2 ...;` identifiers inside a devShell region.
+fn extract_inherit_pkgs(region: &str, out: &mut BTreeSet<String>) {
+    let bytes = region.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = region.get(from..).and_then(|tail| tail.find("inherit")) {
+        let at = from + rel;
+        let after = at + "inherit".len();
+        from = after;
+        if at > 0 && is_ident_byte(bytes[at - 1]) {
+            continue;
+        }
+        if after < bytes.len() && is_ident_byte(bytes[after]) {
+            continue;
+        }
+        let open = skip_ws(bytes, after);
+        if open >= bytes.len() || bytes[open] != b'(' {
+            continue;
+        }
+        let Some(close_rel) = region[open + 1..].find(')') else {
+            continue;
+        };
+        let scope = region[open + 1..open + 1 + close_rel].trim();
+        let is_pkg_scope = scope == "pkgs" || scope.ends_with(".pkgs") || scope.starts_with("pkgs.");
+        if !is_pkg_scope {
+            continue;
+        }
+        let body_start = open + 1 + close_rel + 1;
+        let Some(semi_rel) = region[body_start..].find(';') else {
+            continue;
+        };
+        let names = &region[body_start..body_start + semi_rel];
+        for tok in names.split_whitespace() {
+            insert_tool(out, tok);
+        }
+        from = body_start + semi_rel + 1;
+    }
+}
+
+/// Extract simple `let`-bound variable names and their list-literal items from a Nix source
+/// (e.g. `packages = with pkgs; [ ... ];`, `nativeDeps = with pkgs; [ ... ] ++ ...;`,
+/// `runtimeInputs = pkgs: with pkgs; [ ... ];`).
+fn extract_let_bindings(text: &str, bindings: &mut BTreeMap<String, Vec<String>>, local_names: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = text.get(from..).and_then(|tail| tail.find("let")) {
+        let at = from + rel;
+        let after = at + 3;
+        from = after;
+        if at > 0 && (is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'.') {
+            continue;
+        }
+        if after >= bytes.len() || !bytes[after].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(in_pos) = find_matching_let_in(text, after) else {
+            continue;
+        };
+        parse_let_block(&text[after..in_pos], bindings, local_names);
+    }
+}
+
+/// Find the `in` keyword matching a `let` starting at `start`, tracking nested `let`/`in` and
+/// brackets/braces/parens.
+fn find_matching_let_in(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let limit = start.saturating_add(MAX_REGION_BYTES).min(bytes.len());
+    let mut let_depth = 1usize;
+    let mut bracket_depth = 0usize;
+    let mut in_string = false;
+    let mut idx = start;
+    while idx < limit {
+        let b = bytes[idx];
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' | b'(' => bracket_depth += 1,
+            b'}' | b']' | b')' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if bracket_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let tok_start = idx;
+                while idx < limit && is_ident_byte(bytes[idx]) {
+                    idx += 1;
+                }
+                let word = &text[tok_start..idx];
+                if word == "let" {
+                    let_depth += 1;
+                } else if word == "in" {
+                    let_depth -= 1;
+                    if let_depth == 0 {
+                        return Some(tok_start);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn parse_let_block(block: &str, bindings: &mut BTreeMap<String, Vec<String>>, local_names: &mut BTreeSet<String>) {
+    let bytes = block.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && bindings.len() < MAX_LET_BINDINGS {
+        idx = skip_ws(bytes, idx);
+        if idx >= bytes.len() {
+            break;
+        }
+        if !(bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_') {
+            // Advance past any unexpected token to next statement `;`.
+            if let Some(semi) = block[idx..].find(';') {
+                idx += semi + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let name_start = idx;
+        while idx < bytes.len() && is_ident_byte(bytes[idx]) {
+            idx += 1;
+        }
+        let name = &block[name_start..idx];
+        if name == "inherit" {
+            if let Some(semi) = block[idx..].find(';') {
+                idx += semi + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let eq = skip_ws(bytes, idx);
+        if eq >= bytes.len() || bytes[eq] != b'=' {
+            if let Some(semi) = block[eq..].find(';') {
+                idx = eq + semi + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let after_eq = &block[eq + 1..];
+        let rhs = slice_nix_statement(after_eq);
+        let consumed = rhs.len();
+
+        if !name.is_empty() && name.len() <= 64 {
+            local_names.insert(name.to_string());
+            let mut items: BTreeSet<String> = BTreeSet::new();
+            extract_all_lists_raw(rhs, &mut items);
+            if !items.is_empty() {
+                let entry = bindings.entry(name.to_string()).or_default();
+                for item in items {
+                    if !entry.contains(&item) && entry.len() < MAX_TOOLS {
+                        entry.push(item);
+                    }
+                }
+            }
+        }
+
+        idx = eq + 1 + consumed;
+        if idx < bytes.len() && bytes[idx] == b';' {
+            idx += 1;
+        }
+    }
+}
+
+/// Extract raw candidate package tokens from all `[ ... ]` list literals inside `expr` (used for
+/// `let`-bound package lists, retaining toolchain identifiers like `rustShellToolchain` so
+/// `TOOLCHAIN_INPUTS` can match them before helper filtering).
+fn extract_all_lists_raw(expr: &str, out: &mut BTreeSet<String>) {
+    let bytes = expr.as_bytes();
+    let mut in_string = false;
+    let mut brace = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_string {
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' if brace == 0 && bytes.get(idx + 1) != Some(&b'[') => {
+                let consumed = extract_list_tools_bounded(&expr[idx + 1..], out);
+                idx += 1 + consumed;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+/// Extract package names from a `numtide/devshell` `devshell.toml` file (`packages = [ ... ]`,
+/// `packagesFrom = [ ... ]`, and `[[commands]] package = "..."`).
+fn extract_devshell_toml_tools(text: &str, out: &mut BTreeSet<String>) {
+    let mut in_pkg_array = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_pkg_array {
+            extract_quoted_tools(line, out);
+            if line.contains(']') {
+                in_pkg_array = false;
+            }
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            if matches!(key, "packages" | "packagesFrom") && val.starts_with('[') {
+                extract_quoted_tools(val, out);
+                if !val.contains(']') {
+                    in_pkg_array = true;
+                }
+            } else if key == "package" {
+                extract_quoted_tools(val, out);
+            }
+        }
+    }
+}
+
+fn extract_quoted_tools(line: &str, out: &mut BTreeSet<String>) {
+    let mut rest = line;
+    while let Some(open) = rest.find('"') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('"') else {
+            break;
+        };
+        let candidate = rest[..close].trim();
+        let candidate = candidate.strip_prefix("pkgs.").unwrap_or(candidate);
+        insert_tool(out, candidate);
+        rest = &rest[close + 1..];
+    }
+}
+
+/// Top-level identifiers of a Nix list body (up to its closing `]`), returning bytes consumed
+/// through the closing `]`. Preserves toolchain identifiers so callers can inspect them before
+/// helper filtering.
+fn extract_list_tools_bounded(list_body: &str, out: &mut BTreeSet<String>) -> usize {
     let bytes = list_body.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -951,7 +1359,7 @@ fn extract_list_tools(list_body: &str, out: &mut BTreeSet<String>) {
             && bracket == 0
             && brace == 0
         {
-            accept_list_token(&list_body[start..idx], out);
+            accept_list_token_raw(&list_body[start..idx], out);
         }
         match b {
             b'"' => in_string = true,
@@ -962,7 +1370,7 @@ fn extract_list_tools(list_body: &str, out: &mut BTreeSet<String>) {
             b'[' => bracket += 1,
             b']' => {
                 if bracket == 0 {
-                    return;
+                    return idx + 1;
                 }
                 bracket -= 1;
             }
@@ -970,21 +1378,26 @@ fn extract_list_tools(list_body: &str, out: &mut BTreeSet<String>) {
         }
         idx += 1;
     }
+    bytes.len()
 }
 
-fn accept_list_token(token: &str, out: &mut BTreeSet<String>) {
-    // `.attr` continues a dynamic selection such as `pkgsFor.${system}.clang-tools`; a bare
-    // output selector (`${drv}.dev`) is not a package.
+fn accept_list_token_raw(token: &str, out: &mut BTreeSet<String>) {
     let token = match token.strip_prefix('.') {
         Some("dev" | "out" | "bin" | "lib" | "man" | "doc" | "info" | "static") => return,
         Some(rest) => rest,
         None => token,
     };
     let candidate = token.strip_prefix("pkgs.").unwrap_or(token);
-    match candidate.split_once('.') {
-        None => insert_tool(out, candidate),
-        Some((head, tail)) if PACKAGE_SELECTOR_SUFFIXES.contains(&tail) => insert_tool(out, head),
-        Some(_) => {}
+    let chosen = match candidate.split_once('.') {
+        None => Some(candidate),
+        Some((head, tail)) if PACKAGE_SELECTOR_SUFFIXES.contains(&tail) => Some(head),
+        Some(_) => None,
+    };
+    if let Some(ident) = chosen
+        && out.len() < MAX_TOOLS
+        && is_safe_pkg_ident(ident)
+    {
+        out.insert(ident.to_string());
     }
 }
 
@@ -1450,6 +1863,69 @@ mod tests {
         let witness = analyze_static_flake_project(None, &[("devenv.nix", devenv)], None, "default").unwrap();
         assert_eq!(witness.kind(), StaticFlakeKind::Devenv);
         assert_eq!(witness.tools(), &["git"]);
+    }
+
+    #[test]
+    fn resolves_let_bindings_inherit_pkgs_parenthesized_override_and_devshell_toml() {
+        let jj_style = r#"
+        {
+          inputs.rust-overlay.url = "github:oxalica/rust-overlay";
+          outputs = { self, nixpkgs, rust-overlay }: {
+            devShells.default = let
+              packages = with pkgs; [
+                rustShellToolchain
+                protobuf
+                python3
+              ] ++ lib.optionals true [
+                git
+              ];
+            in pkgs.mkShell {
+              packages = packages ++ jujutsu.nativeBuildInputs;
+            };
+          };
+        }
+        "#;
+        let w = analyze_static_flake_project(Some(jj_style), &[], None, "default").unwrap();
+        assert_eq!(w.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w.tools(), &["cargo", "git", "protobuf", "python3", "rustc"]);
+
+        let inherit_shell = r#"
+        { pkgs }:
+        pkgs.mkShell {
+          packages = builtins.attrValues {
+            inherit (pkgs) bats direnv shellcheck;
+          };
+        }
+        "#;
+        let w2 = analyze_static_flake_project(None, &[("shell.nix", inherit_shell)], None, "default").unwrap();
+        assert_eq!(w2.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w2.tools(), &["bats", "direnv", "shellcheck"]);
+
+        let paren_override = r#"
+        { pkgs }:
+        let
+          wrappedCargo = pkgs.writeShellApplication { name = "cargo"; text = ""; };
+        in (pkgs.mkShell.override { inherit stdenv; }) {
+          packages = with pkgs; [ wrappedCargo pkg-config openssl ];
+        }
+        "#;
+        let w3 = analyze_static_flake_project(Some(paren_override), &[], None, "default").unwrap();
+        assert_eq!(w3.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w3.tools(), &["openssl", "pkg-config"]);
+
+        let toml = r#"
+        [devshell]
+        packages = [
+          "diffutils",
+          "hyperfine",
+        ]
+        packagesFrom = [ "direnv" ]
+        [[commands]]
+        package = "jq"
+        "#;
+        let w4 = analyze_static_flake_project(Some("{}"), &[("devshell.toml", toml)], None, "default").unwrap();
+        assert_eq!(w4.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w4.tools(), &["diffutils", "direnv", "hyperfine", "jq"]);
     }
 
     #[test]

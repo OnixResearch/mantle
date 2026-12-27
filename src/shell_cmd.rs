@@ -295,12 +295,53 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+fn extract_relative_nix_refs(source: &str, base_dir: &Path, canon_root: &Path) -> Vec<(String, PathBuf)> {
+    const MAX_REFS_PER_FILE: usize = 16;
+    let bytes = source.as_bytes();
+    let mut found = Vec::new();
+    let mut from = 0usize;
+    while found.len() < MAX_REFS_PER_FILE
+        && let Some(rel) = source.get(from..).and_then(|tail| tail.find("./"))
+    {
+        let at = from + rel;
+        from = at + 2;
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'-' | b'/' | b'.')) {
+            continue;
+        }
+        let mut end = at + 2;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.' | b'/'))
+        {
+            end += 1;
+        }
+        let raw_rel = &source[at..end];
+        if !(raw_rel.ends_with(".nix") || raw_rel.ends_with("devshell.toml")) || raw_rel.contains("..") {
+            continue;
+        }
+        let candidate = base_dir.join(raw_rel);
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon.starts_with(canon_root) || !canon.is_file() {
+            continue;
+        }
+        if let Ok(rel_to_root) = canon.strip_prefix(canon_root) {
+            let label = rel_to_root.to_string_lossy().into_owned();
+            if !found.iter().any(|(existing, _)| existing == &label) {
+                found.push((label, canon));
+            }
+        }
+    }
+    found
+}
+
 fn try_static_flake_project_migration(
     project_dir: &Path,
     name: Option<&str>,
     system: &str,
 ) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
     const MAX_NIX_FILE_BYTES: usize = 512 * 1024;
+    const MAX_AUX_DISCOVERY: usize = 16;
     let flake_path = project_dir.join("flake.nix");
     let devenv_path = project_dir.join("devenv.nix");
     if !flake_path.is_file() && !devenv_path.is_file() {
@@ -313,16 +354,57 @@ fn try_static_flake_project_migration(
         "nix/shell.nix",
         "shell.nix",
         "devenv.nix",
+        "devshell.toml",
         "nix/default.nix",
         "flake-module.nix",
     ];
-    let mut aux_owned: Vec<(&'static str, String)> = Vec::new();
+    let mut aux_owned: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+    let canon_root = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+
     for rel in aux_candidates {
-        if let Some(body) = read_bounded_utf8(&project_dir.join(rel), MAX_NIX_FILE_BYTES) {
-            aux_owned.push((rel, body));
+        if aux_owned.len() >= MAX_AUX_DISCOVERY {
+            break;
+        }
+        let path = project_dir.join(rel);
+        if let Some(body) = read_bounded_utf8(&path, MAX_NIX_FILE_BYTES) {
+            seen_labels.insert(rel.to_string());
+            aux_owned.push((rel.to_string(), path, body));
         }
     }
-    let aux_refs: Vec<(&str, &str)> = aux_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // Bounded 2-hop discovery of relative `./...nix` / `./devshell.toml` modules referenced from
+    // `flake.nix` and its first-hop imported modules (e.g. `flake-parts` partitions or
+    // `pkgs.callPackage ./home-manager/devShell.nix`).
+    let mut hop_sources: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(ref src) = flake_nix {
+        hop_sources.push((canon_root.clone(), src.clone()));
+    }
+    for _hop in 0..2 {
+        let mut next_hop: Vec<(PathBuf, String)> = Vec::new();
+        for (base_dir, src) in &hop_sources {
+            for (label, abs_path) in extract_relative_nix_refs(src, base_dir, &canon_root) {
+                if aux_owned.len() >= MAX_AUX_DISCOVERY {
+                    break;
+                }
+                if seen_labels.contains(&label) {
+                    continue;
+                }
+                if let Some(body) = read_bounded_utf8(&abs_path, MAX_NIX_FILE_BYTES) {
+                    let parent = abs_path.parent().unwrap_or(&canon_root).to_path_buf();
+                    seen_labels.insert(label.clone());
+                    next_hop.push((parent, body.clone()));
+                    aux_owned.push((label, abs_path, body));
+                }
+            }
+        }
+        if next_hop.is_empty() || aux_owned.len() >= MAX_AUX_DISCOVERY {
+            break;
+        }
+        hop_sources = next_hop;
+    }
+
+    let aux_refs: Vec<(&str, &str)> = aux_owned.iter().map(|(k, _, v)| (k.as_str(), v.as_str())).collect();
 
     let lock_path = project_dir.join("flake.lock");
     let flake_lock_json = read_bounded_utf8(&lock_path, MAX_NIX_FILE_BYTES);
@@ -527,13 +609,18 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
             if candidates.is_empty() {
                 candidates = index.lookup_binary(tool);
             }
+            let active_dir = candidates
+                .first()
+                .and_then(|m| crate::ux_packages::active_profile_store_dir_for_binary(&m.binary))
+                .or_else(|| crate::ux_packages::active_profile_store_dir_for_binary(tool));
             let best = candidates
                 .iter()
                 .filter_map(|m| existing_store_dir_with_bin(&roots, m.store_path.as_deref()?))
                 .max_by_key(|dir| {
                     let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let pkg_part = crate::nixpkgs_adhoc::split_store_basename(base).unwrap_or("");
-                    (store_pkg_part_matches(pkg_part, tool), store_version_key(pkg_part, tool))
+                    let is_active = active_dir.as_ref().is_some_and(|act| act == dir);
+                    (store_pkg_part_matches(pkg_part, tool), store_version_key(pkg_part, tool), is_active)
                 });
             if let Some(dir) = best {
                 by_tool.insert(tool.clone(), dir);
@@ -544,7 +631,11 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
     let pending: BTreeSet<&str> =
         tools.iter().map(String::as_str).filter(|tool| !by_tool.contains_key(*tool)).collect();
     if !pending.is_empty() {
-        let mut best: BTreeMap<&str, (Vec<u64>, PathBuf)> = BTreeMap::new();
+        let active_by_tool: BTreeMap<&str, PathBuf> = pending
+            .iter()
+            .filter_map(|&tool| crate::ux_packages::active_profile_store_dir_for_binary(tool).map(|p| (tool, p)))
+            .collect();
+        let mut best: BTreeMap<&str, ((Vec<u64>, bool), PathBuf)> = BTreeMap::new();
         for root in &roots {
             let Ok(read_dir) = std::fs::read_dir(root) else {
                 continue;
@@ -571,7 +662,8 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
                 if !dir.join("bin").is_dir() {
                     continue;
                 }
-                let key = store_version_key(pkg_part, tool);
+                let is_active = active_by_tool.get(tool).is_some_and(|act| act == &dir);
+                let key = (store_version_key(pkg_part, tool), is_active);
                 if best.get(tool).is_none_or(|(current, _)| key > *current) {
                     best.insert(tool, (key, dir));
                 }
