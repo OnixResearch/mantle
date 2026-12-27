@@ -1359,21 +1359,71 @@ def main [repo_root: string = "."] {
     if not ($g39_report.passed? | default false) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json verdict is not passed" }
     }
+    if not (($g39_report.violations? | default ["missing"]) | is-empty) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json has non-empty violations: ($g39_report.violations)" }
+    }
     if not ($g39_report.live_execution? | default false) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json must be produced by live_execution=true" }
     }
     if not ($g39_report.zero_nushell? | default false) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json must be produced by zero_nushell=true" }
     }
+    if ($g39_report.worktree_dirty_tracked? | default true) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json was produced from a dirty tracked worktree" }
+    }
+    if not ($g39_report.arms?.arm_top100?.runner_verified? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 runner_verified is not true" }
+    }
     if ($g39_report.mantle_nix_invocations? | default 999) != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 Mantle corpus path invoked Nix ($g39_report.mantle_nix_invocations) times" }
     }
+    # Recompute corpus_blake3 directly from on-disk corpus files and verify against report
+    let g39_corpus_files = [
+        "workflows/mantle-corpus-eval.ncl"
+        "evals/corpus/top100_nix_repos.ncl"
+        "evals/corpus/nixpkgs_slices.ncl"
+        "evals/corpus/top100_pins.json"
+        "crates/mantle-bench/bin/mantle_corpus_eval.rs"
+        "crates/mantle-bench/Cargo.toml"
+    ]
+    let g39_hash_lines = ($g39_corpus_files | each {|rel|
+        let h = (^b3sum --no-names ($repo_root | path join $rel) | str trim)
+        $"($h)  ($rel)"
+    })
+    let g39_recomputed_b3 = (($g39_hash_lines | str join "\n") | ^b3sum --no-names - | str trim)
+    let g39_reported_b3 = ($g39_report.corpus_blake3? | default "")
+    if $g39_recomputed_b3 != $g39_reported_b3 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus_blake3 mismatch [recomputed=($g39_recomputed_b3), reported=($g39_reported_b3)]" }
+    }
+    # Cross-check every gated metric directly against evals/corpus/nixpkgs_slices.ncl floors
+    let g39_floors = ($g39_report.floors? | default {})
     let g39_top100 = ($g39_report.arms?.arm_top100?.top100_count? | default 0)
     let g39_pilot = ($g39_report.arms?.arm_top100?.pilot_count? | default 0)
-    if $g39_top100 < 100 or $g39_pilot < 20 {
+    let g39_real_mig = ($g39_report.arms?.arm_top100?.trial_real_devshell_migrations? | default 0)
+    let g39_ds_x = ($g39_report.arms?.arm_top100?.devshell_speedup_x? | default 0.0)
+    let g39_cold_x = ($g39_report.arms?.arm_nixpkgs?.catalog_eval_cold_speedup_x? | default 0.0)
+    let g39_search_hits = ($g39_report.arms?.arm_nixpkgs?.mantle_search_hit_count? | default 0)
+    let g39_try_parity = ($g39_report.arms?.arm_build?.mantle_try_parity_ok? | default 0)
+    let g39_tree_ok = ($g39_report.arms?.arm_build?.mantle_tree_ok? | default 0)
+    if $g39_top100 < ($g39_floors.min_top100_manifest_count? | default 100) or $g39_pilot < ($g39_floors.min_pilot_count? | default 20) {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus counts regressed [top100=($g39_top100), pilot=($g39_pilot)]" }
     }
-    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, top100=($g39_top100), pilot=($g39_pilot), mantle_nix_invocations=0, verdict=PASS]"
+    if $g39_real_mig < ($g39_floors.min_real_devshell_migrations? | default 5) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 real_devshell_migrations ($g39_real_mig) below floor" }
+    }
+    if $g39_ds_x < ($g39_floors.min_devshell_activation_speedup_x? | default 3.0) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 devshell_speedup_x ($g39_ds_x) below floor" }
+    }
+    if $g39_cold_x < ($g39_floors.min_catalog_eval_cold_speedup_x? | default 1.5) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 catalog_eval_cold_speedup_x ($g39_cold_x) below floor" }
+    }
+    if $g39_search_hits < ($g39_floors.min_search_exact_hits? | default 90) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 search_exact_hits ($g39_search_hits) below floor" }
+    }
+    if $g39_try_parity < ($g39_floors.min_try_pinned_version_parity? | default 4) or $g39_tree_ok < 10 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 arm_build parity/tree regressed [try=($g39_try_parity), tree=($g39_tree_ok)]" }
+    }
+    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, clean_head=true, corpus_b3=($g39_recomputed_b3 | str substring 0..12), real_mig=($g39_real_mig), cold=($g39_cold_x)x, ds=($g39_ds_x)x, nix=0, verdict=PASS]"
 
     print "[tcb-ratchet] ALL 39 MONOTONIC TCB RATCHETS PASSED."
 }

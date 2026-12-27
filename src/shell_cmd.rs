@@ -348,10 +348,11 @@ fn try_static_flake_project_migration(
     }
 
     let mut resolution = resolve_static_tools_offline(witness.tools(), system);
-    if resolution.store_paths.is_empty() {
+    let resolved_count = witness.tools().len().saturating_sub(resolution.unresolved.len());
+    if resolution.store_paths.is_empty() || resolved_count * 2 < witness.tools().len() {
         return Err(RunError::Eval(format!(
-            "static flake migration resolved 0 store paths for {} tools (kind={}, unresolved: {}); populate the \
-             offline nix-index (`mantle nix-index sync`) or realise the tools locally",
+            "static flake migration resolved {resolved_count}/{} tools (<50% threshold; kind={}, unresolved: {}); \
+             populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally",
             witness.tools().len(),
             kind.as_str(),
             bounded_csv(&resolution.unresolved, 512),
@@ -616,11 +617,13 @@ fn is_hollow_static_lock(lock: &crate::flake_devshell_bridge::FlakeDevShellLock)
 pub(crate) fn resolve_project_devshell_lock_for_migration(
     project_dir: &Path,
     name: Option<&str>,
+    force: bool,
     is_verbose: bool,
 ) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
     let system = current_host_system();
-    if let Some(local_lock) =
-        crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(project_dir, name, &system)?
+    if !force
+        && let Some(local_lock) =
+            crate::devenv_bridge::try_fallback_devshell_without_crunch_ncl(project_dir, name, &system)?
         && !is_hollow_static_lock(&local_lock)
     {
         best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
@@ -630,8 +633,9 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
         best_effort_store_devshell_cas(project_dir, &static_lock, &system, is_verbose);
         return Ok(static_lock);
     }
-    if let Some((accelerated_lock, should_populate_cas)) =
-        try_accelerate_bridged_devshell_inner(project_dir, name, &system, is_verbose, false)?
+    if !force
+        && let Some((accelerated_lock, should_populate_cas)) =
+            try_accelerate_bridged_devshell_inner(project_dir, name, &system, is_verbose, false)?
         && !is_hollow_static_lock(&accelerated_lock)
     {
         if should_populate_cas {

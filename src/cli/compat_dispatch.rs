@@ -444,7 +444,7 @@ pub(super) fn run_migrate_flake_command(
     force: bool,
 ) -> Result<(), RunError> {
     let cwd = current_dir_or_error()?;
-    let lock = shell_cmd::resolve_project_devshell_lock_for_migration(&cwd, name, ctx.verbose)?;
+    let lock = shell_cmd::resolve_project_devshell_lock_for_migration(&cwd, name, force, ctx.verbose)?;
     let out_path = output.unwrap_or_else(|| Path::new("crunch.ncl"));
     let written = mantle_ux::migrate_devshell_to_crunch_ncl(&cwd, &lock, out_path, force)?;
     let envrc_written = if dual_envrc {

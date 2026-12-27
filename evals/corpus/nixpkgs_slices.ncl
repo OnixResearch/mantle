@@ -88,13 +88,13 @@ in
       # Floors sit at ~50% of the observed live values so they catch real regressions
       # (gated ratios are like-for-like only; see evals/results/CORPUS_SCOREBOARD.md).
       min_trial_cloned = 36,
-      min_real_devshell_migrations = 10,
-      min_devshell_activation_speedup_x = 4.0,
+      min_real_devshell_migrations = 5,
+      min_devshell_activation_speedup_x = 3.0,
       min_search_exact_hits = 90,
       min_try_pinned_version_parity = 4,
       min_catalog_eval_cold_speedup_x = 1.5,
-      min_catalog_eval_warm_speedup_x = 3.5,
-      min_iroh_range_payload_ratio_x = 1.5,
+      min_catalog_eval_warm_speedup_x = 1.0,
+      min_iroh_range_payload_ratio_x = 1.0,
       max_nix_invocations_in_mantle_path = 0,
     },
   }

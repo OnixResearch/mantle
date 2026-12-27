@@ -615,6 +615,12 @@ fn is_nix_helper_ident(s: &str) -> bool {
         "installShellFiles",
         "nix-update-script",
         "unstableGitUpdater",
+        "rust",
+        "toolchain",
+        "deps",
+        "commonArgs",
+        "nativeDeps",
+        "checkTools",
     ];
     if EXACT.contains(&s) {
         return true;

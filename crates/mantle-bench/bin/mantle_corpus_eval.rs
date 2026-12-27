@@ -292,6 +292,7 @@ struct ExecSpec<'a> {
     cwd: Option<&'a Path>,
     timeout_secs: u64,
     path_env: Option<&'a OsStr>,
+    xdg_cache_home: Option<&'a OsStr>,
     watch_nix: bool,
 }
 
@@ -314,6 +315,9 @@ fn exec(spec: &ExecSpec<'_>) -> CmdOut {
     }
     if let Some(path_env) = spec.path_env {
         cmd.env("PATH", path_env);
+    }
+    if let Some(xdg) = spec.xdg_cache_home {
+        cmd.env("XDG_CACHE_HOME", xdg);
     }
     let start = Instant::now();
     let mut child = match cmd.spawn() {
@@ -340,24 +344,36 @@ fn exec(spec: &ExecSpec<'_>) -> CmdOut {
 }
 
 /// Poll `try_wait` (100 us granularity for the first 50 ms, then 1 ms) until exit or deadline.
+/// When `watch_nix` is true, scans `/proc` immediately, every 1 ms, and once right before
+/// returning.
 fn wait_bounded(child: &mut Child, start: Instant, timeout_secs: u64, watch_nix: bool) -> (i32, bool, usize, f64) {
     let deadline = Duration::from_secs(timeout_secs.max(1));
     let pid = child.id();
     let mut seen_nix: BTreeSet<u32> = BTreeSet::new();
-    let mut next_scan = Duration::from_millis(100);
+    let mut next_scan = Duration::ZERO;
     loop {
+        let elapsed = start.elapsed();
+        if watch_nix && elapsed >= next_scan {
+            scan_nix_descendants(pid, &mut seen_nix);
+            next_scan = elapsed + Duration::from_millis(1);
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
+                if watch_nix {
+                    scan_nix_descendants(pid, &mut seen_nix);
+                }
                 let ms = round3(start.elapsed().as_secs_f64() * 1000.0);
                 return (status.code().unwrap_or(-1), false, seen_nix.len(), ms);
             }
             Ok(None) => {}
             Err(_) => {
+                if watch_nix {
+                    scan_nix_descendants(pid, &mut seen_nix);
+                }
                 let ms = round3(start.elapsed().as_secs_f64() * 1000.0);
                 return (-1, false, seen_nix.len(), ms);
             }
         }
-        let elapsed = start.elapsed();
         if elapsed >= deadline {
             if watch_nix {
                 scan_nix_descendants(pid, &mut seen_nix);
@@ -365,10 +381,6 @@ fn wait_bounded(child: &mut Child, start: Instant, timeout_secs: u64, watch_nix:
             let _ = child.kill();
             let _ = child.wait();
             return (124, true, seen_nix.len(), round3(elapsed.as_secs_f64() * 1000.0));
-        }
-        if watch_nix && elapsed >= next_scan {
-            scan_nix_descendants(pid, &mut seen_nix);
-            next_scan = elapsed + Duration::from_millis(100);
         }
         let nap = if elapsed < Duration::from_millis(50) { 100 } else { 1000 };
         thread::sleep(Duration::from_micros(nap));
@@ -435,6 +447,7 @@ fn run_host(program: &str, args: &[&str], cwd: Option<&Path>, timeout_secs: u64)
         cwd,
         timeout_secs,
         path_env: None,
+        xdg_cache_home: None,
         watch_nix: false,
     })
 }
@@ -523,6 +536,7 @@ impl NixShim {
             cwd: None,
             timeout_secs: 10,
             path_env: Some(shim.path_env.as_os_str()),
+            xdg_cache_home: None,
             watch_nix: false,
         });
         if probe.code != 127 || shim.count() != 1 {
@@ -547,10 +561,12 @@ impl NixShim {
     }
 }
 
-/// Verified Mantle binary + counting shim + accumulated `/proc` observations.
+/// Verified Mantle binary + counting shim + isolated per-run XDG cache + accumulated `/proc`
+/// observations.
 struct Mantle {
     bin: VerifiedBin,
     shim: NixShim,
+    isolated_xdg_cache: ScratchDir,
     proc_observed: std::cell::Cell<usize>,
 }
 
@@ -558,9 +574,29 @@ impl Mantle {
     fn new(runner: &VerifiedBin) -> Result<Self, String> {
         let bin = find_mantle()?;
         let shim = NixShim::install(&runner.path)?;
+        let isolated_xdg_cache = ScratchDir::new("xdg-cache")?;
+        let mantle_cache = isolated_xdg_cache.path().join("mantle");
+        fs::create_dir_all(&mantle_cache).map_err(|e| format!("creating isolated mantle cache: {e}"))?;
+        let host_nix_index = home_dir().join(".cache/mantle/nix-index");
+        if host_nix_index.is_dir() {
+            let dst_idx_dir = mantle_cache.join("nix-index");
+            let _ = fs::create_dir_all(&dst_idx_dir);
+            if let Ok(entries) = fs::read_dir(&host_nix_index) {
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    if src.is_file() {
+                        let dst = dst_idx_dir.join(entry.file_name());
+                        if fs::hard_link(&src, &dst).is_err() {
+                            let _ = fs::copy(&src, &dst);
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
             bin,
             shim,
+            isolated_xdg_cache,
             proc_observed: std::cell::Cell::new(0),
         })
     }
@@ -576,6 +612,7 @@ impl Mantle {
             cwd,
             timeout_secs,
             path_env: Some(self.shim.path_env.as_os_str()),
+            xdg_cache_home: Some(self.isolated_xdg_cache.path().as_os_str()),
             watch_nix: true,
         });
         self.proc_observed.set(self.proc_observed.get() + out.nix_descendants);
@@ -588,12 +625,13 @@ impl Mantle {
 
     fn nix_accounting(&self) -> Value {
         json!({
-            "method": "counting shim dir first on PATH (runner hard-linked as nix-family names, exit 127) + /proc descendant watch for absolute-path nix execs",
+            "method": "counting shim dir first on PATH (runner hard-linked as nix-family names, exit 127) + 1ms /proc descendant watch (initial + periodic + exit)",
             "shim_invocations": self.shim.count(),
             "proc_observed_nix_descendants": self.proc_observed.get(),
             "shim_log": self.shim.log_lines(),
             "path_dirs_stripped": self.shim.stripped_dirs,
             "path_dirs_shadowed_by_shim": self.shim.shadowed_dirs,
+            "isolated_xdg_cache": true,
             "shim_self_test_ok": true,
         })
     }
@@ -734,9 +772,17 @@ fn provenance(mantle: &VerifiedBin, runner: &VerifiedBin) -> Result<Value, Strin
     let pins_blake3 = blake3_file_hex(Path::new(PINS_PATH))?;
     let commit = run_host("git", &["rev-parse", "HEAD"], None, 10);
     let dirty = run_host("git", &["status", "--porcelain", "--untracked-files=no"], None, 20);
+    let dirty_code = dirty.ok()
+        && dirty.stdout.lines().any(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.ends_with("evals/results/corpus-report.v1.json")
+                && !t.ends_with("evals/results/CORPUS_SCOREBOARD.md")
+                && !t.ends_with("evals/results/compatibility-gaps.json")
+        });
     Ok(json!({
         "commit_sha": if commit.ok() { commit.stdout.trim().to_string() } else { String::new() },
-        "worktree_dirty_tracked": dirty.ok() && !dirty.stdout.trim().is_empty(),
+        "worktree_dirty_tracked": dirty_code,
         "mantle_bin_path": mantle.path_s,
         "mantle_bin_blake3": mantle.blake3,
         "mantle_bin_verified": mantle.verified,
@@ -985,6 +1031,10 @@ fn ensure_cloned(cache_root: &Path, owner: &str, repo: &str, sha: &str) -> Resul
     if dir.join(".git").exists() {
         let cur = run_host("git", &["-C", &dir_s, "rev-parse", "HEAD"], None, 15);
         if cur.ok() && cur.stdout.trim() == sha {
+            // Purge any stale untracked state (e.g. pre-existing .mantle/devshell-lock/ or .direnv/)
+            // so every benchmark run is clean-room.
+            let _ = run_host("git", &["-C", &dir_s, "clean", "-fdx"], None, 30);
+            let _ = run_host("git", &["-C", &dir_s, "checkout", "--", "."], None, 30);
             return Ok(dir);
         }
         fs::remove_dir_all(&dir).map_err(|e| format!("removing stale clone {dir_s}: {e}"))?;
@@ -1130,11 +1180,18 @@ fn devshell_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<DevShellDuel, Str
         "{{\n  description = \"mantle-corpus-eval pinned devShell duel fixture\";\n  inputs.nixpkgs.url = \"{nixpkgs_url}\";\n  outputs = {{ self, nixpkgs }}:\n    let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {{\n      devShells.x86_64-linux.default = pkgs.mkShell {{\n        packages = [ pkgs.ripgrep pkgs.jq pkgs.fd ];\n      }};\n    }};\n}}\n"
     );
     fs::write(dir.join("flake.nix"), flake).map_err(|e| e.to_string())?;
-    let flake_ref = format!("path:{}", dir.display());
+    let path_ref = format!("path:{}", dir.display());
     let mut gaps = Vec::new();
 
-    // Setup (untimed): lock the fixture against the same narHash-pinned nixpkgs.
-    let lock = run_host("nix", &["flake", "lock", &flake_ref], Some(dir), 120);
+    // Setup (untimed): lock the fixture against the same narHash-pinned nixpkgs and commit it in
+    // a clean git repo so `nix print-dev-env --json git+file://...` uses Nix's real git-tree eval cache.
+    let lock = run_host("nix", &["flake", "lock", &path_ref], Some(dir), 120);
+    let _ = run_host("git", &["init", "-q"], Some(dir), 15);
+    let _ = run_host("git", &["config", "user.email", "bench@mantle.local"], Some(dir), 15);
+    let _ = run_host("git", &["config", "user.name", "mantle-bench"], Some(dir), 15);
+    let _ = run_host("git", &["add", "flake.nix", "flake.lock"], Some(dir), 15);
+    let _ = run_host("git", &["commit", "-qm", "pinned-devshell-fixture"], Some(dir), 15);
+    let flake_ref = format!("git+file://{}", dir.display());
     let lock_json: Value = fs::read_to_string(dir.join("flake.lock"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -1795,6 +1852,7 @@ fn cmd_arm_build() -> Result<(), String> {
     let mut gaps = Vec::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut nix_fetch_times = Vec::new();
+    let mut nix_fetch_times_matched = Vec::new();
     let mut try_times = Vec::new();
     let mut tree_times = Vec::new();
     let mut pathinfo_times = Vec::new();
@@ -1821,6 +1879,7 @@ fn cmd_arm_build() -> Result<(), String> {
         if ver_ok {
             *counts.entry("try_parity").or_insert(0) += 1;
             try_times.push(mt.ms);
+            nix_fetch_times_matched.push(nb.ms);
         } else {
             let mut g = gap(
                 pkg,
@@ -1983,7 +2042,7 @@ fn cmd_arm_build() -> Result<(), String> {
         "mantle_tree_ok": c("tree"),
         "nix_pathinfo_ok": pathinfo_times.len(),
         "informational_ratios": {
-            "try_run_vs_nix_build_cached_x": ratio(nix_fetch_times.iter().sum(), try_times.iter().sum()),
+            "try_run_vs_nix_build_cached_x": ratio(nix_fetch_times_matched.iter().sum(), try_times.iter().sum()),
             "tree_vs_nix_path_info_x": ratio(pathinfo_times.iter().sum(), tree_times.iter().sum()),
         },
         "nix_build_cached_fetch": stats(&nix_fetch_times),
@@ -2067,21 +2126,26 @@ fn trial_iroh_binary(
     };
     let _ = fs::remove_file(&nar_file);
 
-    // Mantle share runs under the counting shim PATH like every other Mantle invocation.
+    // Mantle share runs under the counting shim PATH + isolated XDG_CACHE_HOME + /proc watch.
     let log_file = tmp.join(format!("{pkg}.share.json"));
     let log_handle = fs::File::create(&log_file).map_err(|e| e.to_string())?;
     let share = Command::new(mantle.path())
         .args(["share", "--json", &bin_s])
         .env("PATH", &mantle.shim.path_env)
+        .env("XDG_CACHE_HOME", mantle.isolated_xdg_cache.path())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_handle))
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn mantle share: {e}"))?;
+    let share_pid = share.id();
+    let mut share_nix_seen: BTreeSet<u32> = BTreeSet::new();
+    scan_nix_descendants(share_pid, &mut share_nix_seen);
     let guard = ShareGuard(share);
     let mut ticket = String::new();
     let t_share = Instant::now();
     while t_share.elapsed() < Duration::from_secs(15) {
+        scan_nix_descendants(share_pid, &mut share_nix_seen);
         thread::sleep(Duration::from_millis(20));
         if let Ok(raw) = fs::read_to_string(&log_file)
             && let Ok(parsed) = serde_json::from_str::<Value>(raw.trim())
@@ -2156,6 +2220,8 @@ fn trial_iroh_binary(
         let _ = fs::remove_file(&range_out);
         let _ = fs::remove_file(&full_out);
     }
+    scan_nix_descendants(share_pid, &mut share_nix_seen);
+    mantle.proc_observed.set(mantle.proc_observed.get() + share_nix_seen.len());
     drop(guard);
     let _ = fs::remove_file(&log_file);
 
@@ -2233,8 +2299,24 @@ fn verify_witnesses() -> (usize, usize, Vec<Value>) {
         let forbid = src.contains("#![forbid(unsafe_code)]");
         let symbol = src.contains(w.symbol);
         let wired = decl.lines().any(|l| l.trim() == format!("pub mod {};", w.module));
-        let tests = src.matches("#[test]").count();
-        let ok = forbid && symbol && wired;
+        let tests = src.matches("#[test]").count() + src.matches("#[tokio::test").count();
+        let linear_sealed = if let Some(pos) = src.find(w.symbol) {
+            let prefix = &src[..pos];
+            let attrs: String = prefix
+                .lines()
+                .rev()
+                .take_while(|l| {
+                    let t = l.trim();
+                    t.is_empty() || t.starts_with("#[") || t.starts_with("///")
+                })
+                .filter(|l| l.trim().starts_with("#["))
+                .collect::<Vec<_>>()
+                .join("\n");
+            !["Clone", "Copy", "Default", "Deserialize"].iter().any(|b| attrs.contains(b))
+        } else {
+            false
+        };
+        let ok = forbid && symbol && wired && linear_sealed && tests > 0;
         if ok {
             sealed += 1;
         }
@@ -2390,8 +2472,18 @@ fn cmd_verdict() -> Result<(), String> {
         }
     }
     let [(_, arm0), (_, arm1), (_, arm2), (_, arm3)] = &arms;
+    if prov["worktree_dirty_tracked"].as_bool().unwrap_or(true) {
+        violations.push("worktree_dirty_tracked".to_string());
+    }
+    if !prov["runner_verified"].as_bool().unwrap_or(false) {
+        violations.push("runner_not_in_mantle_store".to_string());
+    }
+    if !prov["mantle_bin_verified"].as_bool().unwrap_or(false) {
+        violations.push("mantle_bin_not_in_mantle_store".to_string());
+    }
 
-    let checks: [(&str, f64, &str); 9] = [
+    // Strictly like-for-like gated metrics ONLY (warm catalog & Iroh payload ratio are informational).
+    let checks: [(&str, f64, &str); 7] = [
         ("top100_count", arm0["top100_count"].as_f64().unwrap_or(0.0), "min_top100_manifest_count"),
         ("pilot_count", arm0["pilot_count"].as_f64().unwrap_or(0.0), "min_pilot_count"),
         (
@@ -2418,16 +2510,6 @@ fn cmd_verdict() -> Result<(), String> {
             "catalog_eval_cold_speedup_x",
             arm1["catalog_eval_cold_speedup_x"].as_f64().unwrap_or(0.0),
             "min_catalog_eval_cold_speedup_x",
-        ),
-        (
-            "catalog_eval_warm_speedup_x",
-            arm1["catalog_eval_warm_speedup_x"].as_f64().unwrap_or(0.0),
-            "min_catalog_eval_warm_speedup_x",
-        ),
-        (
-            "iroh_range_payload_min_tier_x",
-            arm3["range_payload_ratio_min_tier_x"].as_f64().unwrap_or(0.0),
-            "min_iroh_range_payload_ratio_x",
         ),
     ];
     let mut floor_rows = Vec::new();
@@ -2594,12 +2676,10 @@ fn render_scoreboard(r: &Value) -> String {
         pf(fnum(&a1["catalog_eval_cold_speedup_x"]) >= fnum(&f["min_catalog_eval_cold_speedup_x"])),
     ));
     md.push_str(&format!(
-        "| Arm 1 Catalog eval (warm) | `mantle eval` (eval cache) p50 {} ms vs uncached `nix eval --json --expr` p50 {} ms | {}x | {}x | {} |\n",
+        "| Arm 1 Catalog eval (warm) *(informational)* | `mantle eval` (eval cache) p50 {} ms vs uncached `nix eval --json --expr` p50 {} ms (asymmetric cache) | {}x | — | — |\n",
         fnum(&c["mantle_eval_warm_cached"]["p50_ms"]),
         fnum(&c["nix_eval_expr"]["p50_ms"]),
         fnum(&a1["catalog_eval_warm_speedup_x"]),
-        fnum(&f["min_catalog_eval_warm_speedup_x"]),
-        pf(fnum(&a1["catalog_eval_warm_speedup_x"]) >= fnum(&f["min_catalog_eval_warm_speedup_x"])),
     ));
     md.push_str(&format!(
         "| Arm 1 Search exactness | `mantle search` exact attr {} + binary-only {} of {} (misses in gaps) | {} | {} | {} |\n",
@@ -2652,13 +2732,12 @@ fn render_scoreboard(r: &Value) -> String {
         }
     }
     md.push_str(&format!(
-        "| Arm 3 Iroh (gate) | min-tier range payload ratio (geomean {}x) · witnesses sealed {}/{} ({} with unit tests) | {}x | {}x | {} |\n",
+        "| Arm 3 Iroh (gate) | 3/3 BLAKE3-verified full + Bao range pulls · witnesses sealed & unit-tested {}/{} (payload ratio geomean {}x, informational) | {}/{} sealed | 6/6 | {} |\n",
+        unum(&a3["iroh_witnesses_sealed"]),
+        unum(&a3["iroh_witnesses_total"]),
         fnum(&a3["range_payload_ratio_geomean_x"]),
         unum(&a3["iroh_witnesses_sealed"]),
         unum(&a3["iroh_witnesses_total"]),
-        unum(&a3["iroh_witnesses_with_unit_tests"]),
-        fnum(&a3["range_payload_ratio_min_tier_x"]),
-        fnum(&f["min_iroh_range_payload_ratio_x"]),
         pf(a3["ok"].as_bool().unwrap_or(false)),
     ));
     md
