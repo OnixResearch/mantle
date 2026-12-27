@@ -384,8 +384,8 @@ fn select_best_index_match<'a>(
         b_exists
             .cmp(&a_exists)
             .then_with(|| b_runtime.cmp(&a_runtime))
-            .then_with(|| b_ver.cmp(&a_ver))
             .then_with(|| b_active.cmp(&a_active))
+            .then_with(|| b_ver.cmp(&a_ver))
             .then_with(|| a.store_path.cmp(&b.store_path))
     })
 }
@@ -408,7 +408,7 @@ fn resolve_existing_store_path(store_path: &str, store_dirs: &[PathBuf]) -> Opti
 fn find_local_store_path_for_attr(attr: &str, preferred_bin: Option<&str>, store_dirs: &[PathBuf]) -> Option<PathBuf> {
     let attr_tail = attr.rsplit('.').next().unwrap_or(attr);
     let active_dir = preferred_bin.and_then(active_profile_store_dir_for_binary);
-    let mut best: Option<((bool, bool, bool, Vec<u64>, bool), PathBuf)> = None;
+    let mut best: Option<((bool, bool, bool, bool, Vec<u64>), PathBuf)> = None;
 
     for dir in store_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -432,7 +432,7 @@ fn find_local_store_path_for_attr(attr: &str, preferred_bin: Option<&str>, store
             let runtime = !is_non_runtime_store_output(pkg_full);
             let ver = version.map_or_else(Vec::new, numeric_version_segments);
             let is_active = active_dir.as_ref().is_some_and(|act| act == &path);
-            let key = (has_preferred, has_bin, runtime, ver, is_active);
+            let key = (has_preferred, has_bin, runtime, is_active, ver);
             if best.as_ref().is_none_or(|(cur_key, _)| key > *cur_key) {
                 best = Some((key, path));
             }

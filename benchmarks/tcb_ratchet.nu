@@ -1438,7 +1438,16 @@ def main [repo_root: string = "."] {
     if $g39_try_parity < ($g39_floors.min_try_pinned_version_parity? | default 4) or $g39_tree_ok < 10 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 arm_build parity/tree regressed [try=($g39_try_parity), tree=($g39_tree_ok)]" }
     }
-    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, clean_head=true, corpus_b3=($g39_recomputed_b3 | str substring 0..12), real_mig=($g39_real_mig), cold=($g39_cold_x)x, ds=($g39_ds_x)x, nix=0, verdict=PASS]"
+    let g39_mig_prec = ($g39_report.arms?.arm_top100?.migrated_devshell_parity_diff?.mean_declared_tool_precision? | default 0.0)
+    let g39_src_cold_x = ($g39_report.arms?.arm_build?.source_compile_duel?.cold?.speedup_x? | default 0.0)
+    let g39_src_inc_x = ($g39_report.arms?.arm_build?.source_compile_duel?.incremental_private_edit?.speedup_x? | default 0.0)
+    if $g39_mig_prec < ($g39_floors.min_migrated_devshell_precision? | default 0.80) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 migrated_devshell_precision ($g39_mig_prec) below floor" }
+    }
+    if $g39_src_cold_x < ($g39_floors.min_source_compile_cold_speedup_x? | default 2.5) or $g39_src_inc_x < ($g39_floors.min_source_compile_incremental_speedup_x? | default 10.0) {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 source_compile_duel regressed [cold=($g39_src_cold_x)x, inc=($g39_src_inc_x)x]" }
+    }
+    print $"  [PASS] Gate 39: Pure-Rust + Nickel Lattice corpus-eval locked [10-node DAG, zero_nushell=true, clean_head=true, corpus_b3=($g39_recomputed_b3 | str substring 0..12), real_mig=($g39_real_mig), prec=($g39_mig_prec), cold=($g39_cold_x)x, ds=($g39_ds_x)x, cpp=($g39_src_cold_x)x/($g39_src_inc_x)x, nix=0, verdict=PASS]"
 
     print "[tcb-ratchet] ALL 39 MONOTONIC TCB RATCHETS PASSED."
 }

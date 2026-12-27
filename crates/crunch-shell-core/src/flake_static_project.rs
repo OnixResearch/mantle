@@ -352,8 +352,12 @@ pub fn analyze_static_flake_project(
     let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut declared_set: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Strict `flake_migrate::migrate_flake_nix` (devShell-scoped token parser) on any source.
+    // 1. Strict `flake_migrate::migrate_flake_nix` (devShell-scoped token parser) on any source that is
+    //    not a NixOS/flake-parts option-definition module (`mkOption`).
     for &(_, src) in &combined_sources {
+        if is_option_schema_module(src) {
+            continue;
+        }
         if let Ok(strict_witness) = crate::flake_migrate::migrate_flake_nix(src, "migrated/flake") {
             for tool in strict_witness.tools() {
                 insert_tool(&mut shell_tools, tool.source_attr.as_str());
@@ -382,9 +386,13 @@ pub fn analyze_static_flake_project(
             extract_devshell_toml_tools(text, &mut shell_tools);
             continue;
         }
+        if is_option_schema_module(text) {
+            extract_declared_inputs(text, &mut declared_set);
+            continue;
+        }
         if label.ends_with("devenv.nix") {
             push_region(&mut regions, true, text);
-        } else if label.ends_with("shell.nix") || label.ends_with("Shell.nix") || label.ends_with("shells.nix") {
+        } else if is_dedicated_shell_file(label) {
             push_region(&mut regions, false, text);
         }
         for region in find_devshell_regions(text) {
@@ -497,6 +505,18 @@ fn insert_env(env_vars: &mut BTreeMap<String, String>, key: &str, value: String)
     if env_vars.len() < MAX_ENV_VARS || env_vars.contains_key(key) {
         env_vars.insert(key.to_string(), value);
     }
+}
+
+fn is_dedicated_shell_file(label: &str) -> bool {
+    let base = label.rsplit('/').next().unwrap_or(label);
+    matches!(base, "shell.nix" | "devShell.nix" | "devshell.nix")
+}
+
+/// Reject NixOS / flake-parts option-definition modules (e.g. `modules/devShells.nix` declaring
+/// `options.perSystem.devShells = mkOption { ... }`) so doc examples are never mistaken for a
+/// project's devShell.
+fn is_option_schema_module(text: &str) -> bool {
+    contains_word(text, "mkOption") || contains_word(text, "mkFlakeOption")
 }
 
 fn push_region<'a>(regions: &mut Vec<DevShellRegion<'a>>, is_devenv: bool, body: &'a str) {
@@ -994,8 +1014,9 @@ fn slice_nix_statement(after_eq: &str) -> &str {
 }
 
 fn ends_with_nix_with_clause(prefix: &str) -> bool {
-    // Check the last segment after `;`, `++`, `(`, or start of string for `with <ident(.ident)*>`.
-    let tail = prefix.rsplit(|c| matches!(c, ';' | '(' | '\n')).next().unwrap_or(prefix).trim();
+    // Check the last segment after `;`, `(`, `:`, or newline for `with <ident(.ident)*>`
+    // (handles both `packages = with pkgs; [...]` and `runtimeInputs = pkgs: with pkgs; [...]`).
+    let tail = prefix.rsplit(|c| matches!(c, ';' | '(' | ':' | '\n')).next().unwrap_or(prefix).trim();
     let tail = tail.rsplit("++").next().unwrap_or(tail).trim();
     tail.strip_prefix("with ").is_some_and(|scope| {
         let scope = scope.trim();
@@ -1926,6 +1947,38 @@ mod tests {
         let w4 = analyze_static_flake_project(Some("{}"), &[("devshell.toml", toml)], None, "default").unwrap();
         assert_eq!(w4.kind(), StaticFlakeKind::DevShell);
         assert_eq!(w4.tools(), &["diffutils", "direnv", "hyperfine", "jq"]);
+        let nurl_style = r#"
+        {
+          outputs = { self, nixpkgs }:
+            let
+              runtimeInputs = pkgs: with pkgs; [ gitMinimal mercurial ];
+            in {
+              devShells.default = pkgs.mkShell { packages = runtimeInputs pkgs; };
+            };
+        }
+        "#;
+        let w5 = analyze_static_flake_project(Some(nurl_style), &[], None, "default").unwrap();
+        assert_eq!(w5.kind(), StaticFlakeKind::DevShell);
+        assert_eq!(w5.tools(), &["gitMinimal", "mercurial"]);
+
+        let option_module = r#"
+        { lib, ... }: {
+          options.perSystem.devShells = lib.mkOption {
+            description = ''
+              Example:
+              devShells.default = pkgs.mkShell { packages = [ pkgs.bat pkgs.cargo pkgs.wget ]; };
+            '';
+          };
+        }
+        "#;
+        let w6 = analyze_static_flake_project(
+            Some("{ outputs = _: { lib = {}; }; }"),
+            &[("modules/devShells.nix", option_module)],
+            None,
+            "default",
+        )
+        .unwrap();
+        assert!(!w6.kind().is_environment());
     }
 
     #[test]

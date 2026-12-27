@@ -21,10 +21,13 @@ let NixpkgsSlicesContract = {
     min_trial_cloned | PositiveNumber,
     min_real_devshell_migrations | PositiveNumber,
     min_devshell_activation_speedup_x | PositiveNumber,
+    min_migrated_devshell_precision | PositiveNumber,
     min_search_exact_hits | PositiveNumber,
     min_try_pinned_version_parity | NonNegativeNumber,
     min_catalog_eval_cold_speedup_x | PositiveNumber,
     min_catalog_eval_warm_speedup_x | PositiveNumber,
+    min_source_compile_cold_speedup_x | PositiveNumber,
+    min_source_compile_incremental_speedup_x | PositiveNumber,
     min_iroh_range_payload_ratio_x | PositiveNumber,
     max_nix_invocations_in_mantle_path | NonNegativeNumber,
   },
@@ -85,16 +88,19 @@ in
     ratchet_floors = {
       min_top100_manifest_count = 100,
       min_pilot_count = 20,
-      # Floors sit at ~50% of the observed live values so they catch real regressions
-      # (gated ratios are like-for-like only; see evals/results/CORPUS_SCOREBOARD.md).
+      # Monotonic floors tightened after Part A+B hardening so regressions fail closed
+      # (gated ratios are like-for-like or explicitly labeled; see CORPUS_SCOREBOARD.md).
       min_trial_cloned = 36,
-      min_real_devshell_migrations = 5,
-      min_devshell_activation_speedup_x = 3.0,
-      min_search_exact_hits = 90,
-      min_try_pinned_version_parity = 4,
-      min_catalog_eval_cold_speedup_x = 1.5,
-      min_catalog_eval_warm_speedup_x = 1.0,
-      min_iroh_range_payload_ratio_x = 1.0,
+      min_real_devshell_migrations = 15,
+      min_devshell_activation_speedup_x = 4.0,
+      min_migrated_devshell_precision = 0.80,
+      min_search_exact_hits = 95,
+      min_try_pinned_version_parity = 7,
+      min_catalog_eval_cold_speedup_x = 1.75,
+      min_catalog_eval_warm_speedup_x = 2.0,
+      min_source_compile_cold_speedup_x = 2.5,
+      min_source_compile_incremental_speedup_x = 10.0,
+      min_iroh_range_payload_ratio_x = 1.5,
       max_nix_invocations_in_mantle_path = 0,
     },
   }

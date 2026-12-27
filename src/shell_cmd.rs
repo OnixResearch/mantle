@@ -620,7 +620,7 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
                     let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let pkg_part = crate::nixpkgs_adhoc::split_store_basename(base).unwrap_or("");
                     let is_active = active_dir.as_ref().is_some_and(|act| act == dir);
-                    (store_pkg_part_matches(pkg_part, tool), store_version_key(pkg_part, tool), is_active)
+                    (store_pkg_part_matches(pkg_part, tool), is_active, store_version_key(pkg_part, tool))
                 });
             if let Some(dir) = best {
                 by_tool.insert(tool.clone(), dir);
@@ -635,7 +635,7 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
             .iter()
             .filter_map(|&tool| crate::ux_packages::active_profile_store_dir_for_binary(tool).map(|p| (tool, p)))
             .collect();
-        let mut best: BTreeMap<&str, ((Vec<u64>, bool), PathBuf)> = BTreeMap::new();
+        let mut best: BTreeMap<&str, ((bool, Vec<u64>), PathBuf)> = BTreeMap::new();
         for root in &roots {
             let Ok(read_dir) = std::fs::read_dir(root) else {
                 continue;
@@ -663,7 +663,7 @@ fn resolve_static_tools_offline(tools: &[String], system: &str) -> StaticToolRes
                     continue;
                 }
                 let is_active = active_by_tool.get(tool).is_some_and(|act| act == &dir);
-                let key = (store_version_key(pkg_part, tool), is_active);
+                let key = (is_active, store_version_key(pkg_part, tool));
                 if best.get(tool).is_none_or(|(current, _)| key > *current) {
                     best.insert(tool, (key, dir));
                 }

@@ -1361,7 +1361,7 @@ fn collect_store_path_bins(path_var: &str) -> BTreeSet<String> {
 /// Real `nix print-dev-env` vs `mantle shell --print-env json` parity diff on migrated external
 /// GitHub repositories (bounded sample to keep wall time predictable).
 fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -> Value {
-    const MAX_DIFF_REPOS: usize = 6;
+    const MAX_DIFF_REPOS: usize = 8;
     let mut rows = Vec::new();
     let mut nix_eval_ok = 0usize;
     let mut mantle_env_ok = 0usize;
@@ -2864,8 +2864,9 @@ fn cmd_verdict() -> Result<(), String> {
         violations.push("mantle_bin_not_in_mantle_store".to_string());
     }
 
-    // Strictly like-for-like gated metrics ONLY (warm catalog & Iroh payload ratio are informational).
-    let checks: [(&str, f64, &str); 7] = [
+    // Strictly like-for-like / precision-verified gated metrics ONLY (warm catalog & Iroh payload
+    // ratio are informational).
+    let checks: [(&str, f64, &str); 10] = [
         ("top100_count", arm0["top100_count"].as_f64().unwrap_or(0.0), "min_top100_manifest_count"),
         ("pilot_count", arm0["pilot_count"].as_f64().unwrap_or(0.0), "min_pilot_count"),
         (
@@ -2884,6 +2885,11 @@ fn cmd_verdict() -> Result<(), String> {
             "min_real_devshell_migrations",
         ),
         (
+            "migrated_devshell_precision",
+            arm0["migrated_devshell_parity_diff"]["mean_declared_tool_precision"].as_f64().unwrap_or(0.0),
+            "min_migrated_devshell_precision",
+        ),
+        (
             "devshell_activation_speedup_x",
             arm0["devshell_speedup_x"].as_f64().unwrap_or(0.0),
             "min_devshell_activation_speedup_x",
@@ -2892,6 +2898,16 @@ fn cmd_verdict() -> Result<(), String> {
             "catalog_eval_cold_speedup_x",
             arm1["catalog_eval_cold_speedup_x"].as_f64().unwrap_or(0.0),
             "min_catalog_eval_cold_speedup_x",
+        ),
+        (
+            "source_compile_cold_speedup_x",
+            arm2["source_compile_duel"]["cold"]["speedup_x"].as_f64().unwrap_or(0.0),
+            "min_source_compile_cold_speedup_x",
+        ),
+        (
+            "source_compile_incremental_speedup_x",
+            arm2["source_compile_duel"]["incremental_private_edit"]["speedup_x"].as_f64().unwrap_or(0.0),
+            "min_source_compile_incremental_speedup_x",
         ),
     ];
     let mut floor_rows = Vec::new();
@@ -3054,12 +3070,14 @@ fn render_scoreboard(r: &Value) -> String {
         pf(d["ok"].as_bool().unwrap_or(false) && fnum(&a0["devshell_speedup_x"]) >= fnum(&f["min_devshell_activation_speedup_x"])),
     ));
     md.push_str(&format!(
-        "| Arm 0 Migrated DevShell diff *(informational)* | live `mantle shell --print-env json` vs `nix print-dev-env --json` across {} migrated external repos ({} Nix-compared): mean declared-tool precision {} · mean raw PATH bin Jaccard {} | {} prec | — | — |\n",
+        "| Arm 0 Migrated DevShell diff | live `mantle shell --print-env json` vs `nix print-dev-env --json` across {} migrated external repos ({} Nix-compared): mean declared-tool precision {} · mean raw PATH bin Jaccard {} | {} prec | {} | {} |\n",
         unum(&md_diff["repos_sampled"]),
         unum(&md_diff["nix_compared_ok"]),
         fnum(&md_diff["mean_declared_tool_precision"]),
         fnum(&md_diff["mean_path_bin_jaccard"]),
         fnum(&md_diff["mean_declared_tool_precision"]),
+        fnum(&f["min_migrated_devshell_precision"]),
+        pf(fnum(&md_diff["mean_declared_tool_precision"]) >= fnum(&f["min_migrated_devshell_precision"])),
     ));
     md.push_str(&format!(
         "| Arm 1 Catalog eval (cold) | `mantle eval --no-cache` p50 {} ms vs `nix eval --json --expr` p50 {} ms, identical data, output parity {} | {}x | {}x | {} |\n",
@@ -3092,7 +3110,7 @@ fn render_scoreboard(r: &Value) -> String {
         fnum(&l["lookup_ratio_x"]),
     ));
     md.push_str(&format!(
-        "| Arm 2 Cold + Incremental C++20 Compile | uncached 4-target C++20 DAG (3 `.so` + 1 bin, salted): cold `mantle elf cpp-build` {} ms vs `nix build` {} ms (**{}x**, stdout parity {}) · private-edit incremental {} ms ({} downstream skipped via `.dynsym` ABI early cutoff) vs `nix build` {} ms (**{}x**, stdout parity {}) | {}x / {}x | — | {} |\n",
+        "| Arm 2 Cold + Incremental C++20 Compile | uncached 4-target C++20 DAG (3 `.so` + 1 bin, salted): cold `mantle elf cpp-build` {} ms vs `nix build` {} ms (**{}x**, stdout parity {}) · private-edit incremental {} ms ({} downstream skipped via `.dynsym` ABI early cutoff) vs `nix build` {} ms (**{}x**, stdout parity {}) | {}x / {}x | {}x / {}x | {} |\n",
         fnum(&sc["cold"]["mantle_ms"]),
         fnum(&sc["cold"]["nix_ms"]),
         fnum(&sc["cold"]["speedup_x"]),
@@ -3104,7 +3122,11 @@ fn render_scoreboard(r: &Value) -> String {
         pf(sc["incremental_private_edit"]["output_parity_ok"].as_bool().unwrap_or(false)),
         fnum(&sc["cold"]["speedup_x"]),
         fnum(&sc["incremental_private_edit"]["speedup_x"]),
-        pf(sc["ok"].as_bool().unwrap_or(false)),
+        fnum(&f["min_source_compile_cold_speedup_x"]),
+        fnum(&f["min_source_compile_incremental_speedup_x"]),
+        pf(sc["ok"].as_bool().unwrap_or(false)
+            && fnum(&sc["cold"]["speedup_x"]) >= fnum(&f["min_source_compile_cold_speedup_x"])
+            && fnum(&sc["incremental_private_edit"]["speedup_x"]) >= fnum(&f["min_source_compile_incremental_speedup_x"])),
     ));
     md.push_str(&format!(
         "| Arm 2 Closure inspection *(informational)* | `mantle tree --depth 2` p50 {} ms (max {} ms) vs `nix path-info -Sh` p50 {} ms (max {} ms) across {} packages | {}x | — | {} |\n",
