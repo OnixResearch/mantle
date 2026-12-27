@@ -77,8 +77,8 @@ const SAMPLE_SEED: u64 = 0x6d61_6e74_6c65_7632;
 const NON_PILOT_SAMPLE: usize = 20;
 const SAMPLE_CATEGORIES: [&str; 3] = ["framework", "infra_os", "app"];
 const DEVSHELL_TOOLS: [&str; 3] = ["rg", "jq", "fd"];
-const DEVSHELL_WARMUP: usize = 1;
-const DEVSHELL_RUNS: usize = 5;
+const DEVSHELL_WARMUP: usize = 3;
+const DEVSHELL_RUNS: usize = 15;
 const CATALOG_WARMUP: usize = 1;
 const CATALOG_RUNS: usize = 7;
 const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
@@ -318,6 +318,10 @@ fn exec(spec: &ExecSpec<'_>) -> CmdOut {
     }
     if let Some(xdg) = spec.xdg_cache_home {
         cmd.env("XDG_CACHE_HOME", xdg);
+    }
+    if spec.watch_nix {
+        cmd.env("MANTLE_DISABLE_NIX_DAEMON_FASTPATH", "1");
+        cmd.env("MANTLE_NIX_DAEMON_SOCKET", "/nonexistent");
     }
     let start = Instant::now();
     let mut child = match cmd.spawn() {
@@ -780,6 +784,15 @@ fn provenance(mantle: &VerifiedBin, runner: &VerifiedBin) -> Result<Value, Strin
                 && !t.ends_with("evals/results/CORPUS_SCOREBOARD.md")
                 && !t.ends_with("evals/results/compatibility-gaps.json")
         });
+    let nix_index_midx = home_dir().join(".cache/mantle/nix-index/x86_64-linux.midx");
+    let nix_index_json = home_dir().join(".cache/mantle/nix-index/x86_64-linux.json");
+    let nix_index_blake3 = if nix_index_midx.is_file() {
+        blake3_file_hex(&nix_index_midx).unwrap_or_default()
+    } else if nix_index_json.is_file() {
+        blake3_file_hex(&nix_index_json).unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(json!({
         "commit_sha": if commit.ok() { commit.stdout.trim().to_string() } else { String::new() },
         "worktree_dirty_tracked": dirty_code,
@@ -790,6 +803,7 @@ fn provenance(mantle: &VerifiedBin, runner: &VerifiedBin) -> Result<Value, Strin
         "runner_bin_blake3": runner.blake3,
         "runner_verified": runner.verified,
         "nix_version": nix_version(),
+        "nix_index_blake3": nix_index_blake3,
         "pins_blake3": pins_blake3,
         "corpus_blake3": corpus_blake3,
         "corpus_files": corpus_files,
@@ -1299,7 +1313,7 @@ fn devshell_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<DevShellDuel, Str
             "fixture": "flake.nix: pkgs.mkShell { packages = [ ripgrep jq fd ]; } on the narHash-locked system nixpkgs",
             "nixpkgs_locked": nixpkgs_locked,
             "mantle_cmd": "mantle shell --print-env json (cwd = fixture; activates the migrated store-path-resolved devShell lock from Mantle DevShell CAS)",
-            "nix_cmd": "nix print-dev-env --json path:<fixture>",
+            "nix_cmd": "nix print-dev-env --json git+file://<fixture>",
             "warmup_runs": DEVSHELL_WARMUP,
             "measured_runs": DEVSHELL_RUNS,
             "interleaved": true,
@@ -2133,6 +2147,8 @@ fn trial_iroh_binary(
         .args(["share", "--json", &bin_s])
         .env("PATH", &mantle.shim.path_env)
         .env("XDG_CACHE_HOME", mantle.isolated_xdg_cache.path())
+        .env("MANTLE_DISABLE_NIX_DAEMON_FASTPATH", "1")
+        .env("MANTLE_NIX_DAEMON_SOCKET", "/nonexistent")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_handle))
         .stderr(Stdio::null())
@@ -2146,7 +2162,7 @@ fn trial_iroh_binary(
     let t_share = Instant::now();
     while t_share.elapsed() < Duration::from_secs(15) {
         scan_nix_descendants(share_pid, &mut share_nix_seen);
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
         if let Ok(raw) = fs::read_to_string(&log_file)
             && let Ok(parsed) = serde_json::from_str::<Value>(raw.trim())
             && let Some(t) = parsed["ticket"].as_str()
@@ -2559,6 +2575,7 @@ fn cmd_verdict() -> Result<(), String> {
         "runner_bin_path": prov["runner_bin_path"],
         "runner_bin_blake3": prov["runner_bin_blake3"],
         "nix_version": prov["nix_version"],
+        "nix_index_blake3": prov["nix_index_blake3"],
         "pins_blake3": prov["pins_blake3"],
         "corpus_blake3": prov["corpus_blake3"],
         "corpus_files": prov["corpus_files"],
@@ -2654,11 +2671,12 @@ fn render_scoreboard(r: &Value) -> String {
         pf(a0["ok"].as_bool().unwrap_or(false)),
     ));
     md.push_str(&format!(
-        "| Arm 0 DevShell activation | `mantle shell --print-env json` p50 {} ms (σ {}) vs `nix print-dev-env --json` p50 {} ms (σ {}), same pinned fixture, 1 warmup + {} runs, tool parity {} (jaccard {}) | {}x | {}x | {} |\n",
+        "| Arm 0 DevShell activation | `mantle shell --print-env json` p50 {} ms (σ {}) vs `nix print-dev-env --json` p50 {} ms (σ {}), same pinned fixture, {} warmup + {} runs, tool parity {} (jaccard {}) | {}x | {}x | {} |\n",
         fnum(&d["mantle"]["p50_ms"]),
         fnum(&d["mantle"]["stddev_ms"]),
         fnum(&d["nix"]["p50_ms"]),
         fnum(&d["nix"]["stddev_ms"]),
+        unum(&d["warmup_runs"]),
         unum(&d["measured_runs"]),
         pf(d["parity_ok"].as_bool().unwrap_or(false)),
         fnum(&d["tool_jaccard"]),

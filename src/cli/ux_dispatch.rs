@@ -722,7 +722,8 @@ pub(super) fn run_ux_pull_command(
 
         let (endpoint_bind_ms, samples_ms, last_res) = rt.block_on(async {
             let bind_started = std::time::Instant::now();
-            let endpoint = mantle_iroh_mesh::bao_range_stream::bind_range_client_endpoint(true, false)
+            let has_direct_addrs = parsed_ticket.addr().ip_addrs().next().is_some();
+            let endpoint = mantle_iroh_mesh::bao_range_stream::bind_range_client_endpoint(!has_direct_addrs, false)
                 .await
                 .map_err(|err| RunError::Internal(err.to_string()))?;
             let endpoint_bind_ms = bind_started.elapsed().as_secs_f64() * 1000.0;

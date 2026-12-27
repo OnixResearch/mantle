@@ -1395,8 +1395,23 @@ def main [repo_root: string = "."] {
     if $g39_recomputed_b3 != $g39_reported_b3 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus_blake3 mismatch [recomputed=($g39_recomputed_b3), reported=($g39_reported_b3)]" }
     }
-    # Cross-check every gated metric directly against evals/corpus/nixpkgs_slices.ncl floors
-    let g39_floors = ($g39_report.floors? | default {})
+    # Cross-check every gated metric directly against evals/corpus/nixpkgs_slices.ncl floors (NOT self-reported JSON!)
+    let g39_slices_ncl = ($repo_root | path join "evals/corpus/nixpkgs_slices.ncl")
+    let g39_mantle_bin = (which mantle | get -o 0.path | default "")
+    let g39_floors = if not ($g39_mantle_bin | is-empty) {
+        (^$g39_mantle_bin eval $g39_slices_ncl --json | from json | get ratchet_floors)
+    } else {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 requires mantle binary to evaluate nixpkgs_slices.ncl floors" }
+    }
+    for arm_key in ["arm_top100" "arm_nixpkgs" "arm_build" "arm_iroh"] {
+        let arm_rec = ($g39_report.arms? | default {} | get -o $arm_key | default {})
+        if not ($arm_rec.ok? | default false) {
+            error make { msg: $"[tcb-ratchet] FAIL: Gate 39 ($arm_key).ok is not true" }
+        }
+        if not ($arm_rec.runner_verified? | default false) {
+            error make { msg: $"[tcb-ratchet] FAIL: Gate 39 ($arm_key).runner_verified is not true" }
+        }
+    }
     let g39_top100 = ($g39_report.arms?.arm_top100?.top100_count? | default 0)
     let g39_pilot = ($g39_report.arms?.arm_top100?.pilot_count? | default 0)
     let g39_real_mig = ($g39_report.arms?.arm_top100?.trial_real_devshell_migrations? | default 0)
