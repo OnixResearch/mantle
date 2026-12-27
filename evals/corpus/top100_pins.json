@@ -1,0 +1,208 @@
+{
+  "schema": "mantle.corpus-top100-pins.v1",
+  "pilot_only": true,
+  "total": 20,
+  "resolved": 20,
+  "repos": [
+    {
+      "rank": 1,
+      "owner": "nix-community",
+      "repo": "home-manager",
+      "category": "framework",
+      "flake_pattern": "nixos-module",
+      "pilot": true,
+      "commit_sha": "b6cc56a63aff4bbf35f9b147820d3ff55a4acdce",
+      "resolved": true
+    },
+    {
+      "rank": 2,
+      "owner": "cachix",
+      "repo": "devenv",
+      "category": "framework",
+      "flake_pattern": "devenv",
+      "pilot": true,
+      "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
+      "resolved": true
+    },
+    {
+      "rank": 3,
+      "owner": "numtide",
+      "repo": "flake-utils",
+      "category": "framework",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "cd489559845d81f673a12885576016c65cbe9363",
+      "resolved": true
+    },
+    {
+      "rank": 4,
+      "owner": "hercules-ci",
+      "repo": "flake-parts",
+      "category": "framework",
+      "flake_pattern": "flake-parts",
+      "pilot": true,
+      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+      "resolved": true
+    },
+    {
+      "rank": 5,
+      "owner": "ipetkov",
+      "repo": "crane",
+      "category": "framework",
+      "flake_pattern": "crane",
+      "pilot": true,
+      "commit_sha": "d34be037e76a38deabf3b0e5605781e667f806f0",
+      "resolved": true
+    },
+    {
+      "rank": 6,
+      "owner": "nix-community",
+      "repo": "fenix",
+      "category": "framework",
+      "flake_pattern": "custom-overlay",
+      "pilot": true,
+      "commit_sha": "c29c9fd2322467c490bd254fbc8bd44c25051aa3",
+      "resolved": true
+    },
+    {
+      "rank": 11,
+      "owner": "nix-community",
+      "repo": "nix-direnv",
+      "category": "framework",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "7828e422d32532c83895af707f10d21153cbf40e",
+      "resolved": true
+    },
+    {
+      "rank": 16,
+      "owner": "LnL7",
+      "repo": "nix-darwin",
+      "category": "infra_os",
+      "flake_pattern": "nixos-module",
+      "pilot": true,
+      "commit_sha": "01dde221faa09bec1d8a34520c7dfba645eacb13",
+      "resolved": true
+    },
+    {
+      "rank": 17,
+      "owner": "nix-community",
+      "repo": "disko",
+      "category": "infra_os",
+      "flake_pattern": "nixos-module",
+      "pilot": true,
+      "commit_sha": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
+      "resolved": true
+    },
+    {
+      "rank": 18,
+      "owner": "Mic92",
+      "repo": "sops-nix",
+      "category": "infra_os",
+      "flake_pattern": "nixos-module",
+      "pilot": true,
+      "commit_sha": "031cadb3ecf121a36c6808fd920bc7475e4215e7",
+      "resolved": true
+    },
+    {
+      "rank": 36,
+      "owner": "helix-editor",
+      "repo": "helix",
+      "category": "app",
+      "flake_pattern": "crane",
+      "pilot": true,
+      "commit_sha": "ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4",
+      "resolved": true
+    },
+    {
+      "rank": 37,
+      "owner": "ghostty-org",
+      "repo": "ghostty",
+      "category": "app",
+      "flake_pattern": "mkShell",
+      "pilot": true,
+      "commit_sha": "277bf810a6c08c4e8460c2afd7d2d00ce92bfb6d",
+      "resolved": true
+    },
+    {
+      "rank": 38,
+      "owner": "hyprwm",
+      "repo": "Hyprland",
+      "category": "app",
+      "flake_pattern": "mkShell",
+      "pilot": true,
+      "commit_sha": "264cd9e680cbdf243ba23946e6e56c5574e21d93",
+      "resolved": true
+    },
+    {
+      "rank": 39,
+      "owner": "YaLTeR",
+      "repo": "niri",
+      "category": "app",
+      "flake_pattern": "crane",
+      "pilot": true,
+      "commit_sha": "d6754e6ceac9fcbb19c7fd573799d457400b2a3e",
+      "resolved": true
+    },
+    {
+      "rank": 40,
+      "owner": "sxyazi",
+      "repo": "yazi",
+      "category": "app",
+      "flake_pattern": "mkShell",
+      "pilot": true,
+      "commit_sha": "1c46bfbb6a39db1364c96661c47e79a1b739abf0",
+      "resolved": true
+    },
+    {
+      "rank": 41,
+      "owner": "jj-vcs",
+      "repo": "jj",
+      "category": "app",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "7aa808ddc635c079ad44363596b3f58c9c9410b3",
+      "resolved": true
+    },
+    {
+      "rank": 42,
+      "owner": "atuinsh",
+      "repo": "atuin",
+      "category": "app",
+      "flake_pattern": "crane",
+      "pilot": true,
+      "commit_sha": "1c0ee691f91544d0debcaef1bf234ca9e5eb602d",
+      "resolved": true
+    },
+    {
+      "rank": 43,
+      "owner": "n0-computer",
+      "repo": "iroh",
+      "category": "app",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "8c8b4be4f95fda1309dbd78e74f050322cac2b6f",
+      "resolved": true
+    },
+    {
+      "rank": 44,
+      "owner": "oxc-project",
+      "repo": "oxc",
+      "category": "app",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "a04b1cdf1bb04a6e20924ddcb9d078e7f89bf71d",
+      "resolved": true
+    },
+    {
+      "rank": 45,
+      "owner": "tweag",
+      "repo": "nickel",
+      "category": "app",
+      "flake_pattern": "flake-utils",
+      "pilot": true,
+      "commit_sha": "3057c1ed8719d9df52b8af505a2a1124fe0c1540",
+      "resolved": true
+    }
+  ]
+}

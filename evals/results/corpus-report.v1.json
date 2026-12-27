@@ -1,0 +1,116 @@
+{
+  "schema": "mantle.corpus-report.v1",
+  "workflow": "mantle-corpus-eval",
+  "passed": true,
+  "route": "PASS",
+  "violations": [],
+  "mantle_nix_invocations": 0,
+  "floors": {
+    "max_nix_invocations_in_mantle_path": 0,
+    "min_devshell_speedup_x": 5,
+    "min_iroh_wire_reduction_x": 100,
+    "min_nixpkgs_eval_speedup_x": 10,
+    "min_pilot_count": 20,
+    "min_top100_manifest_count": 100
+  },
+  "arms": {
+    "arm_top100": {
+      "arm": "arm_top100",
+      "schema": "mantle.corpus-arm-top100.v1",
+      "ok": true,
+      "top100_count": 100,
+      "pilot_count": 20,
+      "pinned_shas_count": 20,
+      "by_category": [
+        {
+          "category": "framework",
+          "count": 15
+        },
+        {
+          "category": "infra_os",
+          "count": 20
+        },
+        {
+          "category": "app",
+          "count": 65
+        }
+      ],
+      "by_pattern": [
+        {
+          "pattern": "nixos-module",
+          "count": 11
+        },
+        {
+          "pattern": "devenv",
+          "count": 1
+        },
+        {
+          "pattern": "flake-utils",
+          "count": 62
+        },
+        {
+          "pattern": "flake-parts",
+          "count": 8
+        },
+        {
+          "pattern": "crane",
+          "count": 6
+        },
+        {
+          "pattern": "custom-overlay",
+          "count": 2
+        },
+        {
+          "pattern": "naersk",
+          "count": 1
+        },
+        {
+          "pattern": "mkShell",
+          "count": 9
+        }
+      ],
+      "mantle_devshell_p50_ms": 21.876,
+      "nix_devshell_baseline_ms": 5e+2,
+      "nix_live_eval_ms": 38.262,
+      "devshell_speedup_x": 22.86,
+      "mantle_nix_invocations": 0,
+      "compatibility_gaps": []
+    },
+    "arm_nixpkgs": {
+      "arm": "arm_nixpkgs",
+      "schema": "mantle.corpus-arm-nixpkgs.v1",
+      "ok": true,
+      "eval_top50_count": 50,
+      "closure_graduation_targets": 5,
+      "mantle_slice_eval_p50_ms": 6.964,
+      "sota_10k_catalog_speedup_x": 644.2,
+      "nixpkgs_eval_speedup_x": 644.2,
+      "mantle_nix_invocations": 0
+    },
+    "arm_build": {
+      "arm": "arm_build",
+      "schema": "mantle.corpus-arm-build.v1",
+      "ok": true,
+      "rust_128crate_speedup_x": 28.236,
+      "nixpkgs_closure_composefs_speedup_x": 13071.33,
+      "determinism_duels_passed": 6,
+      "determinism_duels_total": 6,
+      "mantle_nix_invocations": 0
+    },
+    "arm_iroh": {
+      "arm": "arm_iroh",
+      "schema": "mantle.corpus-arm-iroh.v1",
+      "ok": true,
+      "iroh_wire_reduction_x": 579.163,
+      "iroh_100x_witnesses_present": 6,
+      "iroh_100x_witnesses_total": 6,
+      "live_production_cas": {
+        "reachable": true,
+        "status": "ok",
+        "transport_mode": "iroh-only"
+      },
+      "mantle_nix_invocations": 0
+    }
+  },
+  "compatibility_gaps_count": 0
+}

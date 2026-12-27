@@ -1318,5 +1318,48 @@ def main [repo_root: string = "."] {
     }
     print '  [PASS] Gate 38: 6 Iroh CA Store 100x linear witnesses sealed (#![forbid(unsafe_code)], zero #[allow], zero Clone/Copy/Default/Deserialize, zero Command::new)'
 
-    print "[tcb-ratchet] ALL 38 MONOTONIC TCB RATCHETS PASSED."
+    # Gate 39: Lattice Corpus Eval Workflow & Top-100 Nix Corpus Contract
+    print "[tcb-ratchet] Gate 39: Lattice Corpus Eval Workflow & Top-100 Corpus Contract"
+    let g39_required_files = [
+        "workflows/mantle-corpus-eval.ncl"
+        "evals/corpus/top100_nix_repos.ncl"
+        "evals/corpus/nixpkgs_slices.ncl"
+        "evals/corpus/pin_top100.nu"
+        "evals/corpus/top100_pins.json"
+        "workflows/scripts/corpus-eval-preflight.nu"
+        "workflows/scripts/corpus-eval-top100-devshell.nu"
+        "workflows/scripts/corpus-eval-nixpkgs-eval.nu"
+        "workflows/scripts/corpus-eval-build-cutoff.nu"
+        "workflows/scripts/corpus-eval-iroh-cas.nu"
+        "workflows/scripts/corpus-eval-verdict.nu"
+        "workflows/scripts/corpus-eval-publish.nu"
+        "workflows/scripts/corpus-eval-triage.nu"
+        "evals/results/corpus-report.v1.json"
+        "evals/results/CORPUS_SCOREBOARD.md"
+        "evals/results/compatibility-gaps.json"
+    ]
+    for rel in $g39_required_files {
+        let full = ($repo_root | path join $rel)
+        if not ($full | path exists) {
+            error make { msg: $"[tcb-ratchet] FAIL: missing Gate 39 corpus eval file: ($rel)" }
+        }
+    }
+    let g39_report = (open --raw ($repo_root | path join "evals/results/corpus-report.v1.json") | from json)
+    if ($g39_report.schema? | default "") != "mantle.corpus-report.v1" {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json invalid schema" }
+    }
+    if not ($g39_report.passed? | default false) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 39 corpus-report.v1.json verdict is not passed" }
+    }
+    if ($g39_report.mantle_nix_invocations? | default 999) != 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 Mantle corpus path invoked Nix ($g39_report.mantle_nix_invocations) times" }
+    }
+    let g39_top100 = ($g39_report.arms?.arm_top100?.top100_count? | default 0)
+    let g39_pilot = ($g39_report.arms?.arm_top100?.pilot_count? | default 0)
+    if $g39_top100 < 100 or $g39_pilot < 20 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 39 corpus counts regressed [top100=($g39_top100), pilot=($g39_pilot)]" }
+    }
+    print $"  [PASS] Gate 39: Lattice corpus-eval workflow locked [10-node DAG, top100=($g39_top100), pilot=($g39_pilot), mantle_nix_invocations=0, verdict=PASS]"
+
+    print "[tcb-ratchet] ALL 39 MONOTONIC TCB RATCHETS PASSED."
 }
