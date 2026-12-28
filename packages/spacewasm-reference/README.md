@@ -105,5 +105,3 @@ complete bundle and rejects missing, mismatched and hostless-substituted pilot
 fixtures. The consumer must separately reject a local build lacking the pinned
 producer/publication identity; a byte verifier cannot distinguish identical
 locally compiled bytes by itself. No new execution receipt is claimed here.
-
-
