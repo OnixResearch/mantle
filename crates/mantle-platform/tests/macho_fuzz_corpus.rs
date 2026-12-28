@@ -43,6 +43,8 @@ const RPATH_FIXED_SIZE: usize = 12;
 const SEGMENT_64_FIXED_SIZE: usize = 72;
 const SECTION_64_SIZE: usize = 80;
 const LINKEDIT_DATA_CMD_SIZE: usize = 16;
+const MAX_IDENTIFIER_BYTES: usize = 4_096;
+const MAX_REL_UP_DEPTH: usize = 64;
 
 struct XorShift64 {
     state: u64,
@@ -158,14 +160,41 @@ fn make_segment_64_cmd(
     buf
 }
 
-fn build_synthetic_macho64(
+fn make_code_sig_cmd(dataoff: u32, datasize: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; LINKEDIT_DATA_CMD_SIZE];
+    write_u32_le(&mut buf, 0, LC_CODE_SIGNATURE);
+    write_u32_le(&mut buf, 4, LINKEDIT_DATA_CMD_SIZE as u32);
+    write_u32_le(&mut buf, 8, dataoff);
+    write_u32_le(&mut buf, 12, datasize);
+    buf
+}
+
+fn append_load_command_in_header_padding(base: &[u8], extra_cmd: &[u8]) -> Option<Vec<u8>> {
+    if base.len() < MACH_HEADER_64_SIZE || !extra_cmd.len().is_multiple_of(8) {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes([base[16], base[17], base[18], base[19]]);
+    let sizeofcmds = u32::from_le_bytes([base[20], base[21], base[22], base[23]]) as usize;
+    let insert_at = MACH_HEADER_64_SIZE.checked_add(sizeofcmds)?;
+    let new_end = insert_at.checked_add(extra_cmd.len())?;
+    if new_end > 0x1000 || new_end > base.len() {
+        return None;
+    }
+    let mut out = base.to_vec();
+    write_u32_le(&mut out, 16, ncmds.checked_add(1)?);
+    write_u32_le(&mut out, 20, u32::try_from(sizeofcmds.checked_add(extra_cmd.len())?).ok()?);
+    out[insert_at..new_end].copy_from_slice(extra_cmd);
+    Some(out)
+}
+
+fn build_synthetic_macho64_with_text_offset(
     arch: MachO64Arch,
     filetype: u32,
+    text_section_offset: u32,
     text_pages: usize,
     linkedit_len: usize,
     path_commands: Vec<Vec<u8>>,
 ) -> Vec<u8> {
-    let text_section_offset: u32 = 0x1000;
     let text_segment_size: u64 = (text_pages as u64) * (CS_PAGE_SIZE_4K as u64);
     assert!(text_segment_size > u64::from(text_section_offset));
 
@@ -227,6 +256,16 @@ fn build_synthetic_macho64(
         *byte = (0xA5u8).wrapping_add((i as u8).wrapping_mul(17));
     }
     buf
+}
+
+fn build_synthetic_macho64(
+    arch: MachO64Arch,
+    filetype: u32,
+    text_pages: usize,
+    linkedit_len: usize,
+    path_commands: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    build_synthetic_macho64_with_text_offset(arch, filetype, 0x1000, text_pages, linkedit_len, path_commands)
 }
 
 fn sample_arm64_fixture() -> Vec<u8> {
@@ -337,7 +376,7 @@ fn corrupt_macho_structured_field(seed: &[u8], rng: &mut XorShift64, case_idx: u
     let pick_u32 = extreme_u32s[rng.next_usize(extreme_u32s.len())];
     let pick_u64 = extreme_u64s[rng.next_usize(extreme_u64s.len())];
 
-    match case_idx % 12 {
+    match case_idx % 15 {
         0 => write_u32_le(&mut buf, 0, pick_u32),  // magic
         1 => write_u32_le(&mut buf, 4, pick_u32),  // cputype
         2 => write_u32_le(&mut buf, 16, pick_u32), // ncmds
@@ -447,7 +486,7 @@ fn corrupt_macho_structured_field(seed: &[u8], rng: &mut XorShift64, case_idx: u
                 write_u32_le(&mut buf, 0, FAT_MAGIC);
             }
         }
-        _ => {
+        11 => {
             // Inject FAT binary magics or flip non-zero trailing byte after signature.
             match rng.next_usize(5) {
                 0 => write_u32_le(&mut buf, 0, FAT_MAGIC),
@@ -457,6 +496,36 @@ fn corrupt_macho_structured_field(seed: &[u8], rng: &mut XorShift64, case_idx: u
                 _ => {
                     buf.push(0xDE);
                     buf.push(0xAD);
+                }
+            }
+        }
+        12 => {
+            // Append duplicate __TEXT LC_SEGMENT_64 command into header padding.
+            let dup_text = make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]);
+            if let Some(extended) = append_load_command_in_header_padding(&buf, &dup_text) {
+                buf = extended;
+            }
+        }
+        13 => {
+            // Append duplicate __LINKEDIT LC_SEGMENT_64 command into header padding.
+            let dup_le = make_segment_64_cmd("__LINKEDIT", 0x1_0001_0000, 0x4000, buf.len() as u64, 0, &[]);
+            if let Some(extended) = append_load_command_in_header_padding(&buf, &dup_le) {
+                buf = extended;
+            }
+        }
+        _ => {
+            // Append duplicate LC_CODE_SIGNATURE command(s) into header padding.
+            let (dataoff, datasize) = inspect_macho64(&buf)
+                .ok()
+                .and_then(|insp| insp.code_signature.map(|sig| (sig.data_offset, sig.data_size)))
+                .unwrap_or((buf.len() as u32, 0));
+            let sig_cmd = make_code_sig_cmd(dataoff, datasize);
+            if let Some(once) = append_load_command_in_header_padding(&buf, &sig_cmd) {
+                let already_had_sig = inspect_macho64(&buf).ok().and_then(|i| i.code_signature).is_some();
+                if already_had_sig {
+                    buf = once;
+                } else if let Some(twice) = append_load_command_in_header_padding(&once, &sig_cmd) {
+                    buf = twice;
                 }
             }
         }
@@ -557,7 +626,7 @@ fn macho64_prng_fuzz_corpus_600_mutations_zero_panics_and_fail_closed() {
             _ => {
                 // Delete a middle slice.
                 let start = rng.next_usize(a.len());
-                let max_del = (a.len() - start).min(512).max(1);
+                let max_del = (a.len() - start).clamp(1, 512);
                 let del_len = 1 + rng.next_usize(max_del);
                 let mut v = a.to_vec();
                 v.drain(start..(start + del_len).min(v.len()));
@@ -779,6 +848,290 @@ fn macho64_idempotent_relocation_and_resigning_is_byte_identical_across_arches_a
                     .iter()
                     .any(|(kind, p)| *kind == MachOPathCommandKind::LoadDylib && p == "/usr/lib/libSystem.B.dylib"),
                 "{arch_label} mode {mode_idx}: system dylib must be preserved"
+            );
+        }
+    }
+}
+
+fn mode_with_depth(kind_idx: usize, depth: usize) -> MachORelocateMode {
+    match kind_idx % 5 {
+        0 => MachORelocateMode::LoaderPathStoreRelative { up_depth: depth },
+        1 => MachORelocateMode::LoaderPathPackageRelative { up_depth: depth },
+        2 => MachORelocateMode::RpathBasename { rpath_up_depth: depth },
+        3 => MachORelocateMode::RpathPackageRelative { rpath_up_depth: depth },
+        _ => MachORelocateMode::RpathStoreRelative { rpath_up_depth: depth },
+    }
+}
+
+#[test]
+fn macho64_options_fuzz_identifier_up_depth_and_header_padding_boundaries() {
+    let arm64_raw = sample_arm64_fixture();
+    let x86_64_raw = sample_x86_64_fixture();
+
+    // 1. Deterministic `code_sign_identifier` rejection & boundary cases.
+    let invalid_identifiers = [
+        ("empty", String::new()),
+        ("single-nul", "\0".to_string()),
+        ("embedded-nul", "dev.mantle\0evil".to_string()),
+        ("trailing-nul", "dev.mantle.id\0".to_string()),
+        ("oversized-4097", "a".repeat(MAX_IDENTIFIER_BYTES + 1)),
+        ("oversized-8192", "x".repeat(MAX_IDENTIFIER_BYTES * 2)),
+    ];
+    for (arch_label, raw) in [("arm64", &arm64_raw), ("x86_64", &x86_64_raw)] {
+        for (id_label, bad_id) in &invalid_identifiers {
+            let opts = MachORelocateOptions {
+                mode: MachORelocateMode::LoaderPathPackageRelative { up_depth: 1 },
+                code_sign_identifier: bad_id.clone(),
+            };
+            let err = relocate_macho64(raw, &opts)
+                .expect_err(&format!("{arch_label}/{id_label}: invalid identifier must fail closed"));
+            assert!(
+                matches!(err, MachORelocateError::InvalidIdentifier(_)),
+                "{arch_label}/{id_label}: expected InvalidIdentifier, got {err}"
+            );
+        }
+    }
+
+    // Exact MAX_IDENTIFIER_BYTES (4096B) and non-NUL control characters must never panic;
+    // any accepted identifier must round-trip cleanly through signature verification.
+    let boundary_identifiers = [
+        ("max-4096", "i".repeat(MAX_IDENTIFIER_BYTES)),
+        ("ctrl-lf", "dev.mantle\nid".to_string()),
+        ("ctrl-crlf", "dev.mantle\r\nid".to_string()),
+        ("ctrl-tab", "dev.mantle\tid".to_string()),
+        ("ctrl-soh-us-del", "dev\x01mantle\x1fdel\x7f".to_string()),
+    ];
+    for (id_label, ident) in &boundary_identifiers {
+        let opts = MachORelocateOptions {
+            mode: MachORelocateMode::LoaderPathPackageRelative { up_depth: 1 },
+            code_sign_identifier: ident.clone(),
+        };
+        match relocate_macho64(&arm64_raw, &opts) {
+            Ok((relocated, report)) => {
+                assert_eq!(&report.code_signature.identifier, ident, "{id_label}: report identifier mismatch");
+                let verified = verify_relocatable_macho64(&relocated)
+                    .unwrap_or_else(|err| panic!("{id_label}: relocated binary failed verification: {err}"));
+                let sig = verify_macho64_adhoc_signature(&relocated)
+                    .unwrap_or_else(|err| panic!("{id_label}: ad-hoc signature verify failed: {err}"));
+                assert_eq!(&sig.identifier, ident, "{id_label}: verified signature identifier mismatch");
+                assert_eq!(verified.code_signature.expect("sig").cd_hash_sha256, report.code_signature.cd_hash_sha256);
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, MachORelocateError::InvalidIdentifier(_)),
+                    "{id_label}: unexpected error variant: {err}"
+                );
+            }
+        }
+    }
+
+    // 2. `up_depth` boundary sweeps around `MAX_REL_UP_DEPTH = 64` across all 5 relocation modes.
+    let ample_padding_fixture =
+        build_synthetic_macho64_with_text_offset(MachO64Arch::Arm64Darwin, MH_EXECUTE, 0x2000, 4, 256, vec![
+            make_dylib_cmd(LC_LOAD_DYLIB, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0/lib/libfoo.dylib"),
+            make_rpath_cmd("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bar-1.0/lib"),
+        ]);
+    for mode_idx in 0..5 {
+        for ok_depth in [0usize, 1, 32, MAX_REL_UP_DEPTH - 1, MAX_REL_UP_DEPTH] {
+            let opts = MachORelocateOptions {
+                mode: mode_with_depth(mode_idx, ok_depth),
+                code_sign_identifier: format!("dev.mantle.depth-ok.{mode_idx}.{ok_depth}"),
+            };
+            let (relocated, _) = relocate_macho64(&ample_padding_fixture, &opts)
+                .unwrap_or_else(|err| panic!("mode {mode_idx} depth {ok_depth} should succeed: {err}"));
+            verify_relocatable_macho64(&relocated)
+                .unwrap_or_else(|err| panic!("mode {mode_idx} depth {ok_depth} failed re-verify: {err}"));
+        }
+        for bad_depth in [
+            MAX_REL_UP_DEPTH + 1,
+            MAX_REL_UP_DEPTH + 2,
+            128,
+            1024,
+            usize::MAX / 2,
+            usize::MAX,
+        ] {
+            let opts = MachORelocateOptions {
+                mode: mode_with_depth(mode_idx, bad_depth),
+                code_sign_identifier: format!("dev.mantle.depth-bad.{mode_idx}"),
+            };
+            let err = relocate_macho64(&ample_padding_fixture, &opts)
+                .expect_err(&format!("mode {mode_idx} depth {bad_depth} > {MAX_REL_UP_DEPTH} must fail closed"));
+            assert!(
+                matches!(err, MachORelocateError::StorePathCannotBeRelocated { .. }),
+                "mode {mode_idx} depth {bad_depth}: expected StorePathCannotBeRelocated, got {err}"
+            );
+        }
+    }
+
+    // 3. `InsufficientHeaderPadding` growth boundary checks (exact fit vs +8B overflow vs path growth).
+    let fixed_dylib = make_dylib_cmd(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib");
+    let fixed_cmds_bytes =
+        SEGMENT_64_FIXED_SIZE + (SEGMENT_64_FIXED_SIZE + SECTION_64_SIZE) + SEGMENT_64_FIXED_SIZE + fixed_dylib.len();
+    let fixed_header_end = (MACH_HEADER_64_SIZE + fixed_cmds_bytes) as u32;
+
+    // 3a. Exact fit for appending LC_CODE_SIGNATURE (16 bytes) when existing commands stay constant
+    // size.
+    let exact_fit_fixture = build_synthetic_macho64_with_text_offset(
+        MachO64Arch::Arm64Darwin,
+        MH_EXECUTE,
+        fixed_header_end + LINKEDIT_DATA_CMD_SIZE as u32,
+        2,
+        128,
+        vec![fixed_dylib.clone()],
+    );
+    let shrink_opts = MachORelocateOptions {
+        mode: MachORelocateMode::RpathBasename { rpath_up_depth: 0 },
+        code_sign_identifier: "dev.mantle.exact-fit".to_string(),
+    };
+    let (exact_reloc, exact_report) =
+        relocate_macho64(&exact_fit_fixture, &shrink_opts).expect("exact-fit header should succeed");
+    assert_eq!(
+        u64::from(exact_report.sizeofcmds) + MACH_HEADER_64_SIZE as u64,
+        exact_report.header_limit,
+        "exact-fit fixture must consume 100% of available header padding"
+    );
+    verify_relocatable_macho64(&exact_reloc).expect("exact-fit output verifies");
+
+    // 3b. 8 bytes too tight for appending LC_CODE_SIGNATURE -> InsufficientHeaderPadding.
+    let too_tight_for_sig = build_synthetic_macho64_with_text_offset(
+        MachO64Arch::Arm64Darwin,
+        MH_EXECUTE,
+        fixed_header_end + 8,
+        2,
+        128,
+        vec![fixed_dylib],
+    );
+    let sig_pad_err = relocate_macho64(&too_tight_for_sig, &shrink_opts)
+        .expect_err("header 8 bytes short of LC_CODE_SIGNATURE must fail closed");
+    assert!(
+        matches!(sig_pad_err, MachORelocateError::InsufficientHeaderPadding { required, available } if required == available + 8),
+        "expected InsufficientHeaderPadding (+8B), got {sig_pad_err}"
+    );
+
+    // 3c. Path-growth overflow: plenty of room for LC_CODE_SIGNATURE alone, but expanding
+    //     `/nix/store/a-b/lib/x.dylib` with `up_depth = 32` (`../` * 32) overflows `header_limit`.
+    let single_dylib = make_dylib_cmd(LC_LOAD_DYLIB, "/nix/store/a-b/lib/x.dylib");
+    let base_cmds_bytes =
+        SEGMENT_64_FIXED_SIZE + (SEGMENT_64_FIXED_SIZE + SECTION_64_SIZE) + SEGMENT_64_FIXED_SIZE + single_dylib.len();
+    let base_header_end = (MACH_HEADER_64_SIZE + base_cmds_bytes) as u32;
+    let growth_fixture = build_synthetic_macho64_with_text_offset(
+        MachO64Arch::Arm64Darwin,
+        MH_EXECUTE,
+        base_header_end + 48,
+        2,
+        128,
+        vec![single_dylib],
+    );
+    let growth_opts = MachORelocateOptions {
+        mode: MachORelocateMode::LoaderPathStoreRelative { up_depth: 32 },
+        code_sign_identifier: "dev.mantle.path-growth".to_string(),
+    };
+    let growth_err = relocate_macho64(&growth_fixture, &growth_opts)
+        .expect_err("load-command path growth past first section offset must fail closed");
+    assert!(
+        matches!(growth_err, MachORelocateError::InsufficientHeaderPadding { required, available } if required > available),
+        "expected InsufficientHeaderPadding on path growth, got {growth_err}"
+    );
+
+    // 4. 80 PRNG randomized `MachORelocateOptions` fuzz cases across both arches.
+    let mut rng = XorShift64::new(0x4F50_5453_4655_5A5A);
+    let fixtures: [&[u8]; 3] = [&arm64_raw, &x86_64_raw, &growth_fixture];
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for i in 0..80 {
+        let base = fixtures[i % fixtures.len()];
+        let depth = match i % 8 {
+            0 => 0,
+            1 => 1 + rng.next_usize(10),
+            2 => MAX_REL_UP_DEPTH,
+            3 => MAX_REL_UP_DEPTH + 1,
+            4 => MAX_REL_UP_DEPTH + 1 + rng.next_usize(500),
+            5 => usize::MAX / 2,
+            6 => usize::MAX,
+            _ => rng.next_usize(MAX_REL_UP_DEPTH + 1),
+        };
+        let identifier = match i % 7 {
+            0 => String::new(),
+            1 => format!("fuzz\0{i}"),
+            2 => "z".repeat(MAX_IDENTIFIER_BYTES + 1 + rng.next_usize(64)),
+            3 => "m".repeat(MAX_IDENTIFIER_BYTES),
+            4 => format!("ctrl\n\r\t\x01-{i}"),
+            _ => format!("dev.mantle.opts-fuzz-{i}"),
+        };
+        let opts = MachORelocateOptions {
+            mode: mode_with_depth(rng.next_usize(5), depth),
+            code_sign_identifier: identifier,
+        };
+        let (_, _, _, reloc_ok) = exercise_all_macho_apis(&format!("opts-fuzz-{i}"), base, &opts);
+        if reloc_ok {
+            ok_count += 1;
+        } else {
+            err_count += 1;
+        }
+    }
+    assert!(
+        ok_count > 0 && err_count > 0,
+        "options fuzz must exercise both Ok ({ok_count}) and Err ({err_count})"
+    );
+}
+
+#[test]
+fn macho64_duplicate_text_linkedit_and_code_signature_commands_fail_closed() {
+    for (arch_label, raw) in [("arm64", sample_arm64_fixture()), ("x86_64", sample_x86_64_fixture())] {
+        let opts = mode_for_index(0);
+        let (signed, _) = relocate_macho64(&raw, &opts).expect("baseline sign succeeds");
+        let inspected_signed = inspect_macho64(&signed).expect("inspect signed");
+        let sig = inspected_signed.code_signature.expect("signed binary has LC_CODE_SIGNATURE");
+
+        // 1. Duplicate __TEXT LC_SEGMENT_64.
+        let dup_text_cmd = make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]);
+        let dup_text = append_load_command_in_header_padding(&signed, &dup_text_cmd).expect("append dup __TEXT");
+        for (api, err) in [
+            ("inspect", inspect_macho64(&dup_text).expect_err("dup __TEXT inspect")),
+            ("verify_sig", verify_macho64_adhoc_signature(&dup_text).expect_err("dup __TEXT verify_sig")),
+            ("verify_reloc", verify_relocatable_macho64(&dup_text).expect_err("dup __TEXT verify_reloc")),
+            ("relocate", relocate_macho64(&dup_text, &opts).expect_err("dup __TEXT relocate")),
+        ] {
+            assert!(
+                matches!(err, MachORelocateError::MalformedLoadCommand { ref reason, .. } if reason.contains("duplicate __TEXT")),
+                "{arch_label}/{api}: expected duplicate __TEXT error, got {err}"
+            );
+        }
+
+        // 2. Duplicate __LINKEDIT LC_SEGMENT_64.
+        let dup_le_cmd = make_segment_64_cmd("__LINKEDIT", 0x1_0002_0000, 0x4000, signed.len() as u64, 0, &[]);
+        let dup_le = append_load_command_in_header_padding(&signed, &dup_le_cmd).expect("append dup __LINKEDIT");
+        for (api, err) in [
+            ("inspect", inspect_macho64(&dup_le).expect_err("dup __LINKEDIT inspect")),
+            ("verify_sig", verify_macho64_adhoc_signature(&dup_le).expect_err("dup __LINKEDIT verify_sig")),
+            ("verify_reloc", verify_relocatable_macho64(&dup_le).expect_err("dup __LINKEDIT verify_reloc")),
+            ("relocate", relocate_macho64(&dup_le, &opts).expect_err("dup __LINKEDIT relocate")),
+        ] {
+            assert!(
+                matches!(err, MachORelocateError::MalformedLoadCommand { ref reason, .. } if reason.contains("duplicate __LINKEDIT")),
+                "{arch_label}/{api}: expected duplicate __LINKEDIT error, got {err}"
+            );
+        }
+
+        // 3. Duplicate LC_CODE_SIGNATURE.
+        let dup_sig_cmd = make_code_sig_cmd(sig.data_offset, sig.data_size);
+        let dup_sig =
+            append_load_command_in_header_padding(&signed, &dup_sig_cmd).expect("append dup LC_CODE_SIGNATURE");
+        for (api, err) in [
+            ("inspect", inspect_macho64(&dup_sig).expect_err("dup LC_CODE_SIGNATURE inspect")),
+            (
+                "verify_sig",
+                verify_macho64_adhoc_signature(&dup_sig).expect_err("dup LC_CODE_SIGNATURE verify_sig"),
+            ),
+            (
+                "verify_reloc",
+                verify_relocatable_macho64(&dup_sig).expect_err("dup LC_CODE_SIGNATURE verify_reloc"),
+            ),
+            ("relocate", relocate_macho64(&dup_sig, &opts).expect_err("dup LC_CODE_SIGNATURE relocate")),
+        ] {
+            assert!(
+                matches!(err, MachORelocateError::MalformedLoadCommand { ref reason, .. } if reason.contains("duplicate LC_CODE_SIGNATURE")),
+                "{arch_label}/{api}: expected duplicate LC_CODE_SIGNATURE error, got {err}"
             );
         }
     }

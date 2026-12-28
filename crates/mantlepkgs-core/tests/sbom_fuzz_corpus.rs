@@ -144,6 +144,104 @@ impl SeededRng {
     }
 }
 
+fn verify_sbom_referential_integrity(case_label: &str, cdx_val: &Value, spdx_val: &Value) -> (usize, usize) {
+    // CycloneDX 1.5 referential integrity.
+    assert_eq!(cdx_val["bomFormat"], CYCLONEDX_BOM_FORMAT);
+    assert_eq!(cdx_val["specVersion"], CYCLONEDX_SPEC_VERSION);
+    let root_ref = cdx_val["metadata"]["component"]["bom-ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{case_label}: CycloneDX metadata.component.bom-ref missing"));
+    assert!(!root_ref.is_empty(), "{case_label}: CycloneDX root bom-ref must be non-empty");
+
+    let cdx_components = cdx_val["components"].as_array().expect("CycloneDX components array");
+    let mut component_refs = BTreeSet::new();
+    for comp in cdx_components {
+        let bom_ref = comp["bom-ref"].as_str().expect("component bom-ref string");
+        assert!(component_refs.insert(bom_ref), "{case_label}: duplicate CycloneDX bom-ref '{bom_ref}'");
+        assert_ne!(bom_ref, root_ref, "{case_label}: component bom-ref collides with metadata root '{root_ref}'");
+    }
+    let mut all_bom_refs = component_refs.clone();
+    all_bom_refs.insert(root_ref);
+
+    let cdx_deps = cdx_val["dependencies"].as_array().expect("CycloneDX dependencies array");
+    let mut seen_dep_nodes = BTreeSet::new();
+    let mut cdx_dep_edges = 0usize;
+    for dep in cdx_deps {
+        let dep_ref = dep["ref"].as_str().expect("dependency ref string");
+        assert!(
+            all_bom_refs.contains(dep_ref),
+            "{case_label}: CycloneDX dependencies[].ref '{dep_ref}' does not reference any emitted bom-ref"
+        );
+        assert!(seen_dep_nodes.insert(dep_ref), "{case_label}: duplicate CycloneDX dependencies node '{dep_ref}'");
+        let depends_on = dep["dependsOn"].as_array().expect("dependsOn array");
+        for target in depends_on {
+            let target_ref = target.as_str().expect("dependsOn entry string");
+            assert!(
+                component_refs.contains(target_ref),
+                "{case_label}: CycloneDX dependsOn '{target_ref}' on '{dep_ref}' does not reference any emitted component bom-ref"
+            );
+            assert_ne!(target_ref, dep_ref, "{case_label}: self-dependency in CycloneDX on '{dep_ref}'");
+            cdx_dep_edges += 1;
+        }
+    }
+
+    if let Some(vulns) = cdx_val["vulnerabilities"].as_array() {
+        for vuln in vulns {
+            for target in vuln["affects"].as_array().expect("vulnerability affects array") {
+                let affect_ref = target["ref"].as_str().expect("affects ref string");
+                assert!(
+                    component_refs.contains(affect_ref),
+                    "{case_label}: CycloneDX vulnerability affects '{affect_ref}' does not reference any emitted component"
+                );
+            }
+        }
+    }
+
+    // SPDX 2.3 referential integrity.
+    assert_eq!(spdx_val["spdxVersion"], SPDX_VERSION_2_3);
+    assert_eq!(spdx_val["dataLicense"], SPDX_DATA_LICENSE);
+    assert_eq!(spdx_val["SPDXID"], SPDX_DOCUMENT_ID);
+    let packages = spdx_val["packages"].as_array().expect("SPDX packages array");
+    let mut package_ids = BTreeSet::new();
+    for pkg in packages {
+        let id = pkg["SPDXID"].as_str().expect("package SPDXID string");
+        assert_ne!(id, SPDX_DOCUMENT_ID, "{case_label}: package SPDXID collides with document ID");
+        assert!(package_ids.insert(id), "{case_label}: duplicate SPDXID '{id}'");
+    }
+
+    let describes = spdx_val["documentDescribes"].as_array().expect("SPDX documentDescribes array");
+    assert!(!describes.is_empty(), "{case_label}: SPDX documentDescribes must be non-empty");
+    for described in describes {
+        let id = described.as_str().expect("documentDescribes entry string");
+        assert!(
+            package_ids.contains(id),
+            "{case_label}: SPDX documentDescribes '{id}' does not reference any emitted package"
+        );
+    }
+
+    let relationships = spdx_val["relationships"].as_array().expect("SPDX relationships array");
+    let mut spdx_dep_edges = 0usize;
+    for rel in relationships {
+        let from = rel["spdxElementId"].as_str().expect("spdxElementId string");
+        let rel_type = rel["relationshipType"].as_str().expect("relationshipType string");
+        let to = rel["relatedSpdxElement"].as_str().expect("relatedSpdxElement string");
+        assert!(
+            from == SPDX_DOCUMENT_ID || package_ids.contains(from),
+            "{case_label}: SPDX relationship spdxElementId '{from}' does not reference document or emitted package"
+        );
+        assert!(
+            package_ids.contains(to),
+            "{case_label}: SPDX relationship relatedSpdxElement '{to}' does not reference any emitted package"
+        );
+        assert_ne!(from, to, "{case_label}: self-referencing SPDX relationship on '{from}'");
+        if rel_type == "DEPENDS_ON" {
+            spdx_dep_edges += 1;
+        }
+    }
+
+    (cdx_dep_edges, spdx_dep_edges)
+}
+
 fn verify_rendered_sboms_valid_and_deterministic(case_label: &str, components: Vec<SbomComponent>) {
     let input = SbomDocumentInput {
         project_name: "fuzz-project".to_string(),
@@ -164,10 +262,6 @@ fn verify_rendered_sboms_valid_and_deterministic(case_label: &str, components: V
 
     let cdx_val: Value = serde_json::from_str(&cdx_a)
         .unwrap_or_else(|err| panic!("{case_label}: CycloneDX 1.5 output is not valid JSON: {err}"));
-    assert_eq!(cdx_val["bomFormat"], CYCLONEDX_BOM_FORMAT);
-    assert_eq!(cdx_val["specVersion"], CYCLONEDX_SPEC_VERSION);
-    assert!(cdx_val["components"].is_array());
-    assert!(cdx_val["dependencies"].is_array());
 
     // SPDX 2.3: valid JSON + deterministic + collision-free SPDXIDs.
     let spdx_a = render_sbom_json(&input, SbomFormat::Spdx23)
@@ -178,15 +272,8 @@ fn verify_rendered_sboms_valid_and_deterministic(case_label: &str, components: V
 
     let spdx_val: Value = serde_json::from_str(&spdx_a)
         .unwrap_or_else(|err| panic!("{case_label}: SPDX 2.3 output is not valid JSON: {err}"));
-    assert_eq!(spdx_val["spdxVersion"], SPDX_VERSION_2_3);
-    assert_eq!(spdx_val["dataLicense"], SPDX_DATA_LICENSE);
-    assert_eq!(spdx_val["SPDXID"], SPDX_DOCUMENT_ID);
-    let packages = spdx_val["packages"].as_array().expect("SPDX packages array");
-    let mut seen_ids = BTreeSet::new();
-    for pkg in packages {
-        let id = pkg["SPDXID"].as_str().expect("package SPDXID string");
-        assert!(seen_ids.insert(id), "{case_label}: duplicate SPDXID '{id}'");
-    }
+
+    verify_sbom_referential_integrity(case_label, &cdx_val, &spdx_val);
 }
 
 fn mutate_chars(seed: &str, rng: &mut SeededRng) -> String {
@@ -280,33 +367,91 @@ fn mutate_lines(seed: &str, rng: &mut SeededRng) -> String {
     out
 }
 
-fn mutate_toml_field_adversarial(seed: &str, rng: &mut SeededRng, idx: usize) -> String {
-    let mut out = seed.to_string();
-    match idx % 12 {
-        0 => out.replacen("version = 4", &format!("version = {}", rng.next_usize(100)), 1),
-        1 => out.replacen("version = 3", "version = \"4\"", 1),
-        2 => out.replacen("[[package]]", "[[package]", 1),
-        3 => out.replacen("[[package]]", "[package]]", 1),
-        4 => out.replacen("[[package]]", "[[]]", 1),
-        5 => out.replacen("dependencies = [", "dependencies = [,", 1),
-        6 => out.replacen("dependencies = [", "dependencies = [\"a\" \"b\"]\n# ", 1),
-        7 => out.replacen(
-            "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b\"",
-            "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4g\"",
-            1,
-        ),
-        8 => out.replacen(
-            "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b\"",
-            "checksum = \"deadbeef\"",
-            1,
-        ),
-        9 => {
-            out.push_str("\n[[package]]\nname = \"escaped\\nname\"\nversion = \"1.0.0\"\n");
-            out
+fn replace_header_version_line(seed: &str, replacement: &str) -> String {
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    for line in seed.lines() {
+        if !replaced && line.starts_with("version = ") {
+            lines.push(replacement);
+            replaced = true;
+        } else {
+            lines.push(line);
         }
+    }
+    assert!(replaced, "seed fixture must contain a header 'version = ' line");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn replace_first_checksum_line(seed: &str, replacement: &str) -> String {
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    for line in seed.lines() {
+        if !replaced && line.starts_with("checksum = ") {
+            lines.push(replacement);
+            replaced = true;
+        } else {
+            lines.push(line);
+        }
+    }
+    assert!(replaced, "seed fixture must contain a 'checksum = ' line");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Applies one structured TOML corruption (returning `Some(class_label)` when
+/// parsing MUST return `Err`) or a valid expansion (returning `None`, which
+/// MUST return `Ok`). Every replacement works on both v3 and v4 seeds.
+fn mutate_toml_field_adversarial(seed: &str, rng: &mut SeededRng, idx: usize) -> (String, Option<&'static str>) {
+    let mut out = seed.to_string();
+    match idx % 16 {
+        0 => {
+            let bad_version = if idx % 32 == 0 { 0 } else { 5 + rng.next_usize(95) };
+            (replace_header_version_line(seed, &format!("version = {bad_version}")), Some("invalid-version-int"))
+        }
+        1 => (replace_header_version_line(seed, "version = \"4\""), Some("invalid-version-quoted")),
+        2 => (out.replacen("[[package]]", "[[package]", 1), Some("malformed-header-missing-close")),
+        3 => (out.replacen("[[package]]", "[package]]", 1), Some("malformed-header-missing-open")),
+        4 => (out.replacen("[[package]]", "[[]]", 1), Some("malformed-header-empty-array")),
+        5 => (out.replacen("[[package]]", "[]", 1), Some("malformed-header-empty-table")),
+        6 => (out.replacen("dependencies = [", "dependencies = [,", 1), Some("malformed-deps-leading-comma")),
+        7 => (
+            out.replacen("dependencies = [", "dependencies = [\"a\" \"b\"]\n# ", 1),
+            Some("malformed-deps-no-comma"),
+        ),
+        8 => (
+            replace_first_checksum_line(
+                seed,
+                "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4g\"",
+            ),
+            Some("invalid-checksum-non-hex"),
+        ),
+        9 => (replace_first_checksum_line(seed, "checksum = \"deadbeef\""), Some("invalid-checksum-short")),
         10 => {
+            out.push_str("\n[[package]]\nname = \"escaped\\nname\"\nversion = \"1.0.0\"\n");
+            (out, Some("control-char-in-package-name"))
+        }
+        11 => {
             out.push_str("\n[[package]]\nname = \"trailing-escape\\\"\nversion = \"1.0.0\"\n");
-            out
+            (out, Some("trailing-backslash-unterminated"))
+        }
+        12 => {
+            out.push_str("\n[[package]]\nname = \"dup-a\"\nname = \"dup-b\"\nversion = \"1.0.0\"\n");
+            (out, Some("duplicate-package-name"))
+        }
+        13 => {
+            out.push_str("\n[[package]]\nname = \"dup-ver\"\nversion = \"1.0.0\"\nversion = \"2.0.0\"\n");
+            (out, Some("duplicate-package-version"))
+        }
+        14 => {
+            out.push_str(concat!(
+                "\n[[package]]\nname = \"dup-cksum\"\nversion = \"1.0.0\"\n",
+                "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b\"\n",
+                "checksum = \"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\"\n",
+            ));
+            (out, Some("duplicate-package-checksum"))
         }
         _ => {
             // Valid extra package with special chars & build metadata to exercise Ok path mutations too.
@@ -314,7 +459,7 @@ fn mutate_toml_field_adversarial(seed: &str, rng: &mut SeededRng, idx: usize) ->
             out.push_str(&format!(
                 "\n[[package]]\nname = \"fuzz_pkg-{suffix}.x\"\nversion = \"0.1.{suffix}+meta.{suffix}\"\ndependencies = [\"syn 2.0.117\", \"unknown-dep\"]\n"
             ));
-            out
+            (out, None)
         }
     }
 }
@@ -406,18 +551,32 @@ fn sbom_cargo_lock_prng_fuzz_corpus_600_mutations_zero_panics_and_valid_determin
         total_cases += 1;
     }
 
-    // 3. 120 structured TOML syntax & field-level corruptions (plus valid expansions).
+    // 3. 120 structured TOML syntax & field-level corruptions (strictly asserted Err) plus valid
+    //    expansions (strictly asserted Ok + valid deterministic SBOM).
+    let mut strict_invalid_classes_asserted = BTreeSet::new();
     for i in 0..120 {
-        let mutated = mutate_toml_field_adversarial(seeds[i % seeds.len()], &mut rng, i);
-        match parse_cargo_lock_components(&mutated) {
-            Ok(comps) => {
-                verify_rendered_sboms_valid_and_deterministic(&format!("field-mut-{i}"), comps);
-                ok_cases += 1;
-            }
-            Err(_) => err_cases += 1,
+        let (mutated, expected_err_class) = mutate_toml_field_adversarial(seeds[i % seeds.len()], &mut rng, i);
+        let parsed = parse_cargo_lock_components(&mutated);
+        if let Some(class_label) = expected_err_class {
+            assert!(
+                parsed.is_err(),
+                "field-mut-{i} ({class_label}): deterministic invalid TOML mutation MUST fail closed with Err"
+            );
+            strict_invalid_classes_asserted.insert(class_label);
+            err_cases += 1;
+        } else {
+            let comps = parsed
+                .unwrap_or_else(|err| panic!("field-mut-{i}: valid extra-package expansion must succeed, got: {err}"));
+            verify_rendered_sboms_valid_and_deterministic(&format!("field-mut-{i}"), comps);
+            ok_cases += 1;
         }
         total_cases += 1;
     }
+    assert_eq!(
+        strict_invalid_classes_asserted.len(),
+        15,
+        "all 15 deterministic invalid TOML mutation classes must be strictly asserted Err"
+    );
 
     // 4. 100 splice / duplicate / merge mutations across v3 and v4 lockfiles.
     for i in 0..100 {
@@ -519,22 +678,64 @@ fn sbom_direct_document_input_fuzz_corpus_120_cases_zero_panics_and_deterministi
         "CUSTOM-1",
     ];
 
+    let valid_names = [
+        "openssl",
+        "foo_bar",
+        "foo-bar",
+        "foo.bar",
+        "my+crate@1",
+        "   padded-name   ",
+        "λ-lib",
+    ];
+    let valid_versions = ["1.0.0", "1.0.0+build.1", "2.0.0-rc.1+meta"];
+    let valid_digests = [
+        None,
+        Some("1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b"),
+        Some("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"),
+    ];
+    let valid_licenses = [
+        "MIT",
+        "Apache-2.0",
+        "MIT OR Apache-2.0",
+        "GPL-2.0-only WITH Classpath-exception-2.0",
+    ];
+
     let mut rendered_ok = 0usize;
     let mut rendered_err = 0usize;
+    let mut observed_cdx_dep_edges = 0usize;
+    let mut observed_spdx_dep_edges = 0usize;
 
     for i in 0..120 {
-        let comp_count = rng.next_usize(6);
-        let mut components = Vec::with_capacity(comp_count);
-        for _ in 0..comp_count {
-            let name = names[rng.next_usize(names.len())];
-            let version = versions[rng.next_usize(versions.len())];
+        let valid_graph_case = i % 3 == 0;
+        let comp_count = if valid_graph_case {
+            2 + rng.next_usize(5)
+        } else {
+            rng.next_usize(6)
+        };
+        let mut components: Vec<SbomComponent> = Vec::with_capacity(comp_count);
+        for c_idx in 0..comp_count {
+            let name = if valid_graph_case {
+                valid_names[(i + c_idx) % valid_names.len()]
+            } else {
+                names[rng.next_usize(names.len())]
+            };
+            let version = if valid_graph_case {
+                valid_versions[rng.next_usize(valid_versions.len())]
+            } else {
+                versions[rng.next_usize(versions.len())]
+            };
             let purl = match rng.next_usize(3) {
                 0 => String::new(),
-                1 => format_cargo_purl(name, version),
-                _ => format_mantle_purl(name, version),
+                1 => format_cargo_purl(name.trim(), version.trim()),
+                _ => format_mantle_purl(name.trim(), version.trim()),
             };
             let comp_licenses = if rng.next_usize(3) == 0 {
-                vec![licenses[rng.next_usize(licenses.len())].to_string()]
+                let lic = if valid_graph_case {
+                    valid_licenses[rng.next_usize(valid_licenses.len())]
+                } else {
+                    licenses[rng.next_usize(licenses.len())]
+                };
+                vec![lic.to_string()]
             } else {
                 Vec::new()
             };
@@ -543,11 +744,39 @@ fn sbom_direct_document_input_fuzz_corpus_120_cases_zero_panics_and_deterministi
             } else {
                 Vec::new()
             };
-            let dep_target = names[rng.next_usize(names.len())];
-            let depends_on = if rng.next_usize(2) == 0 && !dep_target.is_empty() {
-                vec![format_cargo_purl(dep_target, "1.0.0"), dep_target.to_string()]
+            let depends_on = if valid_graph_case {
+                // Mix real emitted sibling targets (by PURL, name@version, and bare name) with
+                // dangling refs to exercise both edge resolution and dangling-ref omission.
+                let mut deps = Vec::new();
+                if let Some(prev) = components.last() {
+                    match c_idx % 3 {
+                        0 => deps.push(format!("{}@{}", prev.name.trim(), prev.version.trim())),
+                        1 => deps.push(prev.name.trim().to_string()),
+                        _ if !prev.purl.is_empty() => deps.push(prev.purl.clone()),
+                        _ => deps.push(format_mantle_purl(prev.name.trim(), prev.version.trim())),
+                    }
+                }
+                deps.push(format!("pkg:cargo/dangling-dep-{i}@9.9.9"));
+                deps.push("unresolved-dep".to_string());
+                deps
             } else {
-                Vec::new()
+                let dep_target = names[rng.next_usize(names.len())];
+                if rng.next_usize(2) == 0 && !dep_target.is_empty() {
+                    vec![format_cargo_purl(dep_target, "1.0.0"), dep_target.to_string()]
+                } else {
+                    Vec::new()
+                }
+            };
+            let (sha256, blake3_digest) = if valid_graph_case {
+                (
+                    valid_digests[rng.next_usize(valid_digests.len())].map(str::to_string),
+                    valid_digests[rng.next_usize(valid_digests.len())].map(str::to_string),
+                )
+            } else {
+                (
+                    digests[rng.next_usize(digests.len())].map(str::to_string),
+                    digests[rng.next_usize(digests.len())].map(str::to_string),
+                )
             };
             components.push(SbomComponent {
                 name: name.to_string(),
@@ -555,8 +784,8 @@ fn sbom_direct_document_input_fuzz_corpus_120_cases_zero_panics_and_deterministi
                 purl,
                 component_type: kinds[rng.next_usize(kinds.len())],
                 store_path: (rng.next_usize(2) == 0).then(|| format!("/mantle/store/fuzz-{i}-pkg")),
-                sha256: digests[rng.next_usize(digests.len())].map(str::to_string),
-                blake3_digest: digests[rng.next_usize(digests.len())].map(str::to_string),
+                sha256,
+                blake3_digest,
                 licenses: comp_licenses,
                 remediated_cves: comp_cves,
                 depends_on,
@@ -564,23 +793,44 @@ fn sbom_direct_document_input_fuzz_corpus_120_cases_zero_panics_and_deterministi
         }
 
         let input = SbomDocumentInput {
-            project_name: names[rng.next_usize(names.len())].to_string(),
-            project_version: versions[rng.next_usize(versions.len())].to_string(),
-            generated_at_utc: timestamps[rng.next_usize(timestamps.len())].to_string(),
+            project_name: if valid_graph_case {
+                valid_names[rng.next_usize(valid_names.len())].to_string()
+            } else {
+                names[rng.next_usize(names.len())].to_string()
+            },
+            project_version: if valid_graph_case {
+                valid_versions[rng.next_usize(valid_versions.len())].to_string()
+            } else {
+                versions[rng.next_usize(versions.len())].to_string()
+            },
+            generated_at_utc: if valid_graph_case {
+                "2026-12-28T06:00:00Z".to_string()
+            } else {
+                timestamps[rng.next_usize(timestamps.len())].to_string()
+            },
             components,
         };
 
         let cdx_1 = render_sbom_json(&input, SbomFormat::CycloneDx15);
         let spdx_1 = render_sbom_json(&input, SbomFormat::Spdx23);
         assert_eq!(cdx_1.is_ok(), spdx_1.is_ok(), "direct case {i}: formats must agree on Ok vs Err");
+        if valid_graph_case {
+            assert!(cdx_1.is_ok(), "valid direct case {i} must render Ok, got: {:?}", cdx_1.err());
+        }
 
         if let (Ok(cdx_str), Ok(spdx_str)) = (cdx_1, spdx_1) {
-            let cdx_2 = render_sbom_json(&input, SbomFormat::CycloneDx15).expect("second CycloneDX render");
-            let spdx_2 = render_sbom_json(&input, SbomFormat::Spdx23).expect("second SPDX render");
-            assert_eq!(cdx_str, cdx_2);
-            assert_eq!(spdx_str, spdx_2);
-            let _: Value = serde_json::from_str(&cdx_str).expect("valid CycloneDX JSON");
-            let _: Value = serde_json::from_str(&spdx_str).expect("valid SPDX JSON");
+            let mut reversed = input.clone();
+            reversed.components.reverse();
+            let cdx_2 = render_sbom_json(&reversed, SbomFormat::CycloneDx15).expect("reversed CycloneDX render");
+            let spdx_2 = render_sbom_json(&reversed, SbomFormat::Spdx23).expect("reversed SPDX render");
+            assert_eq!(cdx_str, cdx_2, "direct case {i}: CycloneDX must be order-independent");
+            assert_eq!(spdx_str, spdx_2, "direct case {i}: SPDX must be order-independent");
+            let cdx_val: Value = serde_json::from_str(&cdx_str).expect("valid CycloneDX JSON");
+            let spdx_val: Value = serde_json::from_str(&spdx_str).expect("valid SPDX JSON");
+            let (cdx_edges, spdx_edges) =
+                verify_sbom_referential_integrity(&format!("direct-{i}"), &cdx_val, &spdx_val);
+            observed_cdx_dep_edges += cdx_edges;
+            observed_spdx_dep_edges += spdx_edges;
             rendered_ok += 1;
         } else {
             rendered_err += 1;
@@ -588,4 +838,8 @@ fn sbom_direct_document_input_fuzz_corpus_120_cases_zero_panics_and_deterministi
     }
 
     assert!(rendered_ok > 0 && rendered_err > 0, "expected both Ok ({rendered_ok}) and Err ({rendered_err})");
+    assert!(
+        observed_cdx_dep_edges > 0 && observed_spdx_dep_edges > 0,
+        "direct fuzz loop must verify non-empty dependency edges (cdx={observed_cdx_dep_edges}, spdx={observed_spdx_dep_edges})"
+    );
 }

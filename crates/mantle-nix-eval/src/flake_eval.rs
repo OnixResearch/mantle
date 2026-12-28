@@ -377,7 +377,10 @@ fn virtual_node_for_tracked_path(host: &Path, mode: WorktreeMode) -> Result<Opti
             target: target.into_os_string().into_encoded_bytes(),
         }));
     }
-    if metadata.is_file() && matches!(mode, WorktreeMode::Regular | WorktreeMode::Executable) {
+    if !metadata.is_file() {
+        return Ok(None); // special file (Unix domain socket, FIFO, or device node)
+    }
+    if matches!(mode, WorktreeMode::Regular | WorktreeMode::Executable) {
         return Ok(Some(VirtualNode::HostFile {
             path: host.to_path_buf(),
             executable: matches!(mode, WorktreeMode::Executable),
@@ -563,7 +566,7 @@ impl SelfSource {
             if let Ok(rel) = host.strip_prefix(repo)
                 && let Some(components) = normal_relative_components(rel)
                 && ancestors_are_real_dirs(repo, &components, &mut real_dir_cache)
-                && host.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+                && host.symlink_metadata().is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
                 && tree.lookup(&components).is_none()
             {
                 let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
@@ -1675,6 +1678,102 @@ derivation {{
         .expect("D/F child below non-directory leaf must skip cleanly");
         assert!(matches!(tree.lookup(&[b"foo".to_vec()]), Some(VirtualNode::Symlink { .. })));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_unix_socket_in_git_worktree_is_skipped_by_eval_shell_nix_drvs() {
+        use std::os::unix::net::UnixListener;
+
+        let root = temp_project("sock-shell");
+        let repo = root.join("r");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Mantle Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README.md"), "shell repo\n").expect("write readme");
+        fs::write(repo.join("runtime.sock"), "placeholder\n").expect("write tracked placeholder");
+        run(&["add", "README.md", "runtime.sock"]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        // Replace tracked `runtime.sock` with a live Unix domain socket AND also bind an untracked
+        // `app.sock`, alongside untracked regular `helper.nix` and `shell.nix`.
+        fs::remove_file(repo.join("runtime.sock")).expect("remove placeholder");
+        let tracked_sock_path = repo.join("runtime.sock");
+        let _tracked_listener = UnixListener::bind(&tracked_sock_path).expect("bind tracked unix socket");
+        let untracked_sock_path = repo.join("app.sock");
+        let _untracked_listener = UnixListener::bind(&untracked_sock_path).expect("bind untracked unix socket");
+
+        fs::write(repo.join("helper.nix"), "\"shell-with-socket\"\n").expect("write helper.nix");
+        fs::write(
+            repo.join("shell.nix"),
+            r#"{ }:
+derivation {
+  name = import ./helper.nix;
+  system = "x86_64-linux";
+  builder = "/bin/sh";
+}"#,
+        )
+        .expect("write shell.nix");
+
+        // Confirm `git ls-files -s --cached` really emits `runtime.sock` and that
+        // `virtual_node_for_tracked_path` (used by both tracked and `IncludeUntracked` loops)
+        // skips special files cleanly instead of aborting with `UnsupportedFileType`.
+        let staged = run_git(&repo, &["ls-files", "-s", "-z", "--cached"]).expect("ls-files cached");
+        assert!(
+            staged
+                .split(|byte| *byte == 0)
+                .filter_map(parse_ls_files_staged_entry)
+                .any(|(_, _, rel)| rel == b"runtime.sock"),
+            "git ls-files --cached must list runtime.sock for this regression test to be non-vacuous"
+        );
+        assert!(
+            virtual_node_for_tracked_path(&untracked_sock_path, WorktreeMode::Fallback)
+                .expect("IncludeUntracked fallback must skip socket")
+                .is_none()
+        );
+        assert!(
+            virtual_node_for_tracked_path(&tracked_sock_path, WorktreeMode::Regular)
+                .expect("tracked regular mode replaced by socket must skip socket")
+                .is_none()
+        );
+
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+        let evaluated =
+            eval_shell_nix_drvs(&repo, "x86_64-linux", &opts).expect("eval_shell_nix_drvs must skip sockets cleanly");
+        assert!(evaluated.root_drv_path.ends_with("-shell-with-socket.drv"), "{}", evaluated.root_drv_path);
+
+        let captured = SelfSource::capture_shell_project(&repo).expect("capture shell project");
+        let StoreObjectSource::Tree(tree) = &captured.object else {
+            panic!("expected virtual tree for git repo");
+        };
+        assert!(tree.lookup(&[b"runtime.sock".to_vec()]).is_none(), "tracked socket must be omitted");
+        assert!(tree.lookup(&[b"app.sock".to_vec()]).is_none(), "untracked socket must be omitted");
+        assert!(tree.lookup(&[b"shell.nix".to_vec()]).is_some(), "shell.nix must be captured");
+        assert!(tree.lookup(&[b"helper.nix".to_vec()]).is_some(), "untracked regular helper.nix must be captured");
+
+        drop(_tracked_listener);
+        drop(_untracked_listener);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -32,9 +32,14 @@ use crate::errors::RunError;
 /// JSON receipt schema for `mantle elf make-relocatable --json`.
 pub const ELF_RELOCATE_RECEIPT_SCHEMA_V1: &str = "mantle.elf-relocate-receipt.v1";
 
+/// Maximum allowed `..` directory hops in `$ORIGIN` relative-up relocation.
+pub const MAX_REL_UP_DEPTH: usize = 64;
+
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
@@ -48,6 +53,8 @@ const MAX_SECTIONS: usize = 65_535;
 const MAX_DYNAMIC_ENTRIES: usize = 8_192;
 const MAX_DYNSTR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INTERP_BYTES: usize = 4_096;
+const MAX_BSS_MATERIALIZE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PRESERVED_LOAD_ALIGN: u64 = 2 * 1024 * 1024;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -55,8 +62,10 @@ const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PF_R: u32 = 4;
 
+const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
+const SHT_NOBITS: u32 = 8;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -226,7 +235,7 @@ pub struct ElfRelocateReceipt {
 pub fn verify_relocatable_elf64(elf_bytes: &[u8]) -> Result<VerifiedRelocatableElf, RunError> {
     let arch = validate_elf64_le_supported_arch(elf_bytes)?;
     let phdrs = parse_program_headers(elf_bytes)?;
-    validate_load_segments(elf_bytes, &phdrs)?;
+    validate_load_segments(elf_bytes, &phdrs, arch)?;
 
     let interp = extract_interp_from_phdrs(elf_bytes, &phdrs)?;
     let dyn_phdr = extract_dynamic_from_phdrs(elf_bytes, &phdrs)?;
@@ -269,17 +278,22 @@ pub fn relocate_elf64_bytes(
     logical_path: &Path,
     mode: &RelocateMode,
 ) -> Result<(Vec<u8>, ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
+    let normalized_dest = validate_mode(mode)?;
     let arch = validate_elf64_le_supported_arch(elf_bytes)?;
     let origin_up = resolve_origin_up_depth(logical_path, None, mode);
-    let normalized_dest = validate_mode(mode)?;
+    if origin_up > MAX_REL_UP_DEPTH {
+        return Err(RunError::Build(format!(
+            "$ORIGIN relative-up depth {origin_up} exceeds maximum bound {MAX_REL_UP_DEPTH}"
+        )));
+    }
 
     let phdrs = parse_program_headers(elf_bytes)?;
-    validate_load_segments(elf_bytes, &phdrs)?;
+    validate_load_segments(elf_bytes, &phdrs, arch)?;
     let _ = extract_dynamic_from_sections(elf_bytes)?;
     let orig_phoff =
         usize::try_from(read_u64_le(elf_bytes, 32)).map_err(|_| RunError::Internal("e_phoff overflow".to_string()))?;
 
-    let orig_interp_entry = find_interp_phdr(&phdrs);
+    let orig_interp_entry = find_interp_phdr(&phdrs)?;
     let orig_interp = match orig_interp_entry {
         Some((idx, ph)) => Some((idx, ph, read_interp_string(elf_bytes, &ph)?)),
         None => None,
@@ -629,7 +643,43 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
     let max_vaddr_end =
         max_vaddr_end.ok_or_else(|| RunError::Internal("ELF64 binary has no PT_LOAD segments".to_string()))?;
 
-    let new_seg_off = align_up_u64(out.len() as u64, seg_align)?;
+    // On Linux < 6.7 `fs/binfmt_elf.c`, appending a new file-backed PT_LOAD at a higher
+    // virtual address advances `elf_bss` past any earlier `.bss` segment (`p_memsz > p_filesz`),
+    // skipping anonymous `set_brk` mapping and `padzero` for the earlier `.bss`. Zero-materialize
+    // every `.bss` PT_LOAD into a congruent zero-extended tail copy (`p_filesz = p_memsz`) before
+    // placing the appended read-only PT_LOAD so every kernel version maps `.bss` cleanly via
+    // `elf_map` without shifting unrelated segments or the section header table.
+    let mut tail_cursor = out.len() as u64;
+    let mut total_bss_gap: u64 = 0;
+    let mut bss_relocs: Vec<(usize, Elf64Phdr, u64, u64)> = Vec::new();
+    for (idx, ph) in orig_phdrs.iter().enumerate() {
+        if ph.p_type == PT_LOAD && ph.p_memsz > ph.p_filesz {
+            let bss_gap = ph.p_memsz - ph.p_filesz;
+            total_bss_gap = total_bss_gap
+                .checked_add(bss_gap)
+                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD .bss size overflow".to_string()))?;
+            if total_bss_gap > MAX_BSS_MATERIALIZE_BYTES {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD .bss zero-materialization ({total_bss_gap} bytes) exceeds limit {MAX_BSS_MATERIALIZE_BYTES}"
+                )));
+            }
+            let mat_align = if ph.p_align > 1 && ph.p_align <= MAX_PRESERVED_LOAD_ALIGN {
+                ph.p_align.max(seg_align)
+            } else {
+                seg_align
+            };
+            let page_base = align_up_u64(tail_cursor, mat_align)?;
+            let new_bss_off = page_base
+                .checked_add(ph.p_vaddr % mat_align)
+                .ok_or_else(|| RunError::Internal("relocated .bss segment file offset overflow".to_string()))?;
+            tail_cursor = new_bss_off
+                .checked_add(ph.p_memsz)
+                .ok_or_else(|| RunError::Internal("relocated .bss segment end offset overflow".to_string()))?;
+            bss_relocs.push((idx, *ph, new_bss_off, mat_align));
+        }
+    }
+
+    let new_seg_off = align_up_u64(tail_cursor, seg_align)?;
     let new_seg_vaddr = align_up_u64(max_vaddr_end, seg_align)?;
 
     let phdr_table_size = (new_phnum as u64)
@@ -747,6 +797,63 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         patch_interp_section_header(out, orig_interp_ph.p_offset, interp_vaddr, interp_off, interp_len)?;
     }
 
+    out.resize(total_len, 0);
+
+    let mut effective_dyn_off = dyn_info.map(|d| d.dyn_off);
+    for &(bss_ph_idx, orig_bss_ph, new_bss_off, mat_align) in &bss_relocs {
+        let src_off = usize::try_from(orig_bss_ph.p_offset)
+            .map_err(|_| RunError::Internal("PT_LOAD .bss source offset overflow".to_string()))?;
+        let src_len = usize::try_from(orig_bss_ph.p_filesz)
+            .map_err(|_| RunError::Internal("PT_LOAD .bss source size overflow".to_string()))?;
+        let dst_off = usize::try_from(new_bss_off)
+            .map_err(|_| RunError::Internal("PT_LOAD .bss destination offset overflow".to_string()))?;
+        if src_len > 0 {
+            out.copy_within(src_off..src_off + src_len, dst_off);
+        }
+
+        let seg_ph = &mut updated_phdrs[bss_ph_idx];
+        seg_ph.p_offset = new_bss_off;
+        seg_ph.p_filesz = orig_bss_ph.p_memsz;
+        if orig_bss_ph.p_align > MAX_PRESERVED_LOAD_ALIGN {
+            seg_ph.p_align = mat_align;
+        }
+
+        let orig_vaddr_file_end = orig_bss_ph
+            .p_vaddr
+            .checked_add(orig_bss_ph.p_filesz)
+            .ok_or_else(|| RunError::Internal("PT_LOAD .bss vaddr span overflow".to_string()))?;
+        for (idx, ph) in updated_phdrs.iter_mut().enumerate() {
+            if idx == bss_ph_idx || ph.p_type == PT_LOAD || ph.p_type == PT_PHDR {
+                continue;
+            }
+            if ph.p_type == PT_INTERP && interp_placement.is_some() {
+                continue;
+            }
+            if ph.p_filesz > 0
+                && ph.p_vaddr >= orig_bss_ph.p_vaddr
+                && let Some(ph_vaddr_end) = ph.p_vaddr.checked_add(ph.p_filesz)
+                && ph_vaddr_end <= orig_vaddr_file_end
+            {
+                let delta = ph.p_vaddr - orig_bss_ph.p_vaddr;
+                if let Some(expected_off) = orig_bss_ph.p_offset.checked_add(delta)
+                    && ph.p_offset == expected_off
+                {
+                    let shifted_off = new_bss_off
+                        .checked_add(delta)
+                        .ok_or_else(|| RunError::Internal("relocated phdr offset overflow".to_string()))?;
+                    ph.p_offset = shifted_off;
+                    if ph.p_type == PT_DYNAMIC {
+                        effective_dyn_off = Some(
+                            usize::try_from(shifted_off)
+                                .map_err(|_| RunError::Internal("relocated PT_DYNAMIC offset overflow".to_string()))?,
+                        );
+                    }
+                }
+            }
+        }
+        patch_relocated_bss_section_headers(out, &orig_bss_ph, new_bss_off)?;
+    }
+
     updated_phdrs.push(Elf64Phdr {
         p_type: PT_LOAD,
         p_flags: PF_R,
@@ -757,8 +864,6 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         p_memsz: new_seg_size,
         p_align: seg_align,
     });
-
-    out.resize(total_len, 0);
 
     let seg_off_usize =
         usize::try_from(new_seg_off).map_err(|_| RunError::Internal("segment offset overflow".to_string()))?;
@@ -785,16 +890,17 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         let dst = usize::try_from(dynstr_off).map_err(|_| RunError::Internal("dynstr offset overflow".to_string()))?;
         out[dst..dst + new_dynstr.len()].copy_from_slice(new_dynstr);
 
-        write_dyn_val(out, d.dyn_off, d.strtab_entry_idx, dynstr_vaddr);
-        write_dyn_val(out, d.dyn_off, d.strsz_entry_idx, new_dynstr.len() as u64);
+        let target_dyn_off = effective_dyn_off.unwrap_or(d.dyn_off);
+        write_dyn_val(out, target_dyn_off, d.strtab_entry_idx, dynstr_vaddr);
+        write_dyn_val(out, target_dyn_off, d.strsz_entry_idx, new_dynstr.len() as u64);
         if let (Some((idx, _)), Some(off)) = (&d.runpath, new_runpath_off) {
-            write_dyn_val(out, d.dyn_off, *idx, off);
+            write_dyn_val(out, target_dyn_off, *idx, off);
         }
         if let (Some((idx, _)), Some(off)) = (&d.rpath, new_rpath_off) {
-            write_dyn_val(out, d.dyn_off, *idx, off);
+            write_dyn_val(out, target_dyn_off, *idx, off);
         }
         for (entry_idx, off) in &new_needed_offs {
-            write_dyn_val(out, d.dyn_off, *entry_idx, *off);
+            write_dyn_val(out, target_dyn_off, *entry_idx, *off);
         }
         patch_dynstr_section_header(out, dynstr_vaddr, dynstr_off, new_dynstr.len() as u64)?;
     }
@@ -812,7 +918,16 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
 
 fn validate_mode(mode: &RelocateMode) -> Result<Option<String>, RunError> {
     match mode {
-        RelocateMode::Origin { .. } => Ok(None),
+        RelocateMode::Origin { origin_up_depth } => {
+            if let Some(depth) = origin_up_depth
+                && *depth > MAX_REL_UP_DEPTH
+            {
+                return Err(RunError::Build(format!(
+                    "--origin-up depth {depth} exceeds maximum bound {MAX_REL_UP_DEPTH}"
+                )));
+            }
+            Ok(None)
+        }
         RelocateMode::Prefix { dest_store } => {
             let trimmed = dest_store.trim_end_matches('/');
             if trimmed.is_empty() || !trimmed.starts_with('/') {
@@ -820,7 +935,7 @@ fn validate_mode(mode: &RelocateMode) -> Result<Option<String>, RunError> {
                     "--dest-store must be an absolute store path (got {dest_store:?})"
                 )));
             }
-            if trimmed == NIX_STORE_PREFIX || trimmed.starts_with("/nix/store/") {
+            if is_forbidden_nix_store_path(trimmed) {
                 return Err(RunError::Build(format!("--dest-store must not target /nix/store (got {dest_store:?})")));
             }
             Ok(Some(trimmed.to_string()))
@@ -920,9 +1035,62 @@ fn rewrite_colon_list(
     out.join(":")
 }
 
+fn normalize_posix_path(raw: &str) -> String {
+    let is_abs = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in raw.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if is_abs {
+                    let _ = parts.pop();
+                } else if let Some(&last) = parts.last()
+                    && last != ".."
+                    && !last.starts_with('$')
+                {
+                    let _ = parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn is_forbidden_nix_store_path(raw: &str) -> bool {
+    if raw.contains(NIX_STORE_PREFIX) {
+        return true;
+    }
+    let norm = normalize_posix_path(raw);
+    norm == NIX_STORE_PREFIX
+        || norm.starts_with("/nix/store/")
+        || norm.contains("/nix/store/")
+        || norm.ends_with("/nix/store")
+}
+
 fn reject_nix_store_ref(field: &str, value: &str) -> Result<(), RunError> {
+    if is_forbidden_nix_store_path(value) {
+        return Err(RunError::Internal(format!(
+            "ELF64 relocation verification failed: forbidden /nix/store/ reference remains in {field}: {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_nix_store_colon_list(field: &str, value: &str) -> Result<(), RunError> {
+    if value.contains(NIX_STORE_PREFIX) {
+        return Err(RunError::Internal(format!(
+            "ELF64 relocation verification failed: forbidden /nix/store/ reference remains in {field}: {value}"
+        )));
+    }
     for part in value.split(':') {
-        if part == NIX_STORE_PREFIX || part.starts_with("/nix/store/") || part.contains("/nix/store/") {
+        if is_forbidden_nix_store_path(part) {
             return Err(RunError::Internal(format!(
                 "ELF64 relocation verification failed: forbidden /nix/store/ reference remains in {field}: {value}"
             )));
@@ -934,10 +1102,10 @@ fn reject_nix_store_ref(field: &str, value: &str) -> Result<(), RunError> {
 fn check_dynamic_strings_clean(dyn_strings: &DynamicStrings) -> Result<(), RunError> {
     let source = dyn_strings.source_table;
     if let Some(ref rp) = dyn_strings.runpath {
-        reject_nix_store_ref(&format!("{source} DT_RUNPATH"), rp)?;
+        reject_nix_store_colon_list(&format!("{source} DT_RUNPATH"), rp)?;
     }
     if let Some(ref rp) = dyn_strings.rpath {
-        reject_nix_store_ref(&format!("{source} DT_RPATH"), rp)?;
+        reject_nix_store_colon_list(&format!("{source} DT_RPATH"), rp)?;
     }
     for needed in &dyn_strings.needed {
         reject_nix_store_ref(&format!("{source} DT_NEEDED"), needed)?;
@@ -958,6 +1126,12 @@ fn validate_elf64_le_supported_arch(bytes: &[u8]) -> Result<Elf64TargetArch, Run
     if bytes[5] != ELFDATA2LSB {
         return Err(RunError::Internal(format!("unsupported ELF endianness {} (expected little-endian)", bytes[5])));
     }
+    let e_type = read_u16_le(bytes, 16);
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(RunError::Internal(format!(
+            "unsupported ELF64 object type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"
+        )));
+    }
     let e_machine = read_u16_le(bytes, 18);
     match e_machine {
         EM_X86_64 => Ok(Elf64TargetArch::X86_64),
@@ -968,49 +1142,123 @@ fn validate_elf64_le_supported_arch(bytes: &[u8]) -> Result<Elf64TargetArch, Run
     }
 }
 
-fn validate_load_segments(elf_bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<(), RunError> {
+fn validate_load_segments(elf_bytes: &[u8], phdrs: &[Elf64Phdr], arch: Elf64TargetArch) -> Result<(), RunError> {
+    let page_align = min_page_align(arch);
+    let mut load_count: usize = 0;
+    // (vaddr, vaddr_end, offset, filesz, p_align)
+    let mut load_spans: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+
     for ph in phdrs {
-        if ph.p_type == PT_LOAD {
-            if ph.p_filesz > ph.p_memsz {
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        load_count += 1;
+        if ph.p_filesz > ph.p_memsz {
+            return Err(RunError::Internal(format!(
+                "ELF64 PT_LOAD p_filesz ({}) > p_memsz ({})",
+                ph.p_filesz, ph.p_memsz
+            )));
+        }
+        let file_end = ph
+            .p_offset
+            .checked_add(ph.p_filesz)
+            .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD file span overflow".to_string()))?;
+        if file_end > elf_bytes.len() as u64 {
+            return Err(RunError::Internal(format!(
+                "ELF64 PT_LOAD exceeds file size ({file_end} > {})",
+                elf_bytes.len()
+            )));
+        }
+        let vaddr_end = ph
+            .p_vaddr
+            .checked_add(ph.p_memsz)
+            .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD virtual address span overflow".to_string()))?;
+        if ph.p_align > 1 {
+            if !ph.p_align.is_power_of_two() {
                 return Err(RunError::Internal(format!(
-                    "ELF64 PT_LOAD p_filesz ({}) > p_memsz ({})",
-                    ph.p_filesz, ph.p_memsz
+                    "ELF64 PT_LOAD has non-power-of-two p_align ({:#x})",
+                    ph.p_align
                 )));
             }
-            let file_end = ph
-                .p_offset
-                .checked_add(ph.p_filesz)
-                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD file span overflow".to_string()))?;
-            if file_end > elf_bytes.len() as u64 {
-                return Err(RunError::Internal(format!(
-                    "ELF64 PT_LOAD exceeds file size ({file_end} > {})",
-                    elf_bytes.len()
-                )));
-            }
-            ph.p_vaddr
-                .checked_add(ph.p_memsz)
-                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD virtual address span overflow".to_string()))?;
-            if ph.p_align > 1 && ph.p_align.is_power_of_two() && (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)
-            {
+            if (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align) {
                 return Err(RunError::Internal(format!(
                     "ELF64 PT_LOAD violates p_vaddr % p_align == p_offset % p_align (vaddr={:#x}, offset={:#x}, align={:#x})",
                     ph.p_vaddr, ph.p_offset, ph.p_align
                 )));
             }
+            if (ph.p_vaddr % 0x1000) != (ph.p_offset % 0x1000) {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD violates 4KiB page congruence (vaddr={:#x}, offset={:#x})",
+                    ph.p_vaddr, ph.p_offset
+                )));
+            }
+        } else if (ph.p_vaddr % page_align) != (ph.p_offset % page_align) {
+            return Err(RunError::Internal(format!(
+                "ELF64 PT_LOAD violates page congruence (vaddr={:#x}, offset={:#x}, page_align={:#x})",
+                ph.p_vaddr, ph.p_offset, page_align
+            )));
+        }
+        if ph.p_memsz > 0 {
+            let _ = align_up_u64(vaddr_end, 0x1000)?;
+            load_spans.push((ph.p_vaddr, vaddr_end, ph.p_offset, ph.p_filesz, ph.p_align));
         }
     }
+
+    if load_count == 0 {
+        return Err(RunError::Internal("ELF64 binary has no PT_LOAD segments".to_string()));
+    }
+
+    load_spans.sort_unstable_by_key(|&(start, end, _, _, _)| (start, end));
+    for pair in load_spans.windows(2) {
+        let (a_start, a_end, a_off, a_filesz, a_align) = pair[0];
+        let (b_start, b_end, b_off, b_filesz, b_align) = pair[1];
+        if b_start < a_end {
+            return Err(RunError::Internal(format!(
+                "ELF64 PT_LOAD segments overlap in virtual address space ([{a_start:#x}, {a_end:#x}) vs [{b_start:#x}, {b_end:#x}))"
+            )));
+        }
+        let check_page = if arch == Elf64TargetArch::Aarch64
+            && (a_align <= 1 || a_align >= page_align)
+            && (b_align <= 1 || b_align >= page_align)
+        {
+            page_align
+        } else {
+            0x1000
+        };
+        let a_pend = align_up_u64(a_end, check_page)?;
+        let b_pstart = b_start - (b_start % check_page);
+        if b_pstart < a_pend {
+            let a_slide = a_start.wrapping_sub(a_off);
+            let b_slide = b_start.wrapping_sub(b_off);
+            let a_has_bss = a_end - a_start != a_filesz;
+            let b_has_bss = b_end - b_start != b_filesz;
+            if a_slide != b_slide || a_has_bss || b_has_bss {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD segments conflict on shared virtual page ([{a_start:#x}, {a_end:#x}) vs [{b_start:#x}, {b_end:#x}))"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
 fn parse_program_headers(bytes: &[u8]) -> Result<Vec<Elf64Phdr>, RunError> {
-    let phoff = usize::try_from(read_u64_le(bytes, 32)).unwrap_or(usize::MAX);
+    let phoff_u64 = read_u64_le(bytes, 32);
+    if phoff_u64 != 0 && phoff_u64 < ELF64_EHDR_SIZE as u64 {
+        return Err(RunError::Internal(format!("ELF64 program header table offset {phoff_u64} overlaps ELF64 header")));
+    }
+    let phoff = usize::try_from(phoff_u64).map_err(|_| RunError::Internal("ELF64 e_phoff overflow".to_string()))?;
     let phentsize = usize::from(read_u16_le(bytes, 54));
     let phnum = usize::from(read_u16_le(bytes, 56));
-    if phoff == 0 || phnum == 0 {
+    if phnum == 0 {
+        if phoff != 0 {
+            return Err(RunError::Internal(format!("ELF64 header has non-zero e_phoff ({phoff}) with e_phnum == 0")));
+        }
         return Ok(Vec::new());
     }
-    if phoff < ELF64_EHDR_SIZE {
-        return Err(RunError::Internal(format!("ELF64 program header table offset {phoff} overlaps ELF64 header")));
+    if phoff == 0 {
+        return Err(RunError::Internal(format!("ELF64 header has e_phnum == {phnum} with e_phoff == 0")));
     }
     if phentsize != ELF64_PHDR_SIZE || phnum > MAX_PROGRAMS {
         return Err(RunError::Internal(format!(
@@ -1051,8 +1299,19 @@ fn write_phdr(bytes: &mut [u8], base: usize, ph: &Elf64Phdr) {
     write_u64_le(bytes, base + 48, ph.p_align);
 }
 
-fn find_interp_phdr(phdrs: &[Elf64Phdr]) -> Option<(usize, Elf64Phdr)> {
-    phdrs.iter().enumerate().find(|(_, ph)| ph.p_type == PT_INTERP).map(|(i, ph)| (i, *ph))
+fn find_interp_phdr(phdrs: &[Elf64Phdr]) -> Result<Option<(usize, Elf64Phdr)>, RunError> {
+    let mut found: Option<(usize, Elf64Phdr)> = None;
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type == PT_INTERP {
+            if found.is_some() {
+                return Err(RunError::Internal(
+                    "ELF64 binary contains duplicate PT_INTERP program headers".to_string(),
+                ));
+            }
+            found = Some((idx, *ph));
+        }
+    }
+    Ok(found)
 }
 
 fn read_interp_string(bytes: &[u8], ph: &Elf64Phdr) -> Result<String, RunError> {
@@ -1085,25 +1344,158 @@ fn read_interp_string(bytes: &[u8], ph: &Elf64Phdr) -> Result<String, RunError> 
 }
 
 fn extract_interp_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<String>, RunError> {
-    match find_interp_phdr(phdrs) {
+    match find_interp_phdr(phdrs)? {
         Some((_, ph)) => read_interp_string(bytes, &ph).map(Some),
         None => Ok(None),
     }
 }
 
-fn map_vaddr_to_offset(phdrs: &[Elf64Phdr], vaddr: u64) -> Option<usize> {
-    phdrs.iter().find_map(|ph| {
-        if ph.p_type == PT_LOAD && vaddr >= ph.p_vaddr && vaddr < ph.p_vaddr.saturating_add(ph.p_filesz) {
-            let delta = vaddr - ph.p_vaddr;
-            usize::try_from(ph.p_offset.saturating_add(delta)).ok()
-        } else {
-            None
+fn map_vaddr_range_to_offset(phdrs: &[Elf64Phdr], vaddr: u64, len: u64) -> Option<usize> {
+    let req_end = vaddr.checked_add(len)?;
+    let mut matched: Option<usize> = None;
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD {
+            continue;
         }
+        let seg_file_end = ph.p_vaddr.checked_add(ph.p_filesz)?;
+        let fits = if len == 0 {
+            vaddr >= ph.p_vaddr && vaddr < seg_file_end
+        } else {
+            vaddr >= ph.p_vaddr && req_end <= seg_file_end
+        };
+        if fits {
+            let delta = vaddr - ph.p_vaddr;
+            let file_off = ph.p_offset.checked_add(delta)?;
+            let file_end = file_off.checked_add(len)?;
+            let _ = usize::try_from(file_end).ok()?;
+            let off_usize = usize::try_from(file_off).ok()?;
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(off_usize);
+        }
+    }
+    matched
+}
+
+struct RawDynamicEntries {
+    strtab: Option<(usize, u64)>,
+    strsz: Option<(usize, usize)>,
+    runpath: Option<(usize, usize)>,
+    rpath: Option<(usize, usize)>,
+    needed: Vec<(usize, usize)>,
+    non_null_entries: usize,
+}
+
+fn scan_dynamic_table(dyn_slice: &[u8], source_table: &'static str) -> Result<RawDynamicEntries, RunError> {
+    let mut strtab: Option<(usize, u64)> = None;
+    let mut strsz: Option<(usize, usize)> = None;
+    let mut runpath: Option<(usize, usize)> = None;
+    let mut rpath: Option<(usize, usize)> = None;
+    let mut needed: Vec<(usize, usize)> = Vec::new();
+    let mut non_null_entries: usize = 0;
+    let mut saw_dt_null = false;
+
+    for (idx, chunk) in dyn_slice.chunks_exact(ELF64_DYN_SIZE).enumerate() {
+        let tag = read_u64_le(chunk, 0);
+        let val = read_u64_le(chunk, 8);
+        if tag == DT_NULL {
+            saw_dt_null = true;
+            break;
+        }
+        non_null_entries += 1;
+        if non_null_entries >= MAX_DYNAMIC_ENTRIES {
+            return Err(RunError::Internal(format!(
+                "ELF64 {source_table} reached {MAX_DYNAMIC_ENTRIES} entries without DT_NULL terminator"
+            )));
+        }
+        match tag {
+            DT_STRTAB => {
+                if strtab.is_some() {
+                    return Err(RunError::Internal(format!("ELF64 {source_table} contains duplicate DT_STRTAB")));
+                }
+                strtab = Some((idx, val));
+            }
+            DT_STRSZ => {
+                if strsz.is_some() {
+                    return Err(RunError::Internal(format!("ELF64 {source_table} contains duplicate DT_STRSZ")));
+                }
+                let sz = usize::try_from(val)
+                    .map_err(|_| RunError::Internal(format!("{source_table} DT_STRSZ overflow")))?;
+                strsz = Some((idx, sz));
+            }
+            DT_RUNPATH => {
+                if runpath.is_some() {
+                    return Err(RunError::Internal(format!("ELF64 {source_table} contains duplicate DT_RUNPATH")));
+                }
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal(format!("{source_table} DT_RUNPATH offset overflow")))?;
+                runpath = Some((idx, off));
+            }
+            DT_RPATH => {
+                if rpath.is_some() {
+                    return Err(RunError::Internal(format!("ELF64 {source_table} contains duplicate DT_RPATH")));
+                }
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal(format!("{source_table} DT_RPATH offset overflow")))?;
+                rpath = Some((idx, off));
+            }
+            DT_NEEDED => {
+                let off = usize::try_from(val)
+                    .map_err(|_| RunError::Internal(format!("{source_table} DT_NEEDED offset overflow")))?;
+                needed.push((idx, off));
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_dt_null {
+        return Err(RunError::Internal(format!("ELF64 {source_table} missing DT_NULL terminator")));
+    }
+
+    Ok(RawDynamicEntries {
+        strtab,
+        strsz,
+        runpath,
+        rpath,
+        needed,
+        non_null_entries,
     })
 }
 
+fn require_strtab_pair(
+    raw: &RawDynamicEntries,
+    source_table: &'static str,
+) -> Result<Option<((usize, u64), (usize, usize))>, RunError> {
+    let has_string_ref = raw.runpath.is_some() || raw.rpath.is_some() || !raw.needed.is_empty();
+    match (raw.strtab, raw.strsz) {
+        (Some(st), Some(sz)) => Ok(Some((st, sz))),
+        (None, None) if !has_string_ref && raw.non_null_entries == 0 => Ok(None),
+        (Some(_), None) => {
+            Err(RunError::Internal(format!("ELF64 {source_table} specifies DT_STRTAB without DT_STRSZ")))
+        }
+        (None, Some(_)) => {
+            Err(RunError::Internal(format!("ELF64 {source_table} specifies DT_STRSZ without DT_STRTAB")))
+        }
+        (None, None) => Err(RunError::Internal(format!(
+            "ELF64 {source_table} contains dynamic entries without DT_STRTAB and DT_STRSZ"
+        ))),
+    }
+}
+
 fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<DynamicLayout>, RunError> {
-    let Some(dyn_ph) = phdrs.iter().find(|ph| ph.p_type == PT_DYNAMIC) else {
+    let mut dyn_ph: Option<Elf64Phdr> = None;
+    for ph in phdrs {
+        if ph.p_type == PT_DYNAMIC {
+            if dyn_ph.is_some() {
+                return Err(RunError::Internal(
+                    "ELF64 binary contains duplicate PT_DYNAMIC program headers".to_string(),
+                ));
+            }
+            dyn_ph = Some(*ph);
+        }
+    }
+    let Some(dyn_ph) = dyn_ph else {
         return Ok(None);
     };
     let dyn_off =
@@ -1116,26 +1508,25 @@ fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<Dyna
     if dyn_end > bytes.len() {
         return Err(RunError::Internal("PT_DYNAMIC truncated".to_string()));
     }
-
-    let dyn_slice = &bytes[dyn_off..dyn_end];
-    let mut strtab_vaddr: Option<(usize, u64)> = None;
-    let mut strtab_sz: Option<(usize, usize)> = None;
-
-    for (idx, chunk) in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES).enumerate() {
-        let tag = read_u64_le(chunk, 0);
-        let val = read_u64_le(chunk, 8);
-        if tag == DT_NULL {
-            break;
-        }
-        if tag == DT_STRTAB {
-            strtab_vaddr = Some((idx, val));
-        } else if tag == DT_STRSZ {
-            let sz = usize::try_from(val).map_err(|_| RunError::Internal("DT_STRSZ overflow".to_string()))?;
-            strtab_sz = Some((idx, sz));
-        }
+    if dyn_ph.p_filesz == 0 {
+        return Err(RunError::Internal("ELF64 PT_DYNAMIC has zero p_filesz (missing DT_NULL)".to_string()));
+    }
+    let mapped_dyn_off = map_vaddr_range_to_offset(phdrs, dyn_ph.p_vaddr, dyn_ph.p_filesz).ok_or_else(|| {
+        RunError::Internal(format!(
+            "ELF64 PT_DYNAMIC range [{:#x}, +{:#x}) does not map inside a single PT_LOAD",
+            dyn_ph.p_vaddr, dyn_ph.p_filesz
+        ))
+    })?;
+    if mapped_dyn_off != dyn_off {
+        return Err(RunError::Internal(format!(
+            "ELF64 PT_DYNAMIC file offset ({dyn_off:#x}) disagrees with PT_LOAD vaddr mapping ({mapped_dyn_off:#x})"
+        )));
     }
 
-    let (Some((strtab_entry_idx, vaddr)), Some((strsz_entry_idx, strtab_size))) = (strtab_vaddr, strtab_sz) else {
+    let dyn_slice = &bytes[dyn_off..dyn_end];
+    let raw = scan_dynamic_table(dyn_slice, "PT_DYNAMIC")?;
+    let Some(((strtab_entry_idx, vaddr), (strsz_entry_idx, strtab_size))) = require_strtab_pair(&raw, "PT_DYNAMIC")?
+    else {
         return Ok(None);
     };
 
@@ -1143,8 +1534,11 @@ fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<Dyna
         return Err(RunError::Internal(format!("DT_STRSZ ({strtab_size}) exceeds limit {MAX_DYNSTR_BYTES}")));
     }
 
-    let strtab_off = map_vaddr_to_offset(phdrs, vaddr)
-        .ok_or_else(|| RunError::Internal(format!("unable to map DT_STRTAB vaddr {vaddr:#x} through PT_LOAD")))?;
+    let strtab_off = map_vaddr_range_to_offset(phdrs, vaddr, strtab_size as u64).ok_or_else(|| {
+        RunError::Internal(format!(
+            "unable to map DT_STRTAB range [{vaddr:#x}, +{strtab_size:#x}) through a single PT_LOAD"
+        ))
+    })?;
     let strtab_end = strtab_off
         .checked_add(strtab_size)
         .ok_or_else(|| RunError::Internal("DT_STRTAB end overflow".to_string()))?;
@@ -1153,34 +1547,17 @@ fn parse_dynamic_layout(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Option<Dyna
     }
     let strtab = &bytes[strtab_off..strtab_end];
 
-    let mut runpath = None;
-    let mut rpath = None;
-    let mut needed = Vec::new();
-
-    for (idx, chunk) in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES).enumerate() {
-        let tag = read_u64_le(chunk, 0);
-        let val = read_u64_le(chunk, 8);
-        if tag == DT_NULL {
-            break;
-        }
-        match tag {
-            DT_RUNPATH => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RUNPATH offset overflow".to_string()))?;
-                runpath = Some((idx, read_c_string(strtab, off)?));
-            }
-            DT_RPATH => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RPATH offset overflow".to_string()))?;
-                rpath = Some((idx, read_c_string(strtab, off)?));
-            }
-            DT_NEEDED => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_NEEDED offset overflow".to_string()))?;
-                needed.push((idx, read_c_string(strtab, off)?));
-            }
-            _ => {}
-        }
+    let runpath = match raw.runpath {
+        Some((idx, off)) => Some((idx, read_c_string(strtab, off)?)),
+        None => None,
+    };
+    let rpath = match raw.rpath {
+        Some((idx, off)) => Some((idx, read_c_string(strtab, off)?)),
+        None => None,
+    };
+    let mut needed = Vec::with_capacity(raw.needed.len());
+    for (idx, off) in raw.needed {
+        needed.push((idx, read_c_string(strtab, off)?));
     }
 
     Ok(Some(DynamicLayout {
@@ -1215,11 +1592,21 @@ fn extract_dynamic_from_phdrs(bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<Dynam
 }
 
 fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>, RunError> {
-    let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
+    let shoff_u64 = read_u64_le(bytes, 40);
+    if shoff_u64 != 0 && shoff_u64 < ELF64_EHDR_SIZE as u64 {
+        return Err(RunError::Internal(format!("ELF64 section header table offset {shoff_u64} overlaps ELF64 header")));
+    }
+    let shoff = usize::try_from(shoff_u64).map_err(|_| RunError::Internal("ELF64 e_shoff overflow".to_string()))?;
     let shentsize = usize::from(read_u16_le(bytes, 58));
     let shnum = usize::from(read_u16_le(bytes, 60));
-    if shoff == 0 || shnum == 0 {
+    if shoff == 0 && shnum == 0 {
         return Ok(None);
+    }
+    if shnum == 0 {
+        return Err(RunError::Internal(format!("ELF64 header has non-zero e_shoff ({shoff}) with e_shnum == 0")));
+    }
+    if shoff < ELF64_EHDR_SIZE {
+        return Err(RunError::Internal(format!("ELF64 section header table offset {shoff} overlaps ELF64 header")));
     }
     if shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
         return Err(RunError::Internal("invalid ELF64 section header table".to_string()));
@@ -1236,11 +1623,16 @@ fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>,
         let base = shoff + idx * ELF64_SHDR_SIZE;
         let sh_type = read_u32_le(bytes, base + 4);
         if sh_type == SHT_DYNAMIC {
-            let off = usize::try_from(read_u64_le(bytes, base + 24)).unwrap_or(usize::MAX);
-            let sz = usize::try_from(read_u64_le(bytes, base + 32)).unwrap_or(usize::MAX);
-            let link = usize::try_from(read_u32_le(bytes, base + 40)).unwrap_or(usize::MAX);
+            if dyn_sec.is_some() {
+                return Err(RunError::Internal("ELF64 binary contains duplicate SHT_DYNAMIC sections".to_string()));
+            }
+            let off = usize::try_from(read_u64_le(bytes, base + 24))
+                .map_err(|_| RunError::Internal("SHT_DYNAMIC sh_offset overflow".to_string()))?;
+            let sz = usize::try_from(read_u64_le(bytes, base + 32))
+                .map_err(|_| RunError::Internal("SHT_DYNAMIC sh_size overflow".to_string()))?;
+            let link = usize::try_from(read_u32_le(bytes, base + 40))
+                .map_err(|_| RunError::Internal("SHT_DYNAMIC sh_link overflow".to_string()))?;
             dyn_sec = Some((off, sz, link));
-            break;
         }
     }
 
@@ -1255,8 +1647,13 @@ fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>,
     if str_type != SHT_STRTAB {
         return Err(RunError::Internal("SHT_DYNAMIC sh_link does not reference SHT_STRTAB".to_string()));
     }
-    let str_off = usize::try_from(read_u64_le(bytes, str_base + 24)).unwrap_or(usize::MAX);
-    let str_sz = usize::try_from(read_u64_le(bytes, str_base + 32)).unwrap_or(usize::MAX);
+    let str_off = usize::try_from(read_u64_le(bytes, str_base + 24))
+        .map_err(|_| RunError::Internal(".dynstr sh_offset overflow".to_string()))?;
+    let str_sz = usize::try_from(read_u64_le(bytes, str_base + 32))
+        .map_err(|_| RunError::Internal(".dynstr sh_size overflow".to_string()))?;
+    if str_sz > MAX_DYNSTR_BYTES {
+        return Err(RunError::Internal(format!(".dynstr section size ({str_sz}) exceeds limit {MAX_DYNSTR_BYTES}")));
+    }
 
     let dyn_end = dyn_off
         .checked_add(dyn_sz)
@@ -1270,34 +1667,27 @@ fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>,
 
     let dyn_slice = &bytes[dyn_off..dyn_end];
     let strtab = &bytes[str_off..str_end];
-    let mut needed = Vec::new();
-    let mut runpath = None;
-    let mut rpath = None;
+    let raw = scan_dynamic_table(dyn_slice, "SHT_DYNAMIC")?;
+    if require_strtab_pair(&raw, "SHT_DYNAMIC")?.is_none() {
+        return Ok(Some(DynamicStrings {
+            source_table: "SHT_DYNAMIC",
+            needed: Vec::new(),
+            runpath: None,
+            rpath: None,
+        }));
+    }
 
-    for chunk in dyn_slice.chunks_exact(ELF64_DYN_SIZE).take(MAX_DYNAMIC_ENTRIES) {
-        let tag = read_u64_le(chunk, 0);
-        let val = read_u64_le(chunk, 8);
-        if tag == DT_NULL {
-            break;
-        }
-        match tag {
-            DT_NEEDED => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_NEEDED offset overflow".to_string()))?;
-                needed.push(read_c_string(strtab, off)?);
-            }
-            DT_RUNPATH => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RUNPATH offset overflow".to_string()))?;
-                runpath = Some(read_c_string(strtab, off)?);
-            }
-            DT_RPATH => {
-                let off =
-                    usize::try_from(val).map_err(|_| RunError::Internal("DT_RPATH offset overflow".to_string()))?;
-                rpath = Some(read_c_string(strtab, off)?);
-            }
-            _ => {}
-        }
+    let runpath = match raw.runpath {
+        Some((_, off)) => Some(read_c_string(strtab, off)?),
+        None => None,
+    };
+    let rpath = match raw.rpath {
+        Some((_, off)) => Some(read_c_string(strtab, off)?),
+        None => None,
+    };
+    let mut needed = Vec::with_capacity(raw.needed.len());
+    for (_, off) in raw.needed {
+        needed.push(read_c_string(strtab, off)?);
     }
 
     Ok(Some(DynamicStrings {
@@ -1306,6 +1696,61 @@ fn extract_dynamic_from_sections(bytes: &[u8]) -> Result<Option<DynamicStrings>,
         runpath,
         rpath,
     }))
+}
+
+fn patch_relocated_bss_section_headers(bytes: &mut [u8], orig_ph: &Elf64Phdr, new_off: u64) -> Result<(), RunError> {
+    let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(read_u16_le(bytes, 58));
+    let shnum = usize::from(read_u16_le(bytes, 60));
+    if shoff == 0 || shnum == 0 || shoff < ELF64_EHDR_SIZE || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+        return Ok(());
+    }
+    let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE)) else {
+        return Ok(());
+    };
+    if sh_end > bytes.len() {
+        return Ok(());
+    }
+    let orig_vaddr_file_end = orig_ph
+        .p_vaddr
+        .checked_add(orig_ph.p_filesz)
+        .ok_or_else(|| RunError::Internal("PT_LOAD file vaddr span overflow".to_string()))?;
+    let orig_vaddr_mem_end = orig_ph
+        .p_vaddr
+        .checked_add(orig_ph.p_memsz)
+        .ok_or_else(|| RunError::Internal("PT_LOAD mem vaddr span overflow".to_string()))?;
+    for idx in 0..shnum {
+        let base = shoff + idx * ELF64_SHDR_SIZE;
+        let sh_type = read_u32_le(bytes, base + 4);
+        if sh_type == 0 {
+            continue;
+        }
+        let sh_addr = read_u64_le(bytes, base + 16);
+        let sh_offset = read_u64_le(bytes, base + 24);
+        let sh_size = read_u64_le(bytes, base + 32);
+        if sh_addr < orig_ph.p_vaddr {
+            continue;
+        }
+        let delta = sh_addr - orig_ph.p_vaddr;
+        let Some(expected_off) = orig_ph.p_offset.checked_add(delta) else {
+            continue;
+        };
+        if sh_offset != expected_off {
+            continue;
+        }
+        let in_segment = if sh_type == SHT_NOBITS {
+            sh_addr <= orig_vaddr_mem_end
+        } else {
+            sh_size > 0 && sh_addr.checked_add(sh_size).is_some_and(|sec_end| sec_end <= orig_vaddr_file_end)
+        };
+        if in_segment {
+            let shifted = new_off
+                .checked_add(delta)
+                .ok_or_else(|| RunError::Internal("relocated section header offset overflow".to_string()))?;
+            write_u64_le(bytes, base + 24, shifted);
+        }
+    }
+    Ok(())
 }
 
 fn patch_interp_section_header(
@@ -1318,7 +1763,7 @@ fn patch_interp_section_header(
     let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
     let shentsize = usize::from(read_u16_le(bytes, 58));
     let shnum = usize::from(read_u16_le(bytes, 60));
-    if shoff == 0 || shnum == 0 || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+    if shoff == 0 || shnum == 0 || shoff < ELF64_EHDR_SIZE || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
         return Ok(());
     }
     let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE)) else {
@@ -1329,8 +1774,10 @@ fn patch_interp_section_header(
     }
     for idx in 0..shnum {
         let base = shoff + idx * ELF64_SHDR_SIZE;
+        let sh_type = read_u32_le(bytes, base + 4);
         let sec_off = read_u64_le(bytes, base + 24);
-        if sec_off == orig_interp_off && orig_interp_off != 0 {
+        let sec_size = read_u64_le(bytes, base + 32);
+        if sh_type == SHT_PROGBITS && sec_size > 0 && sec_off == orig_interp_off && orig_interp_off != 0 {
             write_u64_le(bytes, base + 16, new_vaddr);
             write_u64_le(bytes, base + 24, new_off);
             write_u64_le(bytes, base + 32, new_size);
@@ -1344,7 +1791,7 @@ fn patch_dynstr_section_header(bytes: &mut [u8], new_vaddr: u64, new_off: u64, n
     let shoff = usize::try_from(read_u64_le(bytes, 40)).unwrap_or(usize::MAX);
     let shentsize = usize::from(read_u16_le(bytes, 58));
     let shnum = usize::from(read_u16_le(bytes, 60));
-    if shoff == 0 || shnum == 0 || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
+    if shoff == 0 || shnum == 0 || shoff < ELF64_EHDR_SIZE || shentsize != ELF64_SHDR_SIZE || shnum > MAX_SECTIONS {
         return Ok(());
     }
     let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(ELF64_SHDR_SIZE)) else {

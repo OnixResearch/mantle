@@ -109,6 +109,7 @@ struct ParsedLockPackage {
     source: Option<String>,
     checksum: Option<String>,
     raw_dependencies: Vec<String>,
+    seen_keys: BTreeSet<String>,
 }
 
 impl ParsedLockPackage {
@@ -120,6 +121,7 @@ impl ParsedLockPackage {
             source: None,
             checksum: None,
             raw_dependencies: Vec::new(),
+            seen_keys: BTreeSet::new(),
         }
     }
 }
@@ -197,6 +199,7 @@ fn parse_lock_packages(cargo_lock_toml: &str) -> Result<Vec<ParsedLockPackage>, 
     let mut current: Option<ParsedLockPackage> = None;
     let mut section = LockSection::Header;
     let mut array_state = LockArrayState::Idle;
+    let mut seen_header_keys: BTreeSet<String> = BTreeSet::new();
 
     for (idx, raw_line) in cargo_lock_toml.lines().enumerate() {
         let line_number = idx.saturating_add(1);
@@ -247,9 +250,15 @@ fn parse_lock_packages(cargo_lock_toml: &str) -> Result<Vec<ParsedLockPackage>, 
         };
         let key = raw_key.trim();
         let value = raw_value.trim();
+        if key.is_empty() {
+            return Err(format!("empty key in Cargo.lock at line {line_number}"));
+        }
 
         match section {
             LockSection::Header => {
+                if !seen_header_keys.insert(key.to_string()) {
+                    return Err(format!("duplicate header key '{key}' in Cargo.lock at line {line_number}"));
+                }
                 if key == "version" {
                     validate_lockfile_version(value, line_number)?;
                 }
@@ -284,6 +293,9 @@ fn apply_package_field(
     value: &str,
     line_number: usize,
 ) -> Result<LockArrayState, String> {
+    if !pkg.seen_keys.insert(key.to_string()) {
+        return Err(format!("duplicate key '{key}' in Cargo.lock [[package]] at line {line_number}"));
+    }
     match key {
         "name" => {
             let parsed = parse_toml_basic_string(value, line_number)?;
@@ -691,14 +703,12 @@ fn wire_component_dependencies(normalized: &mut [NormalizedComponent]) -> BTreeS
                         .and_then(|indices| indices.first().copied())
                 });
 
-            if let Some(target) = target_idx {
-                if target != idx {
-                    depended_on.insert(target);
-                    cdx_set.insert(bom_refs[target].clone());
-                    spdx_set.insert(spdx_ids[target].clone());
-                }
-            } else {
-                cdx_set.insert(raw_dep.clone());
+            if let Some(target) = target_idx
+                && target != idx
+            {
+                depended_on.insert(target);
+                cdx_set.insert(bom_refs[target].clone());
+                spdx_set.insert(spdx_ids[target].clone());
             }
         }
         item.cdx_depends_on = cdx_set.into_iter().collect();
@@ -714,11 +724,15 @@ fn build_cyclonedx_15_document(
     depended_on: &BTreeSet<usize>,
 ) -> Value {
     let root_purl = format_mantle_purl(&input.project_name, &input.project_version);
-    let root_ref = if components.iter().any(|item| item.bom_ref == root_purl) {
-        format!("root:{root_purl}")
-    } else {
-        root_purl.clone()
-    };
+    let mut root_ref = root_purl.clone();
+    if components.iter().any(|item| item.bom_ref == root_ref) {
+        root_ref = format!("root:{root_purl}");
+        let mut suffix = 2usize;
+        while components.iter().any(|item| item.bom_ref == root_ref) {
+            root_ref = format!("root:{root_purl}#{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+    }
 
     let serial_number = deterministic_cyclonedx_serial(input, components);
     let cdx_components: Vec<Value> = components.iter().map(cyclonedx_component_value).collect();
@@ -1746,5 +1760,123 @@ version = "1.0.0-spec-1.1.0"
             .filter_map(|p| p["SPDXID"].as_str())
             .collect();
         assert_eq!(spdx_ids.len(), 3, "synthetic root + two distinct builds must have unique SPDXIDs");
+    }
+
+    #[test]
+    fn parse_cargo_lock_rejects_duplicate_keys_in_package_and_header() {
+        let duplicate_cases = [
+            (
+                "duplicate-name",
+                "version = 4\n[[package]]\nname = \"alpha\"\nname = \"beta\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "duplicate-version",
+                "version = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\nversion = \"2.0.0\"\n",
+            ),
+            (
+                "duplicate-checksum",
+                concat!(
+                    "version = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n",
+                    "checksum = \"1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b\"\n",
+                    "checksum = \"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\"\n"
+                ),
+            ),
+            (
+                "duplicate-source",
+                concat!(
+                    "version = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n",
+                    "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                    "source = \"git+https://example.invalid/repo.git\"\n"
+                ),
+            ),
+            (
+                "duplicate-dependencies",
+                "version = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\ndependencies = []\ndependencies = [\"beta\"]\n",
+            ),
+            (
+                "duplicate-unknown-key",
+                "version = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\nextra = \"1\"\nextra = \"2\"\n",
+            ),
+            (
+                "duplicate-header-version",
+                "version = 4\nversion = 4\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n",
+            ),
+        ];
+        for (label, lockfile) in duplicate_cases {
+            let err = parse_cargo_lock_components(lockfile)
+                .expect_err(&format!("{label}: duplicate key must be rejected fail-closed"));
+            assert!(err.contains("duplicate"), "{label}: expected duplicate key error, got: {err}");
+        }
+    }
+
+    #[test]
+    fn render_cyclonedx_15_and_spdx_23_omit_dangling_dependency_references() {
+        let input = SbomDocumentInput {
+            project_name: "ref-check".into(),
+            project_version: "1.0.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components: vec![
+                SbomComponent {
+                    name: "app".into(),
+                    version: "1.0.0".into(),
+                    purl: format_cargo_purl("app", "1.0.0"),
+                    component_type: SbomComponentKind::Application,
+                    store_path: None,
+                    sha256: None,
+                    blake3_digest: None,
+                    licenses: Vec::new(),
+                    remediated_cves: Vec::new(),
+                    depends_on: vec![
+                        "pkg:cargo/real-dep@0.5.0".into(),
+                        "pkg:cargo/missing-dep@9.9.9".into(),
+                        "unknown-dep".into(),
+                    ],
+                },
+                SbomComponent {
+                    name: "real-dep".into(),
+                    version: "0.5.0".into(),
+                    purl: format_cargo_purl("real-dep", "0.5.0"),
+                    component_type: SbomComponentKind::Library,
+                    store_path: None,
+                    sha256: None,
+                    blake3_digest: None,
+                    licenses: Vec::new(),
+                    remediated_cves: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+            ],
+        };
+
+        let cdx: Value =
+            serde_json::from_str(&render_sbom_json(&input, SbomFormat::CycloneDx15).expect("CycloneDX renders"))
+                .expect("valid CycloneDX JSON");
+        let emitted_refs: BTreeSet<&str> = cdx["components"]
+            .as_array()
+            .expect("components")
+            .iter()
+            .filter_map(|c| c["bom-ref"].as_str())
+            .collect();
+        let app_dep = cdx["dependencies"]
+            .as_array()
+            .expect("dependencies")
+            .iter()
+            .find(|d| d["ref"] == "pkg:cargo/app@1.0.0")
+            .expect("app dependency node");
+        let app_depends_on = app_dep["dependsOn"].as_array().expect("dependsOn array");
+        assert_eq!(app_depends_on, &vec![Value::String("pkg:cargo/real-dep@0.5.0".into())]);
+        for dep in app_depends_on {
+            assert!(emitted_refs.contains(dep.as_str().expect("dep string")));
+        }
+
+        let spdx: Value = serde_json::from_str(&render_sbom_json(&input, SbomFormat::Spdx23).expect("SPDX renders"))
+            .expect("valid SPDX JSON");
+        let spdx_ids: BTreeSet<&str> =
+            spdx["packages"].as_array().expect("packages").iter().filter_map(|p| p["SPDXID"].as_str()).collect();
+        for rel in spdx["relationships"].as_array().expect("relationships") {
+            let from = rel["spdxElementId"].as_str().expect("spdxElementId");
+            let to = rel["relatedSpdxElement"].as_str().expect("relatedSpdxElement");
+            assert!(from == SPDX_DOCUMENT_ID || spdx_ids.contains(from), "dangling spdxElementId: {from}");
+            assert!(spdx_ids.contains(to), "dangling relatedSpdxElement: {to}");
+        }
     }
 }
