@@ -458,11 +458,14 @@ pub fn attach_advisories_to_entries(entries: &mut [CatalogPackageEntry], rules: 
     }
 }
 
-/// Returns sorted CVE identifiers that `entry` remediates relative to `rules`.
+/// Returns sorted CVE identifiers that `entry` remediates relative to `rules` (excluding any CVE
+/// that still affects `entry` via another range rule).
 pub fn remediated_cves_for_entry(entry: &CatalogPackageEntry, rules: &[PackageAdvisoryRule]) -> Vec<String> {
+    let still_affected: BTreeSet<String> =
+        matching_advisories_for(&entry.name, &entry.version, rules).into_iter().map(|adv| adv.id).collect();
     let mut remediated: BTreeSet<String> = BTreeSet::new();
     for rule in rules {
-        if rule.is_remediated_by(&entry.name, &entry.version) {
+        if rule.is_remediated_by(&entry.name, &entry.version) && !still_affected.contains(&rule.advisory.id) {
             remediated.insert(rule.advisory.id.clone());
         }
     }

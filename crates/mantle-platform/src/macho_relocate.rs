@@ -1,4 +1,4 @@
-//! Pure-Rust, zero-unsafe Mach-O 64-bit (`aarch64-darwin` / `x86_64-darwin`)
+//! Pure-Rust, memory-safe Mach-O 64-bit (`aarch64-darwin` / `x86_64-darwin`)
 //! store-path relocator and Apple Silicon ad-hoc `LC_CODE_SIGNATURE` generator.
 //!
 //! Rewrites `/nix/store/<hash>-<pkg>/...` and `/mantle/store/<hash>-<pkg>/...`
@@ -571,6 +571,12 @@ pub fn relocate_macho64(
     let clear_end = MACH_HEADER_64_SIZE
         .checked_add(old_sizeofcmds_usize.max(new_sizeofcmds_usize))
         .ok_or(MachORelocateError::NumericOverflow("header clear bound"))?;
+    if clear_end > sig_dataoff_usize {
+        return Err(MachORelocateError::InsufficientHeaderPadding {
+            required: u64::try_from(clear_end).unwrap_or(u64::MAX),
+            available: u64::try_from(sig_dataoff_usize).unwrap_or(u64::MAX),
+        });
+    }
     out[MACH_HEADER_64_SIZE..clear_end].fill(0);
 
     let mut cursor = MACH_HEADER_64_SIZE;
@@ -1075,10 +1081,11 @@ fn split_store_entry_and_rest(original: &str) -> Result<(&str, Option<&str>), Ma
 }
 
 fn format_loader_path(up_depth: usize, suffix: &str) -> String {
-    if up_depth == 0 {
+    let bounded_depth = up_depth.min(64);
+    if bounded_depth == 0 {
         format!("@loader_path/{suffix}")
     } else {
-        let ups = "../".repeat(up_depth);
+        let ups = "../".repeat(bounded_depth);
         format!("@loader_path/{ups}{suffix}")
     }
 }
@@ -1500,7 +1507,7 @@ fn write_u64_le(buf: &mut [u8], offset: usize, value: u64) {
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data` using `mantle-platform`'s
-/// pure-Rust, zero-unsafe SHA-256 implementation.
+/// pure-Rust, memory-safe SHA-256 implementation.
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_bytes(data)

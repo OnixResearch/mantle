@@ -85,9 +85,15 @@ fn eval_devshell_via_snix_with_user_store(
     }
 
     if !evaluated.virtual_sources.is_empty() {
+        let user_store_existed = user_store.exists();
         fs::create_dir_all(user_store).map_err(|err| {
             RunError::Internal(format!("failed to create user store '{}': {err}", user_store.display()))
         })?;
+        #[cfg(unix)]
+        if !user_store_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(user_store, fs::Permissions::from_mode(0o700));
+        }
         evaluated.materialize_sources_into(user_store).map_err(|err| {
             RunError::Internal(format!(
                 "failed to materialize snix-eval sources into '{}': {err}",
