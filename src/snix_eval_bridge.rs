@@ -1,0 +1,216 @@
+//! In-process, pure-Rust flake devShell evaluation through `snix-eval` (`mantle-nix-eval`).
+//!
+//! Turns `devShells.<system>.<name>` of a locked flake into an exactly-evaluated `.drv` closure
+//! with ZERO `nix`/`iets` process spawns, then reuses the shared
+//! [`crate::iets_bridge::devshell_lock_from_drv_dump_with_capture`] pipeline (ATerm lock →
+//! optional realise → `stdenv/setup` capture → sanitize) to produce a [`FlakeDevShellLock`].
+//! Any evaluation failure (missing/stale `flake.lock`, unsupported git input, IFD, ...) is an
+//! `Err`, so callers fall back to the static or `iets` resolvers.
+
+use std::fs;
+use std::path::Path;
+
+use crunch_store::store_prefix::NIX_STORE_ROOT;
+use mantle_nix_eval::EvalOptions;
+use mantle_nix_eval::input_store::NetworkPolicy;
+
+use crate::devshell_realise::default_realise_options;
+use crate::errors::RunError;
+use crate::flake_devshell_bridge::FlakeDevShellLock;
+use crate::flake_devshell_bridge::validate_devshell_name;
+use crate::iets_bridge::DEFAULT_DEVSHELL_NAME;
+use crate::iets_bridge::devshell_lock_from_drv_dump_with_capture;
+use crate::iets_bridge::read_optional_flake_lock;
+use crate::nixpkgs_adhoc::default_user_store_dir;
+
+/// Environment variable that disables the snix-eval devShell resolver when set to `1`.
+const NO_SNIX_EVAL_ENV: &str = "MANTLE_NO_SNIX_EVAL";
+
+/// Whether the in-process snix-eval devShell resolver may run for `project_dir`: it needs a
+/// `flake.nix` and is not opted out via `MANTLE_NO_SNIX_EVAL=1`.
+pub(crate) fn snix_eval_enabled(project_dir: &Path) -> bool {
+    let opt_out = std::env::var(NO_SNIX_EVAL_ENV).ok();
+    snix_eval_enabled_with_opt_out(project_dir, opt_out.as_deref())
+}
+
+fn snix_eval_enabled_with_opt_out(project_dir: &Path, opt_out: Option<&str>) -> bool {
+    opt_out != Some("1") && project_dir.join("flake.nix").is_file()
+}
+
+/// Evaluate `devShells.<system>.<name>` (default `default`) of the flake in `project_dir`
+/// in-process via snix-eval and build a sanitized [`FlakeDevShellLock`].
+///
+/// - Glue-created store sources (`toFile`, `path`, `filterSource`, `${./x}`) are materialized into
+///   the unprivileged user store so builders and `$stdenv/setup` find them on disk.
+/// - With `allow_online_realise`, flake inputs may be fetched and the devShell closure is
+///   substituted (best-effort: uncached FODs such as rust-overlay toolchains only warn, the
+///   drv-exact lock is kept). Without it, evaluation and capture stay fully offline.
+pub(crate) fn eval_devshell_via_snix(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+    allow_online_realise: bool,
+) -> Result<FlakeDevShellLock, RunError> {
+    let user_store = default_user_store_dir();
+    eval_devshell_via_snix_with_user_store(project_dir, name, system, allow_online_realise, &user_store)
+}
+
+fn eval_devshell_via_snix_with_user_store(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+    allow_online_realise: bool,
+    user_store: &Path,
+) -> Result<FlakeDevShellLock, RunError> {
+    let shell_name = snix_devshell_name(name, system)?;
+    let realise_opts = allow_online_realise.then(|| default_realise_options(NIX_STORE_ROOT));
+
+    let mut options = EvalOptions {
+        user_store_dir: Some(user_store.to_path_buf()),
+        ..EvalOptions::default()
+    };
+    if realise_opts.as_ref().is_none_or(|opts| opts.offline) {
+        options.network = NetworkPolicy::Offline;
+    }
+
+    let evaluated = mantle_nix_eval::eval_flake_devshell_drvs(project_dir, Some(shell_name), system, &options)
+        .map_err(|err| RunError::Eval(format!("snix-eval of devShell '{shell_name}' failed: {err}")))?;
+    for warning in &evaluated.warnings {
+        tracing::debug!("snix-eval devShell '{shell_name}' warning: {warning}");
+    }
+
+    if !evaluated.virtual_sources.is_empty() {
+        fs::create_dir_all(user_store).map_err(|err| {
+            RunError::Internal(format!("failed to create user store '{}': {err}", user_store.display()))
+        })?;
+        evaluated.materialize_sources_into(user_store).map_err(|err| {
+            RunError::Internal(format!(
+                "failed to materialize snix-eval sources into '{}': {err}",
+                user_store.display()
+            ))
+        })?;
+    }
+
+    let dump_dir = tempfile::Builder::new()
+        .prefix("mantle-snix-drvs-")
+        .tempdir()
+        .map_err(|err| RunError::Internal(format!("failed to create snix-eval drv dump tempdir: {err}")))?;
+    evaluated
+        .write_drv_dump(dump_dir.path())
+        .map_err(|err| RunError::Internal(format!("failed to write snix-eval drv dump: {err}")))?;
+
+    let flake_lock_bytes = read_optional_flake_lock(project_dir)?;
+    devshell_lock_from_drv_dump_with_capture(
+        project_dir,
+        dump_dir.path(),
+        &evaluated.root_drv_path,
+        shell_name,
+        system,
+        flake_lock_bytes.as_deref(),
+        realise_opts.as_ref(),
+    )
+}
+
+/// Map a `mantle shell` / `migrate-flake` selector (`None`, `name`, `.#name`,
+/// `.#devShells.<system>.name`) onto a plain devShell attribute name; anything else (foreign
+/// flake refs, nested attrs) is unsupported here and left to the fallback resolvers.
+fn snix_devshell_name<'a>(name: Option<&'a str>, system: &str) -> Result<&'a str, RunError> {
+    let raw = name.map(str::trim).unwrap_or_default();
+    let raw = raw.strip_prefix(".#").unwrap_or(raw);
+    let raw = raw
+        .strip_prefix("devShells.")
+        .and_then(|rest| rest.strip_prefix(system))
+        .map_or(raw, |rest| rest.strip_prefix('.').unwrap_or(rest));
+    if raw.is_empty() {
+        return Ok(DEFAULT_DEVSHELL_NAME);
+    }
+    if raw.contains(['#', '.']) {
+        return Err(RunError::Eval(format!("snix-eval does not support devShell selector '{raw}'")));
+    }
+    validate_devshell_name(raw).map_err(RunError::from)?;
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snix_devshell_name_normalizes_supported_selectors() {
+        let sys = "x86_64-linux";
+        assert_eq!(snix_devshell_name(None, sys).unwrap(), "default");
+        assert_eq!(snix_devshell_name(Some(" "), sys).unwrap(), "default");
+        assert_eq!(snix_devshell_name(Some(".#"), sys).unwrap(), "default");
+        assert_eq!(snix_devshell_name(Some("ci"), sys).unwrap(), "ci");
+        assert_eq!(snix_devshell_name(Some(".#ci"), sys).unwrap(), "ci");
+        assert_eq!(snix_devshell_name(Some(".#devShells.x86_64-linux.ci"), sys).unwrap(), "ci");
+        assert!(snix_devshell_name(Some("github:o/r#ci"), sys).is_err());
+        assert!(snix_devshell_name(Some(".#packages.x86_64-linux.ci"), sys).is_err());
+        assert!(snix_devshell_name(Some("../escape"), sys).is_err());
+    }
+
+    #[test]
+    fn snix_eval_enabled_requires_flake_nix_and_honors_opt_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!snix_eval_enabled_with_opt_out(tmp.path(), None));
+        fs::write(tmp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        assert!(snix_eval_enabled_with_opt_out(tmp.path(), None));
+        assert!(snix_eval_enabled_with_opt_out(tmp.path(), Some("0")));
+        assert!(!snix_eval_enabled_with_opt_out(tmp.path(), Some("1")));
+    }
+
+    #[test]
+    fn eval_devshell_via_snix_evaluates_synthetic_flake_and_materializes_sources() {
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+        let flake_nix = r#"{
+  outputs = { self }:
+    let
+      sys = "x86_64-linux";
+      tool = derivation {
+        name = "demo-tool-1.0";
+        system = sys;
+        builder = "/bin/sh";
+        args = [ "-c" "echo ok" ];
+      };
+      banner = builtins.toFile "banner.txt" "hello from snix\n";
+    in {
+      devShells.${sys}.default = derivation {
+        name = "nix-shell";
+        system = sys;
+        builder = "/bin/sh";
+        args = [ "-c" "exit 1" ];
+        nativeBuildInputs = [ tool ];
+        BANNER_FILE = "${banner}";
+        CARGO_TERM_COLOR = "always";
+        shellHook = "export MANTLE_DEMO=1";
+      };
+    };
+}
+"#;
+        let lock_json = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        fs::write(project.path().join("flake.nix"), flake_nix).unwrap();
+        fs::write(project.path().join("flake.lock"), lock_json).unwrap();
+
+        let lock =
+            eval_devshell_via_snix_with_user_store(project.path(), None, "x86_64-linux", false, user_store.path())
+                .expect("synthetic locked flake should evaluate via snix-eval");
+
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.system, "x86_64-linux");
+        assert_eq!(lock.flake_lock_blake3, Some(crate::flake_devshell_bridge::hash_flake_lock_bytes(lock_json)));
+        assert!(lock.drv_path.as_deref().is_some_and(|p| p.ends_with("-nix-shell.drv")));
+        assert_eq!(lock.sidecar.env.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("export MANTLE_DEMO=1"));
+        assert!(
+            lock.sidecar.path_entries.iter().any(|p| p.to_string_lossy().ends_with("-demo-tool-1.0/bin")),
+            "expected demo-tool/bin in PATH: {:?}",
+            lock.sidecar.path_entries
+        );
+        let banner_path = lock.sidecar.env.get("BANNER_FILE").expect("BANNER_FILE should be captured");
+        assert!(lock.store_paths.contains(banner_path));
+        let banner_basename = Path::new(banner_path).file_name().unwrap();
+        let materialized = user_store.path().join(banner_basename);
+        assert_eq!(fs::read_to_string(&materialized).unwrap(), "hello from snix\n");
+    }
+}

@@ -728,9 +728,42 @@ fn is_hollow_static_lock(lock: &crate::flake_devshell_bridge::FlakeDevShellLock)
     lock.store_paths.is_empty() && lock.sidecar.env.get("MANTLE_MIGRATED_STATIC").is_some_and(|v| v == "1")
 }
 
+/// Evaluate the project's locked flake devShell in-process via snix-eval (exact `.drv` closure,
+/// `$stdenv/setup` parity, `flake.lock` pinning). Returns `None` when disabled
+/// (`MANTLE_NO_SNIX_EVAL=1`, no `flake.nix`) or when evaluation fails, so callers fall back.
+fn try_snix_eval_devshell(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+    is_verbose: bool,
+) -> Option<crate::flake_devshell_bridge::FlakeDevShellLock> {
+    if !crate::snix_eval_bridge::snix_eval_enabled(project_dir) {
+        return None;
+    }
+    match crate::snix_eval_bridge::eval_devshell_via_snix(project_dir, name, system, true) {
+        Ok(lock) => {
+            if is_verbose {
+                eprintln!(
+                    "mantle: devShell '{}' evaluated in-process via snix-eval ({} store path(s))",
+                    lock.name,
+                    lock.store_paths.len(),
+                );
+            }
+            Some(lock)
+        }
+        Err(err) => {
+            if is_verbose {
+                eprintln!("mantle: snix-eval devShell resolver skipped: {err}");
+            }
+            None
+        }
+    }
+}
+
 /// Resolve a project's `flake.nix` / `devenv.nix` devShell lock for `mantle migrate-flake`
-/// using the full zero-Nix resolution chain (local lock / devenv bridge -> pure-Rust static
-/// flake project AST analysis -> git worktree inheritance -> DevShell CAS -> `iets` cold eval).
+/// using the full zero-Nix resolution chain (local lock / devenv bridge -> in-process snix-eval
+/// of the locked flake -> pure-Rust static flake project AST analysis -> git worktree
+/// inheritance -> DevShell CAS -> `iets` cold eval).
 pub(crate) fn resolve_project_devshell_lock_for_migration(
     project_dir: &Path,
     name: Option<&str>,
@@ -745,6 +778,10 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
     {
         best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
         return Ok(local_lock);
+    }
+    if let Some(snix_lock) = try_snix_eval_devshell(project_dir, name, &system, is_verbose) {
+        best_effort_store_devshell_cas(project_dir, &snix_lock, &system, is_verbose);
+        return Ok(snix_lock);
     }
     if let Some(static_lock) = try_static_flake_project_migration(project_dir, name, &system)? {
         best_effort_store_devshell_cas(project_dir, &static_lock, &system, is_verbose);
@@ -1108,6 +1145,13 @@ fn try_accelerate_bridged_devshell_inner(
             eprintln!("mantle: devenv devShell resolved from content-addressed CAS");
         }
         return Ok(Some((cached, false)));
+    }
+
+    // 2.5. In-process pure-Rust snix-eval of the locked flake (before iets and remote SSH); the
+    //      result populates the DevShell CAS. `migrate-flake` (no Nix autolock) already tried
+    //      snix-eval up front, so it is not repeated there.
+    if allow_nix_autolock && let Some(snix_lock) = try_snix_eval_devshell(cwd, name, system, is_verbose) {
+        return Ok(Some((snix_lock, true)));
     }
 
     // 3. Local zero-Nix `iets` cold flake evaluation fallback (before remote SSH).
@@ -2526,5 +2570,39 @@ mod tests {
             ..mantle_lock
         };
         assert_eq!(effective_lock_store_prefix(&nix_lock, MANTLE_STORE_ROOT), NIX_STORE_ROOT);
+    }
+
+    #[test]
+    fn resolve_project_devshell_lock_for_migration_prefers_snix_eval() {
+        let project = tempfile::tempdir().expect("create tempdir");
+        let sys = current_host_system();
+        let flake_nix = format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    devShells."{sys}".default = derivation {{
+      name = "nix-shell";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "exit 1" ];
+      SNIX_MIGRATION_MARKER = "exact";
+      shellHook = "export SNIX_HOOK=1";
+    }};
+  }};
+}}
+"#
+        );
+        let lock_json = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        std::fs::write(project.path().join("flake.nix"), flake_nix).expect("write flake.nix");
+        std::fs::write(project.path().join("flake.lock"), lock_json).expect("write flake.lock");
+
+        let lock = resolve_project_devshell_lock_for_migration(project.path(), None, true, false)
+            .expect("locked flake should resolve via snix-eval");
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.system, sys);
+        assert!(lock.drv_path.as_deref().is_some_and(|p| p.ends_with("-nix-shell.drv")));
+        assert_eq!(lock.flake_lock_blake3, Some(crate::flake_devshell_bridge::hash_flake_lock_bytes(lock_json)));
+        assert_eq!(lock.sidecar.env.get("SNIX_MIGRATION_MARKER").map(String::as_str), Some("exact"));
+        assert!(!lock.sidecar.env.contains_key("MANTLE_MIGRATED_STATIC"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("export SNIX_HOOK=1"));
     }
 }

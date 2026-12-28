@@ -58,6 +58,7 @@ members = [
   "crates/mantle-build-contract",
   "crates/mantle-store-contract",
   "crates/crunch-eval",
+  "crates/mantle-nix-eval",
   "crates/crunch-eval-budget-core",
   "crates/crunch-evaluation-stream-core",
   "crates/crunch-glue",
@@ -92,6 +93,8 @@ members = [
   "vendor/nix-compat-derive",
   "vendor/snix-build",
   "vendor/snix-castore",
+  "vendor/snix-eval",
+  "vendor/snix-eval-builtin-macros",
   "vendor/snix-store",
   "vendor/snix-tracing",
 ]
@@ -342,6 +345,7 @@ durable-file-publication = { git = "https://git.onix.computer/z3tAR4For7qw8ZirkJ
 crunch-delta = { path = "crates/crunch-delta" }
 nix-compat = { path = "vendor/nix-compat" }
 nix-derivation = "=0.1.0"
+mantle-nix-eval = { path = "crates/mantle-nix-eval" }
 snix-build = { path = "vendor/snix-build" }
 snix-castore = { path = "vendor/snix-castore" }
 snix-store = { path = "vendor/snix-store" }

@@ -63,6 +63,7 @@ mod evaluation_stream_output;
 mod evaluator_budget;
 mod expression_scratch;
 mod external_batch_dispatch;
+mod fast_daemon_cmd;
 mod filegen_cmd;
 mod final_native_row_receipt_shell;
 mod fix;
@@ -95,7 +96,6 @@ mod log_cmd;
 #[cfg(test)]
 mod machine_contract_producer_tests;
 mod mantlepkgs_adapter;
-mod fast_daemon_cmd;
 mod mantlepkgs_cmd;
 mod mantlepkgs_minify_cmd;
 mod mantlepkgs_version_cmd;
@@ -107,11 +107,11 @@ mod nix_daemon_client;
 mod nix_derivation_adapter;
 #[cfg(test)]
 mod nix_evidence_core;
-mod nix_index_midx;
 mod nix_free_demo_bundle;
 mod nix_free_demo_cmd;
 #[cfg(target_os = "linux")]
 mod nix_gateway;
+mod nix_index_midx;
 mod nix_onramp_cmd;
 mod nix_producer;
 mod nix_producer_shell;
@@ -195,6 +195,7 @@ mod shared_rust_signing_key;
 mod shell_cmd;
 pub mod shell_profile_pin;
 pub mod signing_key;
+pub mod snix_eval_bridge;
 mod source_built_fixed_point;
 mod source_built_fixed_point_action_trust;
 mod source_built_fixed_point_dev_cache;

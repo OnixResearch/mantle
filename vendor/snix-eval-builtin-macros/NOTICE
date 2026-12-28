@@ -1,0 +1,10 @@
+This directory contains Snix-derived code vendored from
+https://git.snix.dev/snix/snix (path `snix/eval/builtin-macros`) at commit
+77dbe378dde70f21365cf6faa439c4113905e61b, distributed under GPL-3.0-only.
+See LICENSE for the license text and ../snix-eval/UPSTREAM_REV for the exact
+upstream commit.
+
+Modifications by Mantle:
+- Replaced workspace dependency inheritance with explicit versions aligned with
+  Mantle's workspace dependencies (`publish = false`, `license = "GPL-3.0-only"`).
+- Updated dev-dependency `snix-eval` path to `../snix-eval`.

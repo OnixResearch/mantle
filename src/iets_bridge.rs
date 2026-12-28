@@ -52,7 +52,7 @@ const MAX_PATH_ENTRIES: usize = 4096;
 const MAX_STORE_PATHS: usize = 16_384;
 const MAX_DRV_BYTES: usize = 64 * 1024 * 1024;
 
-const DEFAULT_DEVSHELL_NAME: &str = "default";
+pub(crate) const DEFAULT_DEVSHELL_NAME: &str = "default";
 const RESOLVE_PREFIXES_DEV_SHELL: &str = "dev-shell";
 const RESOLVE_PREFIXES_NONE: &str = "none";
 const STRUCTURED_ATTRS_JSON_KEY: &str = "__json";
@@ -77,10 +77,26 @@ cd "$NIX_BUILD_TOP" || exit 97
 [ -f "$stdenv/setup" ] || exit 96
 source "$stdenv/setup" || exit 98
 set +eu
+set +o pipefail 2>/dev/null || true
 IFS=$' \t\n'
-compgen -e >/dev/null 2>&1 || exit 99
-for __mantle_iets_var in $(compgen -e); do
-  printf '%s=%s\0' "$__mantle_iets_var" "${!__mantle_iets_var}" >&3
+if command -v env >/dev/null 2>&1 && env -0 >&3 2>/dev/null; then
+  exit 0
+fi
+if compgen -e >/dev/null 2>&1; then
+  for __mantle_iets_var in $(compgen -e); do
+    printf '%s=%s\0' "$__mantle_iets_var" "${!__mantle_iets_var}" >&3
+  done
+  exit 0
+fi
+export -p | while IFS= read -r __mantle_iets_line; do
+  case "$__mantle_iets_line" in
+    "declare -x "*=*)
+      __mantle_iets_var="${__mantle_iets_line#declare -x }"
+      __mantle_iets_var="${__mantle_iets_var%%=*}"
+      [[ $__mantle_iets_var =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ${!__mantle_iets_var@a} == *x* ]] \
+        && printf '%s=%s\0' "$__mantle_iets_var" "${!__mantle_iets_var}" >&3
+      ;;
+  esac
 done
 exit 0
 "#;
@@ -184,13 +200,13 @@ fn require_iets_bin() -> Result<PathBuf, RunError> {
 
 /// Evaluate a flake `devShell` into a cacheable [`FlakeDevShellLock`], daemon-free first.
 ///
-/// 1. **Daemon-free cold path** ([`eval_devshell_via_iets_dump_drvs`]): runs
-///    `iets plumbing resolve --prefixes dev-shell --dump-drvs <tmpdir> <installable>`, parses the
-///    dumped root `.drv` ATerm with `nix_compat`, resolves every input derivation output, and
-///    (when `stdenv` is materialized locally) captures the full `stdenv/setup` environment.
-/// 2. **Legacy fallback**: when the cold path fails, invokes
-///    `iets print-dev-env --json [--builder <grpc_store_url>] <installable>` (which needs a Nix
-///    daemon or remote builder) and parses JSON or bash script output.
+/// 1. **Daemon-free cold path** ([`eval_devshell_via_iets_dump_drvs`]): runs `iets plumbing resolve
+///    --prefixes dev-shell --dump-drvs <tmpdir> <installable>`, parses the dumped root `.drv` ATerm
+///    with `nix_compat`, resolves every input derivation output, and (when `stdenv` is materialized
+///    locally) captures the full `stdenv/setup` environment.
+/// 2. **Legacy fallback**: when the cold path fails, invokes `iets print-dev-env --json [--builder
+///    <grpc_store_url>] <installable>` (which needs a Nix daemon or remote builder) and parses JSON
+///    or bash script output.
 ///
 /// Both paths strip Nix sandbox variables (such as `HOME=/homeless-shelter`, `NIX_BUILD_TOP`,
 /// `TMPDIR`), compute `flake_lock_blake3` from `project_dir/flake.lock` when present, and collect
@@ -220,12 +236,7 @@ pub fn eval_devshell_via_iets(
             "daemon-free iets plumbing resolve failed: {resolve_err}; legacy iets print-dev-env fallback failed: {pde_err}"
         ))
     })?;
-    parse_iets_print_dev_env_output(
-        &output.stdout,
-        &resolved_name,
-        system,
-        flake_lock_bytes.as_deref(),
-    )
+    parse_iets_print_dev_env_output(&output.stdout, &resolved_name, system, flake_lock_bytes.as_deref())
 }
 
 /// Evaluate a flake `devShell` with ZERO Nix daemon via
@@ -282,9 +293,7 @@ pub fn eval_expr_via_iets(expr: &str, json: bool, raw: bool, cwd: &Path) -> Resu
         return Err(RunError::Eval("iets eval expression must not contain NUL bytes".to_string()));
     }
     if json && raw {
-        return Err(RunError::Eval(
-            "iets eval options --json and --raw are mutually exclusive".to_string(),
-        ));
+        return Err(RunError::Eval("iets eval options --json and --raw are mutually exclusive".to_string()));
     }
 
     let iets_bin = require_iets_bin()?;
@@ -295,17 +304,10 @@ pub fn eval_expr_via_iets(expr: &str, json: bool, raw: bool, cwd: &Path) -> Resu
 
 /// Evaluate a flake attribute reference via `iets eval [--json|--raw] <flake_ref>`
 /// and return stdout.
-pub fn eval_flake_attr_via_iets(
-    flake_ref: &str,
-    json: bool,
-    raw: bool,
-    cwd: &Path,
-) -> Result<String, RunError> {
+pub fn eval_flake_attr_via_iets(flake_ref: &str, json: bool, raw: bool, cwd: &Path) -> Result<String, RunError> {
     validate_target_arg(flake_ref, "flake reference")?;
     if json && raw {
-        return Err(RunError::Eval(
-            "iets eval options --json and --raw are mutually exclusive".to_string(),
-        ));
+        return Err(RunError::Eval("iets eval options --json and --raw are mutually exclusive".to_string()));
     }
 
     let iets_bin = require_iets_bin()?;
@@ -457,11 +459,7 @@ fn build_devshell_resolve_plan(
                 if frag.is_empty() {
                     return Ok(default_plan(loc));
                 }
-                let derived_name = frag
-                    .rsplit('.')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_DEVSHELL_NAME);
+                let derived_name = frag.rsplit('.').next().filter(|s| !s.is_empty()).unwrap_or(DEFAULT_DEVSHELL_NAME);
                 validate_devshell_name(derived_name).map_err(RunError::from)?;
                 Ok(DevShellResolvePlan {
                     name: derived_name.to_string(),
@@ -517,11 +515,51 @@ fn resolve_devshell_lock_with_plan(
     let root = roots
         .first()
         .and_then(|p| p.to_str())
-        .ok_or_else(|| RunError::Eval(format!("iets plumbing resolve returned no usable root for '{}'", plan.installable)))?
+        .ok_or_else(|| {
+            RunError::Eval(format!("iets plumbing resolve returned no usable root for '{}'", plan.installable))
+        })?
         .to_string();
 
-    let parsed = parse_dumped_devshell_drv(dump_dir.path(), &root)?;
-    let mut lock = build_aterm_devshell_lock(&parsed, &plan.name, system, flake_lock_bytes)?;
+    devshell_lock_from_drv_dump_with_capture(
+        project_dir,
+        dump_dir.path(),
+        &root,
+        &plan.name,
+        system,
+        flake_lock_bytes,
+        None,
+    )
+}
+
+/// Build a [`FlakeDevShellLock`] from a directory of dumped `.drv` ATerms (root `root_drv` plus
+/// its direct input derivations, falling back to `/nix/store/<basename>`), then capture the
+/// `stdenv/setup` environment when its inputs exist locally.
+///
+/// Pipeline: parse → ATerm lock → optional online realisation (`realise = Some`) → offline
+/// `stdenv/setup` capture → merge → sanitize. Realisation and capture are best-effort: a failed
+/// or partial substitution (e.g. an uncached rust-overlay toolchain FOD) only logs a warning and
+/// keeps the drv-exact ATerm lock, so callers never lose an exactly-evaluated devShell.
+pub(crate) fn devshell_lock_from_drv_dump_with_capture(
+    project_dir: &Path,
+    dump_dir: &Path,
+    root_drv: &str,
+    name: &str,
+    system: &str,
+    lock_bytes: Option<&[u8]>,
+    realise: Option<&RealiseOptions>,
+) -> Result<FlakeDevShellLock, RunError> {
+    let parsed = parse_dumped_devshell_drv(dump_dir, root_drv)?;
+    let mut lock = build_aterm_devshell_lock(&parsed, name, system, lock_bytes)?;
+    if let Some(opts) = realise {
+        match ensure_devshell_store_paths_materialized(project_dir, &lock, opts) {
+            Ok(report) if !report.missing_unresolved.is_empty() => eprintln!(
+                "mantle: devShell '{name}' realise left {} store path(s) unresolved; keeping drv-exact lock",
+                report.missing_unresolved.len()
+            ),
+            Ok(_) => {}
+            Err(err) => eprintln!("mantle: devShell '{name}' realise warning (keeping drv-exact lock): {err}"),
+        }
+    }
     if let Ok(Some(capture)) = capture_stdenv_setup_env(project_dir, &parsed) {
         merge_stdenv_capture(&mut lock, capture)?;
     }
@@ -646,9 +684,7 @@ fn parse_dumped_devshell_drv(dump_dir: &Path, root_drv_path: &str) -> Result<Par
                 continue; // floating content-addressed output: path unknown until built
             }
             if !input_output_paths.contains(path.as_ref()) && input_output_paths.len() >= MAX_STORE_PATHS {
-                return Err(RunError::Eval(format!(
-                    "devShell input output count exceeds limit of {MAX_STORE_PATHS}"
-                )));
+                return Err(RunError::Eval(format!("devShell input output count exceeds limit of {MAX_STORE_PATHS}")));
             }
             input_output_paths.insert(path.into_owned());
         }
@@ -684,11 +720,7 @@ fn store_path_root(text: &str) -> Option<String> {
     found.into_iter().find(|root| text[rel..].starts_with(root.as_str()))
 }
 
-fn push_path_entry(
-    entry: &str,
-    entries: &mut Vec<PathBuf>,
-    seen: &mut BTreeSet<String>,
-) -> Result<(), RunError> {
+fn push_path_entry(entry: &str, entries: &mut Vec<PathBuf>, seen: &mut BTreeSet<String>) -> Result<(), RunError> {
     if crate::flake_devshell_bridge::is_nix_sandbox_path_entry(entry)
         || entry.starts_with('$')
         || entry.starts_with(NIX_HOMELESS_SHELTER)
@@ -697,9 +729,7 @@ fn push_path_entry(
     }
     if seen.insert(entry.to_string()) {
         if entries.len() >= MAX_PATH_ENTRIES {
-            return Err(RunError::Eval(format!(
-                "devShell PATH entry count exceeds limit of {MAX_PATH_ENTRIES}"
-            )));
+            return Err(RunError::Eval(format!("devShell PATH entry count exceeds limit of {MAX_PATH_ENTRIES}")));
         }
         entries.push(PathBuf::from(entry));
     }
@@ -733,8 +763,7 @@ fn build_aterm_devshell_lock(
     let mut env = BTreeMap::new();
     let mut hook = None;
     let mut path_entries = devshell_bin_path_entries(&parsed.env)?;
-    let mut path_seen: BTreeSet<String> =
-        path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let mut path_seen: BTreeSet<String> = path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
 
     for (key, val) in &parsed.env {
         if key == "shellHook" {
@@ -758,9 +787,7 @@ fn build_aterm_devshell_lock(
             continue;
         }
         if env.len() >= MAX_ENV_VARS {
-            return Err(RunError::Eval(format!(
-                "devShell env var count exceeds limit of {MAX_ENV_VARS}"
-            )));
+            return Err(RunError::Eval(format!("devShell env var count exceeds limit of {MAX_ENV_VARS}")));
         }
         env.insert(key.clone(), val.clone());
     }
@@ -802,9 +829,7 @@ fn recompute_devshell_store_paths(lock: &mut FlakeDevShellLock, parsed: &ParsedD
         store_paths.remove(root_out);
     }
     if store_paths.len() > MAX_STORE_PATHS {
-        return Err(RunError::Eval(format!(
-            "devShell store_paths count exceeds limit of {MAX_STORE_PATHS}"
-        )));
+        return Err(RunError::Eval(format!("devShell store_paths count exceeds limit of {MAX_STORE_PATHS}")));
     }
     lock.store_paths = store_paths.into_iter().collect();
     Ok(())
@@ -833,8 +858,8 @@ fn capture_stdenv_setup_env(
     }
 
     let mut required_paths = BTreeSet::new();
-    required_paths.insert(stdenv);
-    required_paths.insert(builder_root);
+    required_paths.insert(stdenv.clone());
+    required_paths.insert(builder_root.clone());
     required_paths.extend(parsed.input_output_paths.iter().cloned());
 
     let probe = FlakeDevShellLock {
@@ -861,7 +886,7 @@ fn capture_stdenv_setup_env(
         verbose: false,
     };
     let report = ensure_devshell_store_paths_materialized(project_dir, &probe, &opts)?;
-    if !report.missing_unresolved.is_empty() {
+    if report.missing_unresolved.iter().any(|p| p == &stdenv || p == &builder_root) {
         return Ok(None);
     }
 
@@ -888,10 +913,7 @@ fn capture_stdenv_setup_env(
     for out_name in &parsed.output_names {
         env.insert(out_name.clone(), outputs_dir.join(out_name).to_string_lossy().into_owned());
     }
-    env.insert(
-        format!("{CAPTURE_VAR_PREFIX}CAPTURE_OUT"),
-        capture_path.to_string_lossy().into_owned(),
-    );
+    env.insert(format!("{CAPTURE_VAR_PREFIX}CAPTURE_OUT"), capture_path.to_string_lossy().into_owned());
     env.insert(format!("{CAPTURE_VAR_PREFIX}CAPTURE_LOG"), log_path.to_string_lossy().into_owned());
     let args = vec![OsString::from("-c"), OsString::from(STDENV_SETUP_CAPTURE_SCRIPT)];
 
@@ -920,10 +942,7 @@ fn capture_stdenv_setup_env(
     };
     if code != 0 {
         let log = fs::read(&log_path).unwrap_or_default();
-        return Err(RunError::Eval(format!(
-            "stdenv/setup capture exited with {code}: {}",
-            truncate_stderr(&log)
-        )));
+        return Err(RunError::Eval(format!("stdenv/setup capture exited with {code}: {}", truncate_stderr(&log))));
     }
 
     let bytes = fs::read(&capture_path)
@@ -976,9 +995,7 @@ fn parse_stdenv_setup_capture(
             continue;
         }
         if capture.env.len() >= MAX_ENV_VARS {
-            return Err(RunError::Eval(format!(
-                "stdenv/setup capture env var count exceeds limit of {MAX_ENV_VARS}"
-            )));
+            return Err(RunError::Eval(format!("stdenv/setup capture env var count exceeds limit of {MAX_ENV_VARS}")));
         }
         capture.env.insert(key.to_string(), val.to_string());
     }
@@ -990,9 +1007,7 @@ fn parse_stdenv_setup_capture(
 fn merge_stdenv_capture(lock: &mut FlakeDevShellLock, capture: StdenvSetupCapture) -> Result<(), RunError> {
     for (key, val) in capture.env {
         if !lock.sidecar.env.contains_key(&key) && lock.sidecar.env.len() >= MAX_ENV_VARS {
-            return Err(RunError::Eval(format!(
-                "devShell env var count exceeds limit of {MAX_ENV_VARS}"
-            )));
+            return Err(RunError::Eval(format!("devShell env var count exceeds limit of {MAX_ENV_VARS}")));
         }
         lock.sidecar.env.insert(key, val);
     }
@@ -1009,9 +1024,7 @@ fn merge_stdenv_capture(lock: &mut FlakeDevShellLock, capture: StdenvSetupCaptur
         scan_nix_store_paths(&entry.to_string_lossy(), &mut store_paths)?;
     }
     if store_paths.len() > MAX_STORE_PATHS {
-        return Err(RunError::Eval(format!(
-            "devShell store_paths count exceeds limit of {MAX_STORE_PATHS}"
-        )));
+        return Err(RunError::Eval(format!("devShell store_paths count exceeds limit of {MAX_STORE_PATHS}")));
     }
     lock.store_paths = store_paths.into_iter().collect();
     Ok(())
@@ -1030,11 +1043,7 @@ fn build_devshell_installable(name: Option<&str>, system: &str) -> Result<(Strin
         Some(spec) => {
             if let Some((loc, frag)) = spec.split_once('#') {
                 validate_target_arg(spec, "devShell flake reference")?;
-                let derived_name = frag
-                    .rsplit('.')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                let derived_name = frag.rsplit('.').next().filter(|s| !s.is_empty()).unwrap_or("default");
                 validate_devshell_name(derived_name).map_err(RunError::from)?;
                 let prefix = if loc.is_empty() { "." } else { loc };
                 let installable = if frag.is_empty() {
@@ -1052,18 +1061,13 @@ fn build_devshell_installable(name: Option<&str>, system: &str) -> Result<(Strin
     }
 }
 
-fn build_print_dev_env_args(
-    installable: &str,
-    grpc_store_url: Option<&str>,
-) -> Result<Vec<OsString>, RunError> {
+fn build_print_dev_env_args(installable: &str, grpc_store_url: Option<&str>) -> Result<Vec<OsString>, RunError> {
     let mut args = vec![OsString::from("print-dev-env"), OsString::from("--json")];
     if let Some(raw_url) = grpc_store_url {
         let trimmed = raw_url.trim();
         if !trimmed.is_empty() {
             if trimmed.starts_with('-') || trimmed.contains('\0') || trimmed.contains('\n') {
-                return Err(RunError::Eval(format!(
-                    "invalid iets builder/store URL '{trimmed}'"
-                )));
+                return Err(RunError::Eval(format!("invalid iets builder/store URL '{trimmed}'")));
             }
             args.push(OsString::from("--builder"));
             args.push(OsString::from(trimmed));
@@ -1112,17 +1116,13 @@ fn run_iets_command(
     cwd: &Path,
     subcommand_label: &str,
 ) -> Result<Output, RunError> {
-    let output = Command::new(iets_bin)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "failed to spawn '{}' ({subcommand_label}) in '{}': {err}",
-                iets_bin.display(),
-                cwd.display()
-            ))
-        })?;
+    let output = Command::new(iets_bin).args(args).current_dir(cwd).output().map_err(|err| {
+        RunError::Internal(format!(
+            "failed to spawn '{}' ({subcommand_label}) in '{}': {err}",
+            iets_bin.display(),
+            cwd.display()
+        ))
+    })?;
 
     if !output.status.success() {
         let stderr = truncate_stderr(&output.stderr);
@@ -1130,17 +1130,14 @@ fn run_iets_command(
             Some(code) => format!("exit {code}"),
             None => "terminated by signal".to_string(),
         };
-        return Err(RunError::Eval(format!(
-            "iets {subcommand_label} failed ({code_desc}): {stderr}"
-        )));
+        return Err(RunError::Eval(format!("iets {subcommand_label} failed ({code_desc}): {stderr}")));
     }
 
     Ok(output)
 }
 
 fn utf8_stdout(bytes: Vec<u8>, label: &str) -> Result<String, RunError> {
-    String::from_utf8(bytes)
-        .map_err(|err| RunError::Eval(format!("{label} emitted non-UTF-8 stdout: {err}")))
+    String::from_utf8(bytes).map_err(|err| RunError::Eval(format!("{label} emitted non-UTF-8 stdout: {err}")))
 }
 
 fn truncate_stderr(bytes: &[u8]) -> String {
@@ -1180,17 +1177,14 @@ fn validate_target_arg(target: &str, label: &str) -> Result<(), RunError> {
     Ok(())
 }
 
-fn read_optional_flake_lock(project_dir: &Path) -> Result<Option<Vec<u8>>, RunError> {
+pub(crate) fn read_optional_flake_lock(project_dir: &Path) -> Result<Option<Vec<u8>>, RunError> {
     let lock_path = project_dir.join("flake.lock");
     let meta = match fs::metadata(&lock_path) {
         Ok(m) if m.is_file() => m,
         Ok(_) => return Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(RunError::Internal(format!(
-                "failed to stat '{}': {err}",
-                lock_path.display()
-            )));
+            return Err(RunError::Internal(format!("failed to stat '{}': {err}", lock_path.display())));
         }
     };
     if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_FLAKE_LOCK_BYTES {
@@ -1199,40 +1193,30 @@ fn read_optional_flake_lock(project_dir: &Path) -> Result<Option<Vec<u8>>, RunEr
             lock_path.display()
         )));
     }
-    let bytes = fs::read(&lock_path).map_err(|err| {
-        RunError::Internal(format!("failed to read '{}': {err}", lock_path.display()))
-    })?;
+    let bytes = fs::read(&lock_path)
+        .map_err(|err| RunError::Internal(format!("failed to read '{}': {err}", lock_path.display())))?;
     Ok(Some(bytes))
 }
 
 // ── Instantiate output parsing ───────────────────────────────────────────────
 
 fn parse_instantiate_output(stdout: &[u8], target: &str) -> Result<Vec<PathBuf>, RunError> {
-    let text = std::str::from_utf8(stdout).map_err(|err| {
-        RunError::Eval(format!("iets instantiate output for '{target}' is not valid UTF-8: {err}"))
-    })?;
+    let text = std::str::from_utf8(stdout)
+        .map_err(|err| RunError::Eval(format!("iets instantiate output for '{target}' is not valid UTF-8: {err}")))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err(RunError::Eval(format!(
-            "iets instantiate produced no derivations for '{target}'"
-        )));
+        return Err(RunError::Eval(format!("iets instantiate produced no derivations for '{target}'")));
     }
 
     let mut drvs = Vec::new();
     let mut seen = BTreeSet::new();
 
     if trimmed.starts_with('{') {
-        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
-            RunError::Eval(format!("invalid JSON from iets plumbing resolve for '{target}': {err}"))
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|err| RunError::Eval(format!("invalid JSON from iets plumbing resolve for '{target}': {err}")))?;
+        let roots = value.get("roots").and_then(serde_json::Value::as_array).ok_or_else(|| {
+            RunError::Eval(format!("iets plumbing resolve JSON for '{target}' is missing array field 'roots'"))
         })?;
-        let roots = value
-            .get("roots")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                RunError::Eval(format!(
-                    "iets plumbing resolve JSON for '{target}' is missing array field 'roots'"
-                ))
-            })?;
         for root in roots {
             if let Some(drv_str) = root.get("drv").and_then(serde_json::Value::as_str)
                 && !drv_str.is_empty()
@@ -1254,9 +1238,7 @@ fn parse_instantiate_output(stdout: &[u8], target: &str) -> Result<Vec<PathBuf>,
     }
 
     if drvs.is_empty() {
-        return Err(RunError::Eval(format!(
-            "iets instantiate resolved zero derivation paths for '{target}'"
-        )));
+        return Err(RunError::Eval(format!("iets instantiate resolved zero derivation paths for '{target}'")));
     }
 
     Ok(drvs)
@@ -1344,9 +1326,7 @@ fn parse_print_dev_env_bash(
             }
         } else if !is_sandbox_transient_var(key) && val != NIX_HOMELESS_SHELTER {
             if !env.contains_key(key) && env.len() >= MAX_ENV_VARS {
-                return Err(RunError::Eval(format!(
-                    "devShell env var count exceeds limit of {MAX_ENV_VARS}"
-                )));
+                return Err(RunError::Eval(format!("devShell env var count exceeds limit of {MAX_ENV_VARS}")));
             }
             env.insert(key.to_string(), val);
         }
@@ -1481,9 +1461,7 @@ fn scan_nix_store_paths(text: &str, out: &mut BTreeSet<String>) -> Result<(), Ru
             break;
         }
         let hash_end = hash_start + NIX_STORE_HASH_LEN;
-        let valid_hash = bytes[hash_start..hash_end]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        let valid_hash = bytes[hash_start..hash_end].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
         if !valid_hash || bytes[hash_end] != b'-' {
             cursor = hash_start;
             continue;
@@ -1514,10 +1492,9 @@ fn scan_nix_store_paths(text: &str, out: &mut BTreeSet<String>) -> Result<(), Ru
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use std::os::unix::fs::PermissionsExt;
 
+    use super::*;
     use crate::process_env::lock_process_env;
 
     struct EnvVarGuard {
@@ -1582,10 +1559,7 @@ mod tests {
             Some(explicit_bin)
         );
         // 2. $HOME/.local/bin/iets wins over PATH when IETS_BIN unset
-        assert_eq!(
-            resolve_iets_bin_from(None, Some(home_dir.as_os_str()), Some(path_dir.as_os_str())),
-            Some(home_bin)
-        );
+        assert_eq!(resolve_iets_bin_from(None, Some(home_dir.as_os_str()), Some(path_dir.as_os_str())), Some(home_bin));
         // 3. PATH fallback when neither IETS_BIN nor $HOME/.local/bin/iets exist
         let empty_home = tmp.path().join("empty-home");
         fs::create_dir_all(&empty_home).unwrap();
@@ -1634,38 +1608,34 @@ mod tests {
         let stub = write_executable_stub(tmp.path(), "iets-stub", &stub_script);
         let _guard = EnvVarGuard::set(IETS_BIN_ENV, stub.as_os_str());
 
-        let lock = eval_devshell_via_iets(
-            &project_dir,
-            Some("ci"),
-            "x86_64-linux",
-            Some("unix:///tmp/nix-daemon.sock"),
-        )
-        .unwrap();
+        let lock =
+            eval_devshell_via_iets(&project_dir, Some("ci"), "x86_64-linux", Some("unix:///tmp/nix-daemon.sock"))
+                .unwrap();
 
-        let recorded_args: Vec<String> = fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(
-            recorded_args,
-            vec![
-                "print-dev-env",
-                "--json",
-                "--builder",
-                "unix:///tmp/nix-daemon.sock",
-                ".#devShells.x86_64-linux.ci",
-            ]
-        );
+        let recorded_args: Vec<String> =
+            fs::read_to_string(&args_log).unwrap().lines().map(ToString::to_string).collect();
+        assert_eq!(recorded_args, vec![
+            "print-dev-env",
+            "--json",
+            "--builder",
+            "unix:///tmp/nix-daemon.sock",
+            ".#devShells.x86_64-linux.ci",
+        ]);
 
         // The daemon-free resolve path was attempted first, with a dedicated --dump-drvs dir.
-        let resolve_args: Vec<String> = fs::read_to_string(&resolve_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        let resolve_args: Vec<String> =
+            fs::read_to_string(&resolve_log).unwrap().lines().map(ToString::to_string).collect();
         assert_eq!(resolve_args.len(), 7);
-        assert_eq!(&resolve_args[..4], &["plumbing", "resolve", "--prefixes", if host_nix_system().as_deref() == Some("x86_64-linux") { "dev-shell" } else { "none" }]);
+        assert_eq!(&resolve_args[..4], &[
+            "plumbing",
+            "resolve",
+            "--prefixes",
+            if host_nix_system().as_deref() == Some("x86_64-linux") {
+                "dev-shell"
+            } else {
+                "none"
+            }
+        ]);
         assert_eq!(resolve_args[4], "--dump-drvs");
         assert!(resolve_args[5].contains("mantle-iets-drvs-"));
 
@@ -1677,13 +1647,10 @@ mod tests {
         assert!(!lock.sidecar.env.contains_key("NIX_BUILD_TOP"));
         assert!(!lock.sidecar.env.contains_key("TMPDIR"));
         assert_eq!(lock.sidecar.hook.as_deref(), Some("export MY_HOOK=1"));
-        assert_eq!(
-            lock.store_paths,
-            vec![
-                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rustc-1.85",
-                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-cargo-1.85",
-            ]
-        );
+        assert_eq!(lock.store_paths, vec![
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rustc-1.85",
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-cargo-1.85",
+        ]);
     }
 
     #[test]
@@ -1719,13 +1686,10 @@ EOF
             Some("/nix/store/cccccccccccccccccccccccccccccccc-gcc-14/bin/gcc")
         );
         assert_eq!(lock.sidecar.hook.as_deref(), Some("echo welcome\nexport FOO=bar"));
-        assert_eq!(
-            lock.store_paths,
-            vec![
-                "/nix/store/cccccccccccccccccccccccccccccccc-gcc-14",
-                "/nix/store/dddddddddddddddddddddddddddddddd-pkg-config",
-            ]
-        );
+        assert_eq!(lock.store_paths, vec![
+            "/nix/store/cccccccccccccccccccccccccccccccc-gcc-14",
+            "/nix/store/dddddddddddddddddddddddddddddddd-pkg-config",
+        ]);
     }
 
     #[test]
@@ -1756,35 +1720,20 @@ esac
 
         let out = eval_expr_via_iets("40 + 2", true, false, tmp.path()).unwrap();
         assert_eq!(out.trim(), r#"{"answer":42}"#);
-        let recorded: Vec<String> = fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        let recorded: Vec<String> = fs::read_to_string(&args_log).unwrap().lines().map(ToString::to_string).collect();
         assert_eq!(recorded, vec!["eval", "--json", "--expr", "40 + 2"]);
 
-        let flake_out = eval_flake_attr_via_iets(".#packages.x86_64-linux.hello.name", false, true, tmp.path()).unwrap();
+        let flake_out =
+            eval_flake_attr_via_iets(".#packages.x86_64-linux.hello.name", false, true, tmp.path()).unwrap();
         assert_eq!(flake_out.trim(), r#"{"answer":42}"#);
-        let recorded_flake: Vec<String> = fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(
-            recorded_flake,
-            vec!["eval", "--raw", ".#packages.x86_64-linux.hello.name"]
-        );
+        let recorded_flake: Vec<String> =
+            fs::read_to_string(&args_log).unwrap().lines().map(ToString::to_string).collect();
+        assert_eq!(recorded_flake, vec!["eval", "--raw", ".#packages.x86_64-linux.hello.name"]);
 
         let drvs = instantiate_via_iets(".#default", tmp.path()).unwrap();
-        assert_eq!(
-            drvs,
-            vec![PathBuf::from("/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-demo.drv")]
-        );
-        let recorded_inst: Vec<String> = fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        assert_eq!(drvs, vec![PathBuf::from("/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-demo.drv")]);
+        let recorded_inst: Vec<String> =
+            fs::read_to_string(&args_log).unwrap().lines().map(ToString::to_string).collect();
         assert_eq!(recorded_inst, vec!["plumbing", "resolve", ".#default"]);
 
         // Reject mutually exclusive --json + --raw
@@ -1815,12 +1764,7 @@ esac
         .unwrap();
         let dump_dir = tmp.path().join("drvs");
         fs::create_dir_all(&dump_dir).unwrap();
-        let drvs = instantiate_with_dump_dir_via_iets(
-            nix_file.to_str().unwrap(),
-            &dump_dir,
-            tmp.path(),
-        )
-        .unwrap();
+        let drvs = instantiate_with_dump_dir_via_iets(nix_file.to_str().unwrap(), &dump_dir, tmp.path()).unwrap();
         assert_eq!(drvs.len(), 1);
         let drv_name = drvs[0].file_name().unwrap().to_str().unwrap();
         assert!(drv_name.ends_with("-mantle-iets-smoke.drv"));
@@ -1856,10 +1800,8 @@ esac
         builder: &str,
         env: &[(&str, &str)],
     ) -> String {
-        let outs: Vec<String> = outputs
-            .iter()
-            .map(|(n, p)| format!("({},{},\"\",\"\")", aterm_str(n), aterm_str(p)))
-            .collect();
+        let outs: Vec<String> =
+            outputs.iter().map(|(n, p)| format!("({},{},\"\",\"\")", aterm_str(n), aterm_str(p))).collect();
         let mut inputs: Vec<(&str, &[&str])> = input_drvs.to_vec();
         inputs.sort_by(|a, b| a.0.cmp(b.0));
         let ins: Vec<String> = inputs
@@ -1874,10 +1816,7 @@ esac
         let src_list: Vec<String> = srcs.iter().map(|s| aterm_str(s)).collect();
         let mut env: Vec<(&str, &str)> = env.to_vec();
         env.sort_by(|a, b| a.0.cmp(b.0));
-        let env_list: Vec<String> = env
-            .iter()
-            .map(|(k, v)| format!("({},{})", aterm_str(k), aterm_str(v)))
-            .collect();
+        let env_list: Vec<String> = env.iter().map(|(k, v)| format!("({},{})", aterm_str(k), aterm_str(v))).collect();
         format!(
             "Derive([{}],[{}],[{}],\"x86_64-linux\",{},[\"-e\"],[{}])",
             outs.join(","),
@@ -1961,18 +1900,12 @@ esac
     fn assert_fixture_lock(lock: &FlakeDevShellLock, fx: &DevShellFixture) {
         let env_keys: Vec<&str> = lock.sidecar.env.keys().map(String::as_str).collect();
         assert_eq!(env_keys, vec!["CARGO_TERM_COLOR", "RUST_SRC_PATH"]);
-        assert_eq!(
-            lock.sidecar.env.get("RUST_SRC_PATH").cloned(),
-            Some(format!("{}/lib/rustlib/src", fx.rustc_out))
-        );
+        assert_eq!(lock.sidecar.env.get("RUST_SRC_PATH").cloned(), Some(format!("{}/lib/rustlib/src", fx.rustc_out)));
         assert_eq!(lock.sidecar.hook.as_deref(), Some("echo hello\nexport FOO=\"bar\""));
-        assert_eq!(
-            lock.sidecar.path_entries,
-            vec![
-                PathBuf::from(format!("{}/bin", fx.rustc_out)),
-                PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
-            ]
-        );
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{}/bin", fx.rustc_out)),
+            PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
+        ]);
         let mut expected_paths = vec![
             fx.builder_src.clone(),
             fx.stdenv_out.clone(),
@@ -1991,8 +1924,8 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let fx = write_devshell_fixture(tmp.path());
         let flk = br#"{"nodes":{},"root":"root","version":7}"#;
-        let lock = devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk))
-            .unwrap();
+        let lock =
+            devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk)).unwrap();
         assert_eq!(lock.schema, FLAKE_DEVSHELL_LOCK_SCHEMA);
         assert_eq!(lock.name, "default");
         assert_eq!(lock.system, "x86_64-linux");
@@ -2000,8 +1933,8 @@ esac
         assert_fixture_lock(&lock, &fx);
 
         // Deterministic: identical closure ⇒ identical lock.
-        let again = devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk))
-            .unwrap();
+        let again =
+            devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", Some(flk)).unwrap();
         assert_eq!(lock, again);
     }
 
@@ -2082,9 +2015,17 @@ esac
         let args = build_resolve_devshell_args(&plan(None, "x86_64-linux"), Path::new("/tmp/d"));
         assert_eq!(
             args,
-            ["plumbing", "resolve", "--prefixes", "dev-shell", "--dump-drvs", "/tmp/d", "."]
-                .map(OsString::from)
-                .to_vec()
+            [
+                "plumbing",
+                "resolve",
+                "--prefixes",
+                "dev-shell",
+                "--dump-drvs",
+                "/tmp/d",
+                "."
+            ]
+            .map(OsString::from)
+            .to_vec()
         );
     }
 
@@ -2123,17 +2064,20 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         let _guard = EnvVarGuard::set(IETS_BIN_ENV, stub.as_os_str());
 
         let lock = eval_devshell_via_iets(&project_dir, None, "x86_64-linux", Some("ssh-ng://builder")).unwrap();
-        let recorded: Vec<String> = fs::read_to_string(&args_log)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        let recorded: Vec<String> = fs::read_to_string(&args_log).unwrap().lines().map(ToString::to_string).collect();
         // Exactly one iets invocation: the daemon-free resolve (no print-dev-env fallback).
         assert_eq!(recorded.len(), 7, "{recorded:?}");
         assert_eq!(recorded[0], "plumbing");
         assert_eq!(recorded[1], "resolve");
         assert_eq!(recorded[4], "--dump-drvs");
-        assert_eq!(recorded[6], if recorded[3] == "dev-shell" { "." } else { ".#devShells.x86_64-linux.default" });
+        assert_eq!(
+            recorded[6],
+            if recorded[3] == "dev-shell" {
+                "."
+            } else {
+                ".#devShells.x86_64-linux.default"
+            }
+        );
 
         assert_eq!(lock.name, "default");
         assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flk)));
@@ -2173,10 +2117,10 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         let keys: Vec<&str> = capture.env.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["CC", "MULTI", "PKG_CONFIG_PATH"]);
         assert_eq!(capture.env.get("MULTI").map(String::as_str), Some("line1\nline2"));
-        assert_eq!(
-            capture.path_entries,
-            vec![PathBuf::from(format!("{pc}/bin")), PathBuf::from(format!("{coreutils}/bin"))]
-        );
+        assert_eq!(capture.path_entries, vec![
+            PathBuf::from(format!("{pc}/bin")),
+            PathBuf::from(format!("{coreutils}/bin"))
+        ]);
 
         let tmp = tempfile::tempdir().unwrap();
         let fx = write_devshell_fixture(tmp.path());
@@ -2186,15 +2130,12 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("gcc"));
         assert_eq!(lock.sidecar.env.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
         assert_eq!(lock.sidecar.hook.as_deref(), Some("echo hello\nexport FOO=\"bar\""));
-        assert_eq!(
-            lock.sidecar.path_entries,
-            vec![
-                PathBuf::from(format!("{}/bin", fx.rustc_out)),
-                PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
-                PathBuf::from(format!("{pc}/bin")),
-                PathBuf::from(format!("{coreutils}/bin")),
-            ]
-        );
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{}/bin", fx.rustc_out)),
+            PathBuf::from(format!("{}/bin", fx.curl_dev_out)),
+            PathBuf::from(format!("{pc}/bin")),
+            PathBuf::from(format!("{coreutils}/bin")),
+        ]);
         assert!(lock.store_paths.contains(&coreutils));
         assert!(lock.store_paths.contains(&pc));
         assert!(lock.store_paths.contains(&fx.stdenv_out));
@@ -2223,7 +2164,15 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         assert_eq!(lock.sidecar.env.get("CARGO_TARGET_DIR").map(String::as_str), Some("target"));
         assert!(lock.sidecar.env.get("VERMILION_Z3").is_some_and(|v| v.ends_with("/bin/z3")));
         assert!(lock.sidecar.hook.as_deref().is_some_and(|h| h.contains("rustup")));
-        for internal in ["out", "builder", "stdenv", "nativeBuildInputs", "HOME", "NIX_BUILD_TOP", "TMPDIR"] {
+        for internal in [
+            "out",
+            "builder",
+            "stdenv",
+            "nativeBuildInputs",
+            "HOME",
+            "NIX_BUILD_TOP",
+            "TMPDIR",
+        ] {
             assert!(!lock.sidecar.env.contains_key(internal), "{internal} leaked");
         }
         let path_strs: Vec<String> =
@@ -2266,10 +2215,7 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
             let Some(name) = p.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
-            if stdenv_path.is_none()
-                && name.ends_with("-stdenv-linux")
-                && p.join("setup").is_file()
-            {
+            if stdenv_path.is_none() && name.ends_with("-stdenv-linux") && p.join("setup").is_file() {
                 stdenv_path = Some(p.to_string_lossy().into_owned());
             } else if bash_path.is_none()
                 && name.contains("-bash-")
@@ -2311,11 +2257,38 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
             .expect("stdenv/setup capture should succeed")
             .expect("stdenv and bash exist on disk");
         assert_eq!(capture.env.get("CUSTOM_MANTLE_VAR").map(String::as_str), Some("preserved"));
-        let path_strs: Vec<String> =
-            capture.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let path_strs: Vec<String> = capture.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         assert!(
             path_strs.iter().any(|p| p.contains("-coreutils-")),
             "expected coreutils in captured stdenv/setup PATH: {path_strs:?}"
         );
+    }
+
+    #[test]
+    fn devshell_lock_from_drv_dump_with_capture_keeps_drv_exact_lock_on_unresolved_realise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_devshell_fixture(tmp.path());
+        let flk = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        let offline_realise = RealiseOptions {
+            store_prefix: "/nix/store".to_string(),
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            gc_root_dir: None,
+            user_store_dir: Some(tmp.path().join("empty-user-store")),
+            offline: true,
+            verbose: false,
+        };
+        let lock = devshell_lock_from_drv_dump_with_capture(
+            tmp.path(),
+            tmp.path(),
+            &fx.root_drv,
+            "default",
+            "x86_64-linux",
+            Some(flk),
+            Some(&offline_realise),
+        )
+        .expect("unresolved offline realise should still preserve drv-exact lock");
+        assert_fixture_lock(&lock, &fx);
+        assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flk)));
     }
 }
