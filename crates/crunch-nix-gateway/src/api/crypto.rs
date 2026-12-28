@@ -4,73 +4,39 @@ use ed25519_dalek::Signature;
 use ed25519_dalek::Signer as _;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::VerifyingKey;
-use serde::Deserialize;
-use serde::Serialize;
+use mantle_build_contract::async_api::COMPLETION_DOMAIN;
+use mantle_build_contract::async_api::completion_identity;
 
 use super::Authority;
 use super::CURSOR_TTL_SECS;
+use super::Completion;
 use super::Error;
-use super::Phase;
 use super::core;
 
-const COMPLETION_DOMAIN: &[u8] = b"mantle-gateway-completion-v1\0";
 const CURSOR_BYTES: usize = 82;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Completion {
-    pub version: u32,
-    pub event_id: [u8; 32],
-    pub attempt_id: String,
-    pub request_digest: [u8; 32],
-    pub terminal: Phase,
-    pub result_evidence: Option<[u8; 32]>,
-    pub policy_version: [u8; 32],
-    pub sequence: u64,
-    pub producer: [u8; 32],
-    pub signature: Vec<u8>,
-}
-
-impl Completion {
-    pub(super) fn create(record: &super::Record, sequence: u64, signer: &SigningKey) -> Result<Self, Error> {
-        let mut result = Self {
-            version: super::API_VERSION,
-            event_id: [0; 32],
-            attempt_id: record.id.clone(),
-            request_digest: record.digest,
-            terminal: record.observation.phase,
-            result_evidence: record.observation.result_evidence,
-            policy_version: record.policy,
-            sequence,
-            producer: signer.verifying_key().to_bytes(),
-            signature: Vec::new(),
-        };
-        result.event_id = result.identity()?;
-        let mut message = COMPLETION_DOMAIN.to_vec();
-        message.extend_from_slice(&result.event_id);
-        result.signature = signer.sign(&message).to_bytes().to_vec();
-        Ok(result)
-    }
-
-    fn identity(&self) -> Result<[u8; 32], Error> {
-        // Fixed field order and domain separation are part of wire version 1.
-        // Signature and event_id are excluded from the signed identity.
-        let bytes = serde_json::to_vec(&(
-            self.version,
-            &self.attempt_id,
-            self.request_digest,
-            self.terminal,
-            self.result_evidence,
-            self.policy_version,
-            self.sequence,
-            self.producer,
-        ))
-        .map_err(|_| Error::Integrity)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(COMPLETION_DOMAIN);
-        hasher.update(&bytes);
-        Ok(*hasher.finalize().as_bytes())
-    }
+pub(super) fn create_completion(
+    record: &super::Record,
+    sequence: u64,
+    signer: &SigningKey,
+) -> Result<Completion, Error> {
+    let mut result = Completion {
+        version: super::API_VERSION,
+        event_id: [0; 32],
+        attempt_id: record.id.clone(),
+        request_digest: record.digest,
+        terminal: record.observation.phase,
+        result_evidence: record.observation.result_evidence,
+        policy_version: record.policy,
+        sequence,
+        producer: signer.verifying_key().to_bytes(),
+        signature: Vec::new(),
+    };
+    result.event_id = completion_identity(&result).map_err(|_| Error::Integrity)?;
+    let mut message = COMPLETION_DOMAIN.to_vec();
+    message.extend_from_slice(&result.event_id);
+    result.signature = signer.sign(&message).to_bytes().to_vec();
+    Ok(result)
 }
 
 /// A trusted producer key MUST come from operator configuration, not the event.
@@ -81,7 +47,7 @@ pub fn verify_completion(event: &Completion, trusted: &VerifyingKey) -> Result<(
         || event.sequence == 0
         || !super::identity(&event.attempt_id)
         || event.producer != trusted.to_bytes()
-        || event.event_id != event.identity()?
+        || event.event_id != completion_identity(event).map_err(|_| Error::Integrity)?
     {
         return Err(Error::Integrity);
     }

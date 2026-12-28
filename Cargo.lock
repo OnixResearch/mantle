@@ -2297,6 +2297,7 @@ dependencies = [
  "fs2",
  "getrandom 0.3.4",
  "libc",
+ "mantle-build-contract",
  "nix-compat",
  "parking_lot",
  "replay-ledger-core",

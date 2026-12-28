@@ -13,20 +13,28 @@ use crunch_nix_gateway_core::Authority;
 use crunch_nix_gateway_core::{self as core};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::VerifyingKey;
-use serde::Deserialize;
-use serde::Serialize;
+pub use mantle_build_contract::async_api::API_VERSION;
+pub use mantle_build_contract::async_api::Completion;
+pub use mantle_build_contract::async_api::Event;
+pub use mantle_build_contract::async_api::LogWindow;
+pub use mantle_build_contract::async_api::Observation;
+pub use mantle_build_contract::async_api::Page;
+pub use mantle_build_contract::async_api::Phase;
+pub use mantle_build_contract::async_api::Response;
+pub use mantle_build_contract::async_api::Status;
+pub use mantle_build_contract::async_api::Usage;
+pub use mantle_build_contract::async_api::UsageAccounting;
+pub use mantle_build_contract::async_api::UsageReasonCounts;
 
 #[path = "api/crypto.rs"]
 mod crypto;
 #[path = "api/journal.rs"]
 mod journal;
 
-pub use crypto::Completion;
 pub use crypto::verify_completion;
 use journal::Journal;
 use journal::Record;
 
-pub const API_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_ATTEMPTS: usize = 1024;
 pub const MAX_EVENTS_PER_ATTEMPT: usize = 64;
@@ -94,105 +102,6 @@ impl From<core::Reject> for Error {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Phase {
-    Queued,
-    Running,
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl Phase {
-    pub const fn terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
-    }
-}
-
-/// Only public, content-addressed evidence references cross this boundary.
-/// A completion signature does not establish action-result usability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Observation {
-    pub phase: Phase,
-    pub fence: u64,
-    pub result_evidence: Option<[u8; 32]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Event {
-    pub sequence: u64,
-    pub phase: Phase,
-    pub completion: Option<Completion>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Status {
-    pub attempt_id: String,
-    pub request_digest: [u8; 32],
-    pub observation: Observation,
-    pub cancel_requested: bool,
-    pub sequence: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Page<T> {
-    pub values: Vec<T>,
-    pub next_cursor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LogWindow {
-    pub bytes: Vec<u8>,
-    pub next_cursor: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Usage {
-    pub admitted: u64,
-    pub active: u64,
-    pub completed: u64,
-    pub cpu_millis: u64,
-    pub output_bytes: u64,
-    pub accounting: Option<UsageAccounting>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UsageAccounting {
-    pub schedule_version: u32,
-    pub cpu_ms_per_unit: u64,
-    pub memory_byte_ms_per_unit: u64,
-    pub executor_output_bytes_per_unit: u64,
-    pub project_limit_units: u64,
-    pub account_limit_units: u64,
-    pub project_reason_counts: UsageReasonCounts,
-    pub account_reason_counts: UsageReasonCounts,
-    pub unit: String,
-    pub window_id: String,
-    pub window_start_s: u64,
-    pub window_end_s: u64,
-    pub project_reserved_units: u64,
-    pub project_charged_units: u64,
-    pub account_reserved_units: u64,
-    pub account_charged_units: u64,
-    pub memory_measurement: String,
-    pub output_measurement: String,
-}
-
-/// Fixed public reason codes; counts cover the accounting window, not the
-/// caller's bounded attempt sample. Pending reasons retain their reservation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct UsageReasonCounts {
-    pub reserved: u64,
-    pub settled: u64,
-    pub cancelled_without_final_usage: u64,
-    pub worker_lost: u64,
-    pub partial_observation: u64,
-    pub untrusted_observation: u64,
-    pub usage_exceeds_reservation: u64,
-}
-
 #[derive(Clone, Copy)]
 pub enum Request<'a> {
     Submit {
@@ -222,17 +131,6 @@ pub enum Request<'a> {
     Usage {
         items: u32,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum Response {
-    Submitted { attempt_id: String, recovered: bool },
-    Status(Status),
-    Logs(LogWindow),
-    Events(Page<Event>),
-    CancelRequested { attempt_id: String, terminal: bool },
-    Result(Option<Completion>),
-    Usage(Usage),
 }
 
 /// A verified invocation retained for the entire admitted operation. Implementors

@@ -22,7 +22,6 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::Authority;
-use super::Completion;
 use super::Error;
 use super::Event;
 use super::MAX_ATTEMPTS;
@@ -102,7 +101,7 @@ impl Record {
         self.admitted = true;
         let sequence = self.events.len() as u64 + 1;
         let completion = if self.observation.phase.terminal() {
-            Some(Completion::create(self, sequence, signer)?)
+            Some(crypto::create_completion(self, sequence, signer)?)
         } else {
             None
         };
@@ -110,6 +109,7 @@ impl Record {
             sequence,
             phase: self.observation.phase,
             completion,
+            observation: Some(self.observation.clone()),
         });
         Ok(())
     }
@@ -159,6 +159,13 @@ impl State {
                 if event.sequence != index as u64 + 1
                     || event.phase.terminal() != event.completion.is_some()
                     || (event.phase.terminal() && index + 1 != record.events.len())
+                {
+                    return Err(Error::Integrity);
+                }
+                if let Some(observation) = &event.observation
+                    && (observation.phase != event.phase
+                        || observation.fence == 0
+                        || (!observation.phase.terminal() && observation.result_evidence.is_some()))
                 {
                     return Err(Error::Integrity);
                 }

@@ -14,6 +14,7 @@ crunch-remote-core = { path = "../crunch-remote-core" }
 crunch-build = { path = "../crunch-build" }
 crunch-glue = { path = "../crunch-glue" }
 crunch-store = { path = "../crunch-store" }
+mantle-build-contract = { path = "../mantle-build-contract" }
 nix-compat = { path = "../../vendor/nix-compat" }
 snix-store = { path = "../../vendor/snix-store" }
 fs2 = "0.4"

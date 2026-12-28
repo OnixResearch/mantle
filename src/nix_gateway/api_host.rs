@@ -23,8 +23,8 @@ use mantle_application_contract::gateway_operations::GatewayOperationPort;
 use mantle_application_contract::gateway_operations::GatewayOperationResult;
 use mantle_application_contract::gateway_operations::classify_gateway_operation;
 use mantle_application_contract::gateway_operations::plan_gateway_operation;
+pub(crate) use mantle_build_contract::async_api::Request as WireRequest;
 use serde::Deserialize;
-use serde::Serialize;
 
 use super::authority::GatewayAuthorityConfig;
 use super::authority::GatewaySession;
@@ -1673,73 +1673,40 @@ impl GatewayAction {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) enum WireRequest {
-    Submit {
-        drv_path: String,
-        idempotency_key: String,
-    },
-    Status {
-        attempt_id: String,
-    },
-    Logs {
-        attempt_id: String,
-        cursor: Option<String>,
-        bytes: u32,
-    },
-    Events {
-        attempt_id: String,
-        cursor: Option<String>,
-        items: u32,
-    },
-    Cancel {
-        attempt_id: String,
-        fence: u64,
-    },
-    Result {
-        attempt_id: String,
-    },
-    Usage {
-        items: u32,
-    },
-}
-impl WireRequest {
-    fn borrowed(&self) -> Request<'_> {
-        match self {
-            Self::Submit {
-                drv_path,
-                idempotency_key,
-            } => Request::Submit {
-                drv_path,
-                idempotency_key,
-            },
-            Self::Status { attempt_id } => Request::Status { attempt_id },
-            Self::Logs {
-                attempt_id,
-                cursor,
-                bytes,
-            } => Request::Logs {
-                attempt_id,
-                cursor: cursor.as_deref(),
-                bytes: *bytes,
-            },
-            Self::Events {
-                attempt_id,
-                cursor,
-                items,
-            } => Request::Events {
-                attempt_id,
-                cursor: cursor.as_deref(),
-                items: *items,
-            },
-            Self::Cancel { attempt_id, fence } => Request::Cancel {
-                attempt_id,
-                fence: *fence,
-            },
-            Self::Result { attempt_id } => Request::Result { attempt_id },
-            Self::Usage { items } => Request::Usage { items: *items },
-        }
+fn borrow_wire_request(request: &WireRequest) -> Request<'_> {
+    match request {
+        WireRequest::Submit {
+            drv_path,
+            idempotency_key,
+        } => Request::Submit {
+            drv_path,
+            idempotency_key,
+        },
+        WireRequest::Status { attempt_id } => Request::Status { attempt_id },
+        WireRequest::Logs {
+            attempt_id,
+            cursor,
+            bytes,
+        } => Request::Logs {
+            attempt_id,
+            cursor: cursor.as_deref(),
+            bytes: *bytes,
+        },
+        WireRequest::Events {
+            attempt_id,
+            cursor,
+            items,
+        } => Request::Events {
+            attempt_id,
+            cursor: cursor.as_deref(),
+            items: *items,
+        },
+        WireRequest::Cancel { attempt_id, fence } => Request::Cancel {
+            attempt_id,
+            fence: *fence,
+        },
+        WireRequest::Result { attempt_id } => Request::Result { attempt_id },
+        WireRequest::Usage { items } => Request::Usage { items: *items },
     }
 }
 
@@ -1808,8 +1775,11 @@ fn private_bytes(path: &Path, maximum: usize) -> Result<zeroize::Zeroizing<Vec<u
 }
 
 fn verify_envelope(host: &GatewayHost, envelope: &mut Envelope) -> Result<Arc<GatewaySession>, Error> {
-    let (operation, target, digest) =
-        request_binding(envelope.request.borrowed(), &envelope.authority.project, host.0.endpoint_binding.generation)?;
+    let (operation, target, digest) = request_binding(
+        borrow_wire_request(&envelope.request),
+        &envelope.authority.project,
+        host.0.endpoint_binding.generation,
+    )?;
     if operation != envelope.authority.operation
         || target != envelope.authority.target
         || digest != envelope.authority.request_digest
@@ -2059,7 +2029,7 @@ fn execute_binding(request: &Path, project: &str, endpoint_generation: u64) -> R
     let bytes = private_bytes(request, api::MAX_REQUEST_BYTES)?;
     let bytes_read = bytes.len();
     let request: WireRequest = serde_json::from_slice(&bytes).map_err(host_error)?;
-    let (operation, target, digest) = request_binding(request.borrowed(), project, endpoint_generation)?;
+    let (operation, target, digest) = request_binding(borrow_wire_request(&request), project, endpoint_generation)?;
     let output = serde_json::to_string(&serde_json::json!({
         "operation": operation,
         "target": target,
@@ -2091,7 +2061,7 @@ fn handle_private_api_stream(
             return Err(Error::Rejected(Reject::Version));
         }
         let session = verify_envelope(host, &mut envelope)?;
-        runtime.block_on(api.handle(envelope.version, &session, now()?, envelope.request.borrowed()))
+        runtime.block_on(api.handle(envelope.version, &session, now()?, borrow_wire_request(&envelope.request)))
     })();
     let response = match outcome {
         Ok(response) => serde_json::json!({"version": 1, "response": response}),
@@ -2235,7 +2205,7 @@ fn run_nix_once_request(
             1,
             context.session,
             now().map_err(|_| Reject::Authority)?,
-            context.envelope.request.borrowed(),
+            borrow_wire_request(&context.envelope.request),
         ))
         .map_err(|_| Reject::Authority)?;
     let api::Response::Submitted { attempt_id, .. } = response else {
