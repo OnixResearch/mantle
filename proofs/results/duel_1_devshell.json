@@ -4,13 +4,13 @@
   "title": "DevShell Activation Duel: Offline Nix CLI vs Mantle Zero-Nix CLI (+ L2 HotEvalDaemon RPC)",
   "passed": true,
   "nix_metric_label": "Nix offline flake devShell eval CLI (warm p50)",
-  "nix_value": 57.176,
+  "nix_value": 43.152,
   "mantle_metric_label": "Mantle zero-Nix CLI mantle_shell.nu (warm p50, 0 nix calls)",
-  "mantle_value": 23.783,
+  "mantle_value": 21.809,
   "unit": "ms",
   "higher_is_better": false,
-  "improvement_factor": 2.4,
-  "summary": "Like-for-like CLI devShell activation: Mantle zero-Nix CLI `mantle_shell.nu` warm p50 23.783 ms (internal=10.977 ms, 0 nix invocations) vs offline `nix eval` CLI warm p50 57.176 ms (2.4x faster CLI-to-CLI; cold Nickel 18.128 ms vs cold Nix 54.467 ms). Persistent in-memory L2 HotEvalDaemon 1-RTT AF_UNIX RPC (asymmetric daemon vs CLI): 0.0347 ms (34.655 us, 100 receipts, 1649.9x vs CLI spawn).",
+  "improvement_factor": 1.98,
+  "summary": "Like-for-like CLI devShell activation: Mantle zero-Nix CLI `mantle_shell.nu` warm p50 21.809 ms (internal=10.224 ms, 0 nix invocations) vs offline `nix eval` CLI warm p50 43.152 ms (1.98x faster CLI-to-CLI; cold Nickel 8.711 ms vs cold Nix 47.848 ms). Persistent in-memory L2 HotEvalDaemon 1-RTT AF_UNIX RPC (asymmetric daemon vs CLI): 0.0345 ms (34.465 us, 100 receipts, 1252.1x vs CLI spawn).",
   "reproduce_cmd": "nu proofs/duel_1_devshell.nu --release",
   "details": {
     "profile": "release",
@@ -18,70 +18,70 @@
       "ok": true,
       "nix_bin": "/run/current-system/sw/bin/nix",
       "nix_version": "nix (Nix) 2.36.0",
-      "cold_flake_ms": 54.467,
-      "warm_flake_p50_ms": 57.176,
-      "warm_flake_mean_ms": 68.052,
+      "cold_flake_ms": 47.848,
+      "warm_flake_p50_ms": 43.152,
+      "warm_flake_mean_ms": 49.357,
       "warm_flake_samples_ms": [
-        49.46,
-        57.176,
-        121.917,
-        57.603,
-        54.102
+        85.011,
+        44.19,
+        43.152,
+        37.753,
+        36.681
       ],
-      "file_eval_p50_ms": 44.059,
+      "file_eval_p50_ms": 31.673,
       "file_eval_samples_ms": [
-        55.195,
-        42.035,
-        41.902,
-        44.059,
-        62.714
+        46.162,
+        30.155,
+        31.673,
+        34.324,
+        28.173
       ]
     },
     "mantle_cli_shell": {
       "ok": true,
       "nix_invocations": 0,
       "config_source": "nickel_export",
-      "wall_p50_ms": 23.783,
+      "wall_p50_ms": 21.809,
       "wall_samples_ms": [
-        24.463,
-        25.324,
-        23.783,
-        22.217,
-        23.01
+        23.772,
+        21.962,
+        21.263,
+        21.657,
+        21.809
       ],
-      "internal_p50_ms": 10.977,
+      "internal_p50_ms": 10.224,
       "internal_samples_ms": [
-        11.196,
-        11.133,
-        10.622,
-        10.225,
-        10.977
+        10.981,
+        10.224,
+        10.305,
+        9.685,
+        9.651
       ],
-      "speedup_vs_nix_flake": 2.4
+      "speedup_vs_nix_flake": 1.98
     },
     "mantle_l2_hot_daemon": {
       "cache_hits": 100,
       "cache_misses": 1,
-      "cold_eval_ms": 18.128,
-      "cold_eval_us": 18128.214,
+      "cold_eval_ms": 8.711,
+      "cold_eval_us": 8710.888,
       "nickel_evals": 1,
       "output_blake3": "3b8edef71ab1aad390eb17db96030a416103e16d1a313e0316fe8455f6d9d464",
       "schema": "mantle.hot-eval-receipt.v1",
-      "speedup_cold_vs_warm_p50": 523.1,
+      "speedup_cold_vs_warm_p50": 252.7,
       "tracked_inputs": 3,
       "verified_receipts": 101,
       "warm_iterations": 100,
-      "warm_max_us": 75.422,
+      "warm_max_us": 63.449,
       "warm_mean_ms": 0.036,
-      "warm_mean_us": 35.966,
-      "warm_min_us": 34.054,
-      "warm_p50_ms": 0.035,
-      "warm_p50_us": 34.655,
-      "warm_p95_ms": 0.039,
-      "warm_p95_us": 38.843,
-      "warm_p99_ms": 0.066,
-      "warm_p99_us": 65.844,
-      "speedup_vs_nix_cli_asymmetric": 1649.9
+      "warm_mean_us": 35.636,
+      "warm_min_us": 33.403,
+      "warm_p50_ms": 0.034,
+      "warm_p50_us": 34.465,
+      "warm_p95_ms": 0.042,
+      "warm_p95_us": 42.179,
+      "warm_p99_ms": 0.057,
+      "warm_p99_us": 57.467,
+      "speedup_vs_nix_cli_asymmetric": 1252.1
     }
   }
 }

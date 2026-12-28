@@ -10,7 +10,7 @@
   "unit": "verified_crash_waves",
   "higher_is_better": true,
   "improvement_factor": 1256.0,
-  "summary": "Mantle verified 1256 deterministic crash-injection DST seeds and concurrent SIGKILL/truncation chaos waves (1000 DST seeds + 240 multi-task chaos waves + 16 live OS SIGKILL child kills) with 0 torn reads, 0 corrupt visible entries, 0 leaked locks, 0 unrecovered reopens, 192 corrupt blobs rejected fail-closed, and 0.28ms mean cold reopen latency without any repair daemon.",
+  "summary": "Mantle verified 1256 deterministic crash-injection DST seeds and concurrent SIGKILL/truncation chaos waves (1000 DST seeds + 240 multi-task chaos waves + 16 live OS SIGKILL child kills) with 0 torn reads, 0 corrupt visible entries, 0 leaked locks, 0 unrecovered reopens, 192 corrupt blobs rejected fail-closed, and 0.294ms mean cold reopen latency without any repair daemon.",
   "reproduce_cmd": "nu proofs/duel_5_chaos_dst.nu --release",
   "details": {
     "profile": "release",
@@ -20,7 +20,7 @@
       "atomic_rejections_verified": 348,
       "corrupt_blobs_detected": 148,
       "concurrent_reads_verified": 288,
-      "elapsed_ms": 1144.003
+      "elapsed_ms": 80929.176
     },
     "sigkill_chaos": {
       "total_waves": 256,
@@ -31,16 +31,16 @@
       "leaked_locks": 0,
       "unrecovered_reopens": 0,
       "corrupt_blobs_rejected": 44,
-      "concurrent_reads_verified": 8705,
+      "concurrent_reads_verified": 8448,
       "orphan_temp_files_injected": 716,
       "staging_truncations_injected": 632,
       "aborted_writer_tasks": 34,
       "reopens_verified": 280,
-      "mean_reopen_latency_ms": 0.28,
-      "p95_reopen_latency_ms": 0.383,
-      "max_reopen_latency_ms": 0.536,
-      "harness_elapsed_ms": 634.891,
-      "wall_elapsed_ms": 975.389,
+      "mean_reopen_latency_ms": 0.294,
+      "p95_reopen_latency_ms": 0.397,
+      "max_reopen_latency_ms": 1.326,
+      "harness_elapsed_ms": 602.017,
+      "wall_elapsed_ms": 7863.335,
       "scenario_counts": {
         "abrupt_writer_task_abort": 34,
         "bit_rot_and_truncation_rejection": 44,
@@ -54,8 +54,8 @@
       "total_verified_waves": 1256,
       "total_reopens_verified": 744,
       "total_corrupt_blobs_rejected": 192,
-      "total_concurrent_reads_verified": 8993,
-      "total_wall_ms": 2122.477
+      "total_concurrent_reads_verified": 8736,
+      "total_wall_ms": 88804.947
     }
   }
 }
