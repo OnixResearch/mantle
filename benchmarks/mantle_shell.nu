@@ -589,11 +589,14 @@ def resolve-devshell [
     }
 
     # Step 6: Assemble deterministic zero-Nix environment.
+    # Resolve symlinks on each discovered tool so we prepend only the specific pinned
+    # /nix/store/.../bin (or /mantle/store/.../bin) directory rather than dragging an entire
+    # aggregate /etc/profiles/per-user/*/bin directory ahead of user-local tools (e.g. cargo-octet).
     mut prepend_bin_dirs = []
     for tool_name in ["clang", "mold", "pkg-config", "ar", "rustc", "cargo", "nu", "nickel"] {
         let info = ($req_resolved | get -o $tool_name | default { found: false, path: "" })
         if $info.found {
-            let d = ($info.path | path dirname)
+            let d = ($info.path | path expand | path dirname)
             if not ($d in $prepend_bin_dirs) {
                 $prepend_bin_dirs = ($prepend_bin_dirs | append $d)
             }
@@ -601,7 +604,7 @@ def resolve-devshell [
     }
     for entry in ($opt_resolved | transpose name info) {
         if $entry.info.found {
-            let d = ($entry.info.path | path dirname)
+            let d = ($entry.info.path | path expand | path dirname)
             if not ($d in $prepend_bin_dirs) {
                 $prepend_bin_dirs = ($prepend_bin_dirs | append $d)
             }
@@ -609,14 +612,7 @@ def resolve-devshell [
     }
 
     let current_path_list = ($env.PATH? | default [])
-    # Preserve user-local override directories (~/.local/bin, ~/.cargo/bin) ahead of system profile
-    # directories so newer user-installed tools (e.g. mantle, cargo-octet) are never shadowed by
-    # stale /etc/profiles/per-user/* entries.
-    let user_local_dirs = (
-        $current_path_list
-        | where {|d| ($d | str ends-with "/.local/bin") or ($d | str ends-with "/.cargo/bin") }
-    )
-    let merged_path = ($user_local_dirs | append $prepend_bin_dirs | append $current_path_list | uniq)
+    let merged_path = ($prepend_bin_dirs | append $current_path_list | uniq)
 
     mut pc_dirs = []
     if $spec.env_policy.OPENSSL_PKG_CONFIG_AUTO {

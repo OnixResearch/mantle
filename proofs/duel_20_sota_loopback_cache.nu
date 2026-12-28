@@ -203,7 +203,7 @@ def main [
             + $"Nix HTTP/1.1 NAR transfers ($nix_http_wire_bytes) B in ($duel.nix_http_baseline.http_wall_ms) ms "
             + $"\(($duel.nix_http_baseline.http_throughput_mb_s) MB/s; real nix-store --dump+zstd -3: ($zstd_nar_bytes) B\) "
             + $"vs Mantle L5 FastCDC over live Iroh QUIC ($mantle_quic_wire_bytes) B in "
-            + $"($duel.mantle_quic_delta.quic_network_ms) ms net \(incl. ($duel.mantle_quic_delta.quic_handshake_ms) ms QUIC handshake\) / ($duel.mantle_quic_delta.quic_e2e_wall_ms) ms e2e "
+            + $"($duel.mantle_quic_delta.quic_network_ms) ms net \(incl. ($duel.mantle_quic_delta.quic_handshake_ms) ms QUIC handshake; FastCDC pre-indexing runs prior to the wire timer\) / ($duel.mantle_quic_delta.quic_e2e_wall_ms) ms e2e "
             + $"\(($improvement_factor)x wire reduction vs HTTP NAR on synthetic shift payload, ($improvement_vs_zstd)x vs NAR+zstd, "
             + $"($duel.wall_speedup_e2e_x)x e2e loopback wall speedup, 1-bit wire tamper + unauthorized peer rejected fail-closed\)."
         )

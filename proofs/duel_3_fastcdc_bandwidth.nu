@@ -172,19 +172,19 @@ def main [
             }
         }
 
-        let nix_value = if $cli_elf32m.nix_store_cli_verified {
+        let synth_nix_nar = if $cli_elf32m.nix_store_cli_verified {
             $cli_elf32m.nar_bytes
         } else {
             $duel.headline_nix_nar_bytes
         }
-        let nix_zstd_value = if $cli_elf32m.zstd_cli_verified {
+        let synth_nix_zstd = if $cli_elf32m.zstd_cli_verified {
             $cli_elf32m.nar_zstd_bytes
         } else {
             $duel.headline_nix_nar_zstd_bytes
         }
-        let mantle_value = $duel.headline_mantle_wire_bytes
-        let improvement_factor = (round3 (($nix_value | into float) / ($mantle_value | into float)))
-        let improvement_factor_vs_zstd = (round3 (($nix_zstd_value | into float) / ($mantle_value | into float)))
+        let synth_mantle_value = $duel.headline_mantle_wire_bytes
+        let synth_improvement_vs_nar = (round3 (($synth_nix_nar | into float) / ($synth_mantle_value | into float)))
+        let synth_improvement_vs_zstd = (round3 (($synth_nix_zstd | into float) / ($synth_mantle_value | into float)))
         let real_elf_nix_value = if $cli_real_elf.nix_store_cli_verified {
             $cli_real_elf.nar_bytes
         } else {
@@ -199,13 +199,21 @@ def main [
         let real_elf_improvement_vs_nar = (round3 (($real_elf_nix_value | into float) / ($real_elf_mantle_value | into float)))
         let real_elf_improvement_vs_zstd = (round3 (($real_elf_zstd_value | into float) / ($real_elf_mantle_value | into float)))
 
+        # Headline uses the real compiled ELF + 4 KiB shift patch against Nix NAR+zstd -3
+        # (never leading with the synthetic high-entropy 32 MiB shift payload).
+        let nix_value = $real_elf_zstd_value
+        let mantle_value = $real_elf_mantle_value
+        let improvement_factor = $real_elf_improvement_vs_zstd
+
         let passed = (
             $duel.passed
             and $duel.tamper_rejection_verified
             and $duel.elf32m_shift_patch.bit_for_bit_equal
             and $duel.real_compiled_elf_patch.bit_for_bit_equal
-            and ($improvement_factor >= 50.0)
-            and ($improvement_factor_vs_zstd >= 50.0)
+            and ($real_elf_improvement_vs_zstd >= 10.0)
+            and ($real_elf_improvement_vs_nar >= 20.0)
+            and ($synth_improvement_vs_nar >= 50.0)
+            and ($synth_improvement_vs_zstd >= 50.0)
         )
 
         let reproduce_cmd = if $release {
@@ -215,22 +223,21 @@ def main [
         }
 
         let summary = (
-            $"32 MiB ELF64 + 64 KiB mid-file shift patch: Nix NAR transfers ($nix_value) B "
-            + $"\(zstd -3: ($nix_zstd_value) B\) vs Mantle L5 FastCDC ($mantle_value) B "
-            + $"\(($improvement_factor)x vs NAR, ($improvement_factor_vs_zstd)x vs NAR+zstd, "
-            + $"($duel.elf32m_shift_patch.mantle_throughput_mb_s) MB/s, VerifiedFastCdcDelta BLAKE3 verified\); "
-            + $"real compiled ELF + 4 KiB shift patch: ($real_elf_improvement_vs_nar)x vs NAR "
-            + $"\(($real_elf_improvement_vs_zstd)x vs NAR+zstd\)."
+            $"Real compiled ELF + 4 KiB shift patch: Nix NAR+zstd -3 transfers ($real_elf_zstd_value) B "
+            + $"\(uncompressed NAR: ($real_elf_nix_value) B\) vs Mantle L5 FastCDC ($real_elf_mantle_value) B "
+            + $"\(($real_elf_improvement_vs_zstd)x vs NAR+zstd, ($real_elf_improvement_vs_nar)x vs raw NAR, VerifiedFastCdcDelta BLAKE3 verified\); "
+            + $"synthetic incompressible 32 MiB ELF64 + 64 KiB mid-file shift patch: ($synth_improvement_vs_zstd)x vs NAR+zstd "
+            + $"\(($synth_nix_zstd) B vs ($synth_mantle_value) B, ($duel.elf32m_shift_patch.mantle_throughput_mb_s) MB/s\)."
         )
 
         {
             schema: "mantle.vs-nix-duel.v1",
             duel_id: "duel_3_fastcdc_bandwidth",
-            title: "Binary Cache Bandwidth Duel: Nix NAR+zstd vs Mantle L5 Gear-Hash FastCDC Delta Sync",
+            title: "Binary Cache Bandwidth Duel (Real Compiled ELF): Nix NAR+zstd vs Mantle L5 FastCDC Delta Sync",
             passed: $passed,
-            nix_metric_label: "Nix NAR transfer bytes",
+            nix_metric_label: "Nix NAR+zstd -3 transfer bytes (real compiled ELF)",
             nix_value: $nix_value,
-            mantle_metric_label: "Mantle L5 FastCDC delta wire bytes",
+            mantle_metric_label: "Mantle L5 FastCDC delta wire bytes (real compiled ELF)",
             mantle_value: $mantle_value,
             unit: "bytes",
             higher_is_better: false,
@@ -239,8 +246,12 @@ def main [
             reproduce_cmd: $reproduce_cmd,
             details: {
                 profile: (if $release { "release" } else { "debug" }),
-                improvement_factor_vs_nix_nar_zstd: $improvement_factor_vs_zstd,
-                nix_nar_zstd_bytes: $nix_zstd_value,
+                headline_payload: "real_compiled_elf_patch_vs_nix_nar_zstd",
+                real_elf_improvement_factor_vs_nix_nar: $real_elf_improvement_vs_nar,
+                real_elf_improvement_factor_vs_nix_nar_zstd: $real_elf_improvement_vs_zstd,
+                synthetic_32m_improvement_factor_vs_nix_nar: $synth_improvement_vs_nar,
+                synthetic_32m_improvement_factor_vs_nix_nar_zstd: $synth_improvement_vs_zstd,
+                synthetic_32m_nix_nar_zstd_bytes: $synth_nix_zstd,
                 tamper_rejection_verified: $duel.tamper_rejection_verified,
                 nix_store_cli_verification: {
                     nix_store_available: $has_nix_store,
@@ -274,11 +285,10 @@ def main [
     } else {
         let verdict = if $run_result.passed { "PASS" } else { "FAIL" }
         print $"[duel-3] ($verdict): ($run_result.title)"
-        print $"  Nix NAR transfer bytes           : ($run_result.nix_value) B \(zstd -3: ($run_result.details.nix_nar_zstd_bytes) B\)"
+        print $"  Real compiled ELF NAR+zstd -3    : ($run_result.nix_value) B \(raw NAR: ($run_result.details.real_compiled_elf_patch.cli_verified_nix_nar_bytes) B\)"
         print $"  Mantle L5 FastCDC delta wire     : ($run_result.mantle_value) B"
-        print $"  Bandwidth reduction factor       : ($run_result.improvement_factor)x vs NAR \(($run_result.details.improvement_factor_vs_nix_nar_zstd)x vs NAR+zstd\)"
-        print $"  Reconstruction throughput        : ($run_result.details.elf32m_shift_patch.mantle_throughput_mb_s) MB/s"
-        print $"  Real compiled ELF + 4 KiB patch  : ($run_result.details.real_compiled_elf_patch.cli_verified_reduction_vs_nix_nar_x)x vs NAR \(($run_result.details.real_compiled_elf_patch.cli_verified_reduction_vs_nix_nar_zstd_x)x vs NAR+zstd\)"
+        print $"  Real ELF reduction factor        : ($run_result.improvement_factor)x vs NAR+zstd \(($run_result.details.real_elf_improvement_factor_vs_nix_nar)x vs raw NAR\)"
+        print $"  Synthetic 32 MiB shift patch     : ($run_result.details.synthetic_32m_improvement_factor_vs_nix_nar_zstd)x vs NAR+zstd \(($run_result.details.elf32m_shift_patch.mantle_throughput_mb_s) MB/s\)"
         print $"  nix-store --dump exact match     : elf32m=($run_result.details.nix_store_cli_verification.elf32m_nar_exact_match), real_elf=($run_result.details.nix_store_cli_verification.real_elf_nar_exact_match)"
         print $"  Tamper rejection verified        : ($run_result.details.tamper_rejection_verified)"
         print $"  Report written to                : ($out_path)"

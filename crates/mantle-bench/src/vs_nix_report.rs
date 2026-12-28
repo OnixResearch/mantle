@@ -114,6 +114,8 @@ pub struct ProofBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<VerifiedGitCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_tree_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_utc: Option<String>,
     pub duels_passed: usize,
     pub duels_total: usize,
@@ -157,12 +159,42 @@ pub fn run_prove_report_cli(args: &[String]) -> ExitCode {
     )
 }
 
-fn current_git_commit_sha() -> Option<VerifiedGitCommit> {
-    let out = std::process::Command::new("git").args(["rev-parse", "HEAD"]).output().ok()?;
+fn current_git_commit_sha(dir: &Path) -> Option<VerifiedGitCommit> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "HEAD"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     VerifiedGitCommit::parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn current_code_tree_dirty(dir: &Path) -> Option<bool> {
+    let top = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !top.status.success() {
+        return None;
+    }
+    let repo_root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ".",
+            ":!proofs/results",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
 fn format_epoch_rfc3339_utc(epoch_secs: u64) -> String {
@@ -208,7 +240,8 @@ fn format_epoch_rfc3339_utc(epoch_secs: u64) -> String {
 
 fn load_and_verify_dir_with_provenance(input_dir: &Path) -> Result<ProofBundle, String> {
     let mut bundle = load_and_verify_dir(input_dir)?;
-    bundle.commit_sha = current_git_commit_sha();
+    bundle.commit_sha = current_git_commit_sha(input_dir);
+    bundle.code_tree_dirty = current_code_tree_dirty(input_dir);
     let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     bundle.timestamp_utc = Some(format_epoch_rfc3339_utc(now_secs));
     Ok(bundle)
@@ -395,6 +428,7 @@ pub fn build_proof_bundle(receipts: Vec<DuelReceipt>) -> Result<ProofBundle, Str
         verdict: "PASS".to_string(),
         passed: true,
         commit_sha: None,
+        code_tree_dirty: None,
         timestamp_utc: None,
         duels_passed: ordered.len(),
         duels_total: EXPECTED_DUEL_IDS.len(),
@@ -608,6 +642,9 @@ pub fn render_markdown(bundle: &ProofBundle) -> String {
     ));
     if let Some(sha) = &bundle.commit_sha {
         out.push_str(&format!("- **Commit:** `{sha}`\n"));
+    }
+    if let Some(dirty) = bundle.code_tree_dirty {
+        out.push_str(&format!("- **Code Tree Clean:** `{}`\n", !dirty));
     }
     if let Some(ts) = &bundle.timestamp_utc {
         out.push_str(&format!("- **UTC:** `{ts}`\n"));
@@ -1133,6 +1170,49 @@ mod tests {
         assert!(md.contains(&bundle.content_fingerprint));
         assert!(md.contains("duel_6_tcb_security"));
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn verified_git_commit_parse_and_serde_roundtrip() {
+        let valid_hex = "f506eb3ee1bf7f5b5fc7a0d6b862a64e9763d24d";
+        let commit = VerifiedGitCommit::parse(&format!("{valid_hex}\n")).expect("valid 40-char sha");
+        assert_eq!(commit.to_string(), valid_hex);
+        let encoded = serde_json::to_string(&commit).expect("serialize commit");
+        assert_eq!(encoded, format!("\"{valid_hex}\""));
+        let decoded: VerifiedGitCommit = serde_json::from_str(&encoded).expect("deserialize commit");
+        assert_eq!(decoded, commit);
+
+        assert!(VerifiedGitCommit::parse("f506eb3ee").is_none(), "short sha rejected");
+        assert!(
+            VerifiedGitCommit::parse("F506EB3EE1BF7F5B5FC7A0D6B862A64E9763D24D").is_none(),
+            "uppercase hex rejected"
+        );
+        assert!(VerifiedGitCommit::parse("g506eb3ee1bf7f5b5fc7a0d6b862a64e9763d24d").is_none(), "non-hex rejected");
+        assert!(serde_json::from_str::<VerifiedGitCommit>("\"not-a-sha\"").is_err());
+    }
+
+    #[test]
+    fn format_epoch_rfc3339_utc_handles_epoch_leap_year_and_current_era() {
+        assert_eq!(format_epoch_rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_epoch_rfc3339_utc(1_709_210_096), "2024-02-29T12:34:56Z");
+        assert_eq!(format_epoch_rfc3339_utc(1_798_415_091), "2026-12-27T23:44:51Z");
+    }
+
+    #[test]
+    fn provenance_loader_handles_non_git_tempdir_and_stamps_utc() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let tmp_dir = std::env::temp_dir().join(format!("mantle-vs-nix-prov-test-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        for r in &sample_receipts() {
+            let path = tmp_dir.join(format!("{}.json", r.duel_id));
+            fs::write(&path, serde_json::to_string_pretty(r).expect("serialize")).expect("write");
+        }
+        let bundle = load_and_verify_dir_with_provenance(&tmp_dir).expect("load with provenance");
+        let ts = bundle.timestamp_utc.expect("timestamp_utc populated");
+        assert!(ts.ends_with('Z') && ts.len() == 20, "expected RFC3339 UTC timestamp, got {ts}");
+        assert!(bundle.commit_sha.is_none(), "/tmp dir outside git repo has no commit_sha");
+        assert!(bundle.code_tree_dirty.is_none(), "/tmp dir outside git repo has no code_tree_dirty");
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

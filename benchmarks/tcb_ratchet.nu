@@ -922,15 +922,40 @@ def main [repo_root: string = "."] {
     if ($g32_commit | is-empty) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json missing commit_sha provenance" }
     }
+    if ($bundle.code_tree_dirty? | default true) != false {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json must record code_tree_dirty=false" }
+    }
     let g32_anc_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g32_commit HEAD } | complete | get exit_code)
     if $g32_anc_rc != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json commit_sha ($g32_commit) is not an ancestor of HEAD" }
     }
-    let g32_md = (open --raw ($repo_root | path join "proofs/results/SCOREBOARD.md"))
-    if not (($g32_md | str contains ($bundle.content_fingerprint)) and ($g32_md | str contains $g32_commit)) {
-        error make { msg: "[tcb-ratchet] FAIL: Gate 32 SCOREBOARD.md missing matching commit_sha or content_fingerprint" }
+    let g32_drift = (
+        ^git -C $repo_root diff --name-only $g32_commit HEAD --
+            proofs/duel_1_devshell.nu
+            proofs/duel_2_abi_cutoff.nu
+            proofs/duel_3_fastcdc_bandwidth.nu
+            proofs/duel_4_composefs_cow.nu
+            proofs/duel_5_chaos_dst.nu
+            proofs/duel_6_tcb_security.nu
+            proofs/run_all_6_duels.nu
+            crates/mantle-bench/src/vs_nix_report.rs
+        | lines
+        | where {|l| not ($l | str trim | is-empty) }
+    )
+    if ($g32_drift | length) > 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json is stale — code drifted since ($g32_commit): ($g32_drift | str join ', ')" }
     }
-    print $"  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, commit=($g32_commit | str substring 0..<12), schema=mantle.vs-nix-proof-bundle.v1, #![forbid\(unsafe_code\)]]"
+    for d in $bundle.duels {
+        let on_disk = (open ($repo_root | path join $"proofs/results/($d.duel_id).json"))
+        if ($on_disk.duel_id != $d.duel_id) or ($on_disk.passed != $d.passed) or ((($on_disk.improvement_factor | into float) - ($d.improvement_factor | into float)) | math abs) > 0.0001 {
+            error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json disagrees with on-disk receipt ($d.duel_id).json" }
+        }
+    }
+    let g32_md = (open --raw ($repo_root | path join "proofs/results/SCOREBOARD.md"))
+    if not (($g32_md | str contains ($bundle.content_fingerprint)) and ($g32_md | str contains $g32_commit) and ($g32_md | str contains "**Code Tree Clean:** `true`")) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 32 SCOREBOARD.md missing matching commit_sha, content_fingerprint, or Code Tree Clean: true" }
+    }
+    print $"  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, commit=($g32_commit | str substring 0..<12), clean=true, drift=0, schema=mantle.vs-nix-proof-bundle.v1, #![forbid\(unsafe_code\)]]"
 
     # Gate 33: Cross-OS Determinism & Post-POSIX Sealed Witnesses + 6-Duel Determinism Bundle (D1-D6)
     print "[tcb-ratchet] Gate 33: Cross-OS Determinism Sealed Witnesses & 6-Duel Bundle (Duels 7-12)"
@@ -1212,15 +1237,42 @@ def main [repo_root: string = "."] {
     if ($g36_commit | is-empty) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json missing commit_sha provenance" }
     }
+    if ($s_bundle.code_tree_dirty? | default true) != false {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json must record code_tree_dirty=false" }
+    }
     let g36_anc_rc = (do -i { ^git -C $repo_root merge-base --is-ancestor $g36_commit HEAD } | complete | get exit_code)
     if $g36_anc_rc != 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json commit_sha ($g36_commit) is not an ancestor of HEAD" }
     }
-    let g36_md = (open --raw ($repo_root | path join "proofs/results/SOTA_SCOREBOARD.md"))
-    if not (($g36_md | str contains ($s_bundle.content_fingerprint)) and ($g36_md | str contains $g36_commit)) {
-        error make { msg: "[tcb-ratchet] FAIL: Gate 36 SOTA_SCOREBOARD.md missing matching commit_sha or content_fingerprint" }
+    let g36_drift = (
+        ^git -C $repo_root diff --name-only $g36_commit HEAD --
+            proofs/duel_18_sota_10k_catalog_eval.nu
+            proofs/duel_19_sota_128crate_rust.nu
+            proofs/duel_20_sota_loopback_cache.nu
+            proofs/duel_21_sota_real_nixpkgs_closure.nu
+            proofs/run_sota_duels.nu
+            crates/mantle-iroh-mesh/tests/sota_loopback_cache_duel.rs
+        | lines
+        | where {|l| not ($l | str trim | is-empty) }
+    )
+    if ($g36_drift | length) > 0 {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json is stale — code drifted since ($g36_commit): ($g36_drift | str join ', ')" }
     }
-    print $"  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, commit=($g36_commit | str substring 0..<12), schema=mantle.sota-vs-nix-bundle.v1]"
+    let g36_recomputed_fp = $"sha256:($s_bundle.duels | to json --raw | hash sha256)"
+    if $g36_recomputed_fp != ($s_bundle.content_fingerprint? | default "") {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json fingerprint mismatch: expected ($g36_recomputed_fp), got ($s_bundle.content_fingerprint? | default '')" }
+    }
+    for d in $s_bundle.duels {
+        let on_disk = (open ($repo_root | path join $"proofs/results/($d.duel_id).json"))
+        if ($on_disk.duel_id != $d.duel_id) or ($on_disk.passed != $d.passed) or ((($on_disk.improvement_factor | into float) - ($d.improvement_factor | into float)) | math abs) > 0.0001 {
+            error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json disagrees with on-disk receipt ($d.duel_id).json" }
+        }
+    }
+    let g36_md = (open --raw ($repo_root | path join "proofs/results/SOTA_SCOREBOARD.md"))
+    if not (($g36_md | str contains ($s_bundle.content_fingerprint)) and ($g36_md | str contains $g36_commit) and ($g36_md | str contains "**Code Tree Clean**: `true`")) {
+        error make { msg: "[tcb-ratchet] FAIL: Gate 36 SOTA_SCOREBOARD.md missing matching commit_sha, content_fingerprint, or Code Tree Clean: true" }
+    }
+    print $"  [PASS] Gate 36: SOTA external benchmark bundle sealed [4/4 duels PASS, commit=($g36_commit | str substring 0..<12), clean=true, drift=0, fp=verified, schema=mantle.sota-vs-nix-bundle.v1]"
 
     # Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec (Zero Headroom)
     print "[tcb-ratchet] Gate 37: Production Nix-Subprocess Quarantine & Zero-Crate-Nix-Exec"

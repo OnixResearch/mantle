@@ -83,7 +83,7 @@ def render-scoreboard [bundle: record]: nothing -> string {
         ""
         $"- **Schema**: `($bundle.schema)`"
         $"- **Verdict**: **($bundle.verdict)** \(($bundle.duels_passed)/($bundle.duels_total) SOTA Proof Duels Verified\)"
-        $"- **Commit**: `($bundle.commit_sha)` | **UTC**: `($bundle.timestamp_utc)`"
+        $"- **Commit**: `($bundle.commit_sha)` | **Code Tree Clean**: `($bundle.code_tree_dirty == false)` | **UTC**: `($bundle.timestamp_utc)`"
         $"- **All-4 Geometric Mean Factor** *\(mixed units: ms incremental/ingest + wire bytes\)*: **($bundle.all_duels_geometric_mean_factor | math round --precision 2)x**"
         $"- **Content Fingerprint**: `($bundle.content_fingerprint)`"
         ""
@@ -182,13 +182,16 @@ def main [--release] {
     let fingerprint_payload = ($verified_receipts | to json --raw)
     let fingerprint = $"sha256:($fingerprint_payload | hash sha256)"
     let commit_sha = (^git -C $root rev-parse HEAD | str trim)
-    let timestamp_utc = (date now | format date "%Y-%m-%dT%H:%M:%SZ")
+    let dirty_code_out = (^git -C $root status --porcelain --untracked-files=no -- . ":!proofs/results" | str trim)
+    let code_tree_dirty = ($dirty_code_out | is-not-empty)
+    let timestamp_utc = (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
 
     let bundle = {
         schema: "mantle.sota-vs-nix-bundle.v1"
         verdict: (if $all_passed { "PASS" } else { "FAIL" })
         passed: $all_passed
         commit_sha: $commit_sha
+        code_tree_dirty: $code_tree_dirty
         timestamp_utc: $timestamp_utc
         profile: $mode_label
         duels_passed: $duels_passed

@@ -144,7 +144,14 @@ def main [--release] {
         | default ""
         | str trim
     )
-    let summary = $"Qualitative TCB scorecard \(Nix=0 Rust #![forbid\(unsafe_code\)] crates\): ($forbid_crate_roots) #![forbid\(unsafe_code\)] crate roots \(($forbid_total_files) files; Gate 25 tracks remaining unsafe sites: ($gate25_line)\), ($compile_fail_blocks) compile_fail witness doctests across ($compile_fail_files) files, ($tcb_pass_lines)/($tcb_pass_lines) TCB ratchets PASS, ($nix_checks_passed)/($nix_checks_total) Nix-elimination ratchets PASS, ($benchmarks_nix_invocations) Nix benchmark invocations."
+    let gate25_unsafe = (
+        if ($gate25_line | str contains "crates/*/src/") {
+            $gate25_line | split row ", " | last | str trim
+        } else {
+            "crates/*/src/ unsafe ceiling enforced"
+        }
+    )
+    let summary = $"Qualitative TCB scorecard \(Nix=0 Rust #![forbid\(unsafe_code\)] crates\): ($forbid_crate_roots) #![forbid\(unsafe_code\)] crate roots \(($forbid_total_files) files; Gate 25 remaining unsafe sites: ($gate25_unsafe)\), ($compile_fail_blocks) compile_fail witness doctests across ($compile_fail_files) files, ($tcb_pass_lines)/($EXPECTED_TCB_RATCHET_GATES) TCB ratchets PASS, ($nix_checks_passed)/($nix_checks_total) Nix-elimination ratchets PASS, ($benchmarks_nix_invocations) Nix benchmark invocations."
 
     let receipt = {
         schema: "mantle.vs-nix-duel.v1",
@@ -153,7 +160,7 @@ def main [--release] {
         passed: $passed,
         nix_metric_label: "Nix C++ daemon crates enforcing compile-time #![forbid(unsafe_code)]",
         nix_value: 0,
-        mantle_metric_label: $"Mantle Rust crate roots enforcing #![forbid\(unsafe_code\)] \(($tcb_pass_lines)/($tcb_pass_lines) TCB ratchets, 0 Nix bench calls\)",
+        mantle_metric_label: $"Mantle Rust crate roots enforcing #![forbid\(unsafe_code\)] \(($tcb_pass_lines)/($EXPECTED_TCB_RATCHET_GATES) TCB ratchets, 0 Nix bench calls\)",
         mantle_value: $forbid_crate_roots,
         unit: "forbid_unsafe_crates",
         higher_is_better: true,
