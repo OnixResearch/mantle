@@ -17,7 +17,7 @@
       "taxonomy_class": "ParityMismatch"
     }
   ],
-  "commit_sha": "72fadde1475c413087c17805648fd60836f02a3e",
+  "commit_sha": "5b9ae8cef4691081308966ff31e50f621a9cb4ec",
   "corpus_blake3": "299bf51d7f355e0cb13f8ef7fc5bcf692c3b25aaceb65da02ae0baf985a07497",
   "count": 10,
   "gaps": [
@@ -55,7 +55,7 @@
       "arm": "arm_top100",
       "category": "app",
       "commit_sha": "653d9b9fb1201edc55902db5996e190e260f720c",
-      "error": "timeout after 60002 ms",
+      "error": "timeout after 60003 ms",
       "flake_pattern": "flake-utils",
       "repo": "zed-industries/zed",
       "stage": "mantle_migrate_flake",
@@ -75,7 +75,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
-      "error": "timeout after 60003 ms",
+      "error": "timeout after 60002 ms",
       "flake_pattern": "nixos-module",
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
