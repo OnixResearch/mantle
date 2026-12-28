@@ -55,10 +55,38 @@ def main [--release] {
     let mode_label = if $release { "release" } else { "debug" }
     print $"=== Mantle vs. Nix: Running All 6 Head-to-Head Proof Duels \(mode=($mode_label)\) ==="
 
+    let prove_report_args = if $release {
+        [
+            "run" "--release" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
+            "prove-report"
+            "--input-dir" $results_dir
+            "--out-json" $out_json
+            "--out-md" $out_md
+        ]
+    } else {
+        [
+            "run" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
+            "prove-report"
+            "--input-dir" $results_dir
+            "--out-json" $out_json
+            "--out-md" $out_md
+        ]
+    }
+
     with-env $cargo_env {
         cd $root
 
         for duel in $duels {
+            if $duel.id == "duel_6_tcb_security" {
+                # Synchronize v5-proof-bundle.json with the newly measured Duels 1..5 receipts
+                # and current HEAD before Duel 6 runs the unmodified 39-gate TCB ratchet (Gate 32
+                # enforces strict receipt agreement and zero drift against HEAD).
+                let prior_d6 = ($results_dir | path join "duel_6_tcb_security.json")
+                if ($prior_d6 | path exists) {
+                    print "\n--- Syncing v5-proof-bundle.json with Duels 1..5 before Duel 6 TCB Ratchet ---"
+                    ^cargo ...$prove_report_args
+                }
+            }
             let script_path = ($root | path join $duel.script)
             if not ($script_path | path exists) {
                 error make { msg: $"[run_all_6_duels] missing duel script: ($script_path)" }
@@ -80,26 +108,8 @@ def main [--release] {
             print $"--- Completed ($duel.id) in ($duel_ms)ms ---"
         }
 
-        print "\n--- Aggregating & Verifying Proof Bundle via mantle-bench prove-report ---"
-        let cargo_args = if $release {
-            [
-                "run" "--release" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
-                "prove-report"
-                "--input-dir" $results_dir
-                "--out-json" $out_json
-                "--out-md" $out_md
-            ]
-        } else {
-            [
-                "run" "-p" "mantle-bench" "--bin" "mantle-bench" "--"
-                "prove-report"
-                "--input-dir" $results_dir
-                "--out-json" $out_json
-                "--out-md" $out_md
-            ]
-        }
-
-        ^cargo ...$cargo_args
+        print "\n--- Aggregating & Verifying Final Proof Bundle via mantle-bench prove-report ---"
+        ^cargo ...$prove_report_args
     }
 
     let t1 = (date now)
