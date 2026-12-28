@@ -10,25 +10,25 @@
   "unit": "forbid_unsafe_crates",
   "higher_is_better": true,
   "improvement_factor": 60.0,
-  "summary": "Qualitative TCB scorecard (Nix=0 Rust #![forbid(unsafe_code)] crates): 60 #![forbid(unsafe_code)] crate roots (215 files; Gate 25 remaining unsafe sites: crates/*/src/ unsafe=140<=140), 194 compile_fail witness doctests across 45 files, 39/39 TCB ratchets PASS, 5/5 Nix-elimination ratchets PASS, 0 Nix benchmark invocations.",
+  "summary": "Qualitative TCB scorecard (Nix=0 Rust #![forbid(unsafe_code)] crates): 60 #![forbid(unsafe_code)] crate roots (218 files; Gate 25 remaining unsafe sites: crates/*/src/ unsafe=140<=140), 194 compile_fail witness doctests across 45 files, 39/39 TCB ratchets PASS, 5/5 Nix-elimination ratchets PASS, 0 Nix benchmark invocations.",
   "reproduce_cmd": "nu proofs/duel_6_tcb_security.nu",
   "details": {
     "tcb_ratchet_passed": true,
     "tcb_ratchet_gates_passed": 39,
     "tcb_ratchet_gates_expected": 39,
-    "tcb_ratchet_elapsed_ms": 24920.757,
+    "tcb_ratchet_elapsed_ms": 34455.537,
     "nix_elimination_passed": true,
     "nix_elimination_checks_passed": 5,
     "nix_elimination_checks_total": 5,
-    "nix_elimination_elapsed_ms": 3442.059,
+    "nix_elimination_elapsed_ms": 5790.334,
     "repo_nix_file_count": 9,
     "benchmarks_nix_invocations": 0,
     "total_nix_invocations": 0,
     "forbid_unsafe_crate_roots": 60,
     "forbid_unsafe_crate_roots_floor": 59,
-    "forbid_unsafe_total_files": 215,
+    "forbid_unsafe_total_files": 218,
     "compile_fail_witness_doctests": 194,
     "compile_fail_witness_files": 45,
-    "total_elapsed_ms": 31488.239
+    "total_elapsed_ms": 45059.068
   }
 }
