@@ -35,8 +35,15 @@ pub(crate) fn snix_eval_enabled(project_dir: &Path) -> bool {
     snix_eval_enabled_with_opt_out(project_dir, opt_out.as_deref())
 }
 
+fn is_snix_eval_opted_out(opt_out: Option<&str>) -> bool {
+    opt_out
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+}
+
 fn snix_eval_enabled_with_opt_out(project_dir: &Path, opt_out: Option<&str>) -> bool {
-    opt_out != Some("1") && (project_dir.join("flake.nix").is_file() || project_dir.join("shell.nix").is_file())
+    !is_snix_eval_opted_out(opt_out)
+        && (project_dir.join("flake.nix").is_file() || project_dir.join("shell.nix").is_file())
 }
 
 /// Evaluate `devShells.<system>.<name>` (default `default`) of the flake (or `shell.nix`) in
@@ -53,8 +60,30 @@ pub(crate) fn eval_devshell_via_snix(
     system: &str,
     allow_online_realise: bool,
 ) -> Result<FlakeDevShellLock, RunError> {
+    let opt_out = std::env::var(NO_SNIX_EVAL_ENV).ok();
     let user_store = default_user_store_dir();
-    eval_devshell_via_snix_with_user_store(project_dir, name, system, allow_online_realise, &user_store)
+    eval_devshell_via_snix_with_opt_out(
+        project_dir,
+        name,
+        system,
+        allow_online_realise,
+        &user_store,
+        opt_out.as_deref(),
+    )
+}
+
+fn eval_devshell_via_snix_with_opt_out(
+    project_dir: &Path,
+    name: Option<&str>,
+    system: &str,
+    allow_online_realise: bool,
+    user_store: &Path,
+    opt_out: Option<&str>,
+) -> Result<FlakeDevShellLock, RunError> {
+    if is_snix_eval_opted_out(opt_out) {
+        return Err(RunError::Eval(format!("in-process snix-eval devShell resolver disabled by {NO_SNIX_EVAL_ENV}")));
+    }
+    eval_devshell_via_snix_with_user_store(project_dir, name, system, allow_online_realise, user_store)
 }
 
 fn eval_devshell_via_snix_with_user_store(
@@ -338,5 +367,119 @@ derivation {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn eval_devshell_via_snix_honors_mantle_no_snix_eval_opt_out() {
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+        let flake_nix = r#"{
+  outputs = { self }: {
+    devShells."x86_64-linux".default = derivation {
+      name = "opt-out-shell";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "exit 1" ];
+      MARKER = "ok";
+    };
+  };
+}
+"#;
+        fs::write(project.path().join("flake.nix"), flake_nix).unwrap();
+        fs::write(project.path().join("flake.lock"), br#"{"nodes":{"root":{}},"root":"root","version":7}"#).unwrap();
+
+        for disabled in ["1", " 1 ", "true", "TRUE", "yes"] {
+            assert!(!snix_eval_enabled_with_opt_out(project.path(), Some(disabled)), "{disabled}");
+            let err = eval_devshell_via_snix_with_opt_out(
+                project.path(),
+                None,
+                "x86_64-linux",
+                false,
+                user_store.path(),
+                Some(disabled),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(NO_SNIX_EVAL_ENV), "for {disabled}: {err}");
+        }
+
+        for enabled in [None, Some(""), Some("0"), Some("false")] {
+            assert!(snix_eval_enabled_with_opt_out(project.path(), enabled), "{enabled:?}");
+            let lock = eval_devshell_via_snix_with_opt_out(
+                project.path(),
+                None,
+                "x86_64-linux",
+                false,
+                user_store.path(),
+                enabled,
+            )
+            .expect("non-opt-out values should allow snix-eval");
+            assert_eq!(lock.sidecar.env.get("MARKER").map(String::as_str), Some("ok"));
+        }
+    }
+
+    #[test]
+    fn eval_devshell_via_snix_handles_structured_attrs_multi_output_and_whitespace_path() {
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+        let flake_nix = r#"{
+  outputs = { self }:
+    let
+      sys = "x86_64-linux";
+      curl = derivation {
+        name = "curl-8.9.1";
+        system = sys;
+        builder = "/bin/sh";
+        args = [ "-c" "echo ok" ];
+        outputs = [ "bin" "dev" "out" ];
+      };
+    in {
+      devShells.${sys}.default = derivation {
+        __structuredAttrs = true;
+        name = "structured-devshell";
+        system = sys;
+        builder = "/bin/sh";
+        args = [ "-c" "exit 1" ];
+        nativeBuildInputs = [ curl.bin null [ curl.dev ] ];
+        PATH = [ "" "   " "/path-not-set" "${curl.bin}/libexec" ];
+        STRUCTURED_MODE = true;
+        RUST_LOG = "info";
+        shellHook = "export FROM_STRUCTURED=1";
+      };
+    };
+}
+"#;
+        let lock_json = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        fs::write(project.path().join("flake.nix"), flake_nix).unwrap();
+        fs::write(project.path().join("flake.lock"), lock_json).unwrap();
+
+        let lock =
+            eval_devshell_via_snix_with_user_store(project.path(), None, "x86_64-linux", false, user_store.path())
+                .expect("structuredAttrs multi-output flake should evaluate via snix-eval");
+
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.sidecar.env.get("STRUCTURED_MODE").map(String::as_str), Some("1"));
+        assert_eq!(lock.sidecar.env.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert!(!lock.sidecar.env.contains_key("__json"));
+        assert!(!lock.sidecar.env.contains_key("__structuredAttrs"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("export FROM_STRUCTURED=1"));
+
+        let path_strs: Vec<String> =
+            lock.sidecar.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert!(
+            path_strs.iter().any(|p| p.ends_with("-curl-8.9.1-bin/bin")),
+            "expected multi-output curl -bin in PATH: {path_strs:?}"
+        );
+        assert!(
+            path_strs.iter().any(|p| p.ends_with("-curl-8.9.1-dev/bin")),
+            "expected multi-output curl -dev in PATH: {path_strs:?}"
+        );
+        assert!(
+            path_strs.iter().any(|p| p.ends_with("-curl-8.9.1-bin/libexec")),
+            "expected structured PATH array entry in PATH: {path_strs:?}"
+        );
+        assert!(path_strs.iter().all(|p| !p.trim().is_empty() && p != "/path-not-set"), "{path_strs:?}");
+        assert!(lock.store_paths.iter().any(|p| p.ends_with("-curl-8.9.1-bin")));
+        assert!(lock.store_paths.iter().any(|p| p.ends_with("-curl-8.9.1-dev")));
     }
 }

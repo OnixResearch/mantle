@@ -279,8 +279,12 @@ fn extract_osv_affected_entry(
         })
         .unwrap_or_default();
 
+    let has_ranges = affected.get("ranges").and_then(serde_json::Value::as_array).is_some_and(|list| !list.is_empty());
     let range_pairs = extract_osv_range_bounds(affected.get("ranges"));
     if range_pairs.is_empty() {
+        if has_ranges && exact_versions.is_empty() {
+            return;
+        }
         out.push(PackageAdvisoryRule {
             package_name: pkg_name.to_string(),
             introduced_in: None,
@@ -370,8 +374,202 @@ fn parse_severity_label(label: &str) -> Option<CveSeverity> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CvssV3Version {
+    V30,
+    V31,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CvssScope {
+    Unchanged,
+    Changed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CvssLevel {
+    None,
+    Low,
+    High,
+}
+
+impl CvssLevel {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "N" => Some(Self::None),
+            "L" => Some(Self::Low),
+            "H" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn impact_weight(self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::Low => 0.22,
+            Self::High => 0.56,
+        }
+    }
+
+    fn privileges_weight(self, scope: CvssScope) -> f64 {
+        match (self, scope) {
+            (Self::None, _) => 0.85,
+            (Self::Low, CvssScope::Unchanged) => 0.62,
+            (Self::Low, CvssScope::Changed) => 0.68,
+            (Self::High, CvssScope::Unchanged) => 0.27,
+            (Self::High, CvssScope::Changed) => 0.50,
+        }
+    }
+}
+
+fn roundup_cvss_v3(score: f64, version: CvssV3Version) -> f64 {
+    match version {
+        CvssV3Version::V30 => (score * 10.0).ceil() / 10.0,
+        CvssV3Version::V31 => {
+            let int_input = (score * 100_000.0).round() as u64;
+            if int_input.is_multiple_of(10_000) {
+                (int_input as f64) / 100_000.0
+            } else {
+                ((int_input / 10_000 + 1) as f64) / 10.0
+            }
+        }
+    }
+}
+
+fn compute_cvss_v3_base_score(vector: &str) -> Option<f64> {
+    let trimmed = vector.trim();
+    let (version, rest) = if let Some(metrics) = trimmed.strip_prefix("CVSS:3.1/") {
+        (CvssV3Version::V31, metrics)
+    } else if let Some(metrics) = trimmed.strip_prefix("CVSS:3.0/") {
+        (CvssV3Version::V30, metrics)
+    } else {
+        return None;
+    };
+
+    let mut av: Option<f64> = None;
+    let mut ac: Option<f64> = None;
+    let mut pr: Option<CvssLevel> = None;
+    let mut ui: Option<f64> = None;
+    let mut scope: Option<CvssScope> = None;
+    let mut conf: Option<CvssLevel> = None;
+    let mut integ: Option<CvssLevel> = None;
+    let mut avail: Option<CvssLevel> = None;
+
+    for segment in rest.split('/') {
+        let (key, val) = segment.split_once(':')?;
+        if val.is_empty() {
+            return None;
+        }
+        match key {
+            "AV" => {
+                if av.is_some() {
+                    return None;
+                }
+                av = Some(match val {
+                    "N" => 0.85,
+                    "A" => 0.62,
+                    "L" => 0.55,
+                    "P" => 0.2,
+                    _ => return None,
+                });
+            }
+            "AC" => {
+                if ac.is_some() {
+                    return None;
+                }
+                ac = Some(match val {
+                    "L" => 0.77,
+                    "H" => 0.44,
+                    _ => return None,
+                });
+            }
+            "PR" => {
+                if pr.is_some() {
+                    return None;
+                }
+                pr = Some(CvssLevel::parse(val)?);
+            }
+            "UI" => {
+                if ui.is_some() {
+                    return None;
+                }
+                ui = Some(match val {
+                    "N" => 0.85,
+                    "R" => 0.62,
+                    _ => return None,
+                });
+            }
+            "S" => {
+                if scope.is_some() {
+                    return None;
+                }
+                scope = Some(match val {
+                    "U" => CvssScope::Unchanged,
+                    "C" => CvssScope::Changed,
+                    _ => return None,
+                });
+            }
+            "C" => {
+                if conf.is_some() {
+                    return None;
+                }
+                conf = Some(CvssLevel::parse(val)?);
+            }
+            "I" => {
+                if integ.is_some() {
+                    return None;
+                }
+                integ = Some(CvssLevel::parse(val)?);
+            }
+            "A" => {
+                if avail.is_some() {
+                    return None;
+                }
+                avail = Some(CvssLevel::parse(val)?);
+            }
+            "E" | "RL" | "RC" | "CR" | "IR" | "AR" | "MAV" | "MAC" | "MPR" | "MUI" | "MS" | "MC" | "MI" | "MA" => {}
+            _ => return None,
+        }
+    }
+
+    let av = av?;
+    let ac = ac?;
+    let pr = pr?;
+    let ui = ui?;
+    let scope = scope?;
+    let conf = conf?;
+    let integ = integ?;
+    let avail = avail?;
+
+    let pr_weight = pr.privileges_weight(scope);
+
+    let iss = 1.0 - (1.0 - conf.impact_weight()) * (1.0 - integ.impact_weight()) * (1.0 - avail.impact_weight());
+    let impact = match scope {
+        CvssScope::Unchanged => 6.42 * iss,
+        CvssScope::Changed => 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powf(15.0),
+    };
+    if impact <= 0.0 {
+        return Some(0.0);
+    }
+
+    let exploitability = 8.22 * av * ac * pr_weight * ui;
+    let raw_score = match scope {
+        CvssScope::Unchanged => (impact + exploitability).min(10.0),
+        CvssScope::Changed => (1.08 * (impact + exploitability)).min(10.0),
+    };
+    Some(roundup_cvss_v3(raw_score, version))
+}
+
 fn parse_cvss_score_severity(score_text: &str) -> Option<CveSeverity> {
-    let numeric = score_text.trim().parse::<f64>().ok()?;
+    let trimmed = score_text.trim();
+    let numeric = if let Ok(val) = trimmed.parse::<f64>() {
+        if !val.is_finite() || !(0.0..=10.0).contains(&val) {
+            return None;
+        }
+        val
+    } else {
+        compute_cvss_v3_base_score(trimmed)?
+    };
     if numeric >= 9.0 {
         Some(CveSeverity::Critical)
     } else if numeric >= 7.0 {
@@ -383,38 +581,68 @@ fn parse_cvss_score_severity(score_text: &str) -> Option<CveSeverity> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OpenOsvIntroduced {
+    Unbounded,
+    Version(SemverVersion),
+    Invalid,
+}
+
+fn push_open_osv_bound(
+    open: Option<OpenOsvIntroduced>,
+    bounds: &mut Vec<(Option<SemverVersion>, Option<SemverVersion>)>,
+) {
+    match open {
+        Some(OpenOsvIntroduced::Unbounded) => bounds.push((None, None)),
+        Some(OpenOsvIntroduced::Version(ver)) => bounds.push((Some(ver), None)),
+        Some(OpenOsvIntroduced::Invalid) | None => {}
+    }
+}
+
+fn is_semver_compatible_osv_range(range: &serde_json::Value) -> bool {
+    range
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| matches!(kind.trim().to_ascii_uppercase().as_str(), "SEMVER" | "ECOSYSTEM"))
+}
+
 fn extract_osv_range_bounds(ranges: Option<&serde_json::Value>) -> Vec<(Option<SemverVersion>, Option<SemverVersion>)> {
     let Some(range_list) = ranges.and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
     let mut bounds = Vec::new();
     for range in range_list {
+        if !is_semver_compatible_osv_range(range) {
+            continue;
+        }
         let Some(events) = range.get("events").and_then(serde_json::Value::as_array) else {
             continue;
         };
-        let mut current_introduced: Option<Option<SemverVersion>> = None;
+        let mut current_introduced: Option<OpenOsvIntroduced> = None;
         for event in events {
             if let Some(intro_str) = event.get("introduced").and_then(serde_json::Value::as_str) {
-                if let Some(prev_intro) = current_introduced.take() {
-                    bounds.push((prev_intro, None));
-                }
+                push_open_osv_bound(current_introduced.take(), &mut bounds);
                 let parsed = if intro_str.trim() == "0" {
-                    None
+                    OpenOsvIntroduced::Unbounded
+                } else if let Some(ver) = parse_osv_semver_loose(intro_str) {
+                    OpenOsvIntroduced::Version(ver)
                 } else {
-                    parse_osv_semver_loose(intro_str)
+                    OpenOsvIntroduced::Invalid
                 };
                 current_introduced = Some(parsed);
             }
-            if let Some(fixed_str) = event.get("fixed").and_then(serde_json::Value::as_str)
-                && let Some(fixed_ver) = parse_osv_semver_loose(fixed_str)
-            {
-                let intro = current_introduced.take().flatten();
-                bounds.push((intro, Some(fixed_ver)));
+            if let Some(fixed_str) = event.get("fixed").and_then(serde_json::Value::as_str) {
+                let prev = current_introduced.take();
+                if let Some(fixed_ver) = parse_osv_semver_loose(fixed_str) {
+                    match prev {
+                        Some(OpenOsvIntroduced::Unbounded) | None => bounds.push((None, Some(fixed_ver))),
+                        Some(OpenOsvIntroduced::Version(intro_ver)) => bounds.push((Some(intro_ver), Some(fixed_ver))),
+                        Some(OpenOsvIntroduced::Invalid) => {}
+                    }
+                }
             }
         }
-        if let Some(open_intro) = current_introduced {
-            bounds.push((open_intro, None));
-        }
+        push_open_osv_bound(current_introduced, &mut bounds);
     }
     bounds
 }
@@ -2192,5 +2420,210 @@ stdenv.mkDerivation rec {
         // Verify from_entries_with_advisories deduplicates pre-existing CVEs.
         let in_mem = MantlepkgsShardedIndex::from_entries_with_advisories(vec![rg.clone()], &rules);
         assert_eq!(in_mem.advisories_for_package("ripgrep", "14.1.0").len(), 1);
+    }
+
+    #[test]
+    fn multi_branch_cve_tracks_active_and_remediated_versions_per_branch() {
+        let osv_json = r#"{
+            "vulns": [
+                {
+                    "id": "CVE-2024-9100",
+                    "summary": "Multi-branch TLS parser defect",
+                    "database_specific": { "severity": "HIGH" },
+                    "affected": [
+                        {
+                            "package": { "name": "openssl", "ecosystem": "Mantle" },
+                            "ranges": [
+                                {
+                                    "type": "SEMVER",
+                                    "events": [
+                                        { "introduced": "3.0.0" },
+                                        { "fixed": "3.0.14" },
+                                        { "introduced": "3.1.0" },
+                                        { "fixed": "3.1.6" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let rules = parse_osv_advisories_json(osv_json).expect("parse multi-branch OSV");
+        assert_eq!(rules.len(), 2);
+
+        let mut entries = vec![
+            sample_entry("openssl", "3.1.2", "crypto", "TLS library", 12_000_000, vec![], &[]),
+            sample_entry("openssl", "3.1.6", "crypto", "TLS library", 12_100_000, vec![], &[]),
+            sample_entry("openssl", "3.0.14", "crypto", "TLS library", 11_900_000, vec![], &[]),
+        ];
+        attach_advisories_to_entries(&mut entries, &rules);
+
+        let entry_3_1_2 = &entries[0];
+        assert_eq!(entry_3_1_2.cves.len(), 1);
+        assert_eq!(entry_3_1_2.cves[0].id, "CVE-2024-9100");
+        assert_eq!(entry_3_1_2.cves[0].fixed_in.as_deref(), Some("3.1.6"));
+        assert!(
+            remediated_cves_for_entry(entry_3_1_2, &rules).is_empty(),
+            "3.1.2 is still vulnerable on the 3.1.x branch and must not be marked remediated"
+        );
+
+        let entry_3_1_6 = &entries[1];
+        assert!(entry_3_1_6.cves.is_empty(), "3.1.6 includes the 3.1.x fix");
+        assert_eq!(remediated_cves_for_entry(entry_3_1_6, &rules), vec!["CVE-2024-9100".to_string()]);
+
+        let entry_3_0_14 = &entries[2];
+        assert!(entry_3_0_14.cves.is_empty(), "3.0.14 includes the 3.0.x fix");
+        assert_eq!(remediated_cves_for_entry(entry_3_0_14, &rules), vec!["CVE-2024-9100".to_string()]);
+    }
+
+    #[test]
+    fn osv_16_cvss_v3_vector_strings_compute_base_score_and_severity() {
+        let critical_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+        let high_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N";
+        let medium_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N";
+        let low_vec = "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N";
+        let scope_changed_vec = "CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N";
+        let v30_vec = "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+
+        assert_eq!(compute_cvss_v3_base_score(critical_vec), Some(9.8));
+        assert_eq!(compute_cvss_v3_base_score(high_vec), Some(7.5));
+        assert_eq!(compute_cvss_v3_base_score(medium_vec), Some(5.3));
+        assert_eq!(compute_cvss_v3_base_score(low_vec), Some(3.1));
+        assert_eq!(compute_cvss_v3_base_score(scope_changed_vec), Some(5.4));
+        assert_eq!(compute_cvss_v3_base_score(v30_vec), Some(9.8));
+        assert_eq!(compute_cvss_v3_base_score("CVSS:3.1/AV:N/AC:L"), None);
+        assert_eq!(parse_cvss_score_severity("NaN"), None);
+
+        let osv_json = format!(
+            r#"{{
+                "vulns": [
+                    {{
+                        "id": "CVE-2025-1001",
+                        "summary": "Critical vector advisory",
+                        "severity": [{{ "type": "CVSS_V3", "score": "{critical_vec}" }}],
+                        "affected": [{{ "package": {{ "name": "pkg-crit" }}, "versions": ["1.0.0"] }}]
+                    }},
+                    {{
+                        "id": "CVE-2025-1002",
+                        "summary": "High vector advisory",
+                        "severity": [{{ "type": "CVSS_V3", "score": "{high_vec}" }}],
+                        "affected": [{{ "package": {{ "name": "pkg-high" }}, "versions": ["1.0.0"] }}]
+                    }},
+                    {{
+                        "id": "CVE-2025-1003",
+                        "summary": "Medium vector advisory",
+                        "severity": [{{ "type": "CVSS_V3", "score": "{medium_vec}" }}],
+                        "affected": [{{ "package": {{ "name": "pkg-med" }}, "versions": ["1.0.0"] }}]
+                    }},
+                    {{
+                        "id": "CVE-2025-1004",
+                        "summary": "Low vector advisory",
+                        "severity": [{{ "type": "CVSS_V3", "score": "{low_vec}" }}],
+                        "affected": [{{ "package": {{ "name": "pkg-low" }}, "versions": ["1.0.0"] }}]
+                    }}
+                ]
+            }}"#
+        );
+
+        let rules = parse_osv_advisories_json(&osv_json).expect("parse OSV CVSS v3.1 vectors");
+        let severity_of = |pkg: &str| -> CveSeverity {
+            rules.iter().find(|rule| rule.package_name == pkg).expect("rule present").advisory.severity
+        };
+        assert_eq!(severity_of("pkg-crit"), CveSeverity::Critical);
+        assert_eq!(severity_of("pkg-high"), CveSeverity::High);
+        assert_eq!(severity_of("pkg-med"), CveSeverity::Medium);
+        assert_eq!(severity_of("pkg-low"), CveSeverity::Low);
+    }
+
+    #[test]
+    fn osv_git_ranges_and_non_semver_introduced_bounds_are_skipped() {
+        let osv_json = r#"{
+            "vulns": [
+                {
+                    "id": "CVE-2025-2001",
+                    "summary": "Git-only commit SHA range advisory",
+                    "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }],
+                    "affected": [
+                        {
+                            "package": { "name": "git-only-pkg", "ecosystem": "OSS-Fuzz" },
+                            "ranges": [
+                                {
+                                    "type": "GIT",
+                                    "repo": "https://github.com/example/git-only-pkg",
+                                    "events": [
+                                        { "introduced": "0123456789abcdef0123456789abcdef01234567" },
+                                        { "fixed": "89abcdef0123456789abcdef0123456789abcdef" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "CVE-2025-2002",
+                    "summary": "SEMVER range with invalid non-semver introduced string",
+                    "severity": [{ "type": "CVSS_V3", "score": "7.5" }],
+                    "affected": [
+                        {
+                            "package": { "name": "bad-intro-pkg", "ecosystem": "Mantle" },
+                            "ranges": [
+                                {
+                                    "type": "SEMVER",
+                                    "events": [
+                                        { "introduced": "deadbeef0123456789abcdef0123456789abcdef" },
+                                        { "fixed": "2.0.0" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "CVE-2025-2003",
+                    "summary": "Mixed GIT and ECOSYSTEM ranges",
+                    "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N" }],
+                    "affected": [
+                        {
+                            "package": { "name": "mixed-pkg", "ecosystem": "crates.io" },
+                            "ranges": [
+                                {
+                                    "type": "GIT",
+                                    "repo": "https://github.com/example/mixed-pkg",
+                                    "events": [
+                                        { "introduced": "abcdef0123456789abcdef0123456789abcdef01" }
+                                    ]
+                                },
+                                {
+                                    "type": "ECOSYSTEM",
+                                    "events": [
+                                        { "introduced": "1.2.0" },
+                                        { "fixed": "1.2.5" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let rules = parse_osv_advisories_json(osv_json).expect("parse OSV with GIT & malformed SEMVER ranges");
+        assert!(
+            matching_advisories_for("git-only-pkg", "1.0.0", &rules).is_empty(),
+            "GIT range with 40-hex commit SHA must be skipped and not flag every version"
+        );
+        assert!(
+            matching_advisories_for("git-only-pkg", "99.0.0", &rules).is_empty(),
+            "GIT range must not emit a wildcard rule"
+        );
+        assert!(
+            matching_advisories_for("bad-intro-pkg", "1.0.0", &rules).is_empty(),
+            "non-semver introduced string on SEMVER range must be rejected rather than treated as 0.0.0"
+        );
+        assert_eq!(matching_advisories_for("mixed-pkg", "1.2.3", &rules).len(), 1);
+        assert!(matching_advisories_for("mixed-pkg", "1.1.9", &rules).is_empty());
+        assert!(matching_advisories_for("mixed-pkg", "1.2.5", &rules).is_empty());
     }
 }

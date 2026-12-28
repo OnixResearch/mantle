@@ -469,14 +469,23 @@ fn read_all_index_entries(path: &Path, system: &str) -> Result<Vec<NixIndexMatch
     parse_index_bytes(&raw, system, &path.display().to_string())
 }
 
+fn match_rank_tier(entry: &NixIndexMatch) -> u8 {
+    if entry.attr == entry.binary {
+        0
+    } else if entry.attr.rsplit('.').next() == Some(entry.binary.as_str()) {
+        1
+    } else if !entry.attr.contains('.') {
+        2
+    } else {
+        3
+    }
+}
+
 fn rank_matches(matches: Vec<NixIndexMatch>) -> Vec<NixIndexMatch> {
     let mut unique: Vec<NixIndexMatch> = matches.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
     unique.sort_by(|a, b| {
-        let a_is_alias = a.attr != a.binary;
-        let b_is_alias = b.attr != b.binary;
-        a_is_alias
-            .cmp(&b_is_alias)
-            .then_with(|| a.attr.contains('.').cmp(&b.attr.contains('.')))
+        match_rank_tier(a)
+            .cmp(&match_rank_tier(b))
             .then_with(|| a.attr.len().cmp(&b.attr.len()))
             .then_with(|| a.attr.cmp(&b.attr))
             .then_with(|| a.store_path.is_none().cmp(&b.store_path.is_none()))
@@ -1667,5 +1676,48 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("onix run nixpkgs#ripgrep"), "stderr: {stderr}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("rc=127"));
+    }
+
+    #[test]
+    fn rank_matches_prioritizes_exact_final_dotted_segment_over_unrelated_wrappers() {
+        let ranked = rank_matches(vec![
+            NixIndexMatch {
+                binary: "pytest".to_string(),
+                attr: "devenv-profile".to_string(),
+                store_path: None,
+            },
+            NixIndexMatch {
+                binary: "pytest".to_string(),
+                attr: "python3Packages.pytest".to_string(),
+                store_path: None,
+            },
+            NixIndexMatch {
+                binary: "pytest".to_string(),
+                attr: "python3Packages.pytest-wrapper".to_string(),
+                store_path: None,
+            },
+        ]);
+        let attrs: Vec<&str> = ranked.iter().map(|m| m.attr.as_str()).collect();
+        assert_eq!(attrs, vec![
+            "python3Packages.pytest",
+            "devenv-profile",
+            "python3Packages.pytest-wrapper",
+        ]);
+
+        // Top-level exact match still beats dotted exact segment.
+        let with_exact = rank_matches(vec![
+            NixIndexMatch {
+                binary: "jq".to_string(),
+                attr: "python3Packages.jq".to_string(),
+                store_path: None,
+            },
+            NixIndexMatch {
+                binary: "jq".to_string(),
+                attr: "jq".to_string(),
+                store_path: None,
+            },
+        ]);
+        let exact_attrs: Vec<&str> = with_exact.iter().map(|m| m.attr.as_str()).collect();
+        assert_eq!(exact_attrs, vec!["jq", "python3Packages.jq"]);
     }
 }

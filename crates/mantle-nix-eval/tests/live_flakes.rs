@@ -265,3 +265,55 @@ fn corpus_dream2nix_devshell_evaluates_without_nix() {
     assert!(evaluated.root_drv_path.ends_with(".drv"), "{}", evaluated.root_drv_path);
     assert!(!evaluated.drv_aterms.is_empty());
 }
+
+#[test]
+fn corpus_fenix_non_derivation_package_fails_cleanly() {
+    let Some(root) = corpus_root() else {
+        eprintln!("skipping: no ~/.cache/mantle-corpus-repos");
+        return;
+    };
+    let project = root.join("nix-community__fenix");
+    if !project.join("flake.nix").is_file() {
+        eprintln!("skipping nix-community__fenix: not checked out");
+        return;
+    }
+    let options = EvalOptions::default();
+    let started = std::time::Instant::now();
+    let err = eval_flake_devshell_drvs(&project, None, "x86_64-linux", &options)
+        .expect_err("fenix exposes a non-derivation packages.default attrset");
+    let msg = err.to_string();
+    eprintln!("nix-community__fenix clean miss in {:?}: {}", started.elapsed(), msg.lines().next().unwrap_or(""));
+    assert!(msg.contains("flake does not provide devShells.x86_64-linux.default"), "{msg}");
+    assert!(!msg.contains("E005"), "must not throw E005 missing drvPath: {msg}");
+}
+
+/// Evaluates `zed-industries/zed`'s 8,464-derivation crane devShell without Nix
+/// (marked `#[ignore]` so debug test runs stay sub-second; run in `--release`).
+#[test]
+#[ignore = "heavy 8,464-drv crane flake; run with --release --ignored"]
+fn corpus_zed_devshell_evaluates_without_nix() {
+    let Some(root) = corpus_root() else {
+        eprintln!("skipping: no ~/.cache/mantle-corpus-repos");
+        return;
+    };
+    let project = root.join("zed-industries__zed");
+    if !project.join("flake.nix").is_file() {
+        eprintln!("skipping zed-industries__zed: not checked out");
+        return;
+    }
+    let options = EvalOptions::default();
+    let started = std::time::Instant::now();
+    let evaluated = eval_flake_devshell_drvs(&project, None, "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("zed-industries__zed: {error}"));
+    eprintln!(
+        "zed-industries__zed: {} in {:?} ({} drvs, {} glue sources, {} inputs)",
+        evaluated.root_drv_path,
+        started.elapsed(),
+        evaluated.drv_aterms.len(),
+        evaluated.virtual_sources.len(),
+        evaluated.input_store_paths.len()
+    );
+    assert!(evaluated.root_drv_path.starts_with("/nix/store/"), "{}", evaluated.root_drv_path);
+    assert!(evaluated.root_drv_path.ends_with("-zed-editor-dev.drv"), "{}", evaluated.root_drv_path);
+    assert!(evaluated.drv_aterms.len() > 1000);
+}

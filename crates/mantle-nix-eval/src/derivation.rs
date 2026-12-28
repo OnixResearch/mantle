@@ -54,6 +54,8 @@ pub struct DerivationSpec {
 pub struct KnownDerivation {
     /// The validated derivation (output paths filled in).
     pub derivation: ValidatedDerivation,
+    /// Canonical ATerm bytes (cached once for both `.drv` path hashing and export).
+    pub aterm_bytes: Vec<u8>,
     /// Unmasked `hashDerivationModulo`, as consumed by dependants.
     pub modulo_hash: [u8; 32],
 }
@@ -163,17 +165,32 @@ impl KnownDerivations {
             self.get(path).map(|known| known.modulo_hash).ok_or_else(|| "unknown input derivation".to_owned())
         };
         let derivation = builder.try_build_with_input_hashes(resolve).map_err(hash_error)?;
-        let modulo_hash = derivation.try_hash_derivation_modulo(false, resolve).map_err(hash_error)?;
-        let drv_path = derivation.drv_path();
+        let aterm_bytes = derivation.to_aterm_bytes();
+        let references: Vec<String> = derivation
+            .input_derivations()
+            .keys()
+            .chain(derivation.input_sources().iter())
+            .map(StorePath::to_absolute_path)
+            .collect();
+        let drv_path = nix_derivation::store_path::build_text_path(
+            &format!("{}.drv", spec.name),
+            &aterm_bytes,
+            references.iter().map(String::as_str),
+        )
+        .map_err(|error| abort(format!("derivation '{}': {error}", spec.name)))?;
         let outputs = derivation
             .resolved_outputs()
             .into_iter()
             .filter_map(|(name, output)| output.path.map(|path| (name, path)))
             .collect();
-        self.by_path.insert(drv_path.clone(), KnownDerivation {
-            derivation,
-            modulo_hash,
-        });
+        if !self.by_path.contains_key(&drv_path) {
+            let modulo_hash = derivation.try_hash_derivation_modulo(false, resolve).map_err(hash_error)?;
+            self.by_path.insert(drv_path.clone(), KnownDerivation {
+                derivation,
+                aterm_bytes,
+                modulo_hash,
+            });
+        }
         Ok(InstantiatedPaths { drv_path, outputs })
     }
 

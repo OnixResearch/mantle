@@ -1027,9 +1027,13 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
 ///
 /// Used on host-shell export paths (`--print-env` and `direnv export`) where no unprivileged
 /// `overlayfs` mount wraps the parent shell. Entries already present on the host store, non-store
-/// directories, traversal attempts, and unmaterialized entries are left unchanged.
+/// directories, malformed `<32-nixbase32>-<name>` basenames, traversal attempts, symlinks inside
+/// `user_store_dir`, and unmaterialized entries are left unchanged.
 fn rewrite_path_entries_for_host_export(path_entries: &mut [PathBuf], store_prefix: &str, user_store_dir: &Path) {
-    if !user_store_dir.is_dir() {
+    let Ok(canonical_user_store) = std::fs::canonicalize(user_store_dir) else {
+        return;
+    };
+    if !canonical_user_store.is_dir() {
         return;
     }
     let normalized_configured = store_prefix.trim_end_matches('/');
@@ -1048,18 +1052,54 @@ fn rewrite_path_entries_for_host_export(path_entries: &mut [PathBuf], store_pref
             let Some(rest) = entry_str.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
                 continue;
             };
-            if rest.is_empty() || rest.starts_with('.') {
+            let trimmed_rest = rest.strip_suffix('/').unwrap_or(rest);
+            if trimmed_rest.is_empty()
+                || trimmed_rest.starts_with('.')
+                || trimmed_rest.contains('\\')
+                || trimmed_rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
                 continue;
             }
-            let rel_path = Path::new(rest);
-            if rel_path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            let rel_path = Path::new(trimmed_rest);
+            let mut components = rel_path.components();
+            let Some(std::path::Component::Normal(store_entry_os)) = components.next() else {
+                continue;
+            };
+            let Some(store_entry) = store_entry_os.to_str() else {
+                continue;
+            };
+            if CanonicalStorePrefix::Nix.join_entry(store_entry).is_err() {
+                continue;
+            }
+            if components.any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                continue;
+            }
+            let user_entry = user_store_dir.join(store_entry);
+            let Ok(entry_meta) = std::fs::symlink_metadata(&user_entry) else {
+                continue;
+            };
+            if !entry_meta.file_type().is_dir() {
                 continue;
             }
             let candidate = user_store_dir.join(rel_path);
-            if candidate.is_dir() {
-                *entry = candidate;
-                break;
+            let Ok(cand_meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if !cand_meta.file_type().is_dir() {
+                continue;
             }
+            let Ok(canonical_candidate) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            let expected_entry_root = canonical_user_store.join(store_entry);
+            if !canonical_candidate.is_dir()
+                || !canonical_candidate.starts_with(&canonical_user_store)
+                || !canonical_candidate.starts_with(&expected_entry_root)
+            {
+                continue;
+            }
+            *entry = candidate;
+            break;
         }
     }
 }
@@ -2865,5 +2905,81 @@ mod tests {
         let sh_rendered = render_print_env(&plan, PrintEnvFormat::Sh, &[]).expect("render sh");
         assert!(sh_rendered.contains(&user_only_bin.to_string_lossy().into_owned()), "{sh_rendered}");
         assert!(sh_rendered.contains(&host_bin.to_string_lossy().into_owned()), "{sh_rendered}");
+    }
+
+    #[test]
+    fn rewrite_path_entries_rejects_symlinks_and_malformed_store_basenames() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let host_store = tmp.path().join("host-store");
+        let user_store = tmp.path().join("user-store");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&host_store).expect("create host-store");
+        std::fs::create_dir_all(&user_store).expect("create user-store");
+        std::fs::create_dir_all(outside_dir.join("bin")).expect("create outside/bin");
+
+        let valid_pkg = "55555555555555555555555555555555-legit-tool-1.0";
+        let valid_bin = user_store.join(valid_pkg).join("bin");
+        std::fs::create_dir_all(&valid_bin).expect("create valid bin");
+
+        // Malformed basenames present on disk inside user_store must NEVER be rewritten.
+        let malformed_entries = [
+            "not-a-valid-store-entry",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bad-nixbase32", // 'e' forbidden in nixbase32
+            "1111111111111111111111111111111-short-hash",     // 31 chars
+            "11111111111111111111111111111111-",              // empty package name
+        ];
+        for bad in malformed_entries {
+            std::fs::create_dir_all(user_store.join(bad).join("bin")).expect("create malformed dir");
+        }
+
+        let mut path_entries = vec![
+            host_store.join(valid_pkg).join("bin"),
+            host_store.join(malformed_entries[0]).join("bin"),
+            host_store.join(malformed_entries[1]).join("bin"),
+            host_store.join(malformed_entries[2]).join("bin"),
+            host_store.join(malformed_entries[3]).join("bin"),
+            PathBuf::from(format!("{NIX_STORE_ROOT}/{valid_pkg}/./bin")),
+            PathBuf::from(format!("{NIX_STORE_ROOT}/{valid_pkg}//bin")),
+        ];
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 1. Store entry root itself is a symlink pointing outside user_store.
+            let symlink_root_pkg = "66666666666666666666666666666666-symlink-root-1.0";
+            symlink(&outside_dir, user_store.join(symlink_root_pkg)).expect("symlink root");
+
+            // 2. Store entry root is a real dir, but its `bin` child is a symlink outside user_store.
+            let symlink_bin_pkg = "77777777777777777777777777777777-symlink-bin-1.0";
+            std::fs::create_dir_all(user_store.join(symlink_bin_pkg)).expect("create pkg dir");
+            symlink(outside_dir.join("bin"), user_store.join(symlink_bin_pkg).join("bin")).expect("symlink bin");
+
+            // 3. Intermediate directory `sub` is a symlink escaping user_store, while `sub/bin` is a real dir.
+            let symlink_mid_pkg = "88888888888888888888888888888888-symlink-mid-1.0";
+            std::fs::create_dir_all(user_store.join(symlink_mid_pkg)).expect("create mid pkg dir");
+            symlink(&outside_dir, user_store.join(symlink_mid_pkg).join("sub")).expect("symlink mid");
+
+            // 4. Symlink inside user_store pointing to another legitimate entry inside user_store.
+            let symlink_sibling_pkg = "99999999999999999999999999999999-symlink-sibling-1.0";
+            symlink(user_store.join(valid_pkg), user_store.join(symlink_sibling_pkg)).expect("symlink sibling");
+
+            path_entries.push(host_store.join(symlink_root_pkg).join("bin"));
+            path_entries.push(host_store.join(symlink_bin_pkg).join("bin"));
+            path_entries.push(host_store.join(symlink_mid_pkg).join("sub").join("bin"));
+            path_entries.push(host_store.join(symlink_sibling_pkg).join("bin"));
+        }
+
+        let original = path_entries.clone();
+        rewrite_path_entries_for_host_export(&mut path_entries, host_store.to_str().expect("utf8"), &user_store);
+
+        // Only the single legitimate real directory with a valid `<32-nixbase32>-<name>` basename rewrites.
+        assert_eq!(path_entries[0], valid_bin);
+        for idx in 1..original.len() {
+            assert_eq!(
+                path_entries[idx], original[idx],
+                "malformed or symlinked path entry at index {idx} must NOT be rewritten"
+            );
+        }
     }
 }

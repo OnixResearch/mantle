@@ -52,6 +52,7 @@ const MAX_ENV_VARS: usize = 4096;
 const MAX_PATH_ENTRIES: usize = 4096;
 const MAX_STORE_PATHS: usize = 16_384;
 const MAX_DRV_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JSON_ARRAY_DEPTH: usize = 16;
 
 pub(crate) const DEFAULT_DEVSHELL_NAME: &str = "default";
 const RESOLVE_PREFIXES_DEV_SHELL: &str = "dev-shell";
@@ -65,9 +66,17 @@ const DEVSHELL_BIN_INPUT_KEYS: &[&str] = &[
     "buildInputs",
     "propagatedNativeBuildInputs",
     "propagatedBuildInputs",
+    "defaultNativeBuildInputs",
+    "defaultBuildInputs",
     "packages",
     "depsBuildBuild",
+    "depsBuildBuildPropagated",
+    "depsBuildTarget",
+    "depsBuildTargetPropagated",
     "depsHostHost",
+    "depsHostHostPropagated",
+    "depsTargetTarget",
+    "depsTargetTargetPropagated",
 ];
 
 /// Input-list env vars iterated by Nixpkgs `$stdenv/setup::findInputs`, which aborts with
@@ -617,18 +626,22 @@ fn drv_parse_error_summary(err: &nix_compat::derivation::ParserError<&[u8]>) -> 
 }
 
 fn read_dumped_drv(dump_dir: &Path, drv_path: &str) -> Result<Derivation, RunError> {
-    let basename = Path::new(drv_path)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|b| b.ends_with(NIX_DERIVATION_SUFFIX) && !b.starts_with('.'))
+    let basename = drv_path
+        .strip_prefix(NIX_STORE_PREFIX)
+        .filter(|b| {
+            b.len() > NIX_DERIVATION_SUFFIX.len()
+                && b.ends_with(NIX_DERIVATION_SUFFIX)
+                && !b.starts_with('.')
+                && !b.contains(['/', '\\', '\0', '\n', '\r'])
+        })
         .ok_or_else(|| RunError::Eval(format!("invalid derivation path '{drv_path}'")))?;
 
     let dumped = dump_dir.join(basename);
-    let candidate = if dumped.is_file() {
+    let candidate = if dumped.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) {
         dumped
     } else {
         let in_store = Path::new(NIX_STORE_PREFIX).join(basename);
-        if in_store.is_file() {
+        if in_store.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file()) {
             in_store
         } else {
             return Err(RunError::Eval(format!(
@@ -638,7 +651,7 @@ fn read_dumped_drv(dump_dir: &Path, drv_path: &str) -> Result<Derivation, RunErr
         }
     };
 
-    let meta = fs::metadata(&candidate)
+    let meta = fs::symlink_metadata(&candidate)
         .map_err(|err| RunError::Internal(format!("failed to stat '{}': {err}", candidate.display())))?;
     if usize::try_from(meta.len()).unwrap_or(usize::MAX) > MAX_DRV_BYTES {
         return Err(RunError::Eval(format!(
@@ -657,7 +670,28 @@ fn read_dumped_drv(dump_dir: &Path, drv_path: &str) -> Result<Derivation, RunErr
     })
 }
 
-fn json_value_to_env_string(value: &serde_json::Value) -> Option<String> {
+fn flatten_json_array_parts(items: &[serde_json::Value], depth: usize, parts: &mut Vec<String>) -> Option<()> {
+    if depth > MAX_JSON_ARRAY_DEPTH {
+        return None;
+    }
+    for item in items {
+        match item {
+            serde_json::Value::String(s) => {
+                if !s.is_empty() {
+                    parts.push(s.clone());
+                }
+            }
+            serde_json::Value::Number(n) => parts.push(n.to_string()),
+            serde_json::Value::Bool(true) => parts.push("1".to_string()),
+            serde_json::Value::Bool(false) | serde_json::Value::Null => {}
+            serde_json::Value::Array(nested) => flatten_json_array_parts(nested, depth + 1, parts)?,
+            serde_json::Value::Object(_) => return None,
+        }
+    }
+    Some(())
+}
+
+fn json_value_to_env_string(value: &serde_json::Value, array_separator: &str) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Bool(b) => Some(if *b { "1".to_string() } else { String::new() }),
@@ -665,15 +699,8 @@ fn json_value_to_env_string(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => Some(String::new()),
         serde_json::Value::Array(items) => {
             let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    serde_json::Value::String(s) => parts.push(s.clone()),
-                    serde_json::Value::Number(n) => parts.push(n.to_string()),
-                    serde_json::Value::Bool(b) => parts.push(if *b { "1".to_string() } else { String::new() }),
-                    _ => return None,
-                }
-            }
-            Some(parts.join(" "))
+            flatten_json_array_parts(items, 0, &mut parts)?;
+            Some(parts.join(array_separator))
         }
         serde_json::Value::Object(_) => None,
     }
@@ -693,7 +720,12 @@ fn flatten_derivation_env(drv: &Derivation) -> Result<(BTreeMap<String, String>,
         .as_object()
         .ok_or_else(|| RunError::Eval("structured-attrs __json is not a JSON object".to_string()))?;
     for (key, val) in obj {
-        if let Some(s) = json_value_to_env_string(val) {
+        let sep = match key.as_str() {
+            "PATH" => ":",
+            "shellHook" => "\n",
+            _ => " ",
+        };
+        if let Some(s) = json_value_to_env_string(val, sep) {
             env.insert(key.clone(), s);
         }
     }
@@ -755,24 +787,22 @@ fn is_valid_env_identifier(key: &str) -> bool {
 
 /// First `/nix/store/<hash>-<name>` root contained in `text`, if any.
 fn store_path_root(text: &str) -> Option<String> {
-    let mut found = BTreeSet::new();
-    scan_nix_store_paths(text, &mut found).ok()?;
-    let rel = text.find(NIX_STORE_PREFIX)?;
-    found.into_iter().find(|root| text[rel..].starts_with(root.as_str()))
+    next_nix_store_path_span(text, 0).map(|(start, end)| text[start..end].to_string())
 }
 
 fn push_path_entry(entry: &str, entries: &mut Vec<PathBuf>, seen: &mut BTreeSet<String>) -> Result<(), RunError> {
-    if crate::flake_devshell_bridge::is_nix_sandbox_path_entry(entry)
-        || entry.starts_with('$')
-        || entry.starts_with(NIX_HOMELESS_SHELTER)
+    let trimmed = entry.trim();
+    if crate::flake_devshell_bridge::is_nix_sandbox_path_entry(trimmed)
+        || trimmed.starts_with('$')
+        || trimmed.starts_with(NIX_HOMELESS_SHELTER)
     {
         return Ok(());
     }
-    if seen.insert(entry.to_string()) {
+    if seen.insert(trimmed.to_string()) {
         if entries.len() >= MAX_PATH_ENTRIES {
             return Err(RunError::Eval(format!("devShell PATH entry count exceeds limit of {MAX_PATH_ENTRIES}")));
         }
-        entries.push(PathBuf::from(entry));
+        entries.push(PathBuf::from(trimmed));
     }
     Ok(())
 }
@@ -784,7 +814,8 @@ fn devshell_bin_path_entries(env: &BTreeMap<String, String>) -> Result<Vec<PathB
         let Some(val) = env.get(*key) else {
             continue;
         };
-        for token in val.split_whitespace() {
+        for raw_token in val.split_whitespace() {
+            let token = raw_token.trim_end_matches('/');
             if let Some(root) = store_path_root(token)
                 && root == token
             {
@@ -1440,7 +1471,8 @@ fn sanitize_devshell_lock(lock: &mut FlakeDevShellLock) {
     });
     lock.sidecar.path_entries.retain(|entry| {
         let s = entry.to_string_lossy();
-        !s.is_empty() && s != NIX_PATH_NOT_SET_SENTINEL && !s.starts_with(NIX_HOMELESS_SHELTER)
+        let trimmed = s.trim();
+        !crate::flake_devshell_bridge::is_nix_sandbox_path_entry(trimmed) && !trimmed.starts_with(NIX_HOMELESS_SHELTER)
     });
 }
 
@@ -1495,18 +1527,7 @@ fn parse_print_dev_env_bash(
 
         if key == "PATH" {
             for seg in val.split(':') {
-                let seg = seg.trim();
-                if seg.is_empty() || seg == NIX_PATH_NOT_SET_SENTINEL || seg.starts_with('$') {
-                    continue;
-                }
-                if path_seen.insert(seg.to_string()) {
-                    if path_entries.len() >= MAX_PATH_ENTRIES {
-                        return Err(RunError::Eval(format!(
-                            "devShell PATH entry count exceeds limit of {MAX_PATH_ENTRIES}"
-                        )));
-                    }
-                    path_entries.push(PathBuf::from(seg));
-                }
+                push_path_entry(seg, &mut path_entries, &mut path_seen)?;
             }
         } else if key == "shellHook" {
             if !val.trim().is_empty() {
@@ -1633,20 +1654,17 @@ fn unescape_ansi_c_string(inner: &str) -> String {
     out
 }
 
-fn scan_nix_store_paths(text: &str, out: &mut BTreeSet<String>) -> Result<(), RunError> {
+fn next_nix_store_path_span(text: &str, mut cursor: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let prefix_bytes = NIX_STORE_PREFIX.as_bytes();
     let min_tail_len = NIX_STORE_HASH_LEN + 2;
-    let mut cursor = 0usize;
 
     while cursor < bytes.len() {
-        let Some(rel_offset) = text[cursor..].find(NIX_STORE_PREFIX) else {
-            break;
-        };
+        let rel_offset = text[cursor..].find(NIX_STORE_PREFIX)?;
         let start = cursor + rel_offset;
         let hash_start = start + prefix_bytes.len();
         if hash_start + min_tail_len > bytes.len() {
-            break;
+            return None;
         }
         let hash_end = hash_start + NIX_STORE_HASH_LEN;
         let valid_hash = bytes[hash_start..hash_end].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
@@ -1665,15 +1683,23 @@ fn scan_nix_store_paths(text: &str, out: &mut BTreeSet<String>) -> Result<(), Ru
         if name_end > name_start && bytes[name_start] != b'.' {
             let candidate = &text[start..name_end];
             if !candidate.ends_with(NIX_DERIVATION_SUFFIX) {
-                if !out.contains(candidate) && out.len() >= MAX_STORE_PATHS {
-                    return Err(RunError::Eval(format!(
-                        "devShell store_paths count exceeds limit of {MAX_STORE_PATHS}"
-                    )));
-                }
-                out.insert(candidate.to_string());
+                return Some((start, name_end));
             }
         }
         cursor = name_end.max(hash_start);
+    }
+    None
+}
+
+fn scan_nix_store_paths(text: &str, out: &mut BTreeSet<String>) -> Result<(), RunError> {
+    let mut cursor = 0usize;
+    while let Some((start, end)) = next_nix_store_path_span(text, cursor) {
+        let candidate = &text[start..end];
+        if !out.contains(candidate) && out.len() >= MAX_STORE_PATHS {
+            return Err(RunError::Eval(format!("devShell store_paths count exceeds limit of {MAX_STORE_PATHS}")));
+        }
+        out.insert(candidate.to_string());
+        cursor = end;
     }
     Ok(())
 }
@@ -2747,5 +2773,176 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{missing_drv}/bin"))));
         assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{tool_root}/bin"))));
         assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{coreutils_root}/bin"))));
+    }
+
+    #[test]
+    fn structured_attrs_json_flattens_nested_arrays_nulls_and_path_array() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = sp('d', "structured-nested.drv");
+        let bash = format!("{}/bin/bash", sp('b', "bash-5.3"));
+        let curl_bin = sp('1', "curl-8.9.1-bin");
+        let curl_dev = sp('2', "curl-8.9.1-dev");
+        let extra_tool = sp('3', "extra-tool-1.0");
+        let json = serde_json::json!({
+            "name": "structured-nested",
+            "nativeBuildInputs": [curl_bin, null, false, [curl_dev]],
+            "buildInputs": [null, format!("{extra_tool}/")],
+            "PATH": ["", "   ", "/path-not-set", format!(" {extra_tool}/libexec "), "/build/bin"],
+            "shellHook": ["export HOOK_A=1", "export HOOK_B=2"],
+            "CUSTOM_VAR": "structured-ok",
+            "BOOL_FALSE": false,
+            "NULL_VAR": null,
+            "OBJ_IGNORED": { "k": "v" }
+        })
+        .to_string();
+        let drv = aterm_drv(&[("out", &sp('4', "structured-nested"))], &[], &[], &bash, &[("__json", &json)]);
+        fs::write(tmp.path().join(Path::new(&root).file_name().unwrap()), drv).unwrap();
+
+        let lock = devshell_lock_from_dumped_drvs(tmp.path(), &root, "default", "x86_64-linux", None).unwrap();
+        assert_eq!(lock.sidecar.env.get("CUSTOM_VAR").map(String::as_str), Some("structured-ok"));
+        assert_eq!(lock.sidecar.env.get("BOOL_FALSE").map(String::as_str), Some(""));
+        assert_eq!(lock.sidecar.env.get("NULL_VAR").map(String::as_str), Some(""));
+        assert!(!lock.sidecar.env.contains_key("OBJ_IGNORED"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("export HOOK_A=1\nexport HOOK_B=2"));
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{curl_bin}/bin")),
+            PathBuf::from(format!("{curl_dev}/bin")),
+            PathBuf::from(format!("{extra_tool}/bin")),
+            PathBuf::from(format!("{extra_tool}/libexec")),
+        ]);
+        assert!(lock.store_paths.contains(&curl_bin));
+        assert!(lock.store_paths.contains(&curl_dev));
+        assert!(lock.store_paths.contains(&extra_tool));
+
+        // Invalid JSON and non-object JSON in __json fail cleanly.
+        let bad_json_drv = sp('5', "bad-json.drv");
+        let drv_bad = aterm_drv(&[("out", &sp('6', "bad-json"))], &[], &[], &bash, &[("__json", "{not-json")]);
+        fs::write(tmp.path().join(Path::new(&bad_json_drv).file_name().unwrap()), drv_bad).unwrap();
+        assert!(devshell_lock_from_dumped_drvs(tmp.path(), &bad_json_drv, "default", "x86_64-linux", None).is_err());
+
+        let arr_json_drv = sp('7', "arr-json.drv");
+        let drv_arr = aterm_drv(&[("out", &sp('8', "arr-json"))], &[], &[], &bash, &[("__json", "[1,2,3]")]);
+        fs::write(tmp.path().join(Path::new(&arr_json_drv).file_name().unwrap()), drv_arr).unwrap();
+        assert!(devshell_lock_from_dumped_drvs(tmp.path(), &arr_json_drv, "default", "x86_64-linux", None).is_err());
+
+        // Overly deep nested arrays return None instead of recursing unboundedly.
+        let mut deep = serde_json::Value::String("leaf".to_string());
+        for _ in 0..(MAX_JSON_ARRAY_DEPTH + 4) {
+            deep = serde_json::Value::Array(vec![deep]);
+        }
+        assert_eq!(json_value_to_env_string(&deep, " "), None);
+    }
+
+    #[test]
+    fn store_path_root_and_path_entries_handle_multi_output_and_whitespace_segments() {
+        let base_pkg = sp('a', "curl-8.9.1");
+        let bin_pkg = sp('a', "curl-8.9.1-bin");
+        let dev_pkg = sp('a', "curl-8.9.1-dev");
+
+        // Multi-output `-bin` path before shorter base prefix must NOT be truncated to base_pkg.
+        let combined = format!("{bin_pkg} {base_pkg}");
+        assert_eq!(store_path_root(&combined).as_deref(), Some(bin_pkg.as_str()));
+        assert_eq!(store_path_root(&format!("{dev_pkg}/bin/curl-config")).as_deref(), Some(dev_pkg.as_str()));
+        // Invalid leading `/nix/store/bad` must not mask a valid store path after it.
+        assert_eq!(store_path_root(&format!("/nix/store/short {bin_pkg}")).as_deref(), Some(bin_pkg.as_str()));
+
+        // Empty, whitespace-only, sandbox, and homeless-shelter PATH segments are dropped everywhere.
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        for seg in [
+            "",
+            "   ",
+            "\t",
+            "/path-not-set",
+            "/build",
+            "/build/bin",
+            "/homeless-shelter/bin",
+            "$PATH",
+            &format!("  {bin_pkg}/bin  "),
+            &format!("{dev_pkg}/bin"),
+            &format!("{bin_pkg}/bin"),
+        ] {
+            push_path_entry(seg, &mut entries, &mut seen).unwrap();
+        }
+        assert_eq!(entries, vec![
+            PathBuf::from(format!("{bin_pkg}/bin")),
+            PathBuf::from(format!("{dev_pkg}/bin")),
+        ]);
+
+        // Sanitizer also prunes whitespace-only and /build entries.
+        let mut lock = FlakeDevShellLock {
+            schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: DEFAULT_DEVSHELL_NAME.to_string(),
+            system: "x86_64-linux".to_string(),
+            flake_lock_blake3: None,
+            drv_path: None,
+            store_paths: Vec::new(),
+            sidecar: ShellSidecar {
+                version: SUPPORTED_SIDECAR_VERSION,
+                env: BTreeMap::new(),
+                path_entries: vec![
+                    PathBuf::from("   "),
+                    PathBuf::from("/build/tools"),
+                    PathBuf::from(format!("{bin_pkg}/bin")),
+                ],
+                hook: None,
+            },
+        };
+        sanitize_devshell_lock(&mut lock);
+        assert_eq!(lock.sidecar.path_entries, vec![PathBuf::from(format!("{bin_pkg}/bin"))]);
+    }
+
+    #[test]
+    fn read_dumped_drv_rejects_traversal_symlinks_empty_and_malformed_aterm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = format!("{}/bin/bash", sp('b', "bash-5.3"));
+
+        // Non-/nix/store and traversal paths must be rejected fail-closed even when ending in `.drv`.
+        for bad_path in [
+            "../etc/evil.drv",
+            "/tmp/evil.drv",
+            "/nix/store/sub/evil.drv",
+            "/nix/store/.drv",
+            "/nix/store/.hidden.drv",
+            "/nix/store/bad\nname.drv",
+            "evil.drv",
+        ] {
+            let err = read_dumped_drv(tmp.path(), bad_path).unwrap_err().to_string();
+            assert!(err.contains("invalid derivation path"), "for {bad_path}: {err}");
+        }
+
+        // Empty and truncated/trailing-garbage ATerm files return clean Eval errors.
+        let empty_drv = sp('1', "empty.drv");
+        fs::write(tmp.path().join(Path::new(&empty_drv).file_name().unwrap()), b"").unwrap();
+        assert!(read_dumped_drv(tmp.path(), &empty_drv).is_err());
+
+        let trailing_drv = sp('2', "trailing.drv");
+        let valid_aterm = aterm_drv(&[("out", &sp('3', "trailing"))], &[], &[], &bash, &[]);
+        fs::write(tmp.path().join(Path::new(&trailing_drv).file_name().unwrap()), format!("{valid_aterm}GARBAGE"))
+            .unwrap();
+        assert!(read_dumped_drv(tmp.path(), &trailing_drv).is_err());
+
+        // Symlink inside dump_dir must NOT be followed.
+        let outside = tmp.path().join("outside-valid.drv");
+        fs::write(&outside, &valid_aterm).unwrap();
+        let sym_drv = sp('4', "symlinked.drv");
+        std::os::unix::fs::symlink(&outside, tmp.path().join(Path::new(&sym_drv).file_name().unwrap())).unwrap();
+        assert!(read_dumped_drv(tmp.path(), &sym_drv).is_err());
+
+        // Input derivation missing requested output name returns a clean error.
+        let sub_drv = sp('5', "sub.drv");
+        fs::write(
+            tmp.path().join(Path::new(&sub_drv).file_name().unwrap()),
+            aterm_drv(&[("out", &sp('6', "sub"))], &[], &[], &bash, &[]),
+        )
+        .unwrap();
+        let root_drv = sp('7', "missing-out.drv");
+        fs::write(
+            tmp.path().join(Path::new(&root_drv).file_name().unwrap()),
+            aterm_drv(&[("out", &sp('8', "missing-out"))], &[(sub_drv.as_str(), &["nonexistent"])], &[], &bash, &[]),
+        )
+        .unwrap();
+        let err = parse_dumped_devshell_drv(tmp.path(), &root_drv).unwrap_err().to_string();
+        assert!(err.contains("no output named 'nonexistent'"), "{err}");
     }
 }

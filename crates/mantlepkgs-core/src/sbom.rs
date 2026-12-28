@@ -22,6 +22,8 @@ pub const CYCLONEDX_SPEC_VERSION: &str = "1.5";
 pub const SPDX_VERSION_2_3: &str = "SPDX-2.3";
 pub const SPDX_DATA_LICENSE: &str = "CC0-1.0";
 pub const SPDX_DOCUMENT_ID: &str = "SPDXRef-DOCUMENT";
+pub const MAX_CARGO_LOCK_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SBOM_COMPONENTS: usize = 65_536;
 
 const CYCLONEDX_SERIAL_DOMAIN: &[u8] = b"mantle.sbom.cyclonedx.v1.5";
 const SPDX_NAMESPACE_DOMAIN: &[u8] = b"mantle.sbom.spdx.v2.3";
@@ -97,7 +99,7 @@ enum LockSection {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LockArrayState {
     Idle,
-    Dependencies,
+    Dependencies { expect_comma: bool },
 }
 
 struct ParsedLockPackage {
@@ -126,6 +128,9 @@ impl ParsedLockPackage {
 /// `SbomComponent` entries with `pkg:cargo/<name>@<version>` PURLs, SHA-256
 /// checksums, and resolved dependency edges.
 pub fn parse_cargo_lock_components(cargo_lock_toml: &str) -> Result<Vec<SbomComponent>, String> {
+    if cargo_lock_toml.len() > MAX_CARGO_LOCK_BYTES {
+        return Err(format!("Cargo.lock input exceeds maximum size of {MAX_CARGO_LOCK_BYTES} bytes"));
+    }
     if cargo_lock_toml.trim().is_empty() {
         return Err("Cargo.lock input is empty".into());
     }
@@ -201,23 +206,40 @@ fn parse_lock_packages(cargo_lock_toml: &str) -> Result<Vec<ParsedLockPackage>, 
             continue;
         }
 
-        if array_state == LockArrayState::Dependencies {
+        if let LockArrayState::Dependencies { expect_comma } = array_state {
             let pkg = current.as_mut().ok_or_else(|| format!("internal parser state error at line {line_number}"))?;
-            array_state = parse_toml_string_array_fragment(line, line_number, &mut pkg.raw_dependencies)?;
+            array_state = parse_toml_string_array_fragment(line, line_number, expect_comma, &mut pkg.raw_dependencies)?;
             continue;
         }
 
-        if line == "[[package]]" {
-            flush_lock_package(&mut current, &mut packages)?;
-            current = Some(ParsedLockPackage::new(line_number));
-            section = LockSection::Package;
-            continue;
-        }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            flush_lock_package(&mut current, &mut packages)?;
-            section = LockSection::Other;
-            continue;
+        if line.starts_with('[') {
+            if let Some(inner) = line.strip_prefix("[[").and_then(|rest| rest.strip_suffix("]]")) {
+                let table_name = inner.trim();
+                if table_name.is_empty() || table_name.contains(['[', ']']) {
+                    return Err(format!("malformed TOML array table header at line {line_number}"));
+                }
+                flush_lock_package(&mut current, &mut packages)?;
+                if table_name == "package" {
+                    current = Some(ParsedLockPackage::new(line_number));
+                    section = LockSection::Package;
+                } else {
+                    section = LockSection::Other;
+                }
+                continue;
+            }
+            if !line.starts_with("[[")
+                && !line.ends_with("]]")
+                && let Some(inner) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'))
+            {
+                let table_name = inner.trim();
+                if table_name.is_empty() || table_name.contains(['[', ']']) {
+                    return Err(format!("malformed TOML table header at line {line_number}"));
+                }
+                flush_lock_package(&mut current, &mut packages)?;
+                section = LockSection::Other;
+                continue;
+            }
+            return Err(format!("malformed TOML table header at line {line_number}"));
         }
 
         let Some((raw_key, raw_value)) = line.split_once('=') else {
@@ -242,7 +264,7 @@ fn parse_lock_packages(cargo_lock_toml: &str) -> Result<Vec<ParsedLockPackage>, 
         }
     }
 
-    if array_state == LockArrayState::Dependencies {
+    if matches!(array_state, LockArrayState::Dependencies { .. }) {
         return Err("unterminated dependencies array in Cargo.lock".into());
     }
     flush_lock_package(&mut current, &mut packages)?;
@@ -265,17 +287,13 @@ fn apply_package_field(
     match key {
         "name" => {
             let parsed = parse_toml_basic_string(value, line_number)?;
-            if parsed.is_empty() {
-                return Err(format!("empty package name at line {line_number}"));
-            }
+            validate_non_empty_text(&parsed, "package name")?;
             pkg.name = Some(parsed);
             Ok(LockArrayState::Idle)
         }
         "version" => {
             let parsed = parse_toml_basic_string(value, line_number)?;
-            if parsed.is_empty() {
-                return Err(format!("empty package version at line {line_number}"));
-            }
+            validate_non_empty_text(&parsed, "package version")?;
             pkg.version = Some(parsed);
             Ok(LockArrayState::Idle)
         }
@@ -294,7 +312,7 @@ fn apply_package_field(
             let Some(after_open) = value.strip_prefix('[') else {
                 return Err(format!("expected '[' for dependencies at line {line_number}"));
             };
-            parse_toml_string_array_fragment(after_open, line_number, &mut pkg.raw_dependencies)
+            parse_toml_string_array_fragment(after_open, line_number, false, &mut pkg.raw_dependencies)
         }
         _ => Ok(LockArrayState::Idle),
     }
@@ -312,6 +330,9 @@ fn flush_lock_package(
     }
     if pkg.version.is_none() {
         return Err(format!("Cargo.lock [[package]] at line {} missing 'version'", pkg.line_number));
+    }
+    if packages.len() >= MAX_SBOM_COMPONENTS {
+        return Err(format!("Cargo.lock exceeds maximum component limit of {MAX_SBOM_COMPONENTS}"));
     }
     packages.push(pkg);
     Ok(())
@@ -340,10 +361,14 @@ fn strip_toml_comment(line: &str) -> Result<&str, String> {
 
 fn parse_toml_basic_string(raw: &str, line_number: usize) -> Result<String, String> {
     let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+    if !trimmed.starts_with('"') {
         return Err(format!("expected double-quoted string at line {line_number}"));
-    };
-    unescape_toml_string(inner, line_number)
+    }
+    let (parsed, tail) = consume_quoted_prefix(trimmed, line_number)?;
+    if !tail.trim().is_empty() {
+        return Err(format!("unexpected trailing tokens after string literal at line {line_number}"));
+    }
+    Ok(parsed)
 }
 
 fn unescape_toml_string(inner: &str, line_number: usize) -> Result<String, String> {
@@ -370,6 +395,7 @@ fn unescape_toml_string(inner: &str, line_number: usize) -> Result<String, Strin
 fn parse_toml_string_array_fragment(
     fragment: &str,
     line_number: usize,
+    mut expect_comma: bool,
     out: &mut Vec<String>,
 ) -> Result<LockArrayState, String> {
     let mut rest = fragment.trim_start();
@@ -381,17 +407,26 @@ fn parse_toml_string_array_fragment(
             return Ok(LockArrayState::Idle);
         }
         if let Some(after_comma) = rest.strip_prefix(',') {
+            if !expect_comma {
+                return Err(format!("unexpected ',' in dependencies array at line {line_number}"));
+            }
+            expect_comma = false;
             rest = after_comma.trim_start();
             continue;
+        }
+        if expect_comma {
+            return Err(format!("expected ',' or ']' in dependencies array at line {line_number}"));
         }
         if !rest.starts_with('"') {
             return Err(format!("expected quoted dependency string at line {line_number}"));
         }
         let (parsed, tail) = consume_quoted_prefix(rest, line_number)?;
+        validate_non_empty_text(&parsed, "Cargo.lock dependency")?;
         out.push(parsed);
+        expect_comma = true;
         rest = tail.trim_start();
     }
-    Ok(LockArrayState::Dependencies)
+    Ok(LockArrayState::Dependencies { expect_comma })
 }
 
 fn consume_quoted_prefix(input: &str, line_number: usize) -> Result<(String, &str), String> {
@@ -464,17 +499,22 @@ fn validate_document_header(input: &SbomDocumentInput) -> Result<(), String> {
 fn normalize_components(
     raw_components: &[SbomComponent],
 ) -> Result<(Vec<NormalizedComponent>, BTreeSet<usize>), String> {
+    if raw_components.len() > MAX_SBOM_COMPONENTS {
+        return Err(format!("SBOM input exceeds maximum component limit of {MAX_SBOM_COMPONENTS}"));
+    }
     let mut prepared = Vec::with_capacity(raw_components.len());
     for raw in raw_components {
         prepared.push(sanitize_component(raw)?);
     }
     prepared.sort();
+    let coalesced = dedup_and_coalesce_components(prepared);
+    let coalesced_len = coalesced.len();
 
     let mut used_bom_refs = BTreeSet::new();
     let mut used_spdx_ids = BTreeSet::new();
-    let mut normalized = Vec::with_capacity(prepared.len());
+    let mut normalized = Vec::with_capacity(coalesced_len);
 
-    for component in prepared {
+    for component in coalesced {
         let bom_ref = allocate_unique_bom_ref(&component.purl, &mut used_bom_refs);
         let spdx_id = allocate_unique_spdx_id(&component.name, &component.version, &component.purl, &mut used_spdx_ids);
         normalized.push(NormalizedComponent {
@@ -487,15 +527,52 @@ fn normalize_components(
     }
 
     let depended_on = wire_component_dependencies(&mut normalized);
-    debug_assert_eq!(normalized.len(), raw_components.len());
+    debug_assert_eq!(normalized.len(), coalesced_len);
     Ok((normalized, depended_on))
+}
+
+fn components_share_identity(left: &SbomComponent, right: &SbomComponent) -> bool {
+    left.name == right.name
+        && left.version == right.version
+        && left.purl == right.purl
+        && left.component_type == right.component_type
+        && left.store_path == right.store_path
+        && left.sha256 == right.sha256
+        && left.blake3_digest == right.blake3_digest
+}
+
+fn merge_sorted_unique(target: &mut Vec<String>, extra: Vec<String>) {
+    if extra.is_empty() {
+        return;
+    }
+    target.extend(extra);
+    target.sort();
+    target.dedup();
+}
+
+fn dedup_and_coalesce_components(sorted_components: Vec<SbomComponent>) -> Vec<SbomComponent> {
+    let mut coalesced: Vec<SbomComponent> = Vec::with_capacity(sorted_components.len());
+    for component in sorted_components {
+        if let Some(last) = coalesced.last_mut()
+            && components_share_identity(last, &component)
+        {
+            merge_sorted_unique(&mut last.licenses, component.licenses);
+            merge_sorted_unique(&mut last.remediated_cves, component.remediated_cves);
+            merge_sorted_unique(&mut last.depends_on, component.depends_on);
+            continue;
+        }
+        coalesced.push(component);
+    }
+    coalesced
 }
 
 fn sanitize_component(raw: &SbomComponent) -> Result<SbomComponent, String> {
     validate_non_empty_text(&raw.name, "component.name")?;
     validate_non_empty_text(&raw.version, "component.version")?;
+    let name = raw.name.trim();
+    let version = raw.version.trim();
     let purl = if raw.purl.trim().is_empty() {
-        format_mantle_purl(&raw.name, &raw.version)
+        format_mantle_purl(name, version)
     } else {
         validate_non_empty_text(&raw.purl, "component.purl")?;
         raw.purl.trim().to_string()
@@ -520,8 +597,8 @@ fn sanitize_component(raw: &SbomComponent) -> Result<SbomComponent, String> {
     let depends_on = normalize_string_list(&raw.depends_on, "component.depends_on")?;
 
     Ok(SbomComponent {
-        name: raw.name.trim().to_string(),
-        version: raw.version.trim().to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
         purl,
         component_type: raw.component_type,
         store_path,
@@ -1366,5 +1443,308 @@ ignored = "value"
         let mut bad_digest = valid_input;
         bad_digest.components[0].sha256 = Some("not-hex".into());
         assert!(render_sbom_json(&bad_digest, SbomFormat::CycloneDx15).is_err());
+    }
+
+    #[test]
+    fn parse_and_render_multi_version_dependencies_preserve_distinct_edges() {
+        let lockfile = r#"
+version = 4
+
+[[package]]
+name = "proc-macro-host"
+version = "0.1.0"
+dependencies = [
+ "syn 1.0.109",
+ "syn 2.0.117 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "syn"
+version = "1.0.109"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b"
+
+[[package]]
+name = "syn"
+version = "2.0.117"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+"#;
+
+        let components = parse_cargo_lock_components(lockfile).expect("multi-version lockfile parses");
+        assert_eq!(components.len(), 3);
+        let host = components.iter().find(|c| c.name == "proc-macro-host").expect("host present");
+        assert_eq!(host.depends_on, vec!["pkg:cargo/syn@1.0.109".to_string(), "pkg:cargo/syn@2.0.117".to_string(),]);
+
+        let input = SbomDocumentInput {
+            project_name: "proc-macro-host".into(),
+            project_version: "0.1.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components,
+        };
+
+        let cdx_json = render_sbom_json(&input, SbomFormat::CycloneDx15).expect("CycloneDX renders");
+        let cdx: Value = serde_json::from_str(&cdx_json).expect("valid CycloneDX JSON");
+        let host_cdx_dep = cdx["dependencies"]
+            .as_array()
+            .expect("dependencies")
+            .iter()
+            .find(|d| d["ref"] == "pkg:cargo/proc-macro-host@0.1.0")
+            .expect("host dependency entry");
+        assert_eq!(host_cdx_dep["dependsOn"], serde_json::json!(["pkg:cargo/syn@1.0.109", "pkg:cargo/syn@2.0.117"]));
+
+        let spdx_json = render_sbom_json(&input, SbomFormat::Spdx23).expect("SPDX renders");
+        let spdx: Value = serde_json::from_str(&spdx_json).expect("valid SPDX JSON");
+        let rels = spdx["relationships"].as_array().expect("relationships");
+        assert!(rels.iter().any(|r| {
+            r["spdxElementId"] == "SPDXRef-Package-proc-macro-host-0.1.0"
+                && r["relationshipType"] == "DEPENDS_ON"
+                && r["relatedSpdxElement"] == "SPDXRef-Package-syn-1.0.109"
+        }));
+        assert!(rels.iter().any(|r| {
+            r["spdxElementId"] == "SPDXRef-Package-proc-macro-host-0.1.0"
+                && r["relationshipType"] == "DEPENDS_ON"
+                && r["relatedSpdxElement"] == "SPDXRef-Package-syn-2.0.117"
+        }));
+    }
+
+    #[test]
+    fn git_and_workspace_crates_without_checksum_omit_empty_hash_arrays() {
+        let lockfile = r#"
+version = 4
+
+[[package]]
+name = "local-workspace-app"
+version = "0.2.0"
+dependencies = [
+ "git-dep",
+]
+
+[[package]]
+name = "git-dep"
+version = "0.3.0"
+source = "git+https://github.com/OnixResearch/example.git?branch=main#0123456789abcdef"
+"#;
+
+        let components = parse_cargo_lock_components(lockfile).expect("checksumless workspace/git lockfile parses");
+        assert_eq!(components.len(), 2);
+        assert!(components.iter().all(|c| c.sha256.is_none()));
+
+        let input = SbomDocumentInput {
+            project_name: "local-workspace-app".into(),
+            project_version: "0.2.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components,
+        };
+
+        let cdx: Value =
+            serde_json::from_str(&render_sbom_json(&input, SbomFormat::CycloneDx15).expect("CycloneDX renders"))
+                .expect("valid CycloneDX JSON");
+        for comp in cdx["components"].as_array().expect("components") {
+            assert!(comp.get("hashes").is_none(), "checksumless component must not emit empty hashes array");
+        }
+
+        let spdx: Value = serde_json::from_str(&render_sbom_json(&input, SbomFormat::Spdx23).expect("SPDX renders"))
+            .expect("valid SPDX JSON");
+        for pkg in spdx["packages"].as_array().expect("packages") {
+            assert!(pkg.get("checksums").is_none(), "checksumless package must not emit empty checksums array");
+        }
+    }
+
+    #[test]
+    fn special_characters_and_build_metadata_produce_encoded_purls_and_collision_free_spdx_ids() {
+        let lockfile = r#"
+version = 4
+
+[[package]]
+name = "my_crate.ext"
+version = "1.0.0+spec-1.1.0"
+dependencies = [
+ "my-crate.ext 1.0.0-spec-1.1.0",
+]
+
+[[package]]
+name = "my-crate.ext"
+version = "1.0.0-spec-1.1.0"
+"#;
+
+        let components = parse_cargo_lock_components(lockfile).expect("special char lockfile parses");
+        let under = components.iter().find(|c| c.name == "my_crate.ext").expect("my_crate.ext present");
+        assert_eq!(under.purl, "pkg:cargo/my_crate.ext@1.0.0%2Bspec-1.1.0");
+        assert_eq!(under.depends_on, vec!["pkg:cargo/my-crate.ext@1.0.0-spec-1.1.0".to_string()]);
+
+        let input = SbomDocumentInput {
+            project_name: "special_host".into(),
+            project_version: "1.0.0+build.42".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components,
+        };
+
+        let cdx: Value =
+            serde_json::from_str(&render_sbom_json(&input, SbomFormat::CycloneDx15).expect("CycloneDX renders"))
+                .expect("valid CycloneDX JSON");
+        assert_eq!(cdx["metadata"]["component"]["purl"], "pkg:mantle/special_host@1.0.0%2Bbuild.42");
+
+        let spdx: Value = serde_json::from_str(&render_sbom_json(&input, SbomFormat::Spdx23).expect("SPDX renders"))
+            .expect("valid SPDX JSON");
+        let packages = spdx["packages"].as_array().expect("packages");
+        let mut spdx_ids = BTreeSet::new();
+        for pkg in packages {
+            let id = pkg["SPDXID"].as_str().expect("SPDXID string");
+            let suffix = id.strip_prefix("SPDXRef-").expect("SPDXRef- prefix");
+            assert!(
+                suffix.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.'),
+                "SPDXID '{id}' contains invalid characters"
+            );
+            assert!(spdx_ids.insert(id), "duplicate SPDXID '{id}'");
+        }
+        assert_eq!(spdx_ids.len(), 3);
+    }
+
+    #[test]
+    fn parse_cargo_lock_rejects_malformed_truncated_unclosed_and_oversized_inputs() {
+        let cases = [
+            // Unclosed string quote on name
+            "version = 4\n[[package]]\nname = \"unterminated\nversion = \"1.0.0\"\n",
+            // Truncated array-table header
+            "version = 4\n[[package]\nname = \"a\"\nversion = \"1.0.0\"\n",
+            // Mismatched table header brackets
+            "version = 4\n[package]]\nname = \"a\"\nversion = \"1.0.0\"\n",
+            // Empty table header
+            "version = 4\n[]\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n",
+            // Extra quoted token on scalar field
+            "version = 4\n[[package]]\nname = \"a\" \"b\"\nversion = \"1.0.0\"\n",
+            // Missing comma between dependency entries
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"b\" \"c\"]\n",
+            // Leading comma in dependencies
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [,\"b\"]\n",
+            // Double comma in dependencies
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"b\",,\"c\"]\n",
+            // Unclosed dependency quote
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"b]\n",
+            // Escaped control character in package name
+            "version = 4\n[[package]]\nname = \"bad\\nname\"\nversion = \"1.0.0\"\n",
+            // Empty dependency entry
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [\"\"]\n",
+        ];
+        for (idx, bad) in cases.iter().enumerate() {
+            assert!(parse_cargo_lock_components(bad).is_err(), "malformed case {idx} must return Err");
+        }
+
+        let oversized_lock = " ".repeat(MAX_CARGO_LOCK_BYTES + 1);
+        let err = parse_cargo_lock_components(&oversized_lock).expect_err("oversized Cargo.lock must error");
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+
+        let oversized_components = SbomDocumentInput {
+            project_name: "oversized".into(),
+            project_version: "1.0.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components: vec![
+                SbomComponent {
+                    name: "c".into(),
+                    version: "1.0.0".into(),
+                    purl: String::new(),
+                    component_type: SbomComponentKind::Library,
+                    store_path: None,
+                    sha256: None,
+                    blake3_digest: None,
+                    licenses: Vec::new(),
+                    remediated_cves: Vec::new(),
+                    depends_on: Vec::new(),
+                };
+                MAX_SBOM_COMPONENTS + 1
+            ],
+        };
+        let comp_err = render_sbom_json(&oversized_components, SbomFormat::CycloneDx15)
+            .expect_err("oversized component list must error");
+        assert!(comp_err.contains("exceeds maximum component limit"), "unexpected error: {comp_err}");
+    }
+
+    #[test]
+    fn render_sbom_deterministically_deduplicates_and_coalesces_duplicate_components() {
+        let base_a = SbomComponent {
+            name: " openssl ".into(),
+            version: " 3.4.0 ".into(),
+            purl: String::new(),
+            component_type: SbomComponentKind::Library,
+            store_path: Some("/mantle/store/abc-openssl-3.4.0".into()),
+            sha256: Some(SAMPLE_SHA256_A.into()),
+            blake3_digest: None,
+            licenses: vec!["Apache-2.0".into()],
+            remediated_cves: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        let base_b = SbomComponent {
+            name: "openssl".into(),
+            version: "3.4.0".into(),
+            purl: "pkg:mantle/openssl@3.4.0".into(),
+            component_type: SbomComponentKind::Library,
+            store_path: Some("/mantle/store/abc-openssl-3.4.0".into()),
+            sha256: Some(SAMPLE_SHA256_A.into()),
+            blake3_digest: None,
+            licenses: vec!["Apache-2.0".into()],
+            remediated_cves: vec!["CVE-2024-5535".into()],
+            depends_on: Vec::new(),
+        };
+        let distinct_digest = SbomComponent {
+            name: "openssl".into(),
+            version: "3.4.0".into(),
+            purl: "pkg:mantle/openssl@3.4.0".into(),
+            component_type: SbomComponentKind::Library,
+            store_path: Some("/mantle/store/def-openssl-3.4.0".into()),
+            sha256: Some(SAMPLE_SHA256_B.into()),
+            blake3_digest: None,
+            licenses: vec!["Apache-2.0".into()],
+            remediated_cves: Vec::new(),
+            depends_on: Vec::new(),
+        };
+
+        let input_ab = SbomDocumentInput {
+            project_name: "dedup-check".into(),
+            project_version: "1.0.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components: vec![base_a.clone(), base_b.clone(), base_a.clone()],
+        };
+        let input_ba = SbomDocumentInput {
+            project_name: "dedup-check".into(),
+            project_version: "1.0.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components: vec![base_b, base_a.clone()],
+        };
+
+        let cdx_ab = render_sbom_json(&input_ab, SbomFormat::CycloneDx15).expect("CycloneDX renders");
+        let cdx_ba = render_sbom_json(&input_ba, SbomFormat::CycloneDx15).expect("reordered CycloneDX renders");
+        assert_eq!(cdx_ab, cdx_ba, "deduplicated output must be order-independent");
+
+        let parsed: Value = serde_json::from_str(&cdx_ab).expect("valid JSON");
+        let comps = parsed["components"].as_array().expect("components");
+        assert_eq!(comps.len(), 1, "identical-identity duplicate components must collapse to one");
+        assert_eq!(comps[0]["bom-ref"], "pkg:mantle/openssl@3.4.0");
+        let props = comps[0]["properties"].as_array().expect("properties");
+        assert!(props.iter().any(|p| p["name"] == "mantle:remediated_cve" && p["value"] == "CVE-2024-5535"));
+
+        // Distinct artifact identity (different sha256/store_path) with same PURL must remain distinct.
+        let distinct_input = SbomDocumentInput {
+            project_name: "dedup-check".into(),
+            project_version: "1.0.0".into(),
+            generated_at_utc: "2026-12-28T06:00:00Z".into(),
+            components: vec![base_a, distinct_digest],
+        };
+        let distinct_cdx: Value = serde_json::from_str(
+            &render_sbom_json(&distinct_input, SbomFormat::CycloneDx15).expect("distinct CycloneDX renders"),
+        )
+        .expect("valid JSON");
+        assert_eq!(distinct_cdx["components"].as_array().expect("components").len(), 2);
+        let distinct_spdx: Value = serde_json::from_str(
+            &render_sbom_json(&distinct_input, SbomFormat::Spdx23).expect("distinct SPDX renders"),
+        )
+        .expect("valid SPDX JSON");
+        let spdx_ids: BTreeSet<&str> = distinct_spdx["packages"]
+            .as_array()
+            .expect("packages")
+            .iter()
+            .filter_map(|p| p["SPDXID"].as_str())
+            .collect();
+        assert_eq!(spdx_ids.len(), 3, "synthetic root + two distinct builds must have unique SPDXIDs");
     }
 }

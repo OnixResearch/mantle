@@ -529,9 +529,20 @@ impl NixRemoteService {
     }
 
     async fn probe_substituter_narinfo(&self, path: &StorePath<String>) -> Option<(u64, u64)> {
-        if self.config.substituters.is_empty() {
+        if self.config.substituters.is_empty() || self.config.trusted_public_keys.is_empty() {
             return None;
         }
+        let Ok(trusted_keys) = parse_verifying_keys(&self.config.trusted_public_keys) else {
+            tracing::warn!("nix_grpc_server: invalid trusted_public_keys; refusing substituter probe");
+            return None;
+        };
+        if trusted_keys.is_empty() {
+            return None;
+        }
+        let pull_options = crate::pull::PullOptions {
+            trust_unsigned: false,
+            trusted_public_keys: trusted_keys,
+        };
         let store_dir = self.store_dir();
         let hash_b32 = nixbase32::encode(path.digest());
         let http_client = reqwest::Client::new();
@@ -546,6 +557,8 @@ impl NixRemoteService {
                     && resp.status().is_success()
                     && let Ok(text) = resp.text().await
                     && let Ok(parsed) = NarInfo::parse_with_store_dir(&text, store_dir)
+                    && parsed.store_path == path.as_ref()
+                    && crate::pull::verify_narinfo_signatures(&parsed, store_dir, &pull_options)
                 {
                     let dl = parsed.file_size.unwrap_or(parsed.nar_size);
                     return Some((dl, parsed.nar_size));
@@ -556,6 +569,8 @@ impl NixRemoteService {
                 let narinfo_path = dir_path.join(format!("{hash_b32}.narinfo"));
                 if let Ok(text) = tokio::fs::read_to_string(&narinfo_path).await
                     && let Ok(parsed) = NarInfo::parse_with_store_dir(&text, store_dir)
+                    && parsed.store_path == path.as_ref()
+                    && crate::pull::verify_narinfo_signatures(&parsed, store_dir, &pull_options)
                 {
                     let dl = parsed.file_size.unwrap_or(parsed.nar_size);
                     return Some((dl, parsed.nar_size));
@@ -3020,5 +3035,191 @@ mod tests {
         assert_eq!(ok_reply.trusted, Some(true));
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_query_missing_rejects_unsigned_wrong_key_and_empty_key_narinfos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
+        let dst_store_http = open_test_store(&tmp.path().join("dst-http"), "/nix/store").await;
+        let dst_store_empty = open_test_store(&tmp.path().join("dst-empty"), "/nix/store").await;
+        let dst_store_dir = open_test_store(&tmp.path().join("dst-dir"), "/nix/store").await;
+
+        let trusted_ed = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let trusted_vk = VerifyingKey::new("trusted-cache-1".to_string(), trusted_ed.verifying_key());
+        let trusted_sk = SigningKey::new("trusted-cache-1".to_string(), trusted_ed);
+        let wrong_sk =
+            SigningKey::new("untrusted-cache-1".to_string(), ed25519_dalek::SigningKey::from_bytes(&[0xEE; 32]));
+
+        let mut unsigned_pi =
+            put_file_path(&src_store, "unsigned-1.0", 0xC1, b"unsigned-payload\n", vec![], None).await;
+        unsigned_pi.signatures.clear();
+
+        let mut wrong_key_pi =
+            put_file_path(&src_store, "wrong-key-1.0", 0xC2, b"wrong-key-payload\n", vec![], None).await;
+        let wrong_fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &wrong_key_pi.store_path.as_ref(),
+            &wrong_key_pi.nar_sha256,
+            wrong_key_pi.nar_size,
+            std::iter::empty::<&nix_compat::store_path::StorePathRef<'_>>(),
+            "/nix/store",
+        );
+        wrong_key_pi.signatures = vec![wrong_sk.sign(wrong_fp.as_bytes()).to_owned()];
+
+        let mut trusted_pi = put_file_path(&src_store, "trusted-1.0", 0xC3, b"trusted-payload\n", vec![], None).await;
+        let trusted_fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &trusted_pi.store_path.as_ref(),
+            &trusted_pi.nar_sha256,
+            trusted_pi.nar_size,
+            std::iter::empty::<&nix_compat::store_path::StorePathRef<'_>>(),
+            "/nix/store",
+        );
+        trusted_pi.signatures = vec![trusted_sk.sign(trusted_fp.as_bytes()).to_owned()];
+
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        crate::export_paths_to_cache_dir(
+            &src_store,
+            &[unsigned_pi.clone(), wrong_key_pi.clone(), trusted_pi.clone()],
+            &cache_dir,
+            &crate::PushOptions { trust_unsigned: true },
+        )
+        .await
+        .unwrap();
+
+        // Spawn a minimal loopback HTTP substituter serving .narinfo files from cache_dir.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let serve_dir = cache_dir.clone();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let dir = serve_dir.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                    let path_part =
+                        req_line.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("");
+                    let rel = path_part.trim_start_matches('/');
+                    let resp = if !rel.is_empty() && !rel.contains('/') && !rel.contains("..") {
+                        match tokio::fs::read(dir.join(rel)).await {
+                            Ok(body) => format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes()
+                            .into_iter()
+                            .chain(body)
+                            .collect::<Vec<u8>>(),
+                            Err(_) => {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                            }
+                        }
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let http_url = format!("http://{http_addr}");
+        let targets = vec![
+            format!("/nix/store/{}", unsigned_pi.store_path),
+            format!("/nix/store/{}", wrong_key_pi.store_path),
+            format!("/nix/store/{}", trusted_pi.store_path),
+        ];
+
+        // 1. Loopback HTTP substituter with trusted key: ONLY trusted_pi is advertised.
+        let handle_http = start_nix_grpc_server(
+            dst_store_http,
+            NixGrpcServerConfig {
+                substituters: vec![http_url.clone()],
+                trusted_public_keys: vec![trusted_vk.to_string()],
+                ..NixGrpcServerConfig::default()
+            },
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .unwrap();
+        let mut client_http = connect_test_client(handle_http.http_url()).await;
+        let reply_http = client_http
+            .query_missing(QueryMissingRequest {
+                targets: targets.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply_http.will_substitute, vec![format!("/nix/store/{}", trusted_pi.store_path)]);
+        assert_eq!(reply_http.unknown, vec![
+            format!("/nix/store/{}", unsigned_pi.store_path),
+            format!("/nix/store/{}", wrong_key_pi.store_path),
+        ]);
+        assert_eq!(reply_http.nar_size, trusted_pi.nar_size);
+        handle_http.shutdown().await.unwrap();
+
+        // 2. Empty trusted_public_keys fails closed immediately even for signed narinfos.
+        let handle_empty = start_nix_grpc_server(
+            dst_store_empty,
+            NixGrpcServerConfig {
+                substituters: vec![http_url],
+                trusted_public_keys: Vec::new(),
+                ..NixGrpcServerConfig::default()
+            },
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .unwrap();
+        let mut client_empty = connect_test_client(handle_empty.http_url()).await;
+        let reply_empty = client_empty
+            .query_missing(QueryMissingRequest {
+                targets: targets.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply_empty.will_substitute.is_empty());
+        assert_eq!(reply_empty.unknown, targets);
+        assert_eq!(reply_empty.nar_size, 0);
+        handle_empty.shutdown().await.unwrap();
+
+        // 3. Local cache directory substituter also rejects unsigned and wrong-key narinfos.
+        let handle_dir = start_nix_grpc_server(
+            dst_store_dir,
+            NixGrpcServerConfig {
+                substituters: vec![cache_dir.to_string_lossy().into_owned()],
+                trusted_public_keys: vec![trusted_vk.to_string()],
+                ..NixGrpcServerConfig::default()
+            },
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .unwrap();
+        let mut client_dir = connect_test_client(handle_dir.http_url()).await;
+        let reply_dir = client_dir
+            .query_missing(QueryMissingRequest {
+                targets: vec![
+                    format!("/nix/store/{}", unsigned_pi.store_path),
+                    format!("/nix/store/{}", wrong_key_pi.store_path),
+                    format!("/nix/store/{}", trusted_pi.store_path),
+                ],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply_dir.will_substitute, vec![format!("/nix/store/{}", trusted_pi.store_path)]);
+        assert_eq!(reply_dir.unknown, vec![
+            format!("/nix/store/{}", unsigned_pi.store_path),
+            format!("/nix/store/{}", wrong_key_pi.store_path),
+        ]);
+        handle_dir.shutdown().await.unwrap();
+
+        http_task.abort();
     }
 }

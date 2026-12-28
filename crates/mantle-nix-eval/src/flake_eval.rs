@@ -289,22 +289,130 @@ fn find_git_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|candidate| candidate.join(".git").exists()).map(Path::to_path_buf)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeMode {
+    Regular,
+    Executable,
+    Symlink,
+    Submodule,
+    Deleted,
+    Fallback,
+}
+
+impl WorktreeMode {
+    fn from_git_mode(mode: &[u8]) -> Self {
+        match mode {
+            b"100644" => Self::Regular,
+            b"100755" => Self::Executable,
+            b"120000" => Self::Symlink,
+            b"160000" => Self::Submodule,
+            b"000000" => Self::Deleted,
+            _ => Self::Fallback,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitListingScope {
+    TrackedOnly,
+    IncludeUntracked,
+}
+
+fn parse_diff_files_modes(raw: &[u8]) -> BTreeMap<&[u8], WorktreeMode> {
+    let mut overrides = BTreeMap::new();
+    let mut fields = raw.split(|byte| *byte == 0);
+    while let Some(header) = fields.next() {
+        if header.is_empty() {
+            continue;
+        }
+        let Some(path) = fields.next() else {
+            break;
+        };
+        let header = header.strip_prefix(b":").unwrap_or(header);
+        let mut parts = header.split(|byte| *byte == b' ');
+        let _src_mode = parts.next();
+        let Some(dst_mode) = parts.next() else {
+            continue;
+        };
+        let _src_oid = parts.next();
+        let _dst_oid = parts.next();
+        let status = parts.next().unwrap_or_default();
+        let mode = if status == b"U" {
+            WorktreeMode::Fallback
+        } else {
+            WorktreeMode::from_git_mode(dst_mode)
+        };
+        overrides.insert(path, mode);
+    }
+    overrides
+}
+
+fn parse_ls_files_staged_entry(entry: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let tab = entry.iter().position(|byte| *byte == b'\t')?;
+    let meta = entry.get(..tab)?;
+    let relative = entry.get(tab + 1..)?;
+    if relative.is_empty() {
+        return None;
+    }
+    let mut parts = meta.split(|byte| *byte == b' ');
+    let mode = parts.next()?;
+    let _oid = parts.next()?;
+    let stage = parts.next()?;
+    Some((mode, stage, relative))
+}
+
+fn virtual_node_for_tracked_path(host: &Path, mode: WorktreeMode) -> Result<Option<VirtualNode>, NixEvalError> {
+    if matches!(mode, WorktreeMode::Deleted | WorktreeMode::Submodule) {
+        return Ok(None);
+    }
+    let Ok(metadata) = host.symlink_metadata() else {
+        return Ok(None); // deleted in the working tree
+    };
+    if metadata.is_dir() {
+        return Ok(None); // submodule or directory replacing a tracked file
+    }
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(host).map_err(io_context(format!("reading symlink {}", host.display())))?;
+        return Ok(Some(VirtualNode::Symlink {
+            target: target.into_os_string().into_encoded_bytes(),
+        }));
+    }
+    if metadata.is_file() && matches!(mode, WorktreeMode::Regular | WorktreeMode::Executable) {
+        return Ok(Some(VirtualNode::HostFile {
+            path: host.to_path_buf(),
+            executable: matches!(mode, WorktreeMode::Executable),
+        }));
+    }
+    let node = VirtualNode::from_host_path_lazy(host).map_err(|error| NixEvalError::Io {
+        context: format!("reading {}", host.display()),
+        source: io::Error::other(error),
+    })?;
+    Ok(Some(node))
+}
+
+fn insert_relative_node(
+    tree: &mut VirtualNode,
+    relative: &[u8],
+    host: &Path,
+    node: VirtualNode,
+) -> Result<(), NixEvalError> {
+    let components: Vec<Vec<u8>> = relative.split(|byte| *byte == b'/').map(<[u8]>::to_vec).collect();
+    tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))
+}
+
 impl SelfSource {
     fn capture(flake_dir: &Path) -> Result<Self, NixEvalError> {
         match find_git_root(flake_dir) {
-            Some(repo) => Self::from_git_listing(&repo, flake_dir, &["ls-files", "-z", "--cached"], None),
+            Some(repo) => Self::from_git_listing(&repo, flake_dir, GitListingScope::TrackedOnly, None),
             None => Self::from_host_dir(flake_dir),
         }
     }
 
     fn capture_shell_project(project_dir: &Path) -> Result<Self, NixEvalError> {
         match find_git_root(project_dir) {
-            Some(repo) => Self::from_git_listing(
-                &repo,
-                project_dir,
-                &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                Some("shell.nix"),
-            ),
+            Some(repo) => {
+                Self::from_git_listing(&repo, project_dir, GitListingScope::IncludeUntracked, Some("shell.nix"))
+            }
             None => Self::from_host_dir(project_dir),
         }
     }
@@ -325,25 +433,41 @@ impl SelfSource {
     fn from_git_listing(
         repo: &Path,
         project_dir: &Path,
-        ls_args: &[&str],
+        scope: GitListingScope,
         ensure_file: Option<&str>,
     ) -> Result<Self, NixEvalError> {
-        let listing = run_git(repo, ls_args)?;
+        let staged = run_git(repo, &["ls-files", "-s", "-z", "--cached"])?;
+        let diff_raw = run_git(repo, &["-c", "core.fileMode=true", "diff-files", "--raw", "-z", "--no-renames"])?;
+        let worktree_modes = parse_diff_files_modes(&diff_raw);
         let mut tree = VirtualNode::empty_directory();
-        for relative in listing.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
-            let host = repo.join(relative.to_str_lossy().as_ref());
-            let Ok(metadata) = host.symlink_metadata() else {
-                continue; // deleted in the working tree
+        let mut seen_unmerged: BTreeSet<&[u8]> = BTreeSet::new();
+        for entry in staged.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+            let Some((raw_mode, stage, relative)) = parse_ls_files_staged_entry(entry) else {
+                continue;
             };
-            if metadata.is_dir() {
-                continue; // submodule
+            let mode = if stage != b"0" {
+                if !seen_unmerged.insert(relative) {
+                    continue;
+                }
+                WorktreeMode::Fallback
+            } else {
+                worktree_modes.get(relative).copied().unwrap_or_else(|| WorktreeMode::from_git_mode(raw_mode))
+            };
+            let host = repo.join(relative.to_str_lossy().as_ref());
+            let Some(node) = virtual_node_for_tracked_path(&host, mode)? else {
+                continue;
+            };
+            insert_relative_node(&mut tree, relative, &host, node)?;
+        }
+        if matches!(scope, GitListingScope::IncludeUntracked) {
+            let others = run_git(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+            for relative in others.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+                let host = repo.join(relative.to_str_lossy().as_ref());
+                let Some(node) = virtual_node_for_tracked_path(&host, WorktreeMode::Fallback)? else {
+                    continue;
+                };
+                insert_relative_node(&mut tree, relative, &host, node)?;
             }
-            let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
-                context: format!("reading {}", host.display()),
-                source: io::Error::other(error),
-            })?;
-            let components: Vec<Vec<u8>> = relative.split(|byte| *byte == b'/').map(<[u8]>::to_vec).collect();
-            tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))?;
         }
         if let Some(file_name) = ensure_file {
             let host = project_dir.join(file_name);
@@ -372,14 +496,25 @@ impl SelfSource {
         })?;
         let subdir = project_dir.strip_prefix(repo).map(|sub| sub.to_string_lossy().into_owned()).unwrap_or_default();
         let shallow = repo.join(".git").join("shallow").exists();
+        let head_info = git_scalar(repo, &["log", "-1", "--format=%H%n%ct", "HEAD"]);
+        let (rev, last_modified) = match head_info {
+            Some(text) => {
+                let mut lines = text.lines();
+                let rev = lines.next().filter(|line| !line.is_empty()).map(str::to_owned);
+                let last_modified = lines.next().and_then(|line| line.parse::<u64>().ok());
+                (rev, last_modified)
+            }
+            None => (None, None),
+        };
         let git = GitState {
-            rev: git_scalar(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
-            last_modified: git_scalar(repo, &["log", "-1", "--format=%ct", "HEAD"]).and_then(|text| text.parse().ok()),
+            rev,
+            last_modified,
             rev_count: match shallow {
                 true => None,
                 false => git_scalar(repo, &["rev-list", "--count", "HEAD"]).and_then(|text| text.parse().ok()),
             },
-            dirty: !run_git(repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty(),
+            dirty: !diff_raw.is_empty()
+                || !run_git(repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty(),
         };
         Ok(Self {
             object: StoreObjectSource::Tree(Arc::new(tree)),
@@ -437,16 +572,17 @@ const DEVSHELL_SELECTOR: &str = r#"
 let
   system = builtins.__mantleSystem;
   name = builtins.__mantleSelection;
+  isDrv = value: builtins.isAttrs value && value ? drvPath;
   shells = flake.devShells.${system} or { };
   pkgs = flake.packages.${system} or { };
 in
-if shells ? ${name} then
+if builtins.isAttrs shells && shells ? ${name} && isDrv shells.${name} then
   shells.${name}.drvPath
-else if name == "default" && flake ? devShell && flake.devShell ? ${system} then
+else if name == "default" && flake ? devShell && builtins.isAttrs flake.devShell && flake.devShell ? ${system} && isDrv flake.devShell.${system} then
   flake.devShell.${system}.drvPath
-else if pkgs ? ${name} then
+else if builtins.isAttrs pkgs && pkgs ? ${name} && isDrv pkgs.${name} then
   pkgs.${name}.drvPath
-else if name == "default" && flake ? defaultPackage && flake.defaultPackage ? ${system} then
+else if name == "default" && flake ? defaultPackage && builtins.isAttrs flake.defaultPackage && flake.defaultPackage ? ${system} && isDrv flake.defaultPackage.${system} then
   flake.defaultPackage.${system}.drvPath
 else
   throw "flake does not provide devShells.${system}.${name}"
@@ -711,7 +847,7 @@ fn collect_selected_drvs(
     };
     Ok(selected
         .iter()
-        .filter_map(|path| known.get(path).map(|drv| (path.to_basename(), drv.derivation.to_aterm_bytes())))
+        .filter_map(|path| known.get(path).map(|drv| (path.to_basename(), drv.aterm_bytes.clone())))
         .collect())
 }
 
@@ -983,6 +1119,258 @@ derivation {{
         .expect("write shell.nix");
         let evaluated = eval_shell_nix_drvs(&shell_project, "x86_64-linux", &opts).expect("shell.nix fetchGit ok");
         assert!(evaluated.root_drv_path.ends_with("-shell-with-local-git.drv"), "{}", evaluated.root_drv_path);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn devshell_selector_skips_non_derivation_package_attrset_like_fenix() {
+        let root = temp_project("fenix-selector");
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+
+        // 1. Dummy non-derivation attrset at packages.<system>.default without defaultPackage -> clean
+        //    throw (no E005).
+        let fenix_like = root.join("fenix-like");
+        fs::create_dir_all(&fenix_like).expect("fenix dir");
+        fs::write(
+            fenix_like.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = {
+      type = "derivation";
+      name = "dummy-attrset";
+      outputName = "dummy-out";
+      outputs = [ ];
+    };
+  };
+}"#,
+        )
+        .expect("write fenix-like flake");
+        let err = eval_flake_devshell_drvs(&fenix_like, None, "x86_64-linux", &opts)
+            .expect_err("non-drv package should not evaluate as devShell");
+        let msg = err.to_string();
+        assert!(msg.contains("flake does not provide devShells.x86_64-linux.default"), "{msg}");
+        assert!(!msg.contains("E005"), "must not throw E005 missing drvPath: {msg}");
+
+        // 2. Same dummy attrset at packages.<system>.default WITH a valid defaultPackage falls through
+        //    cleanly.
+        let with_fallback = root.join("with-fallback");
+        fs::create_dir_all(&with_fallback).expect("fallback dir");
+        fs::write(
+            with_fallback.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = { type = "derivation"; name = "dummy"; };
+    defaultPackage.x86_64-linux = derivation {
+      name = "fallback-pkg";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}"#,
+        )
+        .expect("write fallback flake");
+        let evaluated = eval_flake_devshell_drvs(&with_fallback, None, "x86_64-linux", &opts).expect("fallback ok");
+        assert!(evaluated.root_drv_path.ends_with("-fallback-pkg.drv"), "{}", evaluated.root_drv_path);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subflake_input_with_dir_and_cyclic_follows_detection() {
+        let root = temp_project("subflake-and-cycles");
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+
+        // 1. Flake consuming a locked input with `dir = "packages/sub"` and a relative child path input.
+        let project = root.join("project");
+        let sub_dir = project.join("vendor-repo/packages/sub");
+        let helper_dir = sub_dir.join("helper");
+        fs::create_dir_all(&helper_dir).expect("dirs");
+        fs::write(helper_dir.join("msg.txt"), "hello-from-subflake-helper\n").expect("write msg");
+        fs::write(sub_dir.join("local.nix"), "\"local-sub\"\n").expect("write local.nix");
+        fs::write(
+            sub_dir.join("flake.nix"),
+            r#"{
+  outputs = { self, helper }: {
+    greeting = "${import ./local.nix}:${builtins.readFile "${helper}/msg.txt"}";
+  };
+}"#,
+        )
+        .expect("write sub flake");
+        fs::write(
+            project.join("flake.nix"),
+            r#"{
+  outputs = { self, sub }: {
+    answer = sub.greeting;
+  };
+}"#,
+        )
+        .expect("write root flake");
+
+        let vendor_hash =
+            NixHash::Sha256(nar::hash_path(&project.join("vendor-repo")).expect("hash vendor").1).to_sri_string();
+        let helper_hash = NixHash::Sha256(nar::hash_path(&helper_dir).expect("hash helper").1).to_sri_string();
+        fs::write(
+            project.join("flake.lock"),
+            format!(
+                r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "sub": "sub" }} }},
+    "sub": {{
+      "inputs": {{ "helper": "helper" }},
+      "locked": {{ "type": "path", "path": "./vendor-repo", "dir": "packages/sub", "narHash": "{vendor_hash}" }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["sub"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{helper_hash}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+            ),
+        )
+        .expect("write flake.lock");
+
+        let attr = eval_flake_attr(&project, &["answer"], "x86_64-linux", &opts).expect("subflake eval");
+        assert_eq!(attr.value_json, r#""local-sub:hello-from-subflake-helper\n""#);
+
+        // 2. Cyclic `follows` in flake.lock fails closed before evaluation.
+        let cyclic = root.join("cyclic");
+        fs::create_dir_all(&cyclic).expect("cyclic dir");
+        fs::write(cyclic.join("flake.nix"), "{ outputs = _: {}; }\n").expect("write cyclic flake");
+        fs::write(
+            cyclic.join("flake.lock"),
+            r#"{
+  "nodes": {
+    "root": { "inputs": { "a": ["b"], "b": ["a"] } }
+  },
+  "root": "root",
+  "version": 7
+}"#,
+        )
+        .expect("write cyclic lock");
+        let err = eval_flake_devshell_drvs(&cyclic, None, "x86_64-linux", &opts).expect_err("cyclic follows must fail");
+        assert!(matches!(err, NixEvalError::Lock(FlakeLockError::FollowsCycle { .. })), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirty_git_worktree_with_deleted_and_chmod_tracked_files_evaluates_cleanly() {
+        let root = temp_project("dirty-git");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Mantle Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    info = {
+      deletedExists = builtins.pathExists ./deleted.txt;
+      dirReplaceExists = builtins.pathExists ./replaced_by_dir;
+      entries = builtins.readDir ./.;
+      hasDirtyRev = self ? dirtyRev;
+      hasCleanRev = self ? rev;
+      narHash = self.narHash;
+      symText = builtins.readFile ./replaced_by_symlink;
+    };
+  };
+}"#,
+        )
+        .expect("write flake.nix");
+        fs::write(repo.join("kept.txt"), "kept\n").expect("write kept.txt");
+        fs::write(repo.join("deleted.txt"), "will-be-deleted\n").expect("write deleted.txt");
+        fs::write(repo.join("normal.sh"), "#!/bin/sh\necho hi\n").expect("write normal.sh");
+        fs::write(repo.join("replaced_by_dir"), "was-file\n").expect("write replaced_by_dir");
+        fs::write(repo.join("replaced_by_symlink"), "was-regular\n").expect("write replaced_by_symlink");
+        // Write an executable script via nix-archive (portable, no unix-specific APIs).
+        let mut exec_nar = Vec::new();
+        nar::encode_regular(&mut exec_nar, b"#!/bin/sh\necho exec\n", true).expect("encode exec");
+        nar::restore_path(&exec_nar, &repo.join("exec.sh")).expect("restore exec.sh");
+
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        // Dirty the working tree without staging:
+        // 1) Delete tracked file
+        fs::remove_file(repo.join("deleted.txt")).expect("delete tracked file");
+        // 2) Flip executable bits on both scripts
+        fs::remove_file(repo.join("exec.sh")).expect("rm exec.sh");
+        let mut nonexec_nar = Vec::new();
+        nar::encode_regular(&mut nonexec_nar, b"#!/bin/sh\necho exec\n", false).expect("encode nonexec");
+        nar::restore_path(&nonexec_nar, &repo.join("exec.sh")).expect("restore non-exec");
+        fs::remove_file(repo.join("normal.sh")).expect("rm normal.sh");
+        let mut now_exec_nar = Vec::new();
+        nar::encode_regular(&mut now_exec_nar, b"#!/bin/sh\necho hi\n", true).expect("encode now_exec");
+        nar::restore_path(&now_exec_nar, &repo.join("normal.sh")).expect("restore now-exec");
+        // 3) Replace tracked file with a directory
+        fs::remove_file(repo.join("replaced_by_dir")).expect("rm replaced_by_dir");
+        fs::create_dir(repo.join("replaced_by_dir")).expect("mkdir replaced_by_dir");
+        // 4) Replace tracked file with a symlink
+        fs::remove_file(repo.join("replaced_by_symlink")).expect("rm replaced_by_symlink");
+        let mut sym_nar = Vec::new();
+        nar::encode_tree(&mut sym_nar, &nix_archive::nar::Node::Symlink { target: b"kept.txt" }).expect("encode sym");
+        nar::restore_path(&sym_nar, &repo.join("replaced_by_symlink")).expect("restore sym");
+        // 5) Add an untracked file (must NOT enter tracked flake source)
+        fs::write(repo.join("untracked.txt"), "ignore-me\n").expect("write untracked");
+
+        // Build an exact reference directory representing the live tracked working tree.
+        let reference = root.join("reference");
+        fs::create_dir_all(&reference).expect("reference dir");
+        fs::copy(repo.join("flake.nix"), reference.join("flake.nix")).expect("copy flake.nix");
+        fs::copy(repo.join("kept.txt"), reference.join("kept.txt")).expect("copy kept.txt");
+        nar::restore_path(&nonexec_nar, &reference.join("exec.sh")).expect("ref exec.sh");
+        nar::restore_path(&now_exec_nar, &reference.join("normal.sh")).expect("ref normal.sh");
+        nar::restore_path(&sym_nar, &reference.join("replaced_by_symlink")).expect("ref sym");
+        let expected_hash = NixHash::Sha256(nar::hash_path(&reference).expect("hash ref").1).to_sri_string();
+
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+        let attr = eval_flake_attr(&repo, &["info"], "x86_64-linux", &opts).expect("dirty git flake eval");
+        let parsed: serde_json::Value = serde_json::from_str(&attr.value_json).expect("json");
+        assert_eq!(parsed["deletedExists"], false);
+        assert_eq!(parsed["dirReplaceExists"], false);
+        assert!(parsed["entries"].get("deleted.txt").is_none());
+        assert!(parsed["entries"].get("replaced_by_dir").is_none());
+        assert!(parsed["entries"].get("untracked.txt").is_none());
+        assert_eq!(parsed["entries"]["kept.txt"], "regular");
+        assert_eq!(parsed["entries"]["exec.sh"], "regular");
+        assert_eq!(parsed["entries"]["normal.sh"], "regular");
+        assert_eq!(parsed["entries"]["replaced_by_symlink"], "symlink");
+        assert_eq!(parsed["symText"], "kept\n");
+        assert_eq!(parsed["hasDirtyRev"], true);
+        assert_eq!(parsed["hasCleanRev"], false);
+        assert_eq!(parsed["narHash"], expected_hash, "dirty worktree NAR hash must reflect live exec bits & deletions");
 
         let _ = fs::remove_dir_all(&root);
     }

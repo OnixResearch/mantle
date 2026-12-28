@@ -268,6 +268,22 @@ impl MidxIndex {
         })
     }
 
+    /// Materialize a representative search hit for `idx`, preferring a user-facing binary name
+    /// over wrapper internals like `.ct_run-wrapped` or `.cabal-wrapped` when the same attribute
+    /// ships non-hidden executables.
+    fn materialize_preferred_match(&self, idx: u32) -> Option<NixIndexMatch> {
+        let matched = self.materialize_match(idx)?;
+        if !matched.binary.starts_with('.') {
+            return Some(matched);
+        }
+        let siblings = self.lookup_attr(&matched.attr);
+        let preferred = siblings
+            .iter()
+            .find(|cand| !cand.binary.starts_with('.') && cand.store_path == matched.store_path)
+            .or_else(|| siblings.iter().find(|cand| !cand.binary.starts_with('.')));
+        Some(preferred.cloned().unwrap_or(matched))
+    }
+
     /// O(log n) lookup by exact executable binary name.
     pub(crate) fn lookup_binary(&self, binary: &str) -> Vec<NixIndexMatch> {
         if self.entry_count == 0 {
@@ -353,7 +369,8 @@ impl MidxIndex {
     }
 
     /// Sub-millisecond case-insensitive search over attributes & binaries.
-    /// Returns `(attr, binary, store_path)` tuples ordered by match quality.
+    /// Returns `(attr, binary, store_path)` tuples ordered by match quality:
+    /// exact attr/binary -> exact final dotted attr segment -> prefix -> substring.
     pub(crate) fn search(&self, query: &str, max_results: usize) -> Vec<NixIndexMatch> {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() || self.entry_count == 0 || max_results == 0 {
@@ -361,6 +378,7 @@ impl MidxIndex {
         }
 
         let mut exact = Vec::new();
+        let mut exact_segment = Vec::new();
         let mut prefix = Vec::new();
         let mut substr = Vec::new();
         let mut seen_attrs: HashMap<&str, ()> = HashMap::with_capacity(max_results.min(256));
@@ -394,7 +412,7 @@ impl MidxIndex {
                 break;
             }
             if seen_attrs.insert(attr, ()).is_none()
-                && let Some(m) = self.materialize_match(idx)
+                && let Some(m) = self.materialize_preferred_match(idx)
             {
                 if attr == q {
                     exact.push(m);
@@ -412,11 +430,39 @@ impl MidxIndex {
             }
         }
 
+        // Fast path 2b: exact final dotted attribute segment (e.g. `beam28Packages.erlang`,
+        // `python3Packages.pytest`) via `.{q}` trigram intersection — always runs even when
+        // prefix matches already fill `max_results`, so package-set exact matches are never
+        // crowded out by hyphenated prefix matches.
+        if exact.len() < max_results && q.len() >= 2 && self.trigram_count > 0 {
+            let dot_query = format!(".{q}");
+            if let Some(candidates) = self.trigram_candidates(dot_query.as_bytes()) {
+                for idx_u32 in candidates {
+                    let Some(rec) = self.record(idx_u32) else {
+                        continue;
+                    };
+                    let attr = self.pool_str(rec.attr_off, rec.attr_len);
+                    if seen_attrs.contains_key(attr) || exact.iter().any(|e| e.attr == attr) {
+                        continue;
+                    }
+                    if attr.rsplit('.').next().is_some_and(|seg| seg.eq_ignore_ascii_case(&q))
+                        && let Some(m) = self.materialize_preferred_match(idx_u32)
+                    {
+                        seen_attrs.insert(attr, ());
+                        exact_segment.push(m);
+                        if exact_segment.len() >= max_results {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         // Fast path 3: O(matches) trigram posting-list intersection via Verus-verified
         // `intersect_sorted_u32` (for queries >= 3 bytes), falling back to linear scan
         // only for 1-2 byte queries or empty trigram tables.
-        if exact.len() + prefix.len() < max_results {
-            let need = max_results - (exact.len() + prefix.len());
+        if exact.len() + exact_segment.len() + prefix.len() < max_results {
+            let need = max_results - (exact.len() + exact_segment.len() + prefix.len());
             if q.len() >= 3 && self.trigram_count > 0 {
                 if let Some(candidates) = self.trigram_candidates(q.as_bytes()) {
                     for idx_u32 in candidates {
@@ -430,7 +476,7 @@ impl MidxIndex {
                         let bin = self.pool_str(rec.bin_off, rec.bin_len);
                         if (contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
                             || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes()))
-                            && let Some(m) = self.materialize_match(idx_u32)
+                            && let Some(m) = self.materialize_preferred_match(idx_u32)
                         {
                             seen_attrs.insert(attr, ());
                             substr.push(m);
@@ -458,20 +504,27 @@ impl MidxIndex {
                         continue;
                     }
                     let bin = self.pool_str(rec.bin_off, rec.bin_len);
-                    if (contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
-                        || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes()))
-                        && let Some(m) = self.materialize_match(idx)
+                    if attr.rsplit('.').next().is_some_and(|seg| seg.eq_ignore_ascii_case(&q))
+                        && let Some(m) = self.materialize_preferred_match(idx)
+                    {
+                        seen_attrs.insert(attr, ());
+                        exact_segment.push(m);
+                        if exact_segment.len() >= max_results {
+                            break;
+                        }
+                    } else if substr.len() < need
+                        && (contains_ascii_case_insensitive(attr.as_bytes(), q.as_bytes())
+                            || contains_ascii_case_insensitive(bin.as_bytes(), q.as_bytes()))
+                        && let Some(m) = self.materialize_preferred_match(idx)
                     {
                         seen_attrs.insert(attr, ());
                         substr.push(m);
-                        if substr.len() >= need {
-                            break;
-                        }
                     }
                 }
             }
         }
 
+        exact.extend(exact_segment);
         exact.extend(prefix);
         exact.extend(substr);
         exact.truncate(max_results);
@@ -604,6 +657,14 @@ fn build_midx_from_json(
 ) -> Result<(), RunError> {
     let raw =
         fs::read(json_path).map_err(|err| RunError::Internal(format!("reading '{}': {err}", json_path.display())))?;
+    let schema_prefix = format!("{{\"schema\":\"{}\"", crate::nix_index_db::NIX_INDEX_SCHEMA);
+    if !raw.starts_with(schema_prefix.as_bytes()) {
+        return Err(RunError::Internal(format!(
+            "'{}' is not a canonical {} index",
+            json_path.display(),
+            crate::nix_index_db::NIX_INDEX_SCHEMA
+        )));
+    }
 
     // Fast line parser for canonical `["bin","attr","/nix/store/..."]` rows (also falls back to JSON).
     let mut rows: Vec<(String, String, String)> = Vec::with_capacity(raw.len() / 64);
@@ -879,5 +940,34 @@ mod tests {
 
         let search_rg = midx.search("rg", 10);
         assert!(search_rg.iter().any(|m| m.attr == "ripgrep"));
+    }
+
+    #[test]
+    fn midx_search_surfaces_exact_final_dotted_segment_ahead_of_prefix_overflow_and_prefers_visible_binary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let json_path = tmp.path().join("x86_64-linux.json");
+        let mut lines = vec![
+            r#"[".ct_run-wrapped","beam28Packages.erlang","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-erlang-28.5"]"#
+                .to_string(),
+            r#"["erl","beam28Packages.erlang","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-erlang-28.5"]"#.to_string(),
+            r#"["elp","erlang-language-platform","/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-elp-1.0"]"#.to_string(),
+        ];
+        // Add 12 prefix matches that would exceed max_results=5 if prefix filled the cap first.
+        for i in 0..12u32 {
+            lines.push(format!(
+                r#"["tool{i:02}","erlang-tool-{i:02}","/nix/store/cccccccccccccccccccccccccccccccc-erlang-tool-{i:02}-1.0"]"#
+            ));
+        }
+        let content = format!(
+            "{{\"schema\":\"mantle-nix-index-v1\",\"system\":\"x86_64-linux\",\"entries\":[\n{}\n]}}\n",
+            lines.join(",\n")
+        );
+        fs::write(&json_path, content).expect("write json");
+
+        let midx = MidxIndex::open_or_build(&json_path).expect("build midx");
+        let hits = midx.search("erlang", 5);
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].attr, "beam28Packages.erlang");
+        assert_eq!(hits[0].binary, "erl", "should prefer visible binary over .ct_run-wrapped");
     }
 }

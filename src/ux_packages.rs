@@ -551,6 +551,9 @@ pub fn search_packages(
             continue;
         };
         for entry in entries.take(MAX_STORE_SCAN_ENTRIES).flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
             let file_name = entry.file_name();
             let Some(name_str) = file_name.to_str() else {
                 continue;
@@ -558,6 +561,14 @@ pub fn search_packages(
             let Some((_, pkg_full)) = split_store_basename(name_str) else {
                 continue;
             };
+            if pkg_full.ends_with(".drv")
+                || pkg_full.ends_with(".lock")
+                || pkg_full.ends_with(".chroot")
+                || pkg_full.ends_with(".patch")
+                || pkg_full.ends_with(".diff")
+            {
+                continue;
+            }
             let (pkg_name, _) = split_package_name_version(pkg_full);
             if pkg_name.is_empty() {
                 continue;
@@ -828,6 +839,8 @@ fn score_field(candidate: &str, query_lower: &str, is_attr: bool) -> Option<u32>
     let lower = candidate.to_ascii_lowercase();
     if lower == query_lower {
         Some(if is_attr { 1000 } else { 950 })
+    } else if is_attr && lower.rsplit('.').next() == Some(query_lower) {
+        Some(850)
     } else if lower.starts_with(query_lower) {
         Some(if is_attr { 700 } else { 650 })
     } else if lower.contains(query_lower) {
@@ -868,8 +881,16 @@ fn upsert_search_hit(by_attr: &mut BTreeMap<String, PackageSearchHit>, incoming:
                 if incoming.binary.is_some() {
                     existing.binary = incoming.binary;
                 }
-            } else if status_upgraded {
-                existing.score = existing.score.saturating_add(50);
+            } else {
+                if incoming.score == existing.score
+                    && existing.binary.as_deref().is_some_and(|b| b.starts_with('.'))
+                    && incoming.binary.as_deref().is_some_and(|b| !b.starts_with('.'))
+                {
+                    existing.binary = incoming.binary;
+                }
+                if status_upgraded {
+                    existing.score = existing.score.saturating_add(50);
+                }
             }
         }
         None => {
@@ -2357,6 +2378,71 @@ mod tests {
         assert!(rendered.contains("[local]"));
         assert!(rendered.contains("[index]"));
         assert!(rendered.contains("mantle try ripgrep"));
+    }
+
+    #[test]
+    fn search_packages_ranks_exact_final_dotted_segment_above_hyphen_prefix_and_skips_non_dir_store_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let user_store = tmp.path().join("user-store");
+        fs::create_dir_all(&user_store).expect("mkdir user-store");
+
+        // Regular files inside user-store (e.g. materialized patches/hooks) must NOT leak as packages.
+        fs::write(user_store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fix-java-home-jdk21.patch"), b"diff\n")
+            .expect("write jdk patch");
+        fs::write(user_store.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pytest-9.2-compat.patch"), b"diff\n")
+            .expect("write pytest patch");
+        fs::write(user_store.join("cccccccccccccccccccccccccccccccc-erlang-setup-hook.sh"), b"#!/bin/sh\n")
+            .expect("write erlang hook");
+
+        // Real local package directory must still be recognized.
+        let openjdk_dir = user_store.join("dddddddddddddddddddddddddddddddd-openjdk-21.0.12");
+        fs::create_dir_all(openjdk_dir.join("bin")).expect("mkdir openjdk bin");
+        fs::write(openjdk_dir.join("bin/java"), b"elf").expect("write java");
+
+        let idx_path = tmp.path().join("index.json");
+        write_canonical_index(&idx_path, &[
+            (".ct_run-wrapped", "beam28Packages.erlang", None),
+            ("erl", "beam28Packages.erlang", None),
+            ("elp", "erlang-language-platform", None),
+            ("elvis", "beam28Packages.elvis-erlang", None),
+            ("java", "openjdk", Some(openjdk_dir.to_str().expect("utf8"))),
+            ("pytest", "python3Packages.pytest", None),
+            ("pytest-cov", "pytest-cov", None),
+            ("jq", "jq", None),
+            ("jq", "python3Packages.jq", None),
+        ]);
+
+        // 1. Exact final dotted segment (`beam28Packages.erlang`, 850) strictly beats hyphenated prefix
+        //    (`erlang-language-platform`, 725) and prefers visible `erl` binary over `.ct_run-wrapped`.
+        let erlang_hits =
+            search_packages("erlang", Some(&idx_path), std::slice::from_ref(&user_store), 10).expect("search erlang");
+        assert_eq!(erlang_hits.len(), 3, "unexpected hits: {erlang_hits:?}");
+        assert_eq!(erlang_hits[0].attr, "beam28Packages.erlang");
+        assert_eq!(erlang_hits[0].binary.as_deref(), Some("erl"));
+        assert_eq!(erlang_hits[0].score, 850);
+        assert_eq!(erlang_hits[1].attr, "erlang-language-platform");
+        assert_eq!(erlang_hits[1].score, 725);
+        assert_eq!(erlang_hits[2].attr, "beam28Packages.elvis-erlang");
+        assert_eq!(erlang_hits[2].score, 400);
+
+        // 2. Patch files in user-store never leak into `jdk` or `pytest` searches.
+        let jdk_hits =
+            search_packages("jdk", Some(&idx_path), std::slice::from_ref(&user_store), 10).expect("search jdk");
+        assert_eq!(jdk_hits.len(), 1, "patch files must not appear: {jdk_hits:?}");
+        assert_eq!(jdk_hits[0].attr, "openjdk");
+        assert_eq!(jdk_hits[0].status, PackageSearchStatus::Local);
+
+        let pytest_hits =
+            search_packages("pytest", Some(&idx_path), std::slice::from_ref(&user_store), 10).expect("search pytest");
+        assert!(pytest_hits.iter().all(|h| !h.attr.contains("patch")), "{pytest_hits:?}");
+        assert_eq!(pytest_hits[0].attr, "python3Packages.pytest");
+
+        // 3. Exact top-level attr (`jq`, 1025) still beats exact final dotted segment
+        //    (`python3Packages.jq`, 950).
+        let jq_hits = search_packages("jq", Some(&idx_path), &[], 10).expect("search jq");
+        assert_eq!(jq_hits[0].attr, "jq");
+        assert_eq!(jq_hits[1].attr, "python3Packages.jq");
+        assert!(jq_hits[0].score > jq_hits[1].score);
     }
 
     // --- 4. Manifest add / rm ---

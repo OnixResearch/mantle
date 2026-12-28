@@ -181,7 +181,8 @@ impl VirtualNode {
     /// whole files in memory.
     pub fn encode_nar(&self, writer: &mut impl Write) -> Result<(), nar::Error> {
         write_nar_token(writer, b"nix-archive-1")?;
-        encode_node_streaming(writer, self, 0)
+        let mut copy_buf = vec![0u8; 64 * 1024];
+        encode_node_streaming(writer, self, 0, &mut copy_buf)
     }
 
     /// NAR size and SHA-256 of this tree (streaming; never buffers host files
@@ -385,7 +386,12 @@ fn validate_nar_name(name: &[u8]) -> Result<(), nar::Error> {
     Ok(())
 }
 
-fn encode_node_streaming(writer: &mut impl Write, node: &VirtualNode, depth: usize) -> Result<(), nar::Error> {
+fn encode_node_streaming(
+    writer: &mut impl Write,
+    node: &VirtualNode,
+    depth: usize,
+    copy_buf: &mut [u8],
+) -> Result<(), nar::Error> {
     if depth >= MAX_NAR_DEPTH {
         return Err(nar::Error::MaxDepth(MAX_NAR_DEPTH));
     }
@@ -419,11 +425,23 @@ fn encode_node_streaming(writer: &mut impl Write, node: &VirtualNode, depth: usi
             write_nar_token(writer, b"contents")?;
             let len = metadata.len();
             writer.write_all(&len.to_le_bytes())?;
-            let copied = io::copy(&mut file, writer)?;
-            if copied != len {
-                return Err(nar::Error::FileChanged(path.clone()));
+            let mut copied = 0u64;
+            loop {
+                let read = match file.read(copy_buf) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
+                let next = copied.saturating_add(read_u64);
+                if next > len {
+                    return Err(nar::Error::FileChanged(path.clone()));
+                }
+                writer.write_all(&copy_buf[..read])?;
+                copied = next;
             }
-            if file.take(1).read(&mut [0u8; 1])? != 0 {
+            if copied != len {
                 return Err(nar::Error::FileChanged(path.clone()));
             }
             writer.write_all(&NAR_ZEROS[..nar_pad_len(len)])?;
@@ -442,7 +460,7 @@ fn encode_node_streaming(writer: &mut impl Write, node: &VirtualNode, depth: usi
                 write_nar_token(writer, b"name")?;
                 write_nar_token(writer, name)?;
                 write_nar_token(writer, b"node")?;
-                encode_node_streaming(writer, child, depth + 1)?;
+                encode_node_streaming(writer, child, depth + 1, copy_buf)?;
                 write_nar_token(writer, b")")?;
             }
         }

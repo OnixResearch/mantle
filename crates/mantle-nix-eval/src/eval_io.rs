@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
@@ -123,7 +124,7 @@ impl VirtualSourceEntry {
 }
 
 /// Whether path resolution dereferences a symbolic link at the final component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FinalSymlink {
     Follow,
     NoFollow,
@@ -144,7 +145,8 @@ pub(crate) enum Resolved {
 #[derive(Debug)]
 pub struct VirtualStore {
     objects: RefCell<BTreeMap<String, VirtualSourceEntry>>,
-    imports: RefCell<BTreeMap<(PathBuf, String), StorePath>>,
+    imports: RefCell<BTreeMap<(PathBuf, String, FinalSymlink), StorePath>>,
+    verified_host_dirs: RefCell<HashSet<PathBuf>>,
     local_store_dir: Option<PathBuf>,
     user_store_dir: Option<PathBuf>,
 }
@@ -181,7 +183,7 @@ pub(crate) fn split_store_path(path: &Path) -> Option<(String, Vec<Vec<u8>>)> {
 }
 
 /// Lexically normalises `.` and `..` components of an absolute path.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for component in path.components() {
         match component {
@@ -222,6 +224,7 @@ impl VirtualStore {
         Self {
             objects: RefCell::new(BTreeMap::new()),
             imports: RefCell::new(BTreeMap::new()),
+            verified_host_dirs: RefCell::new(HashSet::new()),
             local_store_dir,
             user_store_dir,
         }
@@ -287,17 +290,27 @@ impl VirtualStore {
     /// `/nix/store`, followed for every intermediate component, and for the
     /// final component when `final_symlink` is [`FinalSymlink::Follow`].
     pub(crate) fn resolve(&self, path: &Path, final_symlink: FinalSymlink) -> io::Result<Resolved> {
+        Ok(self.resolve_with_path(path, final_symlink)?.1)
+    }
+
+    /// Like [`Self::resolve`], also returning the canonical virtual store path
+    /// reached after following symlinks.
+    pub(crate) fn resolve_with_path(
+        &self,
+        path: &Path,
+        final_symlink: FinalSymlink,
+    ) -> io::Result<(PathBuf, Resolved)> {
         self.resolve_hops(&normalize(path), final_symlink, 0)
     }
 
-    fn resolve_hops(&self, path: &Path, final_symlink: FinalSymlink, hops: usize) -> io::Result<Resolved> {
+    fn resolve_hops(&self, path: &Path, final_symlink: FinalSymlink, hops: usize) -> io::Result<(PathBuf, Resolved)> {
         if hops > MAX_SYMLINK_HOPS {
             return Err(io::Error::other(format!("{}: too many levels of symbolic links", path.display())));
         }
         if let Ok(rest) = path.strip_prefix(CORE_PKGS_DIR) {
             return match rest.to_str() {
-                Some("") => Ok(Resolved::CorePkgsDir),
-                Some(FETCHURL_FILE) => Ok(Resolved::CorePkgsFile(crate::builtins::FETCHURL_NIX)),
+                Some("") => Ok((path.to_path_buf(), Resolved::CorePkgsDir)),
+                Some(FETCHURL_FILE) => Ok((path.to_path_buf(), Resolved::CorePkgsFile(crate::builtins::FETCHURL_NIX))),
                 _ => Err(not_found(path, "not a bundled corepkgs file")),
             };
         }
@@ -339,29 +352,61 @@ impl VirtualStore {
         components: Vec<Vec<u8>>,
         final_symlink: FinalSymlink,
         hops: usize,
-    ) -> io::Result<Resolved> {
-        let root_meta = fs::symlink_metadata(&root)?;
-        if root_meta.file_type().is_symlink() {
-            let target = fs::read_link(&root)?;
-            let next = confined_symlink_destination(base, None, &target, &components)?;
-            if !components.is_empty() || final_symlink == FinalSymlink::Follow {
-                return self.resolve_hops(&next, final_symlink, hops + 1);
+    ) -> io::Result<(PathBuf, Resolved)> {
+        if components.is_empty() {
+            if self.verified_host_dirs.borrow().contains(&root) {
+                return Ok((virtual_path(base, &components), Resolved::Host(root)));
             }
-            self.verify_symlink_confinement(&next, hops + 1)?;
-            return Ok(Resolved::Host(root));
-        }
-        if !components.is_empty() && !root_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("{}: not a directory", virtual_path(base, &components).display()),
-            ));
+            let root_meta = fs::symlink_metadata(&root)?;
+            if root_meta.file_type().is_symlink() {
+                let target = fs::read_link(&root)?;
+                let next = confined_symlink_destination(base, None, &target, &components)?;
+                if final_symlink == FinalSymlink::Follow {
+                    return self.resolve_hops(&next, final_symlink, hops + 1);
+                }
+                self.verify_symlink_confinement(&next, hops + 1)?;
+                return Ok((virtual_path(base, &components), Resolved::Host(root)));
+            }
+            if root_meta.is_dir() {
+                self.verified_host_dirs.borrow_mut().insert(root.clone());
+            }
+            return Ok((virtual_path(base, &components), Resolved::Host(root)));
         }
 
-        let mut current = root;
-        for (index, component) in components.iter().enumerate() {
+        let full = join_components(&root, &components);
+        if self.verified_host_dirs.borrow().contains(&full) {
+            return Ok((virtual_path(base, &components), Resolved::Host(full)));
+        }
+        let parent_cached = full.parent().is_some_and(|parent| self.verified_host_dirs.borrow().contains(parent));
+        let (mut current, start_index) = if parent_cached {
+            let parent = full.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+            (parent, components.len() - 1)
+        } else {
+            if !self.verified_host_dirs.borrow().contains(&root) {
+                let root_meta = fs::symlink_metadata(&root)?;
+                if root_meta.file_type().is_symlink() {
+                    let target = fs::read_link(&root)?;
+                    let next = confined_symlink_destination(base, None, &target, &components)?;
+                    return self.resolve_hops(&next, final_symlink, hops + 1);
+                }
+                if !root_meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!("{}: not a directory", virtual_path(base, &components).display()),
+                    ));
+                }
+                self.verified_host_dirs.borrow_mut().insert(root.clone());
+            }
+            (root, 0)
+        };
+
+        for (index, component) in components.iter().enumerate().skip(start_index) {
             current.push(path_from_bytes(component));
-            let meta = fs::symlink_metadata(&current)?;
             let is_last = index + 1 == components.len();
+            if !is_last && self.verified_host_dirs.borrow().contains(&current) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&current)?;
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&current)?;
                 let next =
@@ -370,16 +415,18 @@ impl VirtualStore {
                     return self.resolve_hops(&next, final_symlink, hops + 1);
                 }
                 self.verify_symlink_confinement(&next, hops + 1)?;
-                return Ok(Resolved::Host(current));
+                return Ok((virtual_path(base, &components), Resolved::Host(current)));
             }
-            if !is_last && !meta.is_dir() {
+            if meta.is_dir() {
+                self.verified_host_dirs.borrow_mut().insert(current.clone());
+            } else if !is_last {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
                     format!("{}: not a directory", virtual_path(base, &components).display()),
                 ));
             }
         }
-        Ok(Resolved::Host(current))
+        Ok((virtual_path(base, &components), Resolved::Host(current)))
     }
 
     fn walk_tree(
@@ -389,7 +436,7 @@ impl VirtualStore {
         components: Vec<Vec<u8>>,
         final_symlink: FinalSymlink,
         hops: usize,
-    ) -> io::Result<Resolved> {
+    ) -> io::Result<(PathBuf, Resolved)> {
         if let VirtualNode::Symlink { target } = root.as_ref() {
             let target_path = path_from_bytes(target);
             let next = confined_symlink_destination(base, None, &target_path, &components)?;
@@ -397,7 +444,7 @@ impl VirtualStore {
                 return self.resolve_hops(&next, final_symlink, hops + 1);
             }
             self.verify_symlink_confinement(&next, hops + 1)?;
-            return Ok(Resolved::Tree { root, components });
+            return Ok((virtual_path(base, &components), Resolved::Tree { root, components }));
         }
         let mut node: &VirtualNode = &root;
         for (index, component) in components.iter().enumerate() {
@@ -423,26 +470,39 @@ impl VirtualStore {
                     return self.resolve_hops(&next, final_symlink, hops + 1);
                 }
                 self.verify_symlink_confinement(&next, hops + 1)?;
-                return Ok(Resolved::Tree { root, components });
+                return Ok((virtual_path(base, &components), Resolved::Tree { root, components }));
             }
             node = child;
         }
-        Ok(Resolved::Tree { root, components })
+        Ok((virtual_path(base, &components), Resolved::Tree { root, components }))
     }
 
     /// Copies `path` into the store as Nix's string coercion does: recursive
-    /// NAR hashing under `name` (default: the path's basename).
+    /// NAR hashing under `name` (default: the path's basename), preserving a
+    /// top-level symlink as a symlink.
     pub fn import_path(&self, path: &Path, name: Option<&str>) -> io::Result<StorePath> {
+        self.import_path_with_mode(path, name, FinalSymlink::NoFollow)
+    }
+
+    /// Like [`Self::import_path`], with explicit root-symlink handling
+    /// (`FinalSymlink::Follow` for `builtins.path`, `NoFollow` for string
+    /// coercion).
+    pub(crate) fn import_path_with_mode(
+        &self,
+        path: &Path,
+        name: Option<&str>,
+        final_symlink: FinalSymlink,
+    ) -> io::Result<StorePath> {
         let path = normalize(path);
         let name = match name {
             Some(name) => name.to_owned(),
             None => default_store_name(&path)?,
         };
-        let key = (path.clone(), name.clone());
+        let key = (path.clone(), name.clone(), final_symlink);
         if let Some(hit) = self.imports.borrow().get(&key) {
             return Ok(hit.clone());
         }
-        let (source, digest) = match self.resolve(&path, FinalSymlink::NoFollow)? {
+        let (source, digest) = match self.resolve(&path, final_symlink)? {
             Resolved::Host(host) => {
                 let digest = NarDigest::from(nar::hash_path(&host).map_err(io::Error::other)?);
                 (StoreObjectSource::Host(host), digest)
@@ -544,7 +604,12 @@ impl VirtualStore {
     /// The type of `path` without following a final symlink.
     pub(crate) fn type_of(&self, path: &Path) -> io::Result<FileType> {
         match self.resolve(path, FinalSymlink::NoFollow)? {
-            Resolved::Host(host) => Ok(FileType::from(host.symlink_metadata()?.file_type())),
+            Resolved::Host(host) => {
+                if self.verified_host_dirs.borrow().contains(&host) {
+                    return Ok(FileType::Directory);
+                }
+                Ok(FileType::from(host.symlink_metadata()?.file_type()))
+            }
             Resolved::Tree { root, components } => {
                 root.lookup(&components).map(snix_file_type).ok_or_else(|| not_found(path, "no such file"))
             }
@@ -592,8 +657,8 @@ impl VirtualStore {
 
     /// Reads one entry (file, symlink, or whole directory) as a virtual tree,
     /// keeping host files lazy rather than buffering their bytes into RAM.
-    pub(crate) fn read_node(&self, path: &Path) -> io::Result<VirtualNode> {
-        match self.resolve(path, FinalSymlink::NoFollow)? {
+    pub(crate) fn read_node_with_mode(&self, path: &Path, final_symlink: FinalSymlink) -> io::Result<VirtualNode> {
+        match self.resolve(path, final_symlink)? {
             Resolved::Host(host) => VirtualNode::from_host_path_lazy(&host).map_err(io::Error::other),
             Resolved::Tree { root, components } => {
                 root.lookup(&components).cloned().ok_or_else(|| not_found(path, "no such file"))
@@ -605,7 +670,9 @@ impl VirtualStore {
 
     pub(crate) fn exists(&self, path: &Path) -> io::Result<bool> {
         match self.resolve(path, FinalSymlink::Follow) {
-            Ok(Resolved::Host(host)) => Ok(host.symlink_metadata().is_ok()),
+            Ok(Resolved::Host(host)) => {
+                Ok(self.verified_host_dirs.borrow().contains(&host) || host.symlink_metadata().is_ok())
+            }
             Ok(Resolved::Tree { root, components }) => Ok(root.lookup(&components).is_some()),
             Ok(Resolved::CorePkgsDir | Resolved::CorePkgsFile(_)) => Ok(true),
             Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(false),
@@ -1071,7 +1138,9 @@ mod tests {
         io.open(&vfile).expect("open host file").read_to_string(&mut text).expect("read");
         assert_eq!(text, "streamed-payload\n");
 
-        let flat_path = store.add_flat_file("data.txt", store.read_node(&vfile).expect("read_node")).expect("flat");
+        let flat_path = store
+            .add_flat_file("data.txt", store.read_node_with_mode(&vfile, FinalSymlink::NoFollow).expect("read_node"))
+            .expect("flat");
         let expected_flat = ca_store_path("data.txt", &CAHash::Flat(NixHash::Sha256(sha256_of(b"streamed-payload\n"))))
             .expect("expected flat");
         assert_eq!(flat_path, expected_flat);
@@ -1082,6 +1151,91 @@ mod tests {
         let self_entry = entries.get(&store_path.to_absolute_path()).expect("self entry");
         let materialized = self_entry.materialize_into(&dest_store).expect("materialize");
         assert_eq!(fs::read(materialized.join("data.txt")).expect("read materialized"), b"streamed-payload\n");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn read_dir_handles_mixed_host_virtual_directories_and_host_files() {
+        let scratch = fresh_scratch_dir("mixed-readdir");
+        let host_obj_dir = scratch.join("host-obj");
+        fs::create_dir_all(host_obj_dir.join("nested")).expect("host nested");
+        fs::write(host_obj_dir.join("host.txt"), b"from-host").expect("host.txt");
+        fs::write(host_obj_dir.join("nested/deep.txt"), b"deep").expect("deep.txt");
+        let host_path = nar_store_path("host-obj", nar::hash_path(&host_obj_dir).expect("hash host").1).expect("path");
+
+        let backing_plain = scratch.join("plain.txt");
+        fs::write(&backing_plain, b"plain-host-file").expect("plain");
+        let backing_exec = scratch.join("exec.sh");
+        let mut exec_stub = Vec::new();
+        nar::encode_regular(&mut exec_stub, b"#!/bin/sh\n", true).expect("encode exec");
+        nar::restore_path(&exec_stub, &backing_exec).expect("restore exec");
+
+        let mut vtree = VirtualNode::empty_directory();
+        vtree
+            .insert(&[b"in_mem.txt".to_vec()], VirtualNode::text(b"memory".to_vec()))
+            .expect("insert regular");
+        vtree
+            .insert(&[b"host_plain.txt".to_vec()], VirtualNode::from_host_path_lazy(&backing_plain).expect("lazy"))
+            .expect("insert host plain");
+        vtree
+            .insert(&[b"host_exec.sh".to_vec()], VirtualNode::from_host_path_lazy(&backing_exec).expect("lazy exec"))
+            .expect("insert host exec");
+        vtree
+            .insert(&[b"sub".to_vec(), b"inner.txt".to_vec()], VirtualNode::text(b"inner".to_vec()))
+            .expect("insert sub");
+        vtree
+            .insert(&[b"to_host_dir".to_vec()], VirtualNode::Symlink {
+                target: host_path.to_absolute_path().into_bytes(),
+            })
+            .expect("insert link to host");
+        let vpath = nar_store_path("vtree", vtree.nar_digest().expect("vtree digest").sha256).expect("vpath");
+
+        let store = Rc::new(VirtualStore::new(None, None));
+        store.register(
+            &host_path,
+            StoreObjectSource::Host(host_obj_dir),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeInput,
+        );
+        store.register(&vpath, StoreObjectSource::Tree(Arc::new(vtree)), BTreeSet::new(), VirtualSourceKind::FlakeSelf);
+        let io = MantleEvalIO::new(Rc::clone(&store), EnvPolicy::Pure);
+
+        let vroot = PathBuf::from(vpath.to_absolute_path());
+        let listed: BTreeMap<Vec<u8>, String> = io
+            .read_dir(&vroot)
+            .expect("read_dir virtual")
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_string()))
+            .collect();
+        assert_eq!(listed.get(b"in_mem.txt".as_slice()).map(String::as_str), Some("regular"));
+        assert_eq!(listed.get(b"host_plain.txt".as_slice()).map(String::as_str), Some("regular"));
+        assert_eq!(listed.get(b"host_exec.sh".as_slice()).map(String::as_str), Some("regular"));
+        assert_eq!(listed.get(b"sub".as_slice()).map(String::as_str), Some("directory"));
+        assert_eq!(listed.get(b"to_host_dir".as_slice()).map(String::as_str), Some("symlink"));
+
+        // Following cross-store symlink from virtual tree into host-backed store object.
+        let host_via_link: BTreeMap<Vec<u8>, String> = io
+            .read_dir(&vroot.join("to_host_dir"))
+            .expect("read_dir host via virtual symlink")
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_string()))
+            .collect();
+        assert_eq!(host_via_link.get(b"host.txt".as_slice()).map(String::as_str), Some("regular"));
+        assert_eq!(host_via_link.get(b"nested".as_slice()).map(String::as_str), Some("directory"));
+
+        // Second lookup exercises `verified_host_dirs` fast path.
+        let nested_via_link: BTreeMap<Vec<u8>, String> = io
+            .read_dir(&vroot.join("to_host_dir/nested"))
+            .expect("read_dir nested host")
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_string()))
+            .collect();
+        assert_eq!(nested_via_link.get(b"deep.txt".as_slice()).map(String::as_str), Some("regular"));
+
+        // `read_dir` on a `VirtualNode::HostFile` must fail with NotADirectory.
+        let err = io.read_dir(&vroot.join("host_plain.txt")).expect_err("HostFile is not a directory");
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
 
         let _ = fs::remove_dir_all(&scratch);
     }

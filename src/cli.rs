@@ -786,7 +786,6 @@ fn enforce_portable_command_admission(
             | Command::Daemon { .. }
             | Command::Adopt { .. }
             | Command::AspenMesh { .. }
-            | Command::Sbom(_)
             | Command::Plumbing
     ) {
         return Ok(());

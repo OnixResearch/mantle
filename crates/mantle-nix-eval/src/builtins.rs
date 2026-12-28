@@ -44,11 +44,14 @@ use snix_eval::generators::GenCo;
 use crate::derivation::DerivationSpec;
 use crate::derivation::KnownDerivations;
 use crate::derivation::fixed_output_content_address;
+use crate::eval_io::FinalSymlink;
+use crate::eval_io::Resolved;
 use crate::eval_io::StoreObjectSource;
 use crate::eval_io::VirtualSourceKind;
 use crate::eval_io::VirtualStore;
 use crate::eval_io::ca_store_path;
 use crate::eval_io::nar_store_path;
+use crate::eval_io::normalize as normalize_virtual_path;
 use crate::eval_io::sha256_of;
 use crate::flake_lock::FlakeLock;
 use crate::flake_lock::GitRef;
@@ -328,7 +331,10 @@ impl EvalState {
 
     /// Materializes an ad-hoc locked source (`fetchTree` / `fetchTarball`)
     /// by wrapping it in a one-node lock for [`InputStore`].
-    fn fetch_locked_attrs(&self, locked: serde_json::Map<String, serde_json::Value>) -> Result<Value, ErrorKind> {
+    fn fetch_locked_input(
+        &self,
+        locked: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(MaterializedInput, FlakeLock), ErrorKind> {
         let document = serde_json::json!({
             "nodes": { "root": { "inputs": { "source": "source" } }, "source": { "locked": locked, "flake": false } },
             "root": "root",
@@ -336,7 +342,18 @@ impl EvalState {
         });
         let lock = FlakeLock::parse(&document.to_string())
             .map_err(|error| ErrorKind::Abort(format!("unsupported fetchTree arguments: {error}")))?;
-        self.fetch_lock_node(&lock, "source")
+        let input = self
+            .input_store
+            .materialize_node(&lock, "source")
+            .map_err(|error| ErrorKind::Abort(format!("fetching flake input 'source': {error}")))?;
+        self.register_input(&input);
+        Ok((input, lock))
+    }
+
+    fn fetch_locked_attrs(&self, locked: serde_json::Map<String, serde_json::Value>) -> Result<Value, ErrorKind> {
+        let (input, lock) = self.fetch_locked_input(locked)?;
+        let locked = lock.node("source").and_then(|node| node.locked.as_ref());
+        Ok(source_info(&input, locked))
     }
 }
 
@@ -570,52 +587,205 @@ fn url_basename(url: &str) -> String {
     url.trim_end_matches('/').rsplit('/').next().unwrap_or("source").to_owned()
 }
 
-/// Walks `root` (a directory) asking the Nix `filter` about every entry and
-/// returns the kept tree. Excluded directories are not descended into.
+fn virtual_node_file_type(node: &VirtualNode) -> snix_eval::FileType {
+    match node {
+        VirtualNode::Regular { .. } | VirtualNode::HostFile { .. } => snix_eval::FileType::Regular,
+        VirtualNode::Symlink { .. } => snix_eval::FileType::Symlink,
+        VirtualNode::Directory(_) => snix_eval::FileType::Directory,
+    }
+}
+
+async fn eval_filter_predicate(
+    co: &GenCo,
+    filter: &Value,
+    child_vpath: &Path,
+    kind: &snix_eval::FileType,
+) -> Result<Result<bool, CatchableErrorKind>, ErrorKind> {
+    let keep = generators::request_force(
+        co,
+        generators::request_call_with(co, filter.clone(), [
+            Value::from(child_vpath.to_string_lossy().as_ref()),
+            Value::from(kind.to_string()),
+        ])
+        .await,
+    )
+    .await;
+    if let Value::Catchable(catchable) = keep {
+        return Ok(Err(*catchable));
+    }
+    Ok(Ok(keep.as_bool()?))
+}
+
+async fn filter_virtual_directory(
+    co: &GenCo,
+    root_vpath: PathBuf,
+    root_children: &BTreeMap<Vec<u8>, VirtualNode>,
+    filter: &Value,
+) -> Result<Result<VirtualNode, CatchableErrorKind>, ErrorKind> {
+    struct TreeFrame<'a> {
+        virtual_dir: PathBuf,
+        remaining_desc: Vec<(&'a Vec<u8>, &'a VirtualNode)>,
+        built: BTreeMap<Vec<u8>, VirtualNode>,
+        entry_name: Option<Vec<u8>>,
+    }
+
+    let mut frames = vec![TreeFrame {
+        virtual_dir: root_vpath,
+        remaining_desc: root_children.iter().rev().collect(),
+        built: BTreeMap::new(),
+        entry_name: None,
+    }];
+    while let Some(frame) = frames.last_mut() {
+        if let Some((name, child_node)) = frame.remaining_desc.pop() {
+            let child_vpath = frame.virtual_dir.join(name.to_str_lossy().as_ref());
+            let kind = virtual_node_file_type(child_node);
+            let keep = match eval_filter_predicate(co, filter, &child_vpath, &kind).await? {
+                Ok(keep) => keep,
+                Err(catchable) => return Ok(Err(catchable)),
+            };
+            if !keep {
+                continue;
+            }
+            match child_node {
+                VirtualNode::Directory(sub_children) => {
+                    frames.push(TreeFrame {
+                        virtual_dir: child_vpath,
+                        remaining_desc: sub_children.iter().rev().collect(),
+                        built: BTreeMap::new(),
+                        entry_name: Some(name.clone()),
+                    });
+                }
+                _ => {
+                    frame.built.insert(name.clone(), child_node.clone());
+                }
+            }
+        } else {
+            let finished = frames.pop().ok_or_else(|| ErrorKind::Abort("filter stack underflow".to_owned()))?;
+            let dir_node = VirtualNode::Directory(finished.built);
+            if let (Some(parent), Some(entry_name)) = (frames.last_mut(), finished.entry_name) {
+                parent.built.insert(entry_name, dir_node);
+            } else {
+                return Ok(Ok(dir_node));
+            }
+        }
+    }
+    Ok(Ok(VirtualNode::empty_directory()))
+}
+
+fn read_host_entries_desc(host_dir: &Path) -> io::Result<Vec<(Vec<u8>, snix_eval::FileType)>> {
+    let mut entries: Vec<(Vec<u8>, snix_eval::FileType)> = fs::read_dir(host_dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name().into_encoded_bytes(), snix_eval::FileType::from(entry.file_type()?)))
+        })
+        .collect::<io::Result<_>>()?;
+    // Descending order so `Vec::pop()` yields ascending byte order (matching Nix).
+    entries.sort_by(|left, right| right.0.cmp(&left.0));
+    Ok(entries)
+}
+
+async fn filter_host_directory(
+    co: &GenCo,
+    root_vpath: PathBuf,
+    root_host: PathBuf,
+    filter: &Value,
+) -> Result<Result<VirtualNode, CatchableErrorKind>, ErrorKind> {
+    struct HostFrame {
+        virtual_dir: PathBuf,
+        host_dir: PathBuf,
+        remaining_desc: Vec<(Vec<u8>, snix_eval::FileType)>,
+        built: BTreeMap<Vec<u8>, VirtualNode>,
+        entry_name: Option<Vec<u8>>,
+    }
+
+    let mut frames = vec![HostFrame {
+        virtual_dir: root_vpath,
+        remaining_desc: read_host_entries_desc(&root_host)?,
+        host_dir: root_host,
+        built: BTreeMap::new(),
+        entry_name: None,
+    }];
+    while let Some(frame) = frames.last_mut() {
+        if let Some((name, kind)) = frame.remaining_desc.pop() {
+            let name_lossy = name.to_str_lossy();
+            let child_vpath = frame.virtual_dir.join(name_lossy.as_ref());
+            let keep = match eval_filter_predicate(co, filter, &child_vpath, &kind).await? {
+                Ok(keep) => keep,
+                Err(catchable) => return Ok(Err(catchable)),
+            };
+            if !keep {
+                continue;
+            }
+            let child_host = frame.host_dir.join(name_lossy.as_ref());
+            match kind {
+                snix_eval::FileType::Directory => {
+                    let entries = read_host_entries_desc(&child_host)?;
+                    frames.push(HostFrame {
+                        virtual_dir: child_vpath,
+                        host_dir: child_host,
+                        remaining_desc: entries,
+                        built: BTreeMap::new(),
+                        entry_name: Some(name),
+                    });
+                }
+                _ => {
+                    let node = VirtualNode::from_host_path_lazy(&child_host).map_err(io::Error::other)?;
+                    frame.built.insert(name, node);
+                }
+            }
+        } else {
+            let finished = frames.pop().ok_or_else(|| ErrorKind::Abort("filter stack underflow".to_owned()))?;
+            let dir_node = VirtualNode::Directory(finished.built);
+            if let (Some(parent), Some(entry_name)) = (frames.last_mut(), finished.entry_name) {
+                parent.built.insert(entry_name, dir_node);
+            } else {
+                return Ok(Ok(dir_node));
+            }
+        }
+    }
+    Ok(Ok(VirtualNode::empty_directory()))
+}
+
+/// Walks `root` (following a top-level symlink, matching Nix) asking the Nix
+/// `filter` about every entry in ascending DFS order and returns the kept tree.
+/// Excluded directories are not descended into.
 async fn filtered_tree(
     store: &VirtualStore,
     co: &GenCo,
     root: &Path,
     filter: &Value,
-) -> Result<VirtualNode, ErrorKind> {
-    if !matches!(store.type_of(root)?, snix_eval::FileType::Directory) {
-        return Ok(store.read_node(root)?);
-    }
-    let mut tree = VirtualNode::empty_directory();
-    let mut pending: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
-    while let Some(relative) = pending.pop() {
-        let dir = relative.iter().fold(root.to_path_buf(), |acc, part| acc.join(part.to_str_lossy().as_ref()));
-        let mut entries = store.list_dir(&dir)?;
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for (name, kind) in entries {
-            let child = dir.join(name.to_str_lossy().as_ref());
-            let keep = generators::request_force(
-                co,
-                generators::request_call_with(co, filter.clone(), [
-                    Value::from(child.to_string_lossy().as_ref()),
-                    Value::from(kind.to_string()),
-                ])
-                .await,
-            )
-            .await;
-            if let Value::Catchable(catchable) = keep {
-                return Err(ErrorKind::CatchableError(*catchable));
-            }
-            if !keep.as_bool()? {
-                continue;
-            }
-            let mut child_relative = relative.clone();
-            child_relative.push(name);
-            match kind {
-                snix_eval::FileType::Directory => {
-                    tree.insert(&child_relative, VirtualNode::empty_directory())?;
-                    pending.push(child_relative);
-                }
-                _ => tree.insert(&child_relative, store.read_node(&child)?)?,
+) -> Result<Result<VirtualNode, CatchableErrorKind>, ErrorKind> {
+    let (vpath, resolved) = store.resolve_with_path(root, FinalSymlink::Follow)?;
+    match resolved {
+        Resolved::Tree {
+            root: tree_root,
+            components,
+        } => {
+            let Some(node) = tree_root.lookup(&components) else {
+                return Err(ErrorKind::from(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{}: no such file", root.display()),
+                )));
+            };
+            match node {
+                VirtualNode::Directory(children) => filter_virtual_directory(co, vpath, children, filter).await,
+                other => Ok(Ok(other.clone())),
             }
         }
+        Resolved::Host(host) => {
+            let meta = fs::symlink_metadata(&host)?;
+            if !meta.is_dir() {
+                return Ok(Ok(VirtualNode::from_host_path_lazy(&host).map_err(io::Error::other)?));
+            }
+            filter_host_directory(co, vpath, host, filter).await
+        }
+        Resolved::CorePkgsDir => {
+            let mut root_children = BTreeMap::new();
+            root_children.insert(b"fetchurl.nix".to_vec(), VirtualNode::text(FETCHURL_NIX.as_bytes().to_vec()));
+            filter_virtual_directory(co, vpath, &root_children, filter).await
+        }
+        Resolved::CorePkgsFile(text) => Ok(Ok(VirtualNode::text(text.as_bytes().to_vec()))),
     }
-    Ok(tree)
 }
 
 /// Shared body of `builtins.path` and `builtins.filterSource`.
@@ -629,20 +799,28 @@ async fn import_with_options(
     expected_sha256: Option<[u8; 32]>,
 ) -> Result<Value, ErrorKind> {
     let store = state.store();
+    let normalized = normalize_virtual_path(&path);
     let name = match name {
         Some(name) => name,
-        None => path
+        None => normalized
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ErrorKind::Abort(format!("cannot derive a store name from {}", path.display())))?,
     };
     let store_path = match (filter, method) {
-        (None, ContentAddressMethod::Nar) => store.import_path(&path, Some(&name))?,
+        (None, ContentAddressMethod::Nar) => {
+            store.import_path_with_mode(&normalized, Some(&name), FinalSymlink::Follow)?
+        }
         (Some(filter), ContentAddressMethod::Nar) => {
-            let tree = filtered_tree(store, co, &path, filter).await?;
+            let tree = match filtered_tree(store, co, &normalized, filter).await? {
+                Ok(tree) => tree,
+                Err(catchable) => return Ok(catchable.into()),
+            };
             store.add_tree(&name, tree)?
         }
-        (_, ContentAddressMethod::Flat) => store.add_flat_file(&name, store.read_node(&path)?)?,
+        (_, ContentAddressMethod::Flat) => {
+            store.add_flat_file(&name, store.read_node_with_mode(&normalized, FinalSymlink::Follow)?)?
+        }
         (_, ContentAddressMethod::Text | ContentAddressMethod::Git) => {
             return Err(ErrorKind::NotImplemented("text or git ingestion in builtins.path"));
         }
@@ -701,32 +879,42 @@ mod derivation_builtins {
             ..DerivationSpec::default()
         };
         let ignore_nulls = match input.select(IGNORE_NULLS) {
-            Some(flag) => generators::request_force(&co, flag.clone()).await.as_bool()?,
+            Some(flag) => {
+                let forced = generators::request_force(&co, flag.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                forced.as_bool()?
+            }
             None => false,
         };
         spec.structured = match input.select(STRUCTURED_ATTRS) {
-            Some(flag) => generators::request_force(&co, flag.clone()).await.as_bool()?.then(BTreeMap::new),
+            Some(flag) => {
+                let forced = generators::request_force(&co, flag.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                forced.as_bool()?.then(BTreeMap::new)
+            }
             None => None,
         };
 
-        for (arg_name, arg_value) in input.clone().into_iter_sorted() {
+        let mut hash_attrs = FixedOutputAttrs::default();
+        for (arg_name, arg_value) in input.into_iter_sorted() {
             let arg_name = arg_name.to_str()?.to_owned();
             let value = generators::request_force(&co, arg_value).await;
             if ignore_nulls && matches!(value, Value::Null) {
                 continue;
             }
-            if let Some(catchable) = collect_derivation_arg(&co, &mut spec, arg_name, value).await? {
+            if let Some(catchable) = collect_derivation_arg(&co, &mut spec, &mut hash_attrs, arg_name, value).await? {
                 return Ok(catchable);
             }
         }
 
-        let output_hash = optional_string(&co, &input, "outputHash").await?;
-        let output_hash_algo = optional_string(&co, &input, "outputHashAlgo").await?;
-        let output_hash_mode = optional_string(&co, &input, "outputHashMode").await?;
         spec.fixed_output = fixed_output_content_address(
-            output_hash.as_deref(),
-            output_hash_algo.as_deref(),
-            output_hash_mode.as_deref(),
+            hash_attrs.hash.as_deref(),
+            hash_attrs.algo.as_deref(),
+            hash_attrs.mode.as_deref(),
         )?;
 
         let paths = state.derivations.borrow_mut().instantiate(spec, state.store())?;
@@ -734,9 +922,32 @@ mod derivation_builtins {
     }
 }
 
+#[derive(Default)]
+struct FixedOutputAttrs {
+    hash: Option<String>,
+    algo: Option<String>,
+    mode: Option<String>,
+}
+
+impl FixedOutputAttrs {
+    fn record(&mut self, key: &str, text: &str) {
+        match key {
+            "outputHash" => self.hash = Some(text.to_owned()),
+            "outputHashAlgo" => self.algo = Some(text.to_owned()),
+            "outputHashMode" => self.mode = Some(text.to_owned()),
+            _ => {}
+        }
+    }
+
+    fn is_hash_attr(key: &str) -> bool {
+        matches!(key, "outputHash" | "outputHashAlgo" | "outputHashMode")
+    }
+}
+
 async fn collect_derivation_arg(
     co: &GenCo,
     spec: &mut DerivationSpec,
+    hash_attrs: &mut FixedOutputAttrs,
     arg_name: String,
     value: Value,
 ) -> Result<Option<Value>, ErrorKind> {
@@ -757,8 +968,8 @@ async fn collect_derivation_arg(
                 }
             }
         }
-        "outputs" => collect_derivation_outputs(co, spec, arg_name, value).await?,
-        _ => return collect_derivation_attr(co, spec, arg_name, value).await,
+        "outputs" => return collect_derivation_outputs(co, spec, arg_name, value).await,
+        _ => return collect_derivation_attr(co, spec, hash_attrs, arg_name, value).await,
     }
     Ok(None)
 }
@@ -768,11 +979,18 @@ async fn collect_derivation_outputs(
     spec: &mut DerivationSpec,
     arg_name: String,
     value: Value,
-) -> Result<(), ErrorKind> {
+) -> Result<Option<Value>, ErrorKind> {
+    if value.is_catchable() {
+        return Ok(Some(value));
+    }
     let outputs = value.to_list().context("looking at the `outputs` parameter of the derivation")?;
     spec.outputs.clear();
     for output in outputs {
-        let output = generators::request_force(co, output).await.to_str().context("determining output name")?;
+        let output = generators::request_force(co, output).await;
+        if output.is_catchable() {
+            return Ok(Some(output));
+        }
+        let output = output.to_str().context("determining output name")?;
         spec.context.mimic(&output);
         let output = output.to_str()?.to_owned();
         if spec.outputs.contains(&output) {
@@ -788,12 +1006,13 @@ async fn collect_derivation_outputs(
             spec.environment.insert(arg_name, spec.outputs.join(" ").into_bytes());
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn collect_derivation_attr(
     co: &GenCo,
     spec: &mut DerivationSpec,
+    hash_attrs: &mut FixedOutputAttrs,
     arg_name: String,
     value: Value,
 ) -> Result<Option<Value>, ErrorKind> {
@@ -801,7 +1020,15 @@ async fn collect_derivation_attr(
         if value.is_catchable() {
             return Ok(Some(value));
         }
-        let (json, context) = value.clone().into_contextful_json(co).await?;
+        if FixedOutputAttrs::is_hash_attr(&arg_name) {
+            let text = value.to_str().context("evaluating fixed-output derivation attribute")?;
+            hash_attrs.record(&arg_name, text.to_str()?);
+        }
+        let (json, context) = match value.clone().into_contextful_json(co).await {
+            Ok(pair) => pair,
+            Err(ErrorKind::CatchableError(cek)) => return Ok(Some(Value::Catchable(Box::new(cek)))),
+            Err(other) => return Err(other),
+        };
         spec.context.extend(context);
         if matches!(arg_name.as_str(), "builder" | "system") {
             match strong_coerce(co, value).await {
@@ -816,7 +1043,11 @@ async fn collect_derivation_attr(
         match strong_coerce(co, value).await {
             Ok(text) => {
                 spec.context.mimic(&text);
-                assign_builder_or_system(spec, &arg_name, text.to_str()?);
+                if matches!(arg_name.as_str(), "builder" | "system") {
+                    assign_builder_or_system(spec, &arg_name, text.to_str()?);
+                } else if FixedOutputAttrs::is_hash_attr(&arg_name) {
+                    hash_attrs.record(&arg_name, text.to_str()?);
+                }
                 spec.environment.insert(arg_name, text.as_bytes().to_vec());
             }
             Err(cek) => return Ok(Some(Value::Catchable(Box::new(cek)))),
@@ -880,13 +1111,22 @@ mod import_builtins {
 
     #[builtin("path")]
     async fn builtin_path(state: Rc<EvalState>, co: GenCo, args: Value) -> Result<Value, ErrorKind> {
+        if args.is_catchable() {
+            return Ok(args);
+        }
         let args = args.to_attrs()?;
         let path = match coerce_value_to_path(&co, args.select_required("path")?.clone()).await? {
             Ok(path) => path,
             Err(catchable) => return Ok(catchable.into()),
         };
         let recursive = match args.select("recursive") {
-            Some(flag) => generators::request_force(&co, flag.clone()).await.as_bool()?,
+            Some(flag) => {
+                let forced = generators::request_force(&co, flag.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                forced.as_bool()?
+            }
             None => true,
         };
         let method = if recursive {
@@ -897,7 +1137,13 @@ mod import_builtins {
         let name = optional_string(&co, &args, "name").await?;
         let expected = optional_string(&co, &args, "sha256").await?.map(|hash| sha256_digest(&hash)).transpose()?;
         let filter = match args.select("filter") {
-            Some(filter) => Some(generators::request_force(&co, filter.clone()).await),
+            Some(filter) => {
+                let forced = generators::request_force(&co, filter.clone()).await;
+                if forced.is_catchable() {
+                    return Ok(forced);
+                }
+                Some(forced)
+            }
             None => None,
         };
         import_with_options(&state, &co, path, name, filter.as_ref(), method, expected).await
@@ -915,6 +1161,9 @@ mod import_builtins {
             Err(catchable) => return Ok(catchable.into()),
         };
         let filter = generators::request_force(&co, filter).await;
+        if filter.is_catchable() {
+            return Ok(filter);
+        }
         import_with_options(&state, &co, path, None, Some(&filter), ContentAddressMethod::Nar, None).await
     }
 
@@ -999,14 +1248,20 @@ mod fetch_builtins {
         locked.insert("type".into(), "tarball".into());
         locked.insert("url".into(), url.into());
         locked.insert("narHash".into(), NixHash::Sha256(digest).to_sri_string().into());
-        let info = state.fetch_locked_attrs(locked)?;
+        let (input, _) = state.fetch_locked_input(locked)?;
         match name.as_deref() {
-            None | Some("source") => Ok(info.to_attrs()?.select_required("outPath")?.clone()),
-            Some(name) => {
-                let source = state
-                    .store()
-                    .import_path(Path::new(&nar_store_path("source", digest)?.to_absolute_path()), Some(name))?;
-                Ok(store_path_value(&source))
+            None | Some("source") => Ok(store_path_value(&input.out_path)),
+            Some(custom_name) => {
+                // `input.path` was already NAR-verified against `digest`; register the
+                // renamed store path directly without re-hashing the unpacked archive.
+                let named_path = nar_store_path(custom_name, digest)?;
+                state.store().register(
+                    &named_path,
+                    StoreObjectSource::Host(input.path),
+                    BTreeSet::new(),
+                    VirtualSourceKind::Download,
+                );
+                Ok(store_path_value(&named_path))
             }
         }
     }
@@ -1725,6 +1980,345 @@ in builtins.concatStringsSep "\n" [ a.drvPath a.outPath b.drvPath b.dev s.drvPat
             eval_pure(&format!(r#"(builtins.fetchGit {{ url = "{repo_url}"; narHash = "{nar_hash}"; }}).outPath"#));
         assert!(pinned_by_hash.errors.is_empty(), "narHash-pinned fetchGit failed: {:?}", pinned_by_hash.errors);
 
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn builtins_path_and_filter_source_edge_cases() {
+        let scratch = fresh_scratch_dir("path-filter-edge");
+        let mut tree = VirtualNode::empty_directory();
+        tree.insert(&[b"realdir".to_vec(), b"a.txt".to_vec()], VirtualNode::text(b"hello".to_vec()))
+            .expect("insert a");
+        tree.insert(&[b"realdir".to_vec(), b"inner_link".to_vec()], VirtualNode::Symlink {
+            target: b"a.txt".to_vec(),
+        })
+        .expect("insert inner_link");
+        tree.insert(
+            &[b"realdir".to_vec(), b"skip".to_vec(), b"secret.txt".to_vec()],
+            VirtualNode::text(b"no".to_vec()),
+        )
+        .expect("insert skip");
+        tree.insert(&[b"realdir".to_vec(), b"z.txt".to_vec()], VirtualNode::text(b"last".to_vec()))
+            .expect("insert z");
+        tree.insert(&[b"linkdir".to_vec()], VirtualNode::Symlink {
+            target: b"realdir".to_vec(),
+        })
+        .expect("insert linkdir");
+        tree.insert(&[b"linkfile".to_vec()], VirtualNode::Symlink {
+            target: b"realdir/a.txt".to_vec(),
+        })
+        .expect("insert linkfile");
+
+        let root_path = nar_store_path("src", tree.nar_digest().expect("digest").sha256).expect("store path");
+        let store = Rc::new(VirtualStore::new(None, None));
+        store.register(
+            &root_path,
+            StoreObjectSource::Tree(Arc::new(tree)),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeSelf,
+        );
+        let root_abs = root_path.to_absolute_path();
+
+        // 1. Root symlink to directory is followed by `builtins.path` & `filterSource`, excluded subdir is
+        //    never descended into, and inner symlinks remain symlinks.
+        let expr = format!(
+            r#"let
+  filtered = builtins.path {{
+    path = {root_abs}/linkdir;
+    name = "ld";
+    filter = p: t:
+      if baseNameOf p == "secret.txt" then throw "descended into excluded dir!"
+      else baseNameOf p != "skip";
+  }};
+  viaFilterSource = builtins.filterSource (p: t: baseNameOf p != "skip") {root_abs}/linkdir;
+  flatViaLink = builtins.path {{
+    path = {root_abs}/linkfile;
+    name = "lf";
+    recursive = false;
+  }};
+  recViaLink = builtins.path {{
+    path = {root_abs}/linkfile;
+    name = "lf-rec";
+  }};
+  coercedLink = "${{{root_abs}/linkfile}}";
+  parentNorm = builtins.path {{
+    path = {root_abs}/realdir/..;
+    filter = p: t: baseNameOf p == "realdir" || baseNameOf p == "a.txt";
+  }};
+  caught = builtins.tryEval (builtins.filterSource (p: t: throw "stop") {root_abs}/realdir);
+in builtins.toJSON {{
+  filteredDir = builtins.readDir filtered;
+  filteredA = builtins.readFile "${{filtered}}/a.txt";
+  viaFilterDir = builtins.readDir viaFilterSource;
+  flatPath = flatViaLink;
+  flatContent = builtins.readFile flatViaLink;
+  recPath = recViaLink;
+  recContent = builtins.readFile recViaLink;
+  coercedIsLink = coercedLink != recViaLink;
+  parentNormOk = builtins.pathExists "${{parentNorm}}/realdir/a.txt";
+  caughtSuccess = caught.success;
+}}"#
+        );
+        let res = eval_in_store(&scratch, Rc::clone(&store), NetworkPolicy::Offline, &expr);
+        assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
+        let Some(Value::String(json)) = res.value else {
+            panic!("expected string");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(json.to_str().expect("utf8")).expect("json");
+        assert_eq!(parsed["filteredDir"]["a.txt"], "regular");
+        assert_eq!(parsed["filteredDir"]["inner_link"], "symlink");
+        assert_eq!(parsed["filteredDir"]["z.txt"], "regular");
+        assert!(parsed["filteredDir"].get("skip").is_none());
+        assert_eq!(parsed["filteredA"], "hello");
+        assert_eq!(parsed["viaFilterDir"], parsed["filteredDir"]);
+        // C++ Nix exact goldens recorded on identical 5-byte "hello" file:
+        assert_eq!(parsed["flatPath"], "/nix/store/2zqc0k2i3z1wxyip8q346jyj5n4209kz-lf");
+        assert_eq!(parsed["flatContent"], "hello");
+        assert_eq!(parsed["recPath"], "/nix/store/iflmbjqa2mnh50pa2p48zcyvdqs6fbfg-lf-rec");
+        assert_eq!(parsed["recContent"], "hello");
+        assert_eq!(parsed["coercedIsLink"], true);
+        assert_eq!(parsed["parentNormOk"], true);
+        assert_eq!(parsed["caughtSuccess"], false);
+
+        // 2. sha256 verification succeeds on exact hash and fails closed on mismatch.
+        let wrong_hash = eval_in_store(
+            &scratch,
+            Rc::clone(&store),
+            NetworkPolicy::Offline,
+            &format!(
+                r#"builtins.path {{ path = {root_abs}/linkfile; name = "lf"; recursive = false; sha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }}"#
+            ),
+        );
+        assert!(!wrong_hash.errors.is_empty(), "mismatched sha256 must fail closed");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn import_dir_with_symlink_default_nix_inside_store_and_rejects_escape() {
+        let scratch = fresh_scratch_dir("import-symlink-default");
+        // Target virtual store object.
+        let mut target_vtree = VirtualNode::empty_directory();
+        target_vtree
+            .insert(&[b"real.nix".to_vec()], VirtualNode::text(b"\"from-virtual-symlink\"\n".to_vec()))
+            .expect("insert real.nix");
+        let target_vpath =
+            nar_store_path("target-v", target_vtree.nar_digest().expect("digest").sha256).expect("target vpath");
+
+        // Target host-backed store object.
+        let host_dir = scratch.join("host-target");
+        fs::create_dir_all(&host_dir).expect("host dir");
+        fs::write(host_dir.join("host_default.nix"), "\"from-host-symlink\"\n").expect("write host_default.nix");
+        let host_digest = nix_archive::nar::hash_path(&host_dir).expect("hash host");
+        let target_hpath = nar_store_path("target-h", host_digest.1).expect("target hpath");
+
+        // Root flake tree containing symlinked default.nix variants + escaping symlink.
+        let mut root_tree = VirtualNode::empty_directory();
+        root_tree
+            .insert(&[b"impl.nix".to_vec()], VirtualNode::text(b"\"from-relative-symlink\"\n".to_vec()))
+            .expect("insert impl");
+        root_tree
+            .insert(&[b"rel_dir".to_vec(), b"default.nix".to_vec()], VirtualNode::Symlink {
+                target: b"../impl.nix".to_vec(),
+            })
+            .expect("insert rel_dir/default.nix");
+        root_tree
+            .insert(&[b"v_dir".to_vec(), b"default.nix".to_vec()], VirtualNode::Symlink {
+                target: format!("{}/real.nix", target_vpath.to_absolute_path()).into_bytes(),
+            })
+            .expect("insert v_dir/default.nix");
+        root_tree
+            .insert(&[b"h_dir".to_vec(), b"default.nix".to_vec()], VirtualNode::Symlink {
+                target: format!("{}/host_default.nix", target_hpath.to_absolute_path()).into_bytes(),
+            })
+            .expect("insert h_dir/default.nix");
+        root_tree
+            .insert(&[b"alias_dir".to_vec()], VirtualNode::Symlink {
+                target: b"h_dir".to_vec(),
+            })
+            .expect("insert alias_dir");
+        root_tree
+            .insert(&[b"escape_dir".to_vec(), b"default.nix".to_vec()], VirtualNode::Symlink {
+                target: b"/etc/passwd".to_vec(),
+            })
+            .expect("insert escape_dir/default.nix");
+        let root_path = nar_store_path("root-sym", root_tree.nar_digest().expect("digest").sha256).expect("root path");
+
+        let store = Rc::new(VirtualStore::new(None, None));
+        store.register(
+            &target_vpath,
+            StoreObjectSource::Tree(Arc::new(target_vtree)),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeInput,
+        );
+        store.register(
+            &target_hpath,
+            StoreObjectSource::Host(host_dir),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeInput,
+        );
+        store.register(
+            &root_path,
+            StoreObjectSource::Tree(Arc::new(root_tree)),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeSelf,
+        );
+        let root_abs = root_path.to_absolute_path();
+
+        let ok = eval_in_store(
+            &scratch,
+            Rc::clone(&store),
+            NetworkPolicy::Offline,
+            &format!(
+                r#"builtins.toJSON {{
+  rel = import {root_abs}/rel_dir;
+  virt = import {root_abs}/v_dir;
+  host = import {root_abs}/h_dir;
+  doubleHop = import {root_abs}/alias_dir;
+}}"#
+            ),
+        );
+        assert!(ok.errors.is_empty(), "errors: {:?}", ok.errors);
+        let Some(Value::String(json)) = ok.value else {
+            panic!("expected string");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(json.to_str().expect("utf8")).expect("json");
+        assert_eq!(parsed["rel"], "from-relative-symlink");
+        assert_eq!(parsed["virt"], "from-virtual-symlink");
+        assert_eq!(parsed["host"], "from-host-symlink");
+        assert_eq!(parsed["doubleHop"], "from-host-symlink");
+
+        let escaped = eval_in_store(
+            &scratch,
+            Rc::clone(&store),
+            NetworkPolicy::Offline,
+            &format!("import {root_abs}/escape_dir"),
+        );
+        assert!(!escaped.errors.is_empty(), "escaping default.nix symlink must fail closed");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn fetch_tarball_supports_zstd_and_xz_with_custom_name() {
+        let scratch = fresh_scratch_dir("fetch-tarball-zst-xz");
+
+        let make_tar_and_sri = |payload: &[u8]| -> (Vec<u8>, String) {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                let mut dir_hdr = tar::Header::new_gnu();
+                dir_hdr.set_entry_type(tar::EntryType::Directory);
+                dir_hdr.set_mode(0o755);
+                dir_hdr.set_size(0);
+                dir_hdr.set_mtime(0);
+                builder.append_data(&mut dir_hdr, "pkg/", io::empty()).expect("append dir");
+
+                let mut file_hdr = tar::Header::new_gnu();
+                file_hdr.set_entry_type(tar::EntryType::Regular);
+                file_hdr.set_mode(0o644);
+                file_hdr.set_size(payload.len() as u64);
+                file_hdr.set_mtime(0);
+                builder.append_data(&mut file_hdr, "pkg/default.nix", payload).expect("append file");
+                builder.finish().expect("finish tar");
+            }
+            let mut expected_tree = VirtualNode::empty_directory();
+            expected_tree
+                .insert(&[b"default.nix".to_vec()], VirtualNode::text(payload.to_vec()))
+                .expect("insert");
+            let sri = NixHash::Sha256(expected_tree.nar_digest().expect("digest").sha256).to_sri_string();
+            (tar_bytes, sri)
+        };
+
+        // Use distinct payloads so each archive exercises its own HTTP fetch + decompressor
+        // rather than hitting the content-addressed cache from the first archive.
+        let (zst_tar, zst_sri) = make_tar_and_sri(b"\"hello-from-zstd\"\n");
+        let (xz_tar, xz_sri) = make_tar_and_sri(b"\"hello-from-multi-xz\"\n");
+
+        let zst_bytes = zstd::stream::encode_all(io::Cursor::new(&zst_tar), 1).expect("zstd encode");
+        let mut xz_bytes = Vec::new();
+        let mid = xz_tar.len() / 2;
+        std::io::Read::read_to_end(&mut xz2::read::XzEncoder::new(io::Cursor::new(&xz_tar[..mid]), 1), &mut xz_bytes)
+            .expect("xz part 1");
+        std::io::Read::read_to_end(&mut xz2::read::XzEncoder::new(io::Cursor::new(&xz_tar[mid..]), 1), &mut xz_bytes)
+            .expect("xz part 2");
+
+        let (zst_url, h_zst) = spawn_http_once(zst_bytes);
+        let (xz_url, h_xz) = spawn_http_once(xz_bytes);
+
+        let expr = format!(
+            r#"let
+  z = builtins.fetchTarball {{ url = "{zst_url}"; sha256 = "{zst_sri}"; name = "my-zst"; }};
+  x = builtins.fetchTarball {{ url = "{xz_url}"; sha256 = "{xz_sri}"; name = "my-xz"; }};
+in builtins.toJSON {{
+  zPath = z;
+  xPath = x;
+  zVal = import z;
+  xVal = import x;
+}}"#
+        );
+        let res = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(HttpLimits::default()),
+            &expr,
+        );
+        h_zst.join().expect("zst server");
+        h_xz.join().expect("xz server");
+        assert!(res.errors.is_empty(), "fetchTarball zst/xz failed: {:?}", res.errors);
+        let Some(Value::String(json)) = res.value else {
+            panic!("expected string");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(json.to_str().expect("utf8")).expect("json");
+        assert!(parsed["zPath"].as_str().expect("zPath").ends_with("-my-zst"));
+        assert!(parsed["xPath"].as_str().expect("xPath").ends_with("-my-xz"));
+        assert_eq!(parsed["zVal"], "hello-from-zstd");
+        assert_eq!(parsed["xVal"], "hello-from-multi-xz");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn structured_attrs_derivations_match_nix_goldens_and_ignore_nulls_guard() {
+        // Goldens recorded directly with C++ Nix 2.36 (`nix eval --json --expr`).
+        let expr = r#"
+let
+  a = derivation { name = "dep"; builder = "/bin/sh"; system = "x86_64-linux"; };
+  s1 = derivation { name = "sa-multi"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = true; outputs = [ "out" "dev" ]; args = [ "-c" "echo hi" ]; env = { FOO = "bar"; }; nested = { x = 1; d = a; }; };
+  s2 = derivation { name = "sa-fod"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = true; outputHashMode = "flat"; outputHashAlgo = "sha256"; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; };
+  s3 = derivation { name = "sa-false"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = false; };
+  s4 = derivation { name = "sa-ignnull"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = true; __ignoreNulls = true; gone = null; kept = "k"; };
+  s5 = derivation { name = "sa-out-attr"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = true; out = "custom"; };
+  n1 = derivation { name = "n1"; builder = "/bin/sh"; system = "x86_64-linux"; __ignoreNulls = true; outputHash = null; };
+in builtins.toJSON {
+  s1_drv = s1.drvPath; s1_out = s1.outPath; s1_dev = s1.dev.outPath;
+  s2_drv = s2.drvPath; s2_out = s2.outPath;
+  s3_drv = s3.drvPath;
+  s4_drv = s4.drvPath;
+  s5_drv = s5.drvPath;
+  n1_drv = n1.drvPath;
+}"#;
+        let json = evaluate_string(expr);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(parsed["s1_drv"], "/nix/store/s1a6gb4nviv37r4adj1a6pjc0rf1fxc6-sa-multi.drv");
+        assert_eq!(parsed["s1_out"], "/nix/store/wxvp0520gi3ryhkmslgslpc9h3ph4608-sa-multi");
+        assert_eq!(parsed["s1_dev"], "/nix/store/qb2bc375wnf7vgjhr1ii84mhn9p693b1-sa-multi-dev");
+        assert_eq!(parsed["s2_drv"], "/nix/store/wzj0d1mfbf16hqxwsh8zn7yqhdsmrhhb-sa-fod.drv");
+        assert_eq!(parsed["s2_out"], "/nix/store/6g48i9f25jqyvq3ac03amlrnbj0386bb-sa-fod");
+        assert_eq!(parsed["s3_drv"], "/nix/store/71swn6y5jj3zg2sis7d66514bz2pp2fp-sa-false.drv");
+        assert_eq!(parsed["s4_drv"], "/nix/store/isx41xdsd9zjfxa6341g63kd6xlp1a2n-sa-ignnull.drv");
+        assert_eq!(parsed["s5_drv"], "/nix/store/8p3wlm8v7fkz2720bbh7fyf7c0wmnw6s-sa-out-attr.drv");
+        assert_eq!(parsed["n1_drv"], "/nix/store/1pwxzf4akixwfpdymxl5zk9g6ay0r8s8-n1.drv");
+
+        // Under __structuredAttrs = true without __ignoreNulls, outputHash = null must fail.
+        let scratch = fresh_scratch_dir("sa-null-hash");
+        let bad = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Offline,
+            r#"(derivation { name = "sa-null-hash"; builder = "/bin/sh"; system = "x86_64-linux"; __structuredAttrs = true; outputHash = null; }).drvPath"#,
+        );
+        assert!(!bad.errors.is_empty(), "outputHash = null under structuredAttrs without ignoreNulls must fail");
         let _ = fs::remove_dir_all(&scratch);
     }
 }

@@ -521,7 +521,7 @@ fn unpack_tar_archive<'a>(
     } else if prefix.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Box::new(zstd::stream::read::Decoder::new(io::Cursor::new(prefix).chain(reader)).map_err(unpack_error)?)
     } else if prefix.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
-        Box::new(xz2::read::XzDecoder::new(io::Cursor::new(prefix).chain(reader)))
+        Box::new(xz2::read::XzDecoder::new_multi_decoder(io::Cursor::new(prefix).chain(reader)))
     } else {
         return Err(InputStoreError::UnsupportedArchive {
             origin: origin.to_owned(),
@@ -684,7 +684,21 @@ impl InputStore {
                 if parent_key == lock.root_key() {
                     self.flake_root.clone()
                 } else {
-                    self.materialize_node_at_depth(lock, parent_key.as_str(), depth + 1)?.path
+                    let parent_root = self.materialize_node_at_depth(lock, parent_key.as_str(), depth + 1)?.path;
+                    match lock
+                        .node(parent_key.as_str())
+                        .and_then(|parent_node| parent_node.locked.as_ref())
+                        .and_then(|locked| locked.dir.as_ref())
+                    {
+                        Some(dir) => {
+                            let rel_dir = Path::new(dir.as_str());
+                            join_contained(&parent_root, rel_dir).ok_or_else(|| InputStoreError::PathEscapesRoot {
+                                path: rel_dir.to_path_buf(),
+                                root: parent_root,
+                            })?
+                        }
+                        None => parent_root,
+                    }
                 }
             }
             _ => self.flake_root.clone(),
@@ -756,6 +770,15 @@ impl InputStore {
         is_flake: bool,
         origin: MaterializeOrigin,
     ) -> Result<MaterializedInput, InputStoreError> {
+        if let Some(dir) = &source.dir {
+            let rel_dir = Path::new(dir.as_str());
+            if join_contained(&path, rel_dir).is_none() {
+                return Err(InputStoreError::PathEscapesRoot {
+                    path: rel_dir.to_path_buf(),
+                    root: path,
+                });
+            }
+        }
         Ok(MaterializedInput {
             path,
             out_path: source_store_path(nar_hash)?,
@@ -984,13 +1007,16 @@ impl InputStore {
         let fetch_url = endpoint.fetch_url();
         run_git_cmd(&checkout, &["init", "-q"], &req.url)?;
         run_git_cmd(&checkout, &["remote", "add", "origin", fetch_url], &req.url)?;
-        fetch_and_checkout_git(&checkout, fetch_url, req)?;
+        fetch_and_checkout_git(&checkout, endpoint, req)?;
 
         let (resolved_rev, rev_count, last_modified) = read_checked_out_git_meta(&checkout, req)?;
-        if req.submodules {
+        let submodule_mode = if req.submodules && checkout.join(".gitmodules").is_file() {
             fetch_git_submodules(&checkout, endpoint, self.config.network, &req.url)?;
-        }
-        remove_git_metadata(&checkout, req)?;
+            SubmoduleCleanup::Recursive
+        } else {
+            SubmoduleCleanup::TopOnly
+        };
+        remove_git_metadata(&checkout, submodule_mode)?;
 
         let (nar_size, digest) = nix_archive::nar::hash_path(&checkout).map_err(|error| InputStoreError::Nar {
             path: checkout.clone(),
@@ -1303,53 +1329,94 @@ fn git_has_commit(repo: &Path, rev: &str, display_url: &str) -> bool {
     run_git_cmd(repo, &["rev-parse", "--verify", "-q", &spec], display_url).is_ok()
 }
 
-fn git_fetch_full(repo: &Path, fetch_url: &str, refspecs: &[&str], display_url: &str) -> Result<(), InputStoreError> {
+#[derive(Clone, Copy)]
+enum PartialFetchMode {
+    Disabled,
+    TreeZero,
+}
+
+#[derive(Clone, Copy)]
+enum SubmoduleCleanup {
+    TopOnly,
+    Recursive,
+}
+
+fn git_fetch_full(
+    repo: &Path,
+    remote: &str,
+    refspecs: &[&str],
+    display_url: &str,
+    partial: PartialFetchMode,
+) -> Result<(), InputStoreError> {
+    let is_shallow = repo.join(".git").join("shallow").exists();
+    if matches!(partial, PartialFetchMode::TreeZero) && !is_shallow {
+        let mut filtered = vec!["fetch", "--no-tags", "--filter=tree:0", remote];
+        filtered.extend_from_slice(refspecs);
+        if run_git_cmd(repo, &filtered, display_url).is_ok() {
+            return Ok(());
+        }
+    }
     let mut args = vec!["fetch", "--no-tags"];
-    if repo.join(".git").join("shallow").exists() {
+    if is_shallow {
         args.push("--unshallow");
     }
-    args.push(fetch_url);
+    args.push(remote);
     args.extend_from_slice(refspecs);
     run_git_cmd(repo, &args, display_url)?;
     Ok(())
 }
 
-fn fetch_and_checkout_git(checkout: &Path, fetch_url: &str, req: &GitFetchRequest) -> Result<(), InputStoreError> {
+fn fetch_and_checkout_git(
+    checkout: &Path,
+    endpoint: &GitEndpoint,
+    req: &GitFetchRequest,
+) -> Result<(), InputStoreError> {
+    let remote = "origin";
+    let partial = if endpoint.is_local() {
+        PartialFetchMode::Disabled
+    } else {
+        PartialFetchMode::TreeZero
+    };
     if let Some(rev) = &req.rev {
         let rev_str = rev.as_str();
         let prefer_shallow = req.shallow || req.nar_hash.is_some();
         if prefer_shallow {
-            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", fetch_url, rev_str], &req.url);
+            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", remote, rev_str], &req.url);
+        } else if matches!(partial, PartialFetchMode::TreeZero) {
+            // Partial clone (`--filter=tree:0`) fetches only the commit graph (preserving
+            // exact `revCount`), then `checkout` fetches only the target commit's tree/blobs.
+            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--filter=tree:0", remote, rev_str], &req.url);
+            if !git_has_commit(checkout, rev_str, &req.url) {
+                let _ = run_git_cmd(checkout, &["fetch", "--no-tags", remote, rev_str], &req.url);
+            }
         } else {
-            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", fetch_url, rev_str], &req.url);
+            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", remote, rev_str], &req.url);
         }
         if !git_has_commit(checkout, rev_str, &req.url)
             && let Some(git_ref) = &req.git_ref
         {
             if prefer_shallow {
-                let _ = run_git_cmd(
-                    checkout,
-                    &["fetch", "--no-tags", "--depth", "1", fetch_url, git_ref.as_str()],
-                    &req.url,
-                );
+                let _ =
+                    run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", remote, git_ref.as_str()], &req.url);
             }
             if !git_has_commit(checkout, rev_str, &req.url) {
-                let _ = git_fetch_full(checkout, fetch_url, &[git_ref.as_str()], &req.url);
+                let _ = git_fetch_full(checkout, remote, &[git_ref.as_str()], &req.url, partial);
             }
         }
         if !git_has_commit(checkout, rev_str, &req.url) {
-            let _ = git_fetch_full(checkout, fetch_url, &[], &req.url);
+            let _ = git_fetch_full(checkout, remote, &[], &req.url, partial);
         }
         if !git_has_commit(checkout, rev_str, &req.url) {
             git_fetch_full(
                 checkout,
-                fetch_url,
+                remote,
                 &["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
                 &req.url,
+                partial,
             )?;
         }
         if !git_has_commit(checkout, rev_str, &req.url) && req.all_refs {
-            let _ = git_fetch_full(checkout, fetch_url, &["+refs/*:refs/remotes/all/*"], &req.url);
+            let _ = git_fetch_full(checkout, remote, &["+refs/*:refs/remotes/all/*"], &req.url, partial);
         }
         if !git_has_commit(checkout, rev_str, &req.url) {
             return Err(InputStoreError::Git {
@@ -1363,11 +1430,11 @@ fn fetch_and_checkout_git(checkout: &Path, fetch_url: &str, req: &GitFetchReques
 
     let target_ref = req.git_ref.as_ref().map_or("HEAD", GitRef::as_str);
     if req.shallow {
-        if run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", fetch_url, target_ref], &req.url).is_err() {
-            git_fetch_full(checkout, fetch_url, &[target_ref], &req.url)?;
+        if run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", remote, target_ref], &req.url).is_err() {
+            git_fetch_full(checkout, remote, &[target_ref], &req.url, partial)?;
         }
     } else {
-        git_fetch_full(checkout, fetch_url, &[target_ref], &req.url)?;
+        git_fetch_full(checkout, remote, &[target_ref], &req.url, partial)?;
     }
     run_git_cmd(checkout, &["checkout", "-q", "--detach", "FETCH_HEAD"], &req.url)?;
     Ok(())
@@ -1443,12 +1510,12 @@ fn fetch_git_submodules(
     Ok(())
 }
 
-fn remove_git_metadata(checkout: &Path, req: &GitFetchRequest) -> Result<(), InputStoreError> {
+fn remove_git_metadata(checkout: &Path, cleanup: SubmoduleCleanup) -> Result<(), InputStoreError> {
     let top_git = checkout.join(".git");
     if fs::symlink_metadata(&top_git).is_ok() {
         remove_entry(&top_git)?;
     }
-    if !req.submodules {
+    if matches!(cleanup, SubmoduleCleanup::TopOnly) {
         return Ok(());
     }
     let mut pending = vec![checkout.to_path_buf()];
@@ -2183,5 +2250,80 @@ mod tests {
             matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "git must not open a network connection when protocol.http.allow=never"
         );
+    }
+
+    #[test]
+    fn subflake_dir_parent_resolves_relative_path_child_and_rejects_escaping_dir() {
+        let dir = TestDir::new("subflake-dir");
+        let store = offline_store(&dir);
+        let flake_root = dir.path.join("flake");
+        let sub_dir = flake_root.join("monorepo/packages/sub");
+        let helper_dir = sub_dir.join("helper");
+        fs::create_dir_all(&helper_dir).expect("create helper dir");
+        fs::write(sub_dir.join("flake.nix"), "{ outputs = _: {}; }\n").expect("write sub flake");
+        fs::write(helper_dir.join("data.txt"), "nested-helper\n").expect("write helper data");
+
+        let mono_hash = nar_hash_path(&flake_root.join("monorepo")).expect("hash monorepo").to_sri();
+        let helper_hash = nar_hash_path(&helper_dir).expect("hash helper").to_sri();
+
+        let lock_json = format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "subflake": "subflake" }} }},
+    "subflake": {{
+      "inputs": {{ "helper": "helper" }},
+      "locked": {{ "type": "path", "path": "./monorepo", "dir": "packages/sub", "narHash": "{mono_hash}" }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["subflake"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{helper_hash}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+        );
+        let lock = FlakeLock::parse(&lock_json).expect("parse lock");
+        let helper = store.materialize_node(&lock, "helper").expect("materialize child relative to subflake dir");
+        assert_eq!(helper.path, fs::canonicalize(&helper_dir).expect("canonical helper"));
+        assert_eq!(helper.nar_hash_sri(), helper_hash);
+
+        // Escaping `dir` values must fail closed with PathEscapesRoot.
+        for bad_dir in ["../escape", "/etc", "packages/../../escape"] {
+            let bad_source = LockedSource {
+                spec: SourceSpec::Path(PathSpec {
+                    path: LockPath::new("./monorepo").expect("path"),
+                }),
+                nar_hash: Some(NarHash::parse(&mono_hash).expect("hash")),
+                last_modified: None,
+                dir: Some(LockPath::new(bad_dir).expect("bad dir")),
+            };
+            let err = store.materialize(&bad_source, FlakeMode::Flake).expect_err("escaping dir must fail");
+            assert!(matches!(err, InputStoreError::PathEscapesRoot { .. }), "{bad_dir}: {err}");
+        }
+    }
+
+    #[test]
+    fn unpack_supports_multi_stream_xz_archive() {
+        let dir = TestDir::new("xz-multi");
+        let raw_gz = tar_gz(TREE);
+        let mut raw_tar = Vec::new();
+        flate2::read::MultiGzDecoder::new(io::Cursor::new(&raw_gz))
+            .read_to_end(&mut raw_tar)
+            .expect("gunzip");
+        // Split the tar payload into two concatenated independent xz streams.
+        let mid = raw_tar.len() / 2;
+        let mut multi_xz = Vec::new();
+        xz2::read::XzEncoder::new(io::Cursor::new(&raw_tar[..mid]), 1)
+            .read_to_end(&mut multi_xz)
+            .expect("xz part 1");
+        xz2::read::XzEncoder::new(io::Cursor::new(&raw_tar[mid..]), 1)
+            .read_to_end(&mut multi_xz)
+            .expect("xz part 2");
+
+        let root = unpack_tar_archive(io::Cursor::new(multi_xz), &dir.path.join("xz-multi"), "multi.tar.xz", u64::MAX)
+            .expect("multi-stream xz unpack");
+        assert_eq!(nar_hash_path(&root).expect("hash").to_sri(), TREE_NAR_HASH);
     }
 }

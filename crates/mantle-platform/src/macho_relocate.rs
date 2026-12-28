@@ -28,6 +28,14 @@ use crate::canonical_tree::sha256_bytes;
 
 /// Mach-O 64-bit little-endian magic (`MH_MAGIC_64`).
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
+/// Universal Mach-O FAT big-endian magic (`FAT_MAGIC`).
+pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
+/// Universal Mach-O FAT byte-swapped magic (`FAT_CIGAM`).
+pub const FAT_CIGAM: u32 = 0xBEBA_FECA;
+/// Universal Mach-O 64-bit FAT big-endian magic (`FAT_MAGIC_64`).
+pub const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
+/// Universal Mach-O 64-bit FAT byte-swapped magic (`FAT_CIGAM_64`).
+pub const FAT_CIGAM_64: u32 = 0xBFBA_FECA;
 /// Mach-O CPU type for `x86_64` (`CPU_TYPE_X86 | CPU_ARCH_ABI64`).
 pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 /// Mach-O CPU type for `arm64` (`CPU_TYPE_ARM | CPU_ARCH_ABI64`).
@@ -92,6 +100,7 @@ const CODEDIRECTORY_HEADER_SIZE: usize = 88;
 const MAX_LOAD_COMMANDS: u32 = 4_096;
 const MAX_SECTIONS_PER_SEGMENT: u32 = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 4_096;
+const MAX_REL_UP_DEPTH: usize = 64;
 
 const SECTION_TYPE_MASK: u32 = 0x0000_00FF;
 const S_ZEROFILL: u32 = 0x01;
@@ -209,6 +218,17 @@ pub enum MachORelocateMode {
     RpathStoreRelative { rpath_up_depth: usize },
 }
 
+impl MachORelocateMode {
+    const fn up_depth(&self) -> usize {
+        match *self {
+            Self::LoaderPathStoreRelative { up_depth } | Self::LoaderPathPackageRelative { up_depth } => up_depth,
+            Self::RpathBasename { rpath_up_depth }
+            | Self::RpathPackageRelative { rpath_up_depth }
+            | Self::RpathStoreRelative { rpath_up_depth } => rpath_up_depth,
+        }
+    }
+}
+
 /// Configuration for [`relocate_macho64`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MachORelocateOptions {
@@ -288,6 +308,7 @@ pub struct MachORelocateReport {
 pub enum MachORelocateError {
     Truncated { context: &'static str },
     InvalidMagic(u32),
+    UnsupportedFatBinary(u32),
     UnsupportedArchitecture(u32),
     MalformedLoadCommand { index: u32, reason: String },
     InsufficientHeaderPadding { required: u64, available: u64 },
@@ -308,6 +329,12 @@ impl fmt::Display for MachORelocateError {
             Self::Truncated { context } => write!(f, "truncated Mach-O 64-bit binary while reading {context}"),
             Self::InvalidMagic(magic) => {
                 write!(f, "invalid Mach-O 64-bit little-endian magic 0x{magic:08x} (expected 0x{MH_MAGIC_64:08x})")
+            }
+            Self::UnsupportedFatBinary(magic) => {
+                write!(
+                    f,
+                    "universal Mach-O FAT binary (magic 0x{magic:08x}) is unsupported; extract a single 64-bit slice first"
+                )
             }
             Self::UnsupportedArchitecture(cpu) => {
                 write!(f, "unsupported Mach-O 64-bit cputype 0x{cpu:08x}")
@@ -410,6 +437,7 @@ pub fn relocate_macho64(
     options: &MachORelocateOptions,
 ) -> Result<(Vec<u8>, MachORelocateReport), MachORelocateError> {
     validate_identifier(&options.code_sign_identifier)?;
+    validate_up_depth(options.mode.up_depth(), "<options>")?;
     let parsed = parse_macho64(bytes)?;
 
     let text_seg = parsed
@@ -471,9 +499,10 @@ pub fn relocate_macho64(
 
     let mut new_commands = Vec::with_capacity(parsed.commands.len() + 1);
     let mut rewrites = Vec::new();
-    for cmd in &parsed.commands {
+    for (cmd_vec_idx, cmd) in parsed.commands.iter().enumerate() {
         if let Some(kind) = MachOPathCommandKind::from_cmd_id(cmd.cmd) {
-            let (str_offset, current_path) = parse_path_command_string(kind, &cmd.raw)?;
+            let cmd_idx = u32::try_from(cmd_vec_idx).unwrap_or(u32::MAX);
+            let (str_offset, current_path) = parse_path_command_string(cmd_idx, kind, &cmd.raw)?;
             if is_relocatable_store_path(&current_path) {
                 let rewritten = rewrite_store_path(&current_path, kind, &options.mode)?;
                 let rebuilt = rebuild_path_command(&cmd.raw, str_offset, &rewritten)?;
@@ -504,6 +533,12 @@ pub fn relocate_macho64(
     };
 
     let new_ncmds = u32::try_from(new_commands.len()).map_err(|_| MachORelocateError::NumericOverflow("new ncmds"))?;
+    if new_ncmds > MAX_LOAD_COMMANDS {
+        return Err(MachORelocateError::MalformedLoadCommand {
+            index: new_ncmds,
+            reason: format!("new ncmds {new_ncmds} exceeds safety bound {MAX_LOAD_COMMANDS}"),
+        });
+    }
     let new_sizeofcmds_usize = new_commands
         .iter()
         .try_fold(0usize, |acc, cmd| acc.checked_add(cmd.len()))
@@ -552,6 +587,20 @@ pub fn relocate_macho64(
     write_u64_le(&mut new_commands[linkedit_seg.cmd_index], 32, new_linkedit_vmsize);
     write_u64_le(&mut new_commands[linkedit_seg.cmd_index], 48, new_linkedit_filesize);
 
+    // Verify header and load-command clear region fit strictly before sig_dataoff
+    // before mutating the assembled image buffer.
+    let old_sizeofcmds_usize =
+        usize::try_from(parsed.sizeofcmds).map_err(|_| MachORelocateError::NumericOverflow("old sizeofcmds usize"))?;
+    let clear_end = MACH_HEADER_64_SIZE
+        .checked_add(old_sizeofcmds_usize.max(new_sizeofcmds_usize))
+        .ok_or(MachORelocateError::NumericOverflow("header clear bound"))?;
+    if clear_end > sig_dataoff_usize {
+        return Err(MachORelocateError::InsufficientHeaderPadding {
+            required: u64::try_from(clear_end).unwrap_or(u64::MAX),
+            available: u64::try_from(sig_dataoff_usize).unwrap_or(u64::MAX),
+        });
+    }
+
     // Assemble pre-signature image so page 0 hashes include updated header,
     // rewritten load commands, LC_CODE_SIGNATURE, and __LINKEDIT fields.
     let total_output_len = sig_dataoff_usize
@@ -566,17 +615,6 @@ pub fn relocate_macho64(
     write_u32_le(&mut out, 20, new_sizeofcmds);
 
     // Zero-fill previous + new load-command region to erase stale store paths.
-    let old_sizeofcmds_usize =
-        usize::try_from(parsed.sizeofcmds).map_err(|_| MachORelocateError::NumericOverflow("old sizeofcmds usize"))?;
-    let clear_end = MACH_HEADER_64_SIZE
-        .checked_add(old_sizeofcmds_usize.max(new_sizeofcmds_usize))
-        .ok_or(MachORelocateError::NumericOverflow("header clear bound"))?;
-    if clear_end > sig_dataoff_usize {
-        return Err(MachORelocateError::InsufficientHeaderPadding {
-            required: u64::try_from(clear_end).unwrap_or(u64::MAX),
-            available: u64::try_from(sig_dataoff_usize).unwrap_or(u64::MAX),
-        });
-    }
     out[MACH_HEADER_64_SIZE..clear_end].fill(0);
 
     let mut cursor = MACH_HEADER_64_SIZE;
@@ -739,12 +777,20 @@ pub fn verify_relocatable_macho64(bytes: &[u8]) -> Result<MachO64Inspection, Mac
 }
 
 fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
-    if bytes.len() < MACH_HEADER_64_SIZE {
+    if bytes.len() < 4 {
         return Err(MachORelocateError::Truncated {
             context: "mach_header_64",
         });
     }
     let magic = read_u32_le(bytes, 0)?;
+    if matches!(magic, FAT_MAGIC | FAT_CIGAM | FAT_MAGIC_64 | FAT_CIGAM_64) {
+        return Err(MachORelocateError::UnsupportedFatBinary(magic));
+    }
+    if bytes.len() < MACH_HEADER_64_SIZE {
+        return Err(MachORelocateError::Truncated {
+            context: "mach_header_64",
+        });
+    }
     if magic != MH_MAGIC_64 {
         return Err(MachORelocateError::InvalidMagic(magic));
     }
@@ -766,6 +812,21 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
     }
     let sizeofcmds_usize =
         usize::try_from(sizeofcmds).map_err(|_| MachORelocateError::NumericOverflow("sizeofcmds"))?;
+    if !sizeofcmds_usize.is_multiple_of(8) {
+        return Err(MachORelocateError::MalformedLoadCommand {
+            index: 0,
+            reason: format!("sizeofcmds {sizeofcmds} must be 8-byte aligned"),
+        });
+    }
+    let min_cmds_bytes = (ncmds as usize)
+        .checked_mul(LOAD_COMMAND_HEADER_SIZE)
+        .ok_or(MachORelocateError::NumericOverflow("ncmds * load command header"))?;
+    if min_cmds_bytes > sizeofcmds_usize {
+        return Err(MachORelocateError::MalformedLoadCommand {
+            index: ncmds,
+            reason: format!("ncmds {ncmds} requires at least {min_cmds_bytes} bytes, exceeds sizeofcmds {sizeofcmds}"),
+        });
+    }
     let cmds_end = MACH_HEADER_64_SIZE
         .checked_add(sizeofcmds_usize)
         .ok_or(MachORelocateError::NumericOverflow("load commands end"))?;
@@ -774,6 +835,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
             context: "load commands table",
         });
     }
+    let cmds_end_u64 = u64::try_from(cmds_end).map_err(|_| MachORelocateError::NumericOverflow("cmds_end"))?;
 
     let file_len_u64 = u64::try_from(bytes.len()).map_err(|_| MachORelocateError::NumericOverflow("file length"))?;
     let mut header_limit = file_len_u64;
@@ -815,10 +877,11 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
         let command_vec_index = commands.len();
 
         if let Some(kind) = MachOPathCommandKind::from_cmd_id(cmd) {
-            let (_, path) = parse_path_command_string(kind, &raw)?;
+            let (_, path) = parse_path_command_string(cmd_idx, kind, &raw)?;
             path_commands.push((kind, path));
         } else if cmd == LC_SEGMENT_64 {
-            let seg = parse_segment_64(cmd_idx, command_vec_index, &raw, file_len_u64, &mut header_limit)?;
+            let seg =
+                parse_segment_64(cmd_idx, command_vec_index, &raw, cmds_end_u64, file_len_u64, &mut header_limit)?;
             let seg_idx = segments.len();
             if seg.segname == "__TEXT" {
                 if text_seg_index.is_some() {
@@ -853,9 +916,15 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
             }
             let dataoff = read_u32_le(&raw, 8)?;
             let datasize = read_u32_le(&raw, 12)?;
-            let sig_end = u64::from(dataoff)
+            let sig_off = u64::from(dataoff);
+            let sig_end = sig_off
                 .checked_add(u64::from(datasize))
                 .ok_or(MachORelocateError::NumericOverflow("LC_CODE_SIGNATURE end"))?;
+            if sig_off < cmds_end_u64 {
+                return Err(MachORelocateError::InvalidCodeSignature(format!(
+                    "LC_CODE_SIGNATURE dataoff ({sig_off}) overlaps load commands ending at {cmds_end_u64}"
+                )));
+            }
             if sig_end > file_len_u64 {
                 return Err(MachORelocateError::Truncated {
                     context: "LC_CODE_SIGNATURE payload",
@@ -879,7 +948,27 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
         });
     }
 
-    let cmds_end_u64 = u64::try_from(cmds_end).map_err(|_| MachORelocateError::NumericOverflow("cmds_end"))?;
+    validate_segment_file_ranges(&segments, linkedit_seg_index)?;
+
+    if let Some(sig_cmd) = &code_sig_cmd {
+        let linkedit =
+            linkedit_seg_index.map(|idx| &segments[idx]).ok_or(MachORelocateError::MissingLinkeditSegment)?;
+        let linkedit_end = linkedit
+            .fileoff
+            .checked_add(linkedit.filesize)
+            .ok_or(MachORelocateError::NumericOverflow("__LINKEDIT end"))?;
+        let sig_off = u64::from(sig_cmd.dataoff);
+        let sig_end = sig_off
+            .checked_add(u64::from(sig_cmd.datasize))
+            .ok_or(MachORelocateError::NumericOverflow("LC_CODE_SIGNATURE end"))?;
+        if sig_off < linkedit.fileoff || sig_end > linkedit_end {
+            return Err(MachORelocateError::InvalidCodeSignature(format!(
+                "LC_CODE_SIGNATURE [{sig_off}..{sig_end}) falls outside __LINKEDIT [{}..{linkedit_end})",
+                linkedit.fileoff
+            )));
+        }
+    }
+
     if cmds_end_u64 > header_limit {
         return Err(MachORelocateError::InsufficientHeaderPadding {
             required: cmds_end_u64,
@@ -902,10 +991,55 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedMachO64, MachORelocateError> {
     })
 }
 
+fn validate_segment_file_ranges(
+    segments: &[Segment64Info],
+    linkedit_seg_index: Option<usize>,
+) -> Result<(), MachORelocateError> {
+    let mut ranges: Vec<(u64, u64, usize, &str)> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if seg.filesize == 0 {
+            continue;
+        }
+        let seg_end = seg
+            .fileoff
+            .checked_add(seg.filesize)
+            .ok_or(MachORelocateError::NumericOverflow("segment file range"))?;
+        ranges.push((seg.fileoff, seg_end, seg.cmd_index, seg.segname.as_str()));
+    }
+    ranges.sort_by_key(|&(start, end, _, _)| (start, end));
+    for pair in ranges.windows(2) {
+        let (prev_start, prev_end, _, prev_name) = pair[0];
+        let (curr_start, curr_end, curr_idx, curr_name) = pair[1];
+        if prev_end > curr_start {
+            return Err(MachORelocateError::MalformedLoadCommand {
+                index: u32::try_from(curr_idx).unwrap_or(u32::MAX),
+                reason: format!(
+                    "LC_SEGMENT_64 {curr_name} [{curr_start}..{curr_end}) overlaps segment {prev_name} [{prev_start}..{prev_end})"
+                ),
+            });
+        }
+    }
+    if let Some(linkedit_idx) = linkedit_seg_index {
+        let linkedit = &segments[linkedit_idx];
+        if linkedit.filesize == 0 {
+            for &(start, end, _, seg_name) in &ranges {
+                if start <= linkedit.fileoff && linkedit.fileoff < end {
+                    return Err(MachORelocateError::InvalidLinkeditLayout(format!(
+                        "empty __LINKEDIT at fileoff {} overlaps segment {seg_name} [{start}..{end})",
+                        linkedit.fileoff
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_segment_64(
     cmd_idx: u32,
     command_vec_index: usize,
     raw: &[u8],
+    cmds_end_u64: u64,
     file_len_u64: u64,
     header_limit: &mut u64,
 ) -> Result<Segment64Info, MachORelocateError> {
@@ -927,8 +1061,11 @@ fn parse_segment_64(
             reason: format!("segment {segname} nsects {nsects} exceeds bound {MAX_SECTIONS_PER_SEGMENT}"),
         });
     }
+    let sections_bytes = (nsects as usize)
+        .checked_mul(SECTION_64_SIZE)
+        .ok_or(MachORelocateError::NumericOverflow("segment_command_64 sections size"))?;
     let expected_len = SEGMENT_64_FIXED_SIZE
-        .checked_add((nsects as usize).saturating_mul(SECTION_64_SIZE))
+        .checked_add(sections_bytes)
         .ok_or(MachORelocateError::NumericOverflow("segment_command_64 size"))?;
     if raw.len() != expected_len {
         return Err(MachORelocateError::MalformedLoadCommand {
@@ -940,20 +1077,60 @@ fn parse_segment_64(
         });
     }
 
-    if filesize > 0 {
-        let seg_end = fileoff.checked_add(filesize).ok_or(MachORelocateError::NumericOverflow("segment file range"))?;
-        if seg_end > file_len_u64 {
-            return Err(MachORelocateError::Truncated {
-                context: "LC_SEGMENT_64 file payload",
-            });
-        }
+    if vmsize < filesize {
+        return Err(MachORelocateError::MalformedLoadCommand {
+            index: cmd_idx,
+            reason: format!("LC_SEGMENT_64 {segname} vmsize ({vmsize}) is smaller than filesize ({filesize})"),
+        });
     }
 
-    if segname != "__PAGEZERO" && fileoff > 0 {
-        *header_limit = (*header_limit).min(fileoff);
+    let seg_end = fileoff.checked_add(filesize).ok_or(MachORelocateError::NumericOverflow("segment file range"))?;
+    if filesize > 0 && seg_end > file_len_u64 {
+        return Err(MachORelocateError::Truncated {
+            context: "LC_SEGMENT_64 file payload",
+        });
     }
-    if segname == "__TEXT" && fileoff == 0 && filesize > 0 {
+    if segname == "__LINKEDIT" && fileoff > file_len_u64 {
+        return Err(MachORelocateError::Truncated {
+            context: "__LINKEDIT fileoff",
+        });
+    }
+
+    if segname == "__TEXT" {
+        if fileoff != 0 {
+            return Err(MachORelocateError::MalformedLoadCommand {
+                index: cmd_idx,
+                reason: format!("__TEXT LC_SEGMENT_64 must have fileoff == 0, got {fileoff}"),
+            });
+        }
+        if filesize < cmds_end_u64 {
+            return Err(MachORelocateError::MalformedLoadCommand {
+                index: cmd_idx,
+                reason: format!(
+                    "__TEXT LC_SEGMENT_64 filesize ({filesize}) must be >= mach_header_64 + sizeofcmds ({cmds_end_u64})"
+                ),
+            });
+        }
         *header_limit = (*header_limit).min(filesize);
+    } else if segname == "__LINKEDIT" {
+        if fileoff < cmds_end_u64 {
+            return Err(MachORelocateError::InvalidLinkeditLayout(format!(
+                "__LINKEDIT fileoff ({fileoff}) overlaps load commands ending at {cmds_end_u64}"
+            )));
+        }
+        *header_limit = (*header_limit).min(fileoff);
+    } else if segname != "__PAGEZERO" {
+        if filesize > 0 && fileoff < cmds_end_u64 {
+            return Err(MachORelocateError::MalformedLoadCommand {
+                index: cmd_idx,
+                reason: format!(
+                    "LC_SEGMENT_64 {segname} fileoff ({fileoff}) overlaps load commands ending at {cmds_end_u64}"
+                ),
+            });
+        }
+        if fileoff > 0 {
+            *header_limit = (*header_limit).min(fileoff);
+        }
     }
 
     for sect_idx in 0..(nsects as usize) {
@@ -964,13 +1141,27 @@ fn parse_segment_64(
         let sec_type = sec_flags & SECTION_TYPE_MASK;
         let is_zerofill = matches!(sec_type, S_ZEROFILL | S_GB_ZEROFILL | S_THREAD_LOCAL_ZEROFILL);
 
-        if !is_zerofill && sec_offset > 0 {
+        if !is_zerofill && (sec_offset > 0 || sec_size > 0) {
+            if sec_offset == 0 {
+                return Err(MachORelocateError::MalformedLoadCommand {
+                    index: cmd_idx,
+                    reason: format!("section #{sect_idx} in {segname} has offset 0 with non-zero size {sec_size}"),
+                });
+            }
             let sec_end = sec_offset
                 .checked_add(sec_size)
                 .ok_or(MachORelocateError::NumericOverflow("section_64 file range"))?;
             if sec_end > file_len_u64 {
                 return Err(MachORelocateError::Truncated {
                     context: "section_64 file payload",
+                });
+            }
+            if sec_offset < fileoff || sec_end > seg_end {
+                return Err(MachORelocateError::MalformedLoadCommand {
+                    index: cmd_idx,
+                    reason: format!(
+                        "section #{sect_idx} [{sec_offset}..{sec_end}) falls outside {segname} [{fileoff}..{seg_end})"
+                    ),
                 });
             }
             *header_limit = (*header_limit).min(sec_offset);
@@ -986,7 +1177,11 @@ fn parse_segment_64(
     })
 }
 
-fn parse_path_command_string(kind: MachOPathCommandKind, raw: &[u8]) -> Result<(usize, String), MachORelocateError> {
+fn parse_path_command_string(
+    cmd_idx: u32,
+    kind: MachOPathCommandKind,
+    raw: &[u8],
+) -> Result<(usize, String), MachORelocateError> {
     let min_fixed = match kind {
         MachOPathCommandKind::Rpath => RPATH_COMMAND_FIXED_SIZE,
         MachOPathCommandKind::LoadDylib
@@ -996,7 +1191,7 @@ fn parse_path_command_string(kind: MachOPathCommandKind, raw: &[u8]) -> Result<(
     };
     if raw.len() < min_fixed {
         return Err(MachORelocateError::MalformedLoadCommand {
-            index: 0,
+            index: cmd_idx,
             reason: format!("{} shorter than {min_fixed} bytes", kind.as_str()),
         });
     }
@@ -1004,17 +1199,17 @@ fn parse_path_command_string(kind: MachOPathCommandKind, raw: &[u8]) -> Result<(
         usize::try_from(read_u32_le(raw, 8)?).map_err(|_| MachORelocateError::NumericOverflow("lc_str offset"))?;
     if str_offset < min_fixed || str_offset >= raw.len() {
         return Err(MachORelocateError::MalformedLoadCommand {
-            index: 0,
+            index: cmd_idx,
             reason: format!("{} string offset {str_offset} out of bounds for cmdsize {}", kind.as_str(), raw.len()),
         });
     }
     let tail = &raw[str_offset..];
     let nul_pos = tail.iter().position(|&b| b == 0).ok_or_else(|| MachORelocateError::MalformedLoadCommand {
-        index: 0,
+        index: cmd_idx,
         reason: format!("{} string is missing NUL terminator", kind.as_str()),
     })?;
     let path = std::str::from_utf8(&tail[..nul_pos]).map_err(|err| MachORelocateError::MalformedLoadCommand {
-        index: 0,
+        index: cmd_idx,
         reason: format!("{} string is not valid UTF-8: {err}", kind.as_str()),
     })?;
     Ok((str_offset, path.to_string()))
@@ -1080,13 +1275,23 @@ fn split_store_entry_and_rest(original: &str) -> Result<(&str, Option<&str>), Ma
     Ok((entry, rest))
 }
 
-fn format_loader_path(up_depth: usize, suffix: &str) -> String {
-    let bounded_depth = up_depth.min(64);
-    if bounded_depth == 0 {
-        format!("@loader_path/{suffix}")
+fn validate_up_depth(up_depth: usize, original: &str) -> Result<(), MachORelocateError> {
+    if up_depth > MAX_REL_UP_DEPTH {
+        return Err(MachORelocateError::StorePathCannotBeRelocated {
+            original: original.to_string(),
+            reason: format!("relocation up_depth {up_depth} exceeds maximum bound {MAX_REL_UP_DEPTH}"),
+        });
+    }
+    Ok(())
+}
+
+fn format_loader_path(up_depth: usize, original: &str, suffix: &str) -> Result<String, MachORelocateError> {
+    validate_up_depth(up_depth, original)?;
+    if up_depth == 0 {
+        Ok(format!("@loader_path/{suffix}"))
     } else {
-        let ups = "../".repeat(bounded_depth);
-        format!("@loader_path/{ups}{suffix}")
+        let ups = "../".repeat(up_depth);
+        Ok(format!("@loader_path/{ups}{suffix}"))
     }
 }
 
@@ -1102,14 +1307,14 @@ fn rewrite_store_path(
                 Some(rest) => format!("{entry}/{rest}"),
                 None => entry.to_string(),
             };
-            Ok(format_loader_path(*up_depth, &suffix))
+            format_loader_path(*up_depth, original, &suffix)
         }
         MachORelocateMode::LoaderPathPackageRelative { up_depth } => {
             let rest = rest_opt.ok_or_else(|| MachORelocateError::StorePathCannotBeRelocated {
                 original: original.to_string(),
                 reason: "package-relative relocation requires a subpath inside the store entry".to_string(),
             })?;
-            Ok(format_loader_path(*up_depth, rest))
+            format_loader_path(*up_depth, original, rest)
         }
         MachORelocateMode::RpathBasename { rpath_up_depth } => match kind {
             MachOPathCommandKind::Rpath => {
@@ -1117,7 +1322,7 @@ fn rewrite_store_path(
                     original: original.to_string(),
                     reason: "LC_RPATH relocation requires a subpath inside the store entry".to_string(),
                 })?;
-                Ok(format_loader_path(*rpath_up_depth, rest))
+                format_loader_path(*rpath_up_depth, original, rest)
             }
             MachOPathCommandKind::LoadDylib
             | MachOPathCommandKind::LoadWeakDylib
@@ -1142,7 +1347,7 @@ fn rewrite_store_path(
                 reason: "package-relative @rpath relocation requires a subpath inside the store entry".to_string(),
             })?;
             match kind {
-                MachOPathCommandKind::Rpath => Ok(format_loader_path(*rpath_up_depth, rest)),
+                MachOPathCommandKind::Rpath => format_loader_path(*rpath_up_depth, original, rest),
                 MachOPathCommandKind::LoadDylib
                 | MachOPathCommandKind::LoadWeakDylib
                 | MachOPathCommandKind::ReexportDylib
@@ -1155,7 +1360,7 @@ fn rewrite_store_path(
                 None => entry.to_string(),
             };
             match kind {
-                MachOPathCommandKind::Rpath => Ok(format_loader_path(*rpath_up_depth, &suffix)),
+                MachOPathCommandKind::Rpath => format_loader_path(*rpath_up_depth, original, &suffix),
                 MachOPathCommandKind::LoadDylib
                 | MachOPathCommandKind::LoadWeakDylib
                 | MachOPathCommandKind::ReexportDylib
@@ -1207,8 +1412,11 @@ fn build_adhoc_superblob(input: AdhocSignatureInput<'_>) -> Result<(Vec<u8>, [u8
     let hash_offset =
         u32::try_from(hash_offset_usize).map_err(|_| MachORelocateError::NumericOverflow("hashOffset u32"))?;
 
+    let hashes_bytes = n_code_slots_usize
+        .checked_mul(usize::from(CS_SHA256_HASH_SIZE))
+        .ok_or(MachORelocateError::NumericOverflow("CodeDirectory hashes size"))?;
     let cd_len_usize = hash_offset_usize
-        .checked_add(n_code_slots_usize.saturating_mul(usize::from(CS_SHA256_HASH_SIZE)))
+        .checked_add(hashes_bytes)
         .ok_or(MachORelocateError::NumericOverflow("CodeDirectory length"))?;
     let cd_len =
         u32::try_from(cd_len_usize).map_err(|_| MachORelocateError::NumericOverflow("CodeDirectory length u32"))?;
@@ -1293,8 +1501,11 @@ fn parse_code_signature_blob(
         )));
     }
     let count = read_u32_be(sb, 8)?;
+    let index_table_bytes = (count as usize)
+        .checked_mul(BLOB_INDEX_SIZE)
+        .ok_or(MachORelocateError::NumericOverflow("SuperBlob index table size"))?;
     let index_table_end = SUPERBLOB_HEADER_SIZE
-        .checked_add((count as usize).saturating_mul(BLOB_INDEX_SIZE))
+        .checked_add(index_table_bytes)
         .ok_or(MachORelocateError::NumericOverflow("SuperBlob index table"))?;
     if index_table_end > sb_length {
         return Err(MachORelocateError::InvalidCodeSignature(
@@ -1317,9 +1528,9 @@ fn parse_code_signature_blob(
     let cd_start = cd_offset.ok_or_else(|| {
         MachORelocateError::InvalidCodeSignature("SuperBlob does not contain CSSLOT_CODEDIRECTORY".to_string())
     })?;
-    if cd_start.checked_add(44).is_none_or(|min_end| min_end > sb_length) {
+    if cd_start < index_table_end || cd_start.checked_add(44).is_none_or(|min_end| min_end > sb_length) {
         return Err(MachORelocateError::InvalidCodeSignature(
-            "CodeDirectory header exceeds SuperBlob bounds".to_string(),
+            "CodeDirectory header overlaps SuperBlob index or exceeds SuperBlob bounds".to_string(),
         ));
     }
     let cd_magic = read_u32_be(sb, cd_start)?;
@@ -1914,5 +2125,473 @@ mod tests {
             }
             other => panic!("expected InsufficientHeaderPadding, got {other:?}"),
         }
+    }
+
+    fn make_code_sig_cmd(dataoff: u32, datasize: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; LINKEDIT_DATA_COMMAND_SIZE];
+        write_u32_le(&mut buf, 0, LC_CODE_SIGNATURE);
+        write_u32_le(&mut buf, 4, LINKEDIT_DATA_COMMAND_SIZE as u32);
+        write_u32_le(&mut buf, 8, dataoff);
+        write_u32_le(&mut buf, 12, datasize);
+        buf
+    }
+
+    fn build_raw_macho64(arch: MachO64Arch, filetype: u32, cmds: &[Vec<u8>], total_len: usize) -> Vec<u8> {
+        let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+        let mut buf = vec![0u8; total_len.max(MACH_HEADER_64_SIZE + sizeofcmds)];
+        write_u32_le(&mut buf, 0, MH_MAGIC_64);
+        write_u32_le(&mut buf, 4, arch.cputype());
+        write_u32_le(&mut buf, 12, filetype);
+        write_u32_le(&mut buf, 16, cmds.len() as u32);
+        write_u32_le(&mut buf, 20, sizeofcmds as u32);
+        let mut cursor = MACH_HEADER_64_SIZE;
+        for cmd in cmds {
+            buf[cursor..cursor + cmd.len()].copy_from_slice(cmd);
+            cursor += cmd.len();
+        }
+        buf
+    }
+
+    fn default_relocate_opts() -> MachORelocateOptions {
+        MachORelocateOptions {
+            mode: MachORelocateMode::LoaderPathPackageRelative { up_depth: 1 },
+            code_sign_identifier: "dev.mantle.test.adversarial".to_string(),
+        }
+    }
+
+    fn assert_all_entry_points_fail_closed(case: &str, bytes: &[u8]) {
+        assert!(inspect_macho64(bytes).is_err(), "{case}: inspect_macho64 must return Err");
+        assert!(
+            verify_macho64_adhoc_signature(bytes).is_err(),
+            "{case}: verify_macho64_adhoc_signature must return Err"
+        );
+        assert!(verify_relocatable_macho64(bytes).is_err(), "{case}: verify_relocatable_macho64 must return Err");
+        assert!(
+            relocate_macho64(bytes, &default_relocate_opts()).is_err(),
+            "{case}: relocate_macho64 must return Err"
+        );
+    }
+
+    #[test]
+    fn adversarial_m1_exact_256_byte_poc_returns_err_without_panicking() {
+        // Exact 256-byte M1 PoC:
+        // __TEXT(fileoff=0, filesize=0, nsects=0), __LINKEDIT(fileoff=0, filesize=256),
+        // LC_CODE_SIGNATURE(dataoff=32, datasize=224).
+        let poc = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0, 256, &[]),
+                make_code_sig_cmd(32, 224),
+            ],
+            256,
+        );
+        assert_eq!(poc.len(), 256);
+        assert_all_entry_points_fail_closed("exact 256-byte M1 PoC", &poc);
+    }
+
+    #[test]
+    fn adversarial_truncated_headers_and_load_command_table_fail_closed() {
+        let mut four_byte_magic = [0u8; 4];
+        four_byte_magic.copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+
+        let mut thirty_one_bytes = vec![0u8; 31];
+        write_u32_le(&mut thirty_one_bytes, 0, MH_MAGIC_64);
+        write_u32_le(&mut thirty_one_bytes, 4, CPU_TYPE_ARM64);
+
+        let mut truncated_cmds = vec![0u8; MACH_HEADER_64_SIZE + 16];
+        write_u32_le(&mut truncated_cmds, 0, MH_MAGIC_64);
+        write_u32_le(&mut truncated_cmds, 4, CPU_TYPE_ARM64);
+        write_u32_le(&mut truncated_cmds, 12, MH_EXECUTE);
+        write_u32_le(&mut truncated_cmds, 16, 1);
+        write_u32_le(&mut truncated_cmds, 20, 72);
+
+        for (label, sample) in [
+            ("empty buffer", &[][..]),
+            ("3-byte buffer", &[0xCF, 0xFA, 0xED][..]),
+            ("4-byte MH_MAGIC_64", &four_byte_magic[..]),
+            ("31-byte truncated header", &thirty_one_bytes[..]),
+            ("truncated load command table", &truncated_cmds[..]),
+        ] {
+            assert_all_entry_points_fail_closed(label, sample);
+            assert!(
+                matches!(inspect_macho64(sample), Err(MachORelocateError::Truncated { .. })),
+                "{label}: expected Truncated error"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_zero_and_non_8_aligned_cmdsize_fail_closed() {
+        for bad_cmdsize in [0u32, 4, 12, 20] {
+            let mut buf = vec![0u8; 256];
+            write_u32_le(&mut buf, 0, MH_MAGIC_64);
+            write_u32_le(&mut buf, 4, CPU_TYPE_ARM64);
+            write_u32_le(&mut buf, 12, MH_EXECUTE);
+            write_u32_le(&mut buf, 16, 1);
+            write_u32_le(&mut buf, 20, 32);
+            write_u32_le(&mut buf, MACH_HEADER_64_SIZE, LC_RPATH);
+            write_u32_le(&mut buf, MACH_HEADER_64_SIZE + 4, bad_cmdsize);
+            assert_all_entry_points_fail_closed(&format!("cmdsize={bad_cmdsize}"), &buf);
+            assert!(matches!(inspect_macho64(&buf), Err(MachORelocateError::MalformedLoadCommand { .. })));
+        }
+
+        // Misaligned sizeofcmds in mach_header_64.
+        let mut misaligned_table = vec![0u8; 256];
+        write_u32_le(&mut misaligned_table, 0, MH_MAGIC_64);
+        write_u32_le(&mut misaligned_table, 4, CPU_TYPE_ARM64);
+        write_u32_le(&mut misaligned_table, 12, MH_EXECUTE);
+        write_u32_le(&mut misaligned_table, 16, 1);
+        write_u32_le(&mut misaligned_table, 20, 20);
+        assert_all_entry_points_fail_closed("misaligned sizeofcmds=20", &misaligned_table);
+    }
+
+    #[test]
+    fn adversarial_ncmds_overflow_and_bounds_fail_closed() {
+        for (ncmds, sizeofcmds) in [(u32::MAX, 0u32), (MAX_LOAD_COMMANDS + 1, 0), (100, 72)] {
+            let mut buf = vec![0u8; 256];
+            write_u32_le(&mut buf, 0, MH_MAGIC_64);
+            write_u32_le(&mut buf, 4, CPU_TYPE_ARM64);
+            write_u32_le(&mut buf, 12, MH_EXECUTE);
+            write_u32_le(&mut buf, 16, ncmds);
+            write_u32_le(&mut buf, 20, sizeofcmds);
+            assert_all_entry_points_fail_closed(&format!("ncmds={ncmds} sizeofcmds={sizeofcmds}"), &buf);
+            assert!(matches!(inspect_macho64(&buf), Err(MachORelocateError::MalformedLoadCommand { .. })));
+        }
+    }
+
+    #[test]
+    fn adversarial_out_of_bounds_stroff_in_dylib_and_rpath_fails_closed() {
+        let valid_text = make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]);
+        let valid_linkedit = make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x100, &[]);
+
+        for bad_stroff in [0u32, 12, 40, u32::MAX] {
+            let mut dylib = make_dylib_cmd(LC_LOAD_DYLIB, "/usr/lib/libz.dylib");
+            let bad_off = if bad_stroff == 40 {
+                dylib.len() as u32
+            } else {
+                bad_stroff
+            };
+            write_u32_le(&mut dylib, 8, bad_off);
+            let bin = build_raw_macho64(
+                MachO64Arch::Arm64Darwin,
+                MH_EXECUTE,
+                &[valid_text.clone(), valid_linkedit.clone(), dylib],
+                0x4100,
+            );
+            assert_all_entry_points_fail_closed(&format!("dylib stroff={bad_off}"), &bin);
+            assert!(matches!(inspect_macho64(&bin), Err(MachORelocateError::MalformedLoadCommand { .. })));
+        }
+
+        // Missing NUL terminator and invalid UTF-8 inside LC_RPATH.
+        for mutate in [
+            |cmd: &mut Vec<u8>| {
+                write_u32_le(cmd, 8, 4); // stroff < RPATH_COMMAND_FIXED_SIZE
+            },
+            |cmd: &mut Vec<u8>| {
+                let len = cmd.len() as u32;
+                write_u32_le(cmd, 8, len); // stroff == cmdsize
+            },
+            |cmd: &mut Vec<u8>| {
+                cmd[RPATH_COMMAND_FIXED_SIZE..].fill(b'A'); // no NUL byte
+            },
+            |cmd: &mut Vec<u8>| {
+                cmd[RPATH_COMMAND_FIXED_SIZE] = 0xFF; // invalid UTF-8
+                cmd[RPATH_COMMAND_FIXED_SIZE + 1] = 0;
+            },
+        ] {
+            let mut rpath = make_rpath_cmd("/nix/store/aaaa-foo/lib");
+            mutate(&mut rpath);
+            let bin = build_raw_macho64(
+                MachO64Arch::Arm64Darwin,
+                MH_EXECUTE,
+                &[valid_text.clone(), valid_linkedit.clone(), rpath],
+                0x4100,
+            );
+            assert_all_entry_points_fail_closed("malformed LC_RPATH string", &bin);
+        }
+    }
+
+    #[test]
+    fn adversarial_huge_up_depth_usize_max_fails_closed() {
+        let valid = build_synthetic_macho64(SyntheticMachOSpec {
+            arch: MachO64Arch::Arm64Darwin,
+            filetype: MH_EXECUTE,
+            text_section_offset: 0x1000,
+            text_segment_size: 0x4000,
+            linkedit_payload: &[0x55; 64],
+            path_commands: vec![
+                make_dylib_cmd(LC_LOAD_DYLIB, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0/lib/libfoo.dylib"),
+                make_rpath_cmd("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo-1.0/lib"),
+            ],
+        });
+
+        let modes = [
+            MachORelocateMode::LoaderPathStoreRelative { up_depth: usize::MAX },
+            MachORelocateMode::LoaderPathPackageRelative { up_depth: usize::MAX },
+            MachORelocateMode::RpathBasename {
+                rpath_up_depth: usize::MAX,
+            },
+            MachORelocateMode::RpathPackageRelative {
+                rpath_up_depth: usize::MAX,
+            },
+            MachORelocateMode::RpathStoreRelative {
+                rpath_up_depth: MAX_REL_UP_DEPTH + 1,
+            },
+        ];
+        for mode in modes {
+            let err = relocate_macho64(&valid, &MachORelocateOptions {
+                mode,
+                code_sign_identifier: "dev.mantle.test.up-depth".to_string(),
+            })
+            .expect_err("unbounded up_depth must fail closed");
+            assert!(
+                matches!(err, MachORelocateError::StorePathCannotBeRelocated { .. }),
+                "expected StorePathCannotBeRelocated, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_universal_fat_binaries_fail_with_clear_error() {
+        for magic in [FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64] {
+            for len in [8usize, 64usize] {
+                let mut fat = vec![0u8; len];
+                write_u32_le(&mut fat, 0, magic);
+                write_u32_le(&mut fat, 4, 2u32.to_be());
+                assert_all_entry_points_fail_closed(&format!("FAT magic 0x{magic:08x} len={len}"), &fat);
+                let err = inspect_macho64(&fat).unwrap_err();
+                assert_eq!(err, MachORelocateError::UnsupportedFatBinary(magic));
+                assert!(err.to_string().contains("FAT"), "error message must clearly identify FAT binary: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_overlapping_segments_fail_closed() {
+        // 1. Overlapping __TEXT [0..0x2000) and __LINKEDIT [0x1000..0x3000).
+        let overlap_text_linkedit = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x2000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x1000, 0x2000, &[]),
+            ],
+            0x3000,
+        );
+        assert_all_entry_points_fail_closed("overlapping __TEXT and __LINKEDIT", &overlap_text_linkedit);
+
+        // 2. Overlapping __TEXT [0..0x2000) and __DATA [0x1800..0x2800).
+        let overlap_text_data = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x2000, &[]),
+                make_segment_64_cmd("__DATA", 0x1_0000_4000, 0x4000, 0x1800, 0x1000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_8000, 0x4000, 0x2800, 0x100, &[]),
+            ],
+            0x2900,
+        );
+        assert_all_entry_points_fail_closed("overlapping __TEXT and __DATA", &overlap_text_data);
+
+        // 3. Empty __LINKEDIT anchored inside __TEXT [0..0x2000).
+        let empty_linkedit_inside_text = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x2000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x1000, 0, &[]),
+            ],
+            0x2000,
+        );
+        assert_all_entry_points_fail_closed("empty __LINKEDIT inside __TEXT", &empty_linkedit_inside_text);
+    }
+
+    #[test]
+    fn adversarial_text_segment_invariants_fail_closed() {
+        // 1. __TEXT with non-zero fileoff.
+        let nonzero_fileoff = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0x1000, 0x1000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x2000, 0x100, &[]),
+            ],
+            0x2100,
+        );
+        assert_all_entry_points_fail_closed("__TEXT fileoff != 0", &nonzero_fileoff);
+
+        // 2. __TEXT with filesize < MACH_HEADER_64_SIZE + sizeofcmds (non-zero, too small).
+        let small_text = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 64, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x1000, 0x100, &[]),
+            ],
+            0x1100,
+        );
+        assert_all_entry_points_fail_closed("__TEXT filesize < cmds_end", &small_text);
+
+        // 3. __TEXT with vmsize < filesize.
+        let small_vmsize = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x1000, 0, 0x2000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x2000, 0x100, &[]),
+            ],
+            0x2100,
+        );
+        assert_all_entry_points_fail_closed("__TEXT vmsize < filesize", &small_vmsize);
+
+        // 4. Non-zerofill section at offset 0 overlapping mach_header_64.
+        let section_at_zero = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x2000, &[("__text", 0x1_0000_0000, 64, 0)]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x2000, 0x100, &[]),
+            ],
+            0x2100,
+        );
+        assert_all_entry_points_fail_closed("__text section at offset 0", &section_at_zero);
+
+        // 5. Section extending beyond __TEXT segment file range.
+        let section_past_seg = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x2000, &[(
+                    "__text",
+                    0x1_0000_1000,
+                    0x1800,
+                    0x1000,
+                )]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x2000, 0x1000, &[]),
+            ],
+            0x3000,
+        );
+        assert_all_entry_points_fail_closed("section exceeds __TEXT filesize", &section_past_seg);
+    }
+
+    #[test]
+    fn adversarial_linkedit_overlapping_load_commands_fails_closed() {
+        // __LINKEDIT starting at byte 0 (even when __TEXT is absent).
+        let linkedit_at_zero = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0, 256, &[])],
+            256,
+        );
+        assert_all_entry_points_fail_closed("__LINKEDIT at fileoff=0", &linkedit_at_zero);
+
+        // Empty __LINKEDIT starting inside the load-command table.
+        let empty_linkedit_in_cmds = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 32, 0, &[])],
+            256,
+        );
+        assert_all_entry_points_fail_closed("empty __LINKEDIT at fileoff=32", &empty_linkedit_in_cmds);
+    }
+
+    #[test]
+    fn adversarial_code_signature_outside_linkedit_and_malformed_superblob_fail_closed() {
+        // 1. LC_CODE_SIGNATURE pointing into __TEXT (before __LINKEDIT).
+        let sig_in_text = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x200, &[]),
+                make_code_sig_cmd(0x1000, 0x100),
+            ],
+            0x4200,
+        );
+        assert_all_entry_points_fail_closed("LC_CODE_SIGNATURE inside __TEXT", &sig_in_text);
+
+        // 2. LC_CODE_SIGNATURE present without __LINKEDIT.
+        let sig_without_linkedit = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]),
+                make_code_sig_cmd(0x1000, 0x100),
+            ],
+            0x4000,
+        );
+        assert_all_entry_points_fail_closed("LC_CODE_SIGNATURE without __LINKEDIT", &sig_without_linkedit);
+
+        // 3. LC_CODE_SIGNATURE inside __LINKEDIT with malformed SuperBlob (count = u32::MAX).
+        let mut bad_superblob = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x100, &[]),
+                make_code_sig_cmd(0x4000, 0x100),
+            ],
+            0x4100,
+        );
+        bad_superblob[0x4000..0x4004].copy_from_slice(&CS_MAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+        bad_superblob[0x4004..0x4008].copy_from_slice(&0x100u32.to_be_bytes());
+        bad_superblob[0x4008..0x400C].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(inspect_macho64(&bad_superblob).is_err());
+        assert!(verify_macho64_adhoc_signature(&bad_superblob).is_err());
+
+        // 4. LC_CODE_SIGNATURE with SuperBlob CodeDirectory offset overlapping index table.
+        let mut overlapping_cd = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x100, &[]),
+                make_code_sig_cmd(0x4000, 0x100),
+            ],
+            0x4100,
+        );
+        overlapping_cd[0x4000..0x4004].copy_from_slice(&CS_MAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+        overlapping_cd[0x4004..0x4008].copy_from_slice(&0x100u32.to_be_bytes());
+        overlapping_cd[0x4008..0x400C].copy_from_slice(&1u32.to_be_bytes());
+        overlapping_cd[0x400C..0x4010].copy_from_slice(&CSSLOT_CODEDIRECTORY.to_be_bytes());
+        overlapping_cd[0x4010..0x4014].copy_from_slice(&4u32.to_be_bytes()); // overlaps header!
+        assert!(inspect_macho64(&overlapping_cd).is_err());
+        assert!(verify_macho64_adhoc_signature(&overlapping_cd).is_err());
+    }
+
+    #[test]
+    fn adversarial_nsects_overflow_and_trailing_linkedit_bytes_fail_closed() {
+        // 1. LC_SEGMENT_64 claiming nsects = u32::MAX.
+        let mut bad_seg = make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]);
+        write_u32_le(&mut bad_seg, 64, u32::MAX);
+        let overflow_nsects = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                bad_seg,
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x100, &[]),
+            ],
+            0x4100,
+        );
+        assert_all_entry_points_fail_closed("LC_SEGMENT_64 nsects=u32::MAX", &overflow_nsects);
+
+        // 2. Non-zero trailing bytes after LC_CODE_SIGNATURE in __LINKEDIT.
+        let mut trailing = build_raw_macho64(
+            MachO64Arch::Arm64Darwin,
+            MH_EXECUTE,
+            &[
+                make_segment_64_cmd("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, &[]),
+                make_segment_64_cmd("__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 0x200, &[]),
+                make_code_sig_cmd(0x4000, 0x100),
+            ],
+            0x4200,
+        );
+        trailing[0x4180] = 0xDE;
+        assert!(
+            relocate_macho64(&trailing, &default_relocate_opts()).is_err(),
+            "non-zero payload after LC_CODE_SIGNATURE must fail closed"
+        );
     }
 }
