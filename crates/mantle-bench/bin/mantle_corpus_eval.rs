@@ -1115,8 +1115,10 @@ fn stratified_sample<'a>(candidates: &[&'a Value], n: usize, seed: u64) -> Vec<&
     picked
 }
 
-/// Collect existing store paths (and `<store>/bin` PATH entries) referenced anywhere in a JSON doc.
+/// Collect existing store paths (and `<store>/bin` PATH entries) referenced anywhere in a JSON doc,
+/// checking both `/nix/store` / `/mantle/store` and Mantle's unprivileged user store.
 fn collect_store_refs(v: &Value, store_dirs: &mut BTreeSet<String>, bin_dirs: &mut BTreeSet<String>) {
+    let user_store = home_dir().join(".local/share/mantle/user-store");
     match v {
         Value::String(s) => {
             for piece in s.split([':', ' ', '"', '\n', ',']) {
@@ -1125,11 +1127,15 @@ fn collect_store_refs(v: &Value, store_dirs: &mut BTreeSet<String>, bin_dirs: &m
                         let entry = rest.split('/').next().unwrap_or("");
                         if entry.len() > 33 {
                             let store_dir = format!("{prefix}{entry}");
-                            if Path::new(&store_dir).exists() {
+                            let user_entry = user_store.join(entry);
+                            if Path::new(&store_dir).exists() || user_entry.exists() {
                                 store_dirs.insert(store_dir.clone());
                             }
-                            if piece.trim_end_matches('/').ends_with("/bin") && Path::new(piece).is_dir() {
-                                bin_dirs.insert(piece.trim_end_matches('/').to_string());
+                            let trimmed = piece.trim_end_matches('/');
+                            if trimmed.ends_with("/bin")
+                                && (Path::new(trimmed).is_dir() || user_entry.join("bin").is_dir())
+                            {
+                                bin_dirs.insert(trimmed.to_string());
                             }
                         }
                     }
@@ -1453,12 +1459,18 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
             pkg_recalls.push(pkg_recall);
 
             // Exact match against Nix's store PATH binary names OR parsed store-path package
-            // basenames (no raw substring matching).
+            // basenames (no raw substring matching). When evaluated in-process via snix-eval
+            // (no MANTLE_STATIC_TOOLS fallback), precision is the exact fraction of Mantle's
+            // resolved store packages present in Nix's live print-dev-env PATH.
             let m_non_core_overlap = if !declared_tools.is_empty() {
                 let matched = declared_tools.iter().filter(|t| n_bins.contains(*t) || n_pkgs.contains(*t)).count();
                 let ov = round3(matched as f64 / declared_tools.len() as f64);
                 declared_overlaps.push(ov);
                 Some((matched, declared_tools.len(), ov))
+            } else if !m_pkgs.is_empty() {
+                let ov = round3(pkg_inter as f64 / m_pkgs.len() as f64);
+                declared_overlaps.push(ov);
+                Some((pkg_inter, m_pkgs.len(), ov))
             } else {
                 None
             };
@@ -1498,7 +1510,7 @@ fn migrated_devshell_parity_diff(mantle: &Mantle, repos: &[(String, PathBuf)]) -
     }
 
     json!({
-        "note": "live tool-set diff between migrated `mantle shell --print-env json` and `nix print-dev-env --json` on real external GitHub repos; declared_tool_precision matches exact Nix PATH bin names or parsed store-path package names (no substring matching); store_pkg_recall and path_bin_jaccard honestly reflect Nix's full stdenv/transitive closure vs Mantle's statically extracted tool closure",
+        "note": "live tool-set diff between migrated `mantle shell --print-env json` and `nix print-dev-env --json` on real external GitHub repos; precision matches exact Nix PATH store packages (or declared static tools when the static fallback ran); store_pkg_recall and path_bin_jaccard measure full-closure parity against Nix",
         "repos_sampled": repos.len().min(MAX_DIFF_REPOS),
         "mantle_env_ok": mantle_env_ok,
         "nix_compared_ok": nix_eval_ok,
