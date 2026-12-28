@@ -1,11 +1,11 @@
 {
   "by_arm": {
     "arm_nixpkgs": 2,
-    "arm_top100": 8
+    "arm_top100": 9
   },
   "by_class": [
     {
-      "count": 2,
+      "count": 3,
       "taxonomy_class": "BuildTimeout"
     },
     {
@@ -17,10 +17,20 @@
       "taxonomy_class": "ParityMismatch"
     }
   ],
-  "commit_sha": "5b9ae8cef4691081308966ff31e50f621a9cb4ec",
+  "commit_sha": "15cf67fcceb01133af1b97cb3cbf8a2e537838b6",
   "corpus_blake3": "299bf51d7f355e0cb13f8ef7fc5bcf692c3b25aaceb65da02ae0baf985a07497",
-  "count": 10,
+  "count": 11,
   "gaps": [
+    {
+      "arm": "arm_top100",
+      "category": "framework",
+      "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
+      "error": "timeout after 60004 ms",
+      "flake_pattern": "devenv",
+      "repo": "cachix/devenv",
+      "stage": "mantle_migrate_flake",
+      "taxonomy_class": "BuildTimeout"
+    },
     {
       "arm": "arm_top100",
       "category": "framework",
@@ -75,7 +85,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
-      "error": "timeout after 60002 ms",
+      "error": "timeout after 60003 ms",
       "flake_pattern": "nixos-module",
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
@@ -103,7 +113,7 @@
     },
     {
       "arm": "arm_nixpkgs",
-      "error": "no exact attr/binary match for 'erlang' (top result: \"erlang-language-platform\")",
+      "error": "no exact attr/binary match for 'erlang' (top result: \"beam27Packages.erlang\")",
       "stage": "mantle_search_exact",
       "target": "erlang",
       "taxonomy_class": "MissingNativeTool"
