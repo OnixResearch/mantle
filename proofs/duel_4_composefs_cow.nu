@@ -122,7 +122,7 @@ def main [
         higher_is_better: false
         improvement_factor: $improvement_factor
         summary: $summary
-        reproduce_cmd: $REPRODUCE_CMD
+        reproduce_cmd: (if $release { $"($REPRODUCE_CMD) --release" } else { $REPRODUCE_CMD })
         details: {
             profile: $profile_name
             closure: {

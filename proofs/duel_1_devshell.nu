@@ -357,7 +357,7 @@ def main [
         higher_is_better: false,
         improvement_factor: $improvement_factor,
         summary: $summary,
-        reproduce_cmd: "nu proofs/duel_1_devshell.nu",
+        reproduce_cmd: (if $release { "nu proofs/duel_1_devshell.nu --release" } else { "nu proofs/duel_1_devshell.nu" }),
         details: {
             profile: $profile,
             nix: $nix_bench,

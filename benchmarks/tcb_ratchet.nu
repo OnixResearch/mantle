@@ -930,7 +930,7 @@ def main [repo_root: string = "."] {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json commit_sha ($g32_commit) is not an ancestor of HEAD" }
     }
     let g32_drift = (
-        ^git -C $repo_root diff --name-only $g32_commit HEAD --
+        ^git -C $repo_root diff --name-only $g32_commit --
             proofs/duel_1_devshell.nu
             proofs/duel_2_abi_cutoff.nu
             proofs/duel_3_fastcdc_bandwidth.nu
@@ -939,32 +939,47 @@ def main [repo_root: string = "."] {
             proofs/duel_6_tcb_security.nu
             proofs/run_all_6_duels.nu
             benchmarks/mantle_shell.nu
-            crates/crunch-eval/tests/devshell_vs_nix_duel.rs
-            crates/crunch-rust-cache/tests/abi_cutoff_workspace_duel.rs
-            crates/crunch-delta/tests/fastcdc_vs_nar_duel.rs
-            tests/composefs_cow_vs_unpack_duel.rs
-            crates/crunch-store/tests/crash_dst_1000.rs
-            crates/crunch-store/tests/sigkill_chaos_proof.rs
-            crates/mantle-bench/src/vs_nix_report.rs
-            crates/crunch-eval/src/
-            crates/crunch-rust-cache/src/
-            crates/crunch-delta/src/
-            crates/crunch-store/src/
+            benchmarks/tcb_ratchet.nu
+            benchmarks/nix_elimination_ratchet.nu
+            crates/
             src/
+            tests/composefs_cow_vs_unpack_duel.rs
+            Cargo.lock
         | lines
         | where {|l| not ($l | str trim | is-empty) }
     )
     if ($g32_drift | length) > 0 {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json is stale — code drifted since ($g32_commit): ($g32_drift | str join ', ')" }
     }
+    def g32_canon_json [v: any] {
+        let t = ($v | describe -d | get type)
+        if $t == "record" {
+            let keys = ($v | columns | sort)
+            let parts = ($keys | each {|k| $"($k | to json --raw):(g32_canon_json ($v | get $k))" })
+            $"\{($parts | str join ",")\}"
+        } else if $t == "list" or $t == "table" {
+            let parts = ($v | each {|x| g32_canon_json $x })
+            $"[($parts | str join ",")]"
+        } else {
+            $v | to json --raw
+        }
+    }
+    mut g32_fp_chunks = [
+        ("mantle.vs-nix-proof-bundle.v1" | into binary)
+        0x[00]
+        ($bundle.duels | length | into binary --endian big)
+    ]
     for d in $bundle.duels {
         let on_disk = (open ($repo_root | path join $"proofs/results/($d.duel_id).json"))
-        let factor_delta = ((($on_disk.improvement_factor | into float) - ($d.improvement_factor | into float)) | math abs)
-        let nix_delta = ((($on_disk.nix_value | into float) - ($d.nix_value | into float)) | math abs)
-        let mantle_delta = ((($on_disk.mantle_value | into float) - ($d.mantle_value | into float)) | math abs)
-        if ($on_disk.duel_id != $d.duel_id) or ($on_disk.passed != $d.passed) or ($on_disk.summary != $d.summary) or ($factor_delta > 0.0001) or ($nix_delta > 0.0001) or ($mantle_delta > 0.0001) {
+        if $on_disk != $d {
             error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json disagrees with on-disk receipt ($d.duel_id).json" }
         }
+        let c = (g32_canon_json $d | into binary)
+        $g32_fp_chunks = ($g32_fp_chunks | append ($c | bytes length | into binary --endian big) | append $c)
+    }
+    let g32_recomputed_fp = $"sha256:($g32_fp_chunks | bytes collect | hash sha256)"
+    if $g32_recomputed_fp != ($bundle.content_fingerprint? | default "") {
+        error make { msg: $"[tcb-ratchet] FAIL: Gate 32 v5-proof-bundle.json fingerprint mismatch: expected ($g32_recomputed_fp), got ($bundle.content_fingerprint? | default '')" }
     }
     let g32_quant = ($bundle.duels | where {|d| ($d.nix_value | into float) > 0.0 })
     let g32_recomputed_qgm = ((($g32_quant | each {|d| ($d.improvement_factor | into float | math ln) } | math avg) | math exp) | math round --precision 2)
@@ -975,7 +990,7 @@ def main [repo_root: string = "."] {
     if not (($g32_md | str contains ($bundle.content_fingerprint)) and ($g32_md | str contains $g32_commit) and ($g32_md | str contains "**Code Tree Clean:** `true`")) {
         error make { msg: "[tcb-ratchet] FAIL: Gate 32 SCOREBOARD.md missing matching commit_sha, content_fingerprint, or Code Tree Clean: true" }
     }
-    print $"  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, commit=($g32_commit | str substring 0..<12), clean=true, drift=0, qgm=($g32_recomputed_qgm)x, schema=mantle.vs-nix-proof-bundle.v1, #![forbid\(unsafe_code\)]]"
+    print $"  [PASS] Gate 32: 6-duel proof pack + VerifiedFlakeMigration sealed [6/6 duels PASS, commit=($g32_commit | str substring 0..<12), clean=true, drift=0, fp=verified, qgm=($g32_recomputed_qgm)x, schema=mantle.vs-nix-proof-bundle.v1, #![forbid\(unsafe_code\)]]"
 
     # Gate 33: Cross-OS Determinism & Post-POSIX Sealed Witnesses + 6-Duel Determinism Bundle (D1-D6)
     print "[tcb-ratchet] Gate 33: Cross-OS Determinism Sealed Witnesses & 6-Duel Bundle (Duels 7-12)"
@@ -1265,20 +1280,17 @@ def main [repo_root: string = "."] {
         error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json commit_sha ($g36_commit) is not an ancestor of HEAD" }
     }
     let g36_drift = (
-        ^git -C $repo_root diff --name-only $g36_commit HEAD --
+        ^git -C $repo_root diff --name-only $g36_commit --
             proofs/duel_18_sota_10k_catalog_eval.nu
             proofs/duel_19_sota_128crate_rust.nu
             proofs/duel_20_sota_loopback_cache.nu
             proofs/duel_21_sota_real_nixpkgs_closure.nu
             proofs/run_sota_duels.nu
-            crates/crunch-eval/tests/sota_10k_catalog_eval_duel.rs
-            crates/crunch-rust-cache/tests/sota_128crate_monorepo_duel.rs
-            crates/mantle-iroh-mesh/tests/sota_loopback_cache_duel.rs
-            tests/sota_real_nixpkgs_closure_duel.rs
-            crates/crunch-eval/src/
-            crates/crunch-rust-cache/src/
-            crates/mantle-iroh-mesh/src/
+            benchmarks/tcb_ratchet.nu
+            crates/
             src/
+            tests/sota_real_nixpkgs_closure_duel.rs
+            Cargo.lock
         | lines
         | where {|l| not ($l | str trim | is-empty) }
     )
@@ -1291,10 +1303,7 @@ def main [repo_root: string = "."] {
     }
     for d in $s_bundle.duels {
         let on_disk = (open ($repo_root | path join $"proofs/results/($d.duel_id).json"))
-        let factor_delta = ((($on_disk.improvement_factor | into float) - ($d.improvement_factor | into float)) | math abs)
-        let nix_delta = ((($on_disk.nix_value | into float) - ($d.nix_value | into float)) | math abs)
-        let mantle_delta = ((($on_disk.mantle_value | into float) - ($d.mantle_value | into float)) | math abs)
-        if ($on_disk.duel_id != $d.duel_id) or ($on_disk.passed != $d.passed) or ($on_disk.summary != $d.summary) or ($factor_delta > 0.0001) or ($nix_delta > 0.0001) or ($mantle_delta > 0.0001) {
+        if $on_disk != $d {
             error make { msg: $"[tcb-ratchet] FAIL: Gate 36 sota-proof-bundle.json disagrees with on-disk receipt ($d.duel_id).json" }
         }
     }

@@ -180,7 +180,7 @@ def main [
         higher_is_better: true,
         improvement_factor: ($total_verified_waves | into float),
         summary: $"Mantle verified ($total_verified_waves) deterministic crash-injection DST seeds and concurrent SIGKILL/truncation chaos waves \(($dst_seeds) DST seeds + ($chaos.in_process_chaos_waves) multi-task chaos waves + ($chaos.sigkill_child_waves) live OS SIGKILL child kills\) with 0 torn reads, 0 corrupt visible entries, 0 leaked locks, 0 unrecovered reopens, ($total_corrupt_blobs_rejected) corrupt blobs rejected fail-closed, and ($chaos.mean_reopen_latency_ms)ms mean cold reopen latency without any repair daemon.",
-        reproduce_cmd: "nu proofs/duel_5_chaos_dst.nu",
+        reproduce_cmd: (if $release { "nu proofs/duel_5_chaos_dst.nu --release" } else { "nu proofs/duel_5_chaos_dst.nu" }),
         details: {
             profile: $profile,
             dst_1000: {
