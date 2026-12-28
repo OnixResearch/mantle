@@ -1,6 +1,6 @@
 {
   "schema": "mantle-operator-command-catalog-v1",
-  "identity_blake3": "7fa968666fa9f2883766ce66626ad24d2c333584b574f4ef7a8b2ce7cfa7cc97",
+  "identity_blake3": "f449564bc8ababf0fa6f469b00cc984be050dfd2fa4cc151cc5b2575531c5bb3",
   "entries": [
     {
       "descriptor": {
@@ -14095,6 +14095,323 @@
           "--max-nodes",
           "--max-steps",
           "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "workflow",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Discover, validate, run, and project Lattice Nickel workflows",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "workflow",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "workflow check",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Validate and statically lint a Lattice workflow via `lattice import --check` and `lattice lint`",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "workflow check",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "workflow list",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--root",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Discover Lattice Nickel workflows in `workflows/`, `evals/workflows/`, and `*.workflow.ncl`",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "workflow list",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--root",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "workflow project-checks",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--file",
+          "--help",
+          "--json",
+          "--log-level",
+          "--name",
+          "--nix-compat",
+          "--output",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Project colocated `checks` / `runs` from a Nickel file into a Lattice workflow DAG",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "workflow project-checks",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "project-files",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--file",
+          "--help",
+          "--json",
+          "--log-level",
+          "--name",
+          "--nix-compat",
+          "--output",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "workflow run",
+        "aliases": [],
+        "flags": [
+          "--allow-local-effects",
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--progress",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "workflow run",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "store-state",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--allow-local-effects",
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--progress",
           "--remote-binding-config",
           "--state-dir",
           "--store",

@@ -14,7 +14,7 @@ use serde::Serialize;
 
 pub const PORTABLE_CLIENT_PLAN_SCHEMA: &str = "mantle-portable-client-plan-v1";
 pub const PLATFORM_PROFILE_SCHEMA: &str = "mantle-platform-support-profile-v1";
-pub const ROOT_COMMAND_COUNT: usize = 45;
+pub const ROOT_COMMAND_COUNT: usize = 46;
 pub const PAYLOAD_KIND_COUNT_MAX: usize = 8;
 pub const STORE_PREFIX_BYTES_MAX: usize = 256;
 pub const PLATFORM_LABEL_BYTES_MAX: usize = 64;
@@ -75,6 +75,13 @@ const LOCAL_FILE_IO: CommandEffects = CommandEffects {
     writes_files: true,
     uses_network: false,
     starts_processes: false,
+    requires_trust_material: false,
+};
+const WORKFLOW_IO: CommandEffects = CommandEffects {
+    reads_files: true,
+    writes_files: true,
+    uses_network: false,
+    starts_processes: true,
     requires_trust_material: false,
 };
 const PORTABLE_IO: CommandEffects = CommandEffects {
@@ -152,6 +159,7 @@ pub const COMMAND_PROFILES: [CommandProfile; ROOT_COMMAND_COUNT] = [
     profile("develop", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
     profile("run", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
     profile("sbom", CommandRole::PortableClient, LOCAL_FILE_IO),
+    profile("workflow", CommandRole::PortableClient, WORKFLOW_IO),
 ];
 
 const fn profile(root: &'static str, role: CommandRole, effects: CommandEffects) -> CommandProfile {
@@ -656,5 +664,26 @@ mod tests {
             .expect_err("unreviewed platforms must still be rejected for sbom");
         assert_eq!(unsupported.code, "portable-client-platform-unsupported");
         assert_eq!(unsupported.command_root, "sbom");
+    }
+
+    #[test]
+    fn workflow_is_admitted_on_linux_darwin_and_windows() {
+        let profile = find_command_profile("workflow").expect("workflow must be registered in COMMAND_PROFILES");
+        assert_eq!(profile.role, CommandRole::PortableClient);
+        assert!(profile.effects.reads_files);
+        assert!(profile.effects.writes_files);
+        assert!(!profile.effects.uses_network);
+        assert!(profile.effects.starts_processes);
+
+        let facts = AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: false,
+        };
+        for platform in [PlatformFamily::Linux, PlatformFamily::Darwin, PlatformFamily::Windows] {
+            let admitted = admit_command(platform, "workflow", facts)
+                .expect("workflow must be admitted on Linux, Darwin, and Windows");
+            assert_eq!(admitted.command_root, "workflow");
+            assert_eq!(admitted.client_platform, platform);
+        }
     }
 }

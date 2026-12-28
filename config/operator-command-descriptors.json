@@ -5078,5 +5078,116 @@
     ],
     "help": "Explain why an output/proof identity exists from semantic graph records",
     "supports_json": true
+  },
+  {
+    "path": "workflow",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Discover, validate, run, and project Lattice Nickel workflows",
+    "supports_json": true
+  },
+  {
+    "path": "workflow check",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Validate and statically lint a Lattice workflow via `lattice import --check` and `lattice lint`",
+    "supports_json": true
+  },
+  {
+    "path": "workflow list",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--root",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Discover Lattice Nickel workflows in `workflows/`, `evals/workflows/`, and `*.workflow.ncl`",
+    "supports_json": true
+  },
+  {
+    "path": "workflow project-checks",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--file",
+      "--help",
+      "--json",
+      "--log-level",
+      "--name",
+      "--nix-compat",
+      "--output",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Project colocated `checks` / `runs` from a Nickel file into a Lattice workflow DAG",
+    "supports_json": true
+  },
+  {
+    "path": "workflow run",
+    "aliases": [],
+    "flags": [
+      "--allow-local-effects",
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--progress",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls",
+    "supports_json": true
   }
 ]

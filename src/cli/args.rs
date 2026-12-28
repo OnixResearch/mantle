@@ -1736,6 +1736,66 @@ pub(crate) struct SbomCommandArgs {
     pub(crate) output: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum WorkflowProgressArg {
+    None,
+    Text,
+    Jsonl,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct WorkflowArgs {
+    #[command(subcommand)]
+    pub(crate) action: WorkflowAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum WorkflowAction {
+    /// Discover Lattice Nickel workflows in `workflows/`, `evals/workflows/`, and `*.workflow.ncl`
+    List {
+        /// Repository root directory to scan (defaults to current working directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+
+    /// Validate and statically lint a Lattice workflow via `lattice import --check` and `lattice
+    /// lint`
+    Check {
+        /// Discovered workflow name or path to a `.ncl` / projected `.json` workflow file
+        workflow: String,
+    },
+
+    /// Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls
+    Run {
+        /// Saved/discovered workflow name or path to a `.ncl` / projected `.json` workflow file
+        workflow: String,
+
+        /// Explicitly authorize local effectful node execution in Lattice
+        #[arg(long)]
+        allow_local_effects: bool,
+
+        /// Stream live per-node progress events on stderr (`none`, `text`, `jsonl`)
+        #[arg(long, value_enum, default_value = "none")]
+        progress: WorkflowProgressArg,
+    },
+
+    /// Project colocated `checks` / `runs` from a Nickel file into a Lattice workflow DAG
+    ProjectChecks {
+        /// Path to the Nickel file declaring colocated `checks` / `runs`
+        #[arg(long, default_value = "mantle.ncl")]
+        file: PathBuf,
+
+        /// Explicit workflow name recorded in `meta.name` (inferred when omitted)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Optional output path (`.ncl` emits typed Lattice Nickel; otherwise emits Lattice
+        /// Workflow JSON)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Evaluate and build derivation(s).
@@ -2598,6 +2658,9 @@ pub(crate) enum Command {
 
     /// Generate a deterministic CycloneDX 1.5 or SPDX 2.3 SBOM JSON document from `Cargo.lock`
     Sbom(SbomCommandArgs),
+
+    /// Discover, validate, run, and project Lattice Nickel workflows
+    Workflow(WorkflowArgs),
 
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,

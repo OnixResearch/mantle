@@ -277,6 +277,7 @@ mod verification_gauntlet_cmd;
 mod wasm_component_cmd;
 mod witness_handoff;
 mod witness_rebuild;
+mod workflow_cmd;
 
 #[cfg(test)]
 pub(crate) use cli::Args;

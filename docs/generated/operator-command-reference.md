@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `7fa968666fa9f2883766ce66626ad24d2c333584b574f4ef7a8b2ce7cfa7cc97`
+Catalog BLAKE3: `f449564bc8ababf0fa6f469b00cc984be050dfd2fa4cc151cc5b2575531c5bb3`
 
 ## Daily commands
 
@@ -1865,6 +1865,51 @@ Query the in-memory `inotify` watch DAG for a workspace root (zero-stat null bui
 Explain why an output/proof identity exists from semantic graph records
 
 - Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle workflow`
+
+Discover, validate, run, and project Lattice Nickel workflows
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle workflow check`
+
+Validate and statically lint a Lattice workflow via `lattice import --check` and `lattice lint`
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle workflow list`
+
+Discover Lattice Nickel workflows in `workflows/`, `evals/workflows/`, and `*.workflow.ncl`
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle workflow project-checks`
+
+Project colocated `checks` / `runs` from a Nickel file into a Lattice workflow DAG
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle workflow run`
+
+Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls
+
+- Mutation: `store-state`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
