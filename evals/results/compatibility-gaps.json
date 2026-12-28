@@ -1,11 +1,11 @@
 {
   "by_arm": {
     "arm_nixpkgs": 2,
-    "arm_top100": 9
+    "arm_top100": 7
   },
   "by_class": [
     {
-      "count": 3,
+      "count": 1,
       "taxonomy_class": "BuildTimeout"
     },
     {
@@ -17,9 +17,9 @@
       "taxonomy_class": "ParityMismatch"
     }
   ],
-  "commit_sha": "c57f7581c22970908deaa51dab0dbe42bc9dc1f7",
+  "commit_sha": "472d4f1bf87d0c850b66bf3de104cbbf48e33dcb",
   "corpus_blake3": "299bf51d7f355e0cb13f8ef7fc5bcf692c3b25aaceb65da02ae0baf985a07497",
-  "count": 11,
+  "count": 9,
   "gaps": [
     {
       "arm": "arm_top100",
@@ -30,16 +30,6 @@
       "repo": "numtide/flake-utils",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
-      "error": "timeout after 60002 ms",
-      "flake_pattern": "flake-parts",
-      "repo": "hercules-ci/flake-parts",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout"
     },
     {
       "arm": "arm_top100",
@@ -63,16 +53,6 @@
     },
     {
       "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "653d9b9fb1201edc55902db5996e190e260f720c",
-      "error": "timeout after 60001 ms",
-      "flake_pattern": "flake-utils",
-      "repo": "zed-industries/zed",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "BuildTimeout"
-    },
-    {
-      "arm": "arm_top100",
       "category": "framework",
       "commit_sha": "864e9270e048cc52349bfb616f76a8565081ed1e",
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/DeterminateSystems__flake-schemas' for migration\",\"code\":2,\"kind\":\"eval\"}",
@@ -85,7 +65,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
-      "error": "timeout after 60003 ms",
+      "error": "timeout after 60002 ms",
       "flake_pattern": "nixos-module",
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
