@@ -679,11 +679,25 @@ mod tests {
             remote_route_selected: false,
             remote_operation_is_client: false,
         };
-        for platform in [PlatformFamily::Linux, PlatformFamily::Darwin, PlatformFamily::Windows] {
+        let linux =
+            admit_command(PlatformFamily::Linux, "workflow", facts).expect("workflow must be admitted on Linux");
+        assert_eq!(linux.command_root, "workflow");
+        assert_eq!(linux.client_platform, PlatformFamily::Linux);
+        assert!(linux.local_executor_allowed);
+        assert!(!linux.remote_route_required);
+
+        for platform in [PlatformFamily::Darwin, PlatformFamily::Windows] {
             let admitted = admit_command(platform, "workflow", facts)
-                .expect("workflow must be admitted on Linux, Darwin, and Windows");
+                .expect("workflow must be admitted as a portable client command on Darwin and Windows");
             assert_eq!(admitted.command_root, "workflow");
             assert_eq!(admitted.client_platform, platform);
+            assert!(!admitted.local_executor_allowed);
+            assert!(!admitted.remote_route_required);
         }
+
+        let unsupported = admit_command(PlatformFamily::Other, "workflow", facts)
+            .expect_err("unreviewed platforms must still be rejected for workflow");
+        assert_eq!(unsupported.code, "portable-client-platform-unsupported");
+        assert_eq!(unsupported.command_root, "workflow");
     }
 }
