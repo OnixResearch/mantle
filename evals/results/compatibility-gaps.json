@@ -1,25 +1,25 @@
 {
   "by_arm": {
     "arm_nixpkgs": 2,
-    "arm_top100": 10
+    "arm_top100": 8
   },
   "by_class": [
     {
-      "count": 1,
+      "count": 2,
       "taxonomy_class": "BuildTimeout"
     },
     {
-      "count": 4,
+      "count": 2,
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 7,
+      "count": 6,
       "taxonomy_class": "ParityMismatch"
     }
   ],
-  "commit_sha": "29c59485dbeae6dcbc6052a389bac54aae75da72",
-  "corpus_blake3": "cdadaffacf14dbe6079e45726b01114803f98c18ba65cff5e42c5366b6e1cca7",
-  "count": 12,
+  "commit_sha": "72fadde1475c413087c17805648fd60836f02a3e",
+  "corpus_blake3": "299bf51d7f355e0cb13f8ef7fc5bcf692c3b25aaceb65da02ae0baf985a07497",
+  "count": 10,
   "gaps": [
     {
       "arm": "arm_top100",
@@ -53,23 +53,13 @@
     },
     {
       "arm": "arm_top100",
-      "category": "infra_os",
-      "commit_sha": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
-      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
-      "flake_pattern": "nixos-module",
-      "repo": "nix-community/disko",
-      "stage": "mantle_migrate_hollow",
-      "taxonomy_class": "MissingNativeTool"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "dd8a3ebbbfcfafc139dba1323a6c443ec034c9f5",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__dream2nix' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-parts",
-      "repo": "nix-community/dream2nix",
+      "category": "app",
+      "commit_sha": "653d9b9fb1201edc55902db5996e190e260f720c",
+      "error": "timeout after 60002 ms",
+      "flake_pattern": "flake-utils",
+      "repo": "zed-industries/zed",
       "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
+      "taxonomy_class": "BuildTimeout"
     },
     {
       "arm": "arm_top100",
@@ -85,7 +75,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
-      "error": "timeout after 60001 ms",
+      "error": "timeout after 60003 ms",
       "flake_pattern": "nixos-module",
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
@@ -100,16 +90,6 @@
       "repo": "nix-community/naersk",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "infra_os",
-      "commit_sha": "0780d2a09dc4b658c0a18194533eea1458a18e9a",
-      "error": "{\"error\":\"static flake migration resolved 3/8 tools (<50% threshold; kind=devshell, unresolved: cargo-bloat,cargo-machete,cargo-release,lon,sbsigntool); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",",
-      "flake_pattern": "flake-parts",
-      "repo": "nix-community/lanzaboote",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "MissingNativeTool"
     },
     {
       "arm": "arm_top100",
