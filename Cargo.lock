@@ -948,7 +948,7 @@ dependencies = [
 [[package]]
 name = "bounded-tree-cap"
 version = "0.1.0"
-source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=250f3b25d0933c2fa106aa82d1cc17a496716f06#250f3b25d0933c2fa106aa82d1cc17a496716f06"
+source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=4d5e4edd56d33427f3530a65e55c4fa62a73c354#4d5e4edd56d33427f3530a65e55c4fa62a73c354"
 dependencies = [
  "blake3",
  "bounded-tree-core",
@@ -959,7 +959,7 @@ dependencies = [
 [[package]]
 name = "bounded-tree-core"
 version = "0.1.0"
-source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=250f3b25d0933c2fa106aa82d1cc17a496716f06#250f3b25d0933c2fa106aa82d1cc17a496716f06"
+source = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=4d5e4edd56d33427f3530a65e55c4fa62a73c354#4d5e4edd56d33427f3530a65e55c4fa62a73c354"
 
 [[package]]
 name = "branches"
