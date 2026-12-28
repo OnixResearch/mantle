@@ -1212,6 +1212,9 @@ fn evaluate_nickel_file_to_value(file: &Path) -> Result<Value, RunError> {
 }
 
 fn evaluate_nickel_source_with_parent(source: &str, file: &Path) -> Result<Value, RunError> {
+    if source.trim().is_empty() {
+        return Err(RunError::Eval(format!("Nickel source file {} is empty", file.display())));
+    }
     let mut import_paths = Vec::new();
     if let Some(parent) = file.parent()
         && !parent.as_os_str().is_empty()
@@ -2744,5 +2747,23 @@ let Workflow = { meta | Meta } in
             .expect("spawn cli parse thread")
             .join();
         assert!(parsed.is_ok(), "workflow CLI parse test panicked");
+    }
+
+    #[test]
+    fn empty_zero_byte_ncl_does_not_panic_in_discovery_or_projection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wf_dir = dir.path().join("workflows");
+        std::fs::create_dir_all(&wf_dir).expect("mkdir workflows");
+        let empty_path = wf_dir.join("wip.ncl");
+        std::fs::write(&empty_path, "").expect("write 0-byte wip.ncl");
+        let ws_path = wf_dir.join("spaces.ncl");
+        std::fs::write(&ws_path, "   \n\t\n").expect("write whitespace-only spaces.ncl");
+
+        let found = discover_workflows(dir.path()).expect("discover must not panic on 0-byte .ncl");
+        let names: Vec<&str> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["spaces", "wip"]);
+
+        let eval_err = evaluate_nickel_file_to_value(&empty_path).expect_err("empty file must return Eval error");
+        assert!(eval_err.to_string().contains("is empty"), "unexpected error: {eval_err}");
     }
 }
