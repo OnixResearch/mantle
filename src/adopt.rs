@@ -60,7 +60,6 @@ pub const DEFAULT_DEST_STORE: &str = "/mantle/store";
 
 const NIX_STORE_PREFIX: &str = "/nix/store";
 const TREE_DIGEST_DOMAIN_V1: &[u8] = b"mantle.adopt-tree.v1\0";
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELF64_MIN_HEADER_BYTES: usize = 64;
 const ELF64_PHDR_BYTES: usize = 56;
 const ET_EXEC: u16 = 2;
@@ -1122,12 +1121,12 @@ fn has_elf_magic(path: &Path) -> Result<bool, AdoptionError> {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let mut magic = [0u8; 4];
-    let bytes_read = file.read(&mut magic).map_err(|err| AdoptionError::Io {
+    let mut header = [0u8; crate::elf_relocate::ELF_SNIFF_HEADER_BYTES];
+    let bytes_read = file.read(&mut header).map_err(|err| AdoptionError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    Ok(bytes_read == 4 && magic == ELF_MAGIC)
+    Ok(crate::elf_relocate::is_elf_relocatable_target_header(&header[..bytes_read]))
 }
 
 fn is_executable_elf64(elf_bytes: &[u8], rel_posix: &str, source_kind: AdoptSourceKind) -> Result<bool, AdoptionError> {
@@ -1316,6 +1315,7 @@ mod tests {
     use crate::elf_provenance::TRAILER_MAGIC;
     use crate::elf_provenance::TRAILER_SIZE_BYTES;
 
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const ET_DYN: u16 = 3;

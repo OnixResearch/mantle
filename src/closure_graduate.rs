@@ -93,7 +93,6 @@ const MANTLE_STORE_SLASH: &str = "/mantle/store/";
 const PROBE_DEST_STORE: &str = "/__mantle_closure_graduate_probe__";
 const PROBE_DEST_SLASH: &str = "/__mantle_closure_graduate_probe__/";
 const CLOSURE_DIGEST_DOMAIN_V1: &[u8] = b"mantle.closure-graduation.v1\0";
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELF64_PHDR_BYTES: usize = 56;
 const ET_EXEC: u16 = 2;
 const PT_INTERP: u32 = 3;
@@ -1953,12 +1952,12 @@ fn has_elf_magic(path: &Path) -> Result<bool, ClosureGraduateError> {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let mut magic = [0u8; 4];
-    let n = file.read(&mut magic).map_err(|err| ClosureGraduateError::Io {
+    let mut header = [0u8; crate::elf_relocate::ELF_SNIFF_HEADER_BYTES];
+    let n = file.read(&mut header).map_err(|err| ClosureGraduateError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    Ok(n == 4 && magic == ELF_MAGIC)
+    Ok(crate::elf_relocate::is_elf_relocatable_target_header(&header[..n]))
 }
 
 fn starts_with_shebang(path: &Path) -> Result<bool, ClosureGraduateError> {
@@ -2046,6 +2045,7 @@ fn set_path_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const ET_DYN: u16 = 3;

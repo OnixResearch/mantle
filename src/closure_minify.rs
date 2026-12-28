@@ -32,7 +32,6 @@ use crate::storeld_codegen::generate_storeld_bundle;
 /// JSON schema identifier for [`StoreldLinkPlan`].
 pub const STORELD_LINK_PLAN_SCHEMA_V1: &str = "mantle.storeld-link-plan.v1";
 
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const MAX_SYMLINK_HOPS: usize = 32;
 const PROBE_UNMATCHED_STORE_PREFIX: &str = "/__mantle_closure_probe_unmatched__";
 
@@ -1132,11 +1131,11 @@ fn is_shared_library_path(rel: &Path) -> bool {
 fn sniff_elf_magic(path: &Path) -> Result<bool, RunError> {
     let mut file =
         fs::File::open(path).map_err(|err| RunError::Internal(format!("failed to open {}: {err}", path.display())))?;
-    let mut magic = [0u8; 4];
+    let mut header = [0u8; crate::elf_relocate::ELF_SNIFF_HEADER_BYTES];
     let n = file
-        .read(&mut magic)
+        .read(&mut header)
         .map_err(|err| RunError::Internal(format!("failed to read ELF magic from {}: {err}", path.display())))?;
-    Ok(n == 4 && magic == ELF_MAGIC)
+    Ok(crate::elf_relocate::is_elf_relocatable_target_header(&header[..n]))
 }
 
 fn verify_zero_source_prefix_refs(
@@ -1263,6 +1262,7 @@ fn hash_and_measure_closure_tree(dest_root: &Path) -> Result<(u64, String), RunE
 mod tests {
     use super::*;
 
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     const EM_X86_64: u16 = 62;
     const EM_AARCH64: u16 = 183;
     const ELFCLASS64: u8 = 2;

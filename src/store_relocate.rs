@@ -79,7 +79,6 @@ pub const DEFAULT_DEST_STORE: &str = "/mantle/store";
 
 const NIX_STORE_PREFIX: &str = "/nix/store";
 const NIX_STORE_SLASH: &str = "/nix/store/";
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELF64_MIN_HEADER_BYTES: usize = 64;
 const ELF64_PHDR_BYTES: usize = 56;
 const ET_EXEC: u16 = 2;
@@ -1351,12 +1350,12 @@ fn sniff_file_header(path: &Path) -> Result<FileHeaderKind, StoreRelocateError> 
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    let mut header = [0u8; 4];
+    let mut header = [0u8; crate::elf_relocate::ELF_SNIFF_HEADER_BYTES];
     let n = file.read(&mut header).map_err(|err| StoreRelocateError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    if n == 4 && header == ELF_MAGIC {
+    if crate::elf_relocate::is_elf_relocatable_target_header(&header[..n]) {
         Ok(FileHeaderKind::Elf)
     } else if n >= 2 && header[0] == b'#' && header[1] == b'!' {
         Ok(FileHeaderKind::Shebang)
@@ -1512,6 +1511,7 @@ mod tests {
 
     use super::*;
 
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
     const ET_DYN: u16 = 3;

@@ -38,10 +38,39 @@ pub const MAX_REL_UP_DEPTH: usize = 64;
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
+
+/// Number of leading ELF header bytes required to inspect magic, endianness,
+/// and `e_type` (`offset 16..18`).
+pub(crate) const ELF_SNIFF_HEADER_BYTES: usize = 18;
+
+/// Returns `true` when `header` starts with `\x7fELF` and is NOT a relocatable
+/// object file (`ET_REL`, such as `crt1.o`, `Mcrt1.o`, or `libasan_preinit.o`).
+///
+/// Truncated or malformed `\x7fELF` files still return `true` so downstream
+/// `relocate_elf64_bytes` / `verify_relocatable_elf64` fail closed instead of
+/// silently skipping corrupt images.
+pub(crate) fn is_elf_relocatable_target_header(header: &[u8]) -> bool {
+    if header.len() < ELF_MAGIC.len() || header[..ELF_MAGIC.len()] != ELF_MAGIC {
+        return false;
+    }
+    if header.len() >= ELF_SNIFF_HEADER_BYTES {
+        let e_type = match header[5] {
+            ELFDATA2LSB => Some(u16::from_le_bytes([header[16], header[17]])),
+            ELFDATA2MSB => Some(u16::from_be_bytes([header[16], header[17]])),
+            _ => None,
+        };
+        if e_type == Some(ET_REL) {
+            return false;
+        }
+    }
+    true
+}
 
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
@@ -1828,11 +1857,11 @@ fn sniff_elf_magic(path: &Path) -> Result<bool, RunError> {
     use std::io::Read;
     let mut file =
         fs::File::open(path).map_err(|err| RunError::Internal(format!("failed to open {}: {err}", path.display())))?;
-    let mut magic = [0u8; 4];
+    let mut header = [0u8; ELF_SNIFF_HEADER_BYTES];
     let n = file
-        .read(&mut magic)
+        .read(&mut header)
         .map_err(|err| RunError::Internal(format!("failed to read magic from {}: {err}", path.display())))?;
-    Ok(n == 4 && magic == ELF_MAGIC)
+    Ok(is_elf_relocatable_target_header(&header[..n]))
 }
 
 fn collect_regular_files_deterministic(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RunError> {
@@ -2313,5 +2342,37 @@ mod tests {
             helper_w.interp(),
             Some("$ORIGIN/../../../aaaa1111aaaa1111aaaa1111aaaa1111-glibc/lib/ld-linux-x86-64.so.2")
         );
+    }
+
+    #[test]
+    fn elf_target_header_skips_et_rel_but_keeps_exec_dyn_and_truncated() {
+        assert!(!is_elf_relocatable_target_header(b"#!/bin/sh\n"));
+        assert!(!is_elf_relocatable_target_header(b"\x7fEL"));
+
+        let mut et_rel_le = [0u8; ELF_SNIFF_HEADER_BYTES];
+        et_rel_le[..4].copy_from_slice(&ELF_MAGIC);
+        et_rel_le[4] = ELFCLASS64;
+        et_rel_le[5] = ELFDATA2LSB;
+        et_rel_le[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        assert!(!is_elf_relocatable_target_header(&et_rel_le));
+
+        let mut et_rel_be = et_rel_le;
+        et_rel_be[5] = ELFDATA2MSB;
+        et_rel_be[16..18].copy_from_slice(&ET_REL.to_be_bytes());
+        assert!(!is_elf_relocatable_target_header(&et_rel_be));
+
+        let mut et_exec = et_rel_le;
+        et_exec[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        assert!(is_elf_relocatable_target_header(&et_exec));
+
+        let mut et_dyn = et_rel_le;
+        et_dyn[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        assert!(is_elf_relocatable_target_header(&et_dyn));
+
+        // Truncated or corrupt ELF magic must still return true so relocation fails closed.
+        assert!(is_elf_relocatable_target_header(b"\x7fELF\x02\x01"));
+        let mut et_core = et_rel_le;
+        et_core[16..18].copy_from_slice(&4u16.to_le_bytes());
+        assert!(is_elf_relocatable_target_header(&et_core));
     }
 }
