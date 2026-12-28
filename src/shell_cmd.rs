@@ -728,9 +728,10 @@ fn is_hollow_static_lock(lock: &crate::flake_devshell_bridge::FlakeDevShellLock)
     lock.store_paths.is_empty() && lock.sidecar.env.get("MANTLE_MIGRATED_STATIC").is_some_and(|v| v == "1")
 }
 
-/// Evaluate the project's locked flake devShell in-process via snix-eval (exact `.drv` closure,
-/// `$stdenv/setup` parity, `flake.lock` pinning). Returns `None` when disabled
-/// (`MANTLE_NO_SNIX_EVAL=1`, no `flake.nix`) or when evaluation fails, so callers fall back.
+/// Evaluate the project's locked flake (or `shell.nix`) devShell in-process via snix-eval (exact
+/// `.drv` closure, `$stdenv/setup` parity, `flake.lock` pinning). Returns `None` when disabled
+/// (`MANTLE_NO_SNIX_EVAL=1`, no `flake.nix` or `shell.nix`) or when evaluation fails, so callers
+/// fall back.
 fn try_snix_eval_devshell(
     project_dir: &Path,
     name: Option<&str>,
@@ -760,14 +761,56 @@ fn try_snix_eval_devshell(
     }
 }
 
+fn lookup_devshell_cas_for_selector(
+    cwd: &Path,
+    shell_name: &str,
+    system: &str,
+    cas_opts: &crate::devshell_realise::DevShellCasOptions,
+    is_verbose: bool,
+) -> Result<Option<crate::flake_devshell_bridge::FlakeDevShellLock>, RunError> {
+    if let Some(cached) = crate::devshell_realise::lookup_devshell_cas(cwd, shell_name, system, cas_opts)? {
+        if is_verbose {
+            eprintln!("mantle: devShell '{}' resolved from content-addressed CAS", cached.name);
+        }
+        return Ok(Some(cached));
+    }
+    if shell_name != crate::devenv_bridge::DEVENV_DEVSHELL_NAME
+        && (cwd.join("devenv.nix").is_file() || cwd.join("devenv.yaml").is_file())
+        && let Some(cached) = crate::devshell_realise::lookup_devshell_cas(
+            cwd,
+            crate::devenv_bridge::DEVENV_DEVSHELL_NAME,
+            system,
+            cas_opts,
+        )?
+    {
+        if is_verbose {
+            eprintln!("mantle: devenv devShell resolved from content-addressed CAS");
+        }
+        return Ok(Some(cached));
+    }
+    Ok(None)
+}
+
 /// Resolve a project's `flake.nix` / `devenv.nix` devShell lock for `mantle migrate-flake`
-/// using the full zero-Nix resolution chain (local lock / devenv bridge -> in-process snix-eval
-/// of the locked flake -> pure-Rust static flake project AST analysis -> git worktree
-/// inheritance -> DevShell CAS -> `iets` cold eval).
+/// using the full zero-Nix resolution chain (local lock / devenv bridge -> DevShell CAS ->
+/// in-process snix-eval of the locked flake -> pure-Rust static flake project AST analysis ->
+/// git worktree inheritance -> `iets` cold eval).
 pub(crate) fn resolve_project_devshell_lock_for_migration(
     project_dir: &Path,
     name: Option<&str>,
     force: bool,
+    is_verbose: bool,
+) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
+    let mut cas_opts = crate::devshell_realise::default_cas_options();
+    cas_opts.verbose = is_verbose;
+    resolve_project_devshell_lock_for_migration_with_cas(project_dir, name, force, &cas_opts, is_verbose)
+}
+
+fn resolve_project_devshell_lock_for_migration_with_cas(
+    project_dir: &Path,
+    name: Option<&str>,
+    force: bool,
+    cas_opts: &crate::devshell_realise::DevShellCasOptions,
     is_verbose: bool,
 ) -> Result<crate::flake_devshell_bridge::FlakeDevShellLock, RunError> {
     let system = current_host_system();
@@ -778,6 +821,13 @@ pub(crate) fn resolve_project_devshell_lock_for_migration(
     {
         best_effort_store_devshell_cas(project_dir, &local_lock, &system, is_verbose);
         return Ok(local_lock);
+    }
+    if !force
+        && let Ok(shell_name) = crate::snix_eval_bridge::snix_devshell_name(name, &system)
+        && let Some(cached) = lookup_devshell_cas_for_selector(project_dir, shell_name, &system, cas_opts, is_verbose)?
+        && !is_hollow_static_lock(&cached)
+    {
+        return Ok(cached);
     }
     if let Some(snix_lock) = try_snix_eval_devshell(project_dir, name, &system, is_verbose) {
         best_effort_store_devshell_cas(project_dir, &snix_lock, &system, is_verbose);
@@ -1046,14 +1096,11 @@ fn resolve_optional_bridged_devshell_in_dir(
         let has_native_project_in_cwd = cwd.join("crunch.ncl").is_file() || cwd.join("mantle-project.ncl").is_file();
         let is_explicit_ncl_file = request.name.is_some_and(|raw| raw.ends_with(".ncl") && Path::new(raw).is_file());
         if !has_native_project_in_cwd && !is_explicit_ncl_file {
-            let shell_name = request
-                .name
-                .map(|raw| raw.strip_prefix(".#").unwrap_or(raw))
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
-            let fp_sidecar = cwd.join(".mantle/devshell-lock").join(format!("{shell_name}.fp.json"));
+            let fp_sidecar = crate::snix_eval_bridge::snix_devshell_name(request.name, &system)
+                .ok()
+                .map(|shell_name| cwd.join(".mantle/devshell-lock").join(format!("{shell_name}.fp.json")));
             if cwd.join("flake.nix").is_file()
-                && fp_sidecar.is_file()
+                && fp_sidecar.as_ref().is_some_and(|p| p.is_file())
                 && let Ok(Some(auto_lock)) = crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(
                     cwd,
                     request.name,
@@ -1109,41 +1156,22 @@ fn try_accelerate_bridged_devshell_inner(
     is_verbose: bool,
     allow_nix_autolock: bool,
 ) -> Result<Option<(crate::flake_devshell_bridge::FlakeDevShellLock, bool)>, RunError> {
+    let Ok(shell_name) = crate::snix_eval_bridge::snix_devshell_name(name, system) else {
+        return Ok(None);
+    };
+
     // 1. #4 Pure-Rust git worktree DevShell inheritance.
-    if let Some(inherited) = crate::devshell_realise::try_inherit_worktree_devshell(cwd, name, system)? {
+    if let Some(inherited) = crate::devshell_realise::try_inherit_worktree_devshell(cwd, Some(shell_name), system)? {
         if is_verbose {
             eprintln!("mantle: inherited devShell '{}' from main git worktree", inherited.name);
         }
         return Ok(Some((inherited, true)));
     }
 
-    let shell_name =
-        name.map(|raw| raw.strip_prefix(".#").unwrap_or(raw)).filter(|s| !s.is_empty()).unwrap_or("default");
-    if crate::flake_devshell_bridge::validate_devshell_name(shell_name).is_err() {
-        return Ok(None);
-    }
-
     // 2. #2 Content-Addressed DevShell Cache (local + HTTP/P2P).
     let mut cas_opts = crate::devshell_realise::default_cas_options();
     cas_opts.verbose = is_verbose;
-    if let Some(cached) = crate::devshell_realise::lookup_devshell_cas(cwd, shell_name, system, &cas_opts)? {
-        if is_verbose {
-            eprintln!("mantle: devShell '{}' resolved from content-addressed CAS", cached.name);
-        }
-        return Ok(Some((cached, false)));
-    }
-    if shell_name != crate::devenv_bridge::DEVENV_DEVSHELL_NAME
-        && (cwd.join("devenv.nix").is_file() || cwd.join("devenv.yaml").is_file())
-        && let Some(cached) = crate::devshell_realise::lookup_devshell_cas(
-            cwd,
-            crate::devenv_bridge::DEVENV_DEVSHELL_NAME,
-            system,
-            &cas_opts,
-        )?
-    {
-        if is_verbose {
-            eprintln!("mantle: devenv devShell resolved from content-addressed CAS");
-        }
+    if let Some(cached) = lookup_devshell_cas_for_selector(cwd, shell_name, system, &cas_opts, is_verbose)? {
         return Ok(Some((cached, false)));
     }
 
@@ -2604,5 +2632,95 @@ mod tests {
         assert_eq!(lock.sidecar.env.get("SNIX_MIGRATION_MARKER").map(String::as_str), Some("exact"));
         assert!(!lock.sidecar.env.contains_key("MANTLE_MIGRATED_STATIC"));
         assert_eq!(lock.sidecar.hook.as_deref(), Some("export SNIX_HOOK=1"));
+    }
+
+    #[test]
+    fn resolve_project_devshell_lock_for_migration_checks_cas_before_snix_eval() {
+        let project = tempfile::tempdir().expect("create project tempdir");
+        let cas_dir = tempfile::tempdir().expect("create cas tempdir");
+        let sys = current_host_system();
+        let flake_nix = format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    devShells."{sys}".default = derivation {{
+      name = "nix-shell";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "exit 1" ];
+      SOURCE_TAG = "from-cold-snix-eval";
+    }};
+  }};
+}}
+"#
+        );
+        let lock_json = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        std::fs::write(project.path().join("flake.nix"), flake_nix).expect("write flake.nix");
+        std::fs::write(project.path().join("flake.lock"), lock_json).expect("write flake.lock");
+
+        let cas_opts = crate::devshell_realise::DevShellCasOptions {
+            local_cache_dir: cas_dir.path().to_path_buf(),
+            remote_cache_urls: Vec::new(),
+            remote_eval_host: None,
+            offline: true,
+            verbose: false,
+        };
+        let cached_lock = crate::flake_devshell_bridge::FlakeDevShellLock {
+            schema: crate::flake_devshell_bridge::FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: "default".to_string(),
+            system: sys.clone(),
+            drv_path: Some("/nix/store/11111111111111111111111111111111-nix-shell.drv".to_string()),
+            flake_lock_blake3: Some(crate::flake_devshell_bridge::hash_flake_lock_bytes(lock_json)),
+            store_paths: vec!["/nix/store/22222222222222222222222222222222-tool".to_string()],
+            sidecar: ShellSidecar {
+                version: 1,
+                env: BTreeMap::from([("SOURCE_TAG".to_string(), "from-devshell-cas".to_string())]),
+                path_entries: vec![PathBuf::from("/nix/store/22222222222222222222222222222222-tool/bin")],
+                hook: None,
+            },
+        };
+        crate::devshell_realise::store_devshell_cas(project.path(), "default", &sys, &cached_lock, &cas_opts)
+            .expect("seed devshell cas");
+
+        // When force == false, DevShell CAS is checked before cold snix-eval.
+        let hit = resolve_project_devshell_lock_for_migration_with_cas(project.path(), None, false, &cas_opts, false)
+            .expect("should hit cas before snix-eval");
+        assert_eq!(hit.sidecar.env.get("SOURCE_TAG").map(String::as_str), Some("from-devshell-cas"));
+
+        // When force == true, CAS is bypassed and cold snix-eval runs.
+        let forced = resolve_project_devshell_lock_for_migration_with_cas(project.path(), None, true, &cas_opts, false)
+            .expect("force should bypass cas and run snix-eval");
+        assert_eq!(forced.sidecar.env.get("SOURCE_TAG").map(String::as_str), Some("from-cold-snix-eval"));
+    }
+
+    #[test]
+    fn try_accelerate_bridged_devshell_normalizes_full_devshells_selector() {
+        let project = tempfile::tempdir().expect("create project tempdir");
+        let sys = current_host_system();
+        let flake_nix = format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    devShells."{sys}".default = derivation {{
+      name = "nix-shell";
+      system = "{sys}";
+      builder = "/bin/sh";
+      args = [ "-c" "exit 1" ];
+      SELECTOR_TEST = "full-devshells-path";
+    }};
+  }};
+}}
+"#
+        );
+        let lock_json = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        std::fs::write(project.path().join("flake.nix"), flake_nix).expect("write flake.nix");
+        std::fs::write(project.path().join("flake.lock"), lock_json).expect("write flake.lock");
+
+        let selector = format!(".#devShells.{sys}.default");
+        let (lock, should_populate_cas) =
+            try_accelerate_bridged_devshell_inner(project.path(), Some(&selector), &sys, false, true)
+                .expect("selector resolution should not error")
+                .expect("full .#devShells.<system>.default selector should reach snix-eval");
+        assert!(should_populate_cas);
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.sidecar.env.get("SELECTOR_TEST").map(String::as_str), Some("full-devshells-path"));
     }
 }

@@ -11,14 +11,17 @@
 //!    reused with zero network traffic.
 //! 3. **Pure-Rust archive fetch** — `github`, `gitlab`, `sourcehut`, `tarball` (and flat `file`)
 //!    inputs are streamed over HTTP(S) with `ureq` (bounded size and timeout), unpacked from
-//!    `.tar.gz` (stripping a single top-level directory, as Nix's tarball fetcher does), NAR-hashed
-//!    with `nix_compat::nar::writer` + `sha2`, verified fail-closed against `narHash`, and
+//!    `.tar.gz`/`.tar.zst`/`.tar.xz` (stripping a single top-level directory, as Nix's tarball
+//!    fetcher does), NAR-hashed with `nix-archive`, verified fail-closed against `narHash`, and
 //!    atomically renamed into the cache.
+//! 4. **Pure-git fetch** — `git` inputs (and `builtins.fetchGit` via
+//!    [`InputStore::fetch_git_tree`]) are fetched directly with `git` (never `nix`) into a staging
+//!    directory (shallow-first with full-fetch fallback and optional recursive submodules),
+//!    stripped of `.git` metadata, NAR-hashed, verified fail-closed against `narHash` when pinned,
+//!    and atomically published into the cache.
 //!
 //! `path` inputs resolve against the flake root (or their `parent` input),
 //! canonicalized and containment-checked, and are NAR-hashed in place.
-//! `git` inputs have no pure-Rust fetcher here; they are served from tiers 1–2
-//! only and otherwise fail with [`InputStoreError::Unsupported`].
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +33,7 @@ use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -37,10 +41,13 @@ use std::time::Duration;
 use nix_derivation::CAHash;
 use nix_derivation::NixHash as DrvNixHash;
 use nix_derivation::StorePath;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::flake_lock::FlakeLock;
 use crate::flake_lock::FlakeLockError;
 use crate::flake_lock::ForgeSpec;
+use crate::flake_lock::GitRef;
 use crate::flake_lock::GitRev;
 use crate::flake_lock::LockNode;
 use crate::flake_lock::LockedSource;
@@ -85,6 +92,8 @@ pub enum InputStoreError {
     },
     /// An HTTP request failed or returned a non-success status.
     Http { url: String, message: String },
+    /// A `git` subprocess fetch or checkout failed.
+    Git { url: String, message: String },
     /// Unpacking a fetched archive failed.
     Unpack { origin: String, message: String },
     /// The archive expanded past [`HttpLimits::max_unpacked_bytes`].
@@ -124,6 +133,7 @@ impl fmt::Display for InputStoreError {
         match self {
             Self::Io { context, path, source } => write!(f, "{context} {}: {source}", path.display()),
             Self::Http { url, message } => write!(f, "fetching {url}: {message}"),
+            Self::Git { url, message } => write!(f, "git fetching {url}: {message}"),
             Self::Unpack { origin, message } => write!(f, "unpacking {origin}: {message}"),
             Self::UnpackedTooLarge { origin, limit } => write!(f, "{origin} unpacks past {limit} bytes"),
             Self::UnsupportedArchive { origin, format } => {
@@ -210,10 +220,11 @@ impl Default for HttpLimits {
 /// Whether the store may reach the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkPolicy {
-    /// Only the cache, the local Nix store, `file://` archives, and `path`
-    /// inputs are consulted.
+    /// Only the cache, the local Nix store, local `file://` sources (when
+    /// `allow_absolute_path_inputs` is enabled), and `path` inputs are
+    /// consulted.
     Offline,
-    /// HTTP(S) archive fetches are allowed within these limits.
+    /// HTTP(S) archive and remote git fetches are allowed within these limits.
     Online(HttpLimits),
 }
 
@@ -316,22 +327,75 @@ impl MaterializedInput {
     }
 }
 
+/// Parameters for [`InputStore::fetch_git_tree`], shared by locked `git`
+/// flake inputs and `builtins.fetchGit`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitFetchRequest {
+    /// Repository URL (`https://`, `http://`, `ssh://`, `git://`, `file://`,
+    /// `git+https://`, `git+http://`, `git+ssh://`, `git+file://`) or an
+    /// absolute local path.
+    pub url: String,
+    /// Optional pinned commit revision (40- or 64-character hex OID).
+    pub rev: Option<GitRev>,
+    /// Optional branch, tag, or ref name (for example `refs/heads/main`).
+    pub git_ref: Option<GitRef>,
+    /// Optional expected NAR hash (verified fail-closed when set; also enables
+    /// O(1) cache and `/nix/store` hits without invoking `git`).
+    pub nar_hash: Option<NarHash>,
+    /// Store path name (defaults to [`SOURCE_NAME`], `"source"`).
+    pub name: Option<String>,
+    /// Whether to recursively initialize git submodules.
+    pub submodules: bool,
+    /// Whether to omit `rev_count` and prefer shallow fetches (`shallow = true`).
+    pub shallow: bool,
+    /// Whether to fetch all refs so commits outside the default branch are
+    /// reachable (`allRefs = true`).
+    pub all_refs: bool,
+}
+
+/// Result of [`InputStore::fetch_git_tree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializedGitTree {
+    /// Local directory holding the checked-out tree (without `.git`).
+    pub path: PathBuf,
+    /// Nix-compatible store path (`/nix/store/<hash>-<name>`).
+    pub out_path: StorePath,
+    /// SHA-256 NAR hash of `path` (verified against `req.nar_hash` when set).
+    pub nar_hash: NarHash,
+    /// Resolved commit revision (`None` only when unavailable on a cache hit).
+    pub rev: Option<GitRev>,
+    /// Number of commits reachable from `rev` (`None` when `shallow` or unavailable).
+    pub rev_count: Option<u64>,
+    /// Commit timestamp (Unix seconds, `%ct`).
+    pub last_modified: Option<u64>,
+    /// Whether submodules were included.
+    pub submodules: bool,
+    /// Which tier satisfied the request.
+    pub origin: MaterializeOrigin,
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers: store paths, URLs, NAR hashing
 // ---------------------------------------------------------------------------
 
 /// Nix-compatible store path of a recursive (NAR) SHA-256 fixed-output source
-/// with no references. Uses `nix-derivation` (real SHA-256), not the vendored
-/// nix-compat store-path helpers, which are BLAKE3-patched and would not match
-/// Nix or cache.nixos.org.
-pub fn source_store_path(nar_hash: &NarHash) -> Result<StorePath, InputStoreError> {
+/// named `name` with no references. Uses `nix-derivation` (real SHA-256), not
+/// the vendored nix-compat store-path helpers, which are BLAKE3-patched and
+/// would not match Nix or cache.nixos.org.
+pub fn source_store_path_named(name: &str, nar_hash: &NarHash) -> Result<StorePath, InputStoreError> {
     let content_address = CAHash::Nar(DrvNixHash::Sha256(*nar_hash.digest()));
-    nix_derivation::store_path::build_ca_path(SOURCE_NAME, &content_address, std::iter::empty(), false).map_err(
-        |error| InputStoreError::StorePath {
+    nix_derivation::store_path::build_ca_path(name, &content_address, std::iter::empty(), false).map_err(|error| {
+        InputStoreError::StorePath {
             nar_hash: *nar_hash,
             message: error.to_string(),
-        },
-    )
+        }
+    })
+}
+
+/// Nix-compatible store path of a recursive (NAR) SHA-256 fixed-output source
+/// named [`SOURCE_NAME`] (`"source"`) with no references.
+pub fn source_store_path(nar_hash: &NarHash) -> Result<StorePath, InputStoreError> {
+    source_store_path_named(SOURCE_NAME, nar_hash)
 }
 
 /// HTTP(S) archive URL for a forge input, matching Nix's `fetchTree`.
@@ -661,11 +725,18 @@ impl InputStore {
             }
             SourceSpec::Tarball(archive) => self.fetch_archive(kind, archive.url.as_str(), &nar_hash)?,
             SourceSpec::File(archive) => self.fetch_file(kind, &archive.url, &nar_hash)?,
-            SourceSpec::Git(_) => {
-                return Err(InputStoreError::Unsupported {
-                    kind,
-                    reason: "no pure-Rust git fetcher; not present in the cache or local Nix store",
-                });
+            SourceSpec::Git(git) => {
+                let req = GitFetchRequest {
+                    url: git.url.as_str().to_owned(),
+                    rev: Some(git.rev.clone()),
+                    git_ref: git.git_ref.clone(),
+                    nar_hash: Some(nar_hash),
+                    name: None,
+                    submodules: git.submodules,
+                    shallow: true,
+                    all_refs: true,
+                };
+                self.fetch_git_tree(&req)?.path
             }
             SourceSpec::Other(_) | SourceSpec::Path(_) | SourceSpec::Indirect(_) => {
                 return Err(InputStoreError::Unsupported {
@@ -768,10 +839,14 @@ impl InputStore {
 
     /// Tier 2: the Nix-compatible store path already present locally.
     fn local_store_hit(&self, nar_hash: &NarHash) -> Result<Option<PathBuf>, InputStoreError> {
+        self.local_store_hit_named(SOURCE_NAME, nar_hash)
+    }
+
+    fn local_store_hit_named(&self, name: &str, nar_hash: &NarHash) -> Result<Option<PathBuf>, InputStoreError> {
         let Some(store_dir) = self.config.local_store_dir.as_ref() else {
             return Ok(None);
         };
-        let candidate = store_dir.join(source_store_path(nar_hash)?.to_basename());
+        let candidate = store_dir.join(source_store_path_named(name, nar_hash)?.to_basename());
         if fs::symlink_metadata(&candidate).is_err() {
             return Ok(None);
         }
@@ -781,23 +856,251 @@ impl InputStore {
         Ok(Some(candidate))
     }
 
+    fn limits(&self) -> HttpLimits {
+        self.agent.as_ref().map(|(_, limits)| *limits).unwrap_or_default()
+    }
+
     fn new_staging(&self, nar_hash: &NarHash) -> Result<StagingDir, InputStoreError> {
+        self.new_staging_labeled(&nar_hash.to_dir_name())
+    }
+
+    fn new_staging_labeled(&self, label: &str) -> Result<StagingDir, InputStoreError> {
         let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".staging-{}-{}-{sequence}", nar_hash.to_dir_name(), std::process::id());
+        let name = format!(".staging-{label}-{}-{sequence}", std::process::id());
         let path = self.config.cache_root.join(name);
         fs::create_dir(&path).map_err(io_error("creating staging directory", &path))?;
         Ok(StagingDir { path })
     }
 
+    /// Fetches a git repository via `git` (never `nix`), strips `.git`
+    /// metadata, verifies `req.nar_hash` fail-closed when pinned, publishes
+    /// the verified tree atomically into the content-addressed cache, and
+    /// returns the tree along with resolved commit metadata.
+    ///
+    /// Checks the verified cache (including the rev index when `req.rev` is
+    /// pinned) and local Nix store before spawning `git` or requiring network
+    /// access, so cached hits work offline.
+    pub fn fetch_git_tree(&self, req: &GitFetchRequest) -> Result<MaterializedGitTree, InputStoreError> {
+        let endpoint = self.parse_git_endpoint(&req.url)?;
+        if let Some(git_ref) = &req.git_ref
+            && git_ref.as_str().starts_with('-')
+        {
+            return Err(InputStoreError::Git {
+                url: req.url.clone(),
+                message: format!("invalid git ref {:?}", git_ref.as_str()),
+            });
+        }
+        let store_name = req.name.as_deref().unwrap_or(SOURCE_NAME);
+
+        if let Some(hit) = self.lookup_cached_git_tree(req, store_name)? {
+            return Ok(hit);
+        }
+
+        if matches!(endpoint, GitEndpoint::Remote { .. }) && matches!(self.config.network, NetworkPolicy::Offline) {
+            return Err(InputStoreError::NetworkDisabled {
+                kind: SourceKind::Git,
+                url: req.url.clone(),
+            });
+        }
+        if let GitEndpoint::Local { path, .. } = &endpoint
+            && !path.exists()
+        {
+            return Err(InputStoreError::Git {
+                url: req.url.clone(),
+                message: format!("local repository {} does not exist", path.display()),
+            });
+        }
+
+        self.fetch_git_into_cache(req, &endpoint, store_name)
+    }
+
+    fn lookup_cached_git_tree(
+        &self,
+        req: &GitFetchRequest,
+        store_name: &str,
+    ) -> Result<Option<MaterializedGitTree>, InputStoreError> {
+        if let Some(expected) = req.nar_hash {
+            let indexed = req.rev.as_ref().and_then(|rev| self.read_git_index(rev, req));
+            if let Some(path) = self.cached(&expected)? {
+                let (rev_count, last_modified) =
+                    indexed.filter(|entry| entry.nar_hash == expected.to_sri()).map_or((None, None), |entry| {
+                        (if req.shallow { None } else { entry.rev_count }, entry.last_modified)
+                    });
+                return Ok(Some(MaterializedGitTree {
+                    path,
+                    out_path: source_store_path_named(store_name, &expected)?,
+                    nar_hash: expected,
+                    rev: req.rev.clone(),
+                    rev_count,
+                    last_modified,
+                    submodules: req.submodules,
+                    origin: MaterializeOrigin::Cache,
+                }));
+            }
+            if let Some(path) = self.local_store_hit_named(store_name, &expected)? {
+                return Ok(Some(MaterializedGitTree {
+                    path,
+                    out_path: source_store_path_named(store_name, &expected)?,
+                    nar_hash: expected,
+                    rev: req.rev.clone(),
+                    rev_count: None,
+                    last_modified: None,
+                    submodules: req.submodules,
+                    origin: MaterializeOrigin::LocalStore,
+                }));
+            }
+            return Ok(None);
+        }
+        if let Some(rev) = &req.rev
+            && let Some(entry) = self.read_git_index(rev, req)
+            && (req.shallow || entry.rev_count.is_some())
+            && let Ok(nar_hash) = NarHash::parse(&entry.nar_hash)
+            && let Some(path) = self.cached(&nar_hash)?
+        {
+            return Ok(Some(MaterializedGitTree {
+                path,
+                out_path: source_store_path_named(store_name, &nar_hash)?,
+                nar_hash,
+                rev: Some(rev.clone()),
+                rev_count: if req.shallow { None } else { entry.rev_count },
+                last_modified: entry.last_modified,
+                submodules: req.submodules,
+                origin: MaterializeOrigin::Cache,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn fetch_git_into_cache(
+        &self,
+        req: &GitFetchRequest,
+        endpoint: &GitEndpoint,
+        store_name: &str,
+    ) -> Result<MaterializedGitTree, InputStoreError> {
+        let staging = self.new_staging_labeled("git")?;
+        let checkout = staging.path.join("checkout");
+        fs::create_dir(&checkout).map_err(io_error("creating git staging directory", &checkout))?;
+
+        let fetch_url = endpoint.fetch_url();
+        run_git_cmd(&checkout, &["init", "-q"], &req.url)?;
+        run_git_cmd(&checkout, &["remote", "add", "origin", fetch_url], &req.url)?;
+        fetch_and_checkout_git(&checkout, fetch_url, req)?;
+
+        let (resolved_rev, rev_count, last_modified) = read_checked_out_git_meta(&checkout, req)?;
+        if req.submodules {
+            fetch_git_submodules(&checkout, endpoint, &req.url)?;
+        }
+        remove_git_metadata(&checkout, req)?;
+
+        let (nar_size, digest) = nix_archive::nar::hash_path(&checkout).map_err(|error| InputStoreError::Nar {
+            path: checkout.clone(),
+            message: error.to_string(),
+        })?;
+        let max_unpacked = self.limits().max_unpacked_bytes;
+        if nar_size > max_unpacked {
+            return Err(InputStoreError::UnpackedTooLarge {
+                origin: req.url.clone(),
+                limit: max_unpacked,
+            });
+        }
+        let actual = NarHash::from_digest(digest);
+        if let Some(expected) = req.nar_hash
+            && actual != expected
+        {
+            return Err(InputStoreError::NarHashMismatch { expected, actual });
+        }
+
+        let published = self.publish(&checkout, &actual)?;
+        let _ = self.write_git_index(&resolved_rev, req, &GitIndexEntry {
+            nar_hash: actual.to_sri(),
+            rev: resolved_rev.as_str().to_owned(),
+            rev_count,
+            last_modified,
+        });
+
+        Ok(MaterializedGitTree {
+            path: published,
+            out_path: source_store_path_named(store_name, &actual)?,
+            nar_hash: actual,
+            rev: Some(resolved_rev),
+            rev_count,
+            last_modified,
+            submodules: req.submodules,
+            origin: MaterializeOrigin::Fetched,
+        })
+    }
+
+    fn parse_git_endpoint(&self, raw: &str) -> Result<GitEndpoint, InputStoreError> {
+        if raw.is_empty() || raw.starts_with('-') || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err(InputStoreError::UnsupportedUrl { url: raw.to_owned() });
+        }
+        if raw.starts_with('/') {
+            if !self.config.allow_absolute_path_inputs {
+                return Err(InputStoreError::AbsolutePathRejected { path: raw.to_owned() });
+            }
+            return Ok(GitEndpoint::Local {
+                path: PathBuf::from(raw),
+                url: format!("file://{raw}"),
+            });
+        }
+        let stripped = strip_prefix_ignore_ascii_case(raw, "git+").unwrap_or(raw);
+        if let Some(local) = strip_prefix_ignore_ascii_case(stripped, "file://") {
+            let path = Path::new(local);
+            if !path.is_absolute() {
+                return Err(InputStoreError::UnsupportedUrl { url: raw.to_owned() });
+            }
+            if !self.config.allow_absolute_path_inputs {
+                return Err(InputStoreError::AbsolutePathRejected { path: local.to_owned() });
+            }
+            return Ok(GitEndpoint::Local {
+                path: path.to_path_buf(),
+                url: format!("file://{local}"),
+            });
+        }
+        let is_remote = ["https://", "http://", "ssh://", "git://"]
+            .iter()
+            .any(|prefix| strip_prefix_ignore_ascii_case(stripped, prefix).is_some());
+        if is_remote {
+            return Ok(GitEndpoint::Remote {
+                url: stripped.to_owned(),
+            });
+        }
+        Err(InputStoreError::UnsupportedUrl { url: raw.to_owned() })
+    }
+
+    fn git_index_path(&self, rev: &GitRev, req: &GitFetchRequest) -> PathBuf {
+        let sub_tag = if req.submodules { "sub1" } else { "sub0" };
+        self.config.cache_root.join("git-index").join(format!("{}-{sub_tag}.json", rev.as_str()))
+    }
+
+    fn read_git_index(&self, rev: &GitRev, req: &GitFetchRequest) -> Option<GitIndexEntry> {
+        let text = fs::read_to_string(self.git_index_path(rev, req)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn write_git_index(&self, rev: &GitRev, req: &GitFetchRequest, entry: &GitIndexEntry) -> io::Result<()> {
+        let dest = self.git_index_path(rev, req);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dest.with_extension(format!("tmp-{}-{sequence}", std::process::id()));
+        let json = serde_json::to_string(entry).map_err(io::Error::other)?;
+        fs::write(&temp, json)?;
+        fs::rename(&temp, &dest)
+    }
+
     fn open_url(&self, kind: SourceKind, url: &str) -> Result<(Box<dyn Read>, u64), InputStoreError> {
-        if let Some(local) = url.strip_prefix("file://") {
+        if let Some(local) = strip_prefix_ignore_ascii_case(url, "file://") {
             let path = Path::new(local);
             if !path.is_absolute() {
                 return Err(InputStoreError::UnsupportedUrl { url: url.to_owned() });
             }
+            if !self.config.allow_absolute_path_inputs {
+                return Err(InputStoreError::AbsolutePathRejected { path: local.to_owned() });
+            }
             let file = fs::File::open(path).map_err(io_error("opening archive", path))?;
-            let limits = self.agent.as_ref().map(|(_, limits)| *limits).unwrap_or_default();
-            return Ok((Box::new(file), limits.max_unpacked_bytes));
+            return Ok((Box::new(file), self.limits().max_unpacked_bytes));
         }
         let lower = url.to_ascii_lowercase();
         if !lower.starts_with("https://") && !lower.starts_with("http://") {
@@ -843,16 +1146,35 @@ impl InputStore {
     }
 
     fn fetch_file(&self, kind: SourceKind, url: &SourceUrl, nar_hash: &NarHash) -> Result<PathBuf, InputStoreError> {
-        let (reader, _) = self.open_url(kind, url.as_str())?;
-        self.ingest_file(reader, url.as_str(), nar_hash)
+        let (reader, max_bytes) = self.open_url(kind, url.as_str())?;
+        self.ingest_file(reader, url.as_str(), nar_hash, max_bytes)
     }
 
-    /// Stores, verifies, and publishes a flat `file` input (fail-closed).
-    fn ingest_file(&self, mut reader: impl Read, origin: &str, nar_hash: &NarHash) -> Result<PathBuf, InputStoreError> {
+    /// Stores, verifies, and publishes a flat `file` input (fail-closed,
+    /// bounded to `max_bytes`).
+    fn ingest_file(
+        &self,
+        reader: impl Read,
+        origin: &str,
+        nar_hash: &NarHash,
+        max_bytes: u64,
+    ) -> Result<PathBuf, InputStoreError> {
         let staging = self.new_staging(nar_hash)?;
         let target = staging.path.join(SOURCE_NAME);
         let mut file = fs::File::create(&target).map_err(io_error("creating", &target))?;
-        io::copy(&mut reader, &mut file).map_err(|error| InputStoreError::Http {
+        let mut bounded = BoundedReader {
+            inner: reader,
+            remaining: max_bytes,
+            exceeded: false,
+        };
+        let copy_outcome = io::copy(&mut bounded, &mut file);
+        if bounded.exceeded {
+            return Err(InputStoreError::UnpackedTooLarge {
+                origin: origin.to_owned(),
+                limit: max_bytes,
+            });
+        }
+        copy_outcome.map_err(|error| InputStoreError::Http {
             url: origin.to_owned(),
             message: error.to_string(),
         })?;
@@ -898,6 +1220,226 @@ impl InputStore {
         fs::write(&temp, format!("{}\n", nar_hash.to_sri())).map_err(io_error("writing marker", &temp))?;
         fs::rename(&temp, &marker).map_err(io_error("publishing marker", &marker))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-git fetch helpers (never invoke `nix`)
+// ---------------------------------------------------------------------------
+
+enum GitEndpoint {
+    Local { path: PathBuf, url: String },
+    Remote { url: String },
+}
+
+impl GitEndpoint {
+    fn fetch_url(&self) -> &str {
+        match self {
+            Self::Local { url, .. } | Self::Remote { url } => url.as_str(),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GitIndexEntry {
+    nar_hash: String,
+    rev: String,
+    rev_count: Option<u64>,
+    last_modified: Option<u64>,
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
+}
+
+fn run_git_cmd(repo: &Path, args: &[&str], display_url: &str) -> Result<Vec<u8>, InputStoreError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.symlinks=true",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=60",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|error| InputStoreError::Git {
+            url: display_url.to_owned(),
+            message: error.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let message = if stderr.is_empty() { stdout } else { stderr };
+        return Err(InputStoreError::Git {
+            url: display_url.to_owned(),
+            message,
+        });
+    }
+    Ok(output.stdout)
+}
+
+fn git_stdout_trimmed(repo: &Path, args: &[&str], display_url: &str) -> Result<String, InputStoreError> {
+    let stdout = run_git_cmd(repo, args, display_url)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+}
+
+fn git_has_commit(repo: &Path, rev: &str, display_url: &str) -> bool {
+    let spec = format!("{rev}^{{commit}}");
+    run_git_cmd(repo, &["rev-parse", "--verify", "-q", &spec], display_url).is_ok()
+}
+
+fn git_fetch_full(repo: &Path, fetch_url: &str, refspecs: &[&str], display_url: &str) -> Result<(), InputStoreError> {
+    let mut args = vec!["fetch", "--no-tags"];
+    if repo.join(".git").join("shallow").exists() {
+        args.push("--unshallow");
+    }
+    args.push(fetch_url);
+    args.extend_from_slice(refspecs);
+    run_git_cmd(repo, &args, display_url)?;
+    Ok(())
+}
+
+fn fetch_and_checkout_git(checkout: &Path, fetch_url: &str, req: &GitFetchRequest) -> Result<(), InputStoreError> {
+    if let Some(rev) = &req.rev {
+        let rev_str = rev.as_str();
+        let prefer_shallow = req.shallow || req.nar_hash.is_some();
+        if prefer_shallow {
+            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", fetch_url, rev_str], &req.url);
+        } else {
+            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", fetch_url, rev_str], &req.url);
+        }
+        if !git_has_commit(checkout, rev_str, &req.url)
+            && let Some(git_ref) = &req.git_ref
+        {
+            if prefer_shallow {
+                let _ = run_git_cmd(
+                    checkout,
+                    &["fetch", "--no-tags", "--depth", "1", fetch_url, git_ref.as_str()],
+                    &req.url,
+                );
+            }
+            if !git_has_commit(checkout, rev_str, &req.url) {
+                let _ = git_fetch_full(checkout, fetch_url, &[git_ref.as_str()], &req.url);
+            }
+        }
+        if !git_has_commit(checkout, rev_str, &req.url) {
+            let _ = git_fetch_full(checkout, fetch_url, &[], &req.url);
+        }
+        if !git_has_commit(checkout, rev_str, &req.url) {
+            git_fetch_full(
+                checkout,
+                fetch_url,
+                &["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
+                &req.url,
+            )?;
+        }
+        if !git_has_commit(checkout, rev_str, &req.url) && req.all_refs {
+            let _ = git_fetch_full(checkout, fetch_url, &["+refs/*:refs/remotes/all/*"], &req.url);
+        }
+        if !git_has_commit(checkout, rev_str, &req.url) {
+            return Err(InputStoreError::Git {
+                url: req.url.clone(),
+                message: format!("commit {rev_str} not found in repository"),
+            });
+        }
+        run_git_cmd(checkout, &["checkout", "-q", "--detach", rev_str], &req.url)?;
+        return Ok(());
+    }
+
+    let target_ref = req.git_ref.as_ref().map_or("HEAD", GitRef::as_str);
+    if req.shallow {
+        if run_git_cmd(checkout, &["fetch", "--no-tags", "--depth", "1", fetch_url, target_ref], &req.url).is_err() {
+            git_fetch_full(checkout, fetch_url, &[target_ref], &req.url)?;
+        }
+    } else {
+        git_fetch_full(checkout, fetch_url, &[target_ref], &req.url)?;
+    }
+    run_git_cmd(checkout, &["checkout", "-q", "--detach", "FETCH_HEAD"], &req.url)?;
+    Ok(())
+}
+
+fn read_checked_out_git_meta(
+    checkout: &Path,
+    req: &GitFetchRequest,
+) -> Result<(GitRev, Option<u64>, Option<u64>), InputStoreError> {
+    let resolved_rev = git_stdout_trimmed(checkout, &["rev-parse", "HEAD"], &req.url)?;
+    let resolved_rev = GitRev::new(resolved_rev.to_ascii_lowercase()).map_err(|error| InputStoreError::Git {
+        url: req.url.clone(),
+        message: format!("invalid HEAD revision: {error}"),
+    })?;
+    if let Some(expected_rev) = &req.rev
+        && resolved_rev != *expected_rev
+    {
+        return Err(InputStoreError::Git {
+            url: req.url.clone(),
+            message: format!("checked out revision {resolved_rev}, expected {expected_rev}"),
+        });
+    }
+    let last_modified = git_stdout_trimmed(checkout, &["log", "-1", "--format=%ct", "HEAD"], &req.url)
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok());
+    let is_shallow = checkout.join(".git").join("shallow").exists();
+    let rev_count = if req.shallow || is_shallow {
+        None
+    } else {
+        git_stdout_trimmed(checkout, &["rev-list", "--count", "HEAD"], &req.url)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+    };
+    Ok((resolved_rev, rev_count, last_modified))
+}
+
+fn fetch_git_submodules(checkout: &Path, endpoint: &GitEndpoint, display_url: &str) -> Result<(), InputStoreError> {
+    let mut shallow_args = Vec::new();
+    let mut full_args = Vec::new();
+    if endpoint.is_local() {
+        shallow_args.extend(["-c", "protocol.file.allow=always"]);
+        full_args.extend(["-c", "protocol.file.allow=always"]);
+    }
+    shallow_args.extend(["submodule", "update", "--init", "--recursive", "--depth", "1"]);
+    full_args.extend(["submodule", "update", "--init", "--recursive"]);
+    if run_git_cmd(checkout, &shallow_args, display_url).is_err() {
+        run_git_cmd(checkout, &full_args, display_url)?;
+    }
+    Ok(())
+}
+
+fn remove_git_metadata(checkout: &Path, req: &GitFetchRequest) -> Result<(), InputStoreError> {
+    let top_git = checkout.join(".git");
+    if fs::symlink_metadata(&top_git).is_ok() {
+        remove_entry(&top_git)?;
+    }
+    if !req.submodules {
+        return Ok(());
+    }
+    let mut pending = vec![checkout.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(io_error("scanning git tree", &dir))? {
+            let entry = entry.map_err(io_error("scanning git tree", &dir))?;
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                remove_entry(&path)?;
+            } else if entry.file_type().map_err(io_error("inspecting git tree", &path))?.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1276,5 +1818,234 @@ mod tests {
             )
         );
         assert_eq!(forge_archive_url(SourceKind::Tarball, &forge), None);
+    }
+
+    fn run_test_git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .expect("spawn git");
+        assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Creates a bare git repository with two commits and returns
+    /// `(bare_path, first_rev, second_rev, second_tree_nar_hash)`.
+    fn create_test_bare_git_repo(dir: &TestDir) -> (PathBuf, GitRev, GitRev, NarHash) {
+        let work = dir.path.join("git-work");
+        let bare = dir.path.join("remote.git");
+        fs::create_dir_all(&work).expect("work dir");
+        fs::create_dir_all(&bare).expect("bare dir");
+        run_test_git(&bare, &["init", "--bare", "-q"]);
+        run_test_git(&work, &["init", "-q"]);
+
+        fs::write(work.join("hello.txt"), b"v1\n").expect("write v1");
+        run_test_git(&work, &["add", "hello.txt"]);
+        run_test_git(&work, &["commit", "-q", "-m", "first"]);
+        let first_rev = GitRev::new(run_test_git(&work, &["rev-parse", "HEAD"])).expect("first rev");
+
+        fs::write(work.join("hello.txt"), b"v2\n").expect("write v2");
+        fs::create_dir_all(work.join("sub")).expect("sub dir");
+        fs::write(work.join("sub/data.txt"), b"payload\n").expect("write sub");
+        run_test_git(&work, &["add", "."]);
+        run_test_git(&work, &["commit", "-q", "-m", "second"]);
+        let second_rev = GitRev::new(run_test_git(&work, &["rev-parse", "HEAD"])).expect("second rev");
+
+        run_test_git(&work, &["remote", "add", "origin", bare.to_str().expect("utf-8 bare")]);
+        run_test_git(&work, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+        // Compute the expected NAR hash of the clean working tree without `.git`.
+        let expected_tree = dir.path.join("expected-tree");
+        fs::create_dir_all(expected_tree.join("sub")).expect("expected dir");
+        fs::write(expected_tree.join("hello.txt"), b"v2\n").expect("write expected v2");
+        fs::write(expected_tree.join("sub/data.txt"), b"payload\n").expect("write expected sub");
+        let nar_hash = nar_hash_path(&expected_tree).expect("expected nar hash");
+
+        (bare, first_rev, second_rev, nar_hash)
+    }
+
+    #[test]
+    fn ingest_file_enforces_max_unpacked_bytes_and_file_url_policy() {
+        let dir = TestDir::new("file-limits");
+        let flake_root = dir.path.join("flake");
+        fs::create_dir_all(&flake_root).expect("flake root");
+
+        let payload = dir.path.join("flat.bin");
+        let bytes = vec![b'x'; 256];
+        fs::write(&payload, &bytes).expect("write payload");
+        let expected = nar_hash_path(&payload).expect("hash flat file");
+        let file_url = format!("file://{}", payload.display());
+        let flat_source = LockedSource {
+            spec: SourceSpec::File(ArchiveSpec {
+                url: SourceUrl::new(file_url.clone()).expect("url"),
+                rev: None,
+            }),
+            nar_hash: Some(expected),
+            last_modified: None,
+            dir: None,
+        };
+
+        // Bounded flat-file ingest rejects files larger than max_unpacked_bytes.
+        let mut tight_config = InputStoreConfig::new(dir.path.join("cache-tight"), &flake_root);
+        tight_config.local_store_dir = None;
+        tight_config.network = NetworkPolicy::Online(HttpLimits {
+            max_unpacked_bytes: 64,
+            ..HttpLimits::default()
+        });
+        let tight_store = InputStore::new(tight_config).expect("tight store");
+        let err = tight_store
+            .materialize(&flat_source, FlakeMode::PlainSource)
+            .expect_err("oversized flat file must fail");
+        assert!(matches!(err, InputStoreError::UnpackedTooLarge { limit: 64, .. }), "{err}");
+        assert_eq!(fs::read_dir(&tight_store.config().cache_root).expect("list").count(), 0);
+
+        // Policy `allow_absolute_path_inputs = false` rejects file:// URLs consistently.
+        let mut restricted_config = InputStoreConfig::new(dir.path.join("cache-restricted"), &flake_root);
+        restricted_config.local_store_dir = None;
+        restricted_config.network = NetworkPolicy::Offline;
+        restricted_config.allow_absolute_path_inputs = false;
+        let restricted_store = InputStore::new(restricted_config).expect("restricted store");
+        let err = restricted_store
+            .materialize(&flat_source, FlakeMode::PlainSource)
+            .expect_err("file:// rejected when absolute paths disallowed");
+        assert!(matches!(err, InputStoreError::AbsolutePathRejected { .. }), "{err}");
+        let git_err = restricted_store
+            .fetch_git_tree(&GitFetchRequest {
+                url: file_url.clone(),
+                ..GitFetchRequest::default()
+            })
+            .expect_err("git file:// rejected when absolute paths disallowed");
+        assert!(matches!(git_err, InputStoreError::AbsolutePathRejected { .. }), "{git_err}");
+
+        // Within limits and allowed policy, flat file verifies and caches cleanly.
+        let ok_store = offline_store(&dir);
+        let materialized = ok_store.materialize(&flat_source, FlakeMode::PlainSource).expect("flat ok");
+        assert_eq!(materialized.origin, MaterializeOrigin::Fetched);
+        assert_eq!(fs::read(&materialized.path).expect("read cached"), bytes);
+    }
+
+    #[test]
+    fn git_fetch_materializes_caches_verifies_hash_and_respects_offline() {
+        let dir = TestDir::new("git-fetch");
+        let (bare, first_rev, second_rev, expected_hash) = create_test_bare_git_repo(&dir);
+        let file_url = format!("file://{}", bare.display());
+        let store = offline_store(&dir);
+
+        // 1. Materialize a locked SourceSpec::Git input and verify exact narHash + stripped .git.
+        let locked_git = LockedSource {
+            spec: SourceSpec::Git(crate::flake_lock::GitSpec {
+                url: SourceUrl::new(file_url.clone()).expect("url"),
+                rev: second_rev.clone(),
+                git_ref: Some(GitRef::new("refs/heads/main").expect("ref")),
+                rev_count: Some(2),
+                submodules: false,
+                shallow: false,
+            }),
+            nar_hash: Some(expected_hash),
+            last_modified: Some(1_700_000_000),
+            dir: None,
+        };
+        let fetched = store.materialize(&locked_git, FlakeMode::PlainSource).expect("materialize git");
+        assert_eq!(fetched.origin, MaterializeOrigin::Fetched);
+        assert_eq!(fetched.nar_hash, expected_hash);
+        assert_eq!(fetched.out_path, source_store_path(&expected_hash).expect("store path"));
+        assert!(!fetched.path.join(".git").exists(), ".git must be stripped before hashing");
+        assert_eq!(fs::read_to_string(fetched.path.join("hello.txt")).expect("hello"), "v2\n");
+
+        // 2. Direct fetch_git_tree on the earlier commit (non-tip, fallback path) with full history.
+        let earlier = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: bare.to_string_lossy().into_owned(),
+                rev: Some(first_rev.clone()),
+                git_ref: Some(GitRef::new("refs/heads/main").expect("ref")),
+                name: Some("custom-git".to_owned()),
+                shallow: false,
+                ..GitFetchRequest::default()
+            })
+            .expect("fetch first rev");
+        assert_eq!(earlier.origin, MaterializeOrigin::Fetched);
+        assert_eq!(earlier.rev, Some(first_rev.clone()));
+        assert_eq!(earlier.rev_count, Some(1));
+        assert_eq!(earlier.last_modified, Some(1_700_000_000));
+        assert_eq!(earlier.out_path.name(), "custom-git");
+        assert_eq!(fs::read_to_string(earlier.path.join("hello.txt")).expect("v1"), "v1\n");
+
+        // 3. narHash mismatch fails closed without publishing into cache.
+        let wrong_hash = NarHash::from_digest([9u8; 32]);
+        let mismatch = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: file_url.clone(),
+                rev: Some(second_rev.clone()),
+                nar_hash: Some(wrong_hash),
+                shallow: true,
+                ..GitFetchRequest::default()
+            })
+            .expect_err("wrong narHash must fail");
+        assert!(matches!(mismatch, InputStoreError::NarHashMismatch { expected, .. } if expected == wrong_hash));
+        assert!(fs::symlink_metadata(store.cache_path(&wrong_hash)).is_err());
+
+        // 4. Delete bare repo: both pinned narHash and rev-indexed cache hits work without git!
+        fs::remove_dir_all(&bare).expect("delete bare repo");
+        let cached = store.materialize(&locked_git, FlakeMode::PlainSource).expect("cache hit");
+        assert_eq!(cached.origin, MaterializeOrigin::Cache);
+        assert_eq!(cached.path, fetched.path);
+
+        let rev_cached = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: "https://example.invalid/offline-hit.git".to_owned(),
+                rev: Some(first_rev),
+                shallow: false,
+                ..GitFetchRequest::default()
+            })
+            .expect("rev-indexed cache hit works offline");
+        assert_eq!(rev_cached.origin, MaterializeOrigin::Cache);
+        assert_eq!(rev_cached.rev_count, Some(1));
+
+        // 5. Offline rejection on uncached remote git URL.
+        let offline_miss = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: "https://example.invalid/uncached.git".to_owned(),
+                rev: Some(GitRev::new("1111111111111111111111111111111111111111").expect("rev")),
+                ..GitFetchRequest::default()
+            })
+            .expect_err("remote git must fail offline on cache miss");
+        assert!(
+            matches!(offline_miss, InputStoreError::NetworkDisabled {
+                kind: SourceKind::Git,
+                ..
+            }),
+            "{offline_miss}"
+        );
+
+        // 6. Non-http/https/ssh/git/file schemes and option-injection URLs fail closed.
+        for bad_url in [
+            "ftp://example.invalid/repo.git",
+            "ext::sh -c id",
+            "--upload-pack=evil",
+            "file://relative/repo.git",
+            "relative/path/repo",
+        ] {
+            let rejected = store
+                .fetch_git_tree(&GitFetchRequest {
+                    url: bad_url.to_owned(),
+                    ..GitFetchRequest::default()
+                })
+                .expect_err("unsupported scheme must fail closed");
+            assert!(matches!(rejected, InputStoreError::UnsupportedUrl { .. }), "{bad_url}: {rejected}");
+        }
     }
 }

@@ -1,12 +1,14 @@
-//! Pure-Rust flake evaluation for Mantle, built on the vendored `snix-eval`.
+//! Pure-Rust flake and `shell.nix` evaluation for Mantle, built on the
+//! vendored `snix-eval`.
 //!
-//! [`eval_flake_devshell_drvs`] evaluates
-//! `devShells.<system>.<name>.drvPath` of a local flake without invoking any
-//! Nix binary and returns the root `.drv` path, the ATerm bytes of every
-//! derivation in its closure, and the glue-created store objects the bridge
-//! must materialize before realising it. Store paths and derivation hashes
-//! are computed with `nix-derivation` / `nix-archive` (real SHA-256), so they
-//! match `nix eval` and cache.nixos.org byte for byte.
+//! [`eval_flake_devshell_drvs`] evaluates a local flake's devShell (using
+//! `nix develop`'s fallback order) and [`eval_shell_nix_drvs`] evaluates a
+//! local `shell.nix` without invoking any Nix binary, returning the root `.drv`
+//! path, the ATerm bytes of every derivation in its closure, and the
+//! glue-created store objects the bridge must materialize before realising it.
+//! Store paths and derivation hashes are computed with `nix-derivation` /
+//! `nix-archive` (real SHA-256), so they match `nix eval` and cache.nixos.org
+//! byte for byte.
 
 #![forbid(unsafe_code)]
 
@@ -29,3 +31,4 @@ pub use flake_eval::EvaluatedFlakeDevShell;
 pub use flake_eval::NixEvalError;
 pub use flake_eval::eval_flake_attr;
 pub use flake_eval::eval_flake_devshell_drvs;
+pub use flake_eval::eval_shell_nix_drvs;

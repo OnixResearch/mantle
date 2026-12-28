@@ -527,15 +527,23 @@ fn resolve_devshell_lock_with_plan(
         &plan.name,
         system,
         flake_lock_bytes,
-        None,
+        DrvDumpCaptureOptions::default(),
     )
+}
+
+/// Optional realisation and user-store overlay configuration for
+/// [`devshell_lock_from_drv_dump_with_capture`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DrvDumpCaptureOptions<'a> {
+    pub realise: Option<&'a RealiseOptions>,
+    pub user_store: Option<&'a Path>,
 }
 
 /// Build a [`FlakeDevShellLock`] from a directory of dumped `.drv` ATerms (root `root_drv` plus
 /// its direct input derivations, falling back to `/nix/store/<basename>`), then capture the
 /// `stdenv/setup` environment when its inputs exist locally.
 ///
-/// Pipeline: parse → ATerm lock → optional online realisation (`realise = Some`) → offline
+/// Pipeline: parse → ATerm lock → optional online realisation (`options.realise = Some`) → offline
 /// `stdenv/setup` capture → merge → sanitize. Realisation and capture are best-effort: a failed
 /// or partial substitution (e.g. an uncached rust-overlay toolchain FOD) only logs a warning and
 /// keeps the drv-exact ATerm lock, so callers never lose an exactly-evaluated devShell.
@@ -546,11 +554,11 @@ pub(crate) fn devshell_lock_from_drv_dump_with_capture(
     name: &str,
     system: &str,
     lock_bytes: Option<&[u8]>,
-    realise: Option<&RealiseOptions>,
+    options: DrvDumpCaptureOptions<'_>,
 ) -> Result<FlakeDevShellLock, RunError> {
     let parsed = parse_dumped_devshell_drv(dump_dir, root_drv)?;
     let mut lock = build_aterm_devshell_lock(&parsed, name, system, lock_bytes)?;
-    if let Some(opts) = realise {
+    if let Some(opts) = options.realise {
         match ensure_devshell_store_paths_materialized(project_dir, &lock, opts) {
             Ok(report) if !report.missing_unresolved.is_empty() => eprintln!(
                 "mantle: devShell '{name}' realise left {} store path(s) unresolved; keeping drv-exact lock",
@@ -560,8 +568,10 @@ pub(crate) fn devshell_lock_from_drv_dump_with_capture(
             Err(err) => eprintln!("mantle: devShell '{name}' realise warning (keeping drv-exact lock): {err}"),
         }
     }
-    if let Ok(Some(capture)) = capture_stdenv_setup_env(project_dir, &parsed) {
-        merge_stdenv_capture(&mut lock, capture)?;
+    let effective_user_store =
+        options.user_store.or_else(|| options.realise.and_then(|opts| opts.user_store_dir.as_deref()));
+    if let Ok(Some(capture)) = capture_stdenv_setup_env(project_dir, &parsed, effective_user_store) {
+        merge_stdenv_capture(&mut lock, capture, effective_user_store)?;
     }
     sanitize_devshell_lock(&mut lock);
     Ok(lock)
@@ -835,32 +845,22 @@ fn recompute_devshell_store_paths(lock: &mut FlakeDevShellLock, parsed: &ParsedD
     Ok(())
 }
 
-/// Source `$stdenv/setup` in a cleared environment seeded from the derivation env and capture
-/// every exported variable. Returns `Ok(None)` when `stdenv`, the builder `bash`, or any input
-/// derivation output is not present in `/nix/store` or the unprivileged user store, or for
-/// structured-attrs derivations.
-fn capture_stdenv_setup_env(
+/// Probe `/nix/store` and `user_store` for `stdenv`, `builder_root`, `input_output_paths`, and
+/// `input_sources`. Returns `Ok(None)` only when `stdenv` or `builder_root` is missing from both
+/// stores; missing non-stdenv inputs do not abort capture, while any path resolved from
+/// `user_store` (including glue-materialized `input_sources`) sets `report.used_user_store`.
+fn probe_stdenv_capture_store_paths(
     project_dir: &Path,
     parsed: &ParsedDevShellDrv,
-) -> Result<Option<StdenvSetupCapture>, RunError> {
-    if parsed.structured_attrs {
-        return Ok(None);
-    }
-    let Some(stdenv) = parsed.env.get("stdenv").and_then(|s| store_path_root(s).filter(|r| r == s)) else {
-        return Ok(None);
-    };
-    let builder = parsed.builder.as_str();
-    let Some(builder_root) = store_path_root(builder) else {
-        return Ok(None);
-    };
-    if !builder.ends_with("/bash") {
-        return Ok(None);
-    }
-
+    stdenv: &str,
+    builder_root: &str,
+    user_store: Option<&Path>,
+) -> Result<Option<crate::devshell_realise::RealiseReport>, RunError> {
     let mut required_paths = BTreeSet::new();
-    required_paths.insert(stdenv.clone());
-    required_paths.insert(builder_root.clone());
+    required_paths.insert(stdenv.to_string());
+    required_paths.insert(builder_root.to_string());
     required_paths.extend(parsed.input_output_paths.iter().cloned());
+    required_paths.extend(parsed.input_sources.iter().cloned());
 
     let probe = FlakeDevShellLock {
         schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
@@ -876,32 +876,31 @@ fn capture_stdenv_setup_env(
             hook: None,
         },
     };
+    let user_store_dir = user_store.map(Path::to_path_buf).unwrap_or_else(default_user_store_dir);
     let opts = RealiseOptions {
         store_prefix: NIX_STORE_PREFIX.trim_end_matches('/').to_string(),
         substituters: Vec::new(),
         trusted_public_keys: Vec::new(),
         gc_root_dir: None,
-        user_store_dir: Some(default_user_store_dir()),
+        user_store_dir: Some(user_store_dir),
         offline: true,
         verbose: false,
     };
     let report = ensure_devshell_store_paths_materialized(project_dir, &probe, &opts)?;
-    if report.missing_unresolved.iter().any(|p| p == &stdenv || p == &builder_root) {
+    if report.missing_unresolved.iter().any(|p| p == stdenv || p == builder_root) {
         return Ok(None);
     }
+    Ok(Some(report))
+}
 
-    let scratch = tempfile::Builder::new()
-        .prefix("mantle-stdenv-capture-")
-        .tempdir()
-        .map_err(|err| RunError::Internal(format!("failed to create stdenv capture tempdir: {err}")))?;
-    let build_top = scratch.path().join("build");
-    let outputs_dir = scratch.path().join("outputs");
-    fs::create_dir_all(&build_top)
-        .map_err(|err| RunError::Internal(format!("failed to create '{}': {err}", build_top.display())))?;
-    let capture_path = scratch.path().join("capture.env0");
-    let log_path = scratch.path().join("capture.log");
+fn build_stdenv_capture_env(
+    parsed: &ParsedDevShellDrv,
+    build_top: &Path,
+    outputs_dir: &Path,
+    capture_path: &Path,
+    log_path: &Path,
+) -> BTreeMap<String, String> {
     let build_top_str = build_top.to_string_lossy().into_owned();
-
     let mut env = parsed.env.clone();
     for key in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP"] {
         env.insert(key.to_string(), build_top_str.clone());
@@ -915,11 +914,54 @@ fn capture_stdenv_setup_env(
     }
     env.insert(format!("{CAPTURE_VAR_PREFIX}CAPTURE_OUT"), capture_path.to_string_lossy().into_owned());
     env.insert(format!("{CAPTURE_VAR_PREFIX}CAPTURE_LOG"), log_path.to_string_lossy().into_owned());
+    env
+}
+
+/// Source `$stdenv/setup` in a cleared environment seeded from the derivation env and capture
+/// every exported variable. Returns `Ok(None)` for structured-attrs derivations or when `stdenv`
+/// or the builder `bash` is absent from both `/nix/store` and the unprivileged user store.
+/// Supports partial materialization: missing non-stdenv inputs do not abort capture, and
+/// `input_output_paths` plus `input_sources` are probed so glue-materialized files in
+/// `user_store` activate the user-store overlay even when `stdenv` and `bash` live in `/nix/store`.
+fn capture_stdenv_setup_env(
+    project_dir: &Path,
+    parsed: &ParsedDevShellDrv,
+    user_store: Option<&Path>,
+) -> Result<Option<StdenvSetupCapture>, RunError> {
+    if parsed.structured_attrs {
+        return Ok(None);
+    }
+    let Some(stdenv) = parsed.env.get("stdenv").and_then(|s| store_path_root(s).filter(|r| r == s)) else {
+        return Ok(None);
+    };
+    let builder = parsed.builder.as_str();
+    let Some(builder_root) = store_path_root(builder) else {
+        return Ok(None);
+    };
+    if !builder.ends_with("/bash") {
+        return Ok(None);
+    }
+    let Some(report) = probe_stdenv_capture_store_paths(project_dir, parsed, &stdenv, &builder_root, user_store)?
+    else {
+        return Ok(None);
+    };
+
+    let scratch = tempfile::Builder::new()
+        .prefix("mantle-stdenv-capture-")
+        .tempdir()
+        .map_err(|err| RunError::Internal(format!("failed to create stdenv capture tempdir: {err}")))?;
+    let build_top = scratch.path().join("build");
+    let outputs_dir = scratch.path().join("outputs");
+    fs::create_dir_all(&build_top)
+        .map_err(|err| RunError::Internal(format!("failed to create '{}': {err}", build_top.display())))?;
+    let capture_path = scratch.path().join("capture.env0");
+    let log_path = scratch.path().join("capture.log");
+    let env = build_stdenv_capture_env(parsed, &build_top, &outputs_dir, &capture_path, &log_path);
     let args = vec![OsString::from("-c"), OsString::from(STDENV_SETUP_CAPTURE_SCRIPT)];
 
     let code = match report.user_store_dir.as_deref().filter(|_| report.used_user_store) {
-        Some(user_store) => crate::nixpkgs_adhoc::exec_in_user_store_overlay(
-            user_store,
+        Some(overlay_store) => crate::nixpkgs_adhoc::exec_in_user_store_overlay(
+            overlay_store,
             NIX_STORE_PREFIX.trim_end_matches('/'),
             Path::new(builder),
             &args,
@@ -1002,15 +1044,48 @@ fn parse_stdenv_setup_capture(
     Ok(capture)
 }
 
+/// Returns `true` when `entry` is `<pkg>/bin` for a Nix store root `<pkg>` that is already
+/// materialized on disk (in `/nix/store` or `user_store`) yet has no `bin/` directory (e.g.
+/// library-only packages like `bats-assert`/`bats-support` that `$stdenv/setup` omits from PATH).
+/// Unmaterialized packages return `false` so offline drv-exact locks retain `<pkg>/bin`.
+fn is_phantom_materialized_bin_entry(entry: &Path, user_store: &Path) -> bool {
+    let Some(entry_str) = entry.to_str() else {
+        return false;
+    };
+    let Some(pkg_str) = entry_str.strip_suffix("/bin") else {
+        return false;
+    };
+    if store_path_root(pkg_str).as_deref() != Some(pkg_str) {
+        return false;
+    }
+    let nix_pkg = Path::new(pkg_str);
+    let user_pkg = nix_pkg.file_name().map(|name| user_store.join(name));
+    let materialized = nix_pkg.exists() || user_pkg.as_ref().is_some_and(|p| p.exists());
+    if !materialized {
+        return false;
+    }
+    let has_bin_dir = nix_pkg.join("bin").is_dir() || user_pkg.as_ref().is_some_and(|p| p.join("bin").is_dir());
+    !has_bin_dir
+}
+
 /// Merge a `stdenv/setup` capture over the ATerm-derived lock: captured exports override, and the
-/// ATerm `<pkg>/bin` entries (valid even for not-yet-materialized packages) stay first in PATH.
-fn merge_stdenv_capture(lock: &mut FlakeDevShellLock, capture: StdenvSetupCapture) -> Result<(), RunError> {
+/// ATerm `<pkg>/bin` entries (valid even for not-yet-materialized packages) stay first in PATH,
+/// dropping any `<pkg>/bin` whose materialized `<pkg>` root lacks a `bin/` directory.
+fn merge_stdenv_capture(
+    lock: &mut FlakeDevShellLock,
+    capture: StdenvSetupCapture,
+    user_store: Option<&Path>,
+) -> Result<(), RunError> {
     for (key, val) in capture.env {
         if !lock.sidecar.env.contains_key(&key) && lock.sidecar.env.len() >= MAX_ENV_VARS {
             return Err(RunError::Eval(format!("devShell env var count exceeds limit of {MAX_ENV_VARS}")));
         }
         lock.sidecar.env.insert(key, val);
     }
+    let effective_user_store = user_store.map(Path::to_path_buf).unwrap_or_else(default_user_store_dir);
+    lock.sidecar
+        .path_entries
+        .retain(|entry| !is_phantom_materialized_bin_entry(entry, &effective_user_store));
     let mut seen: BTreeSet<String> =
         lock.sidecar.path_entries.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     for entry in capture.path_entries {
@@ -2126,7 +2201,7 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         let fx = write_devshell_fixture(tmp.path());
         let mut lock =
             devshell_lock_from_dumped_drvs(tmp.path(), &fx.root_drv, "default", "x86_64-linux", None).unwrap();
-        merge_stdenv_capture(&mut lock, capture).unwrap();
+        merge_stdenv_capture(&mut lock, capture, Some(tmp.path())).unwrap();
         assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("gcc"));
         assert_eq!(lock.sidecar.env.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
         assert_eq!(lock.sidecar.hook.as_deref(), Some("echo hello\nexport FOO=\"bar\""));
@@ -2253,7 +2328,7 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
             input_sources: BTreeSet::new(),
         };
 
-        let capture = capture_stdenv_setup_env(tmp.path(), &parsed)
+        let capture = capture_stdenv_setup_env(tmp.path(), &parsed, None)
             .expect("stdenv/setup capture should succeed")
             .expect("stdenv and bash exist on disk");
         assert_eq!(capture.env.get("CUSTOM_MANTLE_VAR").map(String::as_str), Some("preserved"));
@@ -2269,12 +2344,13 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         let tmp = tempfile::tempdir().unwrap();
         let fx = write_devshell_fixture(tmp.path());
         let flk = br#"{"nodes":{"root":{}},"root":"root","version":7}"#;
+        let user_store = tmp.path().join("empty-user-store");
         let offline_realise = RealiseOptions {
             store_prefix: "/nix/store".to_string(),
             substituters: Vec::new(),
             trusted_public_keys: Vec::new(),
             gc_root_dir: None,
-            user_store_dir: Some(tmp.path().join("empty-user-store")),
+            user_store_dir: Some(user_store.clone()),
             offline: true,
             verbose: false,
         };
@@ -2285,10 +2361,143 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
             "default",
             "x86_64-linux",
             Some(flk),
-            Some(&offline_realise),
+            DrvDumpCaptureOptions {
+                realise: Some(&offline_realise),
+                user_store: Some(&user_store),
+            },
         )
         .expect("unresolved offline realise should still preserve drv-exact lock");
         assert_fixture_lock(&lock, &fx);
         assert_eq!(lock.flake_lock_blake3, Some(hash_flake_lock_bytes(flk)));
+    }
+
+    #[test]
+    fn probe_stdenv_capture_triggers_user_store_for_input_sources_only_in_user_store() {
+        let Ok(entries) = fs::read_dir("/nix/store") else {
+            return;
+        };
+        let mut real_store_paths = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if name.ends_with(".drv") {
+                continue;
+            }
+            let abs = p.to_string_lossy().into_owned();
+            if store_path_root(&abs).as_deref() == Some(abs.as_str()) {
+                real_store_paths.push(abs);
+                if real_store_paths.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if real_store_paths.len() < 2 {
+            return;
+        }
+        let stdenv = &real_store_paths[0];
+        let builder_root = &real_store_paths[1];
+
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+        let hook_src = sp('z', "hook.sh");
+        let parsed = ParsedDevShellDrv {
+            root_drv_path: sp('1', "nix-shell.drv"),
+            builder: format!("{builder_root}/bin/bash"),
+            env: BTreeMap::from([("stdenv".to_string(), stdenv.clone())]),
+            structured_attrs: false,
+            output_names: ["out".to_string()].into_iter().collect(),
+            root_output_paths: BTreeSet::new(),
+            input_output_paths: [stdenv.clone()].into_iter().collect(),
+            input_sources: [hook_src.clone()].into_iter().collect(),
+        };
+
+        // Before hook.sh is materialized in user_store: stdenv and builder_root exist in
+        // /nix/store, so partial-materialization probe succeeds without user_store overlay.
+        let report_before =
+            probe_stdenv_capture_store_paths(project.path(), &parsed, stdenv, builder_root, Some(user_store.path()))
+                .unwrap()
+                .expect("stdenv and builder_root exist in /nix/store");
+        assert!(!report_before.used_user_store);
+        assert!(report_before.missing_unresolved.contains(&hook_src));
+
+        // Materialize hook.sh ONLY in user_store: probe must activate used_user_store.
+        let hook_basename = Path::new(&hook_src).file_name().unwrap();
+        fs::write(user_store.path().join(hook_basename), "export FROM_USER_STORE=1\n").unwrap();
+        let report_after =
+            probe_stdenv_capture_store_paths(project.path(), &parsed, stdenv, builder_root, Some(user_store.path()))
+                .unwrap()
+                .expect("stdenv and builder_root exist in /nix/store");
+        assert!(
+            report_after.used_user_store,
+            "input_sources materialized only in user_store must trigger used_user_store"
+        );
+        assert_eq!(report_after.user_store_dir.as_deref(), Some(user_store.path()));
+        assert!(!report_after.missing_unresolved.contains(&hook_src));
+
+        // Missing stdenv still bails out cleanly with Ok(None).
+        let missing_stdenv = sp('1', "missing-stdenv");
+        let bailed = probe_stdenv_capture_store_paths(
+            project.path(),
+            &parsed,
+            &missing_stdenv,
+            builder_root,
+            Some(user_store.path()),
+        )
+        .unwrap();
+        assert!(bailed.is_none());
+    }
+
+    #[test]
+    fn merge_stdenv_capture_prunes_materialized_non_bin_pkg_and_keeps_unmaterialized() {
+        let user_store = tempfile::tempdir().unwrap();
+        let lib_only = sp('m', "bats-assert-2.1.0");
+        let real_tool = sp('n', "jq-1.7.1");
+        let offline_tool = sp('p', "unmaterialized-tool-1.0");
+        let captured_coreutils = sp('h', "coreutils-9.5");
+
+        let lib_dir = user_store.path().join(Path::new(&lib_only).file_name().unwrap()).join("share/bats-assert");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("load.bash"), "# library only\n").unwrap();
+
+        let tool_bin = user_store.path().join(Path::new(&real_tool).file_name().unwrap()).join("bin");
+        fs::create_dir_all(&tool_bin).unwrap();
+        fs::write(tool_bin.join("jq"), "#!/bin/sh\n").unwrap();
+
+        let mut lock = FlakeDevShellLock {
+            schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
+            name: DEFAULT_DEVSHELL_NAME.to_string(),
+            system: "x86_64-linux".to_string(),
+            flake_lock_blake3: None,
+            drv_path: None,
+            store_paths: vec![lib_only.clone(), real_tool.clone(), offline_tool.clone()],
+            sidecar: ShellSidecar {
+                version: SUPPORTED_SIDECAR_VERSION,
+                env: BTreeMap::new(),
+                path_entries: vec![
+                    PathBuf::from(format!("{lib_only}/bin")),
+                    PathBuf::from(format!("{real_tool}/bin")),
+                    PathBuf::from(format!("{offline_tool}/bin")),
+                ],
+                hook: None,
+            },
+        };
+        let capture = StdenvSetupCapture {
+            env: BTreeMap::from([("CC".to_string(), "gcc".to_string())]),
+            path_entries: vec![PathBuf::from(format!("{captured_coreutils}/bin"))],
+        };
+
+        merge_stdenv_capture(&mut lock, capture, Some(user_store.path())).unwrap();
+        assert_eq!(lock.sidecar.path_entries, vec![
+            PathBuf::from(format!("{real_tool}/bin")),
+            PathBuf::from(format!("{offline_tool}/bin")),
+            PathBuf::from(format!("{captured_coreutils}/bin")),
+        ]);
+        // Library-only store root remains in store_paths for realization/closure integrity.
+        assert!(lock.store_paths.contains(&lib_only));
+        assert!(lock.store_paths.contains(&real_tool));
+        assert!(lock.store_paths.contains(&offline_tool));
+        assert!(lock.store_paths.contains(&captured_coreutils));
     }
 }

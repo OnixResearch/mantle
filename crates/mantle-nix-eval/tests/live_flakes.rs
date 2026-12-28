@@ -15,6 +15,7 @@ use std::process::Command;
 use mantle_nix_eval::EvalOptions;
 use mantle_nix_eval::eval_flake_attr;
 use mantle_nix_eval::eval_flake_devshell_drvs;
+use mantle_nix_eval::eval_shell_nix_drvs;
 use mantle_nix_eval::input_store::NetworkPolicy;
 
 const SYNTHETIC_FLAKE: &str = r#"{
@@ -172,4 +173,95 @@ fn corpus_flake_devshells_match_nix() {
     }
     eprintln!("checked {checked} corpus flakes");
     let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn corpus_lanzaboote_shell_nix_evaluates_without_nix() {
+    let Some(root) = corpus_root() else {
+        eprintln!("skipping: no ~/.cache/mantle-corpus-repos");
+        return;
+    };
+    let project = root.join("nix-community__lanzaboote");
+    if !project.join("shell.nix").is_file() {
+        eprintln!("skipping nix-community__lanzaboote: not checked out");
+        return;
+    }
+    let options = EvalOptions::default();
+    let started = std::time::Instant::now();
+    let evaluated = eval_shell_nix_drvs(&project, "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("nix-community__lanzaboote shell.nix: {error}"));
+    eprintln!(
+        "nix-community__lanzaboote shell.nix: {} in {:?} ({} drvs, {} glue sources, {} inputs)",
+        evaluated.root_drv_path,
+        started.elapsed(),
+        evaluated.drv_aterms.len(),
+        evaluated.virtual_sources.len(),
+        evaluated.input_store_paths.len()
+    );
+    assert!(evaluated.root_drv_path.starts_with("/nix/store/"), "{}", evaluated.root_drv_path);
+    assert!(evaluated.root_drv_path.ends_with(".drv"), "{}", evaluated.root_drv_path);
+    assert!(!evaluated.drv_aterms.is_empty());
+}
+
+#[test]
+fn corpus_microvm_git_input_evaluates_without_nix() {
+    let Some(root) = corpus_root() else {
+        eprintln!("skipping: no ~/.cache/mantle-corpus-repos");
+        return;
+    };
+    let project = root.join("astro__microvm.nix");
+    if !project.join("flake.nix").is_file() {
+        eprintln!("skipping astro__microvm.nix: not checked out");
+        return;
+    }
+    let options = EvalOptions::default();
+    let started = std::time::Instant::now();
+    // Force the locked `git` flake input (`https://spectrum-os.org/git/spectrum`) via `inputs.spectrum`.
+    let out_attr = eval_flake_attr(&project, &["inputs", "spectrum", "outPath"], "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("astro__microvm.nix git input outPath: {error}"));
+    let hash_attr = eval_flake_attr(&project, &["inputs", "spectrum", "narHash"], "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("astro__microvm.nix git input narHash: {error}"));
+    let rev_attr = eval_flake_attr(&project, &["inputs", "spectrum", "rev"], "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("astro__microvm.nix git input rev: {error}"));
+    eprintln!(
+        "astro__microvm.nix (inputs.spectrum): outPath={} narHash={} rev={} in {:?}",
+        out_attr.value_json,
+        hash_attr.value_json,
+        rev_attr.value_json,
+        started.elapsed()
+    );
+    let out_path: String = serde_json::from_str(&out_attr.value_json).expect("spectrum outPath json");
+    let nar_hash: String = serde_json::from_str(&hash_attr.value_json).expect("spectrum narHash json");
+    let rev: String = serde_json::from_str(&rev_attr.value_json).expect("spectrum rev json");
+    assert_eq!(out_path, "/nix/store/vw2dxq2qc1j1q0ak33i7znl73x65488n-source");
+    assert_eq!(nar_hash, "sha256-+Ba/kIn5BjvV7PN8bWOo7RoqgTY/Yv2M7qeMf3wS2Ag=");
+    assert_eq!(rev, "77d2389874bb092b8dbf05ecc5b1030372e80e98");
+}
+
+#[test]
+fn corpus_dream2nix_devshell_evaluates_without_nix() {
+    let Some(root) = corpus_root() else {
+        eprintln!("skipping: no ~/.cache/mantle-corpus-repos");
+        return;
+    };
+    let project = root.join("nix-community__dream2nix");
+    if !project.join("flake.nix").is_file() {
+        eprintln!("skipping nix-community__dream2nix: not checked out");
+        return;
+    }
+    let options = EvalOptions::default();
+    let started = std::time::Instant::now();
+    let evaluated = eval_flake_devshell_drvs(&project, None, "x86_64-linux", &options)
+        .unwrap_or_else(|error| panic!("nix-community__dream2nix: {error}"));
+    eprintln!(
+        "nix-community__dream2nix: {} in {:?} ({} drvs, {} glue sources, {} inputs)",
+        evaluated.root_drv_path,
+        started.elapsed(),
+        evaluated.drv_aterms.len(),
+        evaluated.virtual_sources.len(),
+        evaluated.input_store_paths.len()
+    );
+    assert!(evaluated.root_drv_path.starts_with("/nix/store/"), "{}", evaluated.root_drv_path);
+    assert!(evaluated.root_drv_path.ends_with(".drv"), "{}", evaluated.root_drv_path);
+    assert!(!evaluated.drv_aterms.is_empty());
 }

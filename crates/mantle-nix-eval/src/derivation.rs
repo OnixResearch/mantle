@@ -262,6 +262,28 @@ fn zero_digest_len(algo: &str) -> Result<usize, ErrorKind> {
     }
 }
 
+/// Normalizes extra trailing `=` padding on SRI base64 hashes (for example
+/// upstream nixpkgs's `python313` hash `sha256-<43 chars>==`) to match C++
+/// Nix's lenient base64 decoder, while staying fail-closed on wrong lengths.
+fn normalize_sri_padding(hash: &str) -> std::borrow::Cow<'_, str> {
+    let Some((algo, rest)) = hash.split_once('-') else {
+        return std::borrow::Cow::Borrowed(hash);
+    };
+    if !rest.ends_with('=') {
+        return std::borrow::Cow::Borrowed(hash);
+    }
+    let trimmed = rest.trim_end_matches('=');
+    let canonical_pad = match (algo, trimmed.len()) {
+        ("md5", 22) | ("sha512", 86) => "==",
+        ("sha1", 27) | ("sha256", 43) => "=",
+        _ => return std::borrow::Cow::Borrowed(hash),
+    };
+    if rest.len() == trimmed.len() + canonical_pad.len() {
+        return std::borrow::Cow::Borrowed(hash);
+    }
+    std::borrow::Cow::Owned(format!("{algo}-{trimmed}{canonical_pad}"))
+}
+
 /// Parses `outputHash` / `outputHashAlgo` / `outputHashMode` like Nix,
 /// accepting SRI, `algo:digest`, and bare digests (base16, nixbase32,
 /// base64). An empty hash stands for the all-zero "fake" hash.
@@ -279,7 +301,8 @@ pub fn fixed_output_content_address(
         let algo = algo.unwrap_or("sha256");
         NixHash::from_algo_and_digest(algo, &vec![0; zero_digest_len(algo)?])
     } else if hash.contains('-') || hash.contains(':') {
-        NixHash::parse(hash)
+        let normalized = normalize_sri_padding(hash);
+        NixHash::parse(normalized.as_ref())
     } else {
         let algo = algo.ok_or_else(|| abort(format!("hash '{hash}' does not include a type")))?;
         NixHash::parse(&format!("{algo}:{hash}"))
@@ -332,5 +355,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fixed_output_normalizes_extra_sri_trailing_padding() {
+        let canonical = fixed_output_content_address(
+            Some("sha256-9LG/s8ebW7EbjSKKElBBY7TA2rTWeYKNj18mtstqs10="),
+            None,
+            Some("flat"),
+        )
+        .expect("canonical sri")
+        .expect("fixed");
+        let double_pad = fixed_output_content_address(
+            Some("sha256-9LG/s8ebW7EbjSKKElBBY7TA2rTWeYKNj18mtstqs10=="),
+            None,
+            Some("flat"),
+        )
+        .expect("double-padded sri should match C++ Nix")
+        .expect("fixed");
+        assert_eq!(double_pad, canonical);
+        assert!(fixed_output_content_address(Some("sha256-notvalid=="), None, Some("flat")).is_err());
     }
 }

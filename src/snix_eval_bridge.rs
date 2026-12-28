@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crunch_store::store_prefix::NIX_STORE_ROOT;
 use mantle_nix_eval::EvalOptions;
+use mantle_nix_eval::EvaluatedFlakeDevShell;
 use mantle_nix_eval::input_store::NetworkPolicy;
 
 use crate::devshell_realise::default_realise_options;
@@ -19,6 +20,7 @@ use crate::errors::RunError;
 use crate::flake_devshell_bridge::FlakeDevShellLock;
 use crate::flake_devshell_bridge::validate_devshell_name;
 use crate::iets_bridge::DEFAULT_DEVSHELL_NAME;
+use crate::iets_bridge::DrvDumpCaptureOptions;
 use crate::iets_bridge::devshell_lock_from_drv_dump_with_capture;
 use crate::iets_bridge::read_optional_flake_lock;
 use crate::nixpkgs_adhoc::default_user_store_dir;
@@ -27,18 +29,18 @@ use crate::nixpkgs_adhoc::default_user_store_dir;
 const NO_SNIX_EVAL_ENV: &str = "MANTLE_NO_SNIX_EVAL";
 
 /// Whether the in-process snix-eval devShell resolver may run for `project_dir`: it needs a
-/// `flake.nix` and is not opted out via `MANTLE_NO_SNIX_EVAL=1`.
+/// `flake.nix` or `shell.nix` and is not opted out via `MANTLE_NO_SNIX_EVAL=1`.
 pub(crate) fn snix_eval_enabled(project_dir: &Path) -> bool {
     let opt_out = std::env::var(NO_SNIX_EVAL_ENV).ok();
     snix_eval_enabled_with_opt_out(project_dir, opt_out.as_deref())
 }
 
 fn snix_eval_enabled_with_opt_out(project_dir: &Path, opt_out: Option<&str>) -> bool {
-    opt_out != Some("1") && project_dir.join("flake.nix").is_file()
+    opt_out != Some("1") && (project_dir.join("flake.nix").is_file() || project_dir.join("shell.nix").is_file())
 }
 
-/// Evaluate `devShells.<system>.<name>` (default `default`) of the flake in `project_dir`
-/// in-process via snix-eval and build a sanitized [`FlakeDevShellLock`].
+/// Evaluate `devShells.<system>.<name>` (default `default`) of the flake (or `shell.nix`) in
+/// `project_dir` in-process via snix-eval and build a sanitized [`FlakeDevShellLock`].
 ///
 /// - Glue-created store sources (`toFile`, `path`, `filterSource`, `${./x}`) are materialized into
 ///   the unprivileged user store so builders and `$stdenv/setup` find them on disk.
@@ -63,7 +65,11 @@ fn eval_devshell_via_snix_with_user_store(
     user_store: &Path,
 ) -> Result<FlakeDevShellLock, RunError> {
     let shell_name = snix_devshell_name(name, system)?;
-    let realise_opts = allow_online_realise.then(|| default_realise_options(NIX_STORE_ROOT));
+    let realise_opts = allow_online_realise.then(|| {
+        let mut opts = default_realise_options(NIX_STORE_ROOT);
+        opts.user_store_dir = Some(user_store.to_path_buf());
+        opts
+    });
 
     let mut options = EvalOptions {
         user_store_dir: Some(user_store.to_path_buf()),
@@ -73,8 +79,7 @@ fn eval_devshell_via_snix_with_user_store(
         options.network = NetworkPolicy::Offline;
     }
 
-    let evaluated = mantle_nix_eval::eval_flake_devshell_drvs(project_dir, Some(shell_name), system, &options)
-        .map_err(|err| RunError::Eval(format!("snix-eval of devShell '{shell_name}' failed: {err}")))?;
+    let evaluated = eval_devshell_drvs(project_dir, shell_name, system, &options)?;
     for warning in &evaluated.warnings {
         tracing::debug!("snix-eval devShell '{shell_name}' warning: {warning}");
     }
@@ -107,20 +112,67 @@ fn eval_devshell_via_snix_with_user_store(
         shell_name,
         system,
         flake_lock_bytes.as_deref(),
-        realise_opts.as_ref(),
+        DrvDumpCaptureOptions {
+            realise: realise_opts.as_ref(),
+            user_store: Some(user_store),
+        },
     )
+}
+
+fn eval_devshell_drvs(
+    project_dir: &Path,
+    shell_name: &str,
+    system: &str,
+    options: &EvalOptions,
+) -> Result<EvaluatedFlakeDevShell, RunError> {
+    let has_flake = project_dir.join("flake.nix").is_file();
+    let has_shell_nix = project_dir.join("shell.nix").is_file();
+    let mut flake_err = None;
+    if has_flake {
+        match mantle_nix_eval::eval_flake_devshell_drvs(project_dir, Some(shell_name), system, options) {
+            Ok(evaluated) => return Ok(evaluated),
+            Err(err) => flake_err = Some(err),
+        }
+    }
+    if shell_name == DEFAULT_DEVSHELL_NAME && has_shell_nix {
+        match mantle_nix_eval::eval_shell_nix_drvs(project_dir, system, options) {
+            Ok(evaluated) => return Ok(evaluated),
+            Err(shell_err) => {
+                if let Some(err) = flake_err {
+                    return Err(RunError::Eval(format!(
+                        "snix-eval of devShell '{shell_name}' failed: {err}; shell.nix fallback failed: {shell_err}"
+                    )));
+                }
+                return Err(RunError::Eval(format!("snix-eval of shell.nix failed: {shell_err}")));
+            }
+        }
+    }
+    match flake_err {
+        Some(err) => Err(RunError::Eval(format!("snix-eval of devShell '{shell_name}' failed: {err}"))),
+        None => Err(RunError::Eval(format!(
+            "snix-eval found no flake.nix or eligible shell.nix for devShell '{shell_name}' in '{}'",
+            project_dir.display()
+        ))),
+    }
 }
 
 /// Map a `mantle shell` / `migrate-flake` selector (`None`, `name`, `.#name`,
 /// `.#devShells.<system>.name`) onto a plain devShell attribute name; anything else (foreign
 /// flake refs, nested attrs) is unsupported here and left to the fallback resolvers.
-fn snix_devshell_name<'a>(name: Option<&'a str>, system: &str) -> Result<&'a str, RunError> {
+pub(crate) fn snix_devshell_name<'a>(name: Option<&'a str>, system: &str) -> Result<&'a str, RunError> {
     let raw = name.map(str::trim).unwrap_or_default();
     let raw = raw.strip_prefix(".#").unwrap_or(raw);
     let raw = raw
         .strip_prefix("devShells.")
         .and_then(|rest| rest.strip_prefix(system))
-        .map_or(raw, |rest| rest.strip_prefix('.').unwrap_or(rest));
+        .and_then(|rest| {
+            if rest.is_empty() {
+                Some("")
+            } else {
+                rest.strip_prefix('.')
+            }
+        })
+        .unwrap_or(raw);
     if raw.is_empty() {
         return Ok(DEFAULT_DEVSHELL_NAME);
     }
@@ -150,9 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn snix_eval_enabled_requires_flake_nix_and_honors_opt_out() {
+    fn snix_eval_enabled_requires_flake_or_shell_nix_and_honors_opt_out() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(!snix_eval_enabled_with_opt_out(tmp.path(), None));
+        fs::write(tmp.path().join("shell.nix"), "{}\n").unwrap();
+        assert!(snix_eval_enabled_with_opt_out(tmp.path(), None));
+        assert!(!snix_eval_enabled_with_opt_out(tmp.path(), Some("1")));
+        fs::remove_file(tmp.path().join("shell.nix")).unwrap();
+
         fs::write(tmp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
         assert!(snix_eval_enabled_with_opt_out(tmp.path(), None));
         assert!(snix_eval_enabled_with_opt_out(tmp.path(), Some("0")));
@@ -212,5 +269,68 @@ mod tests {
         let banner_basename = Path::new(banner_path).file_name().unwrap();
         let materialized = user_store.path().join(banner_basename);
         assert_eq!(fs::read_to_string(&materialized).unwrap(), "hello from snix\n");
+    }
+
+    #[test]
+    fn eval_devshell_via_snix_falls_back_to_shell_nix_for_default_only() {
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+        let shell_nix = r#"{ }:
+derivation {
+  name = "shell-nix-demo";
+  system = "x86_64-linux";
+  builder = "/bin/sh";
+  args = [ "-c" "exit 1" ];
+  SHELL_NIX_MARKER = "from-shell-nix";
+  shellHook = "export FROM_SHELL_NIX=1";
+}
+"#;
+        fs::write(project.path().join("shell.nix"), shell_nix).unwrap();
+
+        // 1. Pure shell.nix repo (no flake.nix) resolves default shell.
+        let lock =
+            eval_devshell_via_snix_with_user_store(project.path(), None, "x86_64-linux", false, user_store.path())
+                .expect("shell.nix without flake.nix should evaluate for default");
+        assert_eq!(lock.name, "default");
+        assert_eq!(lock.sidecar.env.get("SHELL_NIX_MARKER").map(String::as_str), Some("from-shell-nix"));
+        assert_eq!(lock.sidecar.hook.as_deref(), Some("export FROM_SHELL_NIX=1"));
+        assert!(lock.drv_path.as_deref().is_some_and(|p| p.ends_with("-shell-nix-demo.drv")));
+
+        // 2. Non-default shell name does NOT fall back to shell.nix.
+        assert!(
+            eval_devshell_via_snix_with_user_store(
+                project.path(),
+                Some("ci"),
+                "x86_64-linux",
+                false,
+                user_store.path()
+            )
+            .is_err()
+        );
+
+        // 3. When flake.nix exists and fails for default, falls back to shell.nix.
+        fs::write(project.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(project.path().join("flake.lock"), br#"{"nodes":{"root":{}},"root":"root","version":7}"#).unwrap();
+        let fallback = eval_devshell_via_snix_with_user_store(
+            project.path(),
+            Some("default"),
+            "x86_64-linux",
+            false,
+            user_store.path(),
+        )
+        .expect("failing flake.nix should fall back to shell.nix for default");
+        assert_eq!(fallback.sidecar.env.get("SHELL_NIX_MARKER").map(String::as_str), Some("from-shell-nix"));
+
+        // Non-default still does not fall back to shell.nix when flake.nix fails.
+        assert!(
+            eval_devshell_via_snix_with_user_store(
+                project.path(),
+                Some("ci"),
+                "x86_64-linux",
+                false,
+                user_store.path()
+            )
+            .is_err()
+        );
     }
 }

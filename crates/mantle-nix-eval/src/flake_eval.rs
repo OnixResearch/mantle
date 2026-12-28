@@ -116,12 +116,16 @@ const EMPTY_LOCK: &str = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
 const EVAL_STACK_BYTES: usize = 512 * 1024 * 1024;
 const LOCAL_STORE: &str = "/nix/store";
 
-/// Failures of [`eval_flake_devshell_drvs`] and [`eval_flake_attr`].
+/// Failures of [`eval_flake_devshell_drvs`], [`eval_shell_nix_drvs`], and
+/// [`eval_flake_attr`].
 #[derive(Debug, thiserror::Error)]
 pub enum NixEvalError {
     /// The project directory has no `flake.nix`.
     #[error("{0}: no flake.nix found")]
     MissingFlake(PathBuf),
+    /// The project directory has no `shell.nix`.
+    #[error("{0}: no shell.nix found")]
+    MissingShellNix(PathBuf),
     /// Filesystem failure.
     #[error("{context}: {source}")]
     Io {
@@ -288,24 +292,43 @@ fn find_git_root(dir: &Path) -> Option<PathBuf> {
 impl SelfSource {
     fn capture(flake_dir: &Path) -> Result<Self, NixEvalError> {
         match find_git_root(flake_dir) {
-            Some(repo) => Self::from_git(&repo, flake_dir),
-            None => {
-                let digest = nar::hash_path(flake_dir).map_err(|error| NixEvalError::Io {
-                    context: format!("hashing {}", flake_dir.display()),
-                    source: io::Error::other(error),
-                })?;
-                Ok(Self {
-                    object: StoreObjectSource::Host(flake_dir.to_path_buf()),
-                    digest: NarDigest::from(digest),
-                    subdir: String::new(),
-                    git: None,
-                })
-            }
+            Some(repo) => Self::from_git_listing(&repo, flake_dir, &["ls-files", "-z", "--cached"], None),
+            None => Self::from_host_dir(flake_dir),
         }
     }
 
-    fn from_git(repo: &Path, flake_dir: &Path) -> Result<Self, NixEvalError> {
-        let listing = run_git(repo, &["ls-files", "-z", "--cached"])?;
+    fn capture_shell_project(project_dir: &Path) -> Result<Self, NixEvalError> {
+        match find_git_root(project_dir) {
+            Some(repo) => Self::from_git_listing(
+                &repo,
+                project_dir,
+                &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                Some("shell.nix"),
+            ),
+            None => Self::from_host_dir(project_dir),
+        }
+    }
+
+    fn from_host_dir(dir: &Path) -> Result<Self, NixEvalError> {
+        let digest = nar::hash_path(dir).map_err(|error| NixEvalError::Io {
+            context: format!("hashing {}", dir.display()),
+            source: io::Error::other(error),
+        })?;
+        Ok(Self {
+            object: StoreObjectSource::Host(dir.to_path_buf()),
+            digest: NarDigest::from(digest),
+            subdir: String::new(),
+            git: None,
+        })
+    }
+
+    fn from_git_listing(
+        repo: &Path,
+        project_dir: &Path,
+        ls_args: &[&str],
+        ensure_file: Option<&str>,
+    ) -> Result<Self, NixEvalError> {
+        let listing = run_git(repo, ls_args)?;
         let mut tree = VirtualNode::empty_directory();
         for relative in listing.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
             let host = repo.join(relative.to_str_lossy().as_ref());
@@ -322,11 +345,32 @@ impl SelfSource {
             let components: Vec<Vec<u8>> = relative.split(|byte| *byte == b'/').map(<[u8]>::to_vec).collect();
             tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))?;
         }
+        if let Some(file_name) = ensure_file {
+            let host = project_dir.join(file_name);
+            if host.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+                && let Ok(rel) = host.strip_prefix(repo)
+            {
+                let components: Vec<Vec<u8>> = rel
+                    .components()
+                    .filter_map(|component| match component {
+                        std::path::Component::Normal(part) => Some(part.as_encoded_bytes().to_vec()),
+                        _ => None,
+                    })
+                    .collect();
+                if tree.lookup(&components).is_none() {
+                    let node = VirtualNode::from_host_path(&host).map_err(|error| NixEvalError::Io {
+                        context: format!("reading {}", host.display()),
+                        source: io::Error::other(error),
+                    })?;
+                    tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))?;
+                }
+            }
+        }
         let digest = tree.nar_digest().map_err(|error| NixEvalError::Io {
-            context: "hashing the flake source".to_owned(),
+            context: "hashing the project source".to_owned(),
             source: io::Error::other(error),
         })?;
-        let subdir = flake_dir.strip_prefix(repo).map(|sub| sub.to_string_lossy().into_owned()).unwrap_or_default();
+        let subdir = project_dir.strip_prefix(repo).map(|sub| sub.to_string_lossy().into_owned()).unwrap_or_default();
         let shallow = repo.join(".git").join("shallow").exists();
         let git = GitState {
             rev: git_scalar(repo, &["rev-parse", "--verify", "-q", "HEAD"]),
@@ -384,9 +428,11 @@ impl SelfSource {
     }
 }
 
-/// Picks `devShells.<system>.<name>` (or legacy `devShell.<system>` for
-/// `default`) from `flake`, using the `__mantleSystem` / `__mantleSelection`
-/// builtins so no user string is spliced into Nix source.
+/// Picks a devShell derivation from `flake` using `nix develop`'s exact
+/// fallback order (`devShells.<system>.<name>` -> `devShell.<system>` for
+/// `default` -> `packages.<system>.<name>` -> `defaultPackage.<system>` for
+/// `default`), via the `__mantleSystem` / `__mantleSelection` builtins so no
+/// user string is spliced into Nix source.
 const DEVSHELL_SELECTOR: &str = r#"
 let
   system = builtins.__mantleSystem;
@@ -411,6 +457,20 @@ const ATTR_SELECTOR: &str = r#"
 builtins.toJSON (builtins.foldl' (value: attr: value.${attr}) flake builtins.__mantleSelection)
 "#;
 
+/// Imports `builtins.__mantleShellNixPath`, calls it with `{ }` when it
+/// evaluates to a function (for example `{ pkgs ? ... }: pkgs.mkShell { ... }`),
+/// and forces `.drvPath`.
+const SHELL_NIX_SELECTOR: &str = r#"
+let
+  raw = import builtins.__mantleShellNixPath;
+  shell = if builtins.isFunction raw then raw { } else raw;
+in
+if builtins.isAttrs shell && shell ? drvPath then
+  shell.drvPath
+else
+  throw "shell.nix did not evaluate to a derivation with drvPath"
+"#;
+
 fn devenv_input_present(lock: &FlakeLock) -> bool {
     let mentions_devenv = |original: &OriginalRef| {
         original
@@ -423,12 +483,16 @@ fn devenv_input_present(lock: &FlakeLock) -> bool {
         .any(|(key, node)| key.as_str().starts_with("devenv") || node.original.as_ref().is_some_and(mentions_devenv))
 }
 
-/// What one evaluation selects from the flake.
+/// What one evaluation selects from the project.
 enum EvalTarget {
-    /// `devShells.<system>.<name>.drvPath`; reports the `.drv` closure.
+    /// `devShells.<system>.<name>.drvPath` (with `nix develop` fallbacks); reports the `.drv`
+    /// closure.
     DevShell(String),
     /// `builtins.toJSON` of an attribute path; reports every derivation.
     Attr(Vec<String>),
+    /// `(import <shell.nix>).drvPath` (calling with `{}` if a function); reports the `.drv`
+    /// closure.
+    ShellNix,
 }
 
 impl EvalTarget {
@@ -436,6 +500,7 @@ impl EvalTarget {
         match self {
             Self::DevShell(_) => DEVSHELL_SELECTOR,
             Self::Attr(_) => ATTR_SELECTOR,
+            Self::ShellNix => SHELL_NIX_SELECTOR,
         }
     }
 
@@ -445,6 +510,7 @@ impl EvalTarget {
             Self::Attr(path) => {
                 Value::List(NixList::from(path.iter().map(|part| Value::from(part.as_str())).collect::<Vec<_>>()))
             }
+            Self::ShellNix => Value::Null,
         }
     }
 }
@@ -465,6 +531,19 @@ struct FlakeEvalOutcome {
     lock_bytes: Option<Vec<u8>>,
     inputs: BTreeSet<String>,
     warnings: Vec<String>,
+}
+
+impl FlakeEvalOutcome {
+    fn into_devshell(self) -> EvaluatedFlakeDevShell {
+        EvaluatedFlakeDevShell {
+            root_drv_path: self.value,
+            drv_aterms: self.drvs,
+            virtual_sources: self.sources,
+            flake_lock_bytes: self.lock_bytes,
+            input_store_paths: self.inputs,
+            warnings: self.warnings,
+        }
+    }
 }
 
 fn read_lock_bytes(flake_dir: &Path) -> Result<Option<Vec<u8>>, NixEvalError> {
@@ -488,6 +567,9 @@ impl FlakeEvalJob {
     }
 
     fn run(self) -> Result<FlakeEvalOutcome, NixEvalError> {
+        if matches!(self.target, EvalTarget::ShellNix) {
+            return self.run_shell_nix();
+        }
         let mut warnings = Vec::new();
         let self_source = SelfSource::capture(&self.flake_dir)?;
         let store = Rc::new(VirtualStore::new(Some(PathBuf::from(LOCAL_STORE)), self.options.user_store_dir.clone()));
@@ -547,6 +629,50 @@ impl FlakeEvalJob {
             warnings,
         })
     }
+
+    fn run_shell_nix(self) -> Result<FlakeEvalOutcome, NixEvalError> {
+        let mut warnings = Vec::new();
+        let self_source = SelfSource::capture_shell_project(&self.flake_dir)?;
+        let store = Rc::new(VirtualStore::new(Some(PathBuf::from(LOCAL_STORE)), self.options.user_store_dir.clone()));
+        let self_path = nar_store_path("source", self_source.digest.sha256)
+            .map_err(io_context("computing the project's store path"))?;
+        store.register(&self_path, self_source.object.clone(), BTreeSet::new(), VirtualSourceKind::FlakeSelf);
+
+        let mut shell_nix_path = PathBuf::from(self_path.to_absolute_path());
+        if !self_source.subdir.is_empty() {
+            shell_nix_path.push(&self_source.subdir);
+        }
+        shell_nix_path.push("shell.nix");
+
+        let lock_bytes = read_lock_bytes(&self.flake_dir)?;
+        let mut input_config = InputStoreConfig::new(self.options.cache_root.join("inputs"), &self.flake_dir);
+        input_config.network = self.options.network;
+        let state = Rc::new(EvalState::new(
+            Rc::clone(&store),
+            self.system.clone(),
+            None,
+            InputStore::new(input_config)?,
+            self.options.cache_root.join("downloads"),
+        ));
+        let io: Rc<dyn EvalIO> = Rc::new(MantleEvalIO::new(Rc::clone(&store), self.options.env_policy.clone()));
+        let evaluation = Evaluation::builder(io)
+            .enable_import()
+            .add_builtins(mantle_builtins(Rc::clone(&state)))
+            .add_builtins([("__mantleShellNixPath", Value::Path(Box::new(shell_nix_path)))])
+            .add_src_builtin("derivation", DERIVATION_NIX)
+            .nix_path(Some(CORE_PKGS_NIX_PATH.to_owned()))
+            .build();
+        let value = extract_eval_string(evaluation.evaluate(SHELL_NIX_SELECTOR, None), &mut warnings)?;
+        let drvs = collect_selected_drvs(&state, &self.target, &value)?;
+        Ok(FlakeEvalOutcome {
+            value,
+            drvs,
+            sources: store.virtual_sources(),
+            lock_bytes,
+            inputs: state.materialized_inputs(),
+            warnings,
+        })
+    }
 }
 
 fn extract_eval_string(
@@ -574,7 +700,7 @@ fn collect_selected_drvs(
 ) -> Result<BTreeMap<String, Vec<u8>>, NixEvalError> {
     let known = state.derivations();
     let selected = match target {
-        EvalTarget::DevShell(_) => {
+        EvalTarget::DevShell(_) | EvalTarget::ShellNix => {
             let root = nix_derivation::StorePath::from_absolute_path(value.as_bytes())
                 .map_err(|error| NixEvalError::Evaluation(format!("drvPath {value:?} is not a store path: {error}")))?;
             known.drv_closure(&root).map_err(|error| NixEvalError::Evaluation(error.to_string()))?
@@ -595,8 +721,17 @@ fn run_job(
 ) -> Result<FlakeEvalOutcome, NixEvalError> {
     let flake_dir =
         fs::canonicalize(project_dir).map_err(io_context(format!("resolving {}", project_dir.display())))?;
-    if !flake_dir.join("flake.nix").is_file() {
-        return Err(NixEvalError::MissingFlake(flake_dir));
+    match target {
+        EvalTarget::ShellNix => {
+            if !flake_dir.join("shell.nix").is_file() {
+                return Err(NixEvalError::MissingShellNix(flake_dir));
+            }
+        }
+        EvalTarget::DevShell(_) | EvalTarget::Attr(_) => {
+            if !flake_dir.join("flake.nix").is_file() {
+                return Err(NixEvalError::MissingFlake(flake_dir));
+            }
+        }
     }
     FlakeEvalJob {
         flake_dir,
@@ -607,9 +742,14 @@ fn run_job(
     .spawn()
 }
 
-/// Evaluates `devShells.<system>.<name>.drvPath` (falling back to the legacy
-/// `devShell.<system>` for `default`) of the flake in `project_dir`, with
-/// zero Nix binary invocations.
+/// Evaluates a devShell of the flake in `project_dir` to its `.drv` closure
+/// with zero Nix binary invocations, following `nix develop`'s exact attribute
+/// fallback order:
+///
+/// 1. `devShells.<system>.<name>`
+/// 2. `devShell.<system>` (when `<name>` is `"default"`)
+/// 3. `packages.<system>.<name>`
+/// 4. `defaultPackage.<system>` (when `<name>` is `"default"`)
 pub fn eval_flake_devshell_drvs(
     project_dir: &Path,
     shell_name: Option<&str>,
@@ -617,15 +757,20 @@ pub fn eval_flake_devshell_drvs(
     options: &EvalOptions,
 ) -> Result<EvaluatedFlakeDevShell, NixEvalError> {
     let target = EvalTarget::DevShell(shell_name.unwrap_or("default").to_owned());
-    let outcome = run_job(project_dir, system, options, target)?;
-    Ok(EvaluatedFlakeDevShell {
-        root_drv_path: outcome.value,
-        drv_aterms: outcome.drvs,
-        virtual_sources: outcome.sources,
-        flake_lock_bytes: outcome.lock_bytes,
-        input_store_paths: outcome.inputs,
-        warnings: outcome.warnings,
-    })
+    Ok(run_job(project_dir, system, options, target)?.into_devshell())
+}
+
+/// Evaluates `project_dir/shell.nix` in-process via `snix-eval` with zero Nix
+/// binary invocations, forcing `(import <shell.nix>).drvPath` (calling with
+/// `{ }` when `shell.nix` evaluates to a function such as `{ pkgs ? ... }: ...`)
+/// and collecting the full transitive `.drv` closure and glue-created virtual
+/// sources.
+pub fn eval_shell_nix_drvs(
+    project_dir: &Path,
+    system: &str,
+    options: &EvalOptions,
+) -> Result<EvaluatedFlakeDevShell, NixEvalError> {
+    Ok(run_job(project_dir, system, options, EvalTarget::ShellNix)?.into_devshell())
 }
 
 /// Evaluates `builtins.toJSON flake.<attr_path…>` of the flake in
@@ -644,4 +789,90 @@ pub fn eval_flake_attr(
         glue_sources: outcome.sources,
         notes: outcome.warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    static SHELL_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_project(label: &str) -> PathBuf {
+        let seq = SHELL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mantle-shell-nix-{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp project");
+        dir
+    }
+
+    #[test]
+    fn eval_shell_nix_drvs_supports_plain_and_function_expressions() {
+        let root = temp_project("both");
+        let plain = root.join("plain");
+        let func = root.join("func");
+        let cache = root.join("cache");
+        fs::create_dir_all(&plain).expect("plain dir");
+        fs::create_dir_all(&func).expect("func dir");
+
+        fs::write(plain.join("hook.sh"), "export MANTLE_PLAIN=1\n").expect("hook");
+        fs::write(
+            plain.join("shell.nix"),
+            r#"
+let
+  tool = derivation {
+    name = "plain-tool";
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" "echo ok" ];
+  };
+  note = builtins.toFile "note.txt" "hello";
+in
+derivation {
+  name = "plain-shell";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [ "-c" "cat ${./hook.sh} ${note} ${tool}" ];
+  shellHook = builtins.readFile ./hook.sh;
+}
+"#,
+        )
+        .expect("write plain shell.nix");
+
+        fs::write(
+            func.join("shell.nix"),
+            r#"
+{ system ? builtins.currentSystem }:
+derivation {
+  name = "fn-shell";
+  inherit system;
+  builder = "/bin/sh";
+  args = [ "-c" "exit 0" ];
+}
+"#,
+        )
+        .expect("write func shell.nix");
+
+        let opts = EvalOptions {
+            cache_root: cache,
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+
+        let plain_eval = eval_shell_nix_drvs(&plain, "x86_64-linux", &opts).expect("plain shell.nix");
+        assert!(plain_eval.root_drv_path.ends_with("-plain-shell.drv"), "{}", plain_eval.root_drv_path);
+        assert_eq!(plain_eval.drv_aterms.len(), 2, "root + transitive tool drv");
+        assert!(plain_eval.virtual_sources.len() >= 3, "project root + hook.sh + toFile");
+
+        let func_eval = eval_shell_nix_drvs(&func, "x86_64-linux", &opts).expect("function shell.nix");
+        assert!(func_eval.root_drv_path.ends_with("-fn-shell.drv"), "{}", func_eval.root_drv_path);
+        assert_eq!(func_eval.drv_aterms.len(), 1);
+
+        let missing = eval_shell_nix_drvs(&root, "x86_64-linux", &opts).expect_err("missing shell.nix");
+        assert!(matches!(missing, NixEvalError::MissingShellNix(_)), "{missing}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

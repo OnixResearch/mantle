@@ -6,19 +6,19 @@
 //! - `derivationStrict`, `placeholder`, and the Nix-source `derivation` wrapper
 //!   ([`DERIVATION_NIX`]);
 //! - `toFile`, `path`, `filterSource`, `storePath`;
-//! - `fetchTree` / `fetchTarball` (served by [`crate::input_store`], locked only), `fetchurl` (hash
+//! - `fetchTree` / `fetchTarball` / `fetchGit` (served by [`crate::input_store`]), `fetchurl` (hash
 //!   required), and the internal `__mantleFetchNode` used by [`crate::flake_eval::CALL_FLAKE_NIX`];
 //! - `currentSystem`, pinned to the requested system.
 //!
-//! `fetchGit` and `getFlake` fail with `NotImplemented` so callers can fall
-//! back to another evaluator.
+//! `getFlake` fails with `NotImplemented` so callers can fall back to another
+//! evaluator.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::io::Read;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -51,9 +51,14 @@ use crate::eval_io::ca_store_path;
 use crate::eval_io::nar_store_path;
 use crate::eval_io::sha256_of;
 use crate::flake_lock::FlakeLock;
+use crate::flake_lock::GitRef;
+use crate::flake_lock::GitRev;
 use crate::flake_lock::LockedSource;
+use crate::flake_lock::NarHash;
 use crate::flake_lock::SourceSpec;
+use crate::input_store::GitFetchRequest;
 use crate::input_store::InputStore;
+use crate::input_store::MaterializedGitTree;
 use crate::input_store::MaterializedInput;
 use crate::input_store::NetworkPolicy;
 use crate::virtual_tree::VirtualNode;
@@ -177,6 +182,7 @@ derivation {
 
 const IGNORE_NULLS: &str = "__ignoreNulls";
 const STRUCTURED_ATTRS: &str = "__structuredAttrs";
+const USER_AGENT: &str = "mantle-nix-eval/0.1";
 const MAX_FETCHURL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Locked inputs of the flake being evaluated.
@@ -249,6 +255,16 @@ impl EvalState {
         self.materialized.borrow_mut().insert(input.out_path_string());
     }
 
+    fn register_git_tree(&self, tree: &MaterializedGitTree) {
+        self.store.register(
+            &tree.out_path,
+            StoreObjectSource::Host(tree.path.clone()),
+            BTreeSet::new(),
+            VirtualSourceKind::Download,
+        );
+        self.materialized.borrow_mut().insert(tree.out_path.to_absolute_path());
+    }
+
     fn fetch_lock_node(&self, lock: &FlakeLock, key: &str) -> Result<Value, ErrorKind> {
         let input = self
             .input_store
@@ -285,14 +301,29 @@ impl EvalState {
     }
 
     fn download(&self, url: &str) -> Result<Vec<u8>, ErrorKind> {
-        if matches!(self.input_store.config().network, NetworkPolicy::Offline) {
+        let NetworkPolicy::Online(limits) = self.input_store.config().network else {
             return Err(ErrorKind::Abort(format!("cannot download '{url}': network access is disabled")));
+        };
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err(ErrorKind::Abort(format!("cannot download '{url}': unsupported URL scheme")));
         }
-        let response =
-            ureq::get(url).call().map_err(|error| ErrorKind::Abort(format!("downloading '{url}': {error}")))?;
-        let mut bytes = Vec::new();
-        response.into_body().into_reader().take(MAX_FETCHURL_BYTES).read_to_end(&mut bytes)?;
-        Ok(bytes)
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(limits.timeout))
+            .timeout_connect(Some(limits.connect_timeout))
+            .max_redirects(limits.max_redirects)
+            .user_agent(USER_AGENT)
+            .build()
+            .new_agent();
+        let mut response =
+            agent.get(url).call().map_err(|error| ErrorKind::Abort(format!("downloading '{url}': {error}")))?;
+        let byte_limit = limits.max_download_bytes.min(MAX_FETCHURL_BYTES);
+        response
+            .body_mut()
+            .with_config()
+            .limit(byte_limit)
+            .read_to_vec()
+            .map_err(|error| ErrorKind::Abort(format!("reading response from '{url}': {error}")))
     }
 
     /// Materializes an ad-hoc locked source (`fetchTree` / `fetchTarball`)
@@ -356,6 +387,27 @@ fn source_info(input: &MaterializedInput, locked: Option<&LockedSource>) -> Valu
     Value::attrs(NixAttrs::from_iter(attrs))
 }
 
+fn git_tree_to_value(tree: &MaterializedGitTree) -> Value {
+    let mut attrs: Vec<(&'static str, Value)> = vec![
+        ("outPath", store_path_value(&tree.out_path)),
+        ("narHash", Value::from(tree.nar_hash.to_sri())),
+        ("submodules", Value::Bool(tree.submodules)),
+    ];
+    if let Some(rev) = &tree.rev {
+        let rev_str = rev.as_str();
+        attrs.push(("rev", Value::from(rev_str)));
+        attrs.push(("shortRev", Value::from(&rev_str[..7.min(rev_str.len())])));
+    }
+    if let Some(count) = tree.rev_count {
+        attrs.push(("revCount", Value::Integer(i64::try_from(count).unwrap_or(i64::MAX))));
+    }
+    if let Some(seconds) = tree.last_modified {
+        attrs.push(("lastModified", Value::Integer(i64::try_from(seconds).unwrap_or(i64::MAX))));
+        attrs.push(("lastModifiedDate", Value::from(last_modified_date(seconds))));
+    }
+    Value::attrs(NixAttrs::from_iter(attrs))
+}
+
 async fn strong_coerce(co: &GenCo, value: Value) -> Result<NixString, CatchableErrorKind> {
     let value = generators::request_force(co, value).await;
     generators::request_string_coerce(co, value, CoercionKind {
@@ -373,6 +425,111 @@ async fn optional_string(co: &GenCo, attrs: &NixAttrs, key: &str) -> Result<Opti
             Err(catchable) => Err(ErrorKind::CatchableError(catchable)),
         },
     }
+}
+
+async fn optional_bool(co: &GenCo, attrs: &NixAttrs, key: &str) -> Result<Option<bool>, ErrorKind> {
+    match attrs.select(key) {
+        None => Ok(None),
+        Some(value) => {
+            let value = generators::request_force(co, value.clone()).await;
+            if let Value::Catchable(catchable) = value {
+                return Err(ErrorKind::CatchableError(*catchable));
+            }
+            Ok(Some(value.as_bool()?))
+        }
+    }
+}
+
+async fn coerce_url_value(co: &GenCo, value: Value) -> Result<String, ErrorKind> {
+    let value = generators::request_force(co, value).await;
+    match value {
+        Value::Path(path) => Ok(path.to_string_lossy().into_owned()),
+        Value::String(text) => Ok(text.to_str()?.to_owned()),
+        Value::Catchable(catchable) => Err(ErrorKind::CatchableError(*catchable)),
+        other => match strong_coerce(co, other).await {
+            Ok(text) => Ok(text.to_str()?.to_owned()),
+            Err(catchable) => Err(ErrorKind::CatchableError(catchable)),
+        },
+    }
+}
+
+async fn parse_fetch_git_request(co: &GenCo, args: Value) -> Result<GitFetchRequest, ErrorKind> {
+    let args = generators::request_force(co, args).await;
+    if let Value::Attrs(attrs) = &args {
+        let url_value =
+            attrs.select("url").ok_or_else(|| ErrorKind::AttributeNotFound { name: "url".to_owned() })?.clone();
+        let url = coerce_url_value(co, url_value).await?;
+        let rev = optional_string(co, attrs, "rev")
+            .await?
+            .map(|raw| {
+                GitRev::new(raw.to_ascii_lowercase())
+                    .map_err(|error| ErrorKind::Abort(format!("invalid fetchGit rev '{raw}': {error}")))
+            })
+            .transpose()?;
+        let git_ref = optional_string(co, attrs, "ref")
+            .await?
+            .map(|raw| {
+                GitRef::new(raw.clone())
+                    .map_err(|error| ErrorKind::Abort(format!("invalid fetchGit ref '{raw}': {error}")))
+            })
+            .transpose()?;
+        let nar_hash = optional_string(co, attrs, "narHash")
+            .await?
+            .map(|raw| {
+                NarHash::parse(&raw)
+                    .map_err(|error| ErrorKind::InvalidHash(format!("invalid fetchGit narHash '{raw}': {error}")))
+            })
+            .transpose()?;
+        let name = optional_string(co, attrs, "name").await?;
+        let submodules = optional_bool(co, attrs, "submodules").await?.unwrap_or(false);
+        let shallow = optional_bool(co, attrs, "shallow").await?.unwrap_or(false);
+        let all_refs = optional_bool(co, attrs, "allRefs").await?.unwrap_or(false);
+        return Ok(GitFetchRequest {
+            url,
+            rev,
+            git_ref,
+            nar_hash,
+            name,
+            submodules,
+            shallow,
+            all_refs,
+        });
+    }
+    let url = coerce_url_value(co, args).await?;
+    Ok(GitFetchRequest {
+        url,
+        ..GitFetchRequest::default()
+    })
+}
+
+fn normalize_store_path_arg(text: &str) -> Result<(PathBuf, StorePath), ErrorKind> {
+    if text.contains('\0') {
+        return Err(ErrorKind::Abort(format!("path '{text}' contains a NUL byte")));
+    }
+    let raw = Path::new(text);
+    if !raw.is_absolute() {
+        return Err(ErrorKind::Abort(format!("path '{text}' must be an absolute path in the Nix store")));
+    }
+    let mut normalized = PathBuf::from("/");
+    for component in raw.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                return Err(ErrorKind::Abort(format!(
+                    "path '{text}' must not contain parent directory traversal ('..')"
+                )));
+            }
+            Component::Prefix(_) => {
+                return Err(ErrorKind::Abort(format!("path '{text}' is not a valid Nix store path")));
+            }
+        }
+    }
+    let (base, _) = crate::eval_io::split_store_path(&normalized)
+        .ok_or_else(|| ErrorKind::Abort(format!("path '{text}' is not in the Nix store")))?;
+    let store_path = StorePath::from_basename(base.as_bytes())
+        .map_err(|error| ErrorKind::Abort(format!("path '{text}' is not a valid store path: {error}")))?;
+    Ok((normalized, store_path))
 }
 
 fn sha256_digest(text: &str) -> Result<[u8; 32], ErrorKind> {
@@ -763,6 +920,9 @@ mod import_builtins {
 
     #[builtin("storePath")]
     async fn builtin_store_path(state: Rc<EvalState>, co: GenCo, path: Value) -> Result<Value, ErrorKind> {
+        if path.is_catchable() {
+            return Ok(path);
+        }
         let text = match &path {
             Value::String(text) => text.to_str()?.to_owned(),
             Value::Path(path) => path.to_string_lossy().into_owned(),
@@ -773,18 +933,16 @@ mod import_builtins {
                 });
             }
         };
-        let (base, _) = crate::eval_io::split_store_path(Path::new(&text))
-            .ok_or_else(|| ErrorKind::Abort(format!("path '{text}' is not in the Nix store")))?;
-        let store_path = StorePath::from_basename(base.as_bytes())
-            .map_err(|error| ErrorKind::Abort(format!("path '{text}' is not a valid store path: {error}")))?;
-        if !state.store().contains(&store_path) {
+        let (canonical_path, store_path) = normalize_store_path_arg(&text)?;
+        if !state.store().contains(&store_path) || !state.store().exists(&canonical_path)? {
             return Err(ErrorKind::IO {
-                path: Some(PathBuf::from(&text)),
+                path: Some(canonical_path),
                 error: Rc::new(io::ErrorKind::NotFound.into()),
             });
         }
+        let canonical_text = canonical_path.to_string_lossy().into_owned();
         let context: NixContext = NixContextElement::Plain(store_path.to_absolute_path()).into();
-        Ok(Value::from(NixString::new_context_from(context, text)))
+        Ok(Value::from(NixString::new_context_from(context, canonical_text)))
     }
 }
 
@@ -876,9 +1034,18 @@ mod fetch_builtins {
     }
 
     #[builtin("fetchGit")]
-    async fn builtin_fetch_git(co: GenCo, args: Value) -> Result<Value, ErrorKind> {
-        drop(args);
-        Err(ErrorKind::NotImplemented("builtins.fetchGit"))
+    async fn builtin_fetch_git(state: Rc<EvalState>, co: GenCo, args: Value) -> Result<Value, ErrorKind> {
+        let args = generators::request_force(&co, args).await;
+        if args.is_catchable() {
+            return Ok(args);
+        }
+        let request = parse_fetch_git_request(&co, args).await?;
+        let tree = state
+            .input_store
+            .fetch_git_tree(&request)
+            .map_err(|error| ErrorKind::Abort(format!("fetching git tree '{}': {error}", request.url)))?;
+        state.register_git_tree(&tree);
+        Ok(git_tree_to_value(&tree))
     }
 
     #[builtin("getFlake")]
@@ -1177,5 +1344,314 @@ in builtins.concatStringsSep "\n" [ a.drvPath a.outPath b.drvPath b.dev s.drvPat
     #[test]
     fn url_basename_strips_query_free_paths() {
         assert_eq!(url_basename("https://example.org/a/b/hello-2.12.tar.gz"), "hello-2.12.tar.gz");
+    }
+
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use crate::input_store::HttpLimits;
+
+    static BUILTIN_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fresh_scratch_dir(label: &str) -> PathBuf {
+        let seq = BUILTIN_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mantle-builtins-{label}-{}-{seq}", std::process::id()));
+        if dir.symlink_metadata().is_ok() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn eval_in_store(
+        scratch: &Path,
+        store: Rc<VirtualStore>,
+        network: NetworkPolicy,
+        code: &str,
+    ) -> snix_eval::EvaluationResult {
+        let mut config = InputStoreConfig::new(scratch.join("inputs"), scratch);
+        config.network = network;
+        config.local_store_dir = None;
+        let state = Rc::new(EvalState::new(
+            Rc::clone(&store),
+            "x86_64-linux",
+            None,
+            InputStore::new(config).expect("input store"),
+            scratch.join("downloads"),
+        ));
+        let io: Rc<dyn EvalIO> = Rc::new(MantleEvalIO::new(store, EnvPolicy::Pure));
+        Evaluation::builder(io)
+            .enable_import()
+            .add_builtins(mantle_builtins(state))
+            .add_src_builtin("derivation", DERIVATION_NIX)
+            .nix_path(Some(CORE_PKGS_NIX_PATH.to_owned()))
+            .build()
+            .evaluate(code, None)
+    }
+
+    fn spawn_http_once(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request_buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request_buf);
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}/payload.bin"), handle)
+    }
+
+    #[test]
+    fn store_path_rejects_traversal_and_normalizes_valid_paths() {
+        let scratch = fresh_scratch_dir("store-path");
+        let store = Rc::new(VirtualStore::new(None, None));
+        let mut tree = VirtualNode::empty_directory();
+        tree.insert(&[b"sub".to_vec(), b"hello.txt".to_vec()], VirtualNode::text(b"hi".to_vec()))
+            .expect("insert");
+        tree.insert(&[b"leak".to_vec()], VirtualNode::Symlink {
+            target: b"/etc/passwd".to_vec(),
+        })
+        .expect("insert leak");
+        let existing = nar_store_path("existing", tree.nar_digest().expect("digest").sha256).expect("store path");
+        store.register(
+            &existing,
+            StoreObjectSource::Tree(Arc::new(tree)),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeInput,
+        );
+        let abs = existing.to_absolute_path();
+        let base = existing.to_basename();
+
+        for rejected in [
+            format!(r#"builtins.storePath "{abs}/../../../etc/passwd""#),
+            format!(r#"builtins.storePath "{abs}/sub/../sub/hello.txt""#),
+            format!(r#"builtins.storePath "nix/store/{base}""#),
+            r#"builtins.storePath "/etc/passwd""#.to_owned(),
+            r#"builtins.storePath "/nix/store/not-a-valid-store-base""#.to_owned(),
+            format!(r#"builtins.storePath "{abs}/missing""#),
+            format!(r#"builtins.storePath "{abs}/leak""#),
+        ] {
+            let result = eval_in_store(&scratch, Rc::clone(&store), NetworkPolicy::Offline, &rejected);
+            assert!(!result.errors.is_empty(), "expected failure for {rejected}");
+        }
+
+        let normalized = eval_in_store(
+            &scratch,
+            Rc::clone(&store),
+            NetworkPolicy::Offline,
+            &format!(
+                r#"let p = builtins.storePath "/nix/store//{base}/./sub//hello.txt";
+                   in builtins.toJSON {{ path = p; hasCtx = builtins.hasContext p; ctx = builtins.getContext p; }}"#
+            ),
+        );
+        assert!(normalized.errors.is_empty(), "errors: {:?}", normalized.errors);
+        let Some(Value::String(json)) = normalized.value else {
+            panic!("expected string");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(json.to_str().expect("utf8")).expect("json");
+        assert_eq!(parsed["path"], format!("{abs}/sub/hello.txt"));
+        assert_eq!(parsed["hasCtx"], true);
+        assert_eq!(parsed["ctx"][&abs]["path"], true);
+
+        let root_norm = eval_in_store(
+            &scratch,
+            Rc::clone(&store),
+            NetworkPolicy::Offline,
+            &format!(r#"builtins.storePath "{abs}/""#),
+        );
+        assert!(root_norm.errors.is_empty(), "errors: {:?}", root_norm.errors);
+        let Some(Value::String(root_text)) = root_norm.value else {
+            panic!("expected string");
+        };
+        assert_eq!(root_text.to_str().expect("utf8"), abs);
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn fetchurl_respects_offline_policy_and_http_limits() {
+        let scratch = fresh_scratch_dir("fetchurl-limits");
+        let payload = b"0123456789abcdef0123456789abcdef".to_vec();
+        let sri = NixHash::Sha256(sha256_of(&payload)).to_sri_string();
+
+        let offline = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Offline,
+            &format!(r#"builtins.fetchurl {{ url = "http://127.0.0.1:9/x"; sha256 = "{sri}"; }}"#),
+        );
+        assert!(!offline.errors.is_empty(), "offline fetchurl must fail");
+
+        let (small_limit_url, h1) = spawn_http_once(payload.clone());
+        let tight_limits = HttpLimits {
+            max_download_bytes: 8,
+            ..HttpLimits::default()
+        };
+        let too_large = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(tight_limits),
+            &format!(r#"builtins.fetchurl {{ url = "{small_limit_url}"; sha256 = "{sri}"; }}"#),
+        );
+        let _ = h1.join();
+        assert!(!too_large.errors.is_empty(), "body exceeding HttpLimits must fail");
+
+        let (ok_url, h2) = spawn_http_once(payload.clone());
+        let ok_limits = HttpLimits {
+            max_download_bytes: 64,
+            ..HttpLimits::default()
+        };
+        let ok = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(ok_limits),
+            &format!(r#"builtins.readFile (builtins.fetchurl {{ url = "{ok_url}"; sha256 = "{sri}"; }})"#,),
+        );
+        h2.join().expect("server thread");
+        assert!(ok.errors.is_empty(), "errors: {:?}", ok.errors);
+        let Some(Value::String(read_back)) = ok.value else {
+            panic!("expected string");
+        };
+        assert_eq!(read_back.as_bytes(), payload.as_slice());
+
+        // > 10 MiB payload proves ureq v3's 10 MiB default body cap is raised to MAX_FETCHURL_BYTES.
+        let large_payload = vec![b'A'; 11 * 1024 * 1024];
+        let large_sri = NixHash::Sha256(sha256_of(&large_payload)).to_sri_string();
+        let (large_url, h3) = spawn_http_once(large_payload);
+        let large_res = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(HttpLimits::default()),
+            &format!(r#"builtins.fetchurl {{ url = "{large_url}"; sha256 = "{large_sri}"; name = "big.bin"; }}"#),
+        );
+        h3.join().expect("large server thread");
+        assert!(large_res.errors.is_empty(), "11 MiB fetchurl failed: {:?}", large_res.errors);
+        let Some(Value::String(large_path)) = large_res.value else {
+            panic!("expected store path string");
+        };
+        assert!(large_path.to_str().expect("utf8").ends_with("-big.bin"));
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    fn git_ok(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn fetch_git_supports_url_and_attrset_and_registers_store_tree() {
+        let scratch = fresh_scratch_dir("fetch-git");
+        let repo = scratch.join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("default.nix"), "\"hello-from-git\"\n").expect("write default.nix");
+        fs::write(repo.join("greeting.txt"), "hi\n").expect("write greeting.txt");
+        git_ok(&repo, &["add", "default.nix", "greeting.txt"]);
+        git_ok(&repo, &[
+            "-c",
+            "user.name=Mantle Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let rev = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let repo_url = format!("file://{}", repo.display());
+
+        let url_expr = format!(
+            r#"let g = builtins.fetchGit "{repo_url}";
+               in builtins.toJSON {{
+                 storePath = g.outPath;
+                 hasCtx = builtins.hasContext g.outPath;
+                 ctx = builtins.getContext g.outPath;
+                 rev = g.rev;
+                 shortRev = g.shortRev;
+                 revCount = g.revCount;
+                 lastModified = g.lastModified;
+                 lastModifiedDate = g.lastModifiedDate;
+                 narHash = g.narHash;
+                 submodules = g.submodules;
+                 imported = import g;
+                 greeting = builtins.readFile "${{g}}/greeting.txt";
+               }}"#
+        );
+        let res = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(HttpLimits::default()),
+            &url_expr,
+        );
+        assert!(res.errors.is_empty(), "fetchGit URL failed: {:?}", res.errors);
+        let Some(Value::String(json)) = res.value else {
+            panic!("expected string");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(json.to_str().expect("utf8")).expect("json");
+        let out_path = parsed["storePath"].as_str().expect("storePath");
+        assert!(out_path.starts_with("/nix/store/") && out_path.ends_with("-source"), "{out_path}");
+        assert_eq!(parsed["hasCtx"], true);
+        assert_eq!(parsed["ctx"][out_path]["path"], true);
+        assert_eq!(parsed["rev"], rev);
+        assert_eq!(parsed["shortRev"], &rev[..7]);
+        assert_eq!(parsed["revCount"], 1);
+        let last_mod = parsed["lastModified"].as_u64().expect("lastModified");
+        assert!(last_mod > 0);
+        assert_eq!(parsed["lastModifiedDate"], last_modified_date(last_mod));
+        let nar_hash = parsed["narHash"].as_str().expect("narHash");
+        assert!(nar_hash.starts_with("sha256-"), "{nar_hash}");
+        assert_eq!(parsed["submodules"], false);
+        assert_eq!(parsed["imported"], "hello-from-git");
+        assert_eq!(parsed["greeting"], "hi\n");
+
+        let attr_expr = format!(
+            r#"let g = builtins.fetchGit {{
+                 url = "{repo_url}";
+                 rev = "{rev}";
+                 ref = "main";
+                 submodules = false;
+                 shallow = false;
+                 allRefs = false;
+                 narHash = "{nar_hash}";
+                 name = "custom-git";
+               }};
+               in builtins.toJSON {{
+                 storePath = g.outPath;
+                 rev = g.rev;
+                 narHash = g.narHash;
+                 imported = import g;
+               }}"#
+        );
+        let attr_res = eval_in_store(
+            &scratch,
+            Rc::new(VirtualStore::new(None, None)),
+            NetworkPolicy::Online(HttpLimits::default()),
+            &attr_expr,
+        );
+        assert!(attr_res.errors.is_empty(), "fetchGit attrset failed: {:?}", attr_res.errors);
+        let Some(Value::String(attr_json)) = attr_res.value else {
+            panic!("expected string");
+        };
+        let attr_parsed: serde_json::Value = serde_json::from_str(attr_json.to_str().expect("utf8")).expect("json");
+        assert!(attr_parsed["storePath"].as_str().expect("storePath").ends_with("-custom-git"));
+        assert_eq!(attr_parsed["rev"], rev);
+        assert_eq!(attr_parsed["narHash"], nar_hash);
+        assert_eq!(attr_parsed["imported"], "hello-from-git");
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }
