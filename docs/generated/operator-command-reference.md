@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `b70cddde7dc726a9caf311ddd6f8da052bbe96f7ba80a4fa3132f44e62fefeae`
+Catalog BLAKE3: `7fa968666fa9f2883766ce66626ad24d2c333584b574f4ef7a8b2ce7cfa7cc97`
 
 ## Daily commands
 
@@ -33,7 +33,7 @@ Validate project manifest, lockfile, and generated inputs
 
 ### `mantle doctor`
 
-Run no-mutate operator preflight checks for a workflow profile
+Run operator preflight checks for a workflow profile (no-mutate unless `--repair` is passed)
 
 - Mutation: `none`
 - Network: `none`
@@ -60,66 +60,21 @@ Show resolved input state from the lockfile
 
 ## Advanced commands
 
-### `mantle artifact`
+### `mantle add`
 
-Frontend-neutral admitted artifact commands
+Add packages to `mantle.ncl` / `crunch.ncl` devShell cleanly (like `cargo add`)
 
-- Mutation: `none`
+- Mutation: `project-files`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle artifact export`
+### `mantle adopt`
 
-Validate and receipt a spec-admitted frontend artifact export
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle artifact import`
-
-Import local content into Mantle's frontend artifact store
+60-second universal on-ramp: adopt an existing ELF64 binary, Nix store entry directory, OCI layer directory, or Cargo target binary into `/mantle/store/<blake3-32>-<name>` via pure Rust `$ORIGIN` relocation + `MANTLEPROV01` provenance stamping (zero patchelf/nix-daemon)
 
 - Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle artifact oci-export`
-
-Project admitted frontend objects into an atomic local OCI image layout
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle artifact oci-import`
-
-Verify and admit a local OCI image layout into the Mantle object store
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle artifact oci-pull`
-
-Pull immutable OCI image and Mantle metadata manifests, then admit the exact layout
-
-- Mutation: `store-state`
-- Network: `required`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle artifact oci-push`
-
-Publish an admitted local OCI layout through a bounded registry transport
-
-- Mutation: `store-state`
-- Network: `required`
+- Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -258,171 +213,270 @@ Show witness attestations from a verification directory
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle bootstrap`
+### `mantle completions`
 
-Generate bootstrap seeds or validate bootstrap runtime evidence
+Generate dynamic shell completion scripts (`fish`, `zsh`, `bash`, `nu`)
 
 - Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle daemon`
+
+Talk to the persistent `mantled` incremental DICE + `.rmeta` pipelining daemon (`status`, `build`, `query`, `stop`)
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle daemon build`
+
+Build a Cargo workspace via `mantled` with true 2-stage `.rmeta` + `.rlib` pipelining and optional SLSA-4 stamping
+
+- Mutation: `store-state`
 - Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle bootstrap capabilities`
+### `mantle daemon cargo-build`
 
-Report executable and unsupported source-root operations from live host observations
+Build a real Cargo workspace end-to-end through warm `mantled` (`build.rs`, `proc-macro`, `crates.io`, features, `.cas/`)
 
-- Mutation: `none`
+- Mutation: `store-state`
 - Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle bootstrap elf-relocate`
+### `mantle daemon cpp-build`
 
-Rewrite declared dynamic ELF references before a build output is published
+Build a C/C++ shared-library + binary manifest through warm `mantled` (auto-PCH + ELF ABI cutoff + sub-ms inotify no-op)
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle daemon query`
+
+Run a graph query (`rdeps(...)`, `deps(...)`, `//...`) through the warm `mantled` daemon
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle daemon status`
+
+Ping `mantled` and print its live epoch, watched dirs, fleet peers, and Ed25519 signing key
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle daemon stop`
+
+Gracefully shut down `mantled` and flush its cross-restart snapshot
 
 - Mutation: `store-state`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle bootstrap full-source-provider-admit`
+### `mantle dag`
 
-Bind a normalized full-source C/C++ provider to an expected BLAKE3 identity
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap full-source-rust-host-tools`
-
-Materialize receipt-bound Make, CMake, Python, Perl, and BusyBox evidence
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap native-toolchain-closure`
-
-Materialize a zero-seed source-built native toolchain closure manifest
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap parity-report`
-
-Produce the deterministic whole-bootstrap parity gap report
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap rust-source-provider`
-
-Materialize or import a source-built Rust provider after validation
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap trust-report`
-
-Verify a copied fixed-point evidence bundle without executing a proof
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-source-built-fixed-point-trust-report-v1`
-
-### `mantle bootstrap validate`
-
-Run build-profile preflight, build a bootstrap derivation, and save evidence
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap-pin`
-
-Check or apply reviewable bootstrap source pin updates
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle bootstrap-pin apply`
-
-Verify and apply a reviewed plan to TOML pins and derived Nickel readers
-
-- Mutation: `project-files`
-- Network: `required`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-bootstrap-pin-apply-v1`
-
-### `mantle bootstrap-pin check`
-
-Poll all declared upstream releases and save a preimage-bound plan
-
-- Mutation: `project-files`
-- Network: `required`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-bootstrap-pin-plan-v1`
-
-### `mantle cargo-build-bundle`
-
-Export, verify, or replay an immutable Cargo-planned build bundle
+Language-agnostic polyglot action DAG execution with pluggable early cutoff (Go, Zig, TypeScript, Python, Native ABI, Codegen)
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle cargo-build-bundle export`
+### `mantle dag build`
 
-Copy explicitly supplied existing transports into a canonical immutable directory
+Execute a language-agnostic polyglot action DAG manifest with pluggable early cutoff & `.cas/`
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle debug`
+
+Instant time-travel sandbox debugger for `mantle.flake-replay.v1` bundles and `mantle.debug-snapshot.v1` snapshots
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle diff`
+
+Show an `nvd`-style closure diff (added, removed, changed, net delta bytes) between two store paths
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle direnv`
+
+Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`, `bash`, `sh`)
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle direnv export`
+
+Fast-path content-addressed shell environment export (sub-5ms warm cache hit, zero `.direnv/` clutter)
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle direnv hook`
+
+Emit a direct zero-direnv native shell auto-activation hook (`nu`, `zsh`, `fish`, `bash`, `sh`)
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf`
+
+ELF64 Shrinkwrap, `storeld` symbol indexing, and O(1) provenance stamping
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf abi`
+
+Extract canonical ELF64 `.dynsym` exported ABI surface & `mantle.elf-abi.v1` BLAKE3 digest
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf abi-diff`
+
+Compare exported ELF64 `.dynsym` ABIs between two shared libraries for zero-rebuild early cutoff
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf composefs-emit`
+
+Emit deterministic `mantle.composefs-image.v1` manifest + `fs-verity` SHA-256 Merkle roots backed by Aspen CAS
 
 - Mutation: `project-files`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-cargo-build-bundle-report-v1`
+- JSON schema: `mantle-command-json-v1`
 
-### `mantle cargo-build-bundle inspect`
+### `mantle elf composefs-verify`
 
-Read bounded canonical metadata without importing, trusting, or executing it
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-cargo-build-bundle-v1`
-
-### `mantle cargo-build-bundle replay`
-
-Verify first, import the existing transports, then replay the frozen graph without planning
-
-- Mutation: `project-and-store`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-cargo-build-bundle-report-v1`
-
-### `mantle cargo-build-bundle verify`
-
-Verify all payloads, native admission and existing signed receipt chains without writes
+Verify a `mantle.composefs-image.v1` manifest + every CAS object BLAKE3 and `fs-verity` SHA-256 Merkle root
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-cargo-build-bundle-report-v1`
+- JSON schema: `mantle-command-json-v1`
 
-### `mantle dependents`
+### `mantle elf cpp-build`
 
-List graph dependents of an identity or alias
+Build a C/C++ shared-library + binary manifest with ELF `.dynsym` ABI early cutoff & local CAS
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf make-relocatable`
+
+Pure-Rust ELF64 relocator (`$ORIGIN` or store-prefix mode, zero `patchelf`/`readelf`)
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf minify-closure`
+
+Minify an ELF64 closure by pruning dead `.so` libs, sealing `$ORIGIN` headers, and emitting a `storeld` link plan
+
+- Mutation: `store-state`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf read`
+
+Read `.note.mantle.provenance` from an ELF64 binary in O(1) constant memory
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf shrinkwrap`
+
+Inspect ELF64 `DT_NEEDED` Shrinkwrap plan and optional `storeld` symbol offset table & codegen
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf stamp`
+
+Stamp `.note.mantle.provenance` into an ELF64 binary in O(1) constant memory
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf stamp-provenance`
+
+Stamp signed `.note.mantle.provenance` + O(1) `MANTLEPROV01` EOF trailer for Linux 7.3 BPF-LSM
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf storeld-bench`
+
+Benchmark `storeld` `O(store paths)` codegen and live trampoline dispatch vs `dlsym`
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf storeld-emit`
+
+Emit real `O(store paths)` `storeld` assembly trampolines (`.s`) and C loader (`loader.c`)
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle elf verify-provenance`
+
+Cryptographically verify `.note.mantle.provenance` + `MANTLEPROV01` EOF trailer against trusted Ed25519 pubkey(s)
 
 - Mutation: `none`
 - Network: `none`
@@ -431,127 +485,10 @@ List graph dependents of an identity or alias
 
 ### `mantle eval`
 
-Evaluate a .ncl file and print the derivation JSON (no build)
+Evaluate a .ncl file in-process and print canonical JSON (zero nickel subprocesses)
 
 - Mutation: `none`
 - Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle export`
-
-Export declared Nickel data to a deterministic external JSON payload and receipt
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle filegen`
-
-Plan or explicitly apply project-declared generated files
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle filegen apply`
-
-Apply a reviewed generated-file plan after drift checks
-
-- Mutation: `project-files`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle filegen plan`
-
-Render a no-mutate generated-file plan
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import`
-
-Validate and plan from lowered foreign derivation import artifacts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import audit`
-
-Audit one realized foreign closure from signed PathInfo and castore facts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import plan`
-
-Emit a receipt-bound Mantle executable plan from lowered foreign import artifacts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import prepare-sources`
-
-Bind local source payloads into an admitted foreign source bundle
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import produce-aterm`
-
-Lower explicit prefix-aware ATerm derivations into foreign import artifacts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import produce-backend`
-
-Run a registered Nix producer backend (fix or host-nix) and lower its `.drv` closure
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import produce-nix`
-
-Lower concrete Nix derivation facts into foreign import artifacts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import realize`
-
-Realize an admitted executable plan through Mantle's scheduler and store
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle foreign-import validate`
-
-Validate lowered foreign derivation graph, package-index, policy, and optional receipt JSON
-
-- Mutation: `store-state`
-- Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -564,48 +501,39 @@ Show a semantic build graph rooted at an output/proof/source identity or alias
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle import`
+### `mantle ide`
 
-Import external project metadata into Mantle-owned build files
+Zero-contention IDE project generators (`rust-project.json` for `rust-analyzer`)
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle ide cargo-build`
+
+Build a real Cargo workspace end-to-end (build.rs, proc-macro, crates.io registry, features, and local .cas/)
 
 - Mutation: `store-state`
 - Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle import cargo`
+### `mantle ide cargo-graph`
 
-Plan or apply a Cargo workspace scaffold for the offline Cargo build lane
+Lower a real `Cargo.lock` + workspace + local registry/vendor tree into a lock-free dependency graph (with proc-macro & build.rs detection)
 
-- Mutation: `store-state`
-- Network: `optional`
+- Mutation: `none`
+- Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle import pins`
+### `mantle ide rust-project`
 
-Plan or apply external pin files into Mantle project files
+Emit a zero-contention `rust-project.json` for `rust-analyzer` directly from workspace TOMLs
 
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle import pins apply`
-
-Apply a blocker-free pin import plan immediately after recomputing it
-
-- Mutation: `project-and-store`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle import pins plan`
-
-Render a no-mutate pin import plan
-
-- Mutation: `store-state`
-- Network: `optional`
+- Mutation: `project-files`
+- Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -614,15 +542,6 @@ Render a no-mutate pin import plan
 Initialize a new Mantle project (manifest, lockfile, .mantle/)
 
 - Mutation: `project-files`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle list-stale`
-
-List inputs that would change on refresh (read-only)
-
-- Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
@@ -696,6 +615,24 @@ Compare two contracted snapshots and write one deterministic impact report
 
 - Mutation: `none`
 - Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mantlepkgs minify`
+
+Partially evaluate and minify a verified Mantlepkgs cohort generation (Autoconf CSE, verbatim collapse, tool substitution)
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mantlepkgs minify-prove`
+
+Execute original vs minified builds, prove bit-identical BLAKE3 output equivalence, and emit a witness receipt
+
+- Mutation: `store-state`
+- Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -834,36 +771,81 @@ Replay a saved index and publish deterministic receipts and revision groups
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle nix-free-demo`
+### `mantle migrate-flake`
 
-Validate or render the bounded Nix-free fixed-point demo bundle profile
+Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix `mantle.ncl` with optional dual-stack `.envrc` and `flake.nix` compat shim
+
+- Mutation: `project-files`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mount`
+
+Mount live FUSE 3 filesystems (`store` lazy `/nix/store`, `omnibin` zero-install `$PATH`)
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle nix-free-demo generate`
+### `mantle mount bao-range`
 
-Generate a self-contained Nix-free demo bundle from explicit evidence inputs
+Mount a 16 KiB Bao chunk-range-streaming FUSE 3 tree (never downloads untouched pages of huge artifacts)
+
+- Mutation: `none`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mount omnibin`
+
+Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mount store`
+
+Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR fetch)
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle mount virtual`
+
+Mount a zero-materialization FUSE 3 virtual output tree backed by Bao/Iroh `BlobTicket`s
+
+- Mutation: `none`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle onboard`
+
+Guided Nix -> Mantle readiness audit, command Rosetta Stone, and graduated onramp
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle nix-free-demo readme`
+### `mantle platform`
 
-Render the operator README from a Nix-free demo bundle machine summary JSON file
+Inspect OS-agnostic host platform profile, Linux remote-offload routing, service manifests, and crate portability audits
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle nix-free-demo validate`
+### `mantle plumbing`
 
-Validate a Nix-free demo bundle machine summary JSON file
+List all advanced, compatibility, bootstrap, and internal plumbing commands
 
 - Mutation: `none`
 - Network: `none`
@@ -942,270 +924,18 @@ Select an existing generation after current output admission
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-user-profile-report-v1`
 
-### `mantle receipt`
+### `mantle pull`
 
-Export, list, verify, and import portable receipt bundles
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle receipt bundle`
-
-Receipt bundle operations
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle receipt bundle export`
-
-Export a portable receipt bundle from explicit evidence records and local output state
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle receipt bundle import`
-
-Import a verified receipt bundle into Mantle evidence state
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle receipt bundle list`
-
-List receipt bundle metadata
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle receipt bundle verify`
-
-Verify receipt bundle structure, trust snapshot, completeness, and optional local output facts
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle refactor`
-
-Plan, check, or apply structured refactor/migration sessions
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle refactor apply`
-
-Explicitly apply a bounded structured refactor session
+Download and Bao-verify a file from an Iroh `BlobTicket`
 
 - Mutation: `project-files`
-- Network: `none`
+- Network: `required`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle refactor check`
+### `mantle query`
 
-Alias for plan; exits non-zero when conflicts exist
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle refactor list`
-
-Show available structured refactor sessions
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle refactor plan`
-
-Plan/check a structured refactor session without mutating files
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release`
-
-Create or verify a release evidence bundle
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release attest`
-
-Create and sign a release attestation for a verified release bundle
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release create`
-
-Create a release evidence bundle from local artifacts
-
-- Mutation: `store-state`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release function-address-bind`
-
-Bind bundle-local function-address evidence into a Cairn-ready Mantle receipt
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release gauntlet`
-
-Validate, canonicalize, and aggregate reproducibility gauntlet evidence
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release gauntlet canonicalize`
-
-Validate and rewrite a gauntlet report as canonical compact JSON
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release gauntlet continuous`
-
-Aggregate current track evidence into a continuous gauntlet report
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release gauntlet strict-hermeticity-regression`
-
-Evaluate the strict hermeticity regression suite plan and fixture evidence
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release global-reproducibility`
-
-Evaluate a digest-bound universe before making any global reproducibility claim
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release global-reproducibility-evidence`
-
-Derive global reproducibility surface evidence from a verified release bundle
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release nix-witness`
-
-Compare release bundle artifacts against located Nix-built artifacts and emit a Nix witness receipt
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release reproduce`
-
-Rebuild and compare published release artifacts, then write a reproducibility report
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release transport`
-
-Pack, inspect, or unpack an opt-in chaptered release transport
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release transport inspect`
-
-Inspect and validate a chaptered release transport directory
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release transport pack`
-
-Pack a verified release directory into a chaptered transport directory
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release transport unpack`
-
-Unpack a validated chaptered transport into a verified release directory
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release verify`
-
-Verify a release evidence bundle using bundle-local contents only
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release witness-export`
-
-Export a portable witness-request directory from verified public artifacts
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle release witness-rebuild`
-
-Replay an exported witness request into witness sidecars and rebuild audit evidence
+Query the build target graph (`//...`, `deps()`, `rdeps()`, `somepath()`, `allpaths()`, `kind()`, `+`/`-`/`^`)
 
 - Mutation: `none`
 - Network: `none`
@@ -1509,6 +1239,15 @@ Rotate service keys and invalidate tickets tied to older verifier key ids
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle rm`
+
+Remove packages from `mantle.ncl` / `crunch.ncl` devShell
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle run`
 
 Build and run an executable from a project package or .ncl file
@@ -1518,171 +1257,144 @@ Build and run an executable from a project package or .ncl file
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle rust-cache`
+### `mantle sbom`
 
-Operate the daemon-backed Rust compiler cache
+Generate a deterministic CycloneDX 1.5 or SPDX 2.3 SBOM JSON document from `Cargo.lock`
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle search`
+
+Search local store paths and indexed nixpkgs binaries/attributes in <10ms
+
+- Mutation: `none`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve`
+
+Start Mantle daemons (`cache`, `grpc`, `nix-daemon`, `eval`, `mesh`)
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle rust-cache serve`
+### `mantle serve cache`
 
-Serve bounded rustc wrapper requests from one user-owned cache daemon
+Serve a Harmonia-compatible Nix HTTP binary cache
+
+- Mutation: `none`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve daemon`
+
+Start the unified `mantled` incremental DICE + Linux `inotify` + `.rmeta` Cargo pipelining daemon
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve eval`
+
+Start the persistent incremental Nickel evaluation daemon
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve eval ping`
+
+Probe a running eval daemon for liveness and live cache telemetry without evaluating
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve eval query`
+
+Query a running persistent incremental Nickel 1.18 evaluation daemon
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve eval serve`
+
+Run a persistent loopback incremental Nickel 1.18 evaluation daemon
+
+- Mutation: `store-state`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle serve grpc`
+
+Serve the `nix.remote.NixRemote` gRPC store & quorum mesh endpoint
 
 - Mutation: `store-state`
 - Network: `required`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle rust-plan`
+### `mantle serve mesh`
 
-Capture Cargo oracle metadata and unit graph as a normalized Rust package plan receipt
+Serve the unified Iroh 1.5.0 store, lookup, gossip, and eval-cache mesh
 
-- Mutation: `none`
-- Network: `none`
+- Mutation: `store-state`
+- Network: `required`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle self-build`
+### `mantle serve nix-daemon`
 
-Build Mantle from its own source (self-hosting)
+Serve the native Nix worker-protocol (`nix-daemon`) Unix socket
 
 - Mutation: `store-state`
 - Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle setup`
+
+One-command environment setup and verification (shims, shell hooks, nix-index, systemd user units)
+
+- Mutation: `project-and-store`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle share`
+
+Share a local file over live Iroh P2P QUIC and mint a Bao-verified `BlobTicket`
+
+- Mutation: `none`
+- Network: `required`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
 ### `mantle shell`
 
-Enter a development shell from the compatibility-named crunch.ncl devShells
+Enter a development shell from crunch.ncl devShells or a bridged Nix flake devShell
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle source`
+### `mantle status`
 
-Plan, export, import, list, and verify source/input bundles
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle`
-
-Source bundle operations
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle bootstrap-profile`
-
-Build a named bootstrap source-bundle profile from local inputs
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle export`
-
-Export a source bundle JSON file
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle hydrate-self-build`
-
-Hydrate a fresh checkout's explicit self-build inputs from a verified bundle
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle import`
-
-Import a source bundle into Mantle source state
-
-- Mutation: `store-state`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle import-store-path`
-
-Attest a pre-existing physical output using its signed PathInfo and actual NAR before pinning source state
-
-- Mutation: `store-state`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle list`
-
-List a source bundle without mutating state
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle plan`
-
-Plan source records without mutating source state
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle preflight`
-
-Compare build-root source requirements with imported source state before building
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle refresh-mantle-source`
-
-Replace only the Mantle source record in a verified source-built profile
-
-- Mutation: `project-files`
-- Network: `required`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle refresh-vendor-inputs`
-
-Replace only the vendored Cargo input record in a verified source-built profile
-
-- Mutation: `project-files`
-- Network: `required`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle source bundle verify`
-
-Verify a bundle and optionally imported source state
-
-- Mutation: `none`
-- Network: `optional`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle stage0-inventory`
-
-Generate a host-tool-free stage0 inventory from explicit seed paths
+One-screen live dashboard of store usage, mounts, daemons, zero-Nix mode, and project context
 
 - Mutation: `none`
 - Network: `none`
@@ -1694,6 +1406,24 @@ Generate a host-tool-free stage0 inventory from explicit seed paths
 Inspect the store's PathInfo database
 
 - Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store add-path`
+
+Ingest a local file or directory into Mantle's local store in pure Rust (zero `nix` binary)
+
+- Mutation: `store-state`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store adopt`
+
+Adopt one or more materialized `<store-prefix>/<hash>-<name>` paths from disk into Mantle's local store
+
+- Mutation: `store-state`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
@@ -1761,6 +1491,96 @@ Realize a validated composition from complete local castore roots
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-composition-receipt-v1`
 
+### `mantle store delta`
+
+Plan, apply, verify, serve, pull, or sync FastCDC chunk-level delta transfers (TCP or Ed25519 QUIC)
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta apply`
+
+Verify and apply a FastCDC delta envelope against a local base file
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta plan`
+
+Plan a verified FastCDC chunk delta envelope from a base file to a target file
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta pull`
+
+Pull and cryptographically verify a target blob over TCP or Ed25519-authenticated QUIC using MPR1/MPD1 FastCDC delta negotiation
+
+- Mutation: `store-state`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta serve`
+
+Serve BLAKE3-indexed blobs or live Mantle store NARs over TCP or Ed25519-authenticated QUIC using the MPR1/MPD1 FastCDC peer delta protocol
+
+- Mutation: `none`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta sync`
+
+Synchronize a manifest or OnixOS `CatalogLock` JSON of BLAKE3-indexed blobs over a single Ed25519-authenticated QUIC session (or TCP fallback) using MPR1/MPD1 FastCDC delta negotiation
+
+- Mutation: `store-state`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store delta verify`
+
+Dry-run cryptographic verification of a FastCDC delta envelope against a base file
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store elf-read-provenance`
+
+Read the `.note.mantle.provenance` section from an ELF64 binary in O(1) constant memory
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store elf-shrinkwrap`
+
+Inspect an ELF64 binary for Shrinkwrap `DT_NEEDED` resolution and optional `storeld` symbol offset indexing
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store elf-stamp-provenance`
+
+Stamp a `.note.mantle.provenance` section into an ELF64 binary in O(1) constant memory
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle store gc`
 
 Plan garbage collection, or execute one accepted unchanged plan
@@ -1770,12 +1590,39 @@ Plan garbage collection, or execute one accepted unchanged plan
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle store graduate-closure`
+
+Discover, immutably relocate in parallel, RUNPATH-verify, optionally TPM2-stamp & BPF-LSM-allowlist, and adopt a complete transitive store closure into `--dest-store`
+
+- Mutation: `store-state`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle store info`
 
-Show detailed PathInfo for a store path
+Show detailed PathInfo for one or more store paths
 
 - Mutation: `none`
 - Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store lazy-hydrate`
+
+Hydrate transitive closure metadata (`.narinfo` + `.ls` only, zero `.nar` downloads) for lazy store mounting
+
+- Mutation: `store-state`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store lazy-mount`
+
+Mount a live read-only FUSE 3 lazy `/nix/store` filesystem (metadata-only hydration, on-demand NAR materialization)
+
+- Mutation: `store-state`
+- Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -1788,6 +1635,15 @@ List all known store paths
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle store omnibin-mount`
+
+Mount a read-only `omnibin` FUSE 3 `$PATH` directory exposing all indexed nixpkgs binaries with zero disk usage until executed
+
+- Mutation: `store-state`
+- Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle store pin`
 
 Pin a logical store path as a retained GC root
@@ -1797,9 +1653,18 @@ Pin a logical store path as a retained GC root
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle store publish-user-store`
+
+Export user-store paths (and their user-store closure) as a flat Nix binary cache directory
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle store pull`
 
-Pull (import) store paths from a binary cache directory or HTTP cache URL
+Pull (import) store paths from one or more binary cache directories, HTTP(S) caches, or S3/R2 buckets
 
 - Mutation: `store-state`
 - Network: `required`
@@ -1808,10 +1673,19 @@ Pull (import) store paths from a binary cache directory or HTTP cache URL
 
 ### `mantle store push`
 
-Push store paths to a binary cache directory
+Push store paths to a local binary cache directory, HTTP(S) cache, or S3/R2 bucket
 
 - Mutation: `store-state`
 - Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store relocate`
+
+Immutably relocate an existing `/nix/store/<32>-<name>` (or un-relocated store entry) into a brand-new read-only `<dest-store>/<new-hash>-<name>` entry without mutating the source
+
+- Mutation: `store-state`
+- Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -1830,6 +1704,42 @@ List retained GC roots with provenance
 
 - Mutation: `none`
 - Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store sandbox-hash`
+
+Compute the canonical BLAKE3 sandbox-as-input profile digest (`mantle.sandbox-profile.v1`) for this host/process
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store serve-grpc`
+
+Serve a `nix.remote.NixRemote` gRPC store endpoint for `iets --builder grpc://...`
+
+- Mutation: `store-state`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store serve-nix-cache`
+
+Serve a Harmonia-compatible Nix HTTP binary cache directly from Mantle's store
+
+- Mutation: `none`
+- Network: `required`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store serve-nix-daemon`
+
+Serve the authentic Nix worker-protocol (`nix-daemon`) Unix-domain socket backed by Mantle
+
+- Mutation: `store-state`
+- Network: `optional`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -1869,6 +1779,24 @@ Verify NAR hash and trusted signatures of stored paths
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle store verify-guest-image`
+
+Verify a zero-Nix ChaosControl Mantle guest-image manifest (`chaoscontrol.mantle-guest-image.v1`), live-hash every pinned guest artifact on disk, and verify any referenced Fleet TCB CA dir fail-closed
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle store verify-tcb`
+
+Verify a Mantle CA-store Fleet Security TCB directory (`fleet-tcb-pins.json` + all 4 fat `.npkg` v3 bundles) fail-closed
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle test`
 
 Run a declared libtest target through strict signed build admission
@@ -1878,48 +1806,57 @@ Run a declared libtest target through strict signed build admission
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-test-report-v1`
 
-### `mantle transcript`
+### `mantle test-cached`
 
-Execute Markdown Mantle transcripts with isolated store/state defaults
-
-- Mutation: `none`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle transcript run`
-
-Run a Markdown executable transcript
+Content-addressed, auto-sharded, flake-retrying test runner with deterministic replay bundles
 
 - Mutation: `store-state`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle upgrade`
+### `mantle tree`
 
-Migrate project files to the current schema version
-
-- Mutation: `project-files`
-- Network: `none`
-- Exit classes: `policy-rejection, success, usage`
-- JSON schema: `mantle-command-json-v1`
-
-### `mantle wasm-component`
-
-Build a portable WebAssembly component through the pinned production cohort
+Render a colorized closure size tree (self, closure, unique, shared bytes) for a store path
 
 - Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
-### `mantle wasm-component build`
+### `mantle try`
 
-Evaluate a typed Nickel request and execute every available component stage
+Run or enter an instant ephemeral shell with any nixpkgs package or binary (auto-resolves e.g. `rg` -> `ripgrep`)
 
 - Mutation: `store-state`
 - Network: `optional`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle verify`
+
+Offline SLSA-4 binary provenance verification + universal ELF64/Mach-O/PE64/Wasm binary inspector
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle watch`
+
+In-memory `inotify` watch DAG commands (`query`) for zero-stat null builds
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle watch query`
+
+Query the in-memory `inotify` watch DAG for a workspace root (zero-stat null build in `fast-daemon`, cold scan fallback in `mantle`)
+
+- Mutation: `none`
+- Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
@@ -1936,7 +1873,7 @@ Explain why an output/proof identity exists from semantic graph records
 
 ### `mantle develop`
 
-Alias for `shell` (deprecated, use `crunch shell`)
+Compatibility alias for `mantle shell` (mirroring `nix develop`)
 
 - Mutation: `none`
 - Network: `none`

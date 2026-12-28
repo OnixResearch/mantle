@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust ELF64 little-endian (`x86_64` & `aarch64`) relocator and sealed
 //! `VerifiedRelocatableElf` witness.
 //!
@@ -224,34 +226,7 @@ pub struct ElfRelocateReceipt {
 pub fn verify_relocatable_elf64(elf_bytes: &[u8]) -> Result<VerifiedRelocatableElf, RunError> {
     let arch = validate_elf64_le_supported_arch(elf_bytes)?;
     let phdrs = parse_program_headers(elf_bytes)?;
-
-    for ph in &phdrs {
-        if ph.p_type == PT_LOAD {
-            if ph.p_filesz > ph.p_memsz {
-                return Err(RunError::Internal(format!(
-                    "ELF64 PT_LOAD p_filesz ({}) > p_memsz ({})",
-                    ph.p_filesz, ph.p_memsz
-                )));
-            }
-            let end = ph
-                .p_offset
-                .checked_add(ph.p_filesz)
-                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD file span overflow".to_string()))?;
-            if end > elf_bytes.len() as u64 {
-                return Err(RunError::Internal(format!(
-                    "ELF64 PT_LOAD exceeds file size ({end} > {})",
-                    elf_bytes.len()
-                )));
-            }
-            if ph.p_align > 1 && ph.p_align.is_power_of_two() && (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)
-            {
-                return Err(RunError::Internal(format!(
-                    "ELF64 PT_LOAD violates p_vaddr % p_align == p_offset % p_align (vaddr={:#x}, offset={:#x}, align={:#x})",
-                    ph.p_vaddr, ph.p_offset, ph.p_align
-                )));
-            }
-        }
-    }
+    validate_load_segments(elf_bytes, &phdrs)?;
 
     let interp = extract_interp_from_phdrs(elf_bytes, &phdrs)?;
     let dyn_phdr = extract_dynamic_from_phdrs(elf_bytes, &phdrs)?;
@@ -299,6 +274,11 @@ pub fn relocate_elf64_bytes(
     let normalized_dest = validate_mode(mode)?;
 
     let phdrs = parse_program_headers(elf_bytes)?;
+    validate_load_segments(elf_bytes, &phdrs)?;
+    let _ = extract_dynamic_from_sections(elf_bytes)?;
+    let orig_phoff =
+        usize::try_from(read_u64_le(elf_bytes, 32)).map_err(|_| RunError::Internal("e_phoff overflow".to_string()))?;
+
     let orig_interp_entry = find_interp_phdr(&phdrs);
     let orig_interp = match orig_interp_entry {
         Some((idx, ph)) => Some((idx, ph, read_interp_string(elf_bytes, &ph)?)),
@@ -371,18 +351,42 @@ pub fn relocate_elf64_bytes(
         let new_s = new_interp
             .as_ref()
             .ok_or_else(|| RunError::Internal("missing rewritten PT_INTERP string".to_string()))?;
-        let new_len = new_s.len() + 1;
+        let new_len = new_s
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| RunError::Internal("PT_INTERP length overflow".to_string()))?;
         let off = usize::try_from(orig_ph.p_offset)
             .map_err(|_| RunError::Internal("PT_INTERP offset overflow".to_string()))?;
         let orig_sz = usize::try_from(orig_ph.p_filesz)
             .map_err(|_| RunError::Internal("PT_INTERP filesz overflow".to_string()))?;
+        let interp_end =
+            off.checked_add(orig_sz).ok_or_else(|| RunError::Internal("PT_INTERP end overflow".to_string()))?;
+        if interp_end > out.len() || new_s.len() > orig_sz {
+            return Err(RunError::Internal("PT_INTERP in-place rewrite exceeds file bounds".to_string()));
+        }
+        let ph_table_end = orig_phoff
+            .checked_add(phdrs.len().saturating_mul(ELF64_PHDR_SIZE))
+            .ok_or_else(|| RunError::Internal("program header table end overflow".to_string()))?;
+        if off < ELF64_EHDR_SIZE || (off < ph_table_end && orig_phoff < interp_end) {
+            return Err(RunError::Internal("PT_INTERP overlaps ELF64 header or program header table".to_string()));
+        }
+        let ph_base = orig_phoff
+            .checked_add(
+                interp_ph_idx
+                    .checked_mul(ELF64_PHDR_SIZE)
+                    .ok_or_else(|| RunError::Internal("PT_INTERP phdr index overflow".to_string()))?,
+            )
+            .ok_or_else(|| RunError::Internal("PT_INTERP phdr offset overflow".to_string()))?;
+        let ph_entry_end = ph_base
+            .checked_add(ELF64_PHDR_SIZE)
+            .ok_or_else(|| RunError::Internal("PT_INTERP phdr end overflow".to_string()))?;
+        if ph_entry_end > out.len() {
+            return Err(RunError::Internal("PT_INTERP program header out of bounds".to_string()));
+        }
         out[off..off + new_s.len()].copy_from_slice(new_s.as_bytes());
-        for byte in &mut out[off + new_s.len()..off + orig_sz] {
+        for byte in &mut out[off + new_s.len()..interp_end] {
             *byte = 0;
         }
-        let phoff =
-            usize::try_from(read_u64_le(&out, 32)).map_err(|_| RunError::Internal("e_phoff overflow".to_string()))?;
-        let ph_base = phoff + interp_ph_idx * ELF64_PHDR_SIZE;
         write_u64_le(&mut out, ph_base + 32, new_len as u64);
         write_u64_le(&mut out, ph_base + 40, new_len as u64);
         patch_interp_section_header(&mut out, orig_ph.p_offset, orig_ph.p_vaddr, orig_ph.p_offset, new_len as u64)?;
@@ -612,12 +616,18 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         return Err(RunError::Internal(format!("program header count {new_phnum} exceeds ELF64 limit")));
     }
 
-    let max_vaddr_end = orig_phdrs
-        .iter()
-        .filter(|ph| ph.p_type == PT_LOAD)
-        .map(|ph| ph.p_vaddr.saturating_add(ph.p_memsz))
-        .max()
-        .ok_or_else(|| RunError::Internal("ELF64 binary has no PT_LOAD segments".to_string()))?;
+    let mut max_vaddr_end: Option<u64> = None;
+    for ph in orig_phdrs {
+        if ph.p_type == PT_LOAD {
+            let end = ph
+                .p_vaddr
+                .checked_add(ph.p_memsz)
+                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD virtual address span overflow".to_string()))?;
+            max_vaddr_end = Some(max_vaddr_end.map_or(end, |cur| cur.max(end)));
+        }
+    }
+    let max_vaddr_end =
+        max_vaddr_end.ok_or_else(|| RunError::Internal("ELF64 binary has no PT_LOAD segments".to_string()))?;
 
     let new_seg_off = align_up_u64(out.len() as u64, seg_align)?;
     let new_seg_vaddr = align_up_u64(max_vaddr_end, seg_align)?;
@@ -638,7 +648,10 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
             )));
         }
         let rel = cursor;
-        cursor = align_up_u64(cursor.saturating_add(bytes.len() as u64), 16)?;
+        let next_cursor = cursor
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| RunError::Internal("appended segment cursor overflow".to_string()))?;
+        cursor = align_up_u64(next_cursor, 16)?;
         Some((rel, bytes))
     } else {
         None
@@ -684,7 +697,10 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
             )));
         }
         let rel = cursor;
-        cursor = align_up_u64(cursor.saturating_add(new_dynstr.len() as u64), 16)?;
+        let next_cursor = cursor
+            .checked_add(new_dynstr.len() as u64)
+            .ok_or_else(|| RunError::Internal("appended segment .dynstr cursor overflow".to_string()))?;
+        cursor = align_up_u64(next_cursor, 16)?;
         Some((rel, new_dynstr))
     } else {
         None
@@ -697,6 +713,9 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
             .ok_or_else(|| RunError::Internal("relocated ELF file size overflow".to_string()))?,
     )
     .map_err(|_| RunError::Internal("relocated ELF file size exceeds addressable memory".to_string()))?;
+    new_seg_vaddr
+        .checked_add(new_seg_size)
+        .ok_or_else(|| RunError::Internal("relocated ELF virtual address span overflow".to_string()))?;
 
     let mut updated_phdrs: Vec<Elf64Phdr> = orig_phdrs.to_vec();
     for ph in &mut updated_phdrs {
@@ -711,8 +730,12 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
     }
 
     if let (Some((interp_idx, orig_interp_ph)), Some((interp_rel, interp_bytes))) = (orig_interp, &interp_placement) {
-        let interp_off = new_seg_off + *interp_rel;
-        let interp_vaddr = new_seg_vaddr + *interp_rel;
+        let interp_off = new_seg_off
+            .checked_add(*interp_rel)
+            .ok_or_else(|| RunError::Internal("relocated PT_INTERP file offset overflow".to_string()))?;
+        let interp_vaddr = new_seg_vaddr
+            .checked_add(*interp_rel)
+            .ok_or_else(|| RunError::Internal("relocated PT_INTERP virtual address overflow".to_string()))?;
         let interp_len = interp_bytes.len() as u64;
         let ph = &mut updated_phdrs[interp_idx];
         ph.p_offset = interp_off;
@@ -744,15 +767,21 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
     }
 
     if let Some((interp_rel, interp_bytes)) = &interp_placement {
+        let interp_rel_usize = usize::try_from(*interp_rel)
+            .map_err(|_| RunError::Internal("interp relative offset overflow".to_string()))?;
         let dst = seg_off_usize
-            + usize::try_from(*interp_rel)
-                .map_err(|_| RunError::Internal("interp relative offset overflow".to_string()))?;
+            .checked_add(interp_rel_usize)
+            .ok_or_else(|| RunError::Internal("interp write offset overflow".to_string()))?;
         out[dst..dst + interp_bytes.len()].copy_from_slice(interp_bytes);
     }
 
     if let (Some(d), Some((dynstr_rel, new_dynstr))) = (dyn_info, &dynstr_placement) {
-        let dynstr_off = new_seg_off + *dynstr_rel;
-        let dynstr_vaddr = new_seg_vaddr + *dynstr_rel;
+        let dynstr_off = new_seg_off
+            .checked_add(*dynstr_rel)
+            .ok_or_else(|| RunError::Internal("relocated .dynstr file offset overflow".to_string()))?;
+        let dynstr_vaddr = new_seg_vaddr
+            .checked_add(*dynstr_rel)
+            .ok_or_else(|| RunError::Internal("relocated .dynstr virtual address overflow".to_string()))?;
         let dst = usize::try_from(dynstr_off).map_err(|_| RunError::Internal("dynstr offset overflow".to_string()))?;
         out[dst..dst + new_dynstr.len()].copy_from_slice(new_dynstr);
 
@@ -939,12 +968,49 @@ fn validate_elf64_le_supported_arch(bytes: &[u8]) -> Result<Elf64TargetArch, Run
     }
 }
 
+fn validate_load_segments(elf_bytes: &[u8], phdrs: &[Elf64Phdr]) -> Result<(), RunError> {
+    for ph in phdrs {
+        if ph.p_type == PT_LOAD {
+            if ph.p_filesz > ph.p_memsz {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD p_filesz ({}) > p_memsz ({})",
+                    ph.p_filesz, ph.p_memsz
+                )));
+            }
+            let file_end = ph
+                .p_offset
+                .checked_add(ph.p_filesz)
+                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD file span overflow".to_string()))?;
+            if file_end > elf_bytes.len() as u64 {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD exceeds file size ({file_end} > {})",
+                    elf_bytes.len()
+                )));
+            }
+            ph.p_vaddr
+                .checked_add(ph.p_memsz)
+                .ok_or_else(|| RunError::Internal("ELF64 PT_LOAD virtual address span overflow".to_string()))?;
+            if ph.p_align > 1 && ph.p_align.is_power_of_two() && (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)
+            {
+                return Err(RunError::Internal(format!(
+                    "ELF64 PT_LOAD violates p_vaddr % p_align == p_offset % p_align (vaddr={:#x}, offset={:#x}, align={:#x})",
+                    ph.p_vaddr, ph.p_offset, ph.p_align
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_program_headers(bytes: &[u8]) -> Result<Vec<Elf64Phdr>, RunError> {
     let phoff = usize::try_from(read_u64_le(bytes, 32)).unwrap_or(usize::MAX);
     let phentsize = usize::from(read_u16_le(bytes, 54));
     let phnum = usize::from(read_u16_le(bytes, 56));
     if phoff == 0 || phnum == 0 {
         return Ok(Vec::new());
+    }
+    if phoff < ELF64_EHDR_SIZE {
+        return Err(RunError::Internal(format!("ELF64 program header table offset {phoff} overlaps ELF64 header")));
     }
     if phentsize != ELF64_PHDR_SIZE || phnum > MAX_PROGRAMS {
         return Err(RunError::Internal(format!(
@@ -998,6 +1064,19 @@ fn read_interp_string(bytes: &[u8], ph: &Elf64Phdr) -> Result<String, RunError> 
     let end = off.checked_add(sz).ok_or_else(|| RunError::Internal("PT_INTERP span overflow".to_string()))?;
     if end > bytes.len() {
         return Err(RunError::Internal("PT_INTERP truncated".to_string()));
+    }
+    if off < ELF64_EHDR_SIZE {
+        return Err(RunError::Internal("PT_INTERP overlaps ELF64 header".to_string()));
+    }
+    let phoff = usize::try_from(read_u64_le(bytes, 32)).unwrap_or(usize::MAX);
+    let phnum = usize::from(read_u16_le(bytes, 56));
+    if phoff != 0 && phnum != 0 {
+        let ph_end = phoff
+            .checked_add(phnum.saturating_mul(ELF64_PHDR_SIZE))
+            .ok_or_else(|| RunError::Internal("program header table overflow".to_string()))?;
+        if off < ph_end && phoff < end {
+            return Err(RunError::Internal("PT_INTERP overlaps ELF64 program header table".to_string()));
+        }
     }
     let raw = &bytes[off..end];
     let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());

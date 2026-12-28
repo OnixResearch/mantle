@@ -390,14 +390,90 @@ fn virtual_node_for_tracked_path(host: &Path, mode: WorktreeMode) -> Result<Opti
     Ok(Some(node))
 }
 
+fn split_git_relative_path(relative: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut components = Vec::new();
+    for part in relative.split(|byte| *byte == b'/') {
+        if part.is_empty() || part == b"." || part == b".." {
+            return None;
+        }
+        components.push(part.to_vec());
+    }
+    (!components.is_empty()).then_some(components)
+}
+
+fn normal_relative_components(rel: &Path) -> Option<Vec<Vec<u8>>> {
+    let mut components = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => components.push(part.as_encoded_bytes().to_vec()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return None;
+            }
+        }
+    }
+    (!components.is_empty()).then_some(components)
+}
+
+/// Checks via `symlink_metadata` that every intermediate ancestor component
+/// from `repo` down to the parent of `components` is a real directory
+/// (`!is_symlink() && is_dir()`), preventing an intermediate worktree symlink
+/// from capturing external host files as `VirtualNode::HostFile`.
+fn ancestors_are_real_dirs(repo: &Path, components: &[Vec<u8>], cache: &mut BTreeMap<PathBuf, bool>) -> bool {
+    let Some((_, parents)) = components.split_last() else {
+        return true;
+    };
+    let mut cursor = repo.to_path_buf();
+    for component in parents {
+        cursor.push(component.to_str_lossy().as_ref());
+        let is_real_dir = match cache.get(&cursor) {
+            Some(&ok) => ok,
+            None => {
+                let ok =
+                    fs::symlink_metadata(&cursor).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+                cache.insert(cursor.clone(), ok);
+                ok
+            }
+        };
+        if !is_real_dir {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when any strict ancestor of `components` in `tree` is
+/// already a non-directory leaf (for example, an unmerged symlink-vs-directory
+/// D/F conflict).
+fn has_non_dir_ancestor(tree: &VirtualNode, components: &[Vec<u8>]) -> bool {
+    let Some((_, parents)) = components.split_last() else {
+        return false;
+    };
+    let mut current = tree;
+    for component in parents {
+        match current {
+            VirtualNode::Directory(children) => match children.get(component) {
+                Some(child) => current = child,
+                None => return false,
+            },
+            VirtualNode::Regular { .. } | VirtualNode::HostFile { .. } | VirtualNode::Symlink { .. } => {
+                return true;
+            }
+        }
+    }
+    !matches!(current, VirtualNode::Directory(_))
+}
+
 fn insert_relative_node(
     tree: &mut VirtualNode,
-    relative: &[u8],
+    components: &[Vec<u8>],
     host: &Path,
     node: VirtualNode,
 ) -> Result<(), NixEvalError> {
-    let components: Vec<Vec<u8>> = relative.split(|byte| *byte == b'/').map(<[u8]>::to_vec).collect();
-    tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))
+    if has_non_dir_ancestor(tree, components) || matches!(tree.lookup(components), Some(VirtualNode::Directory(_))) {
+        return Ok(());
+    }
+    tree.insert(components, node).map_err(io_context(format!("adding {}", host.display())))
 }
 
 impl SelfSource {
@@ -441,6 +517,7 @@ impl SelfSource {
         let worktree_modes = parse_diff_files_modes(&diff_raw);
         let mut tree = VirtualNode::empty_directory();
         let mut seen_unmerged: BTreeSet<&[u8]> = BTreeSet::new();
+        let mut real_dir_cache: BTreeMap<PathBuf, bool> = BTreeMap::new();
         for entry in staged.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
             let Some((raw_mode, stage, relative)) = parse_ls_files_staged_entry(entry) else {
                 continue;
@@ -453,41 +530,47 @@ impl SelfSource {
             } else {
                 worktree_modes.get(relative).copied().unwrap_or_else(|| WorktreeMode::from_git_mode(raw_mode))
             };
+            let Some(components) = split_git_relative_path(relative) else {
+                continue;
+            };
+            if !ancestors_are_real_dirs(repo, &components, &mut real_dir_cache) {
+                continue;
+            }
             let host = repo.join(relative.to_str_lossy().as_ref());
             let Some(node) = virtual_node_for_tracked_path(&host, mode)? else {
                 continue;
             };
-            insert_relative_node(&mut tree, relative, &host, node)?;
+            insert_relative_node(&mut tree, &components, &host, node)?;
         }
         if matches!(scope, GitListingScope::IncludeUntracked) {
             let others = run_git(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
             for relative in others.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+                let Some(components) = split_git_relative_path(relative) else {
+                    continue;
+                };
+                if !ancestors_are_real_dirs(repo, &components, &mut real_dir_cache) {
+                    continue;
+                }
                 let host = repo.join(relative.to_str_lossy().as_ref());
                 let Some(node) = virtual_node_for_tracked_path(&host, WorktreeMode::Fallback)? else {
                     continue;
                 };
-                insert_relative_node(&mut tree, relative, &host, node)?;
+                insert_relative_node(&mut tree, &components, &host, node)?;
             }
         }
         if let Some(file_name) = ensure_file {
             let host = project_dir.join(file_name);
-            if host.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
-                && let Ok(rel) = host.strip_prefix(repo)
+            if let Ok(rel) = host.strip_prefix(repo)
+                && let Some(components) = normal_relative_components(rel)
+                && ancestors_are_real_dirs(repo, &components, &mut real_dir_cache)
+                && host.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+                && tree.lookup(&components).is_none()
             {
-                let components: Vec<Vec<u8>> = rel
-                    .components()
-                    .filter_map(|component| match component {
-                        std::path::Component::Normal(part) => Some(part.as_encoded_bytes().to_vec()),
-                        _ => None,
-                    })
-                    .collect();
-                if tree.lookup(&components).is_none() {
-                    let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
-                        context: format!("reading {}", host.display()),
-                        source: io::Error::other(error),
-                    })?;
-                    tree.insert(&components, node).map_err(io_context(format!("adding {}", host.display())))?;
-                }
+                let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
+                    context: format!("reading {}", host.display()),
+                    source: io::Error::other(error),
+                })?;
+                insert_relative_node(&mut tree, &components, &host, node)?;
             }
         }
         let digest = tree.nar_digest().map_err(|error| NixEvalError::Io {
@@ -1371,6 +1454,226 @@ derivation {{
         assert_eq!(parsed["hasDirtyRev"], true);
         assert_eq!(parsed["hasCleanRev"], false);
         assert_eq!(parsed["narHash"], expected_hash, "dirty worktree NAR hash must reflect live exec bits & deletions");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn create_symlink_portable(link_path: &Path, target: &str) {
+        let mut sym_nar = Vec::new();
+        nar::encode_tree(&mut sym_nar, &nix_archive::nar::Node::Symlink {
+            target: target.as_bytes(),
+        })
+        .expect("encode symlink nar");
+        nar::restore_path(&sym_nar, link_path).expect("restore symlink");
+    }
+
+    fn run_git_with_stdin(repo: &Path, args: &[&str], stdin_bytes: &[u8]) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=Mantle Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        child.stdin.take().expect("stdin").write_all(stdin_bytes).expect("write git stdin");
+        let output = child.wait_with_output().expect("wait git");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn intermediate_worktree_symlink_blocks_unmerged_and_untracked_host_leak() {
+        let root = temp_project("intermediate-symlink-leak");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET-PAYLOAD\n").expect("write secret");
+        fs::write(outside.join("shell.nix"), "OUTSIDE-SHELL-NIX\n").expect("write outside shell.nix");
+
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("dir")).expect("repo dir");
+        let run = |args: &[&str]| -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Mantle Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    info = {
+      secretExists = builtins.pathExists ./dir/secret.txt;
+      entries = builtins.readDir ./.;
+    };
+  };
+}"#,
+        )
+        .expect("write flake.nix");
+        fs::write(repo.join("dir/secret.txt"), "in-repo-initial\n").expect("write initial");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+        let blob_oid = run(&["rev-parse", "HEAD:dir/secret.txt"]);
+
+        // Put `dir/secret.txt` into an unmerged index state (stage 2 & 3) and replace
+        // intermediate directory `dir` with a symlink pointing outside the repository.
+        let index_info = format!(
+            "0 0000000000000000000000000000000000000000\tdir/secret.txt\n\
+             100644 {blob_oid} 2\tdir/secret.txt\n\
+             100644 {blob_oid} 3\tdir/secret.txt\n"
+        );
+        run_git_with_stdin(&repo, &["update-index", "--index-info"], index_info.as_bytes());
+        fs::remove_dir_all(repo.join("dir")).expect("remove real dir");
+        create_symlink_portable(&repo.join("dir"), &outside.to_string_lossy());
+
+        // 1. Tracked/unmerged flake capture must NOT follow `dir -> <outside>` or capture `dir/secret.txt`
+        //    as a `VirtualNode::HostFile`.
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+        let attr = eval_flake_attr(&repo, &["info"], "x86_64-linux", &opts).expect("flake eval succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&attr.value_json).expect("json");
+        assert_eq!(parsed["secretExists"], false, "unmerged path under symlinked dir must not be captured");
+        assert!(parsed["entries"].get("dir").is_none(), "no fake directory node should be synthesized");
+
+        // Verify the captured VirtualNode tree itself never contains external bytes or `dir/secret.txt`.
+        let captured = SelfSource::from_git_listing(
+            &repo,
+            &repo.join("dir"),
+            GitListingScope::IncludeUntracked,
+            Some("shell.nix"),
+        )
+        .expect("from_git_listing succeeds");
+        let StoreObjectSource::Tree(tree) = &captured.object else {
+            panic!("expected virtual tree for git repo");
+        };
+        assert!(
+            tree.lookup(&[b"dir".to_vec(), b"secret.txt".to_vec()]).is_none(),
+            "unmerged dir/secret.txt through intermediate symlink must be skipped"
+        );
+        assert!(
+            tree.lookup(&[b"dir".to_vec(), b"shell.nix".to_vec()]).is_none(),
+            "ensure_file through intermediate symlink must be skipped"
+        );
+        let nar_bytes = tree.to_nar().expect("encode captured nar");
+        assert!(
+            !nar_bytes.windows(b"OUTSIDE-SECRET-PAYLOAD".len()).any(|w| w == b"OUTSIDE-SECRET-PAYLOAD"),
+            "external file contents must never leak into captured self tree"
+        );
+        assert!(
+            !nar_bytes.windows(b"OUTSIDE-SHELL-NIX".len()).any(|w| w == b"OUTSIDE-SHELL-NIX"),
+            "external shell.nix must never leak into captured self tree"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unmerged_df_symlink_vs_directory_conflict_evaluates_cleanly() {
+        let root = temp_project("df-symlink-conflict");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("target_dir")).expect("target_dir");
+        let run = |args: &[&str]| -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Mantle Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(
+            repo.join("flake.nix"),
+            r#"{
+  outputs = { self }: {
+    info = {
+      entries = builtins.readDir ./.;
+      viaLink = builtins.readFile ./foo/bar.txt;
+    };
+  };
+}"#,
+        )
+        .expect("write flake.nix");
+        fs::write(repo.join("target_dir/bar.txt"), "from-target-dir\n").expect("write target bar");
+        create_symlink_portable(&repo.join("foo"), "target_dir");
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        let sym_oid = run(&["rev-parse", "HEAD:foo"]);
+        let bar_oid = run(&["rev-parse", "HEAD:target_dir/bar.txt"]);
+
+        // Create an unmerged D/F conflict in the git index:
+        //   stage 2: symlink `foo` (mode 120000)
+        //   stage 3: file `foo/bar.txt` (mode 100644)
+        // while `foo -> target_dir` sits on disk and `target_dir/bar.txt` exists.
+        let index_info = format!(
+            "0 0000000000000000000000000000000000000000\tfoo\n\
+             120000 {sym_oid} 2\tfoo\n\
+             100644 {bar_oid} 3\tfoo/bar.txt\n"
+        );
+        run_git_with_stdin(&repo, &["update-index", "--index-info"], index_info.as_bytes());
+
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+        let attr = eval_flake_attr(&repo, &["info"], "x86_64-linux", &opts)
+            .expect("unmerged D/F symlink-vs-directory conflict must evaluate without error");
+        let parsed: serde_json::Value = serde_json::from_str(&attr.value_json).expect("json");
+        assert_eq!(parsed["entries"]["foo"], "symlink");
+        assert_eq!(parsed["viaLink"], "from-target-dir\n");
+
+        // Direct unit check on `insert_relative_node`: inserting `foo/bar` below an
+        // existing non-directory leaf `foo` skips cleanly without error.
+        let mut tree = VirtualNode::empty_directory();
+        insert_relative_node(&mut tree, &[b"foo".to_vec()], Path::new("foo"), VirtualNode::Symlink {
+            target: b"target_dir".to_vec(),
+        })
+        .expect("insert leaf symlink");
+        insert_relative_node(
+            &mut tree,
+            &[b"foo".to_vec(), b"bar.txt".to_vec()],
+            Path::new("foo/bar.txt"),
+            VirtualNode::text(b"conflicting-child".to_vec()),
+        )
+        .expect("D/F child below non-directory leaf must skip cleanly");
+        assert!(matches!(tree.lookup(&[b"foo".to_vec()]), Some(VirtualNode::Symlink { .. })));
 
         let _ = fs::remove_dir_all(&root);
     }

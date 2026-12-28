@@ -19,7 +19,6 @@ use std::fmt;
 use std::path::Path;
 
 use nix_compat::nixbase32;
-use nix_compat::nixhash::HashAlgo;
 use nix_compat::nixhash::NixHash;
 use serde::Deserialize;
 use serde_json::Value;
@@ -394,7 +393,17 @@ impl NarHash {
             value: value.to_owned(),
             reason,
         };
-        match NixHash::from_str(value, Some(HashAlgo::Sha256)) {
+        if value.is_empty() || value.len() > MAX_IDENTIFIER_LEN || has_control(value) {
+            return Err(invalid("is not a valid Nix hash"));
+        }
+        // Reject trailing characters after a 44-byte SHA-256 SRI base64 payload
+        // (`NixHash::from_sri` otherwise truncates at 44 bytes).
+        if let Some(sri_digest) = value.strip_prefix("sha256-")
+            && sri_digest.len() > 44
+        {
+            return Err(invalid("is not a valid Nix hash"));
+        }
+        match NixHash::from_str(value, None) {
             Ok(NixHash::Sha256(digest)) => Ok(Self(digest)),
             Ok(_) => Err(invalid("must be a sha256 hash")),
             Err(_) => Err(invalid("is not a valid Nix hash")),
@@ -662,6 +671,28 @@ struct Attrs<'a> {
     map: &'a serde_json::Map<String, Value>,
 }
 
+fn parse_locked_dir(value: &str) -> Result<LockPath, FlakeLockError> {
+    let path = LockPath::new(value)?;
+    let reject = |reason| FlakeLockError::InvalidValue {
+        what: "dir",
+        value: value.to_owned(),
+        reason,
+    };
+    if value.starts_with('/') || value.starts_with('\\') {
+        return Err(reject("must be a relative subdirectory"));
+    }
+    for component in Path::new(value).components() {
+        match component {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return Err(reject("must not contain '..'")),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(reject("must be a relative subdirectory"));
+            }
+        }
+    }
+    Ok(path)
+}
+
 impl<'a> Attrs<'a> {
     fn opt_str(&self, field: &'static str) -> Result<Option<&'a str>, FlakeLockError> {
         match self.map.get(field) {
@@ -749,7 +780,7 @@ impl<'a> Attrs<'a> {
             spec,
             nar_hash: self.opt_str("narHash")?.map(NarHash::parse).transpose()?,
             last_modified: self.opt_u64("lastModified")?,
-            dir: self.opt_str("dir")?.map(LockPath::new).transpose()?,
+            dir: self.opt_str("dir")?.map(parse_locked_dir).transpose()?,
         })
     }
 
@@ -866,6 +897,9 @@ impl FlakeLock {
 
     /// Builds a lock from already-typed parts, validating the whole graph.
     pub fn from_parts(version: u64, root: NodeKey, nodes: BTreeMap<NodeKey, LockNode>) -> Result<Self, FlakeLockError> {
+        if !(MIN_LOCK_VERSION..=MAX_LOCK_VERSION).contains(&version) {
+            return Err(FlakeLockError::UnsupportedVersion { version });
+        }
         if !nodes.contains_key(&root) {
             return Err(FlakeLockError::UnknownNode {
                 node: root.into_string(),
@@ -874,6 +908,9 @@ impl FlakeLock {
         for (key, node) in &nodes {
             if *key != root && node.locked.is_none() {
                 return Err(FlakeLockError::MissingLocked { node: key.to_string() });
+            }
+            if let Some(dir) = node.locked.as_ref().and_then(|locked| locked.dir.as_ref()) {
+                parse_locked_dir(dir.as_str())?;
             }
             for (input, edge) in &node.inputs {
                 if let InputEdge::Node(target) = edge
@@ -1322,5 +1359,538 @@ mod tests {
         let order: Vec<&str> = lock.resolution_order().into_iter().map(NodeKey::as_str).collect();
         assert_eq!(order, vec!["shared", "a", "z", "root"]);
         assert!(lock.resolve_node_inputs("missing").is_err());
+    }
+
+    #[test]
+    fn adversarial_cyclic_and_overdeep_follows_chains() {
+        // 1. Three-node follows cycle at root: a -> [b] -> [c] -> [a].
+        let three_cycle = lock_with(r#""root": {"inputs": {"a": ["b"], "b": ["c"], "c": ["a"]}}"#);
+        assert!(matches!(FlakeLock::parse(&three_cycle), Err(FlakeLockError::FollowsCycle { .. })));
+
+        // 2. Nested cross-node follows cycle: node_a.x -> [b, y], node_b.y -> [a, x].
+        let nested_cycle = lock_with(&format!(
+            r#""root": {{"inputs": {{"a": "node_a", "b": "node_b"}}}},
+               "node_a": {{"inputs": {{"x": ["b", "y"]}}, "locked": {}}},
+               "node_b": {{"inputs": {{"y": ["a", "x"]}}, "locked": {}}}"#,
+            github_locked("a", REV_A),
+            github_locked("b", REV_B)
+        ));
+        assert!(matches!(FlakeLock::parse(&nested_cycle), Err(FlakeLockError::FollowsCycle { .. })));
+
+        // 3. Asymmetric multi-hop follows cycle: root.a -> [b], root.b -> [a, sub].
+        let asym_cycle = lock_with(r#""root": {"inputs": {"a": ["b"], "b": ["a", "sub"]}}"#);
+        assert!(matches!(FlakeLock::parse(&asym_cycle), Err(FlakeLockError::FollowsCycle { .. })));
+
+        // 4. Follows-induced graph cycle: node_a.dep -> [b], node_b.dep -> [a].
+        let graph_cycle = lock_with(&format!(
+            r#""root": {{"inputs": {{"a": "node_a", "b": "node_b"}}}},
+               "node_a": {{"inputs": {{"dep": ["b"]}}, "locked": {}}},
+               "node_b": {{"inputs": {{"dep": ["a"]}}, "locked": {}}}"#,
+            github_locked("a", REV_A),
+            github_locked("b", REV_B)
+        ));
+        assert!(matches!(FlakeLock::parse(&graph_cycle), Err(FlakeLockError::GraphCycle { .. })));
+
+        // 5. Exact MAX_FOLLOWS_DEPTH boundary: depth == MAX_FOLLOWS_DEPTH succeeds; depth ==
+        //    MAX_FOLLOWS_DEPTH + 1 and depth == 96 fail closed.
+        let build_chain = |links: usize| {
+            let mut inputs: Vec<String> = (0..links).map(|i| format!(r#""i{i}": ["i{}"]"#, i + 1)).collect();
+            inputs.push(format!(r#""i{links}": "leaf""#));
+            lock_with(&format!(
+                r#""root": {{"inputs": {{{}}}}}, "leaf": {{"locked": {}}}"#,
+                inputs.join(", "),
+                github_locked("leaf", REV_A)
+            ))
+        };
+        let exact = FlakeLock::parse(&build_chain(MAX_FOLLOWS_DEPTH)).expect("depth == MAX_FOLLOWS_DEPTH allowed");
+        assert_eq!(exact.resolve_node_inputs("root").expect("resolve").get("i0").map(String::as_str), Some("leaf"));
+
+        for too_deep in [MAX_FOLLOWS_DEPTH + 1, 96] {
+            let err = FlakeLock::parse(&build_chain(too_deep)).expect_err("over-deep follows must fail");
+            assert!(
+                matches!(err, FlakeLockError::FollowsTooDeep {
+                    limit: MAX_FOLLOWS_DEPTH,
+                    ..
+                }),
+                "depth={too_deep}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_lock_versions_and_missing_root() {
+        // Supported schema versions 5..=7 parse cleanly.
+        for supported in MIN_LOCK_VERSION..=MAX_LOCK_VERSION {
+            let doc = format!(r#"{{"nodes": {{"root": {{}}}}, "root": "root", "version": {supported}}}"#);
+            let lock = FlakeLock::parse(&doc).expect("supported version parses");
+            assert_eq!(lock.version(), supported);
+        }
+
+        // Unsupported numeric schema versions (below 5 and above 7) fail closed.
+        for unsupported in [0u64, 1, 2, 3, 4, 8, 9, 99, u64::MAX] {
+            let doc = format!(r#"{{"nodes": {{"root": {{}}}}, "root": "root", "version": {unsupported}}}"#);
+            assert_eq!(FlakeLock::parse(&doc), Err(FlakeLockError::UnsupportedVersion { version: unsupported }));
+            let mut nodes = BTreeMap::new();
+            let root = NodeKey::new("root").expect("root key");
+            nodes.insert(root.clone(), LockNode {
+                inputs: BTreeMap::new(),
+                locked: None,
+                original: None,
+                flake: true,
+                parent: None,
+            });
+            assert_eq!(
+                FlakeLock::from_parts(unsupported, root, nodes),
+                Err(FlakeLockError::UnsupportedVersion { version: unsupported })
+            );
+        }
+
+        // Non-u64 version fields fail closed with JSON error.
+        for bad_version in ["-1", "7.5", r#""7""#, "null", "true", "[]", "{}"] {
+            let doc = format!(r#"{{"nodes": {{"root": {{}}}}, "root": "root", "version": {bad_version}}}"#);
+            assert!(matches!(FlakeLock::parse(&doc), Err(FlakeLockError::Json { .. })), "{bad_version}");
+        }
+
+        // Missing or invalid `root` node fails closed.
+        let empty_nodes = r#"{"nodes": {}, "root": "root", "version": 7}"#;
+        assert_eq!(
+            FlakeLock::parse(empty_nodes),
+            Err(FlakeLockError::UnknownNode {
+                node: "root".to_owned()
+            })
+        );
+
+        let wrong_root_name = format!(
+            r#"{{"nodes": {{"other": {{"locked": {}}}}}, "root": "missing_root", "version": 7}}"#,
+            github_locked("other", REV_A)
+        );
+        assert_eq!(
+            FlakeLock::parse(&wrong_root_name),
+            Err(FlakeLockError::UnknownNode {
+                node: "missing_root".to_owned()
+            })
+        );
+
+        for bad_root_doc in [
+            r#"{"nodes": {"root": {}}, "version": 7}"#,
+            r#"{"nodes": {"root": {}}, "root": "", "version": 7}"#,
+            r#"{"nodes": {"root": {}}, "root": "root\u0000x", "version": 7}"#,
+            r#"{"nodes": {"root": {}}, "root": null, "version": 7}"#,
+            r#"{"nodes": {"root": {}}, "root": 123, "version": 7}"#,
+            r#"{"nodes": {"root": {}}, "root": ["root"], "version": 7}"#,
+        ] {
+            assert!(FlakeLock::parse(bad_root_doc).is_err(), "{bad_root_doc}");
+        }
+    }
+
+    #[test]
+    fn adversarial_malformed_nar_hashes() {
+        let oversized = format!("sha256-{}", "A".repeat(512));
+        let hex_63 = format!("sha256:{}", "a".repeat(63));
+        let hex_65 = format!("sha256:{}", "a".repeat(65));
+        let hex_bad = format!("sha256:{}", "g".repeat(64));
+        // Valid 64-byte sha512 and 20-byte sha1 SRI hashes (wrong algorithm).
+        let sha512_sri = NixHash::Sha512(Box::new([0x42u8; 64])).to_sri_string();
+        let sha1_sri = NixHash::Sha1([0x11u8; 20]).to_sri_string();
+        let md5_sri = NixHash::Md5([0x22u8; 16]).to_sri_string();
+        let truncated_sri = &GITHUB_HASH[..GITHUB_HASH.len() - 2];
+        let trailing_junk = format!("{GITHUB_HASH}EXTRA");
+        let trailing_pad = format!("{GITHUB_HASH}=");
+        let trailing_nl = format!("{GITHUB_HASH}\n");
+        let trailing_nul = format!("{GITHUB_HASH}\0");
+
+        let bad_hashes = [
+            "",
+            "sha256",
+            "sha256-",
+            "sha256:",
+            "sha256-!!!!not-base64!!!!",
+            "sha256-AAAA",
+            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+            truncated_sri,
+            &trailing_junk,
+            &trailing_pad,
+            &sha512_sri,
+            &sha1_sri,
+            &md5_sri,
+            "blake3-N84OgNfnhs3ttOfL9/MPkRBjZO/Nlm4ysrbL7eKmIp8=",
+            "N84OgNfnhs3ttOfL9/MPkRBjZO/Nlm4ysrbL7eKmIp8=",
+            "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sha256:deadbeef",
+            &hex_63,
+            &hex_65,
+            &hex_bad,
+            &trailing_nl,
+            &trailing_nul,
+            &oversized,
+        ];
+
+        for bad in bad_hashes {
+            assert!(NarHash::parse(bad).is_err(), "NarHash::parse must reject {bad:?}");
+            let escaped = serde_json::to_string(bad).expect("json string");
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"locked": {{"type": "path", "path": "./x", "narHash": {escaped}}}}}"#
+            ));
+            assert!(
+                matches!(FlakeLock::parse(&doc), Err(FlakeLockError::InvalidValue { what: "narHash", .. })),
+                "FlakeLock::parse must reject narHash {bad:?}"
+            );
+        }
+
+        // Non-string JSON types for `narHash` must fail closed with WrongFieldType.
+        for bad_json in ["123", "true", "[]", "{}"] {
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"locked": {{"type": "path", "path": "./x", "narHash": {bad_json}}}}}"#
+            ));
+            assert!(matches!(FlakeLock::parse(&doc), Err(FlakeLockError::WrongFieldType { .. })), "{bad_json}");
+        }
+    }
+
+    #[test]
+    fn adversarial_non_string_follows_and_bad_dirs() {
+        // Non-string follows arrays and non-string/non-array input edges.
+        for bad_edge in [
+            "[123]",
+            "[true]",
+            "[null]",
+            "[{}]",
+            r#"[["nested"]]"#,
+            r#"["ok", 42]"#,
+            r#"["ok", null]"#,
+            "42",
+            "true",
+            "null",
+            "{}",
+            r#"[""]"#,
+            r#"["bad/slash"]"#,
+            r#"["has space"]"#,
+            r#"["nul\u0000byte"]"#,
+        ] {
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"ok": "dep", "bad": {bad_edge}}}}},
+                   "dep": {{"locked": {}}}"#,
+                github_locked("dep", REV_A)
+            ));
+            assert!(FlakeLock::parse(&doc).is_err(), "bad input edge {bad_edge} must fail");
+        }
+
+        // Non-string `parent` arrays fail closed.
+        for bad_parent in [
+            "[123]",
+            "[null]",
+            r#""root""#,
+            "42",
+            r#"["bad/slash"]"#,
+            r#"["\u0000"]"#,
+        ] {
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"parent": {bad_parent}, "locked": {{"type": "path", "path": "./a"}}}}"#
+            ));
+            assert!(FlakeLock::parse(&doc).is_err(), "bad parent {bad_parent} must fail");
+        }
+
+        // NUL, control chars, `..`, absolute, empty, and oversized `dir` fields fail closed.
+        let oversized_dir = "a".repeat(MAX_LOCATOR_LEN + 1);
+        for bad_dir in [
+            "",
+            "sub\0dir",
+            "\0",
+            "sub\ndir",
+            "sub\tdir",
+            "..",
+            "../escape",
+            "packages/../../escape",
+            "a/../b",
+            "a/..",
+            "/etc",
+            "/",
+            "/sub/dir",
+            "\\abs",
+            &oversized_dir,
+        ] {
+            let escaped = serde_json::to_string(bad_dir).expect("json string");
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"locked": {{"type": "path", "path": "./mono", "dir": {escaped}}}}}"#
+            ));
+            assert!(
+                matches!(FlakeLock::parse(&doc), Err(FlakeLockError::InvalidValue { .. })),
+                "bad dir {bad_dir:?} must fail closed"
+            );
+        }
+
+        // Non-string `dir` fields fail closed with WrongFieldType.
+        for bad_dir_json in ["123", "true", "[]", "{}"] {
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"locked": {{"type": "path", "path": "./mono", "dir": {bad_dir_json}}}}}"#
+            ));
+            assert!(matches!(FlakeLock::parse(&doc), Err(FlakeLockError::WrongFieldType { .. })), "{bad_dir_json}");
+        }
+
+        // Valid relative `dir` parses cleanly.
+        for good_dir in ["packages/sub", "./packages/sub", "sub"] {
+            let doc = lock_with(&format!(
+                r#""root": {{"inputs": {{"a": "a"}}}},
+                   "a": {{"locked": {{"type": "path", "path": "./mono", "dir": "{good_dir}"}}}}"#
+            ));
+            let lock = FlakeLock::parse(&doc).expect("valid relative dir parses");
+            assert_eq!(
+                lock.node("a").and_then(|n| n.locked.as_ref()).and_then(|l| l.dir.as_ref()).map(LockPath::as_str),
+                Some(good_dir)
+            );
+        }
+    }
+
+    /// Deterministic SplitMix64 generator for reproducible fuzz corpora.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn range(&mut self, upper: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(upper.max(1)).unwrap_or(1)).unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn adversarial_mutated_json_lockfiles_fail_closed_without_panic() {
+        let base_doc = format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "nixpkgs": "nixpkgs", "sub": "sub", "alias": ["sub", "helper"] }} }},
+    "nixpkgs": {{
+      "locked": {{
+        "lastModified": 1700000000,
+        "narHash": "{GITHUB_HASH}",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "{REV_A}",
+        "type": "github"
+      }},
+      "original": {{ "owner": "NixOS", "repo": "nixpkgs", "type": "github" }}
+    }},
+    "sub": {{
+      "inputs": {{ "helper": "helper", "nixpkgs": ["nixpkgs"] }},
+      "locked": {{
+        "type": "git",
+        "url": "https://example.org/repo.git",
+        "rev": "{REV_B}",
+        "ref": "refs/heads/main",
+        "dir": "packages/sub",
+        "narHash": "{GITHUB_HASH}"
+      }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["sub"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{GITHUB_HASH}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+        );
+        let base_value: Value = serde_json::from_str(&base_doc).expect("valid base json");
+        FlakeLock::parse(&base_doc).expect("base lockfile parses");
+
+        let mut rng = SplitMix64(0x5eed_f1a8_10c4_2026);
+        let bad_scalars = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::from(-1i64),
+            Value::from(0u64),
+            Value::from(8u64),
+            Value::from(u64::MAX),
+            Value::from(""),
+            Value::from("..\x00/etc"),
+            Value::from("/etc/passwd"),
+            Value::from("../escape"),
+            Value::from("sha256-bad"),
+            Value::from("sha512-AAAA"),
+            Value::from("not a url"),
+            Value::from("X".repeat(MAX_LOCATOR_LEN + 8)),
+            Value::Array(vec![Value::from(1), Value::from("x")]),
+            Value::Array(vec![Value::Bool(false)]),
+            Value::Object(serde_json::Map::new()),
+        ];
+
+        // Part 1: 240 deterministic guaranteed-invalid JSON mutations across schema,
+        // types, graph invariants, and JSON syntax — every single one must return Err.
+        let mut guaranteed_invalid_count = 0usize;
+
+        // 1a. Truncations at 40 deterministic byte boundaries.
+        let base_bytes = base_doc.as_bytes();
+        for step in 0..40 {
+            let cut = (step * base_bytes.len()) / 40;
+            if let Ok(prefix) = std::str::from_utf8(&base_bytes[..cut]) {
+                assert!(FlakeLock::parse(prefix).is_err(), "truncated lock at {cut} must fail");
+                guaranteed_invalid_count += 1;
+            }
+        }
+
+        // 1b. 160 deterministic structural invalidations on the parsed JSON AST.
+        for case in 0..160 {
+            let mut mutated = base_value.clone();
+            match case % 16 {
+                0 => {
+                    mutated["version"] = Value::from(8u64 + u64::try_from(case).unwrap_or(0));
+                }
+                1 => {
+                    mutated["version"] = Value::from(u64::try_from(case % 5).unwrap_or(0));
+                }
+                2 => {
+                    mutated["root"] = Value::from(format!("missing_{case}"));
+                }
+                3 => {
+                    if let Some(obj) = mutated["nodes"].as_object_mut() {
+                        obj.remove("root");
+                    }
+                }
+                4 => {
+                    mutated["nodes"]["nixpkgs"]["locked"]["narHash"] = Value::from(format!("sha256-corrupt-{case}"));
+                }
+                5 => {
+                    mutated["nodes"]["nixpkgs"]["locked"]["rev"] = Value::from(format!("BADREV{case}"));
+                }
+                6 => {
+                    mutated["nodes"]["sub"]["locked"]["dir"] = match case % 3 {
+                        0 => Value::from(format!("../escape_{case}")),
+                        1 => Value::from(format!("/abs_{case}")),
+                        _ => Value::from(format!("sub\0_{case}")),
+                    };
+                }
+                7 => {
+                    mutated["nodes"]["sub"]["locked"]["url"] = Value::from(format!("no-scheme-{case}"));
+                }
+                8 => {
+                    mutated["nodes"]["root"]["inputs"]["alias"] =
+                        Value::Array(vec![Value::from("sub"), bad_scalars[case % bad_scalars.len()].clone()]);
+                    if mutated["nodes"]["root"]["inputs"]["alias"][1].is_string() {
+                        mutated["nodes"]["root"]["inputs"]["alias"] = Value::Array(vec![Value::from(case)]);
+                    }
+                }
+                9 => {
+                    mutated["nodes"]["root"]["inputs"]["nixpkgs"] = Value::from(format!("dangling_{case}"));
+                }
+                10 => {
+                    mutated["nodes"]["root"]["inputs"]["cycle_a"] = Value::Array(vec![Value::from("cycle_b")]);
+                    mutated["nodes"]["root"]["inputs"]["cycle_b"] = Value::Array(vec![Value::from("cycle_a")]);
+                }
+                11 => {
+                    mutated["nodes"]["nixpkgs"]["locked"] = Value::Null;
+                }
+                12 => {
+                    mutated["nodes"]["nixpkgs"]["locked"]["owner"] = Value::from(format!("../evil_{case}"));
+                }
+                13 => {
+                    mutated["nodes"]["sub"]["locked"]["lastModified"] = Value::from(format!("not-a-u64-{case}"));
+                }
+                14 => {
+                    mutated["nodes"]["helper"]["parent"] = Value::Array(vec![Value::from(case)]);
+                }
+                _ => {
+                    let depth = 140 + (case % 32);
+                    let deeply_nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+                    assert!(FlakeLock::parse(&deeply_nested).is_err(), "deep JSON nesting {depth} must fail");
+                    guaranteed_invalid_count += 1;
+                    continue;
+                }
+            }
+            let text = serde_json::to_string(&mutated).expect("serialize mutated");
+            assert!(FlakeLock::parse(&text).is_err(), "invalid structural mutation #{case} must fail closed");
+            guaranteed_invalid_count += 1;
+        }
+
+        // 1c. 40 deterministic syntax-corrupted JSON documents.
+        for case in 0..40 {
+            let mut bytes = base_bytes.to_vec();
+            let pos = rng.range(bytes.len());
+            match case % 4 {
+                0 => {
+                    // Unescaped NUL byte is always invalid JSON (RFC 8259).
+                    bytes.insert(pos, 0x00);
+                }
+                1 => {
+                    // Duplicate leading brace breaks JSON object grammar.
+                    bytes.insert(0, b'{');
+                }
+                2 => {
+                    // Trailing comma before final closing brace is invalid JSON.
+                    if let Some(last_brace) = bytes.iter().rposition(|b| *b == b'}') {
+                        bytes.insert(last_brace, b',');
+                    }
+                }
+                _ => bytes.extend_from_slice(b" trailing_garbage"),
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                assert!(FlakeLock::parse(text).is_err(), "syntax-corrupted lock #{case} must fail closed");
+                guaranteed_invalid_count += 1;
+            }
+        }
+        assert!(
+            guaranteed_invalid_count >= 240,
+            "expected >= 240 guaranteed-invalid mutations, got {guaranteed_invalid_count}"
+        );
+
+        // Part 2: 128 deterministic seeded raw byte/field fuzz mutations — must NEVER
+        // panic, and any mutation that happens to remain schema-valid must satisfy all
+        // FlakeLock invariants.
+        let mut fuzz_errors = 0usize;
+        for _ in 0..128 {
+            let mut bytes = base_bytes.to_vec();
+            let edits = 1 + rng.range(4);
+            for _ in 0..edits {
+                if bytes.is_empty() {
+                    break;
+                }
+                let idx = rng.range(bytes.len());
+                match rng.range(4) {
+                    0 => bytes[idx] ^= u8::try_from(1 + rng.range(126)).unwrap_or(1),
+                    1 => {
+                        bytes.remove(idx);
+                    }
+                    2 => {
+                        let byte = u8::try_from(rng.range(128)).unwrap_or(0);
+                        bytes.insert(idx, byte);
+                    }
+                    _ => {
+                        let end = (idx + 1 + rng.range(16)).min(bytes.len());
+                        bytes.drain(idx..end);
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            match FlakeLock::parse(&text) {
+                Err(_) => fuzz_errors += 1,
+                Ok(lock) => {
+                    assert!((MIN_LOCK_VERSION..=MAX_LOCK_VERSION).contains(&lock.version()));
+                    assert!(lock.root().is_some());
+                    let order = lock.resolution_order();
+                    assert_eq!(order.last().copied(), Some(lock.root_key()));
+                    for (key, node) in lock.nodes() {
+                        assert!(lock.resolved_inputs(key.as_str()).is_ok());
+                        if let Some(dir) = node.locked.as_ref().and_then(|l| l.dir.as_ref()) {
+                            assert!(!dir.as_str().starts_with('/'));
+                            assert!(!dir.as_str().contains('\0'));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fuzz_errors >= 100,
+            "expected vast majority of byte-mutated locks to fail closed, got {fuzz_errors}/128"
+        );
     }
 }

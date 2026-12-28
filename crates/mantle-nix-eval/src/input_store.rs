@@ -452,6 +452,30 @@ fn join_contained(base: &Path, relative: &Path) -> Option<PathBuf> {
     Some(joined)
 }
 
+/// Lexically and canonically resolves `relative` under `root`, failing closed
+/// with [`InputStoreError::PathEscapesRoot`] if lexical normalization or
+/// symlink canonicalization escapes `root`.
+fn resolve_contained_path(
+    root: &Path,
+    relative: &Path,
+    root_ctx: &'static str,
+    target_ctx: &'static str,
+) -> Result<PathBuf, InputStoreError> {
+    let canonical_root = fs::canonicalize(root).map_err(io_error(root_ctx, root))?;
+    let lexical = join_contained(&canonical_root, relative).ok_or_else(|| InputStoreError::PathEscapesRoot {
+        path: relative.to_path_buf(),
+        root: canonical_root.clone(),
+    })?;
+    let canonical = fs::canonicalize(&lexical).map_err(io_error(target_ctx, &lexical))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(InputStoreError::PathEscapesRoot {
+            path: canonical,
+            root: canonical_root,
+        });
+    }
+    Ok(canonical)
+}
+
 // ---------------------------------------------------------------------------
 // Archive streaming
 // ---------------------------------------------------------------------------
@@ -690,13 +714,12 @@ impl InputStore {
                         .and_then(|parent_node| parent_node.locked.as_ref())
                         .and_then(|locked| locked.dir.as_ref())
                     {
-                        Some(dir) => {
-                            let rel_dir = Path::new(dir.as_str());
-                            join_contained(&parent_root, rel_dir).ok_or_else(|| InputStoreError::PathEscapesRoot {
-                                path: rel_dir.to_path_buf(),
-                                root: parent_root,
-                            })?
-                        }
+                        Some(dir) => resolve_contained_path(
+                            &parent_root,
+                            Path::new(dir.as_str()),
+                            "canonicalizing parent root",
+                            "canonicalizing parent dir",
+                        )?,
                         None => parent_root,
                     }
                 }
@@ -771,13 +794,12 @@ impl InputStore {
         origin: MaterializeOrigin,
     ) -> Result<MaterializedInput, InputStoreError> {
         if let Some(dir) = &source.dir {
-            let rel_dir = Path::new(dir.as_str());
-            if join_contained(&path, rel_dir).is_none() {
-                return Err(InputStoreError::PathEscapesRoot {
-                    path: rel_dir.to_path_buf(),
-                    root: path,
-                });
-            }
+            resolve_contained_path(
+                &path,
+                Path::new(dir.as_str()),
+                "canonicalizing input root",
+                "canonicalizing input dir",
+            )?;
         }
         Ok(MaterializedInput {
             path,
@@ -806,21 +828,7 @@ impl InputStore {
             }
             fs::canonicalize(requested).map_err(io_error("canonicalizing path input", requested))?
         } else {
-            let canonical_base = fs::canonicalize(base).map_err(io_error("canonicalizing path base", base))?;
-            let lexical =
-                join_contained(&canonical_base, requested).ok_or_else(|| InputStoreError::PathEscapesRoot {
-                    path: requested.to_path_buf(),
-                    root: canonical_base.clone(),
-                })?;
-            let canonical = fs::canonicalize(&lexical).map_err(io_error("canonicalizing path input", &lexical))?;
-            // Symlinks inside the base must not lead outside it either.
-            if !canonical.starts_with(&canonical_base) {
-                return Err(InputStoreError::PathEscapesRoot {
-                    path: canonical,
-                    root: canonical_base,
-                });
-            }
-            canonical
+            resolve_contained_path(base, requested, "canonicalizing path base", "canonicalizing path input")?
         };
         let nar_hash = match source.nar_hash {
             Some(expected) if !self.config.verify_path_inputs => expected,
@@ -1282,8 +1290,8 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
     head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
 }
 
-fn run_git_cmd(repo: &Path, args: &[&str], display_url: &str) -> Result<Vec<u8>, InputStoreError> {
-    let output = Command::new("git")
+fn run_git_output(repo: &Path, args: &[&str], display_url: &str) -> Result<std::process::Output, InputStoreError> {
+    Command::new("git")
         .arg("-C")
         .arg(repo)
         .args([
@@ -1306,17 +1314,39 @@ fn run_git_cmd(repo: &Path, args: &[&str], display_url: &str) -> Result<Vec<u8>,
         .map_err(|error| InputStoreError::Git {
             url: display_url.to_owned(),
             message: error.to_string(),
-        })?;
+        })
+}
+
+fn git_output_error(output: &std::process::Output, display_url: &str) -> InputStoreError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let message = if stderr.is_empty() { stdout } else { stderr };
+    InputStoreError::Git {
+        url: display_url.to_owned(),
+        message,
+    }
+}
+
+fn run_git_cmd(repo: &Path, args: &[&str], display_url: &str) -> Result<Vec<u8>, InputStoreError> {
+    let output = run_git_output(repo, args, display_url)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let message = if stderr.is_empty() { stdout } else { stderr };
-        return Err(InputStoreError::Git {
-            url: display_url.to_owned(),
-            message,
-        });
+        return Err(git_output_error(&output, display_url));
     }
     Ok(output.stdout)
+}
+
+/// Unsets `remote.<remote>.promisor` and `remote.<remote>.partialclonefilter`
+/// after a failed `--filter=tree:0` attempt so fallback fetches never re-apply
+/// persisted partial-clone config. Git exits with status 5 when a key is absent.
+fn clear_partial_clone_config(repo: &Path, remote: &str, display_url: &str) -> Result<(), InputStoreError> {
+    for suffix in ["promisor", "partialclonefilter"] {
+        let key = format!("remote.{remote}.{suffix}");
+        let output = run_git_output(repo, &["config", "--unset-all", &key], display_url)?;
+        if !output.status.success() && output.status.code() != Some(5) {
+            return Err(git_output_error(&output, display_url));
+        }
+    }
+    Ok(())
 }
 
 fn git_stdout_trimmed(repo: &Path, args: &[&str], display_url: &str) -> Result<String, InputStoreError> {
@@ -1355,8 +1385,9 @@ fn git_fetch_full(
         if run_git_cmd(repo, &filtered, display_url).is_ok() {
             return Ok(());
         }
+        clear_partial_clone_config(repo, remote, display_url)?;
     }
-    let mut args = vec!["fetch", "--no-tags"];
+    let mut args = vec!["fetch", "--no-tags", "--no-filter"];
     if is_shallow {
         args.push("--unshallow");
     }
@@ -1385,9 +1416,11 @@ fn fetch_and_checkout_git(
         } else if matches!(partial, PartialFetchMode::TreeZero) {
             // Partial clone (`--filter=tree:0`) fetches only the commit graph (preserving
             // exact `revCount`), then `checkout` fetches only the target commit's tree/blobs.
-            let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--filter=tree:0", remote, rev_str], &req.url);
-            if !git_has_commit(checkout, rev_str, &req.url) {
-                let _ = run_git_cmd(checkout, &["fetch", "--no-tags", remote, rev_str], &req.url);
+            let fetched =
+                run_git_cmd(checkout, &["fetch", "--no-tags", "--filter=tree:0", remote, rev_str], &req.url).is_ok();
+            if !fetched || !git_has_commit(checkout, rev_str, &req.url) {
+                clear_partial_clone_config(checkout, remote, &req.url)?;
+                let _ = run_git_cmd(checkout, &["fetch", "--no-tags", "--no-filter", remote, rev_str], &req.url);
             }
         } else {
             let _ = run_git_cmd(checkout, &["fetch", "--no-tags", remote, rev_str], &req.url);
@@ -2325,5 +2358,210 @@ mod tests {
         let root = unpack_tar_archive(io::Cursor::new(multi_xz), &dir.path.join("xz-multi"), "multi.tar.xz", u64::MAX)
             .expect("multi-stream xz unpack");
         assert_eq!(nar_hash_path(&root).expect("hash").to_sri(), TREE_NAR_HASH);
+    }
+
+    fn create_symlink_portable(link_path: &Path, target: &str) {
+        let mut sym_nar = Vec::new();
+        nix_archive::nar::encode_tree(&mut sym_nar, &nix_archive::nar::Node::Symlink {
+            target: target.as_bytes(),
+        })
+        .expect("encode symlink nar");
+        nix_archive::nar::restore_path(&sym_nar, link_path).expect("restore symlink");
+    }
+
+    #[test]
+    fn tree_zero_fetch_fallback_unsets_partial_clone_config_and_uses_no_filter() {
+        let dir = TestDir::new("tree-zero-fallback");
+        let (bare, _first_rev, second_rev, _expected_hash) = create_test_bare_git_repo(&dir);
+        // Simulate a forge that advertises partial-clone support (`blob:none` only)
+        // and actively rejects `--filter=tree:0`.
+        run_test_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        run_test_git(&bare, &["config", "uploadpackfilter.tree.allow", "false"]);
+        run_test_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let file_url = format!("file://{}", bare.display());
+
+        let assert_partial_config_unset = |repo: &Path| {
+            for key in ["remote.origin.promisor", "remote.origin.partialclonefilter"] {
+                let output = run_git_output(repo, &["config", "--get", key], &file_url).expect("git config --get");
+                assert!(!output.status.success(), "{key} must be unset after fallback");
+            }
+        };
+
+        // 1. `git_fetch_full` fallback path: exit-status-5 tolerance when keys are absent, followed by
+        //    failed `tree:0` attempt that writes `.git/config`, followed by cleanup and `--no-filter`
+        //    fallback succeeding.
+        let checkout_full = dir.path.join("checkout-full");
+        fs::create_dir_all(&checkout_full).expect("checkout-full dir");
+        run_git_cmd(&checkout_full, &["init", "-q"], &file_url).expect("init");
+        run_git_cmd(&checkout_full, &["remote", "add", "origin", &file_url], &file_url).expect("remote add");
+        clear_partial_clone_config(&checkout_full, "origin", &file_url)
+            .expect("unsetting absent keys (exit status 5) must succeed");
+
+        // Confirm raw `--filter=tree:0` fails on this server and pollutes `.git/config`.
+        let raw_fail = run_git_cmd(
+            &checkout_full,
+            &["fetch", "--no-tags", "--filter=tree:0", "origin", "refs/heads/main"],
+            &file_url,
+        );
+        assert!(raw_fail.is_err(), "server must reject tree:0");
+        assert_eq!(
+            git_stdout_trimmed(&checkout_full, &["config", "--get", "remote.origin.partialclonefilter"], &file_url)
+                .expect("partialclonefilter persisted"),
+            "tree:0"
+        );
+        assert_eq!(
+            git_stdout_trimmed(&checkout_full, &["config", "--get", "remote.origin.promisor"], &file_url)
+                .expect("promisor persisted"),
+            "true"
+        );
+
+        git_fetch_full(&checkout_full, "origin", &["refs/heads/main"], &file_url, PartialFetchMode::TreeZero)
+            .expect("git_fetch_full must fall back cleanly via --no-filter");
+        assert_partial_config_unset(&checkout_full);
+        assert_eq!(
+            git_stdout_trimmed(&checkout_full, &["rev-parse", "FETCH_HEAD"], &file_url).expect("rev-parse"),
+            second_rev.as_str()
+        );
+        assert_eq!(
+            git_stdout_trimmed(&checkout_full, &["rev-list", "--count", "FETCH_HEAD"], &file_url).expect("rev-list"),
+            "2"
+        );
+
+        // 2. `fetch_and_checkout_git` rev-fetch fallback path with `GitEndpoint::Remote` (enabling
+        //    `PartialFetchMode::TreeZero`).
+        let checkout_rev = dir.path.join("checkout-rev");
+        fs::create_dir_all(&checkout_rev).expect("checkout-rev dir");
+        run_git_cmd(&checkout_rev, &["init", "-q"], &file_url).expect("init rev");
+        run_git_cmd(&checkout_rev, &["remote", "add", "origin", &file_url], &file_url).expect("remote add rev");
+        let remote_endpoint = GitEndpoint::Remote { url: file_url.clone() };
+        let req = GitFetchRequest {
+            url: file_url.clone(),
+            rev: Some(second_rev.clone()),
+            shallow: false,
+            nar_hash: None,
+            ..GitFetchRequest::default()
+        };
+        fetch_and_checkout_git(&checkout_rev, &remote_endpoint, &req)
+            .expect("fetch_and_checkout_git must fall back cleanly after tree:0 rejection");
+        assert_partial_config_unset(&checkout_rev);
+        let (resolved_rev, rev_count, _) = read_checked_out_git_meta(&checkout_rev, &req).expect("read meta");
+        assert_eq!(resolved_rev, second_rev);
+        assert_eq!(rev_count, Some(2));
+        assert_eq!(fs::read_to_string(checkout_rev.join("hello.txt")).expect("read hello"), "v2\n");
+    }
+
+    #[test]
+    fn symlinked_locked_dir_escaping_parent_root_fails_closed_with_path_escapes_root() {
+        let dir = TestDir::new("locked-dir-symlink-escape");
+        let store = offline_store(&dir);
+        let flake_root = dir.path.join("flake");
+
+        // External target outside `flake_root/monorepo`.
+        let outside_dir = dir.path.join("outside");
+        let outside_helper = outside_dir.join("helper");
+        fs::create_dir_all(&outside_helper).expect("create outside helper");
+        fs::write(outside_helper.join("secret.txt"), "top-secret\n").expect("write secret");
+        let outside_helper_hash = nar_hash_path(&outside_helper).expect("hash outside helper").to_sri();
+
+        // Create `monorepo/packages/escape -> <outside_dir>` plus a legitimate in-bounds symlink.
+        let monorepo = flake_root.join("monorepo");
+        let real_sub = monorepo.join("packages/real_sub");
+        let real_helper = real_sub.join("helper");
+        fs::create_dir_all(&real_helper).expect("create real helper");
+        fs::write(real_helper.join("ok.txt"), "contained\n").expect("write ok");
+        create_symlink_portable(&monorepo.join("packages/escape"), &outside_dir.to_string_lossy());
+        create_symlink_portable(&monorepo.join("packages/in_bounds"), "real_sub");
+
+        let mono_hash = nar_hash_path(&monorepo).expect("hash monorepo").to_sri();
+        let real_helper_hash = nar_hash_path(&real_helper).expect("hash real helper").to_sri();
+
+        // 1. Direct path parent with symlinked `locked.dir -> <outside_dir>` fails closed.
+        let escape_lock_json = format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "subflake": "subflake" }} }},
+    "subflake": {{
+      "inputs": {{ "helper": "helper" }},
+      "locked": {{ "type": "path", "path": "./monorepo", "dir": "packages/escape", "narHash": "{mono_hash}" }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["subflake"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{outside_helper_hash}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+        );
+        let escape_lock = FlakeLock::parse(&escape_lock_json).expect("parse escape lock");
+        let child_err = store
+            .materialize_node(&escape_lock, "helper")
+            .expect_err("child path under symlinked escaping locked.dir must fail closed");
+        assert!(matches!(child_err, InputStoreError::PathEscapesRoot { .. }), "{child_err}");
+
+        let parent_err = store
+            .materialize_node(&escape_lock, "subflake")
+            .expect_err("parent with symlinked escaping locked.dir must fail closed");
+        assert!(matches!(parent_err, InputStoreError::PathEscapesRoot { .. }), "{parent_err}");
+
+        // 2. Tarball parent containing a symlinked `locked.dir -> <outside_dir>` also fails closed.
+        let outside_str = outside_dir.to_string_lossy().into_owned();
+        let tarball_entries = [
+            Entry::Dir("top/"),
+            Entry::Dir("top/packages/"),
+            Entry::Link("top/packages/escape", &outside_str),
+        ];
+        let tar_path = dir.path.join("escaping-parent.tar.gz");
+        fs::write(&tar_path, tar_gz(&tarball_entries)).expect("write tarball");
+        let unpacked_for_hash = unpack_tree(&dir, &tarball_entries);
+        let tar_hash = nar_hash_path(&unpacked_for_hash).expect("hash tarball tree").to_sri();
+        let tar_lock_json = format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "subflake": "subflake" }} }},
+    "subflake": {{
+      "inputs": {{ "helper": "helper" }},
+      "locked": {{ "type": "tarball", "url": "file://{}", "dir": "packages/escape", "narHash": "{tar_hash}" }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["subflake"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{outside_helper_hash}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#,
+            tar_path.display()
+        );
+        let tar_lock = FlakeLock::parse(&tar_lock_json).expect("parse tarball lock");
+        let tar_err = store
+            .materialize_node(&tar_lock, "helper")
+            .expect_err("tarball parent with symlinked escaping locked.dir must fail closed");
+        assert!(matches!(tar_err, InputStoreError::PathEscapesRoot { .. }), "{tar_err}");
+
+        // 3. In-bounds symlinked `locked.dir` inside `parent_root` continues to resolve cleanly.
+        let ok_lock_json = format!(
+            r#"{{
+  "nodes": {{
+    "root": {{ "inputs": {{ "subflake": "subflake" }} }},
+    "subflake": {{
+      "inputs": {{ "helper": "helper" }},
+      "locked": {{ "type": "path", "path": "./monorepo", "dir": "packages/in_bounds", "narHash": "{mono_hash}" }}
+    }},
+    "helper": {{
+      "flake": false,
+      "parent": ["subflake"],
+      "locked": {{ "type": "path", "path": "./helper", "narHash": "{real_helper_hash}" }}
+    }}
+  }},
+  "root": "root",
+  "version": 7
+}}"#
+        );
+        let ok_lock = FlakeLock::parse(&ok_lock_json).expect("parse ok lock");
+        let helper = store.materialize_node(&ok_lock, "helper").expect("in-bounds symlinked dir resolves");
+        assert_eq!(helper.path, fs::canonicalize(&real_helper).expect("canonical real helper"));
     }
 }

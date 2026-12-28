@@ -8,7 +8,7 @@ fn mantle_help_reports_canonical_identity() {
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Mantle build system"))
+        .stdout(predicate::str::contains("Mantle — hermetic, zero-Nix builds, devshells, and instant packages"))
         .stdout(predicate::str::contains("Usage: mantle"))
         .stdout(predicate::str::contains("/mantle/store"))
         .stdout(predicate::str::contains("/crunch/store").not())
@@ -33,6 +33,6 @@ fn legacy_crunch_binary_is_alias_to_mantle_help() {
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Mantle build system"))
+        .stdout(predicate::str::contains("Mantle — hermetic, zero-Nix builds, devshells, and instant packages"))
         .stdout(predicate::str::contains("Usage: mantle"));
 }
