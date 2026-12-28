@@ -902,11 +902,17 @@ impl MantleBuildDerivationHook {
                 }
             }
         }
+        if trusted.is_empty() {
+            tracing::warn!(
+                "nix_grpc_builder: refusing substitution because trusted_public_keys is empty (fail-closed)"
+            );
+            return;
+        }
         let options = MultiCachePullOptions {
             cache_urls: self.substituters.clone(),
             trusted_public_keys: trusted,
             auth: CacheAuthConfig::default(),
-            trust_unsigned: self.trusted_public_keys.is_empty(),
+            trust_unsigned: false,
             store_prefix: self.store_prefix.clone(),
         };
         let mut client = match MultiCacheClient::preflight(&self.store, options).await {
@@ -3727,7 +3733,11 @@ mod tests {
         store_dir: &str,
         store_path: &StorePath<String>,
         payload: &[u8],
-    ) {
+    ) -> String {
+        let (signing_key, verifying_key) = nix_compat::narinfo::parse_keypair(
+            "cache.example.com-1:cCta2MEsRNuYCgWYyeRXLyfoFpKhQJKn8gLMeXWAb7vIpRKKo/3JoxJ24OYa3DxT2JVV38KjK/1ywHWuMe2JEw==",
+        )
+        .unwrap();
         fs::create_dir_all(cache_dir.join("nar")).unwrap();
         fs::write(cache_dir.join("nix-cache-info"), format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 30\n"))
             .unwrap();
@@ -3745,6 +3755,16 @@ mod tests {
         let nar_b32 = nixbase32::encode(&nar_sha256);
         let path_b32 = nixbase32::encode(store_path.digest());
         fs::write(cache_dir.join("nar").join(format!("{path_b32}.nar")), &nar).unwrap();
+        let sp_ref = store_path.as_ref();
+        let empty_refs: [nix_compat::store_path::StorePathRef<'_>; 0] = [];
+        let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &sp_ref,
+            &nar_sha256,
+            nar.len() as u64,
+            empty_refs.iter(),
+            store_dir,
+        );
+        let sig = signing_key.sign(fp.as_bytes());
         let narinfo = format!(
             "StorePath: {store_dir}/{store_path}\n\
              URL: nar/{path_b32}.nar\n\
@@ -3753,11 +3773,13 @@ mod tests {
              FileSize: {}\n\
              NarHash: sha256:{nar_b32}\n\
              NarSize: {}\n\
-             References: \n",
+             References: \n\
+             Sig: {sig}\n",
             nar.len(),
             nar.len()
         );
         fs::write(cache_dir.join(format!("{path_b32}.narinfo")), narinfo).unwrap();
+        verifying_key.to_string()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3781,11 +3803,15 @@ mod tests {
 
         let cache_dir = fx.root.join("binary-cache");
         let cached_out = sp("cached-out", 0x72);
-        publish_to_local_cache(&publisher, &cache_dir, &fx.store_dir, &cached_out, b"from-substituter\n").await;
+        let verifying_key =
+            publish_to_local_cache(&publisher, &cache_dir, &fx.store_dir, &cached_out, b"from-substituter\n").await;
         let cached_in = sp("cached-in", 0x73);
         publish_to_local_cache(&publisher, &cache_dir, &fx.store_dir, &cached_in, b"input-from-cache\n").await;
 
-        let hook = fx.hook().with_substituters(vec![cache_dir.to_string_lossy().into_owned()]);
+        let hook = fx
+            .hook()
+            .with_substituters(vec![cache_dir.to_string_lossy().into_owned()])
+            .with_trusted_public_keys(vec![verifying_key]);
 
         // 1. Output substitution fast-path (builder would fail if executed).
         let drv = fx.drv(&[("out", &cached_out)], "exit 99", &[], Vec::new());
@@ -3806,6 +3832,41 @@ mod tests {
         let report = hook.realise(&fx.request(&sp("built-from-cached-in.drv", 0x76), &drv, 0, 0)).await.unwrap();
         assert_eq!(report.result.status, build_status::BUILT, "{}", report.result.error_msg);
         assert_eq!(fs::read(fx.physical(&built_out).join("copied")).unwrap(), b"input-from-cache\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nix_grpc_builder_substitution_fails_closed_when_trusted_public_keys_empty() {
+        let fx = fixture().await;
+        let publisher_root = fx.root.join("publisher-empty-keys");
+        fs::create_dir_all(publisher_root.join("state")).unwrap();
+        fs::create_dir_all(publisher_root.join("output")).unwrap();
+        let publisher = StoreHandle::open(StoreConfig {
+            backend: StoreBackend::Snix,
+            state_dir: publisher_root.join("state"),
+            output_dir: publisher_root.join("output"),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: StoreFallbackMode::Practical,
+            store_dir: fx.store_dir.clone(),
+            base_state_dirs: Vec::new(),
+            source_admission: None,
+        })
+        .await
+        .unwrap();
+
+        let cache_dir = fx.root.join("binary-cache-empty-keys");
+        let cached_out = sp("cached-out-no-keys", 0x77);
+        publish_to_local_cache(&publisher, &cache_dir, &fx.store_dir, &cached_out, b"from-substituter\n").await;
+
+        // No trusted_public_keys configured -> substitution must refuse to run (fail-closed).
+        let hook = fx.hook().with_substituters(vec![cache_dir.to_string_lossy().into_owned()]);
+        let drv = fx.drv(&[("out", &cached_out)], "exit 99", &[], Vec::new());
+        let report = hook.realise(&fx.request(&sp("cached-out-no-keys.drv", 0x78), &drv, 0, 0)).await.unwrap();
+        assert_ne!(
+            report.result.status,
+            build_status::SUBSTITUTED,
+            "substitution must fail closed when trusted_public_keys is empty"
+        );
+        assert!(fx.registered(&cached_out).await.is_none());
     }
 
     async fn open_isolated_peer_store(

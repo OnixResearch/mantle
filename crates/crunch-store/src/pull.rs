@@ -485,6 +485,9 @@ pub(crate) fn verify_narinfo_signatures(narinfo: &NarInfo<'_>, store_dir: &str, 
     if options.trust_unsigned {
         return true;
     }
+    if options.trusted_public_keys.is_empty() {
+        return false;
+    }
     let fingerprint = narinfo.fingerprint_with_store_dir(store_dir);
     narinfo
         .signatures
@@ -1142,6 +1145,9 @@ fn ensure_pathinfo_matches_plan(
 pub(crate) fn verify_pathinfo_signatures(path_info: &PathInfo, store_dir: &str, options: &PullOptions) -> bool {
     if options.trust_unsigned {
         return true;
+    }
+    if options.trusted_public_keys.is_empty() {
+        return false;
     }
     let store_path_ref = path_info.store_path.as_ref();
     let references = path_info.references.iter().map(StorePath::as_ref).collect::<Vec<_>>();
@@ -3522,6 +3528,63 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.imported_count, 1);
+    }
+
+    #[tokio::test]
+    async fn pull_fails_closed_when_verifying_keys_empty_and_trust_unsigned_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let push_store = open_test_store(&tmp.path().join("push")).await;
+        let signed_pi = make_signed_pathinfo(&push_store, "signed-empty-keys", b"signed payload").await;
+        let mut unsigned_pi = make_signed_pathinfo(&push_store, "unsigned-empty-keys", b"unsigned payload").await;
+        unsigned_pi.signatures.clear();
+
+        let strict_empty_opts = PullOptions {
+            trust_unsigned: false,
+            trusted_public_keys: vec![],
+        };
+
+        // Direct PathInfo signature checks fail closed with empty verifying keys.
+        assert!(!verify_pathinfo_signatures(&signed_pi, push_store.store_dir(), &strict_empty_opts));
+        assert!(!verify_pathinfo_signatures(&unsigned_pi, push_store.store_dir(), &strict_empty_opts));
+
+        let cache_dir = tmp.path().join("cache");
+        export_paths_to_cache_dir(&push_store, &[signed_pi.clone(), unsigned_pi.clone()], &cache_dir, &PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
+
+        // Direct NarInfo signature checks also fail closed with empty verifying keys.
+        let signed_b32 = nixbase32::encode(signed_pi.store_path.digest());
+        let signed_text = std::fs::read_to_string(cache_dir.join(format!("{signed_b32}.narinfo"))).unwrap();
+        let signed_narinfo = NarInfo::parse_with_store_dir(&signed_text, push_store.store_dir()).unwrap();
+        assert!(!verify_narinfo_signatures(&signed_narinfo, push_store.store_dir(), &strict_empty_opts));
+
+        let unsigned_b32 = nixbase32::encode(unsigned_pi.store_path.digest());
+        let unsigned_text = std::fs::read_to_string(cache_dir.join(format!("{unsigned_b32}.narinfo"))).unwrap();
+        let unsigned_narinfo = NarInfo::parse_with_store_dir(&unsigned_text, push_store.store_dir()).unwrap();
+        assert!(!verify_narinfo_signatures(&unsigned_narinfo, push_store.store_dir(), &strict_empty_opts));
+
+        // Directory pull with empty verifying keys and trust_unsigned=false rejects both paths.
+        let pull_store = open_test_store(&tmp.path().join("pull-dir")).await;
+        let dir_report = import_paths_from_cache_dir(&pull_store, &cache_dir, None, &strict_empty_opts).await.unwrap();
+        assert_eq!(dir_report.imported_count, 0);
+        assert_eq!(dir_report.skipped_untrusted_count, 2);
+
+        // HTTP pull with empty verifying keys and trust_unsigned=false rejects without fetching NARs.
+        let server = HttpTestServer::spawn(cache_routes(&cache_dir));
+        let http_store = open_test_store(&tmp.path().join("pull-http")).await;
+        let http_report = import_paths_from_http_cache(
+            &http_store,
+            &server.base_url,
+            &[signed_pi.store_path.clone(), unsigned_pi.store_path.clone()],
+            &strict_empty_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_report.imported_count, 0);
+        assert_eq!(http_report.skipped_untrusted_count, 2);
+        assert_eq!(server.stats().nar_requests, 0);
     }
 
     #[tokio::test]

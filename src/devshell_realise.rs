@@ -2,9 +2,10 @@
 //! and pure-Rust git worktree DevShell inheritance for Mantle.
 //!
 //! Provides three composable zero-Nix acceleration primitives:
-//! 1. **Git worktree inheritance** ([`resolve_git_main_worktree`], [`try_inherit_worktree_devshell`]):
-//!    pure-Rust `.git` + `commondir` traversal (zero subprocess forks) with fail-closed lockfile
-//!    BLAKE3 verification and `DEVENV_ROOT` / `DEVENV_DOTFILE` / `DEVENV_STATE` rewriting.
+//! 1. **Git worktree inheritance** ([`resolve_git_main_worktree`],
+//!    [`try_inherit_worktree_devshell`]): pure-Rust `.git` + `commondir` traversal (zero subprocess
+//!    forks) with fail-closed lockfile BLAKE3 verification and `DEVENV_ROOT` / `DEVENV_DOTFILE` /
+//!    `DEVENV_STATE` rewriting.
 //! 2. **Auto-materialization & GC root pinning** ([`collect_lock_store_paths`],
 //!    [`ensure_devshell_store_paths_materialized`]): extracts all store path roots from a
 //!    [`FlakeDevShellLock`], pulls missing closures via `crunch_store::MultiCacheClient`, and
@@ -88,7 +89,14 @@ const CAS_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
 const CAS_HTTP_GLOBAL_TIMEOUT_SECS: u64 = 15;
 const HTTP_STATUS_OK: u16 = 200;
 
-const CAS_INPUT_FILES: &[&str] = &["flake.lock", "flake.nix", "devenv.yaml", "devenv.lock", "devenv.nix"];
+const CAS_INPUT_FILES: &[&str] = &[
+    "flake.lock",
+    "flake.nix",
+    "shell.nix",
+    "devenv.yaml",
+    "devenv.lock",
+    "devenv.nix",
+];
 
 const _: () = {
     assert!(!DEFAULT_NIX_SUBSTITUTER.is_empty());
@@ -222,9 +230,9 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
 /// Fails closed (`Ok(None)`) whenever:
 /// - `project_dir` is not a linked worktree (or resolves to itself),
 /// - the inherited lock targets a different `system`, or
-/// - `project_dir`'s `flake.lock` / `devenv.{yaml,lock,nix}` BLAKE3 fingerprint does not
-///   strictly match the inherited lock's `flake_lock_blake3` (or `main_worktree`'s lockfile
-///   fingerprint for `.devenv/profile`).
+/// - `project_dir`'s `flake.lock` / `devenv.{yaml,lock,nix}` BLAKE3 fingerprint does not strictly
+///   match the inherited lock's `flake_lock_blake3` (or `main_worktree`'s lockfile fingerprint for
+///   `.devenv/profile`).
 ///
 /// Rewrites `DEVENV_ROOT` (and `DEVENV_DOTFILE` / `DEVENV_STATE` when pointing into
 /// `main_worktree`) to `project_dir` while preserving `DEVENV_PROFILE` and all store
@@ -399,7 +407,8 @@ pub struct RealiseReport {
     pub total_store_paths: usize,
     /// Count of referenced store paths already present on disk before realisation.
     pub already_present: usize,
-    /// Store paths newly materialized on disk during this call (including missing transitive closure).
+    /// Store paths newly materialized on disk during this call (including missing transitive
+    /// closure).
     pub newly_realised: Vec<String>,
     /// Store paths still missing on disk after realisation attempts.
     pub missing_unresolved: Vec<String>,
@@ -751,7 +760,8 @@ fn path_exists_in_user_store(logical_store_path: &str, user_store_dir: Option<&P
 }
 
 /// Request parameters for delta transitive-closure materialisation shared between
-/// [`ensure_devshell_store_paths_materialized`] and `nixpkgs_adhoc::materialize_adhoc_packages_sync`.
+/// [`ensure_devshell_store_paths_materialized`] and
+/// `nixpkgs_adhoc::materialize_adhoc_packages_sync`.
 pub(crate) struct DeltaPullRequest<'a> {
     pub requested_paths: &'a [String],
     pub store_prefix: &'a str,
@@ -854,10 +864,7 @@ impl StoreSourceAdmission for ConfiguredSubstituterAdmission {
 pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Result<DeltaPullOutcome, RunError> {
     let store_prefix = req.store_prefix.trim_end_matches('/');
     if store_prefix.is_empty() || !store_prefix.starts_with('/') {
-        return Err(RunError::Internal(format!(
-            "store_prefix must be an absolute path, got '{}'",
-            req.store_prefix
-        )));
+        return Err(RunError::Internal(format!("store_prefix must be an absolute path, got '{}'", req.store_prefix)));
     }
 
     let mut verifying_keys = Vec::with_capacity(req.trusted_public_keys.len());
@@ -892,9 +899,22 @@ pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Resu
         }
         (dir, false)
     } else if let Some(usd) = req.user_store_dir {
+        let existed = usd.exists();
         fs::create_dir_all(usd).map_err(|err| {
             RunError::Internal(format!("creating unprivileged user-store directory '{}': {err}", usd.display()))
         })?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(usd, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                RunError::Internal(format!(
+                    "setting 0700 permissions on unprivileged user-store directory '{}': {err}",
+                    usd.display()
+                ))
+            })?;
+        }
+        #[cfg(not(unix))]
+        let _ = existed;
         (usd.to_path_buf(), true)
     } else {
         return Err(RunError::Internal(format!(
@@ -912,9 +932,7 @@ pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Resu
         });
     }
 
-    let state_key = blake3::hash(format!("{store_prefix}\0{}", target_dir.display()).as_bytes())
-        .to_hex()
-        .to_string();
+    let state_key = blake3::hash(format!("{store_prefix}\0{}", target_dir.display()).as_bytes()).to_hex().to_string();
     let temp_state_guard;
     let state_dir = if let Some(gc_dir) = req.gc_root_dir {
         temp_state_guard = None;
@@ -924,10 +942,7 @@ pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Resu
         dir
     } else if used_user_store {
         temp_state_guard = None;
-        let parent = target_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("/tmp"));
+        let parent = target_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("/tmp"));
         let dir = parent.join(".mantle-user-store-state").join(&state_key[..16]);
         fs::create_dir_all(&dir)
             .map_err(|err| RunError::Internal(format!("creating user-store state '{}': {err}", dir.display())))?;
@@ -945,12 +960,11 @@ pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Resu
     let auth = CacheAuthConfig::from_env()
         .map_err(|err| RunError::Internal(format!("loading cache auth from environment: {err}")))?;
     let admission = Arc::new(ConfiguredSubstituterAdmission::new(req.substituters, store_prefix));
-    let trust_unsigned = verifying_keys.is_empty();
     let multi_opts = MultiCachePullOptions {
         cache_urls: req.substituters.to_vec(),
         trusted_public_keys: verifying_keys,
         auth,
-        trust_unsigned,
+        trust_unsigned: false,
         store_prefix: store_prefix.to_string(),
     };
     let store_config = StoreConfig {
@@ -984,13 +998,10 @@ pub(crate) fn pull_missing_store_paths_delta(req: &DeltaPullRequest<'_>) -> Resu
             }
         };
 
-        let is_in_base = |sp: &StorePath<String>| -> bool {
-            Path::new(&store_prefix_owned).join(sp.to_string()).exists()
-        };
+        let is_in_base =
+            |sp: &StorePath<String>| -> bool { Path::new(&store_prefix_owned).join(sp.to_string()).exists() };
         let is_in_user_store = |sp: &StorePath<String>| -> bool {
-            user_store_owned
-                .as_ref()
-                .is_some_and(|dir| dir.join(sp.to_string()).exists())
+            user_store_owned.as_ref().is_some_and(|dir| dir.join(sp.to_string()).exists())
         };
 
         let mut visited: BTreeSet<[u8; 20]> = BTreeSet::new();
@@ -1300,7 +1311,8 @@ fn resolve_default_cas_cache_dir() -> PathBuf {
 }
 
 /// Compute the deterministic 64-char lowercase hex BLAKE3 CAS key over
-/// `(schema_v1, name, system, flake.lock, flake.nix, devenv.yaml, devenv.lock, devenv.nix)`.
+/// `(schema_v1, name, system, flake.lock, flake.nix, shell.nix, devenv.yaml, devenv.lock,
+/// devenv.nix)`.
 ///
 /// Returns `Ok(None)` when none of those lock/source files exist in `project_dir`.
 pub fn compute_devshell_cas_key(project_dir: &Path, name: &str, system: &str) -> Result<Option<String>, RunError> {
@@ -2025,14 +2037,11 @@ mod tests {
         lock.sidecar.path_entries.push(PathBuf::from(format!("{SAMPLE_STORE_B}/bin")));
 
         let paths = collect_lock_store_paths(&lock, "/nix/store");
-        assert_eq!(
-            paths,
-            vec![
-                SAMPLE_STORE_A.to_string(),
-                SAMPLE_STORE_B.to_string(),
-                SAMPLE_STORE_C.to_string(),
-            ]
-        );
+        assert_eq!(paths, vec![
+            SAMPLE_STORE_A.to_string(),
+            SAMPLE_STORE_B.to_string(),
+            SAMPLE_STORE_C.to_string(),
+        ]);
     }
 
     #[test]
@@ -2045,21 +2054,15 @@ mod tests {
             extra-trusted-public-keys = custom-1:AAAA
         "#;
         let (subs, keys) = parse_nix_conf_substituters_and_keys(conf);
-        assert_eq!(
-            subs,
-            vec![
-                "https://cache.nixos.org".to_string(),
-                "https://custom.example.com".to_string(),
-                "https://p2p.example.com".to_string(),
-            ]
-        );
-        assert_eq!(
-            keys,
-            vec![
-                DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string(),
-                "custom-1:AAAA".to_string(),
-            ]
-        );
+        assert_eq!(subs, vec![
+            "https://cache.nixos.org".to_string(),
+            "https://custom.example.com".to_string(),
+            "https://p2p.example.com".to_string(),
+        ]);
+        assert_eq!(keys, vec![
+            DEFAULT_NIXOS_TRUSTED_PUBLIC_KEY.to_string(),
+            "custom-1:AAAA".to_string(),
+        ]);
     }
 
     #[test]
@@ -2205,6 +2208,21 @@ mod tests {
                 hook: None,
             },
         };
+
+        // Fail-closed: empty trusted_public_keys must NOT pull unsigned/unverified paths.
+        let untrusted_opts = RealiseOptions {
+            store_prefix: store_prefix.clone(),
+            substituters: vec![cache_url.clone()],
+            trusted_public_keys: Vec::new(),
+            gc_root_dir: Some(gc_root_dir.clone()),
+            user_store_dir: None,
+            offline: false,
+            verbose: false,
+        };
+        let untrusted_report = ensure_devshell_store_paths_materialized(&project_dir, &lock, &untrusted_opts).unwrap();
+        assert!(untrusted_report.newly_realised.is_empty(), "empty trusted keys must fail closed");
+        assert_eq!(untrusted_report.missing_unresolved, vec![missing_abs.clone()]);
+        assert!(!Path::new(&missing_abs).exists());
 
         let opts = RealiseOptions {
             store_prefix: store_prefix.clone(),
@@ -2504,6 +2522,9 @@ mod tests {
         assert!(report.newly_realised.contains(&mid_abs));
         assert_eq!(report.newly_realised.len(), 2);
 
+        // Newly created user_store_dir must have owner-only 0o700 permissions on Unix.
+        assert_eq!(fs::metadata(&user_store).unwrap().permissions().mode() & 0o777, 0o700);
+
         // Delta assertion: root & mid are in user_store; leaf_in_base was SKIPPED and is NOT in user_store!
         assert!(user_store.join(root_sp.to_string()).exists());
         assert!(user_store.join(mid_sp.to_string()).exists());
@@ -2513,10 +2534,7 @@ mod tests {
 
         // Verify GC root symlink points to the physical user_store entry.
         let gc_root = report.gc_root.expect("gc root expected");
-        assert_eq!(
-            fs::read_link(gc_root.join(root_sp.to_string())).unwrap(),
-            user_store.join(root_sp.to_string())
-        );
+        assert_eq!(fs::read_link(gc_root.join(root_sp.to_string())).unwrap(), user_store.join(root_sp.to_string()));
 
         server_handle.shutdown().await.unwrap();
 
@@ -2563,6 +2581,21 @@ mod tests {
         fs::write(project.join("flake.nix"), "{ outputs = _: { edited = true; }; }\n").unwrap();
         let key_edited = compute_devshell_cas_key(&project, "default", "x86_64-linux").unwrap().unwrap();
         assert_ne!(key1, key_edited);
+
+        // Hybrid flake.nix + shell.nix: adding and editing shell.nix invalidates the CAS key.
+        fs::write(project.join("shell.nix"), "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell {}\n").unwrap();
+        let key_with_shell = compute_devshell_cas_key(&project, "default", "x86_64-linux").unwrap().unwrap();
+        assert_ne!(key_edited, key_with_shell);
+        fs::write(project.join("shell.nix"), "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { name = \"v2\"; }\n")
+            .unwrap();
+        let key_with_shell_v2 = compute_devshell_cas_key(&project, "default", "x86_64-linux").unwrap().unwrap();
+        assert_ne!(key_with_shell, key_with_shell_v2);
+
+        // Pure shell.nix-only repo also produces a deterministic CAS key.
+        let shell_only = tmp.path().join("shell-only");
+        fs::create_dir_all(&shell_only).unwrap();
+        fs::write(shell_only.join("shell.nix"), "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell {}\n").unwrap();
+        assert!(compute_devshell_cas_key(&shell_only, "default", "x86_64-linux").unwrap().is_some());
     }
 
     struct LoopbackCasServer {
@@ -2748,17 +2781,14 @@ mod tests {
         let flake_cmd = build_remote_eval_command("builder@10.0.0.5", &flake_dir, "default", "x86_64-linux").unwrap();
         assert_eq!(flake_cmd.program, "ssh");
         assert_eq!(flake_cmd.kind, RemoteEvalKind::Flake);
-        assert_eq!(
-            &flake_cmd.args[..6],
-            &[
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=15",
-                "--",
-                "builder@10.0.0.5",
-            ]
-        );
+        assert_eq!(&flake_cmd.args[..6], &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+            "builder@10.0.0.5",
+        ]);
         let remote_script = &flake_cmd.args[6];
         assert!(remote_script.contains("nix --extra-experimental-features 'nix-command flakes' print-dev-env --json"));
         assert!(remote_script.contains("'.#devShells.x86_64-linux.default'"));

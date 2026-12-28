@@ -338,7 +338,7 @@ impl SelfSource {
             if metadata.is_dir() {
                 continue; // submodule
             }
-            let node = VirtualNode::from_host_path(&host).map_err(|error| NixEvalError::Io {
+            let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
                 context: format!("reading {}", host.display()),
                 source: io::Error::other(error),
             })?;
@@ -358,7 +358,7 @@ impl SelfSource {
                     })
                     .collect();
                 if tree.lookup(&components).is_none() {
-                    let node = VirtualNode::from_host_path(&host).map_err(|error| NixEvalError::Io {
+                    let node = VirtualNode::from_host_path_lazy(&host).map_err(|error| NixEvalError::Io {
                         context: format!("reading {}", host.display()),
                         source: io::Error::other(error),
                     })?;
@@ -592,6 +592,7 @@ impl FlakeEvalJob {
 
         let mut input_config = InputStoreConfig::new(self.options.cache_root.join("inputs"), &self.flake_dir);
         input_config.network = self.options.network;
+        input_config.allow_absolute_path_inputs = false;
         let state = Rc::new(EvalState::new(
             Rc::clone(&store),
             self.system.clone(),
@@ -647,6 +648,7 @@ impl FlakeEvalJob {
         let lock_bytes = read_lock_bytes(&self.flake_dir)?;
         let mut input_config = InputStoreConfig::new(self.options.cache_root.join("inputs"), &self.flake_dir);
         input_config.network = self.options.network;
+        input_config.allow_absolute_path_inputs = true;
         let state = Rc::new(EvalState::new(
             Rc::clone(&store),
             self.system.clone(),
@@ -872,6 +874,115 @@ derivation {
 
         let missing = eval_shell_nix_drvs(&root, "x86_64-linux", &opts).expect_err("missing shell.nix");
         assert!(matches!(missing, NixEvalError::MissingShellNix(_)), "{missing}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn init_test_git_repo(repo: &Path) -> String {
+        fs::create_dir_all(repo).expect("create repo");
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args([
+                    "-c",
+                    "user.name=Mantle Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("value.txt"), "from-external-repo\n").expect("write value");
+        run(&["add", "value.txt"]);
+        run(&["commit", "-q", "-m", "initial"]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn pure_flake_rejects_unpinned_fetch_git_and_absolute_paths_while_shell_nix_allows_local_git() {
+        let root = temp_project("pure-fetchgit-policy");
+        let external_repo = root.join("external-repo");
+        let rev = init_test_git_repo(&external_repo);
+        let external_path = external_repo.to_string_lossy().into_owned();
+        let external_file_url = format!("file://{external_path}");
+
+        let opts = EvalOptions {
+            cache_root: root.join("cache"),
+            network: NetworkPolicy::Offline,
+            ..EvalOptions::default()
+        };
+
+        // 1. Pure flake rejects unpinned builtins.fetchGit (no rev or narHash).
+        let unpinned_flake = root.join("unpinned-flake");
+        fs::create_dir_all(&unpinned_flake).expect("unpinned dir");
+        fs::write(
+            unpinned_flake.join("flake.nix"),
+            format!(
+                r#"{{
+  outputs = {{ self }}: {{
+    val = (builtins.fetchGit "{external_file_url}").outPath;
+  }};
+}}"#
+            ),
+        )
+        .expect("write unpinned flake");
+        let unpinned_err =
+            eval_flake_attr(&unpinned_flake, &["val"], "x86_64-linux", &opts).expect_err("unpinned fetchGit must fail");
+        let unpinned_msg = unpinned_err.to_string();
+        assert!(unpinned_msg.contains("rev") && unpinned_msg.contains("narHash"), "{unpinned_msg}");
+
+        // 2. Pure flake rejects pinned builtins.fetchGit targeting an absolute path or file:// URL.
+        for (label, target) in [
+            ("abs", external_path.as_str()),
+            ("file-url", external_file_url.as_str()),
+        ] {
+            let abs_flake = root.join(format!("abs-flake-{label}"));
+            fs::create_dir_all(&abs_flake).expect("abs dir");
+            fs::write(
+                abs_flake.join("flake.nix"),
+                format!(
+                    r#"{{
+  outputs = {{ self }}: {{
+    val = (builtins.fetchGit {{ url = "{target}"; rev = "{rev}"; }}).outPath;
+  }};
+}}"#
+                ),
+            )
+            .expect("write abs flake");
+            let err = eval_flake_attr(&abs_flake, &["val"], "x86_64-linux", &opts).expect_err("abs fetchGit must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("absolute path"), "{label}: {msg}");
+        }
+
+        // 3. Legacy shell.nix evaluation keeps allow_absolute_path_inputs = true and permits local
+        //    fetchGit.
+        let shell_project = root.join("shell-project");
+        fs::create_dir_all(&shell_project).expect("shell dir");
+        fs::write(
+            shell_project.join("shell.nix"),
+            format!(
+                r#"let
+  src = builtins.fetchGit "{external_file_url}";
+in
+derivation {{
+  name = "shell-with-local-git";
+  system = builtins.currentSystem;
+  builder = "/bin/sh";
+  args = [ "-c" "cat ${{src}}/value.txt" ];
+  note = builtins.readFile "${{src}}/value.txt";
+}}"#
+            ),
+        )
+        .expect("write shell.nix");
+        let evaluated = eval_shell_nix_drvs(&shell_project, "x86_64-linux", &opts).expect("shell.nix fetchGit ok");
+        assert!(evaluated.root_drv_path.ends_with("-shell-with-local-git.drv"), "{}", evaluated.root_drv_path);
 
         let _ = fs::remove_dir_all(&root);
     }

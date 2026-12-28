@@ -988,7 +988,7 @@ impl InputStore {
 
         let (resolved_rev, rev_count, last_modified) = read_checked_out_git_meta(&checkout, req)?;
         if req.submodules {
-            fetch_git_submodules(&checkout, endpoint, &req.url)?;
+            fetch_git_submodules(&checkout, endpoint, self.config.network, &req.url)?;
         }
         remove_git_metadata(&checkout, req)?;
 
@@ -1404,14 +1404,38 @@ fn read_checked_out_git_meta(
     Ok((resolved_rev, rev_count, last_modified))
 }
 
-fn fetch_git_submodules(checkout: &Path, endpoint: &GitEndpoint, display_url: &str) -> Result<(), InputStoreError> {
-    let mut shallow_args = Vec::new();
-    let mut full_args = Vec::new();
+fn submodule_protocol_args(endpoint: &GitEndpoint, network: NetworkPolicy) -> Vec<&'static str> {
+    let mut args = Vec::new();
     if endpoint.is_local() {
-        shallow_args.extend(["-c", "protocol.file.allow=always"]);
-        full_args.extend(["-c", "protocol.file.allow=always"]);
+        args.extend(["-c", "protocol.file.allow=always"]);
+    } else {
+        args.extend(["-c", "protocol.file.allow=never"]);
     }
+    if matches!(network, NetworkPolicy::Offline) {
+        args.extend([
+            "-c",
+            "protocol.http.allow=never",
+            "-c",
+            "protocol.https.allow=never",
+            "-c",
+            "protocol.ssh.allow=never",
+            "-c",
+            "protocol.git.allow=never",
+        ]);
+    }
+    args
+}
+
+fn fetch_git_submodules(
+    checkout: &Path,
+    endpoint: &GitEndpoint,
+    network: NetworkPolicy,
+    display_url: &str,
+) -> Result<(), InputStoreError> {
+    let protocol_args = submodule_protocol_args(endpoint, network);
+    let mut shallow_args = protocol_args.clone();
     shallow_args.extend(["submodule", "update", "--init", "--recursive", "--depth", "1"]);
+    let mut full_args = protocol_args;
     full_args.extend(["submodule", "update", "--init", "--recursive"]);
     if run_git_cmd(checkout, &shallow_args, display_url).is_err() {
         run_git_cmd(checkout, &full_args, display_url)?;
@@ -2047,5 +2071,117 @@ mod tests {
                 .expect_err("unsupported scheme must fail closed");
             assert!(matches!(rejected, InputStoreError::UnsupportedUrl { .. }), "{bad_url}: {rejected}");
         }
+    }
+
+    #[test]
+    fn submodule_protocol_args_hardens_remote_file_and_offline_transports() {
+        let remote = GitEndpoint::Remote {
+            url: "https://example.invalid/repo.git".to_owned(),
+        };
+        let local = GitEndpoint::Local {
+            path: PathBuf::from("/tmp/repo"),
+            url: "file:///tmp/repo".to_owned(),
+        };
+
+        let remote_online = submodule_protocol_args(&remote, NetworkPolicy::Online(HttpLimits::default()));
+        assert!(remote_online.contains(&"protocol.file.allow=never"), "{remote_online:?}");
+        assert!(!remote_online.contains(&"protocol.file.allow=always"), "{remote_online:?}");
+        assert!(!remote_online.contains(&"protocol.http.allow=never"), "{remote_online:?}");
+
+        let local_offline = submodule_protocol_args(&local, NetworkPolicy::Offline);
+        assert!(local_offline.contains(&"protocol.file.allow=always"), "{local_offline:?}");
+        for blocked in [
+            "protocol.http.allow=never",
+            "protocol.https.allow=never",
+            "protocol.ssh.allow=never",
+            "protocol.git.allow=never",
+        ] {
+            assert!(local_offline.contains(&blocked), "missing {blocked}: {local_offline:?}");
+        }
+
+        let remote_offline = submodule_protocol_args(&remote, NetworkPolicy::Offline);
+        assert!(remote_offline.contains(&"protocol.file.allow=never"), "{remote_offline:?}");
+        assert!(remote_offline.contains(&"protocol.https.allow=never"), "{remote_offline:?}");
+    }
+
+    #[test]
+    fn offline_local_git_submodule_blocks_network_protocols_while_allowing_local_submodules() {
+        let dir = TestDir::new("git-submodules-policy");
+        let store = offline_store(&dir);
+
+        // Create a local child repo to use as a submodule.
+        let sub_repo = dir.path.join("child");
+        fs::create_dir_all(&sub_repo).expect("child dir");
+        run_test_git(&sub_repo, &["init", "-q"]);
+        fs::write(sub_repo.join("sub.txt"), b"from-submodule\n").expect("write sub.txt");
+        run_test_git(&sub_repo, &["add", "sub.txt"]);
+        run_test_git(&sub_repo, &["commit", "-q", "-m", "sub init"]);
+        let sub_url = format!("file://{}", sub_repo.display());
+
+        // 1. Local parent with local file:// submodule works offline and strips nested `.git`.
+        let parent_local = dir.path.join("parent-local");
+        fs::create_dir_all(&parent_local).expect("parent_local dir");
+        run_test_git(&parent_local, &["init", "-q"]);
+        run_test_git(&parent_local, &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_url,
+            "sub",
+        ]);
+        run_test_git(&parent_local, &["commit", "-q", "-m", "add local sub"]);
+
+        let local_fetched = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: format!("file://{}", parent_local.display()),
+                submodules: true,
+                ..GitFetchRequest::default()
+            })
+            .expect("offline local submodule fetch should succeed");
+        assert_eq!(fs::read_to_string(local_fetched.path.join("sub/sub.txt")).expect("sub file"), "from-submodule\n");
+        assert!(!local_fetched.path.join(".git").exists());
+        assert!(!local_fetched.path.join("sub/.git").exists());
+
+        // 2. Local parent with an http:// submodule is blocked offline before any TCP connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+
+        let parent_http = dir.path.join("parent-http");
+        fs::create_dir_all(&parent_http).expect("parent_http dir");
+        run_test_git(&parent_http, &["init", "-q"]);
+        run_test_git(&parent_http, &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_url,
+            "sub",
+        ]);
+        run_test_git(&parent_http, &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.sub.url",
+            &format!("http://{addr}/sub.git"),
+        ]);
+        run_test_git(&parent_http, &["add", ".gitmodules"]);
+        run_test_git(&parent_http, &["commit", "-q", "-m", "point submodule to http"]);
+
+        let err = store
+            .fetch_git_tree(&GitFetchRequest {
+                url: format!("file://{}", parent_http.display()),
+                submodules: true,
+                ..GitFetchRequest::default()
+            })
+            .expect_err("offline http submodule must fail closed");
+        assert!(matches!(err, InputStoreError::Git { .. }), "{err}");
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "git must not open a network connection when protocol.http.allow=never"
+        );
     }
 }

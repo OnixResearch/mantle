@@ -267,7 +267,12 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
         source_admission: request.source_admission,
     };
 
-    if let Some((lock, _overlay)) = resolve_optional_bridged_devshell_in_dir(request.project_dir, &shell_req)? {
+    if let Some((mut lock, overlay)) = resolve_optional_bridged_devshell_in_dir(request.project_dir, &shell_req)? {
+        let (user_store_dir, effective_prefix) = match overlay {
+            Some((dir, prefix)) => (dir, prefix),
+            None => (crate::nixpkgs_adhoc::default_user_store_dir(), request.store_prefix.to_string()),
+        };
+        rewrite_path_entries_for_host_export(&mut lock.sidecar.path_entries, &effective_prefix, &user_store_dir);
         return Ok(lock.sidecar);
     }
 
@@ -284,7 +289,13 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
         is_verbose: request.is_verbose,
         source_admission: request.source_admission,
     })?;
-    load_shell_sidecar(&out_path)
+    let mut sidecar = load_shell_sidecar(&out_path)?;
+    rewrite_path_entries_for_host_export(
+        &mut sidecar.path_entries,
+        request.store_prefix,
+        &crate::nixpkgs_adhoc::default_user_store_dir(),
+    );
+    Ok(sidecar)
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
@@ -973,7 +984,7 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
             EnvIsolationMode::Impure
         },
     };
-    let plan =
+    let mut plan =
         compute_activation_with_options(&sidecar, &host_env, &output_str, request.with_paths, &exec_mode, &env_options)
             .map_err(|e| RunError::Internal(format!("activation: {e}")))?;
     debug_assert_eq!(
@@ -986,6 +997,11 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
     }
 
     if let Some(fmt) = print_env_fmt {
+        let (user_store_dir, export_prefix) = match overlay_exec.as_ref() {
+            Some((dir, prefix)) => (dir.clone(), prefix.as_str()),
+            None => (crate::nixpkgs_adhoc::default_user_store_dir(), request.store_prefix),
+        };
+        rewrite_path_entries_for_host_export(&mut plan.path, export_prefix, &user_store_dir);
         let rendered = render_print_env(&plan, fmt, &tracked_store_paths)
             .map_err(|e| RunError::Internal(format!("rendering --print-env: {e}")))?;
         print!("{rendered}");
@@ -1004,6 +1020,48 @@ pub(crate) fn cmd_shell(request: ShellCommandRequest<'_>) -> Result<(), RunError
     }
 
     exec_plan(&plan)
+}
+
+/// Rewrite store-prefixed PATH entries that are absent from the host store (e.g. `/nix/store`)
+/// yet materialized in `user_store_dir` to their physical `<user_store_dir>/<basename>/...` path.
+///
+/// Used on host-shell export paths (`--print-env` and `direnv export`) where no unprivileged
+/// `overlayfs` mount wraps the parent shell. Entries already present on the host store, non-store
+/// directories, traversal attempts, and unmaterialized entries are left unchanged.
+fn rewrite_path_entries_for_host_export(path_entries: &mut [PathBuf], store_prefix: &str, user_store_dir: &Path) {
+    if !user_store_dir.is_dir() {
+        return;
+    }
+    let normalized_configured = store_prefix.trim_end_matches('/');
+    let prefixes = [normalized_configured, NIX_STORE_ROOT, MANTLE_STORE_ROOT];
+    for entry in path_entries.iter_mut() {
+        if entry.exists() {
+            continue;
+        }
+        let Some(entry_str) = entry.to_str() else {
+            continue;
+        };
+        for prefix in prefixes {
+            if prefix.is_empty() || !prefix.starts_with('/') {
+                continue;
+            }
+            let Some(rest) = entry_str.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
+                continue;
+            };
+            if rest.is_empty() || rest.starts_with('.') {
+                continue;
+            }
+            let rel_path = Path::new(rest);
+            if rel_path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                continue;
+            }
+            let candidate = user_store_dir.join(rel_path);
+            if candidate.is_dir() {
+                *entry = candidate;
+                break;
+            }
+        }
+    }
 }
 
 fn resolve_direnv_install_path(raw_path: Option<&Path>) -> Result<PathBuf, RunError> {
@@ -1964,7 +2022,7 @@ mod tests {
         let err = try_static_flake_project_migration(tmp.path(), None, "x86_64-linux")
             .expect_err("unresolvable devShell must fail closed");
         let message = err.to_string();
-        assert!(message.contains("resolved 0 store paths for 1 tools"), "{message}");
+        assert!(message.contains("resolved 0/1 tools"), "{message}");
         assert!(message.contains("zz-mantle-nonexistent-tool-qx"), "{message}");
     }
 
@@ -2722,5 +2780,90 @@ mod tests {
         assert!(should_populate_cas);
         assert_eq!(lock.name, "default");
         assert_eq!(lock.sidecar.env.get("SELECTOR_TEST").map(String::as_str), Some("full-devshells-path"));
+    }
+
+    #[test]
+    fn print_env_rewrites_user_store_only_path_entries_and_preserves_host_store_entries() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let host_store = tmp.path().join("host-store");
+        let user_store = tmp.path().join("user-store");
+
+        let host_pkg = "11111111111111111111111111111111-host-tool-1.0";
+        let user_only_pkg = "22222222222222222222222222222222-user-only-tool-2.0";
+        let nix_user_only_pkg = "33333333333333333333333333333333-nix-user-only-3.0";
+        let missing_pkg = "44444444444444444444444444444444-unmaterialized-4.0";
+
+        let host_bin = host_store.join(host_pkg).join("bin");
+        let user_only_bin = user_store.join(user_only_pkg).join("bin");
+        let nix_user_only_bin = user_store.join(nix_user_only_pkg).join("bin");
+        std::fs::create_dir_all(&host_bin).expect("create host bin");
+        std::fs::create_dir_all(&user_only_bin).expect("create user-only bin");
+        std::fs::create_dir_all(&nix_user_only_bin).expect("create nix user-only bin");
+
+        // Also seed a duplicate of `host_pkg` inside `user_store` to verify host-present entries stay
+        // untouched.
+        std::fs::create_dir_all(user_store.join(host_pkg).join("bin")).expect("create shadow bin");
+
+        let logical_user_only = host_store.join(user_only_pkg).join("bin");
+        let logical_nix_user_only = PathBuf::from(format!("{NIX_STORE_ROOT}/{nix_user_only_pkg}/bin"));
+        let logical_missing = host_store.join(missing_pkg).join("bin");
+        let traversal = PathBuf::from(format!("{NIX_STORE_ROOT}/../etc"));
+        let ambient = PathBuf::from("/usr/bin");
+
+        let sidecar = ShellSidecar {
+            version: 1,
+            env: BTreeMap::from([("DEMO_ENV".to_string(), "ok".to_string())]),
+            path_entries: vec![
+                host_bin.clone(),
+                logical_user_only,
+                logical_nix_user_only,
+                logical_missing.clone(),
+                traversal.clone(),
+            ],
+            hook: None,
+        };
+        let host_env = HostEnv {
+            env: BTreeMap::from([("PATH".to_string(), ambient.to_string_lossy().into_owned())]),
+            shell: PathBuf::from("/bin/sh"),
+        };
+        let mut plan = compute_activation_with_options(
+            &sidecar,
+            &host_env,
+            &host_store.join(host_pkg).to_string_lossy(),
+            &[],
+            &ExecMode::Interactive,
+            &ShellEnvOptions {
+                isolation: EnvIsolationMode::Impure,
+            },
+        )
+        .expect("compute activation");
+
+        rewrite_path_entries_for_host_export(&mut plan.path, host_store.to_str().expect("utf8"), &user_store);
+
+        assert_eq!(plan.path, vec![
+            host_bin.clone(),
+            user_only_bin.clone(),
+            nix_user_only_bin.clone(),
+            logical_missing.clone(),
+            traversal,
+            ambient,
+        ]);
+
+        let json_rendered = render_print_env(&plan, PrintEnvFormat::Json, &[]).expect("render json");
+        let doc: serde_json::Value = serde_json::from_str(&json_rendered).expect("parse rendered json");
+        let rendered_paths: Vec<&str> = doc["path_entries"]
+            .as_array()
+            .expect("path_entries array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(rendered_paths[0], host_bin.to_string_lossy());
+        assert_eq!(rendered_paths[1], user_only_bin.to_string_lossy());
+        assert_eq!(rendered_paths[2], nix_user_only_bin.to_string_lossy());
+        assert_eq!(rendered_paths[3], logical_missing.to_string_lossy());
+
+        let sh_rendered = render_print_env(&plan, PrintEnvFormat::Sh, &[]).expect("render sh");
+        assert!(sh_rendered.contains(&user_only_bin.to_string_lossy().into_owned()), "{sh_rendered}");
+        assert!(sh_rendered.contains(&host_bin.to_string_lossy().into_owned()), "{sh_rendered}");
     }
 }

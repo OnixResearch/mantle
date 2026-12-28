@@ -7,13 +7,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 /// Current schema version for serialized sharded catalog manifests and shards.
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -61,10 +65,7 @@ impl fmt::Display for CatalogError {
                 domain,
                 expected,
                 actual,
-            } => write!(
-                f,
-                "catalog shard '{domain}' digest mismatch: expected {expected}, got {actual}"
-            ),
+            } => write!(f, "catalog shard '{domain}' digest mismatch: expected {expected}, got {actual}"),
             Self::InvalidSemver { input, reason } => {
                 write!(f, "invalid semver '{input}': {reason}")
             }
@@ -124,9 +125,361 @@ pub struct CatalogPackageEntry {
     pub license: String,
     pub closure_bytes: u64,
     pub deps: Vec<String>,
+    #[serde(default)]
     pub cves: Vec<CveAdvisory>,
     pub source_tier: PackageSourceTier,
     pub abi_cutoff_enabled: bool,
+}
+
+/// Version-scoped CVE advisory rule matching catalog package entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageAdvisoryRule {
+    pub package_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_in: Option<SemverVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<SemverVersion>,
+    #[serde(default)]
+    pub exact_versions: Vec<String>,
+    pub advisory: CveAdvisory,
+}
+
+impl PackageAdvisoryRule {
+    /// Returns `true` when this advisory rule affects `name@version`.
+    pub fn applies_to(&self, name: &str, version: &str) -> bool {
+        if !name.eq_ignore_ascii_case(&self.package_name) {
+            return false;
+        }
+        if self.exact_versions.iter().any(|candidate| candidate == version) {
+            return true;
+        }
+        if self.introduced_in.is_none() && self.fixed_in.is_none() {
+            return self.exact_versions.is_empty();
+        }
+        let Ok(parsed) = SemverVersion::parse(version) else {
+            return false;
+        };
+        let meets_lower = self.introduced_in.is_none_or(|intro| parsed >= intro);
+        let below_fix = self.fixed_in.is_none_or(|fixed| parsed < fixed);
+        meets_lower && below_fix
+    }
+
+    /// Returns `true` when `name@version` includes the fix version for this advisory.
+    pub fn is_remediated_by(&self, name: &str, version: &str) -> bool {
+        if !name.eq_ignore_ascii_case(&self.package_name) {
+            return false;
+        }
+        let Some(fixed) = self.fixed_in else {
+            return false;
+        };
+        SemverVersion::parse(version).ok().is_some_and(|parsed| parsed >= fixed)
+    }
+}
+
+/// Parses OSV 1.6 advisory JSON (single advisory object, array of advisories, or
+/// `{ "vulns": [...] }` / `{ "advisories": [...] }` envelope) into version-scoped
+/// `PackageAdvisoryRule` records.
+pub fn parse_osv_advisories_json(raw_json: &str) -> Result<Vec<PackageAdvisoryRule>, CatalogError> {
+    let value: serde_json::Value = serde_json::from_str(raw_json).map_err(|err| CatalogError::Codec {
+        context: "decoding OSV advisory JSON".to_string(),
+        detail: err.to_string(),
+    })?;
+
+    let advisory_items: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(vulns)) = map.get("vulns") {
+                vulns.iter().collect()
+            } else if let Some(serde_json::Value::Array(advisories)) = map.get("advisories") {
+                advisories.iter().collect()
+            } else {
+                vec![&value]
+            }
+        }
+        _ => {
+            return Err(CatalogError::Codec {
+                context: "decoding OSV advisory JSON".to_string(),
+                detail: "expected OSV advisory object or array".to_string(),
+            });
+        }
+    };
+
+    let mut rules = Vec::new();
+    for item in advisory_items {
+        extract_osv_advisory_rules(item, &mut rules)?;
+    }
+    rules.sort_by(|left, right| {
+        left.package_name
+            .cmp(&right.package_name)
+            .then_with(|| left.advisory.id.cmp(&right.advisory.id))
+            .then_with(|| left.fixed_in.cmp(&right.fixed_in))
+    });
+    Ok(rules)
+}
+
+fn extract_osv_advisory_rules(
+    item: &serde_json::Value,
+    out: &mut Vec<PackageAdvisoryRule>,
+) -> Result<(), CatalogError> {
+    let obj = item.as_object().ok_or_else(|| CatalogError::Codec {
+        context: "decoding OSV advisory record".to_string(),
+        detail: "advisory entry must be a JSON object".to_string(),
+    })?;
+    let raw_id = obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CatalogError::Codec {
+            context: "decoding OSV advisory record".to_string(),
+            detail: "advisory missing non-empty 'id'".to_string(),
+        })?;
+    let cve_id = resolve_primary_cve_id(raw_id, obj.get("aliases"));
+    let template = CveAdvisory {
+        summary: extract_osv_summary(obj, &cve_id),
+        id: cve_id,
+        severity: extract_osv_severity(obj),
+        fixed_in: None,
+    };
+
+    let Some(affected_list) = obj.get("affected").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+
+    for affected in affected_list {
+        extract_osv_affected_entry(affected, &template, out);
+    }
+    Ok(())
+}
+
+fn extract_osv_affected_entry(
+    affected: &serde_json::Value,
+    template: &CveAdvisory,
+    out: &mut Vec<PackageAdvisoryRule>,
+) {
+    let Some(pkg_name) = affected
+        .get("package")
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let exact_versions: Vec<String> = affected
+        .get("versions")
+        .and_then(serde_json::Value::as_array)
+        .map(|versions| {
+            versions
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let range_pairs = extract_osv_range_bounds(affected.get("ranges"));
+    if range_pairs.is_empty() {
+        out.push(PackageAdvisoryRule {
+            package_name: pkg_name.to_string(),
+            introduced_in: None,
+            fixed_in: None,
+            exact_versions,
+            advisory: template.clone(),
+        });
+        return;
+    }
+
+    for (introduced_in, fixed_in) in range_pairs {
+        let mut advisory = template.clone();
+        advisory.fixed_in = fixed_in.map(|v| v.to_string());
+        out.push(PackageAdvisoryRule {
+            package_name: pkg_name.to_string(),
+            introduced_in,
+            fixed_in,
+            exact_versions: exact_versions.clone(),
+            advisory,
+        });
+    }
+}
+
+fn resolve_primary_cve_id(raw_id: &str, aliases: Option<&serde_json::Value>) -> String {
+    if raw_id.starts_with("CVE-") {
+        return raw_id.to_string();
+    }
+    if let Some(list) = aliases.and_then(serde_json::Value::as_array) {
+        for alias in list {
+            if let Some(text) = alias.as_str().map(str::trim)
+                && text.starts_with("CVE-")
+            {
+                return text.to_string();
+            }
+        }
+    }
+    raw_id.to_string()
+}
+
+fn extract_osv_summary(obj: &serde_json::Map<String, serde_json::Value>, fallback_id: &str) -> String {
+    if let Some(summary) =
+        obj.get("summary").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        return summary.to_string();
+    }
+    if let Some(first_line) = obj
+        .get("details")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|details| details.lines().map(str::trim).find(|line| !line.is_empty()))
+    {
+        return first_line.to_string();
+    }
+    format!("Security advisory {fallback_id}")
+}
+
+fn extract_osv_severity(obj: &serde_json::Map<String, serde_json::Value>) -> CveSeverity {
+    if let Some(db_sev) =
+        obj.get("database_specific").and_then(|db| db.get("severity")).and_then(serde_json::Value::as_str)
+        && let Some(parsed) = parse_severity_label(db_sev)
+    {
+        return parsed;
+    }
+    if let Some(direct_sev) = obj.get("severity").and_then(serde_json::Value::as_str)
+        && let Some(parsed) = parse_severity_label(direct_sev)
+    {
+        return parsed;
+    }
+    if let Some(entries) = obj.get("severity").and_then(serde_json::Value::as_array) {
+        for entry in entries {
+            if let Some(score_text) = entry.get("score").and_then(serde_json::Value::as_str)
+                && let Some(parsed) = parse_cvss_score_severity(score_text)
+            {
+                return parsed;
+            }
+        }
+    }
+    CveSeverity::Medium
+}
+
+fn parse_severity_label(label: &str) -> Option<CveSeverity> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "critical" => Some(CveSeverity::Critical),
+        "high" => Some(CveSeverity::High),
+        "medium" | "moderate" => Some(CveSeverity::Medium),
+        "low" => Some(CveSeverity::Low),
+        _ => None,
+    }
+}
+
+fn parse_cvss_score_severity(score_text: &str) -> Option<CveSeverity> {
+    let numeric = score_text.trim().parse::<f64>().ok()?;
+    if numeric >= 9.0 {
+        Some(CveSeverity::Critical)
+    } else if numeric >= 7.0 {
+        Some(CveSeverity::High)
+    } else if numeric >= 4.0 {
+        Some(CveSeverity::Medium)
+    } else {
+        Some(CveSeverity::Low)
+    }
+}
+
+fn extract_osv_range_bounds(ranges: Option<&serde_json::Value>) -> Vec<(Option<SemverVersion>, Option<SemverVersion>)> {
+    let Some(range_list) = ranges.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut bounds = Vec::new();
+    for range in range_list {
+        let Some(events) = range.get("events").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut current_introduced: Option<Option<SemverVersion>> = None;
+        for event in events {
+            if let Some(intro_str) = event.get("introduced").and_then(serde_json::Value::as_str) {
+                if let Some(prev_intro) = current_introduced.take() {
+                    bounds.push((prev_intro, None));
+                }
+                let parsed = if intro_str.trim() == "0" {
+                    None
+                } else {
+                    parse_osv_semver_loose(intro_str)
+                };
+                current_introduced = Some(parsed);
+            }
+            if let Some(fixed_str) = event.get("fixed").and_then(serde_json::Value::as_str)
+                && let Some(fixed_ver) = parse_osv_semver_loose(fixed_str)
+            {
+                let intro = current_introduced.take().flatten();
+                bounds.push((intro, Some(fixed_ver)));
+            }
+        }
+        if let Some(open_intro) = current_introduced {
+            bounds.push((open_intro, None));
+        }
+    }
+    bounds
+}
+
+fn parse_osv_semver_loose(raw: &str) -> Option<SemverVersion> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    if let Ok(exact) = SemverVersion::parse(core) {
+        return Some(exact);
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    match parts.as_slice() {
+        [major, minor] => Some(SemverVersion::new(major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?, 0)),
+        [major] => Some(SemverVersion::new(major.parse::<u64>().ok()?, 0, 0)),
+        _ => None,
+    }
+}
+
+/// Evaluates `rules` and attaches matching CVE advisories onto `entries`,
+/// preserving any pre-existing advisories without duplicates.
+pub fn attach_advisories_to_entries(entries: &mut [CatalogPackageEntry], rules: &[PackageAdvisoryRule]) {
+    if rules.is_empty() {
+        return;
+    }
+    let mut by_package: BTreeMap<String, Vec<&PackageAdvisoryRule>> = BTreeMap::new();
+    for rule in rules {
+        by_package.entry(rule.package_name.to_ascii_lowercase()).or_default().push(rule);
+    }
+    for entry in entries {
+        let key = entry.name.to_ascii_lowercase();
+        let Some(pkg_rules) = by_package.get(&key) else {
+            continue;
+        };
+        let mut seen_ids: BTreeSet<String> = entry.cves.iter().map(|c| c.id.clone()).collect();
+        for rule in pkg_rules {
+            if rule.applies_to(&entry.name, &entry.version) && seen_ids.insert(rule.advisory.id.clone()) {
+                entry.cves.push(rule.advisory.clone());
+            }
+        }
+        entry.cves.sort_by(|left, right| left.id.cmp(&right.id));
+    }
+}
+
+/// Returns sorted CVE identifiers that `entry` remediates relative to `rules`.
+pub fn remediated_cves_for_entry(entry: &CatalogPackageEntry, rules: &[PackageAdvisoryRule]) -> Vec<String> {
+    let mut remediated: BTreeSet<String> = BTreeSet::new();
+    for rule in rules {
+        if rule.is_remediated_by(&entry.name, &entry.version) {
+            remediated.insert(rule.advisory.id.clone());
+        }
+    }
+    remediated.into_iter().collect()
+}
+
+/// Returns all sorted, deduplicated CVE advisories from `rules` affecting `name@version`.
+pub fn matching_advisories_for(name: &str, version: &str, rules: &[PackageAdvisoryRule]) -> Vec<CveAdvisory> {
+    let mut seen_ids = BTreeSet::new();
+    let mut matched = Vec::new();
+    for rule in rules {
+        if rule.applies_to(name, version) && seen_ids.insert(rule.advisory.id.clone()) {
+            matched.push(rule.advisory.clone());
+        }
+    }
+    matched.sort_by(|left, right| left.id.cmp(&right.id));
+    matched
 }
 
 impl CatalogPackageEntry {
@@ -147,11 +500,7 @@ pub struct SemverVersion {
 impl SemverVersion {
     /// Creates a new `SemverVersion`.
     pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
-        Self {
-            major,
-            minor,
-            patch,
-        }
+        Self { major, minor, patch }
     }
 
     /// Parses a strict `major.minor.patch` semver string (ignoring optional leading `v`).
@@ -182,11 +531,7 @@ impl SemverVersion {
         let major = parse_u64_component(major_str, input)?;
         let minor = parse_u64_component(minor_str, input)?;
         let patch = parse_u64_component(patch_str, input)?;
-        Ok(Self {
-            major,
-            minor,
-            patch,
-        })
+        Ok(Self { major, minor, patch })
     }
 }
 
@@ -262,11 +607,7 @@ impl PartialVersion {
         } else {
             None
         };
-        Ok(Self {
-            major,
-            minor,
-            patch,
-        })
+        Ok(Self { major, minor, patch })
     }
 
     fn lower_bound(self) -> SemverVersion {
@@ -360,19 +701,11 @@ fn parse_comparator(clause: &str, full_spec: &str) -> Result<SemverComparator, C
     if let Some(rest) = clause.strip_prefix("<=") {
         let partial = PartialVersion::parse(rest, full_spec)?;
         return Ok(match (partial.minor, partial.patch) {
-            (Some(minor), Some(patch)) => {
-                SemverComparator::LessEq(SemverVersion::new(partial.major, minor, patch))
+            (Some(minor), Some(patch)) => SemverComparator::LessEq(SemverVersion::new(partial.major, minor, patch)),
+            (Some(minor), None) => {
+                SemverComparator::Less(SemverVersion::new(partial.major, minor.saturating_add(1), 0))
             }
-            (Some(minor), None) => SemverComparator::Less(SemverVersion::new(
-                partial.major,
-                minor.saturating_add(1),
-                0,
-            )),
-            (None, _) => SemverComparator::Less(SemverVersion::new(
-                partial.major.saturating_add(1),
-                0,
-                0,
-            )),
+            (None, _) => SemverComparator::Less(SemverVersion::new(partial.major.saturating_add(1), 0, 0)),
         });
     }
     if let Some(rest) = clause.strip_prefix('>') {
@@ -419,9 +752,7 @@ fn parse_comparator(clause: &str, full_spec: &str) -> Result<SemverComparator, C
     if let Some(rest) = clause.strip_prefix('=') {
         let partial = PartialVersion::parse(rest, full_spec)?;
         return Ok(match (partial.minor, partial.patch) {
-            (Some(minor), Some(patch)) => {
-                SemverComparator::Exact(SemverVersion::new(partial.major, minor, patch))
-            }
+            (Some(minor), Some(patch)) => SemverComparator::Exact(SemverVersion::new(partial.major, minor, patch)),
             (Some(minor), None) => SemverComparator::Range {
                 min_inclusive: SemverVersion::new(partial.major, minor, 0),
                 max_exclusive: SemverVersion::new(partial.major, minor.saturating_add(1), 0),
@@ -436,9 +767,7 @@ fn parse_comparator(clause: &str, full_spec: &str) -> Result<SemverComparator, C
     // Bare version: `1.2.3` is exact, `17.2` is minor shorthand, `17` is major shorthand.
     let partial = PartialVersion::parse(clause, full_spec)?;
     Ok(match (partial.minor, partial.patch) {
-        (Some(minor), Some(patch)) => {
-            SemverComparator::Exact(SemverVersion::new(partial.major, minor, patch))
-        }
+        (Some(minor), Some(patch)) => SemverComparator::Exact(SemverVersion::new(partial.major, minor, patch)),
         (Some(minor), None) => SemverComparator::Range {
             min_inclusive: SemverVersion::new(partial.major, minor, 0),
             max_exclusive: SemverVersion::new(partial.major, minor.saturating_add(1), 0),
@@ -496,37 +825,27 @@ impl MantlepkgsShardedIndex {
     /// Builds an in-memory sharded index from a list of package entries.
     pub fn from_entries(mut entries: Vec<CatalogPackageEntry>) -> Self {
         entries.sort_by(|a, b| {
-            a.domain
-                .cmp(&b.domain)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.version.cmp(&b.version))
+            a.domain.cmp(&b.domain).then_with(|| a.name.cmp(&b.name)).then_with(|| a.version.cmp(&b.version))
         });
 
         let mut by_domain: BTreeMap<String, Vec<&CatalogPackageEntry>> = BTreeMap::new();
         for entry in &entries {
-            by_domain
-                .entry(entry.domain.clone())
-                .or_default()
-                .push(entry);
+            by_domain.entry(entry.domain.clone()).or_default().push(entry);
         }
 
         let mut shards = BTreeMap::new();
         for (domain, domain_entries) in by_domain {
-            let owned_entries: Vec<CatalogPackageEntry> =
-                domain_entries.into_iter().cloned().collect();
+            let owned_entries: Vec<CatalogPackageEntry> = domain_entries.into_iter().cloned().collect();
             let payload_bytes = serde_json::to_vec(&owned_entries).unwrap_or_default();
             let shard_blake3 = compute_domain_digest(SHARD_DIGEST_DOMAIN, &domain, &payload_bytes);
             let file_name = shard_file_name(&domain, &shard_blake3);
-            shards.insert(
-                domain.clone(),
-                ShardDescriptor {
-                    domain,
-                    file_name,
-                    shard_blake3,
-                    package_count: owned_entries.len(),
-                    byte_len: payload_bytes.len() as u64,
-                },
-            );
+            shards.insert(domain.clone(), ShardDescriptor {
+                domain,
+                file_name,
+                shard_blake3,
+                package_count: owned_entries.len(),
+                byte_len: payload_bytes.len() as u64,
+            });
         }
 
         let index_blake3 = compute_index_digest(&shards);
@@ -542,9 +861,31 @@ impl MantlepkgsShardedIndex {
         index
     }
 
+    /// Builds an in-memory sharded index from entries after attaching matching
+    /// CVE advisory rules.
+    pub fn from_entries_with_advisories(mut entries: Vec<CatalogPackageEntry>, rules: &[PackageAdvisoryRule]) -> Self {
+        attach_advisories_to_entries(&mut entries, rules);
+        Self::from_entries(entries)
+    }
+
     /// Returns all currently loaded catalog entries.
     pub fn entries(&self) -> &[CatalogPackageEntry] {
         &self.entries
+    }
+
+    /// Returns indexed CVE advisories attached to `name@version`.
+    pub fn advisories_for_package(&self, name: &str, version: &str) -> Vec<&CveAdvisory> {
+        let lower = name.to_ascii_lowercase();
+        let Some(indices) = self.name_index.get(&lower) else {
+            return Vec::new();
+        };
+        for &idx in indices {
+            let entry = &self.entries[idx];
+            if entry.name == name && entry.version == version {
+                return entry.cves.iter().collect();
+            }
+        }
+        Vec::new()
     }
 
     /// Merges a loaded `DomainShard` into this index's in-memory view.
@@ -561,10 +902,7 @@ impl MantlepkgsShardedIndex {
         for (idx, entry) in self.entries.iter().enumerate() {
             let name_lower = entry.name.to_ascii_lowercase();
             let desc_lower = entry.description.to_ascii_lowercase();
-            self.name_index
-                .entry(name_lower.clone())
-                .or_default()
-                .push(idx);
+            self.name_index.entry(name_lower.clone()).or_default().push(idx);
             self.lower_cache.push((name_lower, desc_lower));
         }
     }
@@ -597,7 +935,13 @@ fn compute_index_digest(shards: &BTreeMap<String, ShardDescriptor>) -> String {
 fn shard_file_name(domain: &str, blake3_hex: &str) -> String {
     let safe_domain: String = domain
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let short_hash = &blake3_hex[..blake3_hex.len().min(16)];
     format!("{safe_domain}-{short_hash}.shard.json")
@@ -617,10 +961,7 @@ pub fn write_sharded_catalog(
 
     let mut grouped: BTreeMap<String, Vec<CatalogPackageEntry>> = BTreeMap::new();
     for entry in entries {
-        grouped
-            .entry(entry.domain.clone())
-            .or_default()
-            .push(entry.clone());
+        grouped.entry(entry.domain.clone()).or_default().push(entry.clone());
     }
 
     let mut descriptors = BTreeMap::new();
@@ -628,11 +969,10 @@ pub fn write_sharded_catalog(
 
     for (domain, mut domain_entries) in grouped {
         domain_entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
-        let entries_bytes =
-            serde_json::to_vec(&domain_entries).map_err(|e| CatalogError::Codec {
-                context: format!("encoding shard '{domain}' entries"),
-                detail: e.to_string(),
-            })?;
+        let entries_bytes = serde_json::to_vec(&domain_entries).map_err(|e| CatalogError::Codec {
+            context: format!("encoding shard '{domain}' entries"),
+            detail: e.to_string(),
+        })?;
         let shard_blake3 = compute_domain_digest(SHARD_DIGEST_DOMAIN, &domain, &entries_bytes);
         let file_name = shard_file_name(&domain, &shard_blake3);
         let shard = DomainShard {
@@ -650,16 +990,13 @@ pub fn write_sharded_catalog(
             detail: e.to_string(),
         })?;
 
-        descriptors.insert(
-            domain.clone(),
-            ShardDescriptor {
-                domain,
-                file_name,
-                shard_blake3,
-                package_count: domain_entries.len(),
-                byte_len: shard_bytes.len() as u64,
-            },
-        );
+        descriptors.insert(domain.clone(), ShardDescriptor {
+            domain,
+            file_name,
+            shard_blake3,
+            package_count: domain_entries.len(),
+            byte_len: shard_bytes.len() as u64,
+        });
         all_sorted_entries.extend(domain_entries);
     }
 
@@ -669,11 +1006,10 @@ pub fn write_sharded_catalog(
         index_blake3: index_blake3.clone(),
         shards: descriptors.clone(),
     };
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|e| CatalogError::Codec {
-            context: "encoding sharded index manifest".to_string(),
-            detail: e.to_string(),
-        })?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| CatalogError::Codec {
+        context: "encoding sharded index manifest".to_string(),
+        detail: e.to_string(),
+    })?;
     let manifest_path = dir.join("index.json");
     fs::write(&manifest_path, manifest_bytes).map_err(|e| CatalogError::Io {
         path: manifest_path,
@@ -692,6 +1028,17 @@ pub fn write_sharded_catalog(
     Ok(index)
 }
 
+/// Attaches matching `rules` to `entries` before writing the sharded catalog.
+pub fn write_sharded_catalog_with_advisories(
+    dir: &Path,
+    entries: &[CatalogPackageEntry],
+    rules: &[PackageAdvisoryRule],
+) -> Result<MantlepkgsShardedIndex, CatalogError> {
+    let mut populated = entries.to_vec();
+    attach_advisories_to_entries(&mut populated, rules);
+    write_sharded_catalog(dir, &populated)
+}
+
 /// Loads ONLY the lightweight `<dir>/index.json` shard manifest without reading
 /// any domain shard payloads.
 pub fn load_shard_index(dir: &Path) -> Result<MantlepkgsShardedIndex, CatalogError> {
@@ -700,11 +1047,10 @@ pub fn load_shard_index(dir: &Path) -> Result<MantlepkgsShardedIndex, CatalogErr
         path: manifest_path,
         detail: e.to_string(),
     })?;
-    let manifest: ShardedIndexManifest =
-        serde_json::from_slice(&raw).map_err(|e| CatalogError::Codec {
-            context: "decoding sharded index manifest".to_string(),
-            detail: e.to_string(),
-        })?;
+    let manifest: ShardedIndexManifest = serde_json::from_slice(&raw).map_err(|e| CatalogError::Codec {
+        context: "decoding sharded index manifest".to_string(),
+        detail: e.to_string(),
+    })?;
     Ok(MantlepkgsShardedIndex {
         schema_version: manifest.schema_version,
         index_blake3: manifest.index_blake3,
@@ -721,12 +1067,9 @@ pub fn load_domain_shard(
     index: &MantlepkgsShardedIndex,
     domain: &str,
 ) -> Result<DomainShard, CatalogError> {
-    let descriptor = index
-        .shards
-        .get(domain)
-        .ok_or_else(|| CatalogError::ShardNotFound {
-            domain: domain.to_string(),
-        })?;
+    let descriptor = index.shards.get(domain).ok_or_else(|| CatalogError::ShardNotFound {
+        domain: domain.to_string(),
+    })?;
     let shard_path = dir.join("shards").join(&descriptor.file_name);
     let raw = fs::read(&shard_path).map_err(|e| CatalogError::Io {
         path: shard_path,
@@ -772,10 +1115,7 @@ pub fn parse_package_spec(spec: &str) -> Result<(String, SemverConstraint), Cata
         let constraint = SemverConstraint::parse(constraint_part, spec)?;
         Ok((name.to_string(), constraint))
     } else {
-        Ok((
-            trimmed.to_string(),
-            SemverConstraint::parse("*", spec)?,
-        ))
+        Ok((trimmed.to_string(), SemverConstraint::parse("*", spec)?))
     }
 }
 
@@ -787,13 +1127,10 @@ pub fn resolve_package_spec<'a>(
 ) -> Result<&'a CatalogPackageEntry, CatalogError> {
     let (name, constraint) = parse_package_spec(spec)?;
     let name_lower = name.to_ascii_lowercase();
-    let candidate_indices =
-        index
-            .name_index
-            .get(&name_lower)
-            .ok_or_else(|| CatalogError::PackageNotFound {
-                name: name.clone(),
-            })?;
+    let candidate_indices = index
+        .name_index
+        .get(&name_lower)
+        .ok_or_else(|| CatalogError::PackageNotFound { name: name.clone() })?;
 
     let mut best: Option<(SemverVersion, &'a CatalogPackageEntry)> = None;
     for &idx in candidate_indices {
@@ -810,11 +1147,10 @@ pub fn resolve_package_spec<'a>(
         }
     }
 
-    best.map(|(_, entry)| entry)
-        .ok_or_else(|| CatalogError::NoMatchingVersion {
-            name,
-            constraint: constraint.as_str().to_string(),
-        })
+    best.map(|(_, entry)| entry).ok_or_else(|| CatalogError::NoMatchingVersion {
+        name,
+        constraint: constraint.as_str().to_string(),
+    })
 }
 
 /// A resolved package bound to a non-conflicting side-by-side multi-version slot.
@@ -871,11 +1207,7 @@ pub struct SearchResult<'a> {
 /// Uses the pre-built sorted `name_index` for exact and prefix lookups in
 /// O(log N + K) time, falling back to a zero-allocation scan over pre-lowercased
 /// strings only when needed to fill `limit`.
-pub fn search_catalog<'a>(
-    index: &'a MantlepkgsShardedIndex,
-    query: &str,
-    limit: usize,
-) -> Vec<SearchResult<'a>> {
+pub fn search_catalog<'a>(index: &'a MantlepkgsShardedIndex, query: &str, limit: usize) -> Vec<SearchResult<'a>> {
     if limit == 0 {
         return Vec::new();
     }
@@ -980,19 +1312,12 @@ pub struct WhyPackageReport {
 
 /// Computes exact direct and transitive reverse dependents, total blast radius,
 /// and closure size for `pkg_name`.
-pub fn why_package(
-    index: &MantlepkgsShardedIndex,
-    pkg_name: &str,
-) -> Result<WhyPackageReport, CatalogError> {
+pub fn why_package(index: &MantlepkgsShardedIndex, pkg_name: &str) -> Result<WhyPackageReport, CatalogError> {
     let target_name = strip_version_qualifier(pkg_name);
     let target_lower = target_name.to_ascii_lowercase();
-    let target_indices =
-        index
-            .name_index
-            .get(&target_lower)
-            .ok_or_else(|| CatalogError::PackageNotFound {
-                name: target_name.to_string(),
-            })?;
+    let target_indices = index.name_index.get(&target_lower).ok_or_else(|| CatalogError::PackageNotFound {
+        name: target_name.to_string(),
+    })?;
 
     // Canonical closure size of the target package (highest version if multi-version).
     let target_closure_bytes = target_indices
@@ -1016,18 +1341,12 @@ pub fn why_package(
         for dep in &entry.deps {
             let dep_base = strip_version_qualifier(dep);
             if dep_base != entry.name {
-                rev_graph
-                    .entry(dep_base.to_string())
-                    .or_default()
-                    .insert(entry.name.clone());
+                rev_graph.entry(dep_base.to_string()).or_default().insert(entry.name.clone());
             }
         }
     }
 
-    let direct_set = rev_graph
-        .get(target_name)
-        .cloned()
-        .unwrap_or_default();
+    let direct_set = rev_graph.get(target_name).cloned().unwrap_or_default();
     let direct_dependents: Vec<String> = direct_set.iter().cloned().collect();
 
     // BFS over reverse edges for transitive blast radius.
@@ -1088,10 +1407,7 @@ pub struct NixpkgsByNameMetadata {
 }
 
 /// Parses common `nixpkgs` `pkgs/by-name/<xx>/<pkg>/package.nix` fields.
-pub fn parse_nixpkgs_by_name_nix(
-    nix_source: &str,
-    nixpkgs_attr: &str,
-) -> Result<NixpkgsByNameMetadata, CatalogError> {
+pub fn parse_nixpkgs_by_name_nix(nix_source: &str, nixpkgs_attr: &str) -> Result<NixpkgsByNameMetadata, CatalogError> {
     let stripped = strip_nix_line_comments(nix_source);
     let pname = extract_nix_string_attr(&stripped, "pname")
         .or_else(|| {
@@ -1106,11 +1422,9 @@ pub fn parse_nixpkgs_by_name_nix(
             reason: "missing 'pname' attribute".to_string(),
         })?;
 
-    let version = extract_nix_string_attr(&stripped, "version").ok_or_else(|| {
-        CatalogError::NixImportError {
-            attr: nixpkgs_attr.to_string(),
-            reason: "missing 'version' attribute".to_string(),
-        }
+    let version = extract_nix_string_attr(&stripped, "version").ok_or_else(|| CatalogError::NixImportError {
+        attr: nixpkgs_attr.to_string(),
+        reason: "missing 'version' attribute".to_string(),
     })?;
 
     let src_block = extract_nix_brace_block(&stripped, "src");
@@ -1122,23 +1436,16 @@ pub fn parse_nixpkgs_by_name_nix(
 
     let src_hash = src_block
         .as_deref()
-        .and_then(|b| {
-            extract_nix_string_attr(b, "hash").or_else(|| extract_nix_string_attr(b, "sha256"))
-        })
+        .and_then(|b| extract_nix_string_attr(b, "hash").or_else(|| extract_nix_string_attr(b, "sha256")))
         .or_else(|| extract_nix_string_attr(&stripped, "hash"));
 
-    let raw_url = src_block
-        .as_deref()
-        .and_then(|b| extract_nix_string_attr(b, "url"))
-        .or_else(|| {
-            let block = src_block.as_deref()?;
-            let owner = extract_nix_string_attr(block, "owner")?;
-            let repo = extract_nix_string_attr(block, "repo")?;
-            let rev_ref = src_rev.as_deref().unwrap_or(&version);
-            Some(format!(
-                "https://github.com/{owner}/{repo}/archive/{rev_ref}.tar.gz"
-            ))
-        });
+    let raw_url = src_block.as_deref().and_then(|b| extract_nix_string_attr(b, "url")).or_else(|| {
+        let block = src_block.as_deref()?;
+        let owner = extract_nix_string_attr(block, "owner")?;
+        let repo = extract_nix_string_attr(block, "repo")?;
+        let rev_ref = src_rev.as_deref().unwrap_or(&version);
+        Some(format!("https://github.com/{owner}/{repo}/archive/{rev_ref}.tar.gz"))
+    });
     let src_url = raw_url.map(|u| expand_nix_interpolations(&u, &pname, &version));
 
     let build_inputs = extract_nix_list_attr(&stripped, "buildInputs");
@@ -1149,10 +1456,7 @@ pub fn parse_nixpkgs_by_name_nix(
         .as_deref()
         .and_then(|b| extract_nix_string_attr(b, "description"))
         .or_else(|| extract_nix_string_attr(&stripped, "description"));
-    let license = meta_block
-        .as_deref()
-        .and_then(extract_nix_license)
-        .or_else(|| extract_nix_license(&stripped));
+    let license = meta_block.as_deref().and_then(extract_nix_license).or_else(|| extract_nix_license(&stripped));
 
     Ok(NixpkgsByNameMetadata {
         pname,
@@ -1171,15 +1475,9 @@ pub fn parse_nixpkgs_by_name_nix(
 /// Imports a `nixpkgs` `pkgs/by-name/<xx>/<pkg>/package.nix` expression into a
 /// typed `mantlepkgs` Nickel contract (`*.ncl`) with `abi_cutoff = true`,
 /// `microarch_tiers`, and transparent `nixpkgs_fallback` metadata.
-pub fn import_nixpkgs_by_name_to_nickel(
-    nix_source: &str,
-    nixpkgs_attr: &str,
-) -> Result<String, CatalogError> {
+pub fn import_nixpkgs_by_name_to_nickel(nix_source: &str, nixpkgs_attr: &str) -> Result<String, CatalogError> {
     let meta = parse_nixpkgs_by_name_nix(nix_source, nixpkgs_attr)?;
-    let desc = meta
-        .description
-        .as_deref()
-        .unwrap_or("Imported from nixpkgs pkgs/by-name");
+    let desc = meta.description.as_deref().unwrap_or("Imported from nixpkgs pkgs/by-name");
     let license = meta.license.as_deref().unwrap_or("UNSPECIFIED");
     let src_url = meta.src_url.as_deref().unwrap_or("");
     let src_rev = meta.src_rev.as_deref().unwrap_or("");
@@ -1189,10 +1487,7 @@ pub fn import_nixpkgs_by_name_to_nickel(
         if items.is_empty() {
             "[]".to_string()
         } else {
-            let quoted: Vec<String> = items
-                .iter()
-                .map(|item| format!("\"{}\"", escape_nickel_string(item)))
-                .collect();
+            let quoted: Vec<String> = items.iter().map(|item| format!("\"{}\"", escape_nickel_string(item))).collect();
             format!("[{}]", quoted.join(", "))
         }
     };
@@ -1462,6 +1757,7 @@ mod tests {
         description: &str,
         closure_bytes: u64,
         deps: Vec<&str>,
+        advisories: &[PackageAdvisoryRule],
     ) -> CatalogPackageEntry {
         CatalogPackageEntry {
             name: name.to_string(),
@@ -1471,7 +1767,7 @@ mod tests {
             license: "MIT".to_string(),
             closure_bytes,
             deps: deps.into_iter().map(ToString::to_string).collect(),
-            cves: Vec::new(),
+            cves: matching_advisories_for(name, version, advisories),
             source_tier: PackageSourceTier::NativeMantlepkgs,
             abi_cutoff_enabled: true,
         }
@@ -1492,6 +1788,43 @@ mod tests {
             "devtools",
         ];
 
+        let osv_feed_json = r#"{
+            "vulns": [
+                {
+                    "id": "GHSA-openssl-5535",
+                    "aliases": ["CVE-2024-5535"],
+                    "summary": "OpenSSL SSL_select_next_proto buffer overread",
+                    "database_specific": { "severity": "HIGH" },
+                    "affected": [
+                        {
+                            "package": { "name": "openssl", "ecosystem": "Mantle" },
+                            "ranges": [
+                                {
+                                    "type": "SEMVER",
+                                    "events": [
+                                        { "introduced": "3.0.0" },
+                                        { "fixed": "3.4.0" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "CVE-2025-0001",
+                    "summary": "Synthetic catalog package advisory",
+                    "database_specific": { "severity": "MEDIUM" },
+                    "affected": [
+                        {
+                            "package": { "name": "pkg-core-00000", "ecosystem": "Mantle" },
+                            "versions": ["1.0.0"]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let advisory_rules = parse_osv_advisories_json(osv_feed_json).expect("parse OSV advisory feed");
+
         let mut entries = Vec::with_capacity(10_012);
         // Core multi-version + dependency graph fixtures.
         entries.push(sample_entry(
@@ -1501,6 +1834,7 @@ mod tests {
             "TLS/SSL and cryptography library",
             12_000_000,
             vec![],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "openssl",
@@ -1509,6 +1843,7 @@ mod tests {
             "TLS/SSL and cryptography library",
             12_500_000,
             vec![],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "curl",
@@ -1517,6 +1852,7 @@ mod tests {
             "Command line tool for transferring data with URLs",
             8_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "git",
@@ -1525,6 +1861,7 @@ mod tests {
             "Distributed version control system",
             45_000_000,
             vec!["curl", "openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "cargo-audit",
@@ -1533,6 +1870,7 @@ mod tests {
             "Audit Cargo.lock files for security advisories",
             15_000_000,
             vec!["git"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "postgres",
@@ -1541,6 +1879,7 @@ mod tests {
             "PostgreSQL relational database server 16",
             95_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "postgres",
@@ -1549,6 +1888,7 @@ mod tests {
             "PostgreSQL relational database server 16",
             96_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "postgres",
@@ -1557,6 +1897,7 @@ mod tests {
             "PostgreSQL relational database server 17",
             102_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "python",
@@ -1565,6 +1906,7 @@ mod tests {
             "Python programming language interpreter",
             60_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "python",
@@ -1573,6 +1915,7 @@ mod tests {
             "Python programming language interpreter",
             62_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "python",
@@ -1581,6 +1924,7 @@ mod tests {
             "Python programming language interpreter",
             63_000_000,
             vec!["openssl"],
+            &advisory_rules,
         ));
         entries.push(sample_entry(
             "ripgrep",
@@ -1589,20 +1933,24 @@ mod tests {
             "Fast line-oriented regex search tool",
             6_500_000,
             vec![],
+            &advisory_rules,
         ));
 
         // Fill up to 10,000+ entries across 10 domain shards.
         for i in 0..10_000usize {
             let domain = domains[i % domains.len()];
+            let name = format!("pkg-{domain}-{i:05}");
+            let version = format!("{}.{}.{}", (i % 5) + 1, i % 20, i % 10);
+            let cves = matching_advisories_for(&name, &version, &advisory_rules);
             entries.push(CatalogPackageEntry {
-                name: format!("pkg-{domain}-{i:05}"),
-                version: format!("{}.{}.{}", (i % 5) + 1, i % 20, i % 10),
+                name,
+                version,
                 domain: domain.to_string(),
                 description: format!("Synthetic {domain} package number {i} for catalog scaling"),
                 license: "Apache-2.0".to_string(),
                 closure_bytes: 1_000_000 + (i as u64 * 1024),
                 deps: Vec::new(),
-                cves: Vec::new(),
+                cves,
                 source_tier: if i % 4 == 0 {
                     PackageSourceTier::NixpkgsFallback {
                         attr: format!("pkg-{i:05}"),
@@ -1623,8 +1971,7 @@ mod tests {
         let manifest_only = load_shard_index(tmp.path()).expect("load manifest");
         assert!(manifest_only.entries().is_empty());
         assert_eq!(manifest_only.shards.len(), 10);
-        let crypto_shard =
-            load_domain_shard(tmp.path(), &manifest_only, "crypto").expect("load crypto shard");
+        let crypto_shard = load_domain_shard(tmp.path(), &manifest_only, "crypto").expect("load crypto shard");
         assert_eq!(crypto_shard.domain, "crypto");
         assert!(crypto_shard.entries.iter().any(|e| e.name == "openssl"));
 
@@ -1632,45 +1979,40 @@ mod tests {
         let start = Instant::now();
         let hits = search_catalog(&full_index, "postgres", 10);
         let elapsed = start.elapsed();
-        assert!(
-            elapsed.as_millis() < 5,
-            "search_catalog took {} ms (budget < 5 ms)",
-            elapsed.as_millis()
-        );
+        assert!(elapsed.as_millis() < 5, "search_catalog took {} ms (budget < 5 ms)", elapsed.as_millis());
         assert!(!hits.is_empty());
         assert_eq!(hits[0].rank, SearchMatchRank::ExactName);
         assert_eq!(hits[0].entry.name, "postgres");
         assert_eq!(hits[0].entry.version, "17.2.0");
 
         // Verify multi-version resolution side-by-side without conflict.
-        let resolved = resolve_multi_version_set(
-            &full_index,
-            &["postgres@16", "postgres@17", "python@^3.13"],
-        )
-        .expect("resolve multi-version set");
+        let resolved = resolve_multi_version_set(&full_index, &["postgres@16", "postgres@17", "python@^3.13"])
+            .expect("resolve multi-version set");
         assert_eq!(resolved.len(), 3);
         assert_eq!(resolved[0].slot_id, "postgres@16.6.0");
         assert_eq!(resolved[1].slot_id, "postgres@17.2.0");
         assert_eq!(resolved[2].slot_id, "python@3.13.4");
 
-        // Verify range and tilde comparators.
-        let tilde_hit =
-            resolve_package_spec(&full_index, "openssl@~3.3").expect("tilde constraint");
+        // Verify range and tilde comparators and attached CVE advisories.
+        let tilde_hit = resolve_package_spec(&full_index, "openssl@~3.3").expect("tilde constraint");
         assert_eq!(tilde_hit.version, "3.3.1");
-        let range_hit = resolve_package_spec(&full_index, "openssl@>=3.0,<3.4")
-            .expect("range constraint");
+        assert_eq!(tilde_hit.cves.len(), 1);
+        assert_eq!(tilde_hit.cves[0].id, "CVE-2024-5535");
+        assert_eq!(tilde_hit.cves[0].severity, CveSeverity::High);
+        assert_eq!(tilde_hit.cves[0].fixed_in.as_deref(), Some("3.4.0"));
+        let fixed_openssl = resolve_package_spec(&full_index, "openssl@3.4.0").expect("fixed openssl");
+        assert!(fixed_openssl.cves.is_empty());
+        assert_eq!(remediated_cves_for_entry(fixed_openssl, &advisory_rules), vec!["CVE-2024-5535".to_string()]);
+        let synthetic_vuln = resolve_package_spec(&full_index, "pkg-core-00000@1.0.0").expect("synthetic pkg");
+        assert_eq!(synthetic_vuln.cves.len(), 1);
+        assert_eq!(synthetic_vuln.cves[0].id, "CVE-2025-0001");
+        let range_hit = resolve_package_spec(&full_index, "openssl@>=3.0,<3.4").expect("range constraint");
         assert_eq!(range_hit.version, "3.3.1");
 
         // Verify exact direct + transitive reverse dependents and blast radius.
         let report = why_package(&full_index, "openssl").expect("why_package openssl");
-        assert_eq!(
-            report.direct_dependents,
-            vec!["curl", "git", "postgres", "python"]
-        );
-        assert_eq!(
-            report.transitive_dependents,
-            vec!["cargo-audit", "curl", "git", "postgres", "python"]
-        );
+        assert_eq!(report.direct_dependents, vec!["curl", "git", "postgres", "python"]);
+        assert_eq!(report.transitive_dependents, vec!["cargo-audit", "curl", "git", "postgres", "python"]);
         assert_eq!(report.total_blast_radius, 5);
         assert_eq!(report.closure_bytes, 12_500_000);
         assert!(report.affected_closure_bytes > report.closure_bytes);
@@ -1702,8 +2044,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 })
 "#;
 
-        let ncl = import_nixpkgs_by_name_to_nickel(ripgrep_nix, "ripgrep")
-            .expect("import ripgrep package.nix");
+        let ncl = import_nixpkgs_by_name_to_nickel(ripgrep_nix, "ripgrep").expect("import ripgrep package.nix");
         assert!(ncl.contains("let MantlepkgsPackage = {"));
         assert!(ncl.contains("name = \"ripgrep\","));
         assert!(ncl.contains("version = \"14.1.1\","));
@@ -1734,13 +2075,119 @@ stdenv.mkDerivation rec {
 }
 "#;
 
-        let jq_ncl =
-            import_nixpkgs_by_name_to_nickel(jq_nix, "jq").expect("import jq package.nix");
+        let jq_ncl = import_nixpkgs_by_name_to_nickel(jq_nix, "jq").expect("import jq package.nix");
         assert!(jq_ncl.contains("name = \"jq\","));
         assert!(jq_ncl.contains("version = \"1.7.1\","));
-        assert!(jq_ncl.contains(
-            "url = \"https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz\""
-        ));
+        assert!(jq_ncl.contains("url = \"https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz\""));
         assert!(jq_ncl.contains("license = \"MIT\","));
+    }
+
+    #[test]
+    fn osv_advisories_flow_into_sharded_catalog_and_track_remediation() {
+        let osv_array_json = r#"[
+            {
+                "id": "GHSA-aaaa-bbbb-cccc",
+                "aliases": ["CVE-2024-7264"],
+                "summary": "ASN.1 date parser overread in libcurl",
+                "severity": [{ "type": "CVSS_V3", "score": "9.1" }],
+                "affected": [
+                    {
+                        "package": { "name": "curl", "ecosystem": "Mantle" },
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [
+                                    { "introduced": "8.0.0" },
+                                    { "fixed": "8.9.1" }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "id": "RUSTSEC-2025-0042",
+                "details": "Use-after-free in parser\nSecond line of details",
+                "database_specific": { "severity": "MODERATE" },
+                "affected": [
+                    {
+                        "package": { "name": "ripgrep", "ecosystem": "crates.io" },
+                        "versions": ["14.1.0"]
+                    }
+                ]
+            }
+        ]"#;
+
+        let rules = parse_osv_advisories_json(osv_array_json).expect("parse OSV array");
+        assert_eq!(rules.len(), 2);
+
+        let raw_entries = vec![
+            CatalogPackageEntry {
+                name: "curl".to_string(),
+                version: "8.8.0".to_string(),
+                domain: "networking".to_string(),
+                description: "HTTP transfer tool".to_string(),
+                license: "MIT".to_string(),
+                closure_bytes: 8_000_000,
+                deps: Vec::new(),
+                cves: Vec::new(),
+                source_tier: PackageSourceTier::NativeMantlepkgs,
+                abi_cutoff_enabled: true,
+            },
+            CatalogPackageEntry {
+                name: "curl".to_string(),
+                version: "8.10.1".to_string(),
+                domain: "networking".to_string(),
+                description: "HTTP transfer tool".to_string(),
+                license: "MIT".to_string(),
+                closure_bytes: 8_100_000,
+                deps: Vec::new(),
+                cves: Vec::new(),
+                source_tier: PackageSourceTier::NativeMantlepkgs,
+                abi_cutoff_enabled: true,
+            },
+            CatalogPackageEntry {
+                name: "ripgrep".to_string(),
+                version: "14.1.0".to_string(),
+                domain: "cli".to_string(),
+                description: "Fast regex search".to_string(),
+                license: "MIT".to_string(),
+                closure_bytes: 6_500_000,
+                deps: Vec::new(),
+                cves: Vec::new(),
+                source_tier: PackageSourceTier::NativeMantlepkgs,
+                abi_cutoff_enabled: true,
+            },
+        ];
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let index = write_sharded_catalog_with_advisories(tmp.path(), &raw_entries, &rules)
+            .expect("write catalog with advisories");
+
+        let vulnerable_curl = index.advisories_for_package("curl", "8.8.0");
+        assert_eq!(vulnerable_curl.len(), 1);
+        assert_eq!(vulnerable_curl[0].id, "CVE-2024-7264");
+        assert_eq!(vulnerable_curl[0].severity, CveSeverity::Critical);
+        assert_eq!(vulnerable_curl[0].fixed_in.as_deref(), Some("8.9.1"));
+
+        let patched_curl = resolve_package_spec(&index, "curl@8.10.1").expect("resolve curl 8.10.1");
+        assert!(patched_curl.cves.is_empty());
+        assert_eq!(remediated_cves_for_entry(patched_curl, &rules), vec!["CVE-2024-7264".to_string()]);
+
+        let manifest = load_shard_index(tmp.path()).expect("load manifest");
+        let cli_shard = load_domain_shard(tmp.path(), &manifest, "cli").expect("load cli shard");
+        let rg = cli_shard
+            .entries
+            .iter()
+            .find(|entry| entry.name == "ripgrep" && entry.version == "14.1.0")
+            .expect("ripgrep 14.1.0 in shard");
+        assert_eq!(rg.cves.len(), 1);
+        assert_eq!(rg.cves[0].id, "RUSTSEC-2025-0042");
+        assert_eq!(rg.cves[0].severity, CveSeverity::Medium);
+        assert_eq!(rg.cves[0].summary, "Use-after-free in parser");
+
+        // Verify from_entries_with_advisories deduplicates pre-existing CVEs.
+        let in_mem = MantlepkgsShardedIndex::from_entries_with_advisories(vec![rg.clone()], &rules);
+        assert_eq!(in_mem.advisories_for_package("ripgrep", "14.1.0").len(), 1);
     }
 }

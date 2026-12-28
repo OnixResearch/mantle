@@ -505,11 +505,15 @@ impl NixRemoteService {
             tracing::warn!("nix_grpc_server: invalid trusted_public_keys; skipping substitution");
             return;
         };
+        if trusted_keys.is_empty() {
+            tracing::warn!("nix_grpc_server: refusing substitution because trusted_public_keys is empty (fail-closed)");
+            return;
+        }
         let options = MultiCachePullOptions {
             cache_urls: self.config.substituters.clone(),
             trusted_public_keys: trusted_keys,
             auth: CacheAuthConfig::default(),
-            trust_unsigned: self.config.trusted_public_keys.is_empty(),
+            trust_unsigned: false,
             store_prefix: self.store_dir().to_string(),
         };
         let mut client = match MultiCacheClient::preflight(&self.store, options).await {
@@ -2638,18 +2642,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
         let dst_store = open_test_store(&tmp.path().join("dst"), "/nix/store").await;
-        let cached = put_file_path(&src_store, "cached-1.0", 0x99, b"substitutable-content\n", vec![], None).await;
+        let (signing_key, verifying_key) = nix_compat::narinfo::parse_keypair(
+            "cache.example.com-1:cCta2MEsRNuYCgWYyeRXLyfoFpKhQJKn8gLMeXWAb7vIpRKKo/3JoxJ24OYa3DxT2JVV38KjK/1ywHWuMe2JEw==",
+        )
+        .unwrap();
+        let mut cached = put_file_path(&src_store, "cached-1.0", 0x99, b"substitutable-content\n", vec![], None).await;
+        let sp_ref = cached.store_path.as_ref();
+        let ref_refs: Vec<_> = cached.references.iter().map(StorePath::as_ref).collect();
+        let fp = nix_compat::narinfo::fingerprint_with_store_dir(
+            &sp_ref,
+            &cached.nar_sha256,
+            cached.nar_size,
+            ref_refs.iter(),
+            "/nix/store",
+        );
+        cached.signatures = vec![signing_key.sign(fp.as_bytes()).to_owned()];
 
         let cache_dir = tmp.path().join("cache");
         fs::create_dir_all(&cache_dir).unwrap();
         crate::export_paths_to_cache_dir(&src_store, std::slice::from_ref(&cached), &cache_dir, &crate::PushOptions {
-            trust_unsigned: true,
+            trust_unsigned: false,
         })
         .await
         .unwrap();
 
         let config = NixGrpcServerConfig {
             substituters: vec![cache_dir.to_string_lossy().into_owned()],
+            trusted_public_keys: vec![verifying_key.to_string()],
             ..NixGrpcServerConfig::for_store(&dst_store)
         };
         let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
@@ -2689,6 +2708,42 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(with_sub.paths, vec![cached.store_path.to_string()]);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_substitution_fails_closed_when_trusted_public_keys_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_store = open_test_store(&tmp.path().join("src"), "/nix/store").await;
+        let dst_store = open_test_store(&tmp.path().join("dst"), "/nix/store").await;
+        let cached = put_file_path(&src_store, "unsigned-sub-1.0", 0x9A, b"unsigned-content\n", vec![], None).await;
+
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        crate::export_paths_to_cache_dir(&src_store, std::slice::from_ref(&cached), &cache_dir, &crate::PushOptions {
+            trust_unsigned: true,
+        })
+        .await
+        .unwrap();
+
+        let config = NixGrpcServerConfig {
+            substituters: vec![cache_dir.to_string_lossy().into_owned()],
+            trusted_public_keys: Vec::new(),
+            ..NixGrpcServerConfig::for_store(&dst_store)
+        };
+        let handle = start_nix_grpc_server(dst_store, config, SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let mut client = connect_test_client(handle.http_url()).await;
+
+        let with_sub = client
+            .query_valid_paths(QueryValidPathsRequest {
+                paths: vec![cached.store_path.to_string()],
+                substitute: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(with_sub.paths.is_empty(), "substitution must fail closed when trusted_public_keys is empty");
 
         handle.shutdown().await.unwrap();
     }

@@ -738,6 +738,9 @@ fn current_platform_family() -> mantle_portable_client_core::PlatformFamily {
     if cfg!(target_os = "macos") {
         return mantle_portable_client_core::PlatformFamily::Darwin;
     }
+    if cfg!(target_os = "windows") {
+        return mantle_portable_client_core::PlatformFamily::Windows;
+    }
     mantle_portable_client_core::PlatformFamily::Other
 }
 
@@ -783,6 +786,7 @@ fn enforce_portable_command_admission(
             | Command::Daemon { .. }
             | Command::Adopt { .. }
             | Command::AspenMesh { .. }
+            | Command::Sbom(_)
             | Command::Plumbing
     ) {
         return Ok(());
@@ -912,6 +916,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Platform { .. } => "platform",
         Command::Daemon { .. } => "daemon",
         Command::Adopt { .. } => "adopt",
+        Command::Sbom(_) => "sbom",
         Command::Plumbing => "plumbing",
     }
 }
@@ -1010,6 +1015,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::Daemon { .. }
         | Command::Adopt { .. }
         | Command::AspenMesh { .. }
+        | Command::Sbom(_)
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -1157,6 +1163,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Platform { .. } => "platform",
         Command::Daemon { .. } => "daemon",
         Command::Adopt { .. } => "adopt",
+        Command::Sbom(_) => "sbom",
         Command::Plumbing => "plumbing",
     }
 }
@@ -2218,28 +2225,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
                 Ok(())
             }
         },
-        Command::Blake3 { action } => match action {
-            Blake3Action::Bench { size_mb, repeats, json } => {
-                let report = crate::blake3_fast::run_all_blake3_benchmarks(*size_mb, *repeats)?;
-                if ctx.json || *json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
-                    );
-                } else {
-                    println!(
-                        "blake3 bench: file_hash={} MiB/s ({:.2}x), merkle_sync={:.1}x, merkle_dir={:.1}x, sha256_evict={:.2}x, chunk_cas={:.2}x",
-                        report["file_hash"]["mmap_rayon_mibs"].as_f64().unwrap_or(0.0).round(),
-                        report["file_hash"]["speedup_rayon_vs_serial"].as_f64().unwrap_or(0.0),
-                        report["merkle_sync"]["wire_reduction_ratio"].as_f64().unwrap_or(0.0),
-                        report["merkle_dir"]["speedup_inc_vs_cold"].as_f64().unwrap_or(0.0),
-                        report["sha256_bridge"]["blake3_vs_sha256_speedup"].as_f64().unwrap_or(0.0),
-                        report["chunk_cas"]["dedup_ratio"].as_f64().unwrap_or(0.0),
-                    );
-                }
-                Ok(())
-            }
-        },
+        Command::Blake3 { action } => run_ux_blake3_command(ctx, action),
         Command::Completions { shell } => run_ux_completions_command(shell),
         Command::InternalComplete { kind, prefix, limit } => run_ux_internal_complete_command(kind, prefix, *limit),
         Command::Query {
@@ -2311,6 +2297,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
             verify_only: *verify_only,
             trusted_pubkeys,
         }),
+        Command::Sbom(sbom_args) => run_ux_sbom_command(ctx, sbom_args),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }

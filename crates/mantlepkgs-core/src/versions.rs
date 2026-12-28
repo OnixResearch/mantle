@@ -30,8 +30,8 @@ use crate::CoreFailure;
 use crate::Diagnostic;
 use crate::MantlepkgsManifest;
 use crate::PackageSelector;
-use crate::SUPPORTED_SYSTEM_X86_64_LINUX;
 use crate::catalog::DigestField as FieldValue;
+use crate::is_supported_system;
 use crate::normalize_manifest;
 
 pub const VERSION_COHORT_SCHEMA: &str = "mantlepkgs-version-cohort-v1";
@@ -532,12 +532,13 @@ pub fn seal_version_selection_policy(policy: &VersionSelectionPolicy) -> Result<
         path: "policy.method",
         code: "unsupported-version-selection-method",
     })?;
-    require_equal(EqualCheck {
-        actual: &policy.system,
-        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
-        path: "policy.system",
-        code: "unsupported-version-policy-system",
-    })?;
+    require_supported_system(
+        FieldValue {
+            value: &policy.system,
+            path: "policy.system",
+        },
+        "unsupported-version-policy-system",
+    )?;
     require_blake3(FieldValue {
         value: &policy.accepted_cohort_identity_blake3,
         path: "policy.accepted_cohort_identity_blake3",
@@ -1002,13 +1003,12 @@ fn validate_cohort(cohort: &VersionCohort) -> Result<(), CoreFailure> {
         },
         &mut diagnostics,
     );
-    collect_equal(
-        EqualCheck {
-            actual: &cohort.system,
-            expected: SUPPORTED_SYSTEM_X86_64_LINUX,
+    collect_supported_system(
+        FieldValue {
+            value: &cohort.system,
             path: "system",
-            code: "unsupported-version-cohort-system",
         },
+        "unsupported-version-cohort-system",
         &mut diagnostics,
     );
     collect_text(
@@ -1390,12 +1390,13 @@ fn validate_version_index(index: &VersionIndex, limits: &VersionResolutionLimits
         value: &index.observation_set_identity_blake3,
         path: "index.observation_set_identity_blake3",
     })?;
-    require_equal(EqualCheck {
-        actual: &index.system,
-        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
-        path: "index.system",
-        code: "unsupported-version-index-system",
-    })?;
+    require_supported_system(
+        FieldValue {
+            value: &index.system,
+            path: "index.system",
+        },
+        "unsupported-version-index-system",
+    )?;
     require_bounded_count(CountBound {
         count: index.entries.len(),
         named_limit: limits.max_observations,
@@ -1685,12 +1686,13 @@ fn validate_resolution_receipt_fields(receipt: &VersionResolutionReceipt) -> Res
         value: &receipt.cohort_identity_blake3,
         path: "receipt.cohort_identity_blake3",
     })?;
-    require_equal(EqualCheck {
-        actual: &receipt.system,
-        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
-        path: "receipt.system",
-        code: "unsupported-version-receipt-system",
-    })?;
+    require_supported_system(
+        FieldValue {
+            value: &receipt.system,
+            path: "receipt.system",
+        },
+        "unsupported-version-receipt-system",
+    )?;
     require_attribute(FieldValue {
         value: &receipt.attribute,
         path: "receipt.attribute",
@@ -1908,12 +1910,13 @@ fn seal_existing_revision_group(group: &VersionRevisionGroup) -> Result<VersionR
 }
 
 fn validate_revision_group_content(group: &VersionRevisionGroup) -> Result<(), CoreFailure> {
-    require_equal(EqualCheck {
-        actual: &group.system,
-        expected: SUPPORTED_SYSTEM_X86_64_LINUX,
-        path: "group.system",
-        code: "unsupported-version-group-system",
-    })?;
+    require_supported_system(
+        FieldValue {
+            value: &group.system,
+            path: "group.system",
+        },
+        "unsupported-version-group-system",
+    )?;
     require_exact_revision(FieldValue {
         value: &group.revision,
         path: "group.revision",
@@ -2526,6 +2529,28 @@ fn collect_equal(check: EqualCheck<'_>, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
+fn collect_supported_system(field: FieldValue<'_>, code: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if !is_supported_system(field.value) {
+        diagnostics.push(Diagnostic::new(
+            code,
+            field.path,
+            "the selected system is not supported by this Mantlepkgs version",
+        ));
+    }
+}
+
+fn require_supported_system(field: FieldValue<'_>, code: &str) -> Result<(), CoreFailure> {
+    if is_supported_system(field.value) {
+        Ok(())
+    } else {
+        Err(CoreFailure::from_diagnostic(Diagnostic::new(
+            code,
+            field.path,
+            "the selected system is not supported by this Mantlepkgs version",
+        )))
+    }
+}
+
 fn collect_bounded_count(bound: CountBound<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if exceeds_u32(bound.count, bound.named_limit) || exceeds_u32(bound.count, bound.hard_limit) {
         diagnostics.push(Diagnostic::new(bound.code, bound.path, "the item count exceeds a named or hard limit"));
@@ -2691,6 +2716,9 @@ mod tests {
     use crate::OutputLayout;
     use crate::RECOMPUTE_CONVERSION_MODE;
     use crate::SOURCE_BUNDLE_POLICY_MODE;
+    use crate::SUPPORTED_SYSTEM_AARCH64_DARWIN;
+    use crate::SUPPORTED_SYSTEM_AARCH64_LINUX;
+    use crate::SUPPORTED_SYSTEM_X86_64_LINUX;
     use crate::SourcePolicy;
 
     const REVISION_OLD: &str = "1111111111111111111111111111111111111111";
@@ -2888,7 +2916,7 @@ mod tests {
     fn invalid_cohort_rejects_floating_wrong_system_duplicates_and_limits() {
         let mut invalid = cohort();
         invalid.cohort_identity_blake3.clear();
-        invalid.system = "aarch64-linux".into();
+        invalid.system = "riscv64-linux".into();
         invalid.revisions[0].reference = "github:NixOS/nixpkgs/nixos-unstable".into();
         invalid.revisions[1].published_order = invalid.revisions[0].published_order;
         invalid.attributes.push("hello".into());
@@ -3167,5 +3195,97 @@ mod tests {
         let error = build_version_group_manifests(&template_manifest(), &plan, &recheck_set).unwrap_err();
         assert_eq!(error.diagnostics[0].code, "version-source-recheck-failed");
         assert_eq!(error.diagnostics[0].path, "recheck.source_tree_blake3");
+    }
+
+    #[test]
+    fn multi_arch_aarch64_linux_and_darwin_resolve_end_to_end() {
+        for system in [SUPPORTED_SYSTEM_AARCH64_LINUX, SUPPORTED_SYSTEM_AARCH64_DARWIN] {
+            let arch_cohort = seal_version_cohort(&VersionCohort {
+                schema: VERSION_COHORT_SCHEMA.into(),
+                cohort_identity_blake3: String::new(),
+                system: system.into(),
+                generator_identity: "mantle-version-index-producer-v1".into(),
+                index_relative_path: format!("indexes/{system}.json"),
+                observation_method: VersionObservationMethod::PackageVersionAttribute,
+                revisions: vec![
+                    VersionCohortRevision {
+                        published_order: 1,
+                        reference: format!("github:NixOS/nixpkgs/{REVISION_OLD}"),
+                        revision: REVISION_OLD.into(),
+                        nar_hash: NAR_HASH_OLD.into(),
+                    },
+                    VersionCohortRevision {
+                        published_order: 2,
+                        reference: format!("github:NixOS/nixpkgs/{REVISION_NEW}"),
+                        revision: REVISION_NEW.into(),
+                        nar_hash: NAR_HASH_NEW.into(),
+                    },
+                ],
+                attributes: vec!["hello".into()],
+                limits: limits(),
+            })
+            .expect("supported multi-arch cohort seals");
+            let observations = vec![
+                observation(&arch_cohort, &arch_cohort.revisions[0], Some("2.12.1"), VersionObservationStatus::Success),
+                observation(&arch_cohort, &arch_cohort.revisions[1], Some("2.12.1"), VersionObservationStatus::Success),
+            ];
+            let obs_set = build_version_observation_set(&arch_cohort, &observations).expect("observation set builds");
+            let arch_index = build_version_index(&arch_cohort, &obs_set).expect("index builds");
+            let arch_policy = seal_version_selection_policy(&VersionSelectionPolicy {
+                schema: VERSION_SELECTION_POLICY_SCHEMA.into(),
+                policy_identity_blake3: String::new(),
+                method: VERSION_SELECTION_METHOD_NEWEST.into(),
+                system: system.into(),
+                accepted_cohort_identity_blake3: arch_cohort.cohort_identity_blake3.clone(),
+                accepted_observation_set_identity_blake3: obs_set.observation_set_identity_blake3.clone(),
+                accepted_index_identity_blake3: arch_index.index_identity_blake3.clone(),
+                limits: limits(),
+            })
+            .expect("multi-arch policy seals");
+            let arch_requests = seal_version_request_set(&arch_policy, &VersionRequestSet {
+                schema: VERSION_REQUEST_SET_SCHEMA.into(),
+                request_set_identity_blake3: String::new(),
+                policy_identity_blake3: arch_policy.policy_identity_blake3.clone(),
+                requests: vec![VersionRequest {
+                    request_identity_blake3: String::new(),
+                    system: system.into(),
+                    attribute: "hello".into(),
+                    reported_version: "2.12.1".into(),
+                    public_selector: "hello@2.12.1".into(),
+                    aliases: vec!["hello-2.12.1".into()],
+                    unversioned_default: false,
+                }],
+            })
+            .expect("multi-arch requests seal");
+            let resolved = resolve_version_requests(&arch_index, &arch_policy, &arch_requests)
+                .expect("multi-arch requests resolve");
+            assert_eq!(resolved.receipts.len(), 1);
+            assert_eq!(resolved.receipts[0].system, system);
+            assert_eq!(resolved.receipts[0].status, VersionResolutionStatus::Resolved);
+            let plan = group_version_resolutions(&resolved, &limits()).expect("multi-arch plan groups");
+            assert_eq!(plan.groups.len(), 1);
+            assert_eq!(plan.groups[0].system, system);
+        }
+    }
+
+    #[test]
+    fn unsupported_systems_fail_closed_in_policy_and_cohort() {
+        let (base_cohort, obs_set, base_index) = index();
+        for bad_system in ["x86_64-darwin", "i686-linux", "aarch64-linux-gnu", ""] {
+            let mut bad_cohort = base_cohort.clone();
+            bad_cohort.cohort_identity_blake3.clear();
+            bad_cohort.system = bad_system.into();
+            let cohort_err = seal_version_cohort(&bad_cohort).unwrap_err();
+            assert!(
+                cohort_err.diagnostics.iter().any(|item| item.code == "unsupported-version-cohort-system"),
+                "expected cohort rejection for {bad_system:?}"
+            );
+
+            let mut bad_policy = policy(&base_cohort, &obs_set, &base_index);
+            bad_policy.policy_identity_blake3.clear();
+            bad_policy.system = bad_system.into();
+            let policy_err = seal_version_selection_policy(&bad_policy).unwrap_err();
+            assert_eq!(policy_err.diagnostics[0].code, "unsupported-version-policy-system");
+        }
     }
 }

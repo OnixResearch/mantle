@@ -10,6 +10,8 @@
 //!   [`VerifiedCanonicalTree`] digest witnesses ([`canonical_tree`]).
 //! - Pure-Rust binary header inspection for ELF64, Mach-O 64, Mach-O universal, PE64, WebAssembly,
 //!   and shebang scripts ([`binary_format`]).
+//! - Pure-Rust Mach-O 64-bit store-path relocation and Apple Silicon ad-hoc `LC_CODE_SIGNATURE`
+//!   generation ([`macho_relocate`]).
 //! - Static source-tree portability auditing that rejects un-`#[cfg(...)]`-gated OS-specific
 //!   imports and Linux-only paths ([`portability_audit`]).
 
@@ -20,6 +22,7 @@ use std::path::PathBuf;
 
 pub mod binary_format;
 pub mod canonical_tree;
+pub mod macho_relocate;
 pub mod paths;
 pub mod portability_audit;
 pub mod traits;
@@ -38,6 +41,20 @@ pub use canonical_tree::RawTreeMetadata;
 pub use canonical_tree::VerifiedCanonicalTree;
 pub use canonical_tree::admit_canonical_tree;
 pub use canonical_tree::admit_directory_tree;
+pub use macho_relocate::CodeSignatureSummary;
+pub use macho_relocate::MachO64Arch;
+pub use macho_relocate::MachO64Inspection;
+pub use macho_relocate::MachOPathCommandKind;
+pub use macho_relocate::MachORelocateError;
+pub use macho_relocate::MachORelocateMode;
+pub use macho_relocate::MachORelocateOptions;
+pub use macho_relocate::MachORelocateReport;
+pub use macho_relocate::MachORewrittenCommand;
+pub use macho_relocate::ParsedCodeSignature;
+pub use macho_relocate::inspect_macho64;
+pub use macho_relocate::relocate_macho64;
+pub use macho_relocate::verify_macho64_adhoc_signature;
+pub use macho_relocate::verify_relocatable_macho64;
 pub use paths::detect_case_collisions;
 pub use paths::normalize_portable_rel_path;
 pub use portability_audit::PortabilityAuditReport;

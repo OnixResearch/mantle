@@ -6,7 +6,7 @@ license.workspace = true
 description = "Pure-Rust (snix-eval) flake evaluation producing Nix-exact derivations without invoking any Nix binary"
 
 [dependencies]
-snix-eval = { path = "../../vendor/snix-eval" }
+snix-eval = { path = "../../vendor/snix-eval", features = ["impure", "no_leak"] }
 snix-eval-builtin-macros = { path = "../../vendor/snix-eval-builtin-macros" }
 nix-derivation = "=0.1.0"
 nix-archive = "=0.1.0"

@@ -39,7 +39,6 @@ use snix_eval::FileType;
 
 use crate::virtual_tree::NarDigest;
 use crate::virtual_tree::VirtualNode;
-use crate::virtual_tree::restore_atomically;
 
 /// Virtual directory that serves Nix's bundled corepkgs (`<nix/...>`).
 pub const CORE_PKGS_DIR: &str = "/__corepkgs__";
@@ -103,21 +102,22 @@ impl VirtualSourceEntry {
     }
 
     /// Writes this object to `<store_root>/<basename>` unless it already
-    /// exists there. Returns the destination path.
+    /// exists there, streaming host-backed files directly from disk. Returns
+    /// the destination path.
     pub fn materialize_into(&self, store_root: &Path) -> io::Result<PathBuf> {
         let destination = store_root.join(self.basename());
         if destination.symlink_metadata().is_ok() {
             return Ok(destination);
         }
-        let archive = match &self.source {
+        match &self.source {
             StoreObjectSource::Host(path) => {
-                let mut archive = Vec::new();
-                nar::encode_path(&mut archive, path).map_err(io::Error::other)?;
-                archive
+                let node = VirtualNode::from_host_path_lazy(path).map_err(io::Error::other)?;
+                node.restore_atomically(&destination)?;
             }
-            StoreObjectSource::Tree(node) => node.to_nar().map_err(io::Error::other)?,
-        };
-        restore_atomically(&archive, &destination)?;
+            StoreObjectSource::Tree(node) => {
+                node.restore_atomically(&destination)?;
+            }
+        }
         Ok(destination)
     }
 }
@@ -209,7 +209,7 @@ fn permission_denied(message: impl Into<String>) -> io::Error {
 
 fn snix_file_type(node: &VirtualNode) -> FileType {
     match node {
-        VirtualNode::Regular { .. } => FileType::Regular,
+        VirtualNode::Regular { .. } | VirtualNode::HostFile { .. } => FileType::Regular,
         VirtualNode::Symlink { .. } => FileType::Symlink,
         VirtualNode::Directory(_) => FileType::Directory,
     }
@@ -486,14 +486,20 @@ impl VirtualStore {
 
     /// Registers a flat-hashed regular file (`builtins.path { recursive = false; }`).
     pub fn add_flat_file(&self, name: &str, node: VirtualNode) -> io::Result<StorePath> {
-        let VirtualNode::Regular { contents, .. } = node else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "flat ingestion requires a regular file"));
+        let (digest, stored) = match node {
+            VirtualNode::Regular { contents, .. } => (sha256_of(&contents), VirtualNode::text(contents)),
+            VirtualNode::HostFile { path, .. } => (sha256_file(&path)?, VirtualNode::HostFile {
+                path,
+                executable: false,
+            }),
+            VirtualNode::Symlink { .. } | VirtualNode::Directory(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "flat ingestion requires a regular file"));
+            }
         };
-        let store_path = ca_store_path(name, &CAHash::Flat(NixHash::Sha256(sha256_of(&contents))))?;
-        let node = VirtualNode::text(contents);
+        let store_path = ca_store_path(name, &CAHash::Flat(NixHash::Sha256(digest)))?;
         self.register(
             &store_path,
-            StoreObjectSource::Tree(Arc::new(node)),
+            StoreObjectSource::Tree(Arc::new(stored)),
             BTreeSet::new(),
             VirtualSourceKind::PathImport,
         );
@@ -547,24 +553,48 @@ impl VirtualStore {
         }
     }
 
-    /// Reads a file's contents.
-    pub(crate) fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+    /// Opens a streaming reader over a file's contents without buffering
+    /// host-backed files into memory.
+    pub(crate) fn open_reader(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
         match self.resolve(path, FinalSymlink::Follow)? {
-            Resolved::Host(host) => fs::read(host),
+            Resolved::Host(host) => {
+                let file = fs::File::open(&host)?;
+                if file.metadata()?.is_dir() {
+                    return Err(io::Error::new(io::ErrorKind::IsADirectory, format!("{}: not a file", path.display())));
+                }
+                Ok(Box::new(file))
+            }
             Resolved::Tree { root, components } => match root.lookup(&components) {
-                Some(VirtualNode::Regular { contents, .. }) => Ok(contents.clone()),
+                Some(VirtualNode::Regular { contents, .. }) => Ok(Box::new(io::Cursor::new(contents.clone()))),
+                Some(VirtualNode::HostFile { path: host, .. }) => {
+                    if !fs::symlink_metadata(host)?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{}: backing host path is not a regular file", path.display()),
+                        ));
+                    }
+                    let file = fs::File::open(host)?;
+                    if !file.metadata()?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{}: backing host path is not a regular file", path.display()),
+                        ));
+                    }
+                    Ok(Box::new(file))
+                }
                 Some(_) => Err(io::Error::new(io::ErrorKind::IsADirectory, format!("{}: not a file", path.display()))),
                 None => Err(not_found(path, "no such file")),
             },
-            Resolved::CorePkgsFile(text) => Ok(text.as_bytes().to_vec()),
+            Resolved::CorePkgsFile(text) => Ok(Box::new(io::Cursor::new(text.as_bytes()))),
             Resolved::CorePkgsDir => Err(io::Error::new(io::ErrorKind::IsADirectory, "corepkgs is a directory")),
         }
     }
 
-    /// Reads one entry (file, symlink, or whole directory) as an owned tree.
+    /// Reads one entry (file, symlink, or whole directory) as a virtual tree,
+    /// keeping host files lazy rather than buffering their bytes into RAM.
     pub(crate) fn read_node(&self, path: &Path) -> io::Result<VirtualNode> {
         match self.resolve(path, FinalSymlink::NoFollow)? {
-            Resolved::Host(host) => VirtualNode::from_host_path(&host).map_err(io::Error::other),
+            Resolved::Host(host) => VirtualNode::from_host_path_lazy(&host).map_err(io::Error::other),
             Resolved::Tree { root, components } => {
                 root.lookup(&components).cloned().ok_or_else(|| not_found(path, "no such file"))
             }
@@ -655,6 +685,37 @@ pub fn sha256_of(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
+/// Streaming SHA-256 of a host regular file without buffering it in RAM.
+fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
+    use std::io::Read;
+
+    use sha2::Digest;
+
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: flat ingestion requires a regular file", path.display()),
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: flat ingestion requires a regular file", path.display()),
+        ));
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// The `snix_eval::EvalIO` implementation used for flake evaluation.
 #[derive(Debug)]
 pub struct MantleEvalIO {
@@ -680,7 +741,7 @@ impl EvalIO for MantleEvalIO {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read>> {
-        Ok(Box::new(io::Cursor::new(self.store.read_bytes(path)?)))
+        self.store.open_reader(path)
     }
 
     fn file_type(&self, path: &Path) -> io::Result<FileType> {
@@ -979,6 +1040,48 @@ mod tests {
         let returned = entry.materialize_into(&store_root).expect("warm skip must not read source");
         assert_eq!(returned, destination);
         assert_eq!(fs::read(&destination).expect("read destination"), b"already-materialized");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn host_file_tree_streams_open_flat_import_and_materialize() {
+        let scratch = fresh_scratch_dir("host-file-stream");
+        let backing = scratch.join("backing.txt");
+        fs::write(&backing, b"streamed-payload\n").expect("write backing");
+
+        let mut tree = VirtualNode::empty_directory();
+        tree.insert(&[b"data.txt".to_vec()], VirtualNode::from_host_path_lazy(&backing).expect("lazy"))
+            .expect("insert");
+        let digest = tree.nar_digest().expect("digest");
+        let store_path = nar_store_path("lazy-src", digest.sha256).expect("store path");
+
+        let store = Rc::new(VirtualStore::new(None, None));
+        store.register(
+            &store_path,
+            StoreObjectSource::Tree(Arc::new(tree)),
+            BTreeSet::new(),
+            VirtualSourceKind::FlakeSelf,
+        );
+        let io = MantleEvalIO::new(Rc::clone(&store), EnvPolicy::Pure);
+        let vfile = PathBuf::from(store_path.to_absolute_path()).join("data.txt");
+
+        assert!(matches!(io.file_type(&vfile).expect("type"), FileType::Regular));
+        let mut text = String::new();
+        io.open(&vfile).expect("open host file").read_to_string(&mut text).expect("read");
+        assert_eq!(text, "streamed-payload\n");
+
+        let flat_path = store.add_flat_file("data.txt", store.read_node(&vfile).expect("read_node")).expect("flat");
+        let expected_flat = ca_store_path("data.txt", &CAHash::Flat(NixHash::Sha256(sha256_of(b"streamed-payload\n"))))
+            .expect("expected flat");
+        assert_eq!(flat_path, expected_flat);
+
+        let dest_store = scratch.join("dest-store");
+        fs::create_dir_all(&dest_store).expect("dest store");
+        let entries = store.virtual_sources();
+        let self_entry = entries.get(&store_path.to_absolute_path()).expect("self entry");
+        let materialized = self_entry.materialize_into(&dest_store).expect("materialize");
+        assert_eq!(fs::read(materialized.join("data.txt")).expect("read materialized"), b"streamed-payload\n");
 
         let _ = fs::remove_dir_all(&scratch);
     }

@@ -1700,6 +1700,42 @@ pub(crate) struct ShellCommandArgs {
 
 pub(crate) type DevelopCommandArgs = ShellCommandArgs;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SbomFormatArg {
+    #[value(name = "cyclonedx")]
+    CycloneDx,
+    #[value(name = "spdx")]
+    Spdx,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct SbomCommandArgs {
+    /// SBOM output format (`cyclonedx` for CycloneDX 1.5 or `spdx` for SPDX 2.3)
+    #[arg(long, value_enum, default_value = "cyclonedx")]
+    pub(crate) format: SbomFormatArg,
+
+    /// Path to `Cargo.lock` to scan for components
+    #[arg(long, default_value = "Cargo.lock")]
+    pub(crate) lock: PathBuf,
+
+    /// Optional project name recorded in SBOM metadata (inferred from lockfile directory if
+    /// omitted)
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+
+    /// Project version recorded in SBOM metadata
+    #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+    pub(crate) project_version: String,
+
+    /// Deterministic RFC 3339 UTC timestamp recorded in SBOM metadata
+    #[arg(long, default_value = "1970-01-01T00:00:00Z")]
+    pub(crate) timestamp: String,
+
+    /// Optional output file path (writes SBOM JSON to stdout when omitted)
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Evaluate and build derivation(s).
@@ -1870,7 +1906,6 @@ pub(crate) enum Command {
     },
 
     /// Generate, verify, plan, and build locked Mantlepkgs catalogs.
-    #[command(hide = true)]
     Mantlepkgs {
         #[command(subcommand)]
         action: MantlepkgsAction,
@@ -2000,7 +2035,6 @@ pub(crate) enum Command {
     },
 
     /// Attestation inspection and verification commands
-    #[command(hide = true)]
     Attest {
         #[command(subcommand)]
         action: AttestAction,
@@ -2017,7 +2051,6 @@ pub(crate) enum Command {
     Init,
 
     /// Validate project manifest, lockfile, and generated inputs
-    #[command(hide = true)]
     Check {
         /// Label check as allowing freshness probes when probe adapters are available
         #[arg(long)]
@@ -2029,11 +2062,9 @@ pub(crate) enum Command {
     },
 
     /// Show resolved input state from the lockfile
-    #[command(hide = true)]
     Show,
 
     /// Refresh selected or all project inputs
-    #[command(hide = true)]
     Refresh {
         /// Do not execute network-backed freshness probes
         #[arg(long)]
@@ -2074,7 +2105,6 @@ pub(crate) enum Command {
     Shell(Box<ShellCommandArgs>),
 
     /// Compatibility alias for `mantle shell` (mirroring `nix develop`)
-    #[command(hide = true)]
     Develop(Box<DevelopCommandArgs>),
 
     /// Build and run an executable from a project package or .ncl file
@@ -2120,7 +2150,6 @@ pub(crate) enum Command {
 
     /// Sub-5ms native direnv export cache and direct zero-direnv shell hooks (`nu`, `zsh`, `fish`,
     /// `bash`, `sh`)
-    #[command(hide = true)]
     Direnv {
         #[command(subcommand)]
         command: DirenvCommand,
@@ -2141,10 +2170,10 @@ pub(crate) enum Command {
     },
 
     /// Migrate a project's `flake.nix` / `devenv.nix` devShell into a self-contained zero-Nix
-    /// `mantle.ncl` / `crunch.ncl` with optional dual-stack `.envrc` and `flake.nix` compat shim
-    #[command(name = "migrate-flake", hide = true)]
+    /// `mantle.ncl` with optional dual-stack `.envrc` and `flake.nix` compat shim
+    #[command(name = "migrate-flake")]
     MigrateFlake {
-        /// Output Nickel file path (default: `crunch.ncl` in the current directory)
+        /// Output Nickel file path (default: `mantle.ncl` in the current directory)
         #[arg(short, long)]
         output: Option<PathBuf>,
 
@@ -2190,6 +2219,7 @@ pub(crate) enum Command {
     },
 
     /// Persistent local Unix-socket daemon for sub-millisecond `mantle-fast` thin-client dispatch
+    #[command(hide = true)]
     FastDaemon {
         /// Unix socket path (default: `$MANTLE_FAST_SOCKET` or `$XDG_RUNTIME_DIR/mantle-fast.sock`)
         #[arg(long)]
@@ -2374,6 +2404,7 @@ pub(crate) enum Command {
 
     /// High-speed BLAKE3 (AVX-512 + Rayon + mmap + Bao + Merkle + Chunked CAS) benchmarks and
     /// utilities
+    #[command(hide = true)]
     Blake3 {
         #[command(subcommand)]
         action: Blake3Action,
@@ -2564,6 +2595,9 @@ pub(crate) enum Command {
         #[arg(long = "trusted-pubkey")]
         trusted_pubkeys: Vec<String>,
     },
+
+    /// Generate a deterministic CycloneDX 1.5 or SPDX 2.3 SBOM JSON document from `Cargo.lock`
+    Sbom(SbomCommandArgs),
 
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,

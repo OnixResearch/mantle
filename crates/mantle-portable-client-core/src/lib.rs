@@ -30,6 +30,7 @@ pub const FRONTEND_PAYLOAD_KINDS: [&str; 4] = [
 pub enum PlatformFamily {
     Linux,
     Darwin,
+    Windows,
     Other,
 }
 
@@ -196,7 +197,7 @@ pub fn admit_command(
         return Err(blocker(BlockerSpec {
             code: "portable-client-platform-unsupported",
             root,
-            detail: "the client platform is outside the reviewed Linux and Darwin matrix",
+            detail: "the client platform is outside the reviewed Linux, Darwin, and Windows matrix",
         }));
     }
     match profile.role {
@@ -300,8 +301,10 @@ pub struct PortableBuildPlan {
 }
 
 pub fn plan_portable_build(facts: PortableBuildFacts<'_>) -> Result<PortableBuildPlan, AdmissionBlocker> {
-    debug_assert!(STORE_PREFIX_BYTES_MAX > 0);
-    debug_assert!(PAYLOAD_KIND_COUNT_MAX > 0);
+    const {
+        assert!(STORE_PREFIX_BYTES_MAX > 0);
+        assert!(PAYLOAD_KIND_COUNT_MAX > 0);
+    }
     validate_label(PlatformLabelKind::Client, facts.client_platform)?;
     validate_label(PlatformLabelKind::Target, facts.target_platform)?;
     if !facts.store_prefix.starts_with('/') || facts.store_prefix.len() > STORE_PREFIX_BYTES_MAX {
@@ -417,7 +420,7 @@ mod tests {
         assert_eq!(profile.role, CommandRole::LinuxWorkerServer);
         assert!(profile.effects.requires_trust_material);
 
-        for platform in [PlatformFamily::Darwin, PlatformFamily::Other] {
+        for platform in [PlatformFamily::Darwin, PlatformFamily::Windows, PlatformFamily::Other] {
             let blocker = admit_command(platform, "nix-gateway", AdmissionFacts {
                 remote_route_selected: true,
                 remote_operation_is_client: true,
@@ -520,5 +523,96 @@ mod tests {
         .expect("custom store prefix must be accepted");
         assert_eq!(plan.store_prefix, "/custom/store");
         assert!(plan.store_prefix.starts_with('/'));
+    }
+
+    #[test]
+    fn windows_remote_build_is_admitted_without_local_execution() {
+        let admission = admit_command(PlatformFamily::Windows, "build", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: false,
+        })
+        .expect("Windows remote build must be admitted");
+        assert_eq!(admission.client_platform, PlatformFamily::Windows);
+        assert!(!admission.local_executor_allowed);
+        assert!(admission.remote_route_required);
+    }
+
+    #[test]
+    fn windows_local_build_and_linux_only_commands_are_gated_cleanly() {
+        let local_build = admit_command(PlatformFamily::Windows, "build", AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: false,
+        })
+        .expect_err("Windows local build must require a remote builder");
+        assert_eq!(local_build.code, "portable-remote-route-required");
+        assert_eq!(local_build.command_root, "build");
+        assert!(local_build.detail.contains("remote builder"));
+
+        for local_cmd in ["shell", "develop", "run", "test", "mantlepkgs", "rust-plan"] {
+            let blocker = admit_command(PlatformFamily::Windows, local_cmd, AdmissionFacts {
+                remote_route_selected: true,
+                remote_operation_is_client: true,
+            })
+            .expect_err("Linux local executor command must be gated on Windows");
+            assert_eq!(blocker.code, "portable-local-executor-unsupported");
+            assert_eq!(blocker.command_root, local_cmd);
+            assert!(blocker.detail.contains("Linux local executor"));
+        }
+
+        let worker_remote = admit_command(PlatformFamily::Windows, "remote", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: false,
+        })
+        .expect_err("remote worker operation must be gated on Windows");
+        assert_eq!(worker_remote.code, "portable-worker-server-unsupported");
+
+        let bootstrap = admit_command(PlatformFamily::Windows, "bootstrap", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: true,
+        })
+        .expect_err("bootstrap must be gated on Windows");
+        assert_eq!(bootstrap.code, "portable-bootstrap-unsupported");
+
+        let proof = admit_command(PlatformFamily::Windows, "release", AdmissionFacts {
+            remote_route_selected: true,
+            remote_operation_is_client: true,
+        })
+        .expect_err("proof command must be gated on Windows");
+        assert_eq!(proof.code, "portable-proof-unsupported");
+    }
+
+    #[test]
+    fn windows_portable_client_commands_and_remote_eval_plan_are_admitted() {
+        for client_cmd in ["eval", "doctor", "check", "show", "store", "attest", "graph"] {
+            let admission = admit_command(PlatformFamily::Windows, client_cmd, AdmissionFacts {
+                remote_route_selected: false,
+                remote_operation_is_client: false,
+            })
+            .expect("portable client command must be admitted on Windows");
+            assert_eq!(admission.client_platform, PlatformFamily::Windows);
+            assert!(!admission.local_executor_allowed);
+            assert!(!admission.remote_route_required);
+        }
+
+        let remote_client = admit_command(PlatformFamily::Windows, "remote", AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: true,
+        })
+        .expect("remote client subcommand must be admitted on Windows");
+        assert_eq!(remote_client.client_platform, PlatformFamily::Windows);
+        assert!(!remote_client.local_executor_allowed);
+
+        let plan = plan_portable_build(PortableBuildFacts {
+            client_platform: "x86_64-windows",
+            target_platform: "x86_64-linux",
+            store_prefix: "/mantle/store",
+            remote_capability_id: Some("builder-linux-v1"),
+            trusted_builder_key_count: TRUSTED_KEY_COUNT,
+            payload_kinds: &FRONTEND_PAYLOAD_KINDS,
+        })
+        .expect("Windows client targeting Linux remote builder must produce a valid plan");
+        assert_eq!(plan.client_platform, "x86_64-windows");
+        assert_eq!(plan.target_platform, "x86_64-linux");
+        assert_eq!(plan.store_prefix, "/mantle/store");
     }
 }

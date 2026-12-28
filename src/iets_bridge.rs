@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -67,6 +68,25 @@ const DEVSHELL_BIN_INPUT_KEYS: &[&str] = &[
     "packages",
     "depsBuildBuild",
     "depsHostHost",
+];
+
+/// Input-list env vars iterated by Nixpkgs `$stdenv/setup::findInputs`, which aborts with
+/// `build input <path> does not exist` if any referenced store path is absent from disk.
+const STDENV_CAPTURE_INPUT_LIST_KEYS: &[&str] = &[
+    "depsBuildBuild",
+    "depsBuildBuildPropagated",
+    "nativeBuildInputs",
+    "propagatedNativeBuildInputs",
+    "defaultNativeBuildInputs",
+    "depsBuildTarget",
+    "depsBuildTargetPropagated",
+    "depsHostHost",
+    "depsHostHostPropagated",
+    "buildInputs",
+    "propagatedBuildInputs",
+    "defaultBuildInputs",
+    "depsTargetTarget",
+    "depsTargetTargetPropagated",
 ];
 
 /// Sources `$stdenv/setup` (no phases, no `shellHook`) and dumps every exported variable as
@@ -570,8 +590,19 @@ pub(crate) fn devshell_lock_from_drv_dump_with_capture(
     }
     let effective_user_store =
         options.user_store.or_else(|| options.realise.and_then(|opts| opts.user_store_dir.as_deref()));
-    if let Ok(Some(capture)) = capture_stdenv_setup_env(project_dir, &parsed, effective_user_store) {
-        merge_stdenv_capture(&mut lock, capture, effective_user_store)?;
+    match capture_stdenv_setup_env(project_dir, &parsed, effective_user_store) {
+        Ok(Some(capture)) => {
+            merge_stdenv_capture(&mut lock, capture, effective_user_store)?;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                devshell = name,
+                error = %err,
+                "stdenv/setup capture failed; keeping drv-exact ATerm lock"
+            );
+            eprintln!("mantle: devShell '{name}' stdenv/setup capture warning (keeping drv-exact lock): {err}");
+        }
     }
     sanitize_devshell_lock(&mut lock);
     Ok(lock)
@@ -845,10 +876,11 @@ fn recompute_devshell_store_paths(lock: &mut FlakeDevShellLock, parsed: &ParsedD
     Ok(())
 }
 
-/// Probe `/nix/store` and `user_store` for `stdenv`, `builder_root`, `input_output_paths`, and
-/// `input_sources`. Returns `Ok(None)` only when `stdenv` or `builder_root` is missing from both
-/// stores; missing non-stdenv inputs do not abort capture, while any path resolved from
-/// `user_store` (including glue-materialized `input_sources`) sets `report.used_user_store`.
+/// Probe `/nix/store` and `user_store` for `stdenv`, `builder_root`, `input_output_paths`,
+/// `input_sources`, and stdenv input-list env vars. Returns `Ok(None)` only when `stdenv` or
+/// `builder_root` is missing from both stores; missing non-stdenv inputs do not abort capture,
+/// while any path resolved from `user_store` (including glue-materialized `input_sources`) sets
+/// `report.used_user_store`.
 fn probe_stdenv_capture_store_paths(
     project_dir: &Path,
     parsed: &ParsedDevShellDrv,
@@ -861,6 +893,14 @@ fn probe_stdenv_capture_store_paths(
     required_paths.insert(builder_root.to_string());
     required_paths.extend(parsed.input_output_paths.iter().cloned());
     required_paths.extend(parsed.input_sources.iter().cloned());
+    for key in STDENV_CAPTURE_INPUT_LIST_KEYS {
+        if let Some(val) = parsed.env.get(*key) {
+            scan_nix_store_paths(val, &mut required_paths)?;
+        }
+    }
+    for root_out in &parsed.root_output_paths {
+        required_paths.remove(root_out);
+    }
 
     let probe = FlakeDevShellLock {
         schema: FLAKE_DEVSHELL_LOCK_SCHEMA.to_string(),
@@ -893,15 +933,66 @@ fn probe_stdenv_capture_store_paths(
     Ok(Some(report))
 }
 
+/// Returns `true` when `store_path` exists on disk in `/nix/store` or in `user_store`.
+fn is_store_path_materialized(store_path: &str, user_store: Option<&Path>) -> bool {
+    if Path::new(store_path).exists() {
+        return true;
+    }
+    let Some(usd) = user_store else {
+        return false;
+    };
+    let Some(rel) = store_path.strip_prefix(NIX_STORE_PREFIX) else {
+        return false;
+    };
+    if rel.is_empty() || rel.starts_with('.') {
+        return false;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    usd.join(rel_path).symlink_metadata().is_ok()
+}
+
+/// Filter out unmaterialized `/nix/store/...` entries from stdenv input-list variables so
+/// `$stdenv/setup::findInputs` succeeds on partial materializations (e.g. uncached local flake
+/// derivations) while the ATerm lock still preserves their `<pkg>/bin` entries and `store_paths`.
+fn filter_materialized_stdenv_inputs(env: &mut BTreeMap<String, String>, user_store: Option<&Path>) {
+    for key in STDENV_CAPTURE_INPUT_LIST_KEYS {
+        let Some(raw) = env.get(*key) else {
+            continue;
+        };
+        let mut retained = Vec::new();
+        let mut omitted = 0usize;
+        for token in raw.split_whitespace() {
+            if store_path_root(token).is_some() && !is_store_path_materialized(token, user_store) {
+                omitted = omitted.saturating_add(1);
+                tracing::debug!(
+                    env_key = *key,
+                    store_path = token,
+                    "omitting unmaterialized input from stdenv/setup capture env"
+                );
+                continue;
+            }
+            retained.push(token);
+        }
+        if omitted > 0 {
+            env.insert((*key).to_string(), retained.join(" "));
+        }
+    }
+}
+
 fn build_stdenv_capture_env(
     parsed: &ParsedDevShellDrv,
     build_top: &Path,
     outputs_dir: &Path,
     capture_path: &Path,
     log_path: &Path,
+    user_store: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let build_top_str = build_top.to_string_lossy().into_owned();
     let mut env = parsed.env.clone();
+    filter_materialized_stdenv_inputs(&mut env, user_store);
     for key in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP"] {
         env.insert(key.to_string(), build_top_str.clone());
     }
@@ -917,10 +1008,45 @@ fn build_stdenv_capture_env(
     env
 }
 
+fn run_stdenv_capture_command(
+    overlay_store: Option<&Path>,
+    builder: &str,
+    args: &[OsString],
+    env: &BTreeMap<String, String>,
+    build_top: &Path,
+) -> Result<i32, RunError> {
+    if let Some(store_dir) = overlay_store {
+        return crate::nixpkgs_adhoc::exec_in_user_store_overlay_with_options(
+            store_dir,
+            NIX_STORE_PREFIX.trim_end_matches('/'),
+            Path::new(builder),
+            args,
+            env,
+            crate::nixpkgs_adhoc::OverlayExecOptions {
+                current_dir: Some(build_top),
+                env_mode: crate::nixpkgs_adhoc::OverlayEnvMode::Clear,
+                stdio: crate::nixpkgs_adhoc::OverlayStdioMode::Null,
+            },
+        );
+    }
+    let status = Command::new(builder)
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .current_dir(build_top)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| RunError::Internal(format!("failed to spawn '{builder}' for stdenv capture: {err}")))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// Source `$stdenv/setup` in a cleared environment seeded from the derivation env and capture
 /// every exported variable. Returns `Ok(None)` for structured-attrs derivations or when `stdenv`
 /// or the builder `bash` is absent from both `/nix/store` and the unprivileged user store.
-/// Supports partial materialization: missing non-stdenv inputs do not abort capture, and
+/// Supports partial materialization: missing non-stdenv inputs do not abort capture (they are
+/// omitted from capture-only input lists while retained in the ATerm lock), and
 /// `input_output_paths` plus `input_sources` are probed so glue-materialized files in
 /// `user_store` activate the user-store overlay even when `stdenv` and `bash` live in `/nix/store`.
 fn capture_stdenv_setup_env(
@@ -941,7 +1067,9 @@ fn capture_stdenv_setup_env(
     if !builder.ends_with("/bash") {
         return Ok(None);
     }
-    let Some(report) = probe_stdenv_capture_store_paths(project_dir, parsed, &stdenv, &builder_root, user_store)?
+    let effective_user_store = user_store.map(Path::to_path_buf).unwrap_or_else(default_user_store_dir);
+    let Some(report) =
+        probe_stdenv_capture_store_paths(project_dir, parsed, &stdenv, &builder_root, Some(&effective_user_store))?
     else {
         return Ok(None);
     };
@@ -956,32 +1084,17 @@ fn capture_stdenv_setup_env(
         .map_err(|err| RunError::Internal(format!("failed to create '{}': {err}", build_top.display())))?;
     let capture_path = scratch.path().join("capture.env0");
     let log_path = scratch.path().join("capture.log");
-    let env = build_stdenv_capture_env(parsed, &build_top, &outputs_dir, &capture_path, &log_path);
+    let env = build_stdenv_capture_env(
+        parsed,
+        &build_top,
+        &outputs_dir,
+        &capture_path,
+        &log_path,
+        Some(&effective_user_store),
+    );
     let args = vec![OsString::from("-c"), OsString::from(STDENV_SETUP_CAPTURE_SCRIPT)];
-
-    let code = match report.user_store_dir.as_deref().filter(|_| report.used_user_store) {
-        Some(overlay_store) => crate::nixpkgs_adhoc::exec_in_user_store_overlay(
-            overlay_store,
-            NIX_STORE_PREFIX.trim_end_matches('/'),
-            Path::new(builder),
-            &args,
-            &env,
-            true,
-        )?,
-        None => {
-            let status = Command::new(builder)
-                .args(&args)
-                .env_clear()
-                .envs(&env)
-                .current_dir(&build_top)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|err| RunError::Internal(format!("failed to spawn '{builder}' for stdenv capture: {err}")))?;
-            status.code().unwrap_or(1)
-        }
-    };
+    let overlay_store = report.user_store_dir.as_deref().filter(|_| report.used_user_store);
+    let code = run_stdenv_capture_command(overlay_store, builder, &args, &env, &build_top)?;
     if code != 0 {
         let log = fs::read(&log_path).unwrap_or_default();
         return Err(RunError::Eval(format!("stdenv/setup capture exited with {code}: {}", truncate_stderr(&log))));
@@ -2499,5 +2612,140 @@ printf '{{"attrPaths":["devShells.x86_64-linux.default"],"drvDir":"%s","roots":[
         assert!(lock.store_paths.contains(&real_tool));
         assert!(lock.store_paths.contains(&offline_tool));
         assert!(lock.store_paths.contains(&captured_coreutils));
+    }
+
+    #[test]
+    fn filter_materialized_stdenv_inputs_keeps_materialized_and_strips_missing() {
+        let user_store = tempfile::tempdir().unwrap();
+        let present_usr = sp('q', "present-in-user-store-1.0");
+        let missing_a = sp('r', "missing-local-drv-1.0");
+        let missing_b = sp('s', "missing-build-input-2.0");
+
+        let present_base = Path::new(&present_usr).file_name().unwrap();
+        fs::create_dir_all(user_store.path().join(present_base).join("bin")).unwrap();
+
+        let mut env = BTreeMap::from([
+            ("nativeBuildInputs".to_string(), format!("{present_usr} {missing_a}")),
+            ("buildInputs".to_string(), missing_b.clone()),
+            ("UNRELATED_VAR".to_string(), missing_a.clone()),
+        ]);
+        filter_materialized_stdenv_inputs(&mut env, Some(user_store.path()));
+
+        assert_eq!(env.get("nativeBuildInputs").map(String::as_str), Some(present_usr.as_str()));
+        assert_eq!(env.get("buildInputs").map(String::as_str), Some(""));
+        // Non-input-list env vars are left intact.
+        assert_eq!(env.get("UNRELATED_VAR").map(String::as_str), Some(missing_a.as_str()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_stdenv_setup_env_succeeds_with_stdenv_and_bash_only_in_user_store_and_missing_inputs() {
+        if !Path::new("/nix/store").is_dir() {
+            return;
+        }
+        let host_bash = [
+            Path::new("/run/current-system/sw/bin/bash"),
+            Path::new("/usr/bin/bash"),
+            Path::new("/bin/bash"),
+        ]
+        .into_iter()
+        .find(|p| is_executable_file(p))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            env::var_os("PATH").and_then(|path_var| {
+                env::split_paths(&path_var).map(|dir| dir.join("bash")).find(|cand| is_executable_file(cand))
+            })
+        });
+        let Some(host_bash) = host_bash else {
+            return;
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let user_store = tempfile::tempdir().unwrap();
+
+        let stdenv_root = sp('v', "synthetic-stdenv-linux");
+        let bash_root = sp('w', "synthetic-bash-5.3");
+        let tool_root = sp('x', "synthetic-mytool-1.0");
+        let coreutils_root = sp('y', "synthetic-coreutils-9.5");
+        let missing_drv = sp('z', "uncached-local-drv-1.0");
+
+        for p in [&stdenv_root, &bash_root, &tool_root, &coreutils_root, &missing_drv] {
+            assert!(!Path::new(p).exists(), "{p} must not exist in host /nix/store");
+        }
+
+        let base = |p: &str| Path::new(p).file_name().unwrap().to_os_string();
+        let stdenv_dir = user_store.path().join(base(&stdenv_root));
+        let bash_bin_dir = user_store.path().join(base(&bash_root)).join("bin");
+        let tool_bin_dir = user_store.path().join(base(&tool_root)).join("bin");
+        let coreutils_bin_dir = user_store.path().join(base(&coreutils_root)).join("bin");
+        for d in [&stdenv_dir, &bash_bin_dir, &tool_bin_dir, &coreutils_bin_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let bash_wrapper = bash_bin_dir.join("bash");
+        fs::write(&bash_wrapper, format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", host_bash.display())).unwrap();
+        fs::set_permissions(&bash_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tool_bin = tool_bin_dir.join("mytool");
+        fs::write(&tool_bin, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&tool_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mimic real Nixpkgs `$stdenv/setup::findInputs`: fail with exit 1 if any
+        // `nativeBuildInputs` entry does not exist on disk inside `/nix/store`.
+        let setup_script = format!(
+            "set -eu\n\
+             export CC=gcc\n\
+             export USER_STORE_SETUP_MARKER=captured-via-overlay\n\
+             PATH=\"{coreutils_root}/bin\"\n\
+             for pkg in ${{nativeBuildInputs:-}}; do\n\
+               if [ ! -e \"$pkg\" ]; then\n\
+                 echo \"build input $pkg does not exist\" >&2\n\
+                 exit 1\n\
+               fi\n\
+               if [ -d \"$pkg/bin\" ]; then\n\
+                 PATH=\"$pkg/bin:$PATH\"\n\
+               fi\n\
+             done\n\
+             export PATH\n"
+        );
+        fs::write(stdenv_dir.join("setup"), setup_script).unwrap();
+
+        let builder = format!("{bash_root}/bin/bash");
+        let mut env_map = BTreeMap::new();
+        env_map.insert("stdenv".to_string(), stdenv_root.clone());
+        env_map.insert("builder".to_string(), builder.clone());
+        env_map.insert("name".to_string(), "nix-shell".to_string());
+        env_map.insert("outputs".to_string(), "out".to_string());
+        env_map.insert("nativeBuildInputs".to_string(), format!("{tool_root} {missing_drv}"));
+        env_map.insert("buildInputs".to_string(), String::new());
+        env_map.insert("CUSTOM_DEV_VAR".to_string(), "from-drv".to_string());
+
+        let parsed = ParsedDevShellDrv {
+            root_drv_path: sp('1', "nix-shell.drv"),
+            builder,
+            env: env_map,
+            structured_attrs: false,
+            output_names: ["out".to_string()].into_iter().collect(),
+            root_output_paths: BTreeSet::new(),
+            input_output_paths: [stdenv_root, bash_root, tool_root.clone(), missing_drv.clone()].into_iter().collect(),
+            input_sources: BTreeSet::new(),
+        };
+
+        let capture = capture_stdenv_setup_env(project.path(), &parsed, Some(user_store.path()))
+            .expect("capture_stdenv_setup_env must succeed when stdenv+bash live only in user_store")
+            .expect("stdenv and bash exist in user_store");
+        assert_eq!(capture.env.get("CC").map(String::as_str), Some("gcc"));
+        assert_eq!(capture.env.get("USER_STORE_SETUP_MARKER").map(String::as_str), Some("captured-via-overlay"));
+        assert_eq!(capture.env.get("CUSTOM_DEV_VAR").map(String::as_str), Some("from-drv"));
+        assert!(capture.path_entries.contains(&PathBuf::from(format!("{tool_root}/bin"))));
+        assert!(capture.path_entries.contains(&PathBuf::from(format!("{coreutils_root}/bin"))));
+
+        // Merging over the ATerm lock keeps the unmaterialized drv's `<pkg>/bin` and adds captured entries.
+        let mut lock = build_aterm_devshell_lock(&parsed, "default", "x86_64-linux", None).unwrap();
+        merge_stdenv_capture(&mut lock, capture, Some(user_store.path())).unwrap();
+        assert_eq!(lock.sidecar.env.get("CC").map(String::as_str), Some("gcc"));
+        assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{missing_drv}/bin"))));
+        assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{tool_root}/bin"))));
+        assert!(lock.sidecar.path_entries.contains(&PathBuf::from(format!("{coreutils_root}/bin"))));
     }
 }

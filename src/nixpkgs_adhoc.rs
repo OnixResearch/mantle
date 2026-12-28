@@ -2,21 +2,21 @@
 //! `mantle run nixpkgs#<pkg>`.
 //!
 //! Resolves nixpkgs-style package specs without invoking `nix`:
-//! 1. **Tier 1 (Structured Index JSON)**: queries configured JSON package indexes
-//!    (including simple `{ "packages": { "<attr>": { "store_path", "main_program" } } }`,
-//!    cached Hydra index `${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nixpkgs-index/<system>.json`,
-//!    and OnixOS host package catalogs `onixos-host-package-index-v1`).
-//! 2. **Tier 2 (Live Store Scan)**: scans both `/nix/store` (or configured `store_prefix`)
-//!    and the unprivileged user store (`~/.local/share/mantle/user-store`) for
-//!    `<32-char-nixbase32>-<attr>` / `<32-char-nixbase32>-<attr>-<version>` entries
-//!    containing a `bin/` directory, preferring exact `<attr>-<semver>` matches and
-//!    skipping `-doc`/`-man`/`-dev` outputs unless explicitly requested.
-//! 3. **Tier 3 (Live Hydra Nixpkgs Resolution + Unprivileged Delta Materialisation)**:
-//!    when Tier 1 and Tier 2 miss and `!opts.offline`, queries Hydra
-//!    (`hydra.nixos.org`) for exact store paths, caches them atomically in the local
-//!    nixpkgs index JSON for 0ms future hits, pulls only the missing transitive closure
-//!    delta into `user-store` (or writable `store_prefix`) with Ed25519 verification,
-//!    and executes binaries seamlessly inside an unprivileged Linux `overlayfs` mount.
+//! 1. **Tier 1 (Structured Index JSON)**: queries configured JSON package indexes (including simple
+//!    `{ "packages": { "<attr>": { "store_path", "main_program" } } }`, cached Hydra index
+//!    `${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nixpkgs-index/<system>.json`, and OnixOS host package
+//!    catalogs `onixos-host-package-index-v1`).
+//! 2. **Tier 2 (Live Store Scan)**: scans both `/nix/store` (or configured `store_prefix`) and the
+//!    unprivileged user store (`~/.local/share/mantle/user-store`) for `<32-char-nixbase32>-<attr>`
+//!    / `<32-char-nixbase32>-<attr>-<version>` entries containing a `bin/` directory, preferring
+//!    exact `<attr>-<semver>` matches and skipping `-doc`/`-man`/`-dev` outputs unless explicitly
+//!    requested.
+//! 3. **Tier 3 (Live Hydra Nixpkgs Resolution + Unprivileged Delta Materialisation)**: when Tier 1
+//!    and Tier 2 miss and `!opts.offline`, queries Hydra (`hydra.nixos.org`) for exact store paths,
+//!    caches them atomically in the local nixpkgs index JSON for 0ms future hits, pulls only the
+//!    missing transitive closure delta into `user-store` (or writable `store_prefix`) with Ed25519
+//!    verification, and executes binaries seamlessly inside an unprivileged Linux `overlayfs`
+//!    mount.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -150,7 +150,8 @@ pub struct ResolvedAdhocPkg {
     pub binary: Option<String>,
     /// Tier that produced this resolution.
     pub tier: AdhocResolutionTier,
-    /// Whether the package is currently materialized on disk (in `store_prefix` or `user_store_dir`).
+    /// Whether the package is currently materialized on disk (in `store_prefix` or
+    /// `user_store_dir`).
     pub materialized: bool,
     /// Store paths not yet present on disk (non-empty when pending Tier 3 materialisation).
     pub missing_store_paths: Vec<String>,
@@ -186,7 +187,8 @@ pub struct AdhocMaterializeReport {
     /// Logical store paths (`<store_prefix>/<hash>-<name>`) newly downloaded and materialized
     /// (including missing transitive closure members).
     pub newly_materialized: Vec<String>,
-    /// Count of closure members skipped because they already existed in `store_prefix` or `user_store_dir`.
+    /// Count of closure members skipped because they already existed in `store_prefix` or
+    /// `user_store_dir`.
     pub skipped_already_present: usize,
     /// Requested store paths that remain unresolved after materialisation attempts.
     pub unresolved: Vec<String>,
@@ -213,11 +215,7 @@ pub fn default_user_store_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home.trim())
-            .join(".local")
-            .join("share")
-            .join("mantle")
-            .join("user-store");
+        return PathBuf::from(home.trim()).join(".local").join("share").join("mantle").join("user-store");
     }
     std::env::temp_dir().join("mantle-user-store")
 }
@@ -250,10 +248,7 @@ pub fn is_store_dir_writable(store_prefix: &Path) -> bool {
         ancestor
     };
 
-    tempfile::Builder::new()
-        .prefix(".mantle-write-probe-")
-        .tempfile_in(&probe_dir)
-        .is_ok()
+    tempfile::Builder::new().prefix(".mantle-write-probe-").tempfile_in(&probe_dir).is_ok()
 }
 
 /// Parse a nixpkgs / ad-hoc package spec such as:
@@ -271,9 +266,7 @@ pub fn parse_package_spec(raw: &str) -> Result<AdhocPkgRequest, RunError> {
         return Err(RunError::Eval("package specification must not be empty".to_string()));
     }
     if trimmed.len() > MAX_SPEC_BYTES {
-        return Err(RunError::Eval(format!(
-            "package specification exceeds maximum length of {MAX_SPEC_BYTES} bytes"
-        )));
+        return Err(RunError::Eval(format!("package specification exceeds maximum length of {MAX_SPEC_BYTES} bytes")));
     }
     if trimmed.chars().any(|ch| ch.is_control() || SHELL_METACHARS.contains(&ch)) {
         return Err(RunError::Eval(format!(
@@ -434,13 +427,7 @@ pub fn resolve_adhoc_packages_with_nix_index(
 
     for original_spec in specs {
         // Binary-name fallback via the offline nix-index (`rg` -> `ripgrep`).
-        let alias = nix_index_alias_for(
-            original_spec,
-            opts,
-            &index_entries,
-            &mut store_scan_cache,
-            nix_index_path,
-        );
+        let alias = nix_index_alias_for(original_spec, opts, &index_entries, &mut store_scan_cache, nix_index_path);
         let aliased_spec;
         let spec = match alias {
             Some(NixIndexAlias {
@@ -546,11 +533,7 @@ pub fn resolve_adhoc_packages_with_nix_index(
 
         if let Some(best) = select_best_store_candidate(&spec.attr, entries) {
             let (logical_store_path, needs_overlay, overlay_store_dir) = if best.from_user_store {
-                (
-                    PathBuf::from(store_prefix).join(&best.basename),
-                    true,
-                    Some(opts.user_store_dir.clone()),
-                )
+                (PathBuf::from(store_prefix).join(&best.basename), true, Some(opts.user_store_dir.clone()))
             } else {
                 (best.full_path.clone(), false, None)
             };
@@ -574,7 +557,8 @@ pub fn resolve_adhoc_packages_with_nix_index(
                 query_hydra_nixpkgs_attr(&opts.hydra_base_url, &spec.attr, &opts.system, store_prefix)?;
 
             if let Some(cache_path) = effective_cache_index_path(opts) {
-                let _ = upsert_local_nixpkgs_index_entry(&cache_path, &opts.system, &spec.attr, &hydra_store_path, None);
+                let _ =
+                    upsert_local_nixpkgs_index_entry(&cache_path, &opts.system, &spec.attr, &hydra_store_path, None);
             }
 
             let local_path = map_store_path_to_prefix(&hydra_store_path, store_prefix);
@@ -658,7 +642,8 @@ pub fn resolve_adhoc_packages_with_nix_index(
     Ok(resolved)
 }
 
-/// Synchronize the persistent local nixpkgs index JSON (`${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nixpkgs-index/<system>.json`
+/// Synchronize the persistent local nixpkgs index JSON
+/// (`${XDG_CACHE_HOME:-$HOME/.cache}/mantle/nixpkgs-index/<system>.json`
 /// or `opts.cache_index_path`) by seeding from any provided OnixOS / structured `*-packages.json`
 /// catalogs (plus `/etc/onixos/packages.json` when present) and resolving any requested `attrs`
 /// live from Hydra.
@@ -677,12 +662,11 @@ pub fn sync_nixpkgs_index(
         )));
     }
 
-    let index_path = opts
-        .cache_index_path
-        .clone()
-        .or_else(|| default_user_index_cache_path(system))
-        .ok_or_else(|| {
-            RunError::Internal("cannot determine local nixpkgs index cache path (set XDG_CACHE_HOME or HOME)".to_string())
+    let index_path =
+        opts.cache_index_path.clone().or_else(|| default_user_index_cache_path(system)).ok_or_else(|| {
+            RunError::Internal(
+                "cannot determine local nixpkgs index cache path (set XDG_CACHE_HOME or HOME)".to_string(),
+            )
         })?;
 
     let mut merged: BTreeMap<String, IndexedPkgEntry> = if index_path.is_file() {
@@ -722,23 +706,17 @@ pub fn sync_nixpkgs_index(
         };
         if opts.offline {
             if !merged.contains_key(&parsed_spec.attr) {
-                failed_attrs.push((
-                    parsed_spec.attr,
-                    "offline mode enabled; cannot query Hydra".to_string(),
-                ));
+                failed_attrs.push((parsed_spec.attr, "offline mode enabled; cannot query Hydra".to_string()));
             }
             continue;
         }
         match query_hydra_nixpkgs_attr(&opts.hydra_base_url, &parsed_spec.attr, system, store_prefix) {
             Ok(store_path) => {
                 let existing_main_program = merged.get(&parsed_spec.attr).and_then(|e| e.main_program.clone());
-                merged.insert(
-                    parsed_spec.attr,
-                    IndexedPkgEntry {
-                        store_path,
-                        main_program: existing_main_program,
-                    },
-                );
+                merged.insert(parsed_spec.attr, IndexedPkgEntry {
+                    store_path,
+                    main_program: existing_main_program,
+                });
                 resolved_from_hydra = resolved_from_hydra.saturating_add(1);
             }
             Err(err) => {
@@ -787,13 +765,8 @@ const REDB_STATE_FILES: &[&str] = &["pathinfo.redb", "directories.redb"];
 /// matching the layout used by ad-hoc / devShell delta materialisation.
 pub fn user_store_state_dir(store_prefix: &str, user_store_dir: &Path) -> PathBuf {
     let prefix = store_prefix.trim_end_matches('/');
-    let state_key = blake3::hash(format!("{prefix}\0{}", user_store_dir.display()).as_bytes())
-        .to_hex()
-        .to_string();
-    let parent = user_store_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("/tmp"));
+    let state_key = blake3::hash(format!("{prefix}\0{}", user_store_dir.display()).as_bytes()).to_hex().to_string();
+    let parent = user_store_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("/tmp"));
     parent.join(".mantle-user-store-state").join(&state_key[..16])
 }
 
@@ -824,12 +797,12 @@ pub fn redb_files_needing_repair(state_dir: &Path) -> Vec<PathBuf> {
 /// runtime, run `op` with ownership of the handle, then tear everything down
 /// deterministically before returning:
 ///
-/// 1. the handle is moved into `op`, so it (and every `redb::Database` it owns) is dropped
-///    as soon as `op`'s future completes, even on error;
-/// 2. the runtime is shut down with [`tokio::runtime::Runtime::shutdown_timeout`], which
-///    waits for in-flight `spawn_blocking` `redb` commits to finish;
-/// 3. the worker thread is joined, so no store state outlives this call (safe to `exec()`
-///    or `std::process::exit` immediately afterwards).
+/// 1. the handle is moved into `op`, so it (and every `redb::Database` it owns) is dropped as soon
+///    as `op`'s future completes, even on error;
+/// 2. the runtime is shut down with [`tokio::runtime::Runtime::shutdown_timeout`], which waits for
+///    in-flight `spawn_blocking` `redb` commits to finish;
+/// 3. the worker thread is joined, so no store state outlives this call (safe to `exec()` or
+///    `std::process::exit` immediately afterwards).
 ///
 /// Works both from synchronous code and from inside an existing tokio runtime. `T` must
 /// not retain store services (`Arc<dyn PathInfoService>` etc.).
@@ -856,9 +829,7 @@ where
             result
         })
         .map_err(|err| RunError::Internal(format!("spawning store runtime thread: {err}")))?;
-    worker
-        .join()
-        .map_err(|_| RunError::Internal("store runtime thread panicked".to_string()))?
+    worker.join().map_err(|_| RunError::Internal("store runtime thread panicked".to_string()))?
 }
 
 /// Synchronously materialize all missing ad-hoc packages and their **missing transitive closures**
@@ -910,9 +881,11 @@ pub fn materialize_adhoc_packages_sync(
         )));
     }
     if opts.substituters.is_empty() {
-        return Err(RunError::Internal(
-            "cannot realise missing store paths: no substituters configured".to_string(),
-        ));
+        return Err(RunError::Internal("cannot realise missing store paths: no substituters configured".to_string()));
+    }
+
+    if !is_store_dir_writable(Path::new(store_prefix)) {
+        ensure_user_store_dir(&opts.user_store_dir)?;
     }
 
     let pull_req = DeltaPullRequest {
@@ -1001,9 +974,7 @@ pub async fn materialize_missing_adhoc_paths(
         )));
     }
     if opts.substituters.is_empty() {
-        return Err(RunError::Internal(
-            "cannot realise missing store paths: no substituters configured".to_string(),
-        ));
+        return Err(RunError::Internal("cannot realise missing store paths: no substituters configured".to_string()));
     }
 
     let mut verifying_keys = Vec::with_capacity(opts.trusted_public_keys.len());
@@ -1027,12 +998,11 @@ pub async fn materialize_missing_adhoc_paths(
         roots.push(store_path);
     }
 
-    let effective_trust_unsigned = trust_unsigned || verifying_keys.is_empty();
     let pull_opts = MultiCachePullOptions {
         cache_urls: opts.substituters.clone(),
         trusted_public_keys: verifying_keys,
         auth: CacheAuthConfig::default(),
-        trust_unsigned: effective_trust_unsigned,
+        trust_unsigned,
         store_prefix: opts.store_prefix.clone(),
     };
     let report = import_multi_cache_closures(store, &roots, pull_opts, HttpClosureLimits::default())
@@ -1177,10 +1147,11 @@ fn select_binary_in_bin_dir(pkg: &ResolvedAdhocPkg, bin_dir: &Path) -> Result<Pa
     }
 
     let mut executables = Vec::new();
-    let read_dir = fs::read_dir(bin_dir)
-        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", bin_dir.display())))?;
+    let read_dir =
+        fs::read_dir(bin_dir).map_err(|err| RunError::Internal(format!("reading '{}': {err}", bin_dir.display())))?;
     for item in read_dir.take(MAX_BIN_SCAN_ENTRIES) {
-        let entry = item.map_err(|err| RunError::Internal(format!("reading entry in '{}': {err}", bin_dir.display())))?;
+        let entry =
+            item.map_err(|err| RunError::Internal(format!("reading entry in '{}': {err}", bin_dir.display())))?;
         let path = entry.path();
         if is_executable_file(&path) {
             executables.push(path);
@@ -1210,13 +1181,57 @@ fn select_binary_in_bin_dir(pkg: &ResolvedAdhocPkg, bin_dir: &Path) -> Result<Pa
     }
 }
 
+fn ensure_user_store_dir(dir: &Path) -> Result<(), RunError> {
+    fs::create_dir_all(dir).map_err(|err| {
+        RunError::Internal(format!("creating unprivileged user-store directory '{}': {err}", dir.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            RunError::Internal(format!("setting 0700 permissions on user-store '{}': {err}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Environment inheritance mode for [`exec_in_user_store_overlay_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayEnvMode {
+    /// Inherit the parent process environment and overlay `env` entries on top.
+    #[default]
+    Inherit,
+    /// Clear the parent process environment before inserting `env` entries.
+    Clear,
+}
+
+/// Standard I/O configuration for [`exec_in_user_store_overlay_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayStdioMode {
+    /// Inherit the parent's stdin/stdout/stderr (interactive shells and hooks).
+    #[default]
+    Inherit,
+    /// Redirect stdin/stdout/stderr to `/dev/null` (headless background captures).
+    Null,
+}
+
+/// Execution options for [`exec_in_user_store_overlay_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OverlayExecOptions<'a> {
+    /// Optional working directory for the child process.
+    pub current_dir: Option<&'a Path>,
+    /// Environment inheritance behavior.
+    pub env_mode: OverlayEnvMode,
+    /// Standard I/O handling for the child process.
+    pub stdio: OverlayStdioMode,
+}
+
 /// Execute `program` with `args` inside a Linux unprivileged user+mount namespace where
 /// `overlayfs` overlays `user_store_dir` (read-only) on top of `store_prefix` (e.g. `/nix/store`).
 ///
 /// Preserves the caller's exact `uid`/`gid` (via 1:1 `/proc/self/{uid_map,gid_map}` after writing
 /// `"deny\n"` to `/proc/self/setgroups`), controlling TTY, stdin/stdout/stderr, and exact exit code
 /// with zero `sudo`, zero `nix-daemon`, and zero `patchelf`.
-#[cfg(target_os = "linux")]
 pub fn exec_in_user_store_overlay(
     user_store_dir: &Path,
     store_prefix: &str,
@@ -1225,17 +1240,39 @@ pub fn exec_in_user_store_overlay(
     env: &BTreeMap<String, String>,
     clear_env: bool,
 ) -> Result<i32, RunError> {
+    let options = OverlayExecOptions {
+        current_dir: None,
+        env_mode: if clear_env {
+            OverlayEnvMode::Clear
+        } else {
+            OverlayEnvMode::Inherit
+        },
+        stdio: OverlayStdioMode::Inherit,
+    };
+    exec_in_user_store_overlay_with_options(user_store_dir, store_prefix, program, args, env, options)
+}
+
+/// Execute `program` inside an unprivileged Linux `overlayfs` user+mount namespace with explicit
+/// working-directory, environment-inheritance, and stdio controls.
+#[cfg(target_os = "linux")]
+pub fn exec_in_user_store_overlay_with_options(
+    user_store_dir: &Path,
+    store_prefix: &str,
+    program: &Path,
+    args: &[OsString],
+    env: &BTreeMap<String, String>,
+    options: OverlayExecOptions<'_>,
+) -> Result<i32, RunError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
+    use std::process::Stdio;
 
     let store_prefix_trimmed = store_prefix.trim_end_matches('/');
     if store_prefix_trimmed.is_empty() || !store_prefix_trimmed.starts_with('/') {
-        return Err(RunError::Internal(format!(
-            "overlay store_prefix must be an absolute path, got '{store_prefix}'"
-        )));
+        return Err(RunError::Internal(format!("overlay store_prefix must be an absolute path, got '{store_prefix}'")));
     }
     if store_prefix_trimmed.contains([',', ':', '\0']) {
         return Err(RunError::Internal(format!(
@@ -1280,8 +1317,8 @@ pub fn exec_in_user_store_overlay(
         .map_err(|err| RunError::Internal(format!("encoding /proc/self/uid_map: {err}")))?;
     let gid_map_path = CString::new("/proc/self/gid_map")
         .map_err(|err| RunError::Internal(format!("encoding /proc/self/gid_map: {err}")))?;
-    let fs_type = CString::new("overlay")
-        .map_err(|err| RunError::Internal(format!("encoding overlay fs type: {err}")))?;
+    let fs_type =
+        CString::new("overlay").map_err(|err| RunError::Internal(format!("encoding overlay fs type: {err}")))?;
     let target_cstr = CString::new(store_prefix_trimmed.as_bytes())
         .map_err(|err| RunError::Internal(format!("encoding overlay target: {err}")))?;
     let mount_opts = CString::new(format!("lowerdir={user_store_str}:{store_prefix_trimmed}").as_bytes())
@@ -1294,11 +1331,17 @@ pub fn exec_in_user_store_overlay(
 
     let mut cmd = Command::new(&effective_program);
     cmd.args(args);
-    if clear_env {
+    if let Some(dir) = options.current_dir {
+        cmd.current_dir(dir);
+    }
+    if matches!(options.env_mode, OverlayEnvMode::Clear) {
         cmd.env_clear();
     }
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    if matches!(options.stdio, OverlayStdioMode::Null) {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     }
 
     // SAFETY: The closure runs in the forked child before `execve` and invokes only
@@ -1343,13 +1386,13 @@ pub fn exec_in_user_store_overlay(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn exec_in_user_store_overlay(
+pub fn exec_in_user_store_overlay_with_options(
     _user_store_dir: &Path,
     _store_prefix: &str,
     _program: &Path,
     _args: &[OsString],
     _env: &BTreeMap<String, String>,
-    _clear_env: bool,
+    _options: OverlayExecOptions<'_>,
 ) -> Result<i32, RunError> {
     Err(RunError::Internal(
         "unprivileged user-store overlayfs execution is only supported on Linux".to_string(),
@@ -1357,11 +1400,7 @@ pub fn exec_in_user_store_overlay(
 }
 
 #[cfg(target_os = "linux")]
-fn write_proc_file_raw(
-    path: &std::ffi::CStr,
-    data: &[u8],
-    ignore_enoent: bool,
-) -> std::io::Result<()> {
+fn write_proc_file_raw(path: &std::ffi::CStr, data: &[u8], ignore_enoent: bool) -> std::io::Result<()> {
     // SAFETY: `open`, `write`, `close` are async-signal-safe POSIX syscalls operating on
     // valid NUL-terminated C strings and slices pre-allocated before `fork()`.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
@@ -1377,13 +1416,7 @@ fn write_proc_file_raw(
     let mut write_err: Option<std::io::Error> = None;
     while written < data.len() {
         // SAFETY: `fd` is an open file descriptor and `data[written..]` is valid readable memory.
-        let rc = unsafe {
-            libc::write(
-                fd,
-                data.as_ptr().add(written).cast(),
-                data.len().saturating_sub(written),
-            )
-        };
+        let rc = unsafe { libc::write(fd, data.as_ptr().add(written).cast(), data.len().saturating_sub(written)) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -1420,11 +1453,7 @@ fn resolve_overlay_program_path(
     let Some(prog_name) = program.file_name() else {
         return program.to_path_buf();
     };
-    let path_var = env
-        .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
+    let path_var = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
     let prefix_with_slash = format!("{store_prefix}/");
     for entry in path_var.split(':').filter(|s| !s.is_empty()) {
         if let Some(rel) = entry.strip_prefix(&prefix_with_slash) {
@@ -1447,30 +1476,22 @@ fn validate_flake_ref(flake_ref: &str, full_raw: &str) -> Result<(), RunError> {
             "invalid package specification '{full_raw}': empty flake reference before '#'"
         )));
     }
-    let valid = flake_ref.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'+')
-    });
+    let valid = flake_ref
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'+'));
     if !valid {
-        return Err(RunError::Eval(format!(
-            "invalid flake reference '{flake_ref}' in '{full_raw}'"
-        )));
+        return Err(RunError::Eval(format!("invalid flake reference '{flake_ref}' in '{full_raw}'")));
     }
     Ok(())
 }
 
 fn validate_output_selector(output: &str, full_raw: &str) -> Result<(), RunError> {
     if output.is_empty() || output.starts_with('-') || output.starts_with('.') {
-        return Err(RunError::Eval(format!(
-            "invalid output selector '^{output}' in '{full_raw}'"
-        )));
+        return Err(RunError::Eval(format!("invalid output selector '^{output}' in '{full_raw}'")));
     }
-    let valid = output
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    let valid = output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !valid {
-        return Err(RunError::Eval(format!(
-            "invalid output selector '^{output}' in '{full_raw}'"
-        )));
+        return Err(RunError::Eval(format!("invalid output selector '^{output}' in '{full_raw}'")));
     }
     Ok(())
 }
@@ -1482,22 +1503,16 @@ fn validate_package_attr(attr: &str, full_raw: &str) -> Result<(), RunError> {
         )));
     }
     if attr.starts_with('-') || attr.starts_with('.') || attr.ends_with('.') || attr.contains("..") {
-        return Err(RunError::Eval(format!(
-            "invalid package attribute '{attr}' in '{full_raw}'"
-        )));
+        return Err(RunError::Eval(format!("invalid package attribute '{attr}' in '{full_raw}'")));
     }
     if attr.contains('/') || attr.contains('\\') {
         return Err(RunError::Eval(format!(
             "invalid package attribute '{attr}' in '{full_raw}': path separators are forbidden"
         )));
     }
-    let valid = attr
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    let valid = attr.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
     if !valid {
-        return Err(RunError::Eval(format!(
-            "invalid package attribute '{attr}' in '{full_raw}'"
-        )));
+        return Err(RunError::Eval(format!("invalid package attribute '{attr}' in '{full_raw}'")));
     }
     Ok(())
 }
@@ -1522,9 +1537,7 @@ fn validate_system_triple(system: &str) -> Result<(), RunError> {
             "invalid system '{system}': must be between 1 and {MAX_SYSTEM_BYTES} bytes"
         )));
     }
-    let valid = system
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let valid = system.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     if !valid || system.starts_with('-') {
         return Err(RunError::Eval(format!("invalid system triple '{system}'")));
     }
@@ -1563,10 +1576,7 @@ fn load_merged_package_indexes(
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                return Err(RunError::Internal(format!(
-                    "inspecting package index '{}': {err}",
-                    path.display()
-                )));
+                return Err(RunError::Internal(format!("inspecting package index '{}': {err}", path.display())));
             }
         };
         if !meta.is_file() {
@@ -1594,12 +1604,8 @@ fn parse_package_index_json(
     target_system: &str,
     source_path: &Path,
 ) -> Result<BTreeMap<String, IndexedPkgEntry>, RunError> {
-    let root: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
-        RunError::Eval(format!(
-            "parsing package index JSON '{}': {err}",
-            source_path.display()
-        ))
-    })?;
+    let root: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| RunError::Eval(format!("parsing package index JSON '{}': {err}", source_path.display())))?;
     let Some(root_obj) = root.as_object() else {
         return Err(RunError::Eval(format!(
             "package index '{}' top-level value must be a JSON object",
@@ -2069,10 +2075,7 @@ fn is_version_like_tail(tail: &str) -> bool {
 }
 
 fn parse_leading_semver(tail: &str) -> Vec<u64> {
-    let prefix = tail
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or("");
+    let prefix = tail.split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("");
     parse_pure_semver(prefix).unwrap_or_default()
 }
 
@@ -2206,9 +2209,7 @@ fn parse_hydra_buildoutputs_path(json: &serde_json::Value, store_prefix: &str) -
 
 fn validate_strict_hydra_store_path(store_path: &str, store_prefix: &str) -> Result<(), RunError> {
     if store_path.contains('\0') || store_path.contains("..") || store_path.contains('\\') {
-        return Err(RunError::Eval(format!(
-            "Hydra returned unsafe store path '{store_path}'"
-        )));
+        return Err(RunError::Eval(format!("Hydra returned unsafe store path '{store_path}'")));
     }
     let normalized_prefix = format!("{}/", store_prefix.trim_end_matches('/'));
     let basename = store_path
@@ -2221,9 +2222,7 @@ fn validate_strict_hydra_store_path(store_path: &str, store_prefix: &str) -> Res
         })?;
 
     if basename.contains('/') {
-        return Err(RunError::Eval(format!(
-            "Hydra store path '{store_path}' contains nested path separators"
-        )));
+        return Err(RunError::Eval(format!("Hydra store path '{store_path}' contains nested path separators")));
     }
     let Some(pkg_part) = split_valid_nix_store_basename(basename) else {
         return Err(RunError::Eval(format!(
@@ -2231,17 +2230,13 @@ fn validate_strict_hydra_store_path(store_path: &str, store_prefix: &str) -> Res
         )));
     };
     if pkg_part.starts_with('.') || pkg_part.ends_with(".drv") {
-        return Err(RunError::Eval(format!(
-            "Hydra store path '{store_path}' has disallowed name '{pkg_part}'"
-        )));
+        return Err(RunError::Eval(format!("Hydra store path '{store_path}' has disallowed name '{pkg_part}'")));
     }
     let valid_name = pkg_part
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'='));
     if !valid_name {
-        return Err(RunError::Eval(format!(
-            "Hydra store path '{store_path}' contains invalid store name characters"
-        )));
+        return Err(RunError::Eval(format!("Hydra store path '{store_path}' contains invalid store name characters")));
     }
     Ok(())
 }
@@ -2260,13 +2255,10 @@ fn upsert_local_nixpkgs_index_entry(
         BTreeMap::new()
     };
     let merged_main_program = main_program.or_else(|| entries.get(attr).and_then(|e| e.main_program.clone()));
-    entries.insert(
-        attr.to_string(),
-        IndexedPkgEntry {
-            store_path: store_path.to_string(),
-            main_program: merged_main_program,
-        },
-    );
+    entries.insert(attr.to_string(), IndexedPkgEntry {
+        store_path: store_path.to_string(),
+        main_program: merged_main_program,
+    });
     write_local_nixpkgs_index(index_path, system, &entries)
 }
 
@@ -2298,10 +2290,7 @@ fn write_local_nixpkgs_index(
 }
 
 fn write_file_atomically(path: &Path, bytes: &[u8], temp_prefix: &str) -> Result<(), RunError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|err| RunError::Internal(format!("creating directory '{}': {err}", parent.display())))?;
 
@@ -2347,18 +2336,12 @@ fn default_xdg_cache_root() -> Option<PathBuf> {
 }
 
 fn default_user_index_cache_path(system: &str) -> Option<PathBuf> {
-    default_xdg_cache_root().map(|cache_root| {
-        cache_root
-            .join("mantle")
-            .join("nixpkgs-index")
-            .join(format!("{system}.json"))
-    })
+    default_xdg_cache_root()
+        .map(|cache_root| cache_root.join("mantle").join("nixpkgs-index").join(format!("{system}.json")))
 }
 
 fn effective_cache_index_path(opts: &AdhocResolveOptions) -> Option<PathBuf> {
-    opts.cache_index_path
-        .clone()
-        .or_else(|| default_user_index_cache_path(&opts.system))
+    opts.cache_index_path.clone().or_else(|| default_user_index_cache_path(&opts.system))
 }
 
 #[cfg(unix)]
@@ -2407,41 +2390,26 @@ mod tests {
 
     #[test]
     fn parse_package_spec_handles_valid_specs_and_rejects_unsafe_inputs() {
-        assert_eq!(
-            parse_package_spec("ripgrep").unwrap(),
-            AdhocPkgRequest {
-                attr: "ripgrep".to_string(),
-                binary: None,
-            }
-        );
-        assert_eq!(
-            parse_package_spec("nixpkgs#ripgrep").unwrap(),
-            AdhocPkgRequest {
-                attr: "ripgrep".to_string(),
-                binary: None,
-            }
-        );
-        assert_eq!(
-            parse_package_spec("nixpkgs#ripgrep^bin").unwrap(),
-            AdhocPkgRequest {
-                attr: "ripgrep".to_string(),
-                binary: None,
-            }
-        );
-        assert_eq!(
-            parse_package_spec("github:NixOS/nixpkgs#jq").unwrap(),
-            AdhocPkgRequest {
-                attr: "jq".to_string(),
-                binary: None,
-            }
-        );
-        assert_eq!(
-            parse_package_spec("nixpkgs#legacyPackages.x86_64-linux.fd").unwrap(),
-            AdhocPkgRequest {
-                attr: "fd".to_string(),
-                binary: None,
-            }
-        );
+        assert_eq!(parse_package_spec("ripgrep").unwrap(), AdhocPkgRequest {
+            attr: "ripgrep".to_string(),
+            binary: None,
+        });
+        assert_eq!(parse_package_spec("nixpkgs#ripgrep").unwrap(), AdhocPkgRequest {
+            attr: "ripgrep".to_string(),
+            binary: None,
+        });
+        assert_eq!(parse_package_spec("nixpkgs#ripgrep^bin").unwrap(), AdhocPkgRequest {
+            attr: "ripgrep".to_string(),
+            binary: None,
+        });
+        assert_eq!(parse_package_spec("github:NixOS/nixpkgs#jq").unwrap(), AdhocPkgRequest {
+            attr: "jq".to_string(),
+            binary: None,
+        });
+        assert_eq!(parse_package_spec("nixpkgs#legacyPackages.x86_64-linux.fd").unwrap(), AdhocPkgRequest {
+            attr: "fd".to_string(),
+            binary: None,
+        });
 
         let bad_specs = [
             "",
@@ -2460,10 +2428,7 @@ mod tests {
             "nixpkgs#rg^bin^out",
         ];
         for bad in bad_specs {
-            assert!(
-                parse_package_spec(bad).is_err(),
-                "expected parse_package_spec({bad:?}) to fail"
-            );
+            assert!(parse_package_spec(bad).is_err(), "expected parse_package_spec({bad:?}) to fail");
         }
     }
 
@@ -2549,14 +2514,8 @@ mod tests {
         // Tier 3 pending substituter materialisation
         assert_eq!(resolved[2].tier, AdhocResolutionTier::SubstituterPending);
         assert!(!resolved[2].materialized);
-        assert_eq!(
-            resolved[2].missing_store_paths,
-            vec![format!("/nix/store/{HASH_C}-missing-tool-2.0.0")]
-        );
-        assert_eq!(
-            collect_missing_store_paths(&resolved),
-            vec![format!("/nix/store/{HASH_C}-missing-tool-2.0.0")]
-        );
+        assert_eq!(resolved[2].missing_store_paths, vec![format!("/nix/store/{HASH_C}-missing-tool-2.0.0")]);
+        assert_eq!(collect_missing_store_paths(&resolved), vec![format!("/nix/store/{HASH_C}-missing-tool-2.0.0")]);
     }
 
     #[test]
@@ -2682,10 +2641,7 @@ mod tests {
         let sidecar = build_adhoc_shell_sidecar(&[rg_pkg.clone(), jq_pkg.clone()]);
         assert_eq!(sidecar.version, 1);
         assert_eq!(sidecar.path_entries, vec![rg_dir.join("bin"), jq_dir.join("bin")]);
-        assert_eq!(
-            sidecar.env.get("MANTLE_ADHOC_PACKAGES").map(String::as_str),
-            Some("ripgrep,jq")
-        );
+        assert_eq!(sidecar.env.get("MANTLE_ADHOC_PACKAGES").map(String::as_str), Some("ripgrep,jq"));
         assert_eq!(sidecar.hook, None);
 
         // Unique binary fallback (`ripgrep` -> `bin/rg`).
@@ -2846,7 +2802,8 @@ mod tests {
                 .to_string(),
             ),
         );
-        // Primary jobset returns 404 for cowsay -> MUST fall back to `nixpkgs/trunk` and prefer `bin` output!
+        // Primary jobset returns 404 for cowsay -> MUST fall back to `nixpkgs/trunk` and prefer `bin`
+        // output!
         routes.insert(
             "/job/nixos/trunk-combined/nixpkgs.cowsay.x86_64-linux/latest".to_string(),
             (404, Vec::new(), "not found".to_string()),
@@ -2884,7 +2841,8 @@ mod tests {
             parse_package_spec("nixpkgs#fastfetch").unwrap(),
             parse_package_spec("cowsay").unwrap(),
         ];
-        let resolved1 = resolve_adhoc_packages(&specs, &opts).unwrap();
+        let isolated_nix_index = tmp.path().join("no-ambient-nix-index.json");
+        let resolved1 = resolve_adhoc_packages_with_nix_index(&specs, &opts, Some(&isolated_nix_index)).unwrap();
         assert_eq!(resolved1.len(), 2);
 
         assert_eq!(resolved1[0].tier, AdhocResolutionTier::HydraLive);
@@ -2901,7 +2859,7 @@ mod tests {
         assert!(req_count_after_first >= 4);
 
         // Second invocation MUST hit Tier 1 local cache with ZERO additional Hydra HTTP calls!
-        let resolved2 = resolve_adhoc_packages(&specs, &opts).unwrap();
+        let resolved2 = resolve_adhoc_packages_with_nix_index(&specs, &opts, Some(&isolated_nix_index)).unwrap();
         assert_eq!(hydra.requests.lock().unwrap().len(), req_count_after_first);
         assert_eq!(resolved2[0].tier, AdhocResolutionTier::SubstituterPending);
         assert_eq!(resolved2[0].missing_store_paths, vec![fastfetch_path.clone()]);
@@ -3041,8 +2999,7 @@ mod tests {
                 sha2::Sha256::digest(&nar_buf).into()
             };
             let sp = StorePath::<String>::from_name_and_digest_fixed(name, [seed; 20]).unwrap();
-            let ref_views: Vec<nix_compat::store_path::StorePathRef<'_>> =
-                refs.iter().map(StorePath::as_ref).collect();
+            let ref_views: Vec<nix_compat::store_path::StorePathRef<'_>> = refs.iter().map(StorePath::as_ref).collect();
             let fp = fingerprint_with_store_dir(
                 &sp.as_ref(),
                 &nar_sha256,
@@ -3145,9 +3102,11 @@ mod tests {
         assert!(user_store.join(root_sp.to_string()).exists());
         assert!(!user_store.join(leaf_sp.to_string()).exists());
         assert_eq!(
-            fs::read(user_store.join(root_sp.to_string())).unwrap(),
-            b"#!/bin/sh\necho root-app\n"
+            fs::metadata(&user_store).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "user_store directory must be hardened to 0700"
         );
+        assert_eq!(fs::read(user_store.join(root_sp.to_string())).unwrap(), b"#!/bin/sh\necho root-app\n");
 
         // Package metadata updated cleanly in place.
         assert!(pkgs[0].materialized);
@@ -3192,7 +3151,8 @@ mod tests {
             return;
         }
 
-        // Pick one real existing entry in the host `/nix/store` to confirm the lower host layer remains visible.
+        // Pick one real existing entry in the host `/nix/store` to confirm the lower host layer remains
+        // visible.
         let host_entry = fs::read_dir(nix_store)
             .ok()
             .and_then(|mut rd| rd.find_map(|res| res.ok().map(|e| e.file_name())))
@@ -3244,14 +3204,143 @@ mod tests {
             observed.contains(&format!("uid={expected_uid}")),
             "expected preserved uid={expected_uid}, got: {observed}"
         );
-        assert!(
-            observed.contains("arg1=hello-overlay"),
-            "unexpected overlay output: {observed}"
-        );
+        assert!(observed.contains("arg1=hello-overlay"), "unexpected overlay output: {observed}");
         assert!(
             observed.contains("host_visible=yes"),
             "expected real host /nix/store to remain visible under overlayfs, got: {observed}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_in_user_store_overlay_with_options_honors_cwd_clear_env_and_null_stdio() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !Path::new("/nix/store").is_dir() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let user_store = tmp.path().join("user-store");
+        let work_dir = tmp.path().join("custom-cwd");
+        fs::create_dir_all(&work_dir).unwrap();
+        let pkg_basename = format!("{HASH_B}-mantle-overlay-opts-1.0");
+        let bin_dir = user_store.join(&pkg_basename).join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let out_file = tmp.path().join("opts-check.out");
+        let script_path = bin_dir.join("probe");
+        let script_body = "#!/bin/sh\n\
+            set -eu\n\
+            echo \"stdout-should-be-silenced\"\n\
+            printf 'cwd=%s\\nmarker=%s\\nambient=%s\\n' \"$(pwd)\" \"$MANTLE_PROBE_VAR\" \"${HOME-unset}\" > \"$OUT_FILE\"\n";
+        fs::write(&script_path, script_body).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let logical_program = PathBuf::from(format!("/nix/store/{pkg_basename}/bin/probe"));
+        let mut env = BTreeMap::new();
+        env.insert("OUT_FILE".to_string(), out_file.to_string_lossy().into_owned());
+        env.insert("MANTLE_PROBE_VAR".to_string(), "overlay-clean".to_string());
+        env.insert("PATH".to_string(), "/bin:/usr/bin:/run/current-system/sw/bin".to_string());
+
+        let exit_code = exec_in_user_store_overlay_with_options(
+            &user_store,
+            "/nix/store",
+            &logical_program,
+            &[],
+            &env,
+            OverlayExecOptions {
+                current_dir: Some(&work_dir),
+                env_mode: OverlayEnvMode::Clear,
+                stdio: OverlayStdioMode::Null,
+            },
+        )
+        .unwrap();
+        assert_eq!(exit_code, 0);
+
+        let observed = fs::read_to_string(&out_file).unwrap();
+        let canonical_work_dir = fs::canonicalize(&work_dir).unwrap_or(work_dir);
+        assert!(observed.contains(&format!("cwd={}", canonical_work_dir.display())), "{observed}");
+        assert!(observed.contains("marker=overlay-clean"), "{observed}");
+        assert!(observed.contains("ambient=unset"), "{observed}");
+    }
+
+    #[tokio::test]
+    async fn materialize_missing_adhoc_paths_fails_closed_when_trusted_keys_empty() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        use crunch_store::StoreBackend;
+        use crunch_store::StoreConfig;
+        use crunch_store::nix_cache_server::NixCacheServerConfig;
+        use crunch_store::nix_cache_server::ServeCompression;
+        use crunch_store::nix_cache_server::spawn_nix_cache_server;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server_state = tmp.path().join("srv-state");
+        let server_output = tmp.path().join("srv-out");
+        let client_state = tmp.path().join("cli-state");
+        let client_output = tmp.path().join("cli-out");
+        for dir in [&server_state, &server_output, &client_state, &client_output] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let store_prefix = client_output.to_string_lossy().into_owned();
+        let server_store = Arc::new(
+            StoreHandle::open(StoreConfig::new(StoreBackend::Snix, server_state, server_output, store_prefix.clone()))
+                .await
+                .unwrap(),
+        );
+        let unsigned_sp = put_test_path(&server_store, "unsigned-tool-1.0", 77, b"unsigned-payload").await;
+        let server_handle = spawn_nix_cache_server(Arc::clone(&server_store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: store_prefix.clone(),
+            priority: 20,
+            compression: ServeCompression::None,
+            signing_key: None,
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: None,
+            realisations_dir: None,
+        })
+        .await
+        .unwrap();
+
+        let client_store =
+            StoreHandle::open(StoreConfig::new(StoreBackend::Snix, client_state, client_output, store_prefix.clone()))
+                .await
+                .unwrap();
+        let abs = unsigned_sp.to_absolute_path_with_prefix(&store_prefix);
+        let opts = AdhocResolveOptions {
+            store_prefix: store_prefix.clone(),
+            system: "x86_64-linux".to_string(),
+            index_paths: Vec::new(),
+            substituters: vec![server_handle.base_url()],
+            trusted_public_keys: Vec::new(),
+            offline: false,
+            hydra_base_url: String::new(),
+            user_store_dir: tmp.path().join("user-store"),
+            cache_index_path: None,
+        };
+        let mut pkgs = vec![ResolvedAdhocPkg {
+            attr: "unsigned-tool".to_string(),
+            store_path: PathBuf::from(&abs),
+            main_program: None,
+            binary: None,
+            tier: AdhocResolutionTier::SubstituterPending,
+            materialized: false,
+            missing_store_paths: vec![abs],
+            needs_overlay: false,
+            overlay_store_dir: None,
+        }];
+
+        let err = materialize_missing_adhoc_paths(&client_store, &mut pkgs, &opts, false)
+            .await
+            .expect_err("empty trusted_public_keys with trust_unsigned=false must fail closed");
+        assert!(
+            !pkgs[0].materialized,
+            "unsigned package must not be marked materialized on verification failure: {err}"
+        );
+
+        server_handle.shutdown().await.unwrap();
     }
 
     fn offline_opts(store: &Path, user_store: &Path) -> AdhocResolveOptions {
@@ -3300,10 +3389,7 @@ mod tests {
         assert!(resolved[0].needs_overlay);
         let (logical, physical) = resolve_adhoc_run_binary_with_overlay(&resolved[0], None).unwrap();
         assert_eq!(logical, store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")).join("bin").join("dig"));
-        assert_eq!(
-            physical,
-            user_store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")).join("bin").join("dig")
-        );
+        assert_eq!(physical, user_store.join(format!("{HASH_B}-bind-9.18.28-dnsutils")).join("bin").join("dig"));
 
         // Direct attribute hits never consult the index.
         let spec = parse_package_spec("cowsay").unwrap();
@@ -3377,8 +3463,7 @@ mod tests {
         let node_clone = node.clone();
         let bs = handle.blob_service();
         let ds = handle.directory_service();
-        let write_task =
-            tokio::spawn(async move { snix_store::nar::write_nar(nar_writer, &node_clone, bs, ds).await });
+        let write_task = tokio::spawn(async move { snix_store::nar::write_nar(nar_writer, &node_clone, bs, ds).await });
         let mut nar = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut nar_reader, &mut nar).await.unwrap();
         write_task.await.unwrap().unwrap();
@@ -3449,9 +3534,10 @@ mod tests {
 
         // Errors inside `op` still drop the handle and close redb cleanly.
         let config = StoreConfig::new(StoreBackend::Snix, state.clone(), output, prefix);
-        let err =
-            run_with_store_handle_blocking(config, |_handle| async move { Err::<(), _>(RunError::Build("boom".to_string())) })
-                .unwrap_err();
+        let err = run_with_store_handle_blocking(config, |_handle| async move {
+            Err::<(), _>(RunError::Build("boom".to_string()))
+        })
+        .unwrap_err();
         assert_eq!(err.message(), "boom");
         assert_eq!(redb_files_needing_repair(&state), Vec::<PathBuf>::new());
     }
@@ -3465,8 +3551,6 @@ mod tests {
     async fn run_with_store_handle_blocking_closes_redb_cleanly_inside_tokio_runtime() {
         // Called directly from an async context: the dedicated store thread must not nest runtimes.
         store_handle_round_trip_leaves_redb_clean();
-        tokio::task::spawn_blocking(store_handle_round_trip_leaves_redb_clean)
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(store_handle_round_trip_leaves_redb_clean).await.unwrap();
     }
 }

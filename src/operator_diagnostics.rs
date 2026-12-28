@@ -281,7 +281,7 @@ pub(crate) fn collect_doctor_report_with_env(
         },
     };
     let probes = doctor_probes(needs_nightly);
-    let (checks, observations) = run_doctor_probes(&mut port, &probes, plan.effects.len());
+    let (mut checks, observations) = run_doctor_probes(&mut port, &probes, plan.effects.len());
     let is_ok = checks.iter().all(|check| check.status == PreflightStatus::Ok);
     match classify_doctor(&plan, &observations, is_ok) {
         ApplicationOutcome::Completed | ApplicationOutcome::Failed { .. } => {}
@@ -292,6 +292,7 @@ pub(crate) fn collect_doctor_report_with_env(
             ));
         }
     }
+    append_advisory_doctor_checks(&mut checks);
     Ok(PreflightReport {
         schema: "crunch-doctor-report-v1",
         command: "doctor",
@@ -645,6 +646,174 @@ fn check_directory_writable(id: &'static str, target_path: &Path, label: &str) -
     match writable_anchor(target_path) {
         Ok(anchor) => ok_check(id, format!("{label} is writable via {}", anchor.display()), None),
         Err(detail) => failed_check(id, format!("{label} is not writable"), Some(detail)),
+    }
+}
+
+fn append_advisory_doctor_checks(checks: &mut Vec<PreflightCheck>) {
+    checks.push(check_userns_and_overlayfs_readiness());
+    let user_store_dir = crate::nixpkgs_adhoc::default_user_store_dir();
+    checks.push(check_user_store_hygiene(&user_store_dir));
+    let system = crate::shell_cmd::current_host_system();
+    let index_path = crate::nix_index_db::default_nix_index_path(&system);
+    checks.push(check_nix_index_availability(index_path.as_deref()));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsernsReadiness {
+    Ready,
+    Restricted,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayfsReadiness {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+fn check_userns_and_overlayfs_readiness() -> PreflightCheck {
+    probe_userns_and_overlayfs(
+        Path::new("/nix/store"),
+        Path::new("/proc/sys/kernel/unprivileged_userns_clone"),
+        Path::new("/proc/sys/user/max_user_namespaces"),
+        Path::new("/proc/filesystems"),
+    )
+}
+
+fn probe_userns_and_overlayfs(
+    nix_store_dir: &Path,
+    userns_clone_sysctl: &Path,
+    max_userns_sysctl: &Path,
+    proc_filesystems: &Path,
+) -> PreflightCheck {
+    let has_nix_store = nix_store_dir.is_dir();
+    let userns = probe_userns_state(userns_clone_sysctl, max_userns_sysctl);
+    let overlayfs = probe_overlayfs_state(proc_filesystems);
+
+    let nix_store_label = if has_nix_store { "present" } else { "absent" };
+    let userns_label = match userns {
+        UsernsReadiness::Ready => "ready",
+        UsernsReadiness::Restricted => "restricted",
+        UsernsReadiness::Unknown => "unknown",
+    };
+    let overlayfs_label = match overlayfs {
+        OverlayfsReadiness::Available => "available",
+        OverlayfsReadiness::Unavailable => "unavailable",
+        OverlayfsReadiness::Unknown => "unknown",
+    };
+
+    let mut hints = Vec::new();
+    if userns == UsernsReadiness::Restricted {
+        hints.push("enable unprivileged user namespaces (`kernel.unprivileged_userns_clone=1` and `user.max_user_namespaces > 0`) for rootless overlayfs store mode");
+    }
+    if overlayfs == OverlayfsReadiness::Unavailable {
+        hints.push("load the `overlay` kernel module for unprivileged user-store overlays");
+    }
+    if !has_nix_store {
+        hints.push("/nix/store does not exist; Mantle will operate in unprivileged user-store overlay mode");
+    }
+    let detail = if hints.is_empty() { None } else { Some(hints.join("; ")) };
+
+    ok_check(
+        "userns-overlayfs",
+        format!("/nix/store={nix_store_label}, unprivileged-userns={userns_label}, overlayfs={overlayfs_label}"),
+        detail,
+    )
+}
+
+fn probe_userns_state(userns_clone_sysctl: &Path, max_userns_sysctl: &Path) -> UsernsReadiness {
+    if let Ok(raw) = std::fs::read_to_string(userns_clone_sysctl) {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return UsernsReadiness::Restricted;
+        }
+        if trimmed == "1" {
+            return UsernsReadiness::Ready;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(max_userns_sysctl)
+        && let Ok(limit) = raw.trim().parse::<u64>()
+    {
+        return if limit == 0 {
+            UsernsReadiness::Restricted
+        } else {
+            UsernsReadiness::Ready
+        };
+    }
+    UsernsReadiness::Unknown
+}
+
+fn probe_overlayfs_state(proc_filesystems: &Path) -> OverlayfsReadiness {
+    let Ok(content) = std::fs::read_to_string(proc_filesystems) else {
+        return OverlayfsReadiness::Unknown;
+    };
+    let has_overlay = content.lines().any(|line| line.split_whitespace().any(|token| token == "overlay"));
+    if has_overlay {
+        OverlayfsReadiness::Available
+    } else {
+        OverlayfsReadiness::Unavailable
+    }
+}
+
+fn check_user_store_hygiene(user_store_dir: &Path) -> PreflightCheck {
+    if !user_store_dir.exists() {
+        return ok_check(
+            "user-store",
+            format!("{} not initialized yet (created on demand with 0700)", user_store_dir.display()),
+            None,
+        );
+    }
+    let meta = match std::fs::metadata(user_store_dir) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return ok_check(
+                "user-store",
+                format!("{} metadata unreadable", user_store_dir.display()),
+                Some(err.to_string()),
+            );
+        }
+    };
+    if !meta.is_dir() {
+        return ok_check(
+            "user-store",
+            format!("{} exists but is not a directory", user_store_dir.display()),
+            Some("remove or relocate the non-directory path before using unprivileged user-store".to_string()),
+        );
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) == 0 {
+        ok_check("user-store", format!("{} present (mode {:04o})", user_store_dir.display(), mode), None)
+    } else {
+        ok_check(
+            "user-store",
+            format!("{} present with permissive mode {:04o} (recommend 0700)", user_store_dir.display(), mode),
+            Some(format!("tighten permissions with `chmod 0700 {}`", user_store_dir.display())),
+        )
+    }
+}
+
+fn check_nix_index_availability(index_path: Option<&Path>) -> PreflightCheck {
+    let Some(path) = index_path else {
+        return ok_check(
+            "nix-index",
+            "offline nix-index path unavailable (HOME/XDG_CACHE_HOME unset)".to_string(),
+            Some("set HOME or XDG_CACHE_HOME and run `mantle nix-index build`".to_string()),
+        );
+    };
+    if path.is_file() {
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        ok_check(
+            "nix-index",
+            format!("offline nix-index available at {} ({})", path.display(), format_bytes(size)),
+            None,
+        )
+    } else {
+        ok_check(
+            "nix-index",
+            format!("offline nix-index not found at {}", path.display()),
+            Some("run `mantle nix-index build` or `mantle nix-index sync` for offline binary resolution".to_string()),
+        )
     }
 }
 
@@ -1092,5 +1261,68 @@ mod tests {
 
         assert_eq!(check.status, PreflightStatus::Failed);
         assert!(check.summary.contains(BWRAP_PATH_ENV));
+    }
+
+    #[test]
+    fn advisory_doctor_probes_report_userns_overlayfs_user_store_and_nix_index_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let nix_store = dir.path().join("nix-store");
+        std::fs::create_dir(&nix_store).unwrap();
+        let userns_clone = dir.path().join("unprivileged_userns_clone");
+        let max_userns = dir.path().join("max_user_namespaces");
+        let filesystems = dir.path().join("filesystems");
+        std::fs::write(&userns_clone, "1\n").unwrap();
+        std::fs::write(&max_userns, "15000\n").unwrap();
+        std::fs::write(&filesystems, "nodev\ttmpfs\nnodev\toverlay\n").unwrap();
+
+        let ready = probe_userns_and_overlayfs(&nix_store, &userns_clone, &max_userns, &filesystems);
+        assert_eq!(ready.id, "userns-overlayfs");
+        assert_eq!(ready.status, PreflightStatus::Ok);
+        assert!(ready.summary.contains("/nix/store=present"));
+        assert!(ready.summary.contains("unprivileged-userns=ready"));
+        assert!(ready.summary.contains("overlayfs=available"));
+        assert!(ready.detail.is_none());
+
+        std::fs::write(&userns_clone, "0\n").unwrap();
+        std::fs::write(&filesystems, "nodev\ttmpfs\n").unwrap();
+        let restricted =
+            probe_userns_and_overlayfs(&dir.path().join("missing-nix-store"), &userns_clone, &max_userns, &filesystems);
+        assert_eq!(restricted.status, PreflightStatus::Ok);
+        assert!(restricted.summary.contains("/nix/store=absent"));
+        assert!(restricted.summary.contains("unprivileged-userns=restricted"));
+        assert!(restricted.summary.contains("overlayfs=unavailable"));
+        assert!(restricted.detail.is_some());
+
+        let missing_user_store = dir.path().join("user-store-missing");
+        let missing_us_check = check_user_store_hygiene(&missing_user_store);
+        assert_eq!(missing_us_check.id, "user-store");
+        assert_eq!(missing_us_check.status, PreflightStatus::Ok);
+        assert!(missing_us_check.summary.contains("0700"));
+
+        let user_store = dir.path().join("user-store");
+        std::fs::create_dir(&user_store).unwrap();
+        std::fs::set_permissions(&user_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loose_check = check_user_store_hygiene(&user_store);
+        assert_eq!(loose_check.status, PreflightStatus::Ok);
+        assert!(loose_check.summary.contains("0755"));
+        assert!(loose_check.detail.as_deref().unwrap_or("").contains("chmod 0700"));
+
+        std::fs::set_permissions(&user_store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tight_check = check_user_store_hygiene(&user_store);
+        assert_eq!(tight_check.status, PreflightStatus::Ok);
+        assert!(tight_check.summary.contains("0700"));
+        assert!(tight_check.detail.is_none());
+
+        let index_file = dir.path().join("x86_64-linux.json");
+        let absent_idx = check_nix_index_availability(Some(&index_file));
+        assert_eq!(absent_idx.id, "nix-index");
+        assert_eq!(absent_idx.status, PreflightStatus::Ok);
+        assert!(absent_idx.detail.as_deref().unwrap_or("").contains("mantle nix-index"));
+
+        std::fs::write(&index_file, "{\"schema\":\"mantle-nix-index-v1\"}\n").unwrap();
+        let present_idx = check_nix_index_availability(Some(&index_file));
+        assert_eq!(present_idx.status, PreflightStatus::Ok);
+        assert!(present_idx.summary.contains("available"));
+        assert!(present_idx.detail.is_none());
     }
 }

@@ -1040,6 +1040,12 @@ mod fetch_builtins {
             return Ok(args);
         }
         let request = parse_fetch_git_request(&co, args).await?;
+        if state.inputs.is_some() && request.rev.is_none() && request.nar_hash.is_none() {
+            return Err(ErrorKind::Abort(format!(
+                "fetchGit of '{}' requires 'rev' or 'narHash' in pure flake evaluation",
+                request.url
+            )));
+        }
         let tree = state
             .input_store
             .fetch_git_tree(&request)
@@ -1651,6 +1657,73 @@ in builtins.concatStringsSep "\n" [ a.drvPath a.outPath b.drvPath b.dev s.drvPat
         assert_eq!(attr_parsed["rev"], rev);
         assert_eq!(attr_parsed["narHash"], nar_hash);
         assert_eq!(attr_parsed["imported"], "hello-from-git");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn pure_flake_fetch_git_requires_rev_or_nar_hash() {
+        let scratch = fresh_scratch_dir("fetch-git-pure");
+        let repo = scratch.join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("default.nix"), "\"pinned\"\n").expect("write default.nix");
+        git_ok(&repo, &["add", "default.nix"]);
+        git_ok(&repo, &[
+            "-c",
+            "user.name=Mantle Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let rev = git_ok(&repo, &["rev-parse", "HEAD"]);
+        let repo_url = format!("file://{}", repo.display());
+
+        let eval_pure = |code: &str| {
+            let mut config = InputStoreConfig::new(scratch.join("inputs"), &scratch);
+            config.network = NetworkPolicy::Offline;
+            config.local_store_dir = None;
+            let lock = FlakeLock::parse(r#"{"nodes":{"root":{}},"root":"root","version":7}"#).expect("empty lock");
+            let store = Rc::new(VirtualStore::new(None, None));
+            let state = Rc::new(EvalState::new(
+                Rc::clone(&store),
+                "x86_64-linux",
+                Some(FlakeInputs::new(lock)),
+                InputStore::new(config).expect("input store"),
+                scratch.join("downloads"),
+            ));
+            let io: Rc<dyn EvalIO> = Rc::new(MantleEvalIO::new(store, EnvPolicy::Pure));
+            Evaluation::builder(io)
+                .enable_import()
+                .add_builtins(mantle_builtins(state))
+                .add_src_builtin("derivation", DERIVATION_NIX)
+                .nix_path(Some(CORE_PKGS_NIX_PATH.to_owned()))
+                .build()
+                .evaluate(code, None)
+        };
+
+        for unpinned in [
+            format!(r#"builtins.fetchGit "{repo_url}""#),
+            format!(r#"builtins.fetchGit {{ url = "{repo_url}"; ref = "main"; }}"#),
+        ] {
+            let res = eval_pure(&unpinned);
+            assert!(!res.errors.is_empty(), "expected unpinned fetchGit to fail: {unpinned}");
+        }
+
+        let pinned_by_rev =
+            eval_pure(&format!(r#"(builtins.fetchGit {{ url = "{repo_url}"; rev = "{rev}"; }}).narHash"#));
+        assert!(pinned_by_rev.errors.is_empty(), "rev-pinned fetchGit failed: {:?}", pinned_by_rev.errors);
+        let Some(Value::String(nar_hash_str)) = pinned_by_rev.value else {
+            panic!("expected narHash string");
+        };
+        let nar_hash = nar_hash_str.to_str().expect("utf8").to_owned();
+
+        let pinned_by_hash =
+            eval_pure(&format!(r#"(builtins.fetchGit {{ url = "{repo_url}"; narHash = "{nar_hash}"; }}).outPath"#));
+        assert!(pinned_by_hash.errors.is_empty(), "narHash-pinned fetchGit failed: {:?}", pinned_by_hash.errors);
 
         let _ = fs::remove_dir_all(&scratch);
     }

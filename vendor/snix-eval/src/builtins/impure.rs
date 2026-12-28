@@ -10,11 +10,37 @@ use crate::{
     vm::generators::{self, GenCo},
 };
 
-#[builtins]
-mod impure_builtins {
+// MANTLE PATCH: Windows portability
+#[cfg(unix)]
+fn bytes_to_os_string(bytes: &[u8]) -> std::ffi::OsString {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
+    OsStr::from_bytes(bytes).to_os_string()
+}
+
+// MANTLE PATCH: Windows portability
+#[cfg(not(unix))]
+fn bytes_to_os_string(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+// MANTLE PATCH: Windows portability
+#[cfg(unix)]
+fn os_string_to_nix_string(value: &std::ffi::OsStr) -> NixString {
+    use std::os::unix::ffi::OsStrExt;
+
+    NixString::from(value.as_bytes())
+}
+
+// MANTLE PATCH: Windows portability
+#[cfg(not(unix))]
+fn os_string_to_nix_string(value: &std::ffi::OsStr) -> NixString {
+    NixString::from(value.to_string_lossy().as_bytes())
+}
+
+#[builtins]
+mod impure_builtins {
     use super::*;
     use crate::{
         builtins::{coerce_value_to_path, hash::hash_nix_string},
@@ -23,10 +49,10 @@ mod impure_builtins {
 
     #[builtin("getEnv")]
     async fn builtin_get_env(co: GenCo, var: Value) -> Result<Value, ErrorKind> {
-        let key = OsStr::from_bytes(&var.to_str()?).to_os_string();
+        let key = bytes_to_os_string(&var.to_str()?);
 
         let env = generators::request_get_env(&co, key).await;
-        Ok(Value::String(NixString::from(env.as_bytes())))
+        Ok(Value::String(os_string_to_nix_string(&env)))
     }
 
     #[builtin("hashFile")]

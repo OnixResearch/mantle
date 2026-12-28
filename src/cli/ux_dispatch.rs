@@ -2131,6 +2131,109 @@ pub(super) fn run_ux_platform_command(
     Ok(())
 }
 
+pub(super) fn run_ux_blake3_command(ctx: &RunContext, action: &Blake3Action) -> Result<(), RunError> {
+    match action {
+        Blake3Action::Bench { size_mb, repeats, json } => {
+            let report = crate::blake3_fast::run_all_blake3_benchmarks(*size_mb, *repeats)?;
+            if ctx.json || *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|err| RunError::Internal(err.to_string()))?
+                );
+            } else {
+                println!(
+                    "blake3 bench: file_hash={} MiB/s ({:.2}x), merkle_sync={:.1}x, merkle_dir={:.1}x, sha256_evict={:.2}x, chunk_cas={:.2}x",
+                    report["file_hash"]["mmap_rayon_mibs"].as_f64().unwrap_or(0.0).round(),
+                    report["file_hash"]["speedup_rayon_vs_serial"].as_f64().unwrap_or(0.0),
+                    report["merkle_sync"]["wire_reduction_ratio"].as_f64().unwrap_or(0.0),
+                    report["merkle_dir"]["speedup_inc_vs_cold"].as_f64().unwrap_or(0.0),
+                    report["sha256_bridge"]["blake3_vs_sha256_speedup"].as_f64().unwrap_or(0.0),
+                    report["chunk_cas"]["dedup_ratio"].as_f64().unwrap_or(0.0),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn run_ux_sbom_command(ctx: &RunContext, sbom_args: &super::args::SbomCommandArgs) -> Result<(), RunError> {
+    use mantlepkgs_core::sbom::SbomDocumentInput;
+    use mantlepkgs_core::sbom::SbomFormat;
+    use mantlepkgs_core::sbom::parse_cargo_lock_components;
+    use mantlepkgs_core::sbom::render_sbom_json;
+
+    let lock_text = std::fs::read_to_string(&sbom_args.lock)
+        .map_err(|err| RunError::Build(format!("mantle sbom: reading {}: {err}", sbom_args.lock.display())))?;
+    let components = parse_cargo_lock_components(&lock_text)
+        .map_err(|err| RunError::Build(format!("mantle sbom: parsing {}: {err}", sbom_args.lock.display())))?;
+
+    let project_name = match &sbom_args.name {
+        Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+        _ => infer_sbom_project_name(&sbom_args.lock),
+    };
+    let format = match sbom_args.format {
+        super::args::SbomFormatArg::CycloneDx => SbomFormat::CycloneDx15,
+        super::args::SbomFormatArg::Spdx => SbomFormat::Spdx23,
+    };
+    let input = SbomDocumentInput {
+        project_name,
+        project_version: sbom_args.project_version.clone(),
+        generated_at_utc: sbom_args.timestamp.clone(),
+        components,
+    };
+    let rendered =
+        render_sbom_json(&input, format).map_err(|err| RunError::Build(format!("mantle sbom: rendering: {err}")))?;
+
+    if let Some(output_path) = &sbom_args.output {
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| RunError::Internal(format!("mantle sbom: creating {}: {err}", parent.display())))?;
+        }
+        std::fs::write(output_path, format!("{rendered}\n"))
+            .map_err(|err| RunError::Internal(format!("mantle sbom: writing {}: {err}", output_path.display())))?;
+        if ctx.json {
+            let summary = serde_json::json!({
+                "output": output_path,
+                "format": match format {
+                    SbomFormat::CycloneDx15 => "cyclonedx",
+                    SbomFormat::Spdx23 => "spdx",
+                },
+                "components": input.components.len(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .map_err(|err| RunError::Internal(format!("mantle sbom: serializing summary: {err}")))?
+            );
+        } else {
+            println!(
+                "wrote {} SBOM ({} component(s)) to {}",
+                match format {
+                    SbomFormat::CycloneDx15 => "CycloneDX 1.5",
+                    SbomFormat::Spdx23 => "SPDX 2.3",
+                },
+                input.components.len(),
+                output_path.display(),
+            );
+        }
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+fn infer_sbom_project_name(lock_path: &Path) -> String {
+    let resolved = std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
+    resolved
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| "mantle-workspace".to_string(), ToString::to_string)
+}
+
 pub(super) fn run_ux_plumbing_command() -> Result<(), RunError> {
     println!(
         "Mantle Plumbing & Advanced Commands (all remain directly callable as `mantle <cmd>`):\n\
@@ -2139,24 +2242,158 @@ pub(super) fn run_ux_plumbing_command() -> Result<(), RunError> {
          \x20 compat              Drop-in zero-Nix shims (`devenv`, `nix`, `nix-shell`, `nix-store`, `install`)\n\
          \x20 develop             Compatibility alias for `mantle shell`\n\
          \x20 direnv              Sub-5ms direnv export cache & zero-direnv shell hooks\n\
-         \x20 migrate-flake       Convert `flake.nix` / `devenv.nix` devShell into `crunch.ncl`\n\
+         \x20 migrate-flake       Convert `flake.nix` / `devenv.nix` devShell into `mantle.ncl`\n\
          \x20 nix-index           Offline binary-to-nixpkgs index (`locate`, `build`, `sync`, `hook`)\n\
          \x20 nixpkgs-index       Persistent nixpkgs package catalog sync\n\
          \n\
-         Rust & Evaluation:\n\
+         Rust, Hashing & Daemons:\n\
+         \x20 blake3              BLAKE3 (AVX-512 + Rayon + mmap + Bao + Merkle) benchmarks & utilities\n\
          \x20 eval                Evaluate a `.ncl` file and print derivation JSON\n\
          \x20 eval-daemon         Persistent incremental Nickel 1.18 eval daemon\n\
          \x20 export              Export Nickel data with deterministic receipt\n\
+         \x20 fast-daemon         Persistent local Unix-socket daemon for `mantle-fast` thin-client dispatch\n\
          \x20 rust-cache          Daemon-backed & fleet P2P Rust compiler cache\n\
          \x20 rust-plan           Capture Cargo unit graph as a normalized Rust plan\n\
          \x20 cargo-build-bundle  Export, verify, or replay an immutable Cargo build bundle\n\
          \n\
          Project Inputs, Provenance & Supply Chain:\n\
          \x20 check / show / refresh / list-stale / upgrade / filegen / import / refactor / dependents\n\
-         \x20 artifact / attest / receipt / release / source / catalog / mantlepkgs / wasm-component\n\
+         \x20 artifact / attest / receipt / release / sbom / source / catalog / mantlepkgs / wasm-component\n\
          \n\
          Bootstrap & Self-Hosting:\n\
          \x20 bootstrap / bootstrap-pin / self-build / stage0-inventory / nix-free-demo / foreign-import / transcript"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+    use clap::Parser as _;
+
+    use super::*;
+
+    fn run_on_cli_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(crate::command_input::test_support::CLI_PARSE_TEST_STACK_BYTES)
+            .spawn(f)
+            .expect("spawn CLI test thread")
+            .join()
+            .expect("join CLI test thread")
+    }
+
+    #[test]
+    fn cli_help_discoverability_exposes_porcelain_and_hides_low_level_plumbing() {
+        run_on_cli_stack(|| {
+            let cmd = Args::command();
+            let expected_visible = [
+                "migrate-flake",
+                "check",
+                "show",
+                "refresh",
+                "attest",
+                "develop",
+                "direnv",
+                "mantlepkgs",
+                "sbom",
+            ];
+            for name in expected_visible {
+                let sub = cmd.find_subcommand(name).unwrap_or_else(|| panic!("expected subcommand `{name}` to exist"));
+                assert!(!sub.is_hide_set(), "expected `{name}` to be visible in top-level `--help`");
+            }
+
+            for plumbing in ["blake3", "fast-daemon"] {
+                let sub = cmd
+                    .find_subcommand(plumbing)
+                    .unwrap_or_else(|| panic!("expected plumbing subcommand `{plumbing}` to exist"));
+                assert!(sub.is_hide_set(), "expected `{plumbing}` to be hidden from top-level `--help`");
+            }
+
+            // Hidden plumbing commands must remain directly callable.
+            assert!(Args::try_parse_from(["mantle", "fast-daemon"]).is_ok());
+            assert!(Args::try_parse_from(["mantle", "blake3", "bench"]).is_ok());
+        });
+    }
+
+    #[test]
+    fn sbom_command_parses_and_renders_cyclonedx_and_spdx() {
+        run_on_cli_stack(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let lock_path = dir.path().join("Cargo.lock");
+            std::fs::write(
+                &lock_path,
+                r#"version = 3
+
+[[package]]
+name = "demo-app"
+version = "0.2.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f0e2c6ed6606019b4e29e69dbaba95b11854410e5347d525002456dbbb786b6"
+"#,
+            )
+            .expect("write Cargo.lock");
+
+            let cdx_out = dir.path().join("sbom.cdx.json");
+            let parsed_cdx = Args::try_parse_from([
+                "mantle",
+                "sbom",
+                "--format",
+                "cyclonedx",
+                "--lock",
+                lock_path.to_str().expect("utf8"),
+                "--output",
+                cdx_out.to_str().expect("utf8"),
+            ])
+            .expect("parse cyclonedx sbom args");
+
+            let ctx = RunContext {
+                store: dir.path().to_path_buf(),
+                resolved_state_dir: dir.path().to_path_buf(),
+                resolved_log_dir: dir.path().to_path_buf(),
+                base_state_dirs: Vec::new(),
+                store_prefix: "/mantle/store".to_string(),
+                store_backend: crunch_store::StoreBackend::Snix,
+                remote_binding_config: None,
+                verbose: false,
+                json: false,
+                remote_endpoint_admission: None,
+            };
+
+            let Command::Sbom(ref cdx_args) = parsed_cdx.command else {
+                panic!("expected Command::Sbom");
+            };
+            run_ux_sbom_command(&ctx, cdx_args).expect("render CycloneDX SBOM");
+            let cdx_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&cdx_out).expect("read cdx")).expect("parse cdx json");
+            assert_eq!(cdx_json["bomFormat"], "CycloneDX");
+            assert_eq!(cdx_json["specVersion"], "1.5");
+
+            let spdx_out = dir.path().join("sbom.spdx.json");
+            let parsed_spdx = Args::try_parse_from([
+                "mantle",
+                "sbom",
+                "--format",
+                "spdx",
+                "--lock",
+                lock_path.to_str().expect("utf8"),
+                "--output",
+                spdx_out.to_str().expect("utf8"),
+            ])
+            .expect("parse spdx sbom args");
+            let Command::Sbom(ref spdx_args) = parsed_spdx.command else {
+                panic!("expected Command::Sbom");
+            };
+            run_ux_sbom_command(&ctx, spdx_args).expect("render SPDX SBOM");
+            let spdx_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&spdx_out).expect("read spdx")).expect("parse spdx json");
+            assert_eq!(spdx_json["spdxVersion"], "SPDX-2.3");
+        });
+    }
 }

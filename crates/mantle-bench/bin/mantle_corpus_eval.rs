@@ -676,6 +676,15 @@ fn home_dir() -> PathBuf {
     PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
 }
 
+fn user_store_dir() -> PathBuf {
+    if let Ok(override_dir) = env::var("MANTLE_USER_STORE")
+        && !override_dir.trim().is_empty()
+    {
+        return PathBuf::from(override_dir.trim());
+    }
+    home_dir().join(".local/share/mantle/user-store")
+}
+
 fn mantle_store_roots() -> [PathBuf; 2] {
     [
         PathBuf::from("/mantle/store"),
@@ -1115,31 +1124,57 @@ fn stratified_sample<'a>(candidates: &[&'a Value], n: usize, seed: u64) -> Vec<&
     picked
 }
 
+fn collect_store_refs_from_piece(
+    piece: &str,
+    user_store: &Path,
+    user_store_prefix: &str,
+    store_dirs: &mut BTreeSet<String>,
+    bin_dirs: &mut BTreeSet<String>,
+) {
+    let trimmed = piece.trim_end_matches('/');
+    for prefix in ["/nix/store/", "/mantle/store/"] {
+        let Some(rest) = piece.strip_prefix(prefix) else {
+            continue;
+        };
+        let entry = rest.split('/').next().unwrap_or("");
+        if entry.len() <= 33 {
+            return;
+        }
+        let store_dir = format!("{prefix}{entry}");
+        let user_entry = user_store.join(entry);
+        if Path::new(&store_dir).exists() || user_entry.exists() {
+            store_dirs.insert(store_dir);
+        }
+        if trimmed.ends_with("/bin") && (Path::new(trimmed).is_dir() || user_entry.join("bin").is_dir()) {
+            bin_dirs.insert(trimmed.to_string());
+        }
+        return;
+    }
+    let Some(rest) = piece.strip_prefix(user_store_prefix) else {
+        return;
+    };
+    let entry = rest.split('/').next().unwrap_or("");
+    if entry.len() <= 33 {
+        return;
+    }
+    let user_entry = user_store.join(entry);
+    if user_entry.exists() {
+        store_dirs.insert(format!("/nix/store/{entry}"));
+    }
+    if trimmed.ends_with("/bin") && user_entry.join("bin").is_dir() {
+        bin_dirs.insert(format!("/nix/store/{entry}/bin"));
+    }
+}
+
 /// Collect existing store paths (and `<store>/bin` PATH entries) referenced anywhere in a JSON doc,
 /// checking both `/nix/store` / `/mantle/store` and Mantle's unprivileged user store.
 fn collect_store_refs(v: &Value, store_dirs: &mut BTreeSet<String>, bin_dirs: &mut BTreeSet<String>) {
-    let user_store = home_dir().join(".local/share/mantle/user-store");
+    let user_store = user_store_dir();
+    let user_store_prefix = format!("{}/", user_store.to_string_lossy().trim_end_matches('/'));
     match v {
         Value::String(s) => {
             for piece in s.split([':', ' ', '"', '\n', ',']) {
-                for prefix in ["/nix/store/", "/mantle/store/"] {
-                    if let Some(rest) = piece.strip_prefix(prefix) {
-                        let entry = rest.split('/').next().unwrap_or("");
-                        if entry.len() > 33 {
-                            let store_dir = format!("{prefix}{entry}");
-                            let user_entry = user_store.join(entry);
-                            if Path::new(&store_dir).exists() || user_entry.exists() {
-                                store_dirs.insert(store_dir.clone());
-                            }
-                            let trimmed = piece.trim_end_matches('/');
-                            if trimmed.ends_with("/bin")
-                                && (Path::new(trimmed).is_dir() || user_entry.join("bin").is_dir())
-                            {
-                                bin_dirs.insert(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
+                collect_store_refs_from_piece(piece, &user_store, &user_store_prefix, store_dirs, bin_dirs);
             }
         }
         Value::Array(a) => a.iter().for_each(|x| collect_store_refs(x, store_dirs, bin_dirs)),
@@ -1343,15 +1378,48 @@ fn devshell_duel(mantle: &Mantle, nixpkgs_url: &str) -> Result<DevShellDuel, Str
 }
 
 /// Collect executable file names present inside `/nix/store/.../bin` or `/mantle/store/.../bin`
-/// directories listed on a `PATH` string.
+/// directories listed on a `PATH` string, falling back to Mantle's unprivileged user store
+/// (`~/.local/share/mantle/user-store/<entry>/bin`) when the host store lacks the entry.
 fn collect_store_path_bins(path_var: &str) -> BTreeSet<String> {
+    let user_store = user_store_dir();
+    collect_store_path_bins_with_user_store(path_var, &user_store)
+}
+
+fn collect_store_path_bins_with_user_store(path_var: &str, user_store: &Path) -> BTreeSet<String> {
     let mut bins = BTreeSet::new();
     for dir in env::split_paths(path_var) {
         let s = dir.to_string_lossy();
-        if !(s.starts_with("/nix/store/") || s.starts_with("/mantle/store/") || s.contains("/user-store/")) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let effective_dir =
+            if let Some(rest) = s.strip_prefix("/nix/store/").or_else(|| s.strip_prefix("/mantle/store/")) {
+                if dir.is_dir() {
+                    dir
+                } else {
+                    let trimmed = rest.trim_end_matches('/');
+                    let mut parts = trimmed.splitn(2, '/');
+                    let entry = parts.next().unwrap_or("");
+                    let tail = parts.next().unwrap_or("");
+                    let safe_entry = entry.len() > 33 && !entry.starts_with('.') && !entry.contains("..");
+                    let safe_tail = !tail.split('/').any(|seg| seg == ".." || seg == ".");
+                    if !safe_entry || !safe_tail {
+                        continue;
+                    }
+                    let fallback = if tail.is_empty() {
+                        user_store.join(entry).join("bin")
+                    } else {
+                        user_store.join(entry).join(tail)
+                    };
+                    if fallback.is_dir() {
+                        fallback
+                    } else {
+                        continue;
+                    }
+                }
+            } else if s.contains("/user-store/") || dir.starts_with(user_store) {
+                dir
+            } else {
+                continue;
+            };
+        let Ok(entries) = fs::read_dir(&effective_dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -3454,5 +3522,28 @@ mod tests {
         assert!(is_nix_only_store_bin(Path::new("/nix/store/abcdabcdabcdabcdabcdabcdabcdabcd-nix-2.36.0/bin")));
         assert!(!is_nix_only_store_bin(Path::new("/run/current-system/sw/bin")));
         assert!(!is_nix_only_store_bin(Path::new("/nix/store/abcdabcdabcdabcdabcdabcdabcdabcd-nixpkgs-fmt-1.0/bin")));
+    }
+
+    #[test]
+    fn collect_store_path_bins_falls_back_to_user_store_and_accepts_direct_paths() {
+        let scratch = ScratchDir::new("bins-fallback").unwrap();
+        let user_store = scratch.path().join("user-store");
+        let fallback_entry = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-synthetic-go-1.24";
+        let direct_entry = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy-synthetic-gpg-2.4";
+        fs::create_dir_all(user_store.join(fallback_entry).join("bin")).unwrap();
+        fs::create_dir_all(user_store.join(direct_entry).join("bin")).unwrap();
+        fs::write(user_store.join(fallback_entry).join("bin/go"), b"").unwrap();
+        fs::write(user_store.join(fallback_entry).join("bin/gofmt"), b"").unwrap();
+        fs::write(user_store.join(direct_entry).join("bin/gpg"), b"").unwrap();
+
+        let path_var = format!(
+            "/nix/store/{fallback_entry}/bin:{}/bin:/nix/store/../../../etc/bin:/usr/bin",
+            user_store.join(direct_entry).display()
+        );
+        let bins = collect_store_path_bins_with_user_store(&path_var, &user_store);
+        assert!(bins.contains("go"), "{bins:?}");
+        assert!(bins.contains("gofmt"), "{bins:?}");
+        assert!(bins.contains("gpg"), "{bins:?}");
+        assert_eq!(bins.len(), 3, "{bins:?}");
     }
 }

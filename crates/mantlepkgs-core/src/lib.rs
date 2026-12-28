@@ -20,6 +20,7 @@ mod manifest;
 mod minify;
 mod nix_onramp;
 mod render;
+pub mod sbom;
 mod updates;
 mod versions;
 

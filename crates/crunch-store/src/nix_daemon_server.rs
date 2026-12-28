@@ -2119,8 +2119,13 @@ mod tests {
         );
         let cache = crate::nix_cache_server::spawn_nix_cache_server(Arc::new(src), cache_config).await.unwrap();
 
+        let verifying_key = nix_compat::narinfo::VerifyingKey::new(
+            "test-cache-1".to_string(),
+            ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key(),
+        );
         let config = NixDaemonServerConfig {
             substituters: vec![cache.base_url()],
+            trusted_public_keys: vec![verifying_key.to_string()],
             ..daemon_config(tmp.path())
         };
         let handle = start_nix_daemon_server(dst, config, None).await.unwrap();

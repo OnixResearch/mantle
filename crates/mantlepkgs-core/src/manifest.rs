@@ -15,6 +15,17 @@ use crate::Diagnostic;
 
 pub const MANIFEST_SCHEMA: &str = "mantlepkgs-manifest-v1";
 pub const SUPPORTED_SYSTEM_X86_64_LINUX: &str = "x86_64-linux";
+pub const SUPPORTED_SYSTEM_AARCH64_LINUX: &str = "aarch64-linux";
+pub const SUPPORTED_SYSTEM_AARCH64_DARWIN: &str = "aarch64-darwin";
+pub const SUPPORTED_SYSTEMS: [&str; 3] = [
+    SUPPORTED_SYSTEM_X86_64_LINUX,
+    SUPPORTED_SYSTEM_AARCH64_LINUX,
+    SUPPORTED_SYSTEM_AARCH64_DARWIN,
+];
+
+pub fn is_supported_system(system: &str) -> bool {
+    SUPPORTED_SYSTEMS.contains(&system)
+}
 pub const RECOMPUTE_CONVERSION_MODE: &str = "recompute-blake3-v1";
 pub const SOURCE_BUNDLE_POLICY_MODE: &str = "source-bundle-required-v1";
 pub const NARIO_V2_TRANSPORT: &str = "nario-v2";
@@ -202,7 +213,7 @@ fn validate_systems(manifest: &MantlepkgsManifest, diagnostics: &mut Vec<Diagnos
     for (index, system) in manifest.systems.iter().enumerate() {
         let path = format!("systems[{index}]");
         require_text(system, FieldPath(&path), diagnostics);
-        if system != SUPPORTED_SYSTEM_X86_64_LINUX {
+        if !is_supported_system(system) {
             diagnostics.push(Diagnostic::new(
                 "unsupported-system",
                 &path,
@@ -610,5 +621,57 @@ mod tests {
         assert!(codes.contains("ambiguous-alias"));
         assert!(codes.contains("unsafe-relative-path"));
         assert!(codes.contains("invalid-named-limit"));
+    }
+
+    #[test]
+    fn multi_arch_manifest_accepts_linux_and_darwin_allowlist() {
+        let mut multi = manifest();
+        multi.systems = alloc::vec![
+            SUPPORTED_SYSTEM_X86_64_LINUX.into(),
+            SUPPORTED_SYSTEM_AARCH64_DARWIN.into(),
+            SUPPORTED_SYSTEM_AARCH64_LINUX.into(),
+        ];
+        multi.selectors.push(PackageSelector {
+            name: "hello".into(),
+            attribute: "hello".into(),
+            system: SUPPORTED_SYSTEM_AARCH64_LINUX.into(),
+            aliases: alloc::vec!["hi".into()],
+        });
+        multi.selectors.push(PackageSelector {
+            name: "hello".into(),
+            attribute: "hello".into(),
+            system: SUPPORTED_SYSTEM_AARCH64_DARWIN.into(),
+            aliases: alloc::vec!["hi".into()],
+        });
+
+        let normalized = normalize_manifest(&multi).expect("multi-arch manifest normalizes");
+        assert_eq!(normalized.systems, alloc::vec![
+            SUPPORTED_SYSTEM_AARCH64_DARWIN,
+            SUPPORTED_SYSTEM_AARCH64_LINUX,
+            SUPPORTED_SYSTEM_X86_64_LINUX,
+        ]);
+        assert_eq!(normalized.selectors.len(), 3);
+    }
+
+    #[test]
+    fn unsupported_and_malformed_systems_are_rejected_fail_closed() {
+        for bad_system in [
+            "riscv64-linux",
+            "x86_64-darwin",
+            "aarch64-linux-gnu",
+            "X86_64-LINUX",
+            "",
+        ] {
+            let mut invalid = manifest();
+            invalid.systems = alloc::vec![bad_system.into()];
+            invalid.selectors[0].system = bad_system.into();
+
+            let failure = normalize_manifest(&invalid).expect_err("unknown or malformed system must fail closed");
+            let codes = failure.diagnostics.iter().map(|item| item.code.as_str()).collect::<BTreeSet<_>>();
+            assert!(
+                codes.contains("unsupported-system"),
+                "expected unsupported-system diagnostic for {bad_system:?}, got {codes:?}"
+            );
+        }
     }
 }

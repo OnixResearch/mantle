@@ -933,14 +933,104 @@ fn inspect_flake_lock_inputs(repo_dir: &Path) -> Vec<String> {
     names.into_iter().take(mantlepkgs_core::MAX_FLAKE_INPUTS).collect()
 }
 
+fn strip_nix_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut span_start = 0;
+    while i < len {
+        match bytes[i] {
+            b'#' => {
+                out.push_str(&src[span_start..i]);
+                out.push(' ');
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                span_start = i;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                out.push_str(&src[span_start..i]);
+                out.push(' ');
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 < len {
+                    i += 2;
+                } else {
+                    i = len;
+                }
+                span_start = i;
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                i += 2;
+                while i < len {
+                    if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1] == b'\'' {
+                        if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$' | b'\\') {
+                            i += 3;
+                            continue;
+                        }
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if span_start < len {
+        out.push_str(&src[span_start..len]);
+    }
+    out
+}
+
+fn is_nix_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contains_nix_output_attr(code: &str, attr: &str) -> bool {
+    if attr.is_empty() {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    for (start, _) in code.match_indices(attr) {
+        let end = start + attr.len();
+        let before_ok = start == 0 || !is_nix_ident_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_nix_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn inspect_flake_nix_output_kinds(repo_dir: &Path) -> Vec<String> {
     let flake_path = repo_dir.join("flake.nix");
     let Ok(text) = read_bounded_utf8(&flake_path, "onboard-flake-nix") else {
         return Vec::new();
     };
+    let stripped = strip_nix_comments(&text);
     let mut kinds = Vec::new();
     for kind in KNOWN_FLAKE_OUTPUT_KINDS {
-        if text.contains(kind) {
+        if contains_nix_output_attr(&stripped, kind) {
             kinds.push(String::from(*kind));
         }
     }
@@ -1144,5 +1234,46 @@ mod tests {
             parsed_stream["inputDrvs"]["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep.drv"],
             serde_json::json!(["out", "dev"])
         );
+    }
+
+    #[test]
+    fn flake_output_detection_ignores_line_and_block_comments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flake = r#"
+{
+  description = "demo # not a comment /* also not */";
+  # nixosConfigurations.commentedHost = {};
+  /*
+    nixosConfigurations.blockCommented = {};
+    darwinConfigurations.blockCommented = {};
+  */
+  outputs = { self, nixpkgs }: {
+    # apps.default = {};
+    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell {};
+    packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.hello; # homeConfigurations
+    /* checks.x86_64-linux.lint = null; */
+    my_overlays = {};
+  };
+}
+"#;
+        fs::write(dir.path().join("flake.nix"), flake).expect("write flake.nix");
+        let kinds = inspect_flake_nix_output_kinds(dir.path());
+        assert!(kinds.contains(&String::from("devShells")), "got {kinds:?}");
+        assert!(kinds.contains(&String::from("packages")), "got {kinds:?}");
+        assert!(
+            !kinds.contains(&String::from("nixosConfigurations")),
+            "commented nixosConfigurations leaked: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&String::from("darwinConfigurations")),
+            "block-commented darwinConfigurations leaked: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&String::from("homeConfigurations")),
+            "inline-commented homeConfigurations leaked: {kinds:?}"
+        );
+        assert!(!kinds.contains(&String::from("apps")), "commented apps leaked: {kinds:?}");
+        assert!(!kinds.contains(&String::from("checks")), "block-commented checks leaked: {kinds:?}");
+        assert!(!kinds.contains(&String::from("overlays")), "partial identifier my_overlays leaked: {kinds:?}");
     }
 }
