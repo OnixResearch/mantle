@@ -1,36 +1,26 @@
 {
   "by_arm": {
     "arm_nixpkgs": 2,
-    "arm_top100": 15
+    "arm_top100": 10
   },
   "by_class": [
     {
-      "count": 5,
+      "count": 1,
+      "taxonomy_class": "BuildTimeout"
+    },
+    {
+      "count": 4,
       "taxonomy_class": "MissingNativeTool"
     },
     {
-      "count": 11,
+      "count": 7,
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "count": 1,
-      "taxonomy_class": "UnmappedFlakePartsModule"
     }
   ],
-  "commit_sha": "7ce824c8d5b50308014427baaa667e45ce37b632",
-  "corpus_blake3": "2c5e45fbeb0b7774ba77f95223cbc039fb1862f9338486a3d7f594de8afa40f2",
-  "count": 17,
+  "commit_sha": "29c59485dbeae6dcbc6052a389bac54aae75da72",
+  "corpus_blake3": "cdadaffacf14dbe6079e45726b01114803f98c18ba65cff5e42c5366b6e1cca7",
+  "count": 12,
   "gaps": [
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "2653c61e7f4e8075956c8f01af3bb7ccb76d61e7",
-      "error": "{\"error\":\"static flake migration resolved 5/11 tools (<50% threshold; kind=devenv, unresolved: cargo-edit,cargo-machete,cargo-outdated,lychee,sqlx-cli,tig); populate the offline nix-index (`mantle nix-index sync`) or realise the tools local",
-      "flake_pattern": "devenv",
-      "repo": "cachix/devenv",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "MissingNativeTool"
-    },
     {
       "arm": "arm_top100",
       "category": "framework",
@@ -40,16 +30,6 @@
       "repo": "numtide/flake-utils",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/hercules-ci__flake-parts' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "flake-parts",
-      "repo": "hercules-ci/flake-parts",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "UnmappedFlakePartsModule"
     },
     {
       "arm": "arm_top100",
@@ -75,20 +55,10 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__disko' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "error": "migrate-flake exited 0 but resolved 0 store paths / PATH entries",
       "flake_pattern": "nixos-module",
       "repo": "nix-community/disko",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "app",
-      "commit_sha": "277bf810a6c08c4e8460c2afd7d2d00ce92bfb6d",
-      "error": "{\"error\":\"static flake migration resolved 31/68 tools (<50% threshold; kind=devshell, unresolved: alejandra,bashInteractive,blueprint-compiler,expat,flatpak-builder,freetype,glycin-loaders,gobject-introspection,gtk4-layer-shell,harfbuzz,kai",
-      "flake_pattern": "mkShell",
-      "repo": "ghostty-org/ghostty",
-      "stage": "mantle_migrate_flake",
+      "stage": "mantle_migrate_hollow",
       "taxonomy_class": "MissingNativeTool"
     },
     {
@@ -98,16 +68,6 @@
       "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/nix-community__dream2nix' for migration\",\"code\":2,\"kind\":\"eval\"}",
       "flake_pattern": "flake-parts",
       "repo": "nix-community/dream2nix",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "framework",
-      "commit_sha": "88bc42d9c5909c2ef279c8231f6f128805dae3a8",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/oxalica__rust-overlay' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "custom-overlay",
-      "repo": "oxalica/rust-overlay",
       "stage": "mantle_migrate_flake",
       "taxonomy_class": "ParityMismatch"
     },
@@ -125,21 +85,11 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "2439516f8a0021296b2ffc10d5cd67f984263ae8",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/astro__microvm.nix' for migration\",\"code\":2,\"kind\":\"eval\"}",
+      "error": "timeout after 60001 ms",
       "flake_pattern": "nixos-module",
       "repo": "astro/microvm.nix",
       "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
-    },
-    {
-      "arm": "arm_top100",
-      "category": "infra_os",
-      "commit_sha": "60b6a60f2503f93d131b74c2f7f8600dc6ffbb28",
-      "error": "{\"error\":\"could not resolve a flake.nix, devenv.nix, or devShell lock in '/home/brittonr/.cache/mantle-corpus-repos/ryantm__agenix' for migration\",\"code\":2,\"kind\":\"eval\"}",
-      "flake_pattern": "nixos-module",
-      "repo": "ryantm/agenix",
-      "stage": "mantle_migrate_flake",
-      "taxonomy_class": "ParityMismatch"
+      "taxonomy_class": "BuildTimeout"
     },
     {
       "arm": "arm_top100",
@@ -155,7 +105,7 @@
       "arm": "arm_top100",
       "category": "infra_os",
       "commit_sha": "0780d2a09dc4b658c0a18194533eea1458a18e9a",
-      "error": "{\"error\":\"static flake migration resolved 2/8 tools (<50% threshold; kind=devshell, unresolved: cargo-bloat,cargo-edit,cargo-machete,cargo-release,lon,sbsigntool); populate the offline nix-index (`mantle nix-index sync`) or realise the tool",
+      "error": "{\"error\":\"static flake migration resolved 3/8 tools (<50% threshold; kind=devshell, unresolved: cargo-bloat,cargo-machete,cargo-release,lon,sbsigntool); populate the offline nix-index (`mantle nix-index sync`) or realise the tools locally\",",
       "flake_pattern": "flake-parts",
       "repo": "nix-community/lanzaboote",
       "stage": "mantle_migrate_flake",
