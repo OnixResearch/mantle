@@ -16,11 +16,11 @@
     "tcb_ratchet_passed": true,
     "tcb_ratchet_gates_passed": 39,
     "tcb_ratchet_gates_expected": 39,
-    "tcb_ratchet_elapsed_ms": 53498.659,
+    "tcb_ratchet_elapsed_ms": 24196.208,
     "nix_elimination_passed": true,
     "nix_elimination_checks_passed": 5,
     "nix_elimination_checks_total": 5,
-    "nix_elimination_elapsed_ms": 4881.483,
+    "nix_elimination_elapsed_ms": 3448.796,
     "repo_nix_file_count": 9,
     "benchmarks_nix_invocations": 0,
     "total_nix_invocations": 0,
@@ -29,6 +29,6 @@
     "forbid_unsafe_total_files": 215,
     "compile_fail_witness_doctests": 194,
     "compile_fail_witness_files": 45,
-    "total_elapsed_ms": 62319.324
+    "total_elapsed_ms": 30447.107
   }
 }

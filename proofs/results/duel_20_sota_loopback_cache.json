@@ -10,7 +10,7 @@
   "unit": "bytes",
   "higher_is_better": false,
   "improvement_factor": 579.163,
-  "summary": "Synthetic incompressible 64 MiB PRNG ELF64 + 16 KiB mid-file shift patch over live loopback sockets: Nix HTTP/1.1 NAR transfers 67125611 B in 31.157 ms (2166.52 MB/s; real nix-store --dump+zstd -3: 67126937 B) vs Mantle L5 FastCDC over live Iroh QUIC 115901 B in 2.006 ms net (incl. 1.047 ms QUIC handshake; FastCDC pre-indexing runs prior to the wire timer) / 16.233 ms e2e (579.163x wire reduction vs HTTP NAR on synthetic shift payload, 579.175x vs NAR+zstd, 1.919x e2e loopback wall speedup, 1-bit wire tamper + unauthorized peer rejected fail-closed).",
+  "summary": "Synthetic incompressible 64 MiB PRNG ELF64 + 16 KiB mid-file shift patch over live loopback sockets: Nix HTTP/1.1 NAR transfers 67125611 B in 20.115 ms (3427.369 MB/s; real nix-store --dump+zstd -3: 67126937 B) vs Mantle L5 FastCDC over live Iroh QUIC 115901 B in 1.452 ms net (incl. 0.803 ms QUIC handshake; FastCDC pre-indexing runs prior to the wire timer) / 17.746 ms e2e (579.163x wire reduction vs HTTP NAR on synthetic shift payload, 579.175x vs NAR+zstd, 1.133x e2e loopback wall speedup, 1-bit wire tamper + unauthorized peer rejected fail-closed).",
   "reproduce_cmd": "nu proofs/duel_20_sota_loopback_cache.nu --release",
   "details": {
     "profile": "release",
@@ -23,15 +23,15 @@
     "fastcdc_avg_bytes": 65536,
     "fastcdc_max_bytes": 262144,
     "fixed_block_64k_wire_bytes": 33570833,
-    "nix_http_wall_ms": 31.157,
-    "nix_http_transfer_only_ms": 29.548,
-    "nix_http_throughput_mb_s": 2166.52,
+    "nix_http_wall_ms": 20.115,
+    "nix_http_transfer_only_ms": 18.678,
+    "nix_http_throughput_mb_s": 3427.369,
     "nix_nar_bytes": 67125384,
     "nix_nar_zstd_bytes": 67126937,
-    "mantle_quic_handshake_ms": 1.047,
-    "mantle_quic_network_ms": 2.006,
-    "mantle_quic_e2e_wall_ms": 16.233,
-    "mantle_quic_effective_throughput_mb_s": 3943.447,
+    "mantle_quic_handshake_ms": 0.803,
+    "mantle_quic_network_ms": 1.452,
+    "mantle_quic_e2e_wall_ms": 17.746,
+    "mantle_quic_effective_throughput_mb_s": 3607.307,
     "mantle_quic_control_bytes": 69,
     "mantle_quic_recipe_bytes": 32337,
     "mantle_quic_chunk_header_bytes": 36,
@@ -42,8 +42,8 @@
     "basis_reused_bytes": 67041806,
     "wire_reduction_vs_http_nar_x": 579.163,
     "wire_reduction_vs_nar_zstd_x": 579.175,
-    "wall_speedup_network_x": 14.73,
-    "wall_speedup_e2e_x": 1.919,
+    "wall_speedup_network_x": 12.864,
+    "wall_speedup_e2e_x": 1.133,
     "bit_for_bit_equal": true,
     "verified_target_blake3_hex": "9dff570a35a38c224e55d6b9d2d2e700529c7b0785de31df4938ebded3f173c0",
     "tamper_rejection_verified": true,
@@ -58,8 +58,8 @@
         "zstd_cli_verified": true,
         "nar_bytes": 67125384,
         "nar_zstd_bytes": 67126937,
-        "nix_store_dump_ms": 136.802,
-        "zstd_compress_ms": 28.504
+        "nix_store_dump_ms": 84.798,
+        "zstd_compress_ms": 26.324
       }
     }
   }
