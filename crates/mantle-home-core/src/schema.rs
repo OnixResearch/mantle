@@ -717,12 +717,12 @@ fn validate_vault_unit(field: &str, unit: &str) -> Result<(), HomeError> {
     }
     check_byte_bound(unit.len(), MAX_IDENTIFIER_BYTES, field)?;
     let is_first_ok = unit.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
-    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'));
+    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
     if !is_first_ok || !is_rest_ok || unit.contains("..") {
         return Err(HomeError::InvalidIdentifier {
             field: field.to_string(),
             value: unit.to_string(),
-            reason: String::from("must match ^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$ without '..'"),
+            reason: String::from("must match ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$ without '..'"),
         });
     }
     Ok(())

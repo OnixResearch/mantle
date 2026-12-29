@@ -2,6 +2,7 @@
 //! (`ALPN /onix/secrets/1`) credential resolution, and ephemeral `mantle wrap run` executor.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
@@ -209,7 +210,33 @@ fn build_exec_command(
     resolved_creds: &BTreeMap<String, Zeroizing<String>>,
     user_args: &[OsString],
 ) -> Command {
-    let final_utf8 = compute_exec_env(sealed, &ambient.utf8);
+    let mut final_utf8 = compute_exec_env(sealed, &ambient.utf8);
+    let mutates_path = !sealed.path_prepend.is_empty() || !sealed.path_append.is_empty();
+
+    let mut preserved_non_utf8 = Vec::new();
+    let mut preserved_non_utf8_keys = BTreeSet::<&str>::new();
+    for (raw_key, raw_val) in &ambient.raw_non_utf8 {
+        let key_utf8 = raw_key.to_str();
+        let kept_by_policy =
+            !sealed.clean_env || key_utf8.is_some_and(|key| sealed.env_keep.iter().any(|keep| keep == key));
+        let is_unset = key_utf8.is_some_and(|key| sealed.env_unset.iter().any(|u| u == key));
+        let is_explicit_override = key_utf8.is_some_and(|key| {
+            sealed.env.contains_key(key) || resolved_creds.contains_key(key) || (mutates_path && key == "PATH")
+        });
+        if kept_by_policy && !is_unset && !is_explicit_override {
+            preserved_non_utf8.push((raw_key, raw_val));
+            if let Some(key) = key_utf8 {
+                preserved_non_utf8_keys.insert(key);
+            }
+        }
+    }
+
+    // LOW-B: env_default must NEVER overwrite an inherited env var whose value is non-UTF-8.
+    for key in preserved_non_utf8_keys {
+        if sealed.env_default.contains_key(key) {
+            final_utf8.remove(key);
+        }
+    }
 
     let mut cmd = Command::new(&sealed.executable);
     #[cfg(unix)]
@@ -225,19 +252,8 @@ fn build_exec_command(
     cmd.args(&sealed.append_args);
     cmd.env_clear();
 
-    if !sealed.clean_env {
-        let mutates_path = !sealed.path_prepend.is_empty() || !sealed.path_append.is_empty();
-        for (raw_key, raw_val) in &ambient.raw_non_utf8 {
-            let is_overridden = raw_key.to_str().is_some_and(|key| {
-                sealed.env_unset.iter().any(|u| u == key)
-                    || final_utf8.contains_key(key)
-                    || resolved_creds.contains_key(key)
-                    || (mutates_path && key == "PATH")
-            });
-            if !is_overridden {
-                cmd.env(raw_key, raw_val);
-            }
-        }
+    for (raw_key, raw_val) in preserved_non_utf8 {
+        cmd.env(raw_key, raw_val);
     }
     cmd.envs(&final_utf8);
     for (env_var, secret_value) in resolved_creds {

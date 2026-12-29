@@ -103,14 +103,24 @@ impl MockHomeIrohVault {
                                     let resp = if allowed_client_id.is_some_and(|allowed| allowed != peer_id) {
                                         serde_json::json!({
                                             "status": 403,
-                                            "code": "unknown_iroh_endpoint_id",
-                                            "error": "unauthorized peer"
+                                            "error": {
+                                                "code": "secret_unauthorized",
+                                                "message": "unauthorized peer"
+                                            }
                                         })
                                     } else {
                                         match serde_json::from_slice::<MockVaultFetchRequest>(&req_bytes) {
                                             Ok(req) => {
-                                                let _ = (&req.machine, &req.capability_token, &req.measured_uki_blake3);
-                                                if let Some((_, _, plaintext)) = secrets_ref
+                                                let _ = (&req.capability_token, &req.measured_uki_blake3);
+                                                if let Some(unexpected_machine) = req.machine.as_deref() {
+                                                    serde_json::json!({
+                                                        "status": 403,
+                                                        "error": {
+                                                            "code": "secret_machine_spoof",
+                                                            "message": format!("unexpected machine field: {unexpected_machine}")
+                                                        }
+                                                    })
+                                                } else if let Some((_, _, plaintext)) = secrets_ref
                                                     .iter()
                                                     .find(|(id, unit, _)| *id == req.id && *unit == req.unit)
                                                 {
@@ -124,15 +134,19 @@ impl MockHomeIrohVault {
                                                 } else {
                                                     serde_json::json!({
                                                         "status": 403,
-                                                        "code": "secret_acl_denied",
-                                                        "error": format!("denied {} for {}", req.id, req.unit)
+                                                        "error": {
+                                                            "code": "secret_acl_denied",
+                                                            "message": format!("denied {} for {}", req.id, req.unit)
+                                                        }
                                                     })
                                                 }
                                             }
                                             Err(err) => serde_json::json!({
                                                 "status": 400,
-                                                "code": "secret_bad_request",
-                                                "error": err.to_string()
+                                                "error": {
+                                                    "code": "secret_bad_request",
+                                                    "message": err.to_string()
+                                                }
                                             }),
                                         }
                                     };
@@ -2252,8 +2266,9 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         .assert()
         .success();
 
-    // Real Iroh QUIC ALPN /onix/secrets/1 discovery via iroh-transport.json -> healthy!
+    // Real Iroh QUIC ALPN /onix/secrets/1 discovery via iroh-transport.json:
     let vault = MockHomeIrohVault::start(None, vec![]);
+    let (doctor_key_path, _doctor_client_id) = generate_home_client_key(tmp.path(), "doctor-client.key");
     let transport_json = tmp.path().join("iroh-transport.json");
     write_file(
         &transport_json,
@@ -2261,14 +2276,52 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
             "enabled": true,
             "self_endpoint_id": vault.endpoint_id.to_string(),
             "iroh_listen": vault.listen_addr.to_string(),
-            "machine": "aspen3"
+            "machine": "aspen3-server"
         })
         .to_string(),
     );
+
+    // MEDIUM-B: Reachable vault + credentials declared + NO enrolled client key -> unhealthy
+    // (vault_socket=fail)!
+    let empty_home_for_key = tmp.path().join("no-key-home");
+    fs::create_dir_all(&empty_home_for_key).expect("mkdir empty home");
+    let missing_key = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env_remove("ASPEN_VAULT_IROH_KEY_FILE")
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .env("HOME", &empty_home_for_key)
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(missing_key["status"], "unhealthy");
+    let missing_key_check = missing_key["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "vault_socket")
+        .expect("vault_socket check");
+    assert_eq!(missing_key_check["status"], "fail");
+    assert!(
+        missing_key_check["detail"].as_str().unwrap_or("").contains("no client Ed25519 key found"),
+        "expected missing key diagnostic, got: {missing_key_check}"
+    );
+
+    // With enrolled client key present -> healthy!
     let ok_iroh = parse_json_stdout(
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2286,6 +2339,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
     let bad_http = parse_json_stdout(
         &mantle_cmd()
             .env("ASPEN_VAULT_IROH_ADDR", format!("http://{}", vault.listen_addr))
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2304,6 +2358,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
     let bad_id = parse_json_stdout(
         &mantle_cmd()
             .env("ASPEN_VAULT_IROH_ADDR", format!("iroh://{wrong_id}@{}", vault.listen_addr))
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2323,6 +2378,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2345,6 +2401,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2368,6 +2425,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2390,6 +2448,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2413,6 +2472,7 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_pr
         &mantle_cmd()
             .env_remove("ASPEN_VAULT_IROH_ADDR")
             .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &doctor_key_path)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2711,16 +2771,59 @@ fn home_apply_materializes_iroh_credentials_into_tmpfs_flushes_pending_hooks_and
     assert_eq!(ledger_after_boot["generations"]["1"]["pending_credentials"], serde_json::json!(["swarm_news_key"]));
 
     // 3. Interactive apply on real tmpfs (/dev/shm) WITHOUT --skip-hooks / --skip-credentials:
-    //    - Fetches real secret over Iroh QUIC ALPN /onix/secrets/1
+    //    - First verify rogue key returns real nested 403 error code + message (HIGH-A)!
+    //    - Then fetch via iroh-transport.json containing server "machine": "aspen3-server" (HIGH-B:
+    //      client MUST NOT stamp server machine into VaultFetchRequest.machine)!
     //    - Materializes 0o600 secret inside 0o700 dir on tmpfs
     //    - Flushes pending_hooks (`record-reload`) AND clears pending_hooks + pending_credentials!
     let tmpfs_runtime = tempfile::Builder::new()
         .prefix("mantle-home-tmpfs-test-")
         .tempdir_in("/dev/shm")
         .expect("tempdir in /dev/shm");
-    let interactive_apply = parse_json_stdout(
+    let (rogue_key, _rogue_id) = generate_home_client_key(tmp.path(), "rogue-apply-client.key");
+    let denied_apply = parse_json_stdout(
         &mantle_cmd()
             .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &rogue_key)
+            .args(["home", "apply"])
+            .arg(&manifest_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--runtime-dir")
+            .arg(tmpfs_runtime.path())
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(denied_apply["ok"], false);
+    let denied_err = denied_apply["error"].as_str().unwrap_or("");
+    assert!(
+        denied_err.contains("status=403")
+            && denied_err.contains("code=secret_unauthorized")
+            && denied_err.contains("unauthorized peer"),
+        "HIGH-A: nested aspen-vault error must be surfaced in home apply JSON error, got: {denied_err}"
+    );
+
+    let apply_transport_json = tmp.path().join("apply-iroh-transport.json");
+    write_file(
+        &apply_transport_json,
+        &serde_json::json!({
+            "enabled": true,
+            "self_endpoint_id": vault.endpoint_id.to_string(),
+            "iroh_listen": vault.listen_addr.to_string(),
+            "machine": "aspen3-server"
+        })
+        .to_string(),
+    );
+    let interactive_apply = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env_remove("ASPEN_VAULT_MACHINE")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &apply_transport_json)
             .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "apply"])
             .arg(&manifest_path)

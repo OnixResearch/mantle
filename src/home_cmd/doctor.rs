@@ -141,6 +141,7 @@ fn collect_doctor_observation(home_dir: &Path, state_dir: &Path) -> Result<Docto
         drifted_paths,
         hm_bak_paths,
         has_vault_socket: vault_probe.reachable,
+        has_vault_client_key: vault_probe.enrolled_key_present,
         requires_vault_credentials,
         vault_detail: Some(vault_probe.detail),
     })

@@ -126,14 +126,24 @@ impl MockIrohVaultServer {
                                     let resp_json = if peer_id != allowed_client_id {
                                         serde_json::json!({
                                             "status": 403,
-                                            "code": "unknown_iroh_endpoint_id",
-                                            "error": "peer endpoint id is not enrolled"
+                                            "error": {
+                                                "code": "secret_unauthorized",
+                                                "message": "peer endpoint id is not enrolled"
+                                            }
                                         })
                                     } else {
                                         match serde_json::from_slice::<ExpectedVaultFetchRequest>(&req_bytes) {
                                             Ok(req) => {
-                                                let _ = (&req.machine, &req.capability_token, &req.measured_uki_blake3);
-                                                if req.id == expected_id && req.unit == expected_unit {
+                                                let _ = (&req.capability_token, &req.measured_uki_blake3);
+                                                if let Some(unexpected_machine) = req.machine.as_deref() {
+                                                    serde_json::json!({
+                                                        "status": 403,
+                                                        "error": {
+                                                            "code": "secret_machine_spoof",
+                                                            "message": format!("unexpected server machine stamped in request: {unexpected_machine}")
+                                                        }
+                                                    })
+                                                } else if req.id == expected_id && req.unit == expected_unit {
                                                     let b64 = base64::engine::general_purpose::STANDARD
                                                         .encode(secret_plaintext.as_bytes());
                                                     serde_json::json!({
@@ -144,15 +154,19 @@ impl MockIrohVaultServer {
                                                 } else {
                                                     serde_json::json!({
                                                         "status": 403,
-                                                        "code": "secret_acl_denied",
-                                                        "error": format!("denied id={} unit={}", req.id, req.unit)
+                                                        "error": {
+                                                            "code": "secret_acl_denied",
+                                                            "message": format!("denied id={} unit={}", req.id, req.unit)
+                                                        }
                                                     })
                                                 }
                                             }
                                             Err(err) => serde_json::json!({
                                                 "status": 400,
-                                                "code": "secret_bad_request",
-                                                "error": err.to_string()
+                                                "error": {
+                                                    "code": "secret_bad_request",
+                                                    "message": err.to_string()
+                                                }
                                             }),
                                         }
                                     };
@@ -372,6 +386,13 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify_over_iroh() {
         .output()
         .expect("exec with unauthorized client key");
     assert_eq!(unauth_fail.status.code(), Some(1), "403 unknown client key must fail closed");
+    let unauth_stderr = String::from_utf8_lossy(&unauth_fail.stderr);
+    assert!(
+        unauth_stderr.contains("status=403")
+            && unauth_stderr.contains("code=secret_unauthorized")
+            && unauth_stderr.contains("peer endpoint id is not enrolled"),
+        "HIGH-A: nested aspen-vault error status/code/message must be surfaced, got: {unauth_stderr}"
+    );
 
     // 4b. DIRECT OS KERNEL SHEBANG EXECUTION over real Iroh QUIC ALPN /onix/secrets/1!
     let non_utf8_val = OsStr::from_bytes(b"\xff\xfenon-utf8-ambient");
@@ -416,7 +437,8 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify_over_iroh() {
     assert_eq!(runtime["literal"], "${HOME}:$(id)");
     assert_eq!(runtime["api_key"], "vault-injected-iroh-secret");
 
-    // 4c. Auto-discovery via ASPEN_VAULT_IROH_TRANSPORT_JSON + profile symlink execution!
+    // 4c. Auto-discovery via ASPEN_VAULT_IROH_TRANSPORT_JSON (with server "machine": "aspen3-server"
+    //     that MUST NOT be stamped into VaultFetchRequest.machine!) + profile symlink execution!
     let transport_json = tmp.path().join("iroh-transport.json");
     write_file(
         &transport_json,
@@ -424,7 +446,7 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify_over_iroh() {
             "enabled": true,
             "self_endpoint_id": vault.endpoint_id.to_string(),
             "iroh_listen": vault.listen_addr.to_string(),
-            "machine": "aspen3",
+            "machine": "aspen3-server",
             "extra_ignored_field": true
         })
         .to_string(),
@@ -436,6 +458,7 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify_over_iroh() {
     let sym_exec_out = StdCommand::new(&profile_symlink)
         .args(["--help", "via-profile-symlink"])
         .env_remove("ASPEN_VAULT_IROH_ADDR")
+        .env_remove("ASPEN_VAULT_MACHINE")
         .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
         .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .env("KEPT_VAR", "symlink-ok")
@@ -699,4 +722,73 @@ fn wrap_rejects_flag_dag_cycle_and_oversized_shebang() {
         .args(["--mantle-bin", &too_long_mantle_bin])
         .assert()
         .failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn wrap_exec_env_default_preserves_inherited_non_utf8_value() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let env_bin = find_executable_in_path("env");
+    let env_args: Vec<&str> = if env_bin.file_name().and_then(OsStr::to_str) == Some("coreutils") {
+        vec!["env", "-0"]
+    } else {
+        vec!["-0"]
+    };
+    let spec_path = tmp.path().join("non-utf8-default.json");
+    write_file(
+        &spec_path,
+        &serde_json::json!({
+            "schema": "mantle.wrapper.v1",
+            "version": 1,
+            "name": "non-utf8-probe",
+            "bin_name": "non-utf8-probe",
+            "executable": env_bin.display().to_string(),
+            "chdir": "/",
+            "clean_env": false,
+            "env_default": {
+                "NON_UTF8_DEFAULT": "should-not-override",
+                "MISSING_DEFAULT": "desk-mode"
+            },
+            "flags": [
+                {
+                    "id": "dump-env",
+                    "args": env_args,
+                    "before": ["user-args"]
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    let raw_val = OsStr::from_bytes(b"\xff\xfecaller-raw-bytes");
+    let env_bytes = mantle_cmd()
+        .env("NON_UTF8_DEFAULT", raw_val)
+        .env_remove("MISSING_DEFAULT")
+        .args(["wrap", "run"])
+        .arg(&spec_path)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let expected_entry = b"NON_UTF8_DEFAULT=\xff\xfecaller-raw-bytes\0";
+    assert!(
+        env_bytes.windows(expected_entry.len()).any(|w| w == expected_entry),
+        "LOW-B: env_default must preserve inherited non-UTF-8 value; environ={:?}",
+        String::from_utf8_lossy(&env_bytes)
+    );
+    let forbidden_override = b"NON_UTF8_DEFAULT=should-not-override";
+    assert!(
+        !env_bytes.windows(forbidden_override.len()).any(|w| w == forbidden_override),
+        "LOW-B: env_default must not overwrite inherited non-UTF-8 value"
+    );
+    let expected_missing = b"MISSING_DEFAULT=desk-mode\0";
+    assert!(
+        env_bytes.windows(expected_missing.len()).any(|w| w == expected_missing),
+        "unset env_default with non-secret 'desk-mode' value must still apply"
+    );
 }

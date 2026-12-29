@@ -5,6 +5,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::DoctorCheckStatus;
 use crate::doctor::DoctorObservation;
 use crate::doctor::DoctorStatus;
 use crate::doctor::EXPECTED_BLOB_MODE;
@@ -1269,6 +1270,7 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
         drifted_paths: Vec::new(),
         hm_bak_paths: Vec::new(),
         has_vault_socket: false,
+        has_vault_client_key: false,
         requires_vault_credentials: false,
         vault_detail: None,
     };
@@ -1281,6 +1283,26 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
     assert_eq!(healthy.summary.pass_count, 8);
     assert_eq!(healthy.summary.warn_count, 0);
     assert_eq!(healthy.summary.fail_count, 0);
+
+    // Reachable vault + credentials declared + enrolled key present -> Healthy!
+    let mut enrolled_vault_obs = base_healthy.clone();
+    enrolled_vault_obs.has_vault_socket = true;
+    enrolled_vault_obs.has_vault_client_key = true;
+    enrolled_vault_obs.requires_vault_credentials = true;
+    let enrolled_vault = evaluate_doctor(&enrolled_vault_obs);
+    assert_eq!(enrolled_vault.status, DoctorStatus::Healthy);
+
+    // MEDIUM-B: Reachable vault + credentials declared + NO client Ed25519 key -> Unhealthy (Fail)!
+    let mut missing_key_obs = base_healthy.clone();
+    missing_key_obs.has_vault_socket = true;
+    missing_key_obs.has_vault_client_key = false;
+    missing_key_obs.requires_vault_credentials = true;
+    let missing_key = evaluate_doctor(&missing_key_obs);
+    assert_eq!(missing_key.status, DoctorStatus::Unhealthy);
+    assert_eq!(missing_key.summary.fail_count, 1);
+    let vault_chk = missing_key.checks.iter().find(|c| c.name == "vault_socket").expect("vault_socket check");
+    assert_eq!(vault_chk.status, DoctorCheckStatus::Fail);
+    assert!(vault_chk.detail.contains("no client Ed25519 key found"), "detail={}", vault_chk.detail);
 
     // Degraded: drift + .hm-bak clutter + missing vault socket when credentials required.
     let mut degraded_obs = base_healthy.clone();
@@ -1463,6 +1485,13 @@ fn iroh_credentials_validate_secret_id_runtime_rel_path_and_reject_legacy_provid
     bad_rel.credentials.get_mut("swarm_key").expect("cred").runtime_rel_path = Some(String::from("../escape.key"));
     assert!(
         matches!(bad_rel.validate(), Err(HomeError::InvalidRelativePath { field, .. }) if field == "credentials.runtime_rel_path")
+    );
+
+    // MEDIUM-A: Colon in credential unit rejected (matches molten-vault-core::validate_unit_name).
+    let mut colon_unit = sample_manifest();
+    colon_unit.credentials.get_mut("swarm_key").expect("cred").unit = String::from("user:onix-sync.service");
+    assert!(
+        matches!(colon_unit.validate(), Err(HomeError::InvalidIdentifier { field, .. }) if field == "credentials.unit")
     );
 }
 

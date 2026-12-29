@@ -36,35 +36,26 @@ use crate::schema::WrapperSpec;
 
 const MAX_VAULT_HOST_BYTES: u32 = 64;
 const FORBIDDEN_ENV_VARS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DEBUG",
-    "LD_CONFIG",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
+    "PATH",
+    "IFS",
     "BASH_ENV",
     "ENV",
-    "IFS",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
     "PROMPT_COMMAND",
     "GCONV_PATH",
+    "CREDENTIALS_DIRECTORY",
 ];
+const FORBIDDEN_ENV_VAR_PREFIXES: &[&str] = &["LD_", "DYLD_", "ASPEN_VAULT_IROH_"];
 const SECRET_VALUE_MARKERS: &[&str] = &[
-    "BEGIN PRIVATE KEY",
-    "BEGIN RSA PRIVATE KEY",
-    "BEGIN OPENSSH PRIVATE KEY",
-    "BEGIN EC PRIVATE KEY",
-    "BEGIN PGP PRIVATE KEY",
-    "AGE-SECRET-KEY-",
+    "sk-live-",
+    "sk-proj-",
+    "sk-ant-",
+    "-----BEGIN ",
     "ghp_",
     "github_pat_",
-    "sk-",
     "AKIA",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-    "glpat-",
 ];
 
 /// Validate all schema, path, env, flag, config file, and credential invariants of `WrapperSpec`.
@@ -122,7 +113,7 @@ pub(crate) fn validate_sealed_wrapper(sealed: &SealedWrapper) -> Result<(), Wrap
         validate_argv0(argv0)?;
     }
     if let Some(chdir) = &sealed.chdir {
-        validate_absolute_path("chdir", chdir, false)?;
+        validate_chdir_absolute_path(chdir)?;
     }
     validate_absolute_path("config_dir", &sealed.config_dir, false)?;
     validate_env_section(&sealed.env_keep, &sealed.env_unset, &sealed.env)?;
@@ -282,6 +273,7 @@ fn validate_env_section(
     check_bound(env.len(), MAX_ENV_ENTRIES, "env")?;
     for (name, value) in env {
         validate_env_var_name("env", name)?;
+        reject_forbidden_env_var("env", name)?;
         check_bound(value.len(), MAX_ENV_VALUE_BYTES, "env.value")?;
         if value.contains('\0') {
             return Err(WrapCoreError::InvalidEnvValue {
@@ -289,6 +281,7 @@ fn validate_env_section(
                 reason: String::from("environment variable value must not contain NUL bytes"),
             });
         }
+        reject_secret_pattern(name, value)?;
     }
     Ok(())
 }
@@ -405,6 +398,13 @@ fn validate_argv0(argv0: &str) -> Result<(), WrapCoreError> {
     Ok(())
 }
 
+fn validate_chdir_absolute_path(path: &str) -> Result<(), WrapCoreError> {
+    if path == "/" {
+        return Ok(());
+    }
+    validate_absolute_path("chdir", path, false)
+}
+
 fn validate_spec_chdir(chdir: &str) -> Result<(), WrapCoreError> {
     if chdir == CONFIG_DIR_PLACEHOLDER {
         return Ok(());
@@ -418,7 +418,7 @@ fn validate_spec_chdir(chdir: &str) -> Result<(), WrapCoreError> {
     if chdir.contains(CONFIG_DIR_PLACEHOLDER) {
         return Err(invalid_path("chdir", chdir, "${CONFIG_DIR} is only permitted at the start of chdir"));
     }
-    validate_absolute_path("chdir", chdir, false)
+    validate_chdir_absolute_path(chdir)
 }
 
 fn validate_vault_scope(field: &str, scope: &str) -> Result<(), WrapCoreError> {
@@ -450,15 +450,19 @@ fn validate_vault_unit(field: &str, unit: &str) -> Result<(), WrapCoreError> {
     }
     check_bound(unit.len(), MAX_TOKEN_BYTES, field)?;
     let is_first_ok = unit.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
-    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'));
+    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
     if !is_first_ok || !is_rest_ok || unit.contains("..") {
-        return Err(invalid_token(field, unit, "must match ^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$ without '..'"));
+        return Err(invalid_token(field, unit, "must match ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$ without '..'"));
     }
     Ok(())
 }
 
 fn reject_forbidden_env_var(field: &str, name: &str) -> Result<(), WrapCoreError> {
-    if FORBIDDEN_ENV_VARS.iter().any(|&forbidden| forbidden.eq_ignore_ascii_case(name)) {
+    let is_exact = FORBIDDEN_ENV_VARS.iter().any(|&forbidden| forbidden.eq_ignore_ascii_case(name));
+    let is_prefix = FORBIDDEN_ENV_VAR_PREFIXES.iter().any(|&prefix| {
+        name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    });
+    if is_exact || is_prefix {
         return Err(invalid_env(field, name, "forbidden security-sensitive environment variable"));
     }
     Ok(())
@@ -470,7 +474,7 @@ fn reject_secret_pattern(name: &str, value: &str) -> Result<(), WrapCoreError> {
             return Err(WrapCoreError::InvalidEnvValue {
                 name: name.to_string(),
                 reason: String::from(
-                    "env_default value matches forbidden plaintext secret pattern; use aspen-vault-iroh credentials",
+                    "environment variable value matches forbidden plaintext secret pattern; use aspen-vault-iroh credentials",
                 ),
             });
         }

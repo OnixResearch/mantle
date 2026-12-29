@@ -48,6 +48,8 @@ pub const ASPEN_VAULT_IROH_TRANSPORT_JSON_ENV: &str = "ASPEN_VAULT_IROH_TRANSPOR
 pub const DEFAULT_IROH_TRANSPORT_JSON_PATH: &str = "/etc/aspen-vault/iroh-transport.json";
 /// Explicit client Ed25519 Iroh secret key path override.
 pub const ASPEN_VAULT_IROH_KEY_FILE_ENV: &str = "ASPEN_VAULT_IROH_KEY_FILE";
+/// Optional explicit client machine override for `VaultFetchRequest.machine`.
+pub const ASPEN_VAULT_MACHINE_ENV: &str = "ASPEN_VAULT_MACHINE";
 /// Maximum permitted client Ed25519 key file size in bytes.
 pub const MAX_IROH_KEY_FILE_BYTES: u64 = 128;
 /// Maximum permitted secret fetch response size over `/onix/secrets/1` (2 MiB).
@@ -111,19 +113,31 @@ struct VaultFetchRequest<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum VaultErrorField {
+    Object {
+        code: Option<String>,
+        message: Option<String>,
+    },
+    Message(String),
+}
+
+#[derive(Deserialize)]
 struct VaultFetchResponse {
     status: Option<u16>,
     plaintext_b64: Option<String>,
     code: Option<String>,
-    error: Option<String>,
+    error: Option<VaultErrorField>,
     message: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct IrohTransportConfig {
     enabled: bool,
-    self_endpoint_id: String,
-    iroh_listen: String,
+    #[serde(default)]
+    self_endpoint_id: Option<String>,
+    #[serde(default)]
+    iroh_listen: Option<String>,
     #[serde(default)]
     machine: Option<String>,
 }
@@ -170,15 +184,43 @@ pub fn resolve_iroh_target() -> Result<IrohVaultTarget, String> {
 
 /// Parse an Aspen Vault `iroh-transport.json` discovery document.
 pub fn load_iroh_target_from_transport_json(path: &Path) -> Result<IrohVaultTarget, String> {
-    let bytes = read_bounded_regular_file(path, MAX_TRANSPORT_JSON_BYTES, false)
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|err| format!("stat Iroh transport config '{}': {err}", path.display()))?;
+    let read_path = if sym_meta.file_type().is_symlink() {
+        let canonical = fs::canonicalize(path)
+            .map_err(|err| format!("resolving Iroh transport config symlink '{}': {err}", path.display()))?;
+        if !is_allowed_transport_symlink_target(&canonical) {
+            return Err(format!(
+                "refusing Iroh transport config symlink '{}' pointing outside /etc/, /nix/store/, or /mantle/store/ (resolved '{}')",
+                path.display(),
+                canonical.display()
+            ));
+        }
+        canonical
+    } else {
+        path.to_path_buf()
+    };
+    let bytes = read_bounded_regular_file(&read_path, MAX_TRANSPORT_JSON_BYTES, true)
         .map_err(|err| format!("reading Iroh transport config '{}': {err}", path.display()))?;
     let cfg: IrohTransportConfig = serde_json::from_slice(&bytes)
         .map_err(|err| format!("parsing Iroh transport config '{}': {err}", path.display()))?;
     if !cfg.enabled {
         return Err(format!("aspen-vault Iroh transport is disabled in '{}'", path.display()));
     }
-    let endpoint_id = parse_endpoint_id_hex(cfg.self_endpoint_id.trim())?;
-    let socket_addr = parse_socket_addr_nonzero(cfg.iroh_listen.trim(), true)?;
+    let raw_endpoint_id = cfg
+        .self_endpoint_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Iroh transport config '{}' missing 'self_endpoint_id'", path.display()))?;
+    let raw_listen = cfg
+        .iroh_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Iroh transport config '{}' missing 'iroh_listen'", path.display()))?;
+    let endpoint_id = parse_endpoint_id_hex(raw_endpoint_id)?;
+    let socket_addr = parse_socket_addr_nonzero(raw_listen, true)?;
     let machine = cfg.machine.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     Ok(IrohVaultTarget {
         endpoint_id,
@@ -233,13 +275,15 @@ pub fn fetch_secrets_batch(specs: &[SecretFetchSpec<'_>]) -> Result<Vec<Zeroizin
     }
     let target = resolve_iroh_target()?;
     let secret_key = load_client_secret_key()?;
+    let env_machine =
+        std::env::var(ASPEN_VAULT_MACHINE_ENV).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     let owned_specs: Vec<(String, String, Option<String>, Option<String>)> = specs
         .iter()
         .map(|spec| {
             (
                 spec.id.to_string(),
                 spec.unit.to_string(),
-                spec.machine.map(str::to_string).or_else(|| target.machine.clone()),
+                spec.machine.map(str::to_string).or_else(|| env_machine.clone()),
                 spec.capability_token.map(str::to_string),
             )
         })
@@ -379,8 +423,13 @@ fn decode_vault_fetch_response(secret_id: &str, resp: &mut VaultFetchResponse) -
         if let Some(ref mut b64) = resp.plaintext_b64 {
             b64.zeroize();
         }
-        let code = resp.code.as_deref().unwrap_or("unknown");
-        let detail = resp.error.as_deref().or(resp.message.as_deref()).unwrap_or("request denied");
+        let (err_code, err_msg) = match &resp.error {
+            Some(VaultErrorField::Object { code, message }) => (code.as_deref(), message.as_deref()),
+            Some(VaultErrorField::Message(msg)) => (None, Some(msg.as_str())),
+            None => (None, None),
+        };
+        let code = err_code.or(resp.code.as_deref()).unwrap_or("unknown");
+        let detail = err_msg.or(resp.message.as_deref()).unwrap_or("request denied");
         return Err(format!("aspen-vault denied '{secret_id}' (status={status}, code={code}): {detail}"));
     }
     let Some(mut b64) = resp.plaintext_b64.take() else {
@@ -485,17 +534,42 @@ fn parse_socket_addr_nonzero(raw: &str, map_unspecified_to_loopback: bool) -> Re
 }
 
 fn reject_immutable_store_path(path: &Path) -> Result<(), String> {
-    let normalized = lexically_normalize(path);
+    let cwd = if path.is_relative() {
+        Some(
+            std::env::current_dir()
+                .map_err(|err| format!("resolving current directory for Iroh key '{}': {err}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    reject_immutable_store_path_with_cwd(path, cwd.as_deref())
+}
+
+fn reject_immutable_store_path_with_cwd(path: &Path, cwd: Option<&Path>) -> Result<(), String> {
+    let abs_candidate = if path.is_relative() {
+        let Some(base) = cwd else {
+            return Err(format!("refusing relative Iroh key path '{}' without base directory", path.display()));
+        };
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = lexically_normalize(&abs_candidate);
     if is_immutable_store_path(&normalized) {
         return Err(format!("refusing Iroh key inside immutable store path '{}'", path.display()));
     }
     if let Some(parent) = normalized.parent()
+        && !parent.as_os_str().is_empty()
         && let Ok(canon_parent) = fs::canonicalize(parent)
         && is_immutable_store_path(&canon_parent)
     {
         return Err(format!("refusing Iroh key resolving into immutable store '{}'", canon_parent.display()));
     }
     Ok(())
+}
+
+fn is_allowed_transport_symlink_target(canonical: &Path) -> bool {
+    canonical.starts_with("/etc") || canonical.starts_with("/nix/store") || canonical.starts_with("/mantle/store")
 }
 
 fn is_immutable_store_path(path: &Path) -> bool {
@@ -615,6 +689,75 @@ mod tests {
             let link_path = tmp.path().join("link.key");
             std::os::unix::fs::symlink(&raw_path, &link_path).expect("symlink key");
             assert!(load_secret_key_from_path(&link_path).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_vault_fetch_response_parses_real_nested_aspen_vault_error_object() {
+        let raw_nested = br#"{"status":403,"error":{"code":"secret_unauthorized","message":"peer endpoint is not authorized for machine:aspen3"}}"#;
+        let mut parsed: VaultFetchResponse = serde_json::from_slice(raw_nested).expect("parse nested error json");
+        let err = decode_vault_fetch_response("machine:aspen3/app/tok", &mut parsed).expect_err("must deny");
+        assert!(err.contains("status=403"), "err={err}");
+        assert!(err.contains("code=secret_unauthorized"), "err={err}");
+        assert!(err.contains("peer endpoint is not authorized"), "err={err}");
+
+        let raw_flat = br#"{"status":400,"code":"secret_bad_request","error":"invalid id"}"#;
+        let mut parsed_flat: VaultFetchResponse = serde_json::from_slice(raw_flat).expect("parse flat error json");
+        let err_flat = decode_vault_fetch_response("shared/app/tok", &mut parsed_flat).expect_err("must deny");
+        assert!(err_flat.contains("status=400"), "err={err_flat}");
+        assert!(err_flat.contains("code=secret_bad_request"), "err={err_flat}");
+        assert!(err_flat.contains("invalid id"), "err={err_flat}");
+    }
+
+    #[test]
+    fn reject_immutable_store_path_blocks_relative_paths_under_store_cwd() {
+        assert!(
+            reject_immutable_store_path_with_cwd(Path::new("iroh.key"), Some(Path::new("/nix/store/abc-pkg"))).is_err()
+        );
+        assert!(
+            reject_immutable_store_path_with_cwd(Path::new("./sub/iroh.key"), Some(Path::new("/mantle/store/xyz-pkg")))
+                .is_err()
+        );
+        assert!(
+            reject_immutable_store_path_with_cwd(Path::new("../store/abc-pkg/iroh.key"), Some(Path::new("/nix/var")))
+                .is_err()
+        );
+        assert!(
+            reject_immutable_store_path_with_cwd(Path::new("iroh.key"), Some(Path::new("/run/credentials/unit")))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn transport_json_handles_disabled_null_fields_and_rejects_untrusted_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let disabled_path = tmp.path().join("disabled.json");
+        fs::write(
+            &disabled_path,
+            r#"{"enabled":false,"self_endpoint_id":null,"iroh_listen":null,"machine":"aspen3-server"}"#,
+        )
+        .expect("write disabled transport");
+        let err = load_iroh_target_from_transport_json(&disabled_path).expect_err("disabled must fail cleanly");
+        assert!(err.contains("is disabled"), "expected clean disabled error, got: {err}");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("untrusted-target.json");
+            let key = generate_ephemeral_secret_key();
+            fs::write(
+                &target,
+                serde_json::json!({
+                    "enabled": true,
+                    "self_endpoint_id": key.public().to_string(),
+                    "iroh_listen": "127.0.0.1:8444"
+                })
+                .to_string(),
+            )
+            .expect("write target");
+            let bad_link = tmp.path().join("bad-transport-link.json");
+            std::os::unix::fs::symlink(&target, &bad_link).expect("symlink");
+            let link_err = load_iroh_target_from_transport_json(&bad_link).expect_err("untrusted symlink must fail");
+            assert!(link_err.contains("pointing outside /etc/, /nix/store/, or /mantle/store/"), "err={link_err}");
         }
     }
 }

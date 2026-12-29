@@ -228,7 +228,7 @@ struct PersistAddedPath<'a> {
     node: &'a Node,
     references: &'a [StorePath<String>],
     summary: NarDigestSummary,
-    ca: &'a CAHash,
+    ca: Option<&'a CAHash>,
     signing_key: Option<&'a SigningKey<ed25519_dalek::SigningKey>>,
 }
 
@@ -489,11 +489,13 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     let scan_source = request.source_path.to_path_buf();
     let scan_store_dir = handle.store_dir().to_string();
     let scan_output_dir = handle.output_dir_str().to_string();
+    let self_store_path = store_path.clone();
     let references = tokio::task::spawn_blocking(move || {
-        scan_add_path_references_sync(&scan_source, &scan_store_dir, &scan_output_dir)
+        scan_add_path_references_sync(&scan_source, &scan_store_dir, &scan_output_dir, &self_store_path)
     })
     .await
     .map_err(|error| Error::Store(format!("add-path reference scan worker join error: {error}")))??;
+    let path_info_ca = if references.is_empty() { Some(&ca) } else { None };
     let output_dir = Path::new(handle.output_dir_str());
     // Materialize to disk (when requested or output_dir is writable) BEFORE committing PathInfo
     // so a materialization failure never leaves an orphan metadata record in pathinfo.redb.
@@ -516,7 +518,7 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
         node: &node,
         references: &references,
         summary,
-        ca: &ca,
+        ca: path_info_ca,
         signing_key: request.signing_key,
     })
     .await
@@ -1446,6 +1448,20 @@ async fn persist_or_verify_added_path(handle: &StoreHandle, input: &PersistAdded
                 input.store_path
             )));
         }
+        if existing.references.is_empty() && !input.references.is_empty() {
+            let updated = build_path_info(PathInfoBuild {
+                store_path: input.store_path.clone(),
+                node: input.node.clone(),
+                references: input.references.to_vec(),
+                summary: input.summary,
+                ca: input.ca.cloned(),
+                signing_key: input.signing_key,
+                store_dir: handle.store_dir(),
+            });
+            handle.pathinfo_service().put(updated).await.map_err(|error| {
+                Error::PathInfoService(format!("updating PathInfo references for '{}': {error}", input.store_path))
+            })?;
+        }
         return Ok(true);
     }
 
@@ -1454,7 +1470,7 @@ async fn persist_or_verify_added_path(handle: &StoreHandle, input: &PersistAdded
         node: input.node.clone(),
         references: input.references.to_vec(),
         summary: input.summary,
-        ca: Some(input.ca.clone()),
+        ca: input.ca.cloned(),
         signing_key: input.signing_key,
         store_dir: handle.store_dir(),
     });
@@ -1683,6 +1699,7 @@ fn scan_add_path_references_sync(
     source_path: &Path,
     store_dir: &str,
     output_dir: &str,
+    self_store_path: &StorePath<String>,
 ) -> Result<Vec<StorePath<String>>, Error> {
     let mut index = StoreHashIndex::new();
     let mut seen_roots = Vec::<PathBuf>::with_capacity(2);
@@ -1760,6 +1777,9 @@ fn scan_add_path_references_sync(
     for base in ref_state.found {
         let store_path = StorePath::<String>::from_bytes(base.as_bytes())
             .map_err(|error| Error::Store(format!("scanned reference '{base}' failed parse: {error}")))?;
+        if store_path == *self_store_path {
+            continue;
+        }
         references.push(store_path);
     }
     assert!(references.len() <= MAX_ADOPT_REFERENCES);
@@ -1862,7 +1882,10 @@ fn insert_store_hash_entry(
         Some(existing_slot) => match existing_slot {
             StoreHashIndexEntry::Ambiguous => {}
             StoreHashIndexEntry::Unique(existing) => {
-                if is_nix_companion_name(existing.name(), candidate.name()) {
+                if *existing == candidate {
+                    // Identical StorePath seen across distinct store roots (e.g. store_dir &
+                    // output_dir).
+                } else if is_nix_companion_name(existing.name(), candidate.name()) {
                     // Keep the real store path over its `.lock`/`.chroot` companion.
                 } else if is_nix_companion_name(candidate.name(), existing.name()) {
                     *existing = candidate;
@@ -3906,5 +3929,94 @@ pub(crate) mod tests {
             vec![dep_gcclib.to_string(), dep_glibc.to_string()],
             "add_path_to_store must persist sorted deduplicated embedded store references into PathInfo"
         );
+        assert!(
+            pi.ca.is_none(),
+            "PathInfo.ca must be None when external store references are present for C++ Nix checkCA() compatibility"
+        );
+        assert!(crate::path_identity::require_ca_path_identity(&pi, store_dir_str).is_ok());
+
+        // Empty-reference ingest must still persist ca: Some(CAHash::Nar(...)) and pass identity check.
+        let plain_file = temp.path().join("plain-no-refs.txt");
+        fs::write(&plain_file, b"no store references here\n").expect("write plain");
+        let plain_added = add_path_to_store(&store, &AddPathRequest {
+            source_path: &plain_file,
+            name: "plain-no-refs",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect("add plain file");
+        let plain_base = Path::new(&plain_added.store_path).file_name().and_then(|n| n.to_str()).expect("plain base");
+        let plain_sp = StorePath::<String>::from_bytes(plain_base.as_bytes()).expect("parse plain sp");
+        let plain_pi = store.pathinfo_service().get(*plain_sp.digest()).await.expect("get plain pi").expect("plain pi");
+        assert!(plain_pi.references.is_empty());
+        assert!(plain_pi.ca.is_some());
+        assert!(crate::path_identity::require_ca_path_identity(&plain_pi, store_dir_str).is_ok());
+    }
+
+    #[tokio::test]
+    async fn add_path_to_store_handles_shared_store_output_dirs_and_reingest_reference_upgrade() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_dir = temp.path().join("logical-store");
+        let output_dir = temp.path().join("materialized-out");
+        fs::create_dir_all(&store_dir).expect("mkdir store_dir");
+        fs::create_dir_all(&output_dir).expect("mkdir output_dir");
+        let store_dir_str = store_dir.to_str().expect("utf8 store dir");
+        let store = open_test_store(temp.path(), store_dir_str, output_dir.clone()).await;
+
+        // Place the EXACT same dependency StorePath in BOTH distinct store_dir and output_dir.
+        // Merging them MUST remain Unique (never falsely Ambiguous!).
+        let dep_shared = "pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57";
+        fs::create_dir_all(store_dir.join(dep_shared)).expect("mkdir dep in store_dir");
+        fs::create_dir_all(output_dir.join(dep_shared)).expect("mkdir dep in output_dir");
+
+        let src = temp.path().join("app-with-shared-dep");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("bin"), format!("{store_dir_str}/{dep_shared}/lib/libc.so.6\n")).expect("write bin");
+
+        // First ingest: succeeds without false Ambiguous error, records dep_shared and ca: None.
+        let first = add_path_to_store(&store, &AddPathRequest {
+            source_path: &src,
+            name: "shared-dep-app",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect("first add_path_to_store");
+        assert!(!first.already_present);
+        let base = Path::new(&first.store_path).file_name().and_then(|n| n.to_str()).expect("base");
+        let sp = StorePath::<String>::from_bytes(base.as_bytes()).expect("sp");
+        let pi1 = store.pathinfo_service().get(*sp.digest()).await.expect("get pi1").expect("pi1");
+        assert_eq!(pi1.references.iter().map(ToString::to_string).collect::<Vec<_>>(), vec![dep_shared.to_string()]);
+        assert!(pi1.ca.is_none());
+
+        // Simulate a legacy PathInfo record persisted before reference scanning (`references: []`, `ca:
+        // Some(...)`).
+        let mut legacy_pi = pi1.clone();
+        legacy_pi.references.clear();
+        legacy_pi.ca = Some(CAHash::Nar(NixHash::Sha256(legacy_pi.nar_sha256)));
+        store.pathinfo_service().put(legacy_pi).await.expect("seed legacy pi");
+
+        // Re-ingest same path: must stay idempotent (already_present == true) AND upgrade legacy empty
+        // references!
+        let second = add_path_to_store(&store, &AddPathRequest {
+            source_path: &src,
+            name: "shared-dep-app",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect("second add_path_to_store");
+        assert!(second.already_present);
+        assert_eq!(second.store_path, first.store_path);
+        let pi2 = store.pathinfo_service().get(*sp.digest()).await.expect("get pi2").expect("pi2");
+        assert_eq!(pi2.references.iter().map(ToString::to_string).collect::<Vec<_>>(), vec![dep_shared.to_string()]);
+        assert!(pi2.ca.is_none(), "upgraded PathInfo with external references must clear ca");
     }
 }

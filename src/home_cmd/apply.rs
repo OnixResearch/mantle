@@ -1117,6 +1117,11 @@ fn write_prepared_credentials(mut prepared: PreparedCredentials) -> Result<Vec<S
         verify_no_symlink_escape(&creds_root, rel_path, "runtime credential path")?;
         let dest = creds_root.join(rel_path);
         ensure_private_ancestor_dirs(&creds_root, rel_path)?;
+        let leaf_parent = dest.parent().unwrap_or(&creds_root);
+        if let Err(err) = verify_path_is_tmpfs_or_ramfs(leaf_parent) {
+            secret_bytes.zeroize();
+            return Err(err);
+        }
         if let Ok(meta) = fs::symlink_metadata(&dest)
             && (meta.file_type().is_symlink() || !meta.is_file())
         {

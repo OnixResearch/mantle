@@ -458,6 +458,13 @@ fn validation_rejects_malformed_specs_paths_permissions_and_credentials() {
     assert!(
         matches!(bad_unit.validate(), Err(WrapCoreError::InvalidToken { field, .. }) if field == "credentials.unit")
     );
+
+    // Colon in vault unit rejected (MEDIUM-A: matches molten-vault-core::validate_unit_name)
+    let mut colon_unit = sample_spec();
+    colon_unit.credentials.get_mut("api_token").expect("cred").unit = String::from("user:my-app.service");
+    assert!(
+        matches!(colon_unit.validate(), Err(WrapCoreError::InvalidToken { field, .. }) if field == "credentials.unit")
+    );
 }
 
 #[test]
@@ -467,15 +474,28 @@ fn ergonomic_argv0_env_default_and_chdir_validate_substitute_and_execute() {
     spec.chdir = Some(String::from("${CONFIG_DIR}/work"));
     spec.env_default.insert(String::from("THEME"), String::from("${CONFIG_DIR}/theme.toml"));
     spec.env_default.insert(String::from("TERM"), String::from("fallback-term"));
+    // Non-secret strings containing "sk-" MUST be accepted (MEDIUM-D)
+    spec.env_default.insert(String::from("MODE"), String::from("desk-mode"));
+    spec.env_default.insert(String::from("CACHE_KIND"), String::from("disk-cache"));
+    spec.env_default.insert(String::from("RUNNER"), String::from("task-runner"));
 
     let resolved = resolve_wrapper(&spec, "/opt/my-app/config").expect("resolve ergonomic spec");
     assert_eq!(resolved.sealed.argv0.as_deref(), Some("my-custom-argv0"));
     assert_eq!(resolved.sealed.chdir.as_deref(), Some("/opt/my-app/config/work"));
     assert_eq!(resolved.sealed.env_default["THEME"], "/opt/my-app/config/theme.toml");
+    assert_eq!(resolved.sealed.env_default["MODE"], "desk-mode");
 
     let rendered = render_sealed_executable("/usr/bin/mantle", &resolved.sealed).expect("render");
     let verified = parse_and_verify_sealed_executable(&rendered).expect("verify");
     assert_eq!(verified, resolved.sealed);
+
+    // chdir = "/" is valid in both WrapperSpec and SealedWrapper (MEDIUM-D)
+    let mut root_chdir = sample_spec();
+    root_chdir.chdir = Some(String::from("/"));
+    let root_resolved = resolve_wrapper(&root_chdir, "/opt/my-app/config").expect("chdir='/' must be allowed");
+    assert_eq!(root_resolved.sealed.chdir.as_deref(), Some("/"));
+    let root_rendered = render_sealed_executable("/usr/bin/mantle", &root_resolved.sealed).expect("render root chdir");
+    assert_eq!(parse_and_verify_sealed_executable(&root_rendered).expect("verify root chdir"), root_resolved.sealed);
 
     // env_default sets THEME (missing in inherited) but preserves inherited TERM
     let mut inherited = BTreeMap::new();
@@ -484,15 +504,61 @@ fn ergonomic_argv0_env_default_and_chdir_validate_substitute_and_execute() {
     assert_eq!(exec_env.get("THEME").map(String::as_str), Some("/opt/my-app/config/theme.toml"));
     assert_eq!(exec_env.get("TERM").map(String::as_str), Some("xterm-256color"));
 
-    // Forbidden env var in env_default rejected
-    let mut bad_env_default = sample_spec();
-    bad_env_default.env_default.insert(String::from("LD_PRELOAD"), String::from("/tmp/evil.so"));
-    assert!(matches!(bad_env_default.validate(), Err(WrapCoreError::InvalidEnvVar { .. })));
+    // Forbidden env vars rejected consistently across env, env_default, and credentials.env_var
+    // (case-insensitive)
+    for forbidden in [
+        "LD_PRELOAD",
+        "ld_custom",
+        "DYLD_FOO",
+        "ASPEN_VAULT_IROH_ADDR",
+        "aspen_vault_iroh_key_file",
+        "CREDENTIALS_DIRECTORY",
+        "PATH",
+    ] {
+        let mut bad_env = sample_spec();
+        bad_env.env.insert(String::from(forbidden), String::from("x"));
+        assert!(
+            matches!(bad_env.validate(), Err(WrapCoreError::InvalidEnvVar { field, .. }) if field == "env"),
+            "env must reject {forbidden}"
+        );
 
-    // Plaintext secret pattern in env_default rejected
-    let mut secret_default = sample_spec();
-    secret_default.env_default.insert(String::from("API_DEFAULT"), String::from("ghp_1234567890abcdef"));
-    assert!(matches!(secret_default.validate(), Err(WrapCoreError::InvalidEnvValue { .. })));
+        let mut bad_default = sample_spec();
+        bad_default.env_default.insert(String::from(forbidden), String::from("x"));
+        assert!(
+            matches!(bad_default.validate(), Err(WrapCoreError::InvalidEnvVar { field, .. }) if field == "env_default"),
+            "env_default must reject {forbidden}"
+        );
+
+        let mut bad_cred = sample_spec();
+        bad_cred.credentials.get_mut("api_token").expect("cred").env_var = String::from(forbidden);
+        assert!(
+            matches!(bad_cred.validate(), Err(WrapCoreError::InvalidEnvVar { field, .. }) if field == "credentials.env_var"),
+            "credentials.env_var must reject {forbidden}"
+        );
+    }
+
+    // Specific plaintext secret markers rejected in both env and env_default
+    for secret in [
+        "ghp_1234567890abcdef",
+        "sk-live-abc123",
+        "sk-proj-abc123",
+        "sk-ant-abc123",
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        let mut secret_default = sample_spec();
+        secret_default.env_default.insert(String::from("API_DEFAULT"), String::from(secret));
+        assert!(
+            matches!(secret_default.validate(), Err(WrapCoreError::InvalidEnvValue { .. })),
+            "env_default must reject {secret}"
+        );
+
+        let mut secret_env = sample_spec();
+        secret_env.env.insert(String::from("API_ENV"), String::from(secret));
+        assert!(
+            matches!(secret_env.validate(), Err(WrapCoreError::InvalidEnvValue { .. })),
+            "env must reject {secret}"
+        );
+    }
 
     // Traversal in chdir rejected
     let mut bad_chdir = sample_spec();

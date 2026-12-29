@@ -75,6 +75,8 @@ pub struct DoctorObservation {
     pub drifted_paths: Vec<String>,
     pub hm_bak_paths: Vec<String>,
     pub has_vault_socket: bool,
+    #[serde(default)]
+    pub has_vault_client_key: bool,
     pub requires_vault_credentials: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_detail: Option<String>,
@@ -343,6 +345,17 @@ fn check_hm_bak_clutter(obs: &DoctorObservation) -> DoctorCheck {
 
 fn check_vault_socket(obs: &DoctorObservation) -> DoctorCheck {
     if obs.has_vault_socket {
+        if obs.requires_vault_credentials && !obs.has_vault_client_key {
+            let detail = obs.vault_detail.as_deref().map_or_else(
+                || String::from("vault reachable over Iroh but no client Ed25519 key found"),
+                |extra| format!("vault reachable over Iroh but no client Ed25519 key found ({extra})"),
+            );
+            return DoctorCheck {
+                name: String::from("vault_socket"),
+                status: DoctorCheckStatus::Fail,
+                detail,
+            };
+        }
         let detail = obs.vault_detail.clone().unwrap_or_else(|| String::from("aspen-vault Iroh endpoint is reachable"));
         return DoctorCheck {
             name: String::from("vault_socket"),
