@@ -1018,17 +1018,35 @@ fn resolve_rollback_target(
     })
 }
 
+fn record_actively_manages_path(record: &HomeGeneration, path: &str) -> bool {
+    record.files.get(path).is_some_and(|rec| rec.mode != FileOwnershipMode::Seeded)
+        || record.user_units.values().any(|unit| unit.path == path)
+}
+
 fn find_earliest_backup_since(ledger: &HomeLedger, target_id: u64, active_id: u64, path: &str) -> Option<BackupEntry> {
-    if target_id < active_id {
-        let start = target_id.saturating_add(1);
-        for record in ledger.generations.range(start..=active_id).map(|(_, rec)| rec) {
-            if let Some(backup) = record.backup_blobs.get(path) {
-                return Some(backup.clone());
-            }
-        }
+    if target_id >= active_id {
         return None;
     }
-    ledger.generations.get(&active_id).and_then(|rec| rec.backup_blobs.get(path)).cloned()
+    let mut cur = ledger.generations.get(&active_id)?;
+    let mut chosen = cur.backup_blobs.get(path);
+
+    while let Some(parent_id) = cur.parent_generation {
+        if parent_id <= target_id || parent_id >= cur.generation {
+            break;
+        }
+        let Some(parent) = ledger.generations.get(&parent_id) else {
+            break;
+        };
+        if !record_actively_manages_path(parent, path) {
+            break;
+        }
+        if let Some(backup) = parent.backup_blobs.get(path) {
+            chosen = Some(backup);
+        }
+        cur = parent;
+    }
+
+    chosen.cloned()
 }
 
 fn plan_rollback_files(ctx: &RollbackContext<'_>, accum: &mut RollbackAccum) {

@@ -840,3 +840,84 @@ fn ledger_prune_oldest_non_active_respects_max_generations_and_keeps_active() {
     ledger.next_generation = max_gens + 2;
     ledger.validate().expect("pruned + inserted ledger must stay valid");
 }
+
+#[test]
+fn rollback_backup_follows_parent_lineage_and_never_resurrects_forward() {
+    let m1 = sample_manifest();
+    let mut m_with_foo = m1.clone();
+    m_with_foo.files.insert(String::from(".config/foo.conf"), HomeFileSpec {
+        mode: FileOwnershipMode::Reactive,
+        source_path: None,
+        content: Some(String::from("managed-foo\n")),
+        permissions: None,
+        reload_hook: None,
+        blake3: None,
+    });
+
+    let adopted_backup = BackupEntry::RegularFile {
+        blob_blake3: content_blake3(b"handwritten-precious-user-config\n"),
+        permissions: 0o600,
+    };
+
+    // Case 1: Branched rollback (Gen 1 -> Gen 2 creates foo [Absent], rolled back to 1,
+    // user writes foo, Gen 3 adopts foo [parent=1, RegularFile]). Rollback 3 -> 1 MUST restore Gen 3's
+    // RegularFile!
+    let mut branched = ledger_from_manifest(&m1, 1, None);
+    let mut g2 = ledger_from_manifest(&m_with_foo, 2, Some(1)).generations.remove(&2).expect("g2");
+    g2.backup_blobs.insert(String::from(".config/foo.conf"), BackupEntry::Absent);
+    let mut g3 = ledger_from_manifest(&m_with_foo, 3, Some(1)).generations.remove(&3).expect("g3");
+    g3.backup_blobs.insert(String::from(".config/foo.conf"), adopted_backup.clone());
+    branched.generations.insert(2, g2);
+    branched.generations.insert(3, g3);
+    branched.active_generation = Some(3);
+    branched.next_generation = 4;
+
+    let snap_foo = snapshot_matching_manifest(&m_with_foo);
+    let rb_branched =
+        plan_home_rollback(&branched, Some(1), &snap_foo, ConflictPolicy::FailClosed).expect("rb branched");
+    assert!(rb_branched.conflicts.is_empty());
+    let foo_step = rb_branched.files.iter().find(|f| f.path == ".config/foo.conf").expect("foo");
+    assert_eq!(foo_step.action, PlanAction::Update);
+    assert_eq!(foo_step.restore_backup, Some(adopted_backup.clone()));
+
+    // Case 2: Linear create (Gen 2, Absent) -> remove (Gen 3) -> re-adopt (Gen 4, RegularFile).
+    // Rollback 4 -> 1 MUST stop at unmanaged Gen 3 and restore Gen 4's RegularFile (not Gen 2's
+    // Absent)!
+    let mut linear = ledger_from_manifest(&m1, 1, None);
+    let mut lg2 = ledger_from_manifest(&m_with_foo, 2, Some(1)).generations.remove(&2).expect("lg2");
+    lg2.backup_blobs.insert(String::from(".config/foo.conf"), BackupEntry::Absent);
+    let lg3 = ledger_from_manifest(&m1, 3, Some(2)).generations.remove(&3).expect("lg3");
+    let mut lg4 = ledger_from_manifest(&m_with_foo, 4, Some(3)).generations.remove(&4).expect("lg4");
+    lg4.backup_blobs.insert(String::from(".config/foo.conf"), adopted_backup.clone());
+    linear.generations.insert(2, lg2);
+    linear.generations.insert(3, lg3);
+    linear.generations.insert(4, lg4);
+    linear.active_generation = Some(4);
+    linear.next_generation = 5;
+
+    let rb_linear = plan_home_rollback(&linear, Some(1), &snap_foo, ConflictPolicy::FailClosed).expect("rb linear");
+    assert!(rb_linear.conflicts.is_empty());
+    let foo_linear = rb_linear.files.iter().find(|f| f.path == ".config/foo.conf").expect("foo linear");
+    assert_eq!(foo_linear.action, PlanAction::Update);
+    assert_eq!(foo_linear.restore_backup, Some(adopted_backup.clone()));
+
+    // Case 3: Forward rollback (Gen 1 adopted foo, Gen 2 removed foo; active=1 -> rollback --to 2)
+    // MUST remove foo to match Gen 2, NOT resurrect Gen 1's pre-Gen-1 backup!
+    let mut forward = ledger_from_manifest(&m_with_foo, 1, None);
+    forward
+        .generations
+        .get_mut(&1)
+        .expect("fg1")
+        .backup_blobs
+        .insert(String::from(".config/foo.conf"), adopted_backup);
+    let fg2 = ledger_from_manifest(&m1, 2, Some(1)).generations.remove(&2).expect("fg2");
+    forward.generations.insert(2, fg2);
+    forward.active_generation = Some(1);
+    forward.next_generation = 3;
+
+    let rb_fwd = plan_home_rollback(&forward, Some(2), &snap_foo, ConflictPolicy::FailClosed).expect("rb fwd");
+    assert!(rb_fwd.conflicts.is_empty());
+    let foo_fwd = rb_fwd.files.iter().find(|f| f.path == ".config/foo.conf").expect("foo fwd");
+    assert_eq!(foo_fwd.action, PlanAction::Remove);
+    assert_eq!(foo_fwd.restore_backup, None);
+}
