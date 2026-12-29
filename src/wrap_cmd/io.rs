@@ -272,6 +272,23 @@ pub(super) fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result
             dest.display()
         )));
     }
+    fsync_parent_dir(parent)?;
+    Ok(())
+}
+
+fn fsync_parent_dir(parent: &Path) -> Result<(), RunError> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent).map_err(|err| {
+            RunError::Internal(format!("opening parent directory '{}' for fsync: {err}", parent.display()))
+        })?;
+        dir.sync_all()
+            .map_err(|err| RunError::Internal(format!("fsyncing parent directory '{}': {err}", parent.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
     Ok(())
 }
 

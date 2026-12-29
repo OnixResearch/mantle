@@ -95,7 +95,7 @@ impl HmSkipReason {
             Self::HmBackup => "Home Manager .hm-bak clutter file",
             Self::SystemdSymlinkDir => "systemd .wants/.requires symlink directory entry",
             Self::InvalidUserUnit => "unsupported or invalid systemd user unit path",
-            Self::PlaintextSecret => "plaintext secret path excluded (use aspen-vault-socket credentials)",
+            Self::PlaintextSecret => "plaintext secret path excluded (use aspen-vault-iroh credentials)",
             Self::BinaryContent => "binary or non-UTF-8 file content",
             Self::OversizedFile => "file exceeds 2 MiB import cap",
             Self::SymlinkEscape => "symlink target escapes generation root and store",

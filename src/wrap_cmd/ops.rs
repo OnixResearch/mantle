@@ -42,10 +42,16 @@ struct InspectPayload<'a> {
     name: &'a str,
     bin_name: &'a str,
     executable: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argv0: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chdir: Option<&'a str>,
     config_dir: &'a str,
     clean_env: bool,
     env_keep: &'a [String],
     env_unset: &'a [String],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env_default: &'a BTreeMap<String, String>,
     env: &'a BTreeMap<String, String>,
     path_prepend: &'a [String],
     path_append: &'a [String],
@@ -120,10 +126,13 @@ pub(super) fn run_inspect(
             name: &sealed.name,
             bin_name: &sealed.bin_name,
             executable: &sealed.executable,
+            argv0: sealed.argv0.as_deref(),
+            chdir: sealed.chdir.as_deref(),
             config_dir: &sealed.config_dir,
             clean_env: sealed.clean_env,
             env_keep: &sealed.env_keep,
             env_unset: &sealed.env_unset,
+            env_default: &sealed.env_default,
             env: &sealed.env,
             path_prepend: &sealed.path_prepend,
             path_append: &sealed.path_append,
@@ -151,7 +160,8 @@ pub(super) fn run_build(
     output_format: OutputFormat,
 ) -> Result<(), RunError> {
     validate_cli_path(out_dir, "--out")?;
-    let (spec, _) = load_wrapper_spec(spec_path)?;
+    let (mut spec, _) = load_wrapper_spec(spec_path)?;
+    resolve_immutable_store_executable(&mut spec);
     let abs_out = resolve_clean_abs_path(out_dir)?;
     verify_existing_dir_not_symlink(&abs_out, "--out")?;
 
@@ -287,6 +297,26 @@ pub(super) fn run_verify(sealed_bin: &Path, output_format: OutputFormat) -> Resu
     if ok { Ok(()) } else { Err(RunError::Reported(1)) }
 }
 
+fn resolve_immutable_store_executable(spec: &mut mantle_wrap_core::WrapperSpec) {
+    if spec.executable.starts_with("/nix/store/") || spec.executable.starts_with("/mantle/store/") {
+        return;
+    }
+    let exec_path = Path::new(&spec.executable);
+    let Ok(canonical) = fs::canonicalize(exec_path) else {
+        return;
+    };
+    if canonical == exec_path {
+        return;
+    }
+    let Some(canonical_str) = canonical.to_str() else {
+        return;
+    };
+    let is_immutable_store = canonical_str.starts_with("/nix/store/") || canonical_str.starts_with("/mantle/store/");
+    if is_immutable_store && fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
+        spec.executable = canonical_str.to_string();
+    }
+}
+
 fn verify_target_executable(executable: &str, errors: &mut Vec<String>) -> bool {
     let exec_path = Path::new(executable);
     match fs::metadata(exec_path) {
@@ -332,6 +362,12 @@ fn print_inspect_human(source_kind: &str, sealed: &SealedWrapper, flag_order: Op
     let short = sealed.digest_blake3.get(..12).unwrap_or(sealed.digest_blake3.as_str());
     println!("wrapper {} (bin={}, source={source_kind}, blake3:{short})", sealed.name, sealed.bin_name);
     println!("  executable:    {}", sealed.executable);
+    if let Some(argv0) = &sealed.argv0 {
+        println!("  argv0:         {argv0}");
+    }
+    if let Some(chdir) = &sealed.chdir {
+        println!("  chdir:         {chdir}");
+    }
     println!("  config_dir:    {}", sealed.config_dir);
     println!("  clean_env:     {}", sealed.clean_env);
     if let Some(order) = flag_order {
@@ -344,6 +380,9 @@ fn print_inspect_human(source_kind: &str, sealed: &SealedWrapper, flag_order: Op
     }
     if !sealed.env_unset.is_empty() {
         println!("  env_unset:     {:?}", sealed.env_unset);
+    }
+    if !sealed.env_default.is_empty() {
+        println!("  env_default:   {} var(s)", sealed.env_default.len());
     }
     if !sealed.env.is_empty() {
         println!("  env:           {} var(s)", sealed.env.len());

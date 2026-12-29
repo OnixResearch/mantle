@@ -76,6 +76,8 @@ pub struct DoctorObservation {
     pub hm_bak_paths: Vec<String>,
     pub has_vault_socket: bool,
     pub requires_vault_credentials: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_detail: Option<String>,
 }
 
 /// Single deterministic audit check result.
@@ -341,23 +343,30 @@ fn check_hm_bak_clutter(obs: &DoctorObservation) -> DoctorCheck {
 
 fn check_vault_socket(obs: &DoctorObservation) -> DoctorCheck {
     if obs.has_vault_socket {
+        let detail = obs.vault_detail.clone().unwrap_or_else(|| String::from("aspen-vault Iroh endpoint is reachable"));
         return DoctorCheck {
             name: String::from("vault_socket"),
             status: DoctorCheckStatus::Pass,
-            detail: String::from("aspen-vault endpoint is reachable"),
+            detail,
         };
     }
     if obs.requires_vault_credentials {
+        let detail = obs.vault_detail.clone().unwrap_or_else(|| {
+            String::from("aspen-vault Iroh endpoint not reachable (required by active generation credentials)")
+        });
         return DoctorCheck {
             name: String::from("vault_socket"),
             status: DoctorCheckStatus::Warn,
-            detail: String::from("aspen-vault endpoint not reachable (required by active generation credentials)"),
+            detail,
         };
     }
+    let detail = obs.vault_detail.clone().unwrap_or_else(|| {
+        String::from("aspen-vault Iroh endpoint not configured (no credentials declared in active generation)")
+    });
     DoctorCheck {
         name: String::from("vault_socket"),
         status: DoctorCheckStatus::Pass,
-        detail: String::from("aspen-vault endpoint not present (no credentials declared in active generation)"),
+        detail,
     }
 }
 

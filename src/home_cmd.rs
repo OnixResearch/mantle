@@ -36,6 +36,7 @@ use crate::cli::args::HomeArgs;
 use crate::errors::RunError;
 use crate::home_cmd::apply::ApplyOutcome;
 use crate::home_cmd::apply::ApplyRequest;
+use crate::home_cmd::apply::CredentialsPolicy;
 use crate::home_cmd::apply::HooksPolicy;
 use crate::home_cmd::apply::PreflightPolicy;
 use crate::home_cmd::apply::RollbackOutcome;
@@ -62,10 +63,12 @@ struct ApplyCliOpts<'a> {
     manifest_path: &'a Path,
     cli_home: Option<&'a Path>,
     explicit_state_dir: Option<&'a Path>,
+    runtime_dir: Option<&'a Path>,
     expectation: GenerationExpectation,
     conflict_policy: ConflictPolicy,
     preflight_policy: PreflightPolicy,
     hooks_policy: HooksPolicy,
+    credentials_policy: CredentialsPolicy,
     output_format: OutputFormat,
 }
 
@@ -91,6 +94,8 @@ pub(crate) fn run(
             expect_generation,
             skip_preflight,
             skip_hooks,
+            skip_credentials,
+            runtime_dir,
             adopt,
         } => {
             let policy = if *adopt {
@@ -108,6 +113,11 @@ pub(crate) fn run(
             } else {
                 HooksPolicy::Run
             };
+            let credentials_policy = if *skip_credentials {
+                CredentialsPolicy::Skip
+            } else {
+                CredentialsPolicy::Materialize
+            };
             let expectation = match expect_generation {
                 Some(raw) => parse_generation_expectation(raw).map_err(|err| RunError::Eval(err.to_string()))?,
                 None => GenerationExpectation::Any,
@@ -116,10 +126,12 @@ pub(crate) fn run(
                 manifest_path: manifest,
                 cli_home: home.as_deref(),
                 explicit_state_dir,
+                runtime_dir: runtime_dir.as_deref(),
                 expectation,
                 conflict_policy: policy,
                 preflight_policy: preflight,
                 hooks_policy,
+                credentials_policy,
                 output_format,
             })
         }
@@ -213,10 +225,12 @@ fn run_apply(opts: &ApplyCliOpts<'_>) -> Result<(), RunError> {
         manifest_dir: &loaded.manifest_dir,
         home_dir: &home_dir,
         state_dir: &state_dir,
+        runtime_dir: opts.runtime_dir,
         expectation: opts.expectation,
         conflict_policy: opts.conflict_policy,
         preflight_policy: opts.preflight_policy,
         hooks_policy: opts.hooks_policy,
+        credentials_policy: opts.credentials_policy,
     };
     let outcome = execute_apply(&req)?;
     emit_apply_outcome(&home_dir, &state_dir, &outcome, opts.output_format)
@@ -309,6 +323,8 @@ fn emit_apply_outcome(
             "plan": outcome.plan,
             "hooks_executed": outcome.hooks_executed,
             "hooks_skipped": outcome.hooks_skipped,
+            "credentials_materialized": outcome.credentials_materialized,
+            "credentials_skipped": outcome.credentials_skipped,
             "error": outcome.error,
         });
         emit_json(&payload, "mantle home apply")?;

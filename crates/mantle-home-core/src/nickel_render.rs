@@ -123,6 +123,9 @@ fn render_credentials(out: &mut String, credentials: &BTreeMap<String, Credentia
         push_str_field(out, "      ", "scope", &cred.scope);
         push_str_field(out, "      ", "artifact", &cred.artifact);
         push_str_field(out, "      ", "file", &cred.file);
+        if let Some(rel) = &cred.runtime_rel_path {
+            push_str_field(out, "      ", "runtime_rel_path", rel);
+        }
         out.push_str("    },\n");
     }
     out.push_str("  },\n");
@@ -193,6 +196,6 @@ const fn ownership_mode_str(mode: FileOwnershipMode) -> &'static str {
 
 const fn credential_provider_str(provider: CredentialProvider) -> &'static str {
     match provider {
-        CredentialProvider::AspenVaultSocket => "aspen-vault-socket",
+        CredentialProvider::AspenVaultIroh => "aspen-vault-iroh",
     }
 }

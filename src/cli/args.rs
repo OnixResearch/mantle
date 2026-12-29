@@ -1849,6 +1849,16 @@ pub(crate) enum HomeAction {
         #[arg(long)]
         skip_hooks: bool,
 
+        /// Skip materializing `aspen-vault-iroh` credentials into tmpfs (records pending
+        /// credentials)
+        #[arg(long)]
+        skip_credentials: bool,
+
+        /// Override the tmpfs runtime directory for credential materialization (defaults to
+        /// `$XDG_RUNTIME_DIR`)
+        #[arg(long, value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
+
         /// Adopt unmanaged existing files or symlinks (backing them up for rollback)
         #[arg(long)]
         adopt: bool,

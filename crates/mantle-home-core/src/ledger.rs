@@ -13,6 +13,7 @@ use crate::error::HomeError;
 use crate::schema::CredentialSpec;
 use crate::schema::FileOwnershipMode;
 use crate::schema::FilePermissions;
+use crate::schema::MAX_CREDENTIALS;
 use crate::schema::MAX_RELOAD_HOOKS;
 use crate::schema::PackageSpec;
 use crate::schema::check_count_bound;
@@ -98,6 +99,10 @@ pub struct HomeGeneration {
     pub reload_hooks: BTreeMap<String, Vec<String>>,
     #[serde(default = "default_empty_backups")]
     pub backup_blobs: BTreeMap<String, BackupEntry>,
+    #[serde(default = "default_empty_strings", skip_serializing_if = "Vec::is_empty")]
+    pub pending_hooks: Vec<String>,
+    #[serde(default = "default_empty_strings", skip_serializing_if = "Vec::is_empty")]
+    pub pending_credentials: Vec<String>,
 }
 
 /// Top-level `generations.json` ledger persisted under `<state_dir>`.
@@ -295,6 +300,8 @@ fn validate_generation_entry(key: u64, record: &HomeGeneration, next_generation:
     validate_ledger_units(&record.user_units)?;
     validate_ledger_backups(&record.backup_blobs)?;
     validate_ledger_reload_hooks(&record.reload_hooks)?;
+    validate_ledger_pending_ids("ledger.pending_hooks", &record.pending_hooks, MAX_RELOAD_HOOKS)?;
+    validate_ledger_pending_ids("ledger.pending_credentials", &record.pending_credentials, MAX_CREDENTIALS)?;
     Ok(())
 }
 
@@ -374,6 +381,14 @@ fn validate_ledger_reload_hooks(hooks: &BTreeMap<String, Vec<String>>) -> Result
     Ok(())
 }
 
+fn validate_ledger_pending_ids(field: &str, ids: &[String], limit: u32) -> Result<(), HomeError> {
+    check_count_bound(ids.len(), limit, field)?;
+    for id in ids {
+        validate_identifier(field, id)?;
+    }
+    Ok(())
+}
+
 fn validate_ledger_permissions(path: &str, mode: u32) -> Result<(), HomeError> {
     FilePermissions::from_mode(mode).map_err(|_| HomeError::InvalidPermissions {
         path: path.to_string(),
@@ -411,4 +426,8 @@ fn default_empty_backups() -> BTreeMap<String, BackupEntry> {
 
 fn default_empty_generations() -> BTreeMap<u64, HomeGeneration> {
     BTreeMap::new()
+}
+
+fn default_empty_strings() -> Vec<String> {
+    Vec::new()
 }

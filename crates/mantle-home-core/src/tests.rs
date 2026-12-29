@@ -99,11 +99,12 @@ fn sample_manifest() -> HomeManifest {
 
     let mut credentials = BTreeMap::new();
     credentials.insert(String::from("swarm_key"), CredentialSpec {
-        provider: CredentialProvider::AspenVaultSocket,
+        provider: CredentialProvider::AspenVaultIroh,
         unit: String::from("onix-sync.service"),
-        scope: String::from("user"),
-        artifact: String::from("swarm-news-key"),
-        file: String::from(".config/onix/creds/swarm.key"),
+        scope: String::from("machine:aspen3"),
+        artifact: String::from("swarm-news"),
+        file: String::from("swarm.key"),
+        runtime_rel_path: Some(String::from("onix/swarm.key")),
     });
 
     let mut reload_hooks = BTreeMap::new();
@@ -172,6 +173,8 @@ fn ledger_from_manifest(manifest: &HomeManifest, generation: u64, parent: Option
         credentials: manifest.credentials.clone(),
         reload_hooks: manifest.reload_hooks.clone(),
         backup_blobs: BTreeMap::new(),
+        pending_hooks: Vec::new(),
+        pending_credentials: Vec::new(),
     };
     let mut generations = BTreeMap::new();
     generations.insert(generation, record);
@@ -696,8 +699,11 @@ fn rejects_reload_hook_on_non_reactive_files_and_invalid_credential_unit() {
     );
 
     let mut m_cred = sample_manifest();
-    m_cred.credentials.get_mut("swarm_key").expect("cred").unit = String::from("not-a-unit");
-    assert!(matches!(m_cred.validate(), Err(HomeError::InvalidUnitName { .. })));
+    m_cred.credentials.get_mut("swarm_key").expect("cred").unit = String::from("../not-a-unit");
+    assert!(matches!(
+        m_cred.validate(),
+        Err(HomeError::InvalidIdentifier { field, .. }) if field == "credentials.unit"
+    ));
 }
 
 #[test]
@@ -1264,6 +1270,7 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
         hm_bak_paths: Vec::new(),
         has_vault_socket: false,
         requires_vault_credentials: false,
+        vault_detail: None,
     };
 
     let healthy = evaluate_doctor(&base_healthy);
@@ -1411,4 +1418,70 @@ fn large_immutable_store_files_emit_source_path_and_blake3_while_small_and_mutab
     assert!(ncl.contains(&format!("source_path = \"{mantle_store_path}\"")));
     assert!(!ncl.contains(&large_nix_body));
     assert!(!ncl.contains(&large_mantle_body));
+}
+
+#[test]
+fn iroh_credentials_validate_secret_id_runtime_rel_path_and_reject_legacy_provider() {
+    let manifest = sample_manifest();
+    assert!(manifest.validate().is_ok());
+    let cred = &manifest.credentials["swarm_key"];
+    assert_eq!(cred.secret_id(), "machine:aspen3/swarm-news/swarm.key");
+    assert_eq!(cred.effective_runtime_rel_path(), "onix/swarm.key");
+
+    let mut default_rel = cred.clone();
+    default_rel.runtime_rel_path = None;
+    assert_eq!(default_rel.effective_runtime_rel_path(), "swarm-news/swarm.key");
+
+    let mut shared_manifest = sample_manifest();
+    shared_manifest.credentials.get_mut("swarm_key").expect("cred").scope = String::from("shared");
+    assert!(shared_manifest.validate().is_ok());
+    assert_eq!(shared_manifest.credentials["swarm_key"].secret_id(), "shared/swarm-news/swarm.key");
+
+    // Legacy "aspen-vault-socket" JSON is rejected.
+    let legacy_json = r#"{
+      "schema":"mantle.home-manifest.v1","version":1,"user":"brittonr",
+      "credentials":{"k":{"provider":"aspen-vault-socket","scope":"shared","artifact":"a","file":"f","unit":"u"}}
+    }"#;
+    assert!(matches!(HomeManifest::parse_json(legacy_json), Err(HomeError::InvalidManifestJson { .. })));
+
+    // Invalid scope ("user") rejected.
+    let mut bad_scope = sample_manifest();
+    bad_scope.credentials.get_mut("swarm_key").expect("cred").scope = String::from("user");
+    assert!(
+        matches!(bad_scope.validate(), Err(HomeError::InvalidIdentifier { field, .. }) if field == "credentials.scope")
+    );
+
+    // Multi-segment vault file rejected.
+    let mut bad_file = sample_manifest();
+    bad_file.credentials.get_mut("swarm_key").expect("cred").file = String::from("dir/swarm.key");
+    assert!(
+        matches!(bad_file.validate(), Err(HomeError::InvalidIdentifier { field, .. }) if field == "credentials.file")
+    );
+
+    // Traversal in runtime_rel_path rejected.
+    let mut bad_rel = sample_manifest();
+    bad_rel.credentials.get_mut("swarm_key").expect("cred").runtime_rel_path = Some(String::from("../escape.key"));
+    assert!(
+        matches!(bad_rel.validate(), Err(HomeError::InvalidRelativePath { field, .. }) if field == "credentials.runtime_rel_path")
+    );
+}
+
+#[test]
+fn plan_home_apply_merges_pending_hooks_from_active_generation() {
+    let manifest = sample_manifest();
+    let mut ledger = ledger_from_manifest(&manifest, 1, None);
+    let snap = snapshot_matching_manifest(&manifest);
+
+    // Without pending hooks and in sync -> 0 hooks, has_changes == false.
+    let clean_plan = plan_home_apply(&manifest, Some(&ledger), &snap, ConflictPolicy::FailClosed).expect("clean plan");
+    assert!(clean_plan.reload_hooks_to_run.is_empty());
+    assert!(!clean_plan.has_changes);
+
+    // With pending_hooks recorded on active generation -> merged into reload_hooks_to_run and
+    // has_changes == true!
+    ledger.generations.get_mut(&1).expect("gen 1").pending_hooks.push(String::from("niri-reload"));
+    let flush_plan = plan_home_apply(&manifest, Some(&ledger), &snap, ConflictPolicy::FailClosed).expect("flush plan");
+    assert_eq!(flush_plan.reload_hooks_to_run.len(), 1);
+    assert_eq!(flush_plan.reload_hooks_to_run[0].name, "niri-reload");
+    assert!(flush_plan.has_changes);
 }

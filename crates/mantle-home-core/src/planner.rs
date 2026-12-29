@@ -327,9 +327,10 @@ pub fn plan_home_apply(
     plan_manifest_units(&ctx, &mut accum);
     plan_removed_units(&ctx, &mut accum);
 
-    let reload_hooks_to_run = select_early_cutoff_hooks(manifest, &accum.files);
+    let reload_hooks_to_run = select_early_cutoff_hooks(manifest, active_gen, &accum.files);
     let manifest_blake3 = manifest.canonical_blake3();
-    let has_changes = compute_has_changes(active_gen, &manifest_blake3, &accum.files, &accum.user_units);
+    let has_changes =
+        compute_has_changes(active_gen, &manifest_blake3, &accum.files, &accum.user_units, &reload_hooks_to_run);
 
     Ok(HomeApplyPlan {
         manifest_blake3,
@@ -968,7 +969,11 @@ fn build_removed_unit_conflict(unit_name: &str, prev: &ManagedUnitRecord, reason
     }
 }
 
-fn select_early_cutoff_hooks(manifest: &HomeManifest, files: &[PlannedFileAction]) -> Vec<ScheduledReloadHook> {
+fn select_early_cutoff_hooks(
+    manifest: &HomeManifest,
+    active_gen: Option<&HomeGeneration>,
+    files: &[PlannedFileAction],
+) -> Vec<ScheduledReloadHook> {
     let mut triggers = BTreeMap::<String, Vec<String>>::new();
     for file in files {
         if file.mode != FileOwnershipMode::Reactive {
@@ -980,6 +985,13 @@ fn select_early_cutoff_hooks(manifest: &HomeManifest, files: &[PlannedFileAction
         if let Some(hook_name) = &file.reload_hook {
             let paths = triggers.entry(hook_name.clone()).or_insert_with(|| Vec::with_capacity(files.len()));
             paths.push(file.path.clone());
+        }
+    }
+    if let Some(active) = active_gen {
+        for pending_hook in &active.pending_hooks {
+            if manifest.reload_hooks.contains_key(pending_hook) {
+                triggers.entry(pending_hook.clone()).or_insert_with(|| alloc::vec![String::from("(pending)")]);
+            }
         }
     }
     let mut scheduled = Vec::with_capacity(triggers.len());
@@ -1697,6 +1709,7 @@ fn compute_has_changes(
     manifest_blake3: &str,
     files: &[PlannedFileAction],
     user_units: &[PlannedUnitAction],
+    reload_hooks_to_run: &[ScheduledReloadHook],
 ) -> bool {
     let has_file_mutation = files
         .iter()
@@ -1705,7 +1718,9 @@ fn compute_has_changes(
         .iter()
         .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
     let has_manifest_change = active_gen.is_none_or(|record| record.manifest_blake3 != manifest_blake3);
-    has_file_mutation || has_unit_mutation || has_manifest_change
+    let has_pending_work = !reload_hooks_to_run.is_empty()
+        || active_gen.is_some_and(|record| !record.pending_hooks.is_empty() || !record.pending_credentials.is_empty());
+    has_file_mutation || has_unit_mutation || has_manifest_change || has_pending_work
 }
 
 fn build_file_conflict(

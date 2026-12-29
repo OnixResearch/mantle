@@ -9,6 +9,8 @@ use std::process::Command;
 
 use mantle_home_core::BackupEntry;
 use mantle_home_core::ConflictPolicy;
+use mantle_home_core::CredentialProvider;
+use mantle_home_core::CredentialSpec;
 use mantle_home_core::GenerationExpectation;
 use mantle_home_core::HomeApplyPlan;
 use mantle_home_core::HomeGeneration;
@@ -31,7 +33,11 @@ use mantle_home_core::content_blake3;
 use mantle_home_core::plan_home_apply;
 use mantle_home_core::plan_home_rollback;
 use serde::Serialize;
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
+use crate::aspen_vault_iroh::SecretFetchSpec;
+use crate::aspen_vault_iroh::fetch_secrets_batch;
 use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_manifest_snapshot;
@@ -39,10 +45,14 @@ use crate::home_cmd::manifest_io::collect_rollback_snapshot;
 use crate::home_cmd::manifest_io::metadata_mode;
 use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::read_bounded_utf8;
+use crate::home_cmd::manifest_io::read_regular_file_nofollow;
+use crate::home_cmd::manifest_io::validate_cli_path;
 use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
 use crate::home_cmd::manifest_io::verify_no_symlink_escape;
 use crate::home_cmd::storage::atomic_write_bytes;
 use crate::home_cmd::storage::atomic_write_symlink;
+use crate::home_cmd::storage::ensure_private_dir;
+use crate::home_cmd::storage::gc_unreferenced_blobs;
 use crate::home_cmd::storage::lock_home_state;
 use crate::home_cmd::storage::read_optional_ledger;
 use crate::home_cmd::storage::read_verified_blob;
@@ -54,6 +64,12 @@ const MANTLE_BIN_ENV: &str = "MANTLE_BIN";
 const SYSTEMCTL_BIN: &str = "systemctl";
 const MAX_PREFLIGHT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REPO_ROOT_SEARCH_DEPTH: usize = 64;
+const CREDENTIAL_FILE_MODE: u32 = 0o600;
+const RUNTIME_CREDS_SUBDIR: &str = "mantle-home/credentials";
+#[cfg(target_os = "linux")]
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+#[cfg(target_os = "linux")]
+const RAMFS_MAGIC: u64 = 0x8584_58f6;
 
 /// Whether to execute `manifest.preflight_workflow` before applying changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,16 +85,25 @@ pub(super) enum HooksPolicy {
     Skip,
 }
 
+/// Whether to materialize `aspen-vault-iroh` credentials into tmpfs or record them as pending.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CredentialsPolicy {
+    Materialize,
+    Skip,
+}
+
 /// Inputs for transactional `mantle home apply`.
 pub(super) struct ApplyRequest<'a> {
     pub(super) manifest: &'a HomeManifest,
     pub(super) manifest_dir: &'a Path,
     pub(super) home_dir: &'a Path,
     pub(super) state_dir: &'a Path,
+    pub(super) runtime_dir: Option<&'a Path>,
     pub(super) expectation: GenerationExpectation,
     pub(super) conflict_policy: ConflictPolicy,
     pub(super) preflight_policy: PreflightPolicy,
     pub(super) hooks_policy: HooksPolicy,
+    pub(super) credentials_policy: CredentialsPolicy,
 }
 
 /// Result of executing one early-cutoff reactive reload hook.
@@ -105,6 +130,8 @@ pub(super) struct ApplyOutcome {
     pub(super) plan: HomeApplyPlan,
     pub(super) hooks_executed: Vec<HookRunRecord>,
     pub(super) hooks_skipped: Vec<ScheduledReloadHook>,
+    pub(super) credentials_materialized: Vec<String>,
+    pub(super) credentials_skipped: Vec<String>,
     pub(super) error: Option<String>,
 }
 
@@ -163,7 +190,38 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
         return Ok(conflict_outcome(plan));
     }
 
-    if !plan.has_changes && ledger.active_generation.is_some() {
+    let has_file_or_unit_mutation = plan
+        .files
+        .iter()
+        .any(|f| matches!(f.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove))
+        || plan
+            .user_units
+            .iter()
+            .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+    let has_manifest_change = ledger.active().is_none_or(|g| g.manifest_blake3 != plan.manifest_blake3);
+    let has_hooks_to_flush = req.hooks_policy == HooksPolicy::Run && !plan.reload_hooks_to_run.is_empty();
+    let has_creds_to_materialize = !req.manifest.credentials.is_empty()
+        && req.credentials_policy == CredentialsPolicy::Materialize
+        && (ledger.active().is_some_and(|g| !g.pending_credentials.is_empty())
+            || !all_credentials_present_on_runtime_dir(req));
+
+    let needs_apply = ledger.active_generation.is_none()
+        || has_file_or_unit_mutation
+        || has_manifest_change
+        || has_hooks_to_flush
+        || has_creds_to_materialize;
+
+    if !needs_apply {
+        let skipped_hooks = if req.hooks_policy == HooksPolicy::Skip {
+            plan.reload_hooks_to_run.clone()
+        } else {
+            Vec::new()
+        };
+        let skipped_creds = if req.credentials_policy == CredentialsPolicy::Skip {
+            req.manifest.credentials.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
         return Ok(ApplyOutcome {
             ok: true,
             applied: false,
@@ -174,7 +232,9 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
             preflight_ran: is_preflight_ran,
             plan,
             hooks_executed: Vec::new(),
-            hooks_skipped: Vec::new(),
+            hooks_skipped: skipped_hooks,
+            credentials_materialized: Vec::new(),
+            credentials_skipped: skipped_creds,
             error: None,
         });
     }
@@ -285,6 +345,20 @@ fn commit_apply_transaction(
     plan: HomeApplyPlan,
     is_preflight_ran: bool,
 ) -> Result<ApplyOutcome, RunError> {
+    // Validate tmpfs runtime dir & fetch Iroh credentials BEFORE mutating any `$HOME` files so
+    // non-tmpfs runtime dirs or unreachable vaults fail closed without side effects.
+    let prepared_creds =
+        if !req.manifest.credentials.is_empty() && req.credentials_policy == CredentialsPolicy::Materialize {
+            match prepare_credentials_for_tmpfs(req.runtime_dir, &req.manifest.credentials) {
+                Ok(prepared) => Some(prepared),
+                Err(err) => {
+                    return Ok(preflight_apply_failure(plan, is_preflight_ran, err.message().to_string()));
+                }
+            }
+        } else {
+            None
+        };
+
     fs::create_dir_all(req.home_dir)
         .map_err(|err| RunError::Internal(format!("creating home directory '{}': {err}", req.home_dir.display())))?;
 
@@ -303,10 +377,30 @@ fn commit_apply_transaction(
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, Vec::new(), detail));
     }
 
+    let (credentials_materialized, credentials_skipped, pending_credentials) = if let Some(prepared) = prepared_creds {
+        match write_prepared_credentials(prepared) {
+            Ok(names) => (names, Vec::new(), Vec::new()),
+            Err(err) => {
+                let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
+                maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+                let detail = combine_rollback_message(err.message(), rb_err);
+                return Ok(rollback_apply_outcome(plan, is_preflight_ran, Vec::new(), detail));
+            }
+        }
+    } else if !req.manifest.credentials.is_empty() && req.credentials_policy == CredentialsPolicy::Skip {
+        let names: Vec<String> = req.manifest.credentials.keys().cloned().collect();
+        (Vec::new(), names.clone(), names)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
     maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
 
-    let (hooks_executed, hooks_skipped) = if req.hooks_policy == HooksPolicy::Skip {
-        (Vec::new(), plan.reload_hooks_to_run.clone())
+    let (hooks_executed, hooks_skipped, pending_hooks) = if req.hooks_policy == HooksPolicy::Skip {
+        let mut pending: Vec<String> = plan.reload_hooks_to_run.iter().map(|h| h.name.clone()).collect();
+        pending.sort();
+        pending.dedup();
+        (Vec::new(), plan.reload_hooks_to_run.clone(), pending)
     } else {
         let (executed, hook_failure) = run_scheduled_hooks(req.home_dir, &plan.reload_hooks_to_run);
         if let Some(fail_msg) = hook_failure {
@@ -315,12 +409,12 @@ fn commit_apply_transaction(
             let detail = combine_rollback_message(&fail_msg, rb_err);
             return Ok(rollback_apply_outcome(plan, is_preflight_ran, executed, detail));
         }
-        (executed, Vec::new())
+        (executed, Vec::new(), Vec::new())
     };
 
     let new_gen_id = plan.next_generation;
-    let generation = build_generation_record(req.manifest, &plan, staged);
-    let _pruned = ledger.prune_oldest_non_active(MAX_GENERATIONS.saturating_sub(1));
+    let generation = build_generation_record(req.manifest, &plan, staged, pending_hooks, pending_credentials);
+    let pruned = ledger.prune_oldest_non_active(MAX_GENERATIONS.saturating_sub(1));
     ledger.generations.insert(new_gen_id, generation);
     ledger.active_generation = Some(new_gen_id);
     ledger.next_generation = new_gen_id.saturating_add(1);
@@ -329,6 +423,12 @@ fn commit_apply_transaction(
         maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, hooks_executed, detail));
+    }
+
+    if !pruned.is_empty()
+        && let Err(err) = gc_unreferenced_blobs(req.state_dir, ledger)
+    {
+        tracing::debug!("post-prune blob GC warning: {}", err.message());
     }
 
     Ok(ApplyOutcome {
@@ -342,6 +442,8 @@ fn commit_apply_transaction(
         plan,
         hooks_executed,
         hooks_skipped,
+        credentials_materialized,
+        credentials_skipped,
         error: None,
     })
 }
@@ -657,11 +759,11 @@ fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<BackupEntry
         return Ok(BackupEntry::Symlink { target: target_utf8 });
     }
     if meta.is_file() {
-        let bytes = read_bounded_bytes(full_path, u64::from(MAX_CONTENT_BYTES))?;
+        let (bytes, fd_meta) = read_regular_file_nofollow(full_path, u64::from(MAX_CONTENT_BYTES))?;
         let blob_blake3 = store_blob(state_dir, &bytes)?;
         return Ok(BackupEntry::RegularFile {
             blob_blake3,
-            permissions: metadata_mode(&meta),
+            permissions: metadata_mode(&fd_meta),
         });
     }
     Err(RunError::Build(format!("refusing to overwrite non-file entry at '{}'", full_path.display())))
@@ -960,7 +1062,177 @@ fn resolve_file_payload_bytes(spec: &mantle_home_core::HomeFileSpec) -> Result<V
     Err(RunError::Internal("file spec has neither content nor source_path".to_string()))
 }
 
-fn build_generation_record(manifest: &HomeManifest, plan: &HomeApplyPlan, staged: StagedGeneration) -> HomeGeneration {
+struct PreparedCredentials {
+    runtime_dir: PathBuf,
+    items: Vec<(String, String, Zeroizing<Vec<u8>>)>,
+}
+
+fn prepare_credentials_for_tmpfs(
+    explicit_runtime_dir: Option<&Path>,
+    credentials: &BTreeMap<String, CredentialSpec>,
+) -> Result<PreparedCredentials, RunError> {
+    let runtime_dir = resolve_and_verify_tmpfs_runtime_dir(explicit_runtime_dir)?;
+    let mut ordered = Vec::<(&str, &CredentialSpec, String)>::with_capacity(credentials.len());
+    for (name, cred) in credentials {
+        match cred.provider {
+            CredentialProvider::AspenVaultIroh => {
+                ordered.push((name.as_str(), cred, cred.secret_id()));
+            }
+        }
+    }
+    let specs: Vec<SecretFetchSpec<'_>> = ordered
+        .iter()
+        .map(|(_, cred, secret_id)| SecretFetchSpec {
+            id: secret_id.as_str(),
+            unit: cred.unit.as_str(),
+            machine: None,
+            capability_token: None,
+        })
+        .collect();
+    let fetched = fetch_secrets_batch(&specs)
+        .map_err(|err| RunError::Build(format!("fetching credentials over aspen-vault Iroh: {err}")))?;
+    if fetched.len() != ordered.len() {
+        return Err(RunError::Build(String::from("aspen-vault-iroh batch response count mismatch")));
+    }
+    let items = ordered
+        .into_iter()
+        .zip(fetched)
+        .map(|((name, cred, _), secret)| (name.to_string(), cred.effective_runtime_rel_path(), secret))
+        .collect();
+    Ok(PreparedCredentials { runtime_dir, items })
+}
+
+fn write_prepared_credentials(mut prepared: PreparedCredentials) -> Result<Vec<String>, RunError> {
+    let mantle_home_dir = prepared.runtime_dir.join("mantle-home");
+    verify_no_symlink_escape(&prepared.runtime_dir, Path::new("mantle-home"), "runtime credential root")?;
+    ensure_private_dir(&mantle_home_dir, "runtime mantle-home directory")?;
+
+    let creds_root = prepared.runtime_dir.join(RUNTIME_CREDS_SUBDIR);
+    verify_no_symlink_escape(&prepared.runtime_dir, Path::new(RUNTIME_CREDS_SUBDIR), "runtime credentials directory")?;
+    ensure_private_dir(&creds_root, "runtime credentials directory")?;
+
+    let mut written = Vec::with_capacity(prepared.items.len());
+    for (cred_name, rel_str, mut secret_bytes) in prepared.items.drain(..) {
+        let rel_path = Path::new(&rel_str);
+        verify_no_symlink_escape(&creds_root, rel_path, "runtime credential path")?;
+        let dest = creds_root.join(rel_path);
+        ensure_private_ancestor_dirs(&creds_root, rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&dest)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            secret_bytes.zeroize();
+            return Err(RunError::Build(format!(
+                "refusing symlink or non-regular credential target '{}'",
+                dest.display()
+            )));
+        }
+        let write_res = atomic_write_bytes(&dest, &secret_bytes, CREDENTIAL_FILE_MODE);
+        secret_bytes.zeroize();
+        write_res?;
+        written.push(cred_name);
+    }
+    Ok(written)
+}
+
+fn ensure_private_ancestor_dirs(root: &Path, rel_path: &Path) -> Result<(), RunError> {
+    let Some(parent_rel) = rel_path.parent() else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in parent_rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            cur.push(part);
+            ensure_private_dir(&cur, "runtime credential subdirectory")?;
+        }
+    }
+    Ok(())
+}
+
+fn all_credentials_present_on_runtime_dir(req: &ApplyRequest<'_>) -> bool {
+    if req.manifest.credentials.is_empty() {
+        return true;
+    }
+    let Ok(runtime_dir) = resolve_and_verify_tmpfs_runtime_dir(req.runtime_dir) else {
+        return false;
+    };
+    let creds_root = runtime_dir.join(RUNTIME_CREDS_SUBDIR);
+    for cred in req.manifest.credentials.values() {
+        let dest = creds_root.join(cred.effective_runtime_rel_path());
+        let ok = fs::symlink_metadata(&dest).is_ok_and(|meta| {
+            !meta.file_type().is_symlink() && meta.is_file() && metadata_mode(&meta) == CREDENTIAL_FILE_MODE
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_and_verify_tmpfs_runtime_dir(explicit: Option<&Path>) -> Result<PathBuf, RunError> {
+    let raw_dir = if let Some(dir) = explicit {
+        validate_cli_path(dir, "--runtime-dir")?;
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            current_dir_or_error()?.join(dir)
+        }
+    } else {
+        let env_dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).ok_or_else(|| {
+            RunError::Build(String::from(
+                "cannot materialize credentials: $XDG_RUNTIME_DIR is unset (pass --runtime-dir or --skip-credentials)",
+            ))
+        })?;
+        let path = PathBuf::from(env_dir);
+        if !path.is_absolute() {
+            return Err(RunError::Build(format!(
+                "$XDG_RUNTIME_DIR must be an absolute path, got '{}'",
+                path.display()
+            )));
+        }
+        path
+    };
+
+    let canonical = fs::canonicalize(&raw_dir).map_err(|err| {
+        RunError::Build(format!(
+            "runtime directory '{}' does not exist or cannot be resolved: {err}",
+            raw_dir.display()
+        ))
+    })?;
+    let meta = fs::metadata(&canonical)
+        .map_err(|err| RunError::Build(format!("stat runtime directory '{}': {err}", canonical.display())))?;
+    if !meta.is_dir() {
+        return Err(RunError::Build(format!("runtime directory '{}' is not a directory", canonical.display())));
+    }
+    verify_path_is_tmpfs_or_ramfs(&canonical)?;
+    Ok(canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_path_is_tmpfs_or_ramfs(dir: &Path) -> Result<(), RunError> {
+    let stat = rustix::fs::statfs(dir)
+        .map_err(|err| RunError::Build(format!("statfs on runtime directory '{}': {err}", dir.display())))?;
+    let magic = u64::try_from(stat.f_type).unwrap_or(0);
+    if magic != TMPFS_MAGIC && magic != RAMFS_MAGIC {
+        return Err(RunError::Build(format!(
+            "refusing to materialize plaintext credentials outside tmpfs/ramfs: '{}' is on filesystem magic 0x{magic:x} (never write plaintext secrets to persistent disk)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_path_is_tmpfs_or_ramfs(_dir: &Path) -> Result<(), RunError> {
+    Ok(())
+}
+
+fn build_generation_record(
+    manifest: &HomeManifest,
+    plan: &HomeApplyPlan,
+    staged: StagedGeneration,
+    pending_hooks: Vec<String>,
+    pending_credentials: Vec<String>,
+) -> HomeGeneration {
     HomeGeneration {
         generation: plan.next_generation,
         parent_generation: plan.from_generation,
@@ -972,6 +1244,28 @@ fn build_generation_record(manifest: &HomeManifest, plan: &HomeApplyPlan, staged
         credentials: manifest.credentials.clone(),
         reload_hooks: manifest.reload_hooks.clone(),
         backup_blobs: staged.backup_blobs,
+        pending_hooks,
+        pending_credentials,
+    }
+}
+
+fn preflight_apply_failure(plan: HomeApplyPlan, is_preflight_ran: bool, error: String) -> ApplyOutcome {
+    let from_generation = plan.from_generation;
+    let manifest_blake3 = plan.manifest_blake3.clone();
+    ApplyOutcome {
+        ok: false,
+        applied: false,
+        rolled_back: false,
+        from_generation,
+        active_generation: from_generation,
+        manifest_blake3,
+        preflight_ran: is_preflight_ran,
+        plan,
+        hooks_executed: Vec::new(),
+        hooks_skipped: Vec::new(),
+        credentials_materialized: Vec::new(),
+        credentials_skipped: Vec::new(),
+        error: Some(error),
     }
 }
 
@@ -990,6 +1284,8 @@ fn conflict_outcome(plan: HomeApplyPlan) -> ApplyOutcome {
         plan,
         hooks_executed: Vec::new(),
         hooks_skipped: Vec::new(),
+        credentials_materialized: Vec::new(),
+        credentials_skipped: Vec::new(),
         error: Some(format!(
             "refused to apply: {count} fail-closed conflict(s) detected (pass --adopt to back up and replace unmanaged targets)"
         )),
@@ -1032,6 +1328,8 @@ fn rollback_apply_outcome(
         plan,
         hooks_executed,
         hooks_skipped: Vec::new(),
+        credentials_materialized: Vec::new(),
+        credentials_skipped: Vec::new(),
         error: Some(error),
     }
 }

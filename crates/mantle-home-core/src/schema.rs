@@ -59,8 +59,8 @@ pub enum FileOwnershipMode {
 /// Supported secret credential broker providers.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum CredentialProvider {
-    #[serde(rename = "aspen-vault-socket")]
-    AspenVaultSocket,
+    #[serde(rename = "aspen-vault-iroh")]
+    AspenVaultIroh,
 }
 
 /// Validated POSIX file permission mode (`0o001..=0o777`, no setuid/setgid/sticky bits).
@@ -217,15 +217,32 @@ impl HomeFileSpec {
     }
 }
 
-/// Declarative credential projection mediated by `aspen-vault-socket` (zero plaintext secrets).
+/// Declarative credential projection mediated by `aspen-vault-iroh` (zero plaintext secrets).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialSpec {
     pub provider: CredentialProvider,
-    pub unit: String,
     pub scope: String,
     pub artifact: String,
     pub file: String,
+    pub unit: String,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub runtime_rel_path: Option<String>,
+}
+
+impl CredentialSpec {
+    /// Canonical `aspen-vault` secret identifier `<scope>/<artifact>/<file>`.
+    pub fn secret_id(&self) -> String {
+        format!("{}/{}/{}", self.scope, self.artifact, self.file)
+    }
+
+    /// Relative destination path under `<runtime_dir>/mantle-home/credentials/`.
+    pub fn effective_runtime_rel_path(&self) -> String {
+        match &self.runtime_rel_path {
+            Some(rel) => rel.clone(),
+            None => format!("{}/{}", self.artifact, self.file),
+        }
+    }
 }
 
 /// Top-level `mantle.home-manifest.v1` declarative home manifest.
@@ -290,7 +307,7 @@ impl HomeManifest {
         validate_files(&self.files, &self.reload_hooks)?;
         validate_user_units(&self.user_units)?;
         validate_credentials(&self.credentials)?;
-        validate_no_path_overlaps(&self.files, &self.user_units, &self.credentials)?;
+        validate_no_path_overlaps(&self.files, &self.user_units)?;
         Ok(())
     }
 
@@ -636,22 +653,104 @@ fn validate_user_units(units: &BTreeMap<String, String>) -> Result<(), HomeError
     Ok(())
 }
 
-fn validate_credentials(credentials: &BTreeMap<String, CredentialSpec>) -> Result<(), HomeError> {
-    check_count_bound(credentials.len(), MAX_CREDENTIALS, "credentials")?;
-    for (name, cred) in credentials {
-        validate_identifier("credentials.name", name)?;
-        validate_unit_name(&cred.unit)?;
-        validate_identifier("credentials.scope", &cred.scope)?;
-        validate_identifier("credentials.artifact", &cred.artifact)?;
-        validate_relative_home_path("credentials.file", &cred.file)?;
+const MAX_VAULT_HOST_BYTES: u32 = 64;
+
+fn validate_vault_scope(field: &str, scope: &str) -> Result<(), HomeError> {
+    if scope == "shared" {
+        return Ok(());
+    }
+    let Some(host) = scope.strip_prefix("machine:") else {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: scope.to_string(),
+            reason: String::from("must be 'shared' or 'machine:<host>'"),
+        });
+    };
+    if host.is_empty() {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: scope.to_string(),
+            reason: String::from("machine host must not be empty"),
+        });
+    }
+    check_byte_bound(host.len(), MAX_VAULT_HOST_BYTES, field)?;
+    let is_first_ok = host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !is_first_ok || !is_rest_ok || host.contains("..") {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: scope.to_string(),
+            reason: String::from("machine host must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'"),
+        });
     }
     Ok(())
+}
+
+fn validate_vault_segment(field: &str, value: &str) -> Result<(), HomeError> {
+    if value.is_empty() {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: value.to_string(),
+            reason: String::from("must not be empty"),
+        });
+    }
+    check_byte_bound(value.len(), MAX_IDENTIFIER_BYTES, field)?;
+    let is_first_ok = value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !is_first_ok || !is_rest_ok || value.contains("..") {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: value.to_string(),
+            reason: String::from("must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_vault_unit(field: &str, unit: &str) -> Result<(), HomeError> {
+    if unit.is_empty() {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: unit.to_string(),
+            reason: String::from("must not be empty"),
+        });
+    }
+    check_byte_bound(unit.len(), MAX_IDENTIFIER_BYTES, field)?;
+    let is_first_ok = unit.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'));
+    if !is_first_ok || !is_rest_ok || unit.contains("..") {
+        return Err(HomeError::InvalidIdentifier {
+            field: field.to_string(),
+            value: unit.to_string(),
+            reason: String::from("must match ^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$ without '..'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_credentials(credentials: &BTreeMap<String, CredentialSpec>) -> Result<(), HomeError> {
+    check_count_bound(credentials.len(), MAX_CREDENTIALS, "credentials")?;
+    let mut runtime_paths = BTreeSet::<String>::new();
+    for (name, cred) in credentials {
+        validate_identifier("credentials.name", name)?;
+        validate_vault_scope("credentials.scope", &cred.scope)?;
+        validate_vault_segment("credentials.artifact", &cred.artifact)?;
+        validate_vault_segment("credentials.file", &cred.file)?;
+        validate_vault_unit("credentials.unit", &cred.unit)?;
+        if let Some(rel) = &cred.runtime_rel_path {
+            validate_relative_home_path("credentials.runtime_rel_path", rel)?;
+        }
+        let eff_rel = cred.effective_runtime_rel_path();
+        if !runtime_paths.insert(eff_rel.clone()) {
+            return Err(HomeError::DuplicateTargetPath { path: eff_rel });
+        }
+    }
+    check_path_set_overlaps(&runtime_paths)
 }
 
 fn validate_no_path_overlaps(
     files: &BTreeMap<String, HomeFileSpec>,
     units: &BTreeMap<String, String>,
-    credentials: &BTreeMap<String, CredentialSpec>,
 ) -> Result<(), HomeError> {
     let mut all_paths = BTreeSet::<String>::new();
     for path in files.keys() {
@@ -665,14 +764,11 @@ fn validate_no_path_overlaps(
             return Err(HomeError::DuplicateTargetPath { path: rel });
         }
     }
-    for cred in credentials.values() {
-        if !all_paths.insert(cred.file.clone()) {
-            return Err(HomeError::DuplicateTargetPath {
-                path: cred.file.clone(),
-            });
-        }
-    }
-    for path in &all_paths {
+    check_path_set_overlaps(&all_paths)
+}
+
+fn check_path_set_overlaps(all_paths: &BTreeSet<String>) -> Result<(), HomeError> {
+    for path in all_paths {
         for (idx, byte) in path.bytes().enumerate() {
             if byte == b'/' {
                 let ancestor = &path[..idx];
@@ -974,11 +1070,12 @@ fn hash_credentials(hasher: &mut blake3::Hasher, credentials: &BTreeMap<String, 
     hash_len(hasher, credentials.len());
     for (name, cred) in credentials {
         hash_str(hasher, name);
-        hash_str(hasher, "aspen-vault-socket");
+        hash_str(hasher, "aspen-vault-iroh");
         hash_str(hasher, &cred.unit);
         hash_str(hasher, &cred.scope);
         hash_str(hasher, &cred.artifact);
         hash_str(hasher, &cred.file);
+        hash_opt_str(hasher, cred.runtime_rel_path.as_deref());
     }
 }
 

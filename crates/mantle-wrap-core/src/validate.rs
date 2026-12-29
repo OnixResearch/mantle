@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::error::WrapCoreError;
 use crate::schema::BLAKE3_HEX_LEN;
+use crate::schema::CONFIG_DIR_PLACEHOLDER;
 use crate::schema::FlagNode;
 use crate::schema::MAX_CONFIG_FILE_BYTES;
 use crate::schema::MAX_CONFIG_FILES;
@@ -33,6 +34,39 @@ use crate::schema::WrapperConfigFile;
 use crate::schema::WrapperCredential;
 use crate::schema::WrapperSpec;
 
+const MAX_VAULT_HOST_BYTES: u32 = 64;
+const FORBIDDEN_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "LD_CONFIG",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "PROMPT_COMMAND",
+    "GCONV_PATH",
+];
+const SECRET_VALUE_MARKERS: &[&str] = &[
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN EC PRIVATE KEY",
+    "BEGIN PGP PRIVATE KEY",
+    "AGE-SECRET-KEY-",
+    "ghp_",
+    "github_pat_",
+    "sk-",
+    "AKIA",
+    "xoxb-",
+    "xoxp-",
+    "AIza",
+    "glpat-",
+];
+
 /// Validate all schema, path, env, flag, config file, and credential invariants of `WrapperSpec`.
 pub(crate) fn validate_wrapper_spec(spec: &WrapperSpec) -> Result<(), WrapCoreError> {
     if spec.schema != WRAPPER_SPEC_SCHEMA {
@@ -50,12 +84,19 @@ pub(crate) fn validate_wrapper_spec(spec: &WrapperSpec) -> Result<(), WrapCoreEr
     validate_safe_token("name", &spec.name)?;
     validate_bin_name(&spec.bin_name)?;
     validate_absolute_path("executable", &spec.executable, false)?;
+    if let Some(argv0) = &spec.argv0 {
+        validate_argv0(argv0)?;
+    }
+    if let Some(chdir) = &spec.chdir {
+        validate_spec_chdir(chdir)?;
+    }
     validate_env_section(&spec.env_keep, &spec.env_unset, &spec.env)?;
+    validate_env_default(&spec.env_default)?;
     validate_path_mutations("path_prepend", &spec.path_prepend)?;
     validate_path_mutations("path_append", &spec.path_append)?;
     validate_flags(&spec.flags)?;
     validate_config_files(&spec.config_files)?;
-    validate_credentials(&spec.credentials, &spec.env)?;
+    validate_credentials(&spec.credentials, &spec.env, &spec.env_default)?;
     Ok(())
 }
 
@@ -77,14 +118,21 @@ pub(crate) fn validate_sealed_wrapper(sealed: &SealedWrapper) -> Result<(), Wrap
     validate_safe_token("name", &sealed.name)?;
     validate_bin_name(&sealed.bin_name)?;
     validate_absolute_path("executable", &sealed.executable, false)?;
+    if let Some(argv0) = &sealed.argv0 {
+        validate_argv0(argv0)?;
+    }
+    if let Some(chdir) = &sealed.chdir {
+        validate_absolute_path("chdir", chdir, false)?;
+    }
     validate_absolute_path("config_dir", &sealed.config_dir, false)?;
     validate_env_section(&sealed.env_keep, &sealed.env_unset, &sealed.env)?;
+    validate_env_default(&sealed.env_default)?;
     validate_path_mutations("path_prepend", &sealed.path_prepend)?;
     validate_path_mutations("path_append", &sealed.path_append)?;
     validate_arg_list("prepend_args", &sealed.prepend_args)?;
     validate_arg_list("append_args", &sealed.append_args)?;
     validate_config_digests(&sealed.config_files_digests)?;
-    validate_credentials(&sealed.credentials, &sealed.env)?;
+    validate_credentials(&sealed.credentials, &sealed.env, &sealed.env_default)?;
     Ok(())
 }
 
@@ -346,23 +394,128 @@ fn validate_no_config_overlaps(sorted_keys: &[&str]) -> Result<(), WrapCoreError
     Ok(())
 }
 
+fn validate_argv0(argv0: &str) -> Result<(), WrapCoreError> {
+    if argv0.is_empty() {
+        return Err(invalid_token("argv0", argv0, "must not be empty"));
+    }
+    check_bound(argv0.len(), MAX_PATH_BYTES, "argv0")?;
+    if argv0.contains('\0') || argv0.chars().any(char::is_control) {
+        return Err(invalid_token("argv0", argv0, "must not contain NUL or control characters"));
+    }
+    Ok(())
+}
+
+fn validate_spec_chdir(chdir: &str) -> Result<(), WrapCoreError> {
+    if chdir == CONFIG_DIR_PLACEHOLDER {
+        return Ok(());
+    }
+    if let Some(rest) = chdir.strip_prefix(CONFIG_DIR_PLACEHOLDER) {
+        let Some(rel) = rest.strip_prefix('/') else {
+            return Err(invalid_path("chdir", chdir, "${CONFIG_DIR} must be followed by '/' or end of path"));
+        };
+        return validate_relative_config_path(rel).map_err(|err| invalid_path("chdir", chdir, &err.to_string()));
+    }
+    if chdir.contains(CONFIG_DIR_PLACEHOLDER) {
+        return Err(invalid_path("chdir", chdir, "${CONFIG_DIR} is only permitted at the start of chdir"));
+    }
+    validate_absolute_path("chdir", chdir, false)
+}
+
+fn validate_vault_scope(field: &str, scope: &str) -> Result<(), WrapCoreError> {
+    if scope == "shared" {
+        return Ok(());
+    }
+    let Some(host) = scope.strip_prefix("machine:") else {
+        return Err(invalid_token(field, scope, "must be 'shared' or 'machine:<host>'"));
+    };
+    if host.is_empty() {
+        return Err(invalid_token(field, scope, "machine host must not be empty"));
+    }
+    check_bound(host.len(), MAX_VAULT_HOST_BYTES, field)?;
+    let is_first_ok = host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !is_first_ok || !is_rest_ok || host.contains("..") {
+        return Err(invalid_token(
+            field,
+            scope,
+            "machine host must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vault_unit(field: &str, unit: &str) -> Result<(), WrapCoreError> {
+    if unit.is_empty() {
+        return Err(invalid_token(field, unit, "must not be empty"));
+    }
+    check_bound(unit.len(), MAX_TOKEN_BYTES, field)?;
+    let is_first_ok = unit.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = unit.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'));
+    if !is_first_ok || !is_rest_ok || unit.contains("..") {
+        return Err(invalid_token(field, unit, "must match ^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$ without '..'"));
+    }
+    Ok(())
+}
+
+fn reject_forbidden_env_var(field: &str, name: &str) -> Result<(), WrapCoreError> {
+    if FORBIDDEN_ENV_VARS.iter().any(|&forbidden| forbidden.eq_ignore_ascii_case(name)) {
+        return Err(invalid_env(field, name, "forbidden security-sensitive environment variable"));
+    }
+    Ok(())
+}
+
+fn reject_secret_pattern(name: &str, value: &str) -> Result<(), WrapCoreError> {
+    for &marker in SECRET_VALUE_MARKERS {
+        if value.contains(marker) {
+            return Err(WrapCoreError::InvalidEnvValue {
+                name: name.to_string(),
+                reason: String::from(
+                    "env_default value matches forbidden plaintext secret pattern; use aspen-vault-iroh credentials",
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_default(env_default: &BTreeMap<String, String>) -> Result<(), WrapCoreError> {
+    check_bound(env_default.len(), MAX_ENV_ENTRIES, "env_default")?;
+    for (name, value) in env_default {
+        validate_env_var_name("env_default", name)?;
+        reject_forbidden_env_var("env_default", name)?;
+        check_bound(value.len(), MAX_ENV_VALUE_BYTES, "env_default.value")?;
+        if value.contains('\0') {
+            return Err(WrapCoreError::InvalidEnvValue {
+                name: name.clone(),
+                reason: String::from("environment variable value must not contain NUL bytes"),
+            });
+        }
+        reject_secret_pattern(name, value)?;
+    }
+    Ok(())
+}
+
 fn validate_credentials(
     credentials: &BTreeMap<String, WrapperCredential>,
     env: &BTreeMap<String, String>,
+    env_default: &BTreeMap<String, String>,
 ) -> Result<(), WrapCoreError> {
     check_bound(credentials.len(), MAX_CREDENTIALS, "credentials")?;
     let mut seen_env_vars = BTreeSet::<&str>::new();
     for (name, cred) in credentials {
         validate_safe_token("credentials.name", name)?;
-        validate_safe_token("credentials.scope", &cred.scope)?;
+        validate_vault_scope("credentials.scope", &cred.scope)?;
         validate_safe_token("credentials.artifact", &cred.artifact)?;
+        validate_safe_token("credentials.file", &cred.file)?;
+        validate_vault_unit("credentials.unit", &cred.unit)?;
         validate_env_var_name("credentials.env_var", &cred.env_var)?;
+        reject_forbidden_env_var("credentials.env_var", &cred.env_var)?;
         if !seen_env_vars.insert(cred.env_var.as_str()) {
             return Err(WrapCoreError::DuplicateCredentialEnvVar {
                 env_var: cred.env_var.clone(),
             });
         }
-        if env.contains_key(&cred.env_var) {
+        if env.contains_key(&cred.env_var) || env_default.contains_key(&cred.env_var) {
             return Err(WrapCoreError::CredentialEnvConflict {
                 env_var: cred.env_var.clone(),
             });

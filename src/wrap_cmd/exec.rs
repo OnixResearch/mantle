@@ -1,5 +1,5 @@
-//! Zero-shell `wrap-exec` fast-path (`execve`), `aspen-vault-socket` credential resolution,
-//! and ephemeral `mantle wrap run` executor.
+//! Zero-shell `wrap-exec` fast-path (`execve`), direct-LAN Iroh `aspen-vault-iroh`
+//! (`ALPN /onix/secrets/1`) credential resolution, and ephemeral `mantle wrap run` executor.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -16,9 +16,11 @@ use mantle_wrap_core::WrapperSpec;
 use mantle_wrap_core::compute_exec_env;
 use mantle_wrap_core::parse_and_verify_sealed_executable;
 use mantle_wrap_core::resolve_wrapper;
-use serde::Deserialize;
-use serde::Serialize;
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
+use crate::aspen_vault_iroh::SecretFetchSpec;
+use crate::aspen_vault_iroh::fetch_secrets_batch;
 use crate::errors::RunError;
 use crate::wrap_cmd::io::MAX_SEALED_WRAPPER_BYTES;
 use crate::wrap_cmd::io::has_unsafe_mode_bits;
@@ -31,28 +33,10 @@ use crate::wrap_cmd::io::set_private_dir_mode;
 use crate::wrap_cmd::io::verify_config_files_on_disk;
 
 const DEFAULT_EMPTY_CONFIG_DIR: &str = "/var/empty";
-const ASPEN_VAULT_CRED_REQ_SCHEMA: &str = "aspen-vault-cred-req.v1";
-#[cfg(unix)]
-const MAX_VAULT_RESPONSE_BYTES: u64 = 64 * 1024;
-#[cfg(unix)]
-const VAULT_IO_TIMEOUT_SECS: u64 = 2;
 
 struct AmbientEnv {
     utf8: BTreeMap<String, String>,
     raw_non_utf8: Vec<(OsString, OsString)>,
-}
-
-#[derive(Serialize)]
-struct VaultCredRequest<'a> {
-    schema: &'static str,
-    scope: &'a str,
-    artifact: &'a str,
-}
-
-#[derive(Deserialize)]
-struct VaultCredResponse {
-    value: Option<String>,
-    error: Option<String>,
 }
 
 /// Fast-path dispatcher invoked directly from `main()` BEFORE Clap parses arguments whenever
@@ -64,7 +48,8 @@ struct VaultCredResponse {
 /// 2. BLAKE3 seal and canonical payload integrity (`parse_and_verify_sealed_executable`).
 /// 3. Every `sealed.config_files_digests` file on disk (`O_NOFOLLOW`, no symlink escapes, safe mode
 ///    bits, constant-time BLAKE3 match).
-/// 4. Any declared `aspen-vault-socket` credentials (fail-closed exit `1` if socket/fetch fails).
+/// 4. Any declared `aspen-vault-iroh` credentials over ALPN `/onix/secrets/1` (fail-closed exit `1`
+///    if Iroh target/key/fetch fails).
 ///
 /// Then computes the final environment (never panicking on non-UTF-8 ambient env vars) and
 /// replaces the process via `execve` on Unix (zero child shell, zero Clap interference).
@@ -123,7 +108,7 @@ pub fn exec_sealed_wrapper_from_os_args(args: &[OsString]) -> ExitCode {
     }
 
     let ambient = collect_ambient_env();
-    let resolved_creds = match resolve_vault_credentials(&sealed.credentials, &ambient.utf8) {
+    let resolved_creds = match resolve_vault_credentials(&sealed.credentials) {
         Ok(creds) => creds,
         Err(err) => {
             eprintln!("mantle wrap-exec: credential resolution failed: {err}");
@@ -135,7 +120,7 @@ pub fn exec_sealed_wrapper_from_os_args(args: &[OsString]) -> ExitCode {
 }
 
 /// Evaluate `<SPEC>`, materialize any `config_files` into an ephemeral `0700` temp directory
-/// (cleaned up on exit), resolve any declared `aspen-vault-socket` credentials (fail-closed),
+/// (cleaned up on exit), resolve any declared `aspen-vault-iroh` credentials (fail-closed),
 /// apply `compute_exec_env` + DAG-resolved flags, and run `<executable>` forwarding its exact
 /// exit status.
 pub(super) fn run_spec_ephemeral(spec_path: &Path, user_args: &[OsString]) -> Result<(), RunError> {
@@ -164,7 +149,7 @@ pub(super) fn run_spec_ephemeral(spec_path: &Path, user_args: &[OsString]) -> Re
     }
 
     let ambient = collect_ambient_env();
-    let resolved_creds = match resolve_vault_credentials(&resolved.sealed.credentials, &ambient.utf8) {
+    let resolved_creds = match resolve_vault_credentials(&resolved.sealed.credentials) {
         Ok(creds) => creds,
         Err(err) => {
             drop(temp_dir);
@@ -178,7 +163,8 @@ pub(super) fn run_spec_ephemeral(spec_path: &Path, user_args: &[OsString]) -> Re
         RunError::Internal(format!("executing wrapped binary '{}': {err}", resolved.sealed.executable))
     })?;
 
-    // Explicitly drop ephemeral config directory before returning exit status.
+    // Explicitly drop ephemeral config directory and zeroized credentials before returning.
+    drop(resolved_creds);
     drop(temp_dir);
 
     forward_exit_status(status)
@@ -187,7 +173,7 @@ pub(super) fn run_spec_ephemeral(spec_path: &Path, user_args: &[OsString]) -> Re
 fn exec_sealed_now(
     sealed: &SealedWrapper,
     ambient: &AmbientEnv,
-    resolved_creds: &BTreeMap<String, String>,
+    resolved_creds: &BTreeMap<String, Zeroizing<String>>,
     user_args: &[OsString],
 ) -> ExitCode {
     let mut cmd = build_exec_command(sealed, ambient, resolved_creds, user_args);
@@ -220,15 +206,20 @@ fn exec_sealed_now(
 fn build_exec_command(
     sealed: &SealedWrapper,
     ambient: &AmbientEnv,
-    resolved_creds: &BTreeMap<String, String>,
+    resolved_creds: &BTreeMap<String, Zeroizing<String>>,
     user_args: &[OsString],
 ) -> Command {
-    let mut final_utf8 = compute_exec_env(sealed, &ambient.utf8);
-    for (env_var, secret_value) in resolved_creds {
-        final_utf8.insert(env_var.clone(), secret_value.clone());
-    }
+    let final_utf8 = compute_exec_env(sealed, &ambient.utf8);
 
     let mut cmd = Command::new(&sealed.executable);
+    #[cfg(unix)]
+    if let Some(argv0) = &sealed.argv0 {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(argv0);
+    }
+    if let Some(chdir) = &sealed.chdir {
+        cmd.current_dir(chdir);
+    }
     cmd.args(&sealed.prepend_args);
     cmd.args(user_args);
     cmd.args(&sealed.append_args);
@@ -240,6 +231,7 @@ fn build_exec_command(
             let is_overridden = raw_key.to_str().is_some_and(|key| {
                 sealed.env_unset.iter().any(|u| u == key)
                     || final_utf8.contains_key(key)
+                    || resolved_creds.contains_key(key)
                     || (mutates_path && key == "PATH")
             });
             if !is_overridden {
@@ -248,6 +240,9 @@ fn build_exec_command(
         }
     }
     cmd.envs(&final_utf8);
+    for (env_var, secret_value) in resolved_creds {
+        cmd.env(env_var, secret_value.as_str());
+    }
     cmd
 }
 
@@ -269,148 +264,64 @@ fn collect_ambient_env() -> AmbientEnv {
     AmbientEnv { utf8, raw_non_utf8 }
 }
 
-/// Resolve all declared `aspen-vault-socket` credentials over the local Unix socket, failing
-/// closed whenever `!credentials.is_empty()` and the socket is unavailable or any fetch fails.
+/// Resolve all declared `aspen-vault-iroh` credentials over direct-LAN Iroh QUIC
+/// (`ALPN /onix/secrets/1`), failing closed whenever `!credentials.is_empty()` and any fetch fails.
 fn resolve_vault_credentials(
     credentials: &BTreeMap<String, WrapperCredential>,
-    ambient_utf8: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, Zeroizing<String>>, String> {
     if credentials.is_empty() {
         return Ok(BTreeMap::new());
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = ambient_utf8;
-        Err(String::from("aspen-vault-socket credentials require a Unix host"))
-    }
-
-    #[cfg(unix)]
-    {
-        let sock_path = discover_aspen_vault_socket(ambient_utf8)?;
-        let mut resolved = BTreeMap::new();
-        for (cred_name, cred) in credentials {
-            match cred.provider {
-                CredentialProvider::AspenVaultSocket => {
-                    let value = fetch_vault_credential(&sock_path, cred_name, cred)?;
-                    resolved.insert(cred.env_var.clone(), value);
-                }
+    let mut ordered_entries = Vec::<(&str, &WrapperCredential, String)>::with_capacity(credentials.len());
+    for (cred_name, cred) in credentials {
+        match cred.provider {
+            CredentialProvider::AspenVaultIroh => {
+                ordered_entries.push((cred_name.as_str(), cred, cred.secret_id()));
             }
         }
-        Ok(resolved)
     }
-}
+    let specs: Vec<SecretFetchSpec<'_>> = ordered_entries
+        .iter()
+        .map(|(_, cred, secret_id)| SecretFetchSpec {
+            id: secret_id.as_str(),
+            unit: cred.unit.as_str(),
+            machine: None,
+            capability_token: None,
+        })
+        .collect();
 
-#[cfg(unix)]
-fn discover_aspen_vault_socket(ambient_utf8: &BTreeMap<String, String>) -> Result<std::path::PathBuf, String> {
-    use std::os::unix::fs::FileTypeExt;
-    use std::path::PathBuf;
+    let fetched = fetch_secrets_batch(&specs)?;
+    if fetched.len() != ordered_entries.len() {
+        return Err(String::from("aspen-vault-iroh batch response count mismatch"));
+    }
 
-    if let Some(explicit_os) = std::env::var_os("ASPEN_VAULT_SOCKET") {
-        let is_blank = explicit_os.is_empty() || explicit_os.to_str().is_some_and(|text| text.trim().is_empty());
-        if !is_blank {
-            let explicit_path = PathBuf::from(&explicit_os);
-            if let Ok(meta) = std::fs::metadata(&explicit_path)
-                && meta.file_type().is_socket()
-            {
-                return Ok(explicit_path);
+    let mut resolved = BTreeMap::new();
+    for ((cred_name, cred, _), mut secret_bytes) in ordered_entries.into_iter().zip(fetched) {
+        if secret_bytes.contains(&0) {
+            secret_bytes.zeroize();
+            return Err(format!("aspen-vault returned NUL byte in credential '{cred_name}'"));
+        }
+        let raw_vec = std::mem::take(&mut *secret_bytes);
+        let value = match String::from_utf8(raw_vec) {
+            Ok(text) => Zeroizing::new(text),
+            Err(err) => {
+                let mut invalid_bytes = err.into_bytes();
+                invalid_bytes.zeroize();
+                return Err(format!("aspen-vault returned non-UTF-8 bytes for env credential '{cred_name}'"));
             }
-            return Err(format!(
-                "explicit $ASPEN_VAULT_SOCKET '{}' is missing or not a Unix socket",
-                explicit_path.display()
-            ));
-        }
+        };
+        resolved.insert(cred.env_var.clone(), value);
     }
-
-    let mut candidates = Vec::<PathBuf>::with_capacity(4);
-    if let Some(xdg_runtime) = ambient_utf8.get("XDG_RUNTIME_DIR")
-        && !xdg_runtime.trim().is_empty()
-    {
-        let base = PathBuf::from(xdg_runtime);
-        candidates.push(base.join("aspen-vault/vault.sock"));
-        candidates.push(base.join("aspen-vault.sock"));
-    }
-    candidates.push(PathBuf::from("/run/aspen-vault/vault.sock"));
-    candidates.push(PathBuf::from("/run/aspen-vault.sock"));
-
-    for candidate in &candidates {
-        if let Ok(meta) = std::fs::metadata(candidate)
-            && meta.file_type().is_socket()
-        {
-            return Ok(candidate.clone());
-        }
-    }
-
-    Err(String::from(
-        "aspen-vault-socket unavailable (checked $XDG_RUNTIME_DIR/aspen-vault/vault.sock, $XDG_RUNTIME_DIR/aspen-vault.sock, /run/aspen-vault/vault.sock, /run/aspen-vault.sock)",
-    ))
-}
-
-#[cfg(unix)]
-fn fetch_vault_credential(sock_path: &Path, cred_name: &str, cred: &WrapperCredential) -> Result<String, String> {
-    use std::io::BufRead;
-    use std::io::BufReader;
-    use std::io::Read;
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let timeout = Duration::from_secs(VAULT_IO_TIMEOUT_SECS);
-    let mut stream = UnixStream::connect(sock_path).map_err(|err| {
-        format!("connecting to aspen-vault socket '{}' for '{cred_name}': {err}", sock_path.display())
-    })?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("setting read timeout on aspen-vault socket: {err}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("setting write timeout on aspen-vault socket: {err}"))?;
-
-    let req = VaultCredRequest {
-        schema: ASPEN_VAULT_CRED_REQ_SCHEMA,
-        scope: &cred.scope,
-        artifact: &cred.artifact,
-    };
-    let mut req_line =
-        serde_json::to_string(&req).map_err(|err| format!("serializing vault request for '{cred_name}': {err}"))?;
-    req_line.push('\n');
-    stream
-        .write_all(req_line.as_bytes())
-        .map_err(|err| format!("sending vault request for '{cred_name}': {err}"))?;
-    stream.flush().map_err(|err| format!("flushing vault request for '{cred_name}': {err}"))?;
-
-    let mut reader = BufReader::new(stream.take(MAX_VAULT_RESPONSE_BYTES.saturating_add(1)));
-    let mut resp_line = String::new();
-    let read_bytes = reader
-        .read_line(&mut resp_line)
-        .map_err(|err| format!("reading vault response for '{cred_name}': {err}"))?;
-    if read_bytes == 0 {
-        return Err(format!("aspen-vault closed connection without response for '{cred_name}'"));
-    }
-    let exceeds = u64::try_from(resp_line.len()).map_or(true, |n| n > MAX_VAULT_RESPONSE_BYTES);
-    if exceeds {
-        return Err(format!("aspen-vault response for '{cred_name}' exceeds {MAX_VAULT_RESPONSE_BYTES} byte limit"));
-    }
-
-    let trimmed = resp_line.trim_end_matches(['\r', '\n']);
-    let parsed: VaultCredResponse = serde_json::from_str(trimmed)
-        .map_err(|err| format!("invalid JSON from aspen-vault for '{cred_name}': {err}"))?;
-    if let Some(err_msg) = parsed.error {
-        return Err(format!("aspen-vault denied '{cred_name}': {err_msg}"));
-    }
-    let Some(value) = parsed.value else {
-        return Err(format!("aspen-vault response for '{cred_name}' missing 'value' field"));
-    };
-    if value.contains('\0') {
-        return Err(format!("aspen-vault returned NUL byte in credential '{cred_name}'"));
-    }
-    Ok(value)
+    Ok(resolved)
 }
 
 fn spec_references_config_dir(spec: &WrapperSpec) -> bool {
     let in_env = spec.env.values().any(|val| val.contains(CONFIG_DIR_PLACEHOLDER));
+    let in_env_default = spec.env_default.values().any(|val| val.contains(CONFIG_DIR_PLACEHOLDER));
+    let in_chdir = spec.chdir.as_deref().is_some_and(|dir| dir.contains(CONFIG_DIR_PLACEHOLDER));
     let in_flags = spec.flags.iter().any(|node| node.args.iter().any(|arg| arg.contains(CONFIG_DIR_PLACEHOLDER)));
-    in_env || in_flags
+    in_env || in_env_default || in_chdir || in_flags
 }
 
 fn forward_exit_status(status: ExitStatus) -> Result<(), RunError> {

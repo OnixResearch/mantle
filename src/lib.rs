@@ -7,6 +7,7 @@
 mod ambient_env;
 mod artifact_cmd;
 mod aspen_mesh_cmd;
+pub mod aspen_vault_iroh;
 mod ast_grep_evidence;
 mod attest_cmd;
 pub mod bootstrap;

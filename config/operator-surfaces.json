@@ -3020,6 +3020,8 @@
         "--log-level",
         "--nix-compat",
         "--remote-binding-config",
+        "--runtime-dir",
+        "--skip-credentials",
         "--skip-hooks",
         "--skip-preflight",
         "--state-dir",

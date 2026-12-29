@@ -43,8 +43,8 @@ pub const MAX_PERMISSION_MODE: u32 = 0o777;
 /// Supported secret credential broker providers (zero plaintext secrets).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum CredentialProvider {
-    #[serde(rename = "aspen-vault-socket")]
-    AspenVaultSocket,
+    #[serde(rename = "aspen-vault-iroh")]
+    AspenVaultIroh,
 }
 
 /// Validated POSIX file permission mode (`0o001..=0o777`, no setuid/setgid/sticky bits).
@@ -155,14 +155,23 @@ pub struct WrapperConfigFile {
     pub permissions: FilePermissions,
 }
 
-/// One runtime credential binding mediated by `aspen-vault-socket` (zero plaintext secrets).
+/// One runtime credential binding mediated by `aspen-vault-iroh` (zero plaintext secrets).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WrapperCredential {
     pub provider: CredentialProvider,
     pub scope: String,
     pub artifact: String,
+    pub file: String,
+    pub unit: String,
     pub env_var: String,
+}
+
+impl WrapperCredential {
+    /// Return the canonical `aspen-vault` secret identifier `<scope>/<artifact>/<file>`.
+    pub fn secret_id(&self) -> String {
+        format!("{}/{}/{}", self.scope, self.artifact, self.file)
+    }
 }
 
 /// Top-level `mantle.wrapper.v1` declarative wrapper specification.
@@ -174,12 +183,18 @@ pub struct WrapperSpec {
     pub name: String,
     pub bin_name: String,
     pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chdir: Option<String>,
     #[serde(default = "default_false")]
     pub clean_env: bool,
     #[serde(default = "default_empty_strings")]
     pub env_keep: Vec<String>,
     #[serde(default = "default_empty_strings")]
     pub env_unset: Vec<String>,
+    #[serde(default = "default_empty_string_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_default: BTreeMap<String, String>,
     #[serde(default = "default_empty_string_map")]
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_empty_strings")]
@@ -220,10 +235,16 @@ pub struct SealedWrapper {
     pub name: String,
     pub bin_name: String,
     pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chdir: Option<String>,
     pub config_dir: String,
     pub clean_env: bool,
     pub env_keep: Vec<String>,
     pub env_unset: Vec<String>,
+    #[serde(default = "default_empty_string_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_default: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub path_prepend: Vec<String>,
     pub path_append: Vec<String>,

@@ -1,20 +1,23 @@
 //! Durable ledger persistence (`generations.json`), locking, and BLAKE3 backup blob store.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
 use fs2::FileExt;
+use mantle_home_core::BackupEntry;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::MAX_CONTENT_BYTES;
 use mantle_home_core::content_blake3;
 use mantle_home_core::validate_blake3_hex;
 
 use crate::errors::RunError;
-use crate::home_cmd::manifest_io::read_bounded_bytes;
+use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 
 const LEDGER_FILE_NAME: &str = "generations.json";
 const LOCK_FILE_NAME: &str = "home.lock";
@@ -53,23 +56,48 @@ pub(super) fn lock_home_state(state_dir: &Path) -> Result<HomeStateLock, RunErro
     Ok(HomeStateLock { _file: file })
 }
 
-/// Read `<state_dir>/generations.json` if present (pure read, zero mutations).
+/// Read `<state_dir>/generations.json` if present (pure read, zero mutations, `O_NOFOLLOW`).
 pub(super) fn read_optional_ledger(state_dir: &Path) -> Result<Option<HomeLedger>, RunError> {
     let ledger_path = state_dir.join(LEDGER_FILE_NAME);
-    let meta = match fs::symlink_metadata(&ledger_path) {
-        Ok(meta) => meta,
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&ledger_path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(RunError::Internal(format!("inspecting '{}': {err}", ledger_path.display())));
+            return Err(RunError::Internal(format!(
+                "opening home generation ledger '{}' (no-follow): {err}",
+                ledger_path.display()
+            )));
         }
     };
+    let meta = file
+        .metadata()
+        .map_err(|err| RunError::Internal(format!("stat '{}': {err}", ledger_path.display())))?;
     if !meta.is_file() {
         return Err(RunError::Internal(format!(
             "home generation ledger '{}' is not a regular file",
             ledger_path.display()
         )));
     }
-    let bytes = read_bounded_bytes(&ledger_path, MAX_LEDGER_BYTES)?;
+    let limit = MAX_LEDGER_BYTES.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", ledger_path.display())))?;
+    let len_u64 = u64::try_from(bytes.len())
+        .map_err(|_| RunError::Internal(format!("ledger '{}' size overflows u64", ledger_path.display())))?;
+    if len_u64 > MAX_LEDGER_BYTES {
+        return Err(RunError::Internal(format!(
+            "ledger '{}' exceeds maximum size of {MAX_LEDGER_BYTES} bytes",
+            ledger_path.display()
+        )));
+    }
     let ledger: HomeLedger = serde_json::from_slice(&bytes)
         .map_err(|err| RunError::Internal(format!("parsing '{}': {err}", ledger_path.display())))?;
     ledger
@@ -92,28 +120,33 @@ pub(super) fn write_ledger_atomically(state_dir: &Path, ledger: &HomeLedger) -> 
 }
 
 /// Store content-addressed bytes under `<state_dir>/blobs/<blake3>` and return the hex digest.
+///
+/// Rejects symlinks and non-regular files at the destination path without following symlinks.
 pub(super) fn store_blob(state_dir: &Path, bytes: &[u8]) -> Result<String, RunError> {
     let digest = content_blake3(bytes);
     ensure_private_dir(state_dir, "mantle home state directory")?;
     let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
     ensure_private_dir(&blobs_dir, "blob store")?;
     let blob_path = blobs_dir.join(&digest);
-    if fs::symlink_metadata(&blob_path).is_ok() {
-        let existing = read_bounded_bytes(&blob_path, u64::from(MAX_CONTENT_BYTES))?;
-        if content_blake3(&existing) == digest {
-            set_path_mode(&blob_path, BLOB_MODE)?;
-            return Ok(digest);
+    match open_regular_nofollow_optional(&blob_path)? {
+        Some(file) => {
+            let existing = read_opened_file_bounded(&file, &blob_path, u64::from(MAX_CONTENT_BYTES))?;
+            if content_blake3(&existing) == digest {
+                set_file_mode(&file, &blob_path, BLOB_MODE)?;
+                return Ok(digest);
+            }
         }
+        None => {}
     }
     atomic_write_bytes(&blob_path, bytes, BLOB_MODE)?;
     Ok(digest)
 }
 
-/// Load and BLAKE3-verify a stored backup blob from `<state_dir>/blobs/<blake3>`.
+/// Load and BLAKE3-verify a stored backup blob from `<state_dir>/blobs/<blake3>` via `O_NOFOLLOW`.
 pub(super) fn read_verified_blob(state_dir: &Path, expected_blake3: &str) -> Result<Vec<u8>, RunError> {
     validate_blake3_hex("blob_blake3", expected_blake3).map_err(|err| RunError::Internal(err.to_string()))?;
     let blob_path = state_dir.join(BLOBS_DIR_NAME).join(expected_blake3);
-    let bytes = read_bounded_bytes(&blob_path, u64::from(MAX_CONTENT_BYTES)).map_err(|err| {
+    let (bytes, _) = read_regular_file_nofollow(&blob_path, u64::from(MAX_CONTENT_BYTES)).map_err(|err| {
         RunError::Internal(format!(
             "missing or unreadable rollback blob '{}' in {}: {}",
             expected_blake3,
@@ -131,7 +164,50 @@ pub(super) fn read_verified_blob(state_dir: &Path, expected_blake3: &str) -> Res
     Ok(bytes)
 }
 
-/// Atomically write `bytes` with `mode` to `dest` via sibling temp file + `sync_all` + `rename`.
+/// Garbage-collect any regular blob files under `<state_dir>/blobs/` that are no longer referenced
+/// by any generation remaining in `ledger`.
+pub(super) fn gc_unreferenced_blobs(state_dir: &Path, ledger: &HomeLedger) -> Result<usize, RunError> {
+    let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
+    let read_dir = match fs::read_dir(&blobs_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(RunError::Internal(format!("reading blob store '{}' for GC: {err}", blobs_dir.display())));
+        }
+    };
+    let referenced = collect_referenced_blobs(ledger);
+    let mut removed: usize = 0;
+    for item in read_dir.flatten() {
+        let name = item.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if validate_blake3_hex("blob_gc", name_str).is_err() || referenced.contains(name_str) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed = removed.saturating_add(1),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(RunError::Internal(format!("removing unreferenced blob '{}': {err}", path.display())));
+            }
+        }
+    }
+    if removed > 0 {
+        fsync_parent_dir(&blobs_dir)?;
+    }
+    Ok(removed)
+}
+
+/// Atomically write `bytes` with `mode` to `dest` via sibling temp file + `sync_all` + `rename` +
+/// parent-directory `fsync`.
 pub(super) fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), RunError> {
     let parent = dest
         .parent()
@@ -153,10 +229,11 @@ pub(super) fn atomic_write_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result
             dest.display()
         )));
     }
+    fsync_parent_dir(parent)?;
     Ok(())
 }
 
-/// Atomically replace `dest` with a symlink pointing to `link_target`.
+/// Atomically replace `dest` with a symlink pointing to `link_target` and `fsync` the parent dir.
 pub(super) fn atomic_write_symlink(dest: &Path, link_target: &str) -> Result<(), RunError> {
     let parent = dest
         .parent()
@@ -172,24 +249,25 @@ pub(super) fn atomic_write_symlink(dest: &Path, link_target: &str) -> Result<(),
             dest.display()
         )));
     }
+    fsync_parent_dir(parent)?;
     Ok(())
 }
 
-fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<(), RunError> {
-    file.write_all(bytes)
-        .map_err(|err| RunError::Internal(format!("writing temp file '{}': {err}", tmp_path.display())))?;
-    set_file_mode(file, tmp_path, mode)?;
-    file.sync_all()
-        .map_err(|err| RunError::Internal(format!("syncing temp file '{}': {err}", tmp_path.display())))?;
-    Ok(())
-}
-
-fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), RunError> {
+/// Ensure `dir` exists as a real non-symlink directory with private `0o700` permissions.
+pub(super) fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), RunError> {
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| RunError::Internal(format!("creating parent of {label} '{}': {err}", dir.display())))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(RunError::Eval(format!("refusing symlink for {label} '{}'", dir.display())));
+        }
+        if !meta.is_dir() {
+            return Err(RunError::Eval(format!("{label} '{}' exists and is not a directory", dir.display())));
+        }
     }
     #[cfg(unix)]
     {
@@ -209,7 +287,100 @@ fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), RunError> {
         fs::create_dir_all(dir)
             .map_err(|err| RunError::Internal(format!("creating {label} '{}': {err}", dir.display())))?;
     }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| RunError::Internal(format!("inspecting {label} '{}': {err}", dir.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RunError::Eval(format!("refusing non-directory or symlink {label} '{}'", dir.display())));
+    }
     set_path_mode(dir, STATE_DIR_MODE)
+}
+
+fn collect_referenced_blobs(ledger: &HomeLedger) -> BTreeSet<String> {
+    let mut referenced = BTreeSet::new();
+    for gen_rec in ledger.generations.values() {
+        for rec in gen_rec.files.values() {
+            if let Some(blob) = &rec.blob_blake3 {
+                referenced.insert(blob.clone());
+            }
+        }
+        for rec in gen_rec.user_units.values() {
+            referenced.insert(rec.blob_blake3.clone());
+        }
+        for backup in gen_rec.backup_blobs.values() {
+            if let BackupEntry::RegularFile { blob_blake3, .. } = backup {
+                referenced.insert(blob_blake3.clone());
+            }
+        }
+    }
+    referenced
+}
+
+fn open_regular_nofollow_optional(path: &Path) -> Result<Option<File>, RunError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(RunError::Eval(format!(
+                "refusing unreadable or symlinked blob '{}' (no-follow): {err}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("blob path '{}' is not a regular file", path.display())));
+    }
+    Ok(Some(file))
+}
+
+fn read_opened_file_bounded(mut file: &File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| RunError::Internal(format!("reading '{}': {err}", path.display())))?;
+    let len_u64 = u64::try_from(bytes.len())
+        .map_err(|_| RunError::Internal(format!("file '{}' size overflows u64", path.display())))?;
+    if len_u64 > max_bytes {
+        return Err(RunError::Eval(format!(
+            "file '{}' exceeds maximum bounded read size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn fsync_parent_dir(parent: &Path) -> Result<(), RunError> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent).map_err(|err| {
+            RunError::Internal(format!("opening parent directory '{}' for fsync: {err}", parent.display()))
+        })?;
+        dir.sync_all()
+            .map_err(|err| RunError::Internal(format!("fsyncing parent directory '{}': {err}", parent.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<(), RunError> {
+    file.write_all(bytes)
+        .map_err(|err| RunError::Internal(format!("writing temp file '{}': {err}", tmp_path.display())))?;
+    set_file_mode(file, tmp_path, mode)?;
+    file.sync_all()
+        .map_err(|err| RunError::Internal(format!("syncing temp file '{}': {err}", tmp_path.display())))?;
+    Ok(())
 }
 
 fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {

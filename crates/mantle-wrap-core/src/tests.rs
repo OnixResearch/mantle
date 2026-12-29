@@ -35,9 +35,11 @@ fn sample_spec() -> WrapperSpec {
 
     let mut credentials = BTreeMap::new();
     credentials.insert(String::from("api_token"), WrapperCredential {
-        provider: CredentialProvider::AspenVaultSocket,
-        scope: String::from("user"),
-        artifact: String::from("my-app-api-token"),
+        provider: CredentialProvider::AspenVaultIroh,
+        scope: String::from("machine:aspen3"),
+        artifact: String::from("my-app"),
+        file: String::from("api.token"),
+        unit: String::from("my-app.service"),
         env_var: String::from("MY_APP_API_TOKEN"),
     });
 
@@ -47,9 +49,12 @@ fn sample_spec() -> WrapperSpec {
         name: String::from("my-app-wrapper"),
         bin_name: String::from("my-app"),
         executable: String::from("/usr/bin/env"),
+        argv0: None,
+        chdir: None,
         clean_env: false,
         env_keep: vec![String::from("HOME"), String::from("TERM")],
         env_unset: vec![String::from("DEBUG")],
+        env_default: BTreeMap::new(),
         env,
         path_prepend: vec![String::from("/mantle/bin")],
         path_append: vec![String::from("/usr/local/bin")],
@@ -421,4 +426,76 @@ fn validation_rejects_malformed_specs_paths_permissions_and_credentials() {
     assert!(FilePermissions::from_mode(0o1000).is_err());
     assert!(FilePermissions::parse_octal("0888").is_err());
     assert_eq!(FilePermissions::parse_octal("0640").expect("0640").mode(), 0o640);
+
+    // Old aspen-vault-socket provider is rejected; aspen-vault-iroh is accepted
+    let old_provider_json = r#"{
+      "schema":"mantle.wrapper.v1","version":1,"name":"a","bin_name":"a","executable":"/bin/true",
+      "credentials":{"k":{"provider":"aspen-vault-socket","scope":"shared","artifact":"app","file":"tok","unit":"u","env_var":"TOK"}}
+    }"#;
+    assert!(matches!(WrapperSpec::parse_json(old_provider_json), Err(WrapCoreError::InvalidJson { .. })));
+
+    // Scope validation: "shared" and "machine:<host>" allowed; "user" rejected
+    let mut shared_spec = sample_spec();
+    shared_spec.credentials.get_mut("api_token").expect("cred").scope = String::from("shared");
+    assert!(shared_spec.validate().is_ok());
+    assert_eq!(shared_spec.credentials["api_token"].secret_id(), "shared/my-app/api.token");
+    assert_eq!(sample_spec().credentials["api_token"].secret_id(), "machine:aspen3/my-app/api.token");
+
+    let mut bad_scope = sample_spec();
+    bad_scope.credentials.get_mut("api_token").expect("cred").scope = String::from("user");
+    assert!(
+        matches!(bad_scope.validate(), Err(WrapCoreError::InvalidToken { field, .. }) if field == "credentials.scope")
+    );
+
+    let mut bad_file = sample_spec();
+    bad_file.credentials.get_mut("api_token").expect("cred").file = String::from("sub/file");
+    assert!(
+        matches!(bad_file.validate(), Err(WrapCoreError::InvalidToken { field, .. }) if field == "credentials.file")
+    );
+
+    let mut bad_unit = sample_spec();
+    bad_unit.credentials.get_mut("api_token").expect("cred").unit = String::from("../evil");
+    assert!(
+        matches!(bad_unit.validate(), Err(WrapCoreError::InvalidToken { field, .. }) if field == "credentials.unit")
+    );
+}
+
+#[test]
+fn ergonomic_argv0_env_default_and_chdir_validate_substitute_and_execute() {
+    let mut spec = sample_spec();
+    spec.argv0 = Some(String::from("my-custom-argv0"));
+    spec.chdir = Some(String::from("${CONFIG_DIR}/work"));
+    spec.env_default.insert(String::from("THEME"), String::from("${CONFIG_DIR}/theme.toml"));
+    spec.env_default.insert(String::from("TERM"), String::from("fallback-term"));
+
+    let resolved = resolve_wrapper(&spec, "/opt/my-app/config").expect("resolve ergonomic spec");
+    assert_eq!(resolved.sealed.argv0.as_deref(), Some("my-custom-argv0"));
+    assert_eq!(resolved.sealed.chdir.as_deref(), Some("/opt/my-app/config/work"));
+    assert_eq!(resolved.sealed.env_default["THEME"], "/opt/my-app/config/theme.toml");
+
+    let rendered = render_sealed_executable("/usr/bin/mantle", &resolved.sealed).expect("render");
+    let verified = parse_and_verify_sealed_executable(&rendered).expect("verify");
+    assert_eq!(verified, resolved.sealed);
+
+    // env_default sets THEME (missing in inherited) but preserves inherited TERM
+    let mut inherited = BTreeMap::new();
+    inherited.insert(String::from("TERM"), String::from("xterm-256color"));
+    let exec_env = compute_exec_env(&resolved.sealed, &inherited);
+    assert_eq!(exec_env.get("THEME").map(String::as_str), Some("/opt/my-app/config/theme.toml"));
+    assert_eq!(exec_env.get("TERM").map(String::as_str), Some("xterm-256color"));
+
+    // Forbidden env var in env_default rejected
+    let mut bad_env_default = sample_spec();
+    bad_env_default.env_default.insert(String::from("LD_PRELOAD"), String::from("/tmp/evil.so"));
+    assert!(matches!(bad_env_default.validate(), Err(WrapCoreError::InvalidEnvVar { .. })));
+
+    // Plaintext secret pattern in env_default rejected
+    let mut secret_default = sample_spec();
+    secret_default.env_default.insert(String::from("API_DEFAULT"), String::from("ghp_1234567890abcdef"));
+    assert!(matches!(secret_default.validate(), Err(WrapCoreError::InvalidEnvValue { .. })));
+
+    // Traversal in chdir rejected
+    let mut bad_chdir = sample_spec();
+    bad_chdir.chdir = Some(String::from("${CONFIG_DIR}/../escape"));
+    assert!(matches!(bad_chdir.validate(), Err(WrapCoreError::InvalidPath { .. })));
 }

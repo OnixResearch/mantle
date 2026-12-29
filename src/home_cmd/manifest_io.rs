@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Component;
 use std::path::Path;
@@ -180,9 +181,39 @@ pub(super) fn collect_rollback_snapshot(
     })
 }
 
-/// Read bounded bytes from a file path, rejecting files larger than `max_bytes`.
+/// Read bounded bytes from a file path, verifying `file.metadata()?.is_file()` on the opened fd
+/// and rejecting files larger than `max_bytes`.
 pub(super) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
     let file = File::open(path).map_err(|err| RunError::Internal(format!("opening {}: {err}", path.display())))?;
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat {}: {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
+    }
+    read_file_bounded(file, path, max_bytes)
+}
+
+/// Open `path` with `O_NOFOLLOW` on Unix, verify `file.metadata()?.is_file()` on the opened fd,
+/// and return `(bytes, metadata)` without any `symlink_metadata` -> `File::open` TOCTOU window.
+pub(super) fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, fs::Metadata), RunError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|err| RunError::Internal(format!("opening '{}' (no-follow): {err}", path.display())))?;
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
+    }
+    let bytes = read_file_bounded(file, path, max_bytes)?;
+    Ok((bytes, meta))
+}
+
+fn read_file_bounded(file: File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
     let limit = max_bytes.saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit)
@@ -381,10 +412,10 @@ fn inspect_relative_target(home_dir: &Path, rel_path: &str) -> Result<FsEntrySta
         return Ok(FsEntryState::Directory);
     }
     if meta.is_file() {
-        let bytes = read_bounded_bytes(&full_path, u64::from(MAX_CONTENT_BYTES))?;
+        let (bytes, fd_meta) = read_regular_file_nofollow(&full_path, u64::from(MAX_CONTENT_BYTES))?;
         return Ok(FsEntryState::RegularFile {
             blake3: content_blake3(&bytes),
-            mode: metadata_full_mode(&meta),
+            mode: metadata_full_mode(&fd_meta),
         });
     }
     Ok(FsEntryState::SpecialFile)

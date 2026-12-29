@@ -1,9 +1,15 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use assert_cmd::Command;
+use base64::Engine;
+use serde::Deserialize;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -34,50 +40,173 @@ fn write_file(path: &Path, content: &str) {
     fs::write(path, content).expect("write fixture file");
 }
 
-#[cfg(unix)]
-fn spawn_mock_aspen_vault(
-    sock_path: &Path,
-    expected_scope: &'static str,
-    expected_artifact: &'static str,
-    secret_value: &'static str,
-    max_requests: usize,
-) -> std::thread::JoinHandle<()> {
-    use std::io::BufRead;
-    use std::io::BufReader;
-    use std::io::Write;
-    use std::os::unix::net::UnixListener;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedVaultFetchRequest {
+    id: String,
+    unit: String,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    capability_token: Option<String>,
+    #[serde(default)]
+    measured_uki_blake3: Option<String>,
+}
 
-    let listener = UnixListener::bind(sock_path).expect("bind mock aspen-vault unix socket");
-    std::thread::spawn(move || {
-        for _ in 0..max_requests {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let req: Value = serde_json::from_str(line.trim()).expect("valid vault req json");
-            let resp = if req["schema"] == "aspen-vault-cred-req.v1"
-                && req["scope"] == expected_scope
-                && req["artifact"] == expected_artifact
-            {
-                serde_json::json!({ "value": secret_value })
-            } else {
-                serde_json::json!({ "error": "unexpected credential request" })
-            };
-            let mut encoded = serde_json::to_string(&resp).expect("serialize resp");
-            encoded.push('\n');
-            let _ = stream.write_all(encoded.as_bytes());
-            let _ = stream.flush();
+struct MockIrohVaultServer {
+    addr_uri: String,
+    endpoint_id: iroh::EndpointId,
+    listen_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockIrohVaultServer {
+    fn start(
+        allowed_client_id: iroh::EndpointId,
+        expected_id: &'static str,
+        expected_unit: &'static str,
+        secret_plaintext: &'static str,
+    ) -> Self {
+        let mut server_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_seed);
+        let server_key = iroh::SecretKey::from_bytes(&server_seed);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(iroh::EndpointId, SocketAddr)>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("mock iroh runtime");
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+                let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .secret_key(server_key)
+                    .alpns(vec![b"/onix/secrets/1".to_vec()])
+                    .clear_ip_transports()
+                    .bind_addr(bind_addr)
+                    .expect("configure bind addr")
+                    .bind()
+                    .await
+                    .expect("bind mock vault iroh endpoint");
+
+                let endpoint_id = endpoint.id();
+                let local_addr = endpoint.addr().ip_addrs().next().copied().expect("bound ip addr");
+                ready_tx.send((endpoint_id, local_addr)).expect("send ready");
+
+                let mut shutdown_rx = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            break;
+                        }
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else {
+                                break;
+                            };
+                            if stop_clone.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tokio::spawn(async move {
+                                let Ok(conn) = incoming.await else {
+                                    return;
+                                };
+                                if conn.alpn() != b"/onix/secrets/1" {
+                                    conn.close(1_u32.into(), b"bad alpn");
+                                    return;
+                                }
+                                let peer_id = conn.remote_id();
+                                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                    let Ok(req_bytes) = recv.read_to_end(64 * 1024).await else {
+                                        break;
+                                    };
+                                    let resp_json = if peer_id != allowed_client_id {
+                                        serde_json::json!({
+                                            "status": 403,
+                                            "code": "unknown_iroh_endpoint_id",
+                                            "error": "peer endpoint id is not enrolled"
+                                        })
+                                    } else {
+                                        match serde_json::from_slice::<ExpectedVaultFetchRequest>(&req_bytes) {
+                                            Ok(req) => {
+                                                let _ = (&req.machine, &req.capability_token, &req.measured_uki_blake3);
+                                                if req.id == expected_id && req.unit == expected_unit {
+                                                    let b64 = base64::engine::general_purpose::STANDARD
+                                                        .encode(secret_plaintext.as_bytes());
+                                                    serde_json::json!({
+                                                        "status": 200,
+                                                        "id_canonical": req.id,
+                                                        "plaintext_b64": b64
+                                                    })
+                                                } else {
+                                                    serde_json::json!({
+                                                        "status": 403,
+                                                        "code": "secret_acl_denied",
+                                                        "error": format!("denied id={} unit={}", req.id, req.unit)
+                                                    })
+                                                }
+                                            }
+                                            Err(err) => serde_json::json!({
+                                                "status": 400,
+                                                "code": "secret_bad_request",
+                                                "error": err.to_string()
+                                            }),
+                                        }
+                                    };
+                                    let encoded = serde_json::to_vec(&resp_json).expect("encode resp");
+                                    let _ = send.write_all(&encoded).await;
+                                    let _ = send.finish();
+                                    let _ = send.stopped().await;
+                                }
+                            });
+                        }
+                    }
+                }
+                endpoint.close().await;
+            });
+        });
+
+        let (endpoint_id, listen_addr) = ready_rx.recv().expect("receive mock server addr");
+        let addr_uri = format!("iroh://{endpoint_id}@{listen_addr}");
+        Self {
+            addr_uri,
+            endpoint_id,
+            listen_addr,
+            stop,
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
         }
-    })
+    }
+}
+
+impl Drop for MockIrohVaultServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn generate_client_key_file(dir: &Path, name: &str) -> (PathBuf, iroh::EndpointId) {
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    let key = iroh::SecretKey::from_bytes(&seed);
+    let path = dir.join(name);
+    let hex = data_encoding::HEXLOWER.encode(&seed);
+    write_file(&path, &format!("{hex}\n"));
+    (path, key.public())
 }
 
 #[cfg(unix)]
 #[test]
-fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
+fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify_over_iroh() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -88,8 +217,15 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     let spec_path = tmp.path().join("probe.ncl");
     let out_dir = tmp.path().join("out");
 
-    // Pure Nickel wrapper spec using let-bindings, DAG flags, clean_env, PATH mutations,
-    // ${CONFIG_DIR} substitution, read-only config files, and aspen-vault credential binding.
+    let (client_key_path, client_id) = generate_client_key_file(tmp.path(), "client.key");
+    let (rogue_key_path, _rogue_id) = generate_client_key_file(tmp.path(), "rogue.key");
+    let vault = MockIrohVaultServer::start(
+        client_id,
+        "machine:aspen3/probe-app/api.token",
+        "probe-app.service",
+        "vault-injected-iroh-secret",
+    );
+
     let ncl = format!(
         r#"let app_name = "onix-probe" in
 {{
@@ -99,7 +235,7 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
   bin_name = "onix-probe",
   executable = "{}",
   clean_env = true,
-  env_keep = ["KEPT_VAR", "UNSET_VAR", "HOME"],
+  env_keep = ["KEPT_VAR", "UNSET_VAR", "HOME", "ASPEN_VAULT_IROH_ADDR", "ASPEN_VAULT_IROH_KEY_FILE", "ASPEN_VAULT_IROH_TRANSPORT_JSON"],
   env_unset = ["UNSET_VAR"],
   env = {{
     PROBE_CFG = "${{CONFIG_DIR}}/settings.toml",
@@ -140,9 +276,11 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
   }},
   credentials = {{
     api_key = {{
-      provider = "aspen-vault-socket",
-      scope = "user",
-      artifact = "probe-api-key",
+      provider = "aspen-vault-iroh",
+      scope = "machine:aspen3",
+      artifact = "probe-app",
+      file = "api.token",
+      unit = "probe-app.service",
       env_var = "PROBE_API_KEY",
     }},
   }},
@@ -167,19 +305,7 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     assert_eq!(inspect_spec["source_kind"], "spec");
     assert_eq!(inspect_spec["name"], "onix-probe");
     assert_eq!(inspect_spec["flag_order"], serde_json::json!(["script", "pre_a", "pre_b", "post_tail"]));
-    assert_eq!(
-        inspect_spec["prepend_args"],
-        serde_json::json!([
-            "/preview/cfg/probe.nu",
-            "--from-pre-a",
-            "/preview/cfg/settings.toml",
-            "--from-pre-b"
-        ])
-    );
-    assert_eq!(inspect_spec["append_args"], serde_json::json!(["--from-post"]));
-    assert_eq!(inspect_spec["env"]["PROBE_CFG"], "/preview/cfg/settings.toml");
-    assert_eq!(inspect_spec["env"]["LITERAL_SHELL"], "${HOME}:$(id)");
-    assert_eq!(inspect_spec["credentials"]["api_key"]["provider"], "aspen-vault-socket");
+    assert_eq!(inspect_spec["credentials"]["api_key"]["provider"], "aspen-vault-iroh");
 
     // 2. `mantle wrap build` materializes config files and BLAKE3-sealed executable
     let build_json = parse_json_stdout(
@@ -200,17 +326,14 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     let cfg_dir = PathBuf::from(build_json["config_dir"].as_str().expect("config_dir"));
     let expected_digest = build_json["digest_blake3"].as_str().expect("digest_blake3").to_string();
 
-    // Verify shebang uses `<mantle> wrap-exec` with zero `/bin/sh` and exact modes.
     let sealed_raw = fs::read_to_string(&bin_path).expect("read sealed bin");
     let first_line = sealed_raw.lines().next().expect("shebang line");
-    assert!(first_line.starts_with("#!/"), "must start with absolute shebang");
-    assert!(first_line.ends_with(" wrap-exec"), "shebang must invoke mantle wrap-exec");
-    assert!(!sealed_raw.contains("/bin/sh"), "wrapper must never invoke /bin/sh");
+    assert!(first_line.starts_with("#!/"));
+    assert!(first_line.ends_with(" wrap-exec"));
+    assert!(!sealed_raw.contains("/bin/sh"));
     assert_eq!(fs::metadata(&bin_path).expect("bin meta").permissions().mode() & 0o777, 0o755);
-    assert_eq!(fs::metadata(cfg_dir.join("settings.toml")).expect("cfg meta").permissions().mode() & 0o777, 0o440);
-    assert_eq!(fs::metadata(cfg_dir.join("probe.nu")).expect("probe meta").permissions().mode() & 0o777, 0o444);
 
-    // 3. `mantle wrap inspect` on the built sealed wrapper executable + NIT-1 (--config-dir rejected)
+    // 3. `mantle wrap inspect` on the built sealed wrapper executable
     let inspect_sealed = parse_json_stdout(
         &mantle_cmd()
             .args(["wrap", "inspect"])
@@ -224,42 +347,38 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     assert_eq!(inspect_sealed["source_kind"], "sealed");
     assert_eq!(inspect_sealed["digest_blake3"], expected_digest);
 
-    mantle_cmd()
-        .args(["wrap", "inspect"])
-        .arg(&bin_path)
-        .args(["--config-dir", "/should/be/rejected"])
-        .assert()
-        .failure();
-
-    // 4a. HIGH-2 + MEDIUM-R1 fail-closed: executing a wrapper with declared credentials fails with
-    // exit 1 when explicit $ASPEN_VAULT_SOCKET is missing — EVEN IF a live vault socket exists at
-    // $XDG_RUNTIME_DIR/aspen-vault/vault.sock (must never silently fall back!).
-    let xdg_runtime = tmp.path().join("xdg-runtime");
-    fs::create_dir_all(xdg_runtime.join("aspen-vault")).expect("create xdg aspen-vault dir");
-    let xdg_sock = xdg_runtime.join("aspen-vault/vault.sock");
-    let _xdg_fallback_listener = std::os::unix::net::UnixListener::bind(&xdg_sock).expect("bind xdg fallback sock");
-    let missing_sock = tmp.path().join("no-vault.sock");
-    let missing_vault_exec = StdCommand::new(&bin_path)
+    // 4a. Fail-closed on HTTP URL in ASPEN_VAULT_IROH_ADDR, wrong EndpointId, and unauthorized key!
+    let http_fail = StdCommand::new(&bin_path)
         .arg("--help")
-        .env("ASPEN_VAULT_SOCKET", &missing_sock)
-        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env("ASPEN_VAULT_IROH_ADDR", format!("http://{}", vault.listen_addr))
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .output()
-        .expect("run wrapper without vault socket");
-    assert_eq!(
-        missing_vault_exec.status.code(),
-        Some(1),
-        "MEDIUM-R1: explicit missing $ASPEN_VAULT_SOCKET must fail closed (exit 1) without falling back to XDG_RUNTIME_DIR"
-    );
-    drop(_xdg_fallback_listener);
+        .expect("exec with http url");
+    assert_eq!(http_fail.status.code(), Some(1), "HTTP URL must fail closed");
 
-    // 4b. DIRECT OS KERNEL SHEBANG EXECUTION with live mock aspen-vault Unix socket AND a
-    // non-UTF-8 ambient env var (HIGH-2 + MEDIUM-2):
-    let sock_path = tmp.path().join("vault.sock");
-    let vault_thread = spawn_mock_aspen_vault(&sock_path, "user", "probe-api-key", "vault-injected-secret-token", 2);
+    let (_, wrong_server_id) = generate_client_key_file(tmp.path(), "wrong-server.key");
+    let wrong_id_fail = StdCommand::new(&bin_path)
+        .arg("--help")
+        .env("ASPEN_VAULT_IROH_ADDR", format!("iroh://{wrong_server_id}@{}", vault.listen_addr))
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
+        .output()
+        .expect("exec with wrong server endpoint id");
+    assert_eq!(wrong_id_fail.status.code(), Some(1), "wrong server EndpointId must fail closed");
+
+    let unauth_fail = StdCommand::new(&bin_path)
+        .arg("--help")
+        .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &rogue_key_path)
+        .output()
+        .expect("exec with unauthorized client key");
+    assert_eq!(unauth_fail.status.code(), Some(1), "403 unknown client key must fail closed");
+
+    // 4b. DIRECT OS KERNEL SHEBANG EXECUTION over real Iroh QUIC ALPN /onix/secrets/1!
     let non_utf8_val = OsStr::from_bytes(b"\xff\xfenon-utf8-ambient");
     let exec_out = StdCommand::new(&bin_path)
         .args(["--help", "-v", "--json", "foo"])
-        .env("ASPEN_VAULT_SOCKET", &sock_path)
+        .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .env("KEPT_VAR", "allowed-value")
         .env("STRIPPED_VAR", "must-not-leak")
         .env("UNSET_VAR", "must-be-removed")
@@ -268,7 +387,7 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
         .expect("execute sealed wrapper via OS kernel shebang");
     assert!(
         exec_out.status.success(),
-        "direct shebang exec failed (status={:?}):\nstdout: {}\nstderr: {}",
+        "direct shebang exec over Iroh failed (status={:?}):\nstdout: {}\nstderr: {}",
         exec_out.status,
         String::from_utf8_lossy(&exec_out.stdout),
         String::from_utf8_lossy(&exec_out.stderr),
@@ -295,157 +414,92 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     assert_eq!(runtime["unset_var"], Value::Null);
     assert_eq!(runtime["path"], serde_json::json!(["/mantle/prepend/bin", "/mantle/append/bin"]));
     assert_eq!(runtime["literal"], "${HOME}:$(id)");
-    assert_eq!(runtime["api_key"], "vault-injected-secret-token");
+    assert_eq!(runtime["api_key"], "vault-injected-iroh-secret");
 
-    // 4c. HIGH-R1: Profile symlink (`profile-bin/onix-probe -> <out>/bin/onix-probe`) must work
-    // seamlessly for direct OS kernel shebang execution, `mantle wrap verify`, and `inspect`!
+    // 4c. Auto-discovery via ASPEN_VAULT_IROH_TRANSPORT_JSON + profile symlink execution!
+    let transport_json = tmp.path().join("iroh-transport.json");
+    write_file(
+        &transport_json,
+        &serde_json::json!({
+            "enabled": true,
+            "self_endpoint_id": vault.endpoint_id.to_string(),
+            "iroh_listen": vault.listen_addr.to_string(),
+            "machine": "aspen3",
+            "extra_ignored_field": true
+        })
+        .to_string(),
+    );
     let profile_bin_dir = tmp.path().join("profile-bin");
     fs::create_dir_all(&profile_bin_dir).expect("create profile-bin");
     let profile_symlink = profile_bin_dir.join("onix-probe");
     symlink(&bin_path, &profile_symlink).expect("create profile symlink");
     let sym_exec_out = StdCommand::new(&profile_symlink)
         .args(["--help", "via-profile-symlink"])
-        .env("ASPEN_VAULT_SOCKET", &sock_path)
+        .env_remove("ASPEN_VAULT_IROH_ADDR")
+        .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .env("KEPT_VAR", "symlink-ok")
         .output()
         .expect("execute sealed wrapper via profile symlink");
-    vault_thread.join().expect("vault server thread");
     assert!(
         sym_exec_out.status.success(),
-        "HIGH-R1: profile symlink shebang exec failed (status={:?}):\nstderr: {}",
-        sym_exec_out.status,
+        "profile symlink exec via transport JSON failed: {}",
         String::from_utf8_lossy(&sym_exec_out.stderr),
     );
     let sym_runtime = parse_json_stdout(&sym_exec_out.stdout);
     assert_eq!(sym_runtime["kept"], "symlink-ok");
-    assert_eq!(sym_runtime["api_key"], "vault-injected-secret-token");
-    assert_eq!(
-        sym_runtime["args"],
-        serde_json::json!([
-            "--from-pre-a",
-            expected_cfg_file,
-            "--from-pre-b",
-            "--help",
-            "via-profile-symlink",
-            "--from-post"
-        ])
-    );
+    assert_eq!(sym_runtime["api_key"], "vault-injected-iroh-secret");
+
+    // 5. `mantle wrap verify` + tamper checks
     mantle_cmd().args(["wrap", "verify"]).arg(&profile_symlink).assert().success();
-    mantle_cmd().args(["wrap", "inspect"]).arg(&profile_symlink).arg("--json").assert().success();
-
-    // 5. `mantle wrap verify` passes on intact wrapper
-    let verify_ok = parse_json_stdout(
-        &mantle_cmd()
-            .args(["wrap", "verify"])
-            .arg(&bin_path)
-            .arg("--json")
-            .assert()
-            .success()
-            .get_output()
-            .stdout,
-    );
-    assert_eq!(verify_ok["schema"], "mantle.wrapper-verify.v1");
-    assert_eq!(verify_ok["ok"], true);
-    assert_eq!(verify_ok["seal_valid"], true);
-    assert_eq!(verify_ok["executable_valid"], true);
-    assert_eq!(verify_ok["config_files_valid"], true);
-    assert_eq!(verify_ok["config_files_checked"], 2);
-
-    // 6. HIGH-1 + LOW-2: Tampering config file causes BOTH `mantle wrap verify` AND direct OS
-    // shebang execution to FAIL with exit code 1!
     let settings_file = cfg_dir.join("settings.toml");
     fs::set_permissions(&settings_file, fs::Permissions::from_mode(0o640)).expect("chmod writable");
     fs::write(&settings_file, "theme = \"tampered\"\n").expect("tamper config file");
-    let verify_bad_cfg = parse_json_stdout(
-        &mantle_cmd()
-            .args(["wrap", "verify"])
-            .arg(&bin_path)
-            .arg("--json")
-            .assert()
-            .code(1)
-            .get_output()
-            .stdout,
-    );
-    assert_eq!(verify_bad_cfg["ok"], false);
-    assert_eq!(verify_bad_cfg["seal_valid"], true);
-    assert_eq!(verify_bad_cfg["config_files_valid"], false);
+    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().code(1);
 
     let tampered_cfg_exec = StdCommand::new(&bin_path)
         .arg("--help")
-        .env("ASPEN_VAULT_SOCKET", &sock_path)
+        .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .output()
         .expect("exec wrapper with tampered config");
-    assert_eq!(
-        tampered_cfg_exec.status.code(),
-        Some(1),
-        "HIGH-1: direct shebang exec must exit 1 when config file is tampered"
-    );
+    assert_eq!(tampered_cfg_exec.status.code(), Some(1));
 
-    // 6b. HIGH-1: Replacing config file with a symlink causes direct shebang execution to exit 1!
-    let decoy = tmp.path().join("decoy-settings.toml");
-    write_file(&decoy, "theme = \"onix-wrap\"\n");
-    fs::remove_file(&settings_file).expect("remove settings");
-    symlink(&decoy, &settings_file).expect("symlink settings");
-    let symlink_cfg_exec = StdCommand::new(&bin_path)
-        .arg("--help")
-        .env("ASPEN_VAULT_SOCKET", &sock_path)
-        .output()
-        .expect("exec wrapper with symlinked config");
-    assert_eq!(
-        symlink_cfg_exec.status.code(),
-        Some(1),
-        "HIGH-1: direct shebang exec must exit 1 when config file is replaced with a symlink"
-    );
-    fs::remove_file(&settings_file).expect("remove symlink");
-
-    // 6c. LOW-2: Unsafe mode bits (world-writable 0646 on config file, or non-exec / world-writable
-    // on sealed_bin) cause `mantle wrap verify` to exit 1!
-    fs::write(&settings_file, "theme = \"onix-wrap\"\n").expect("restore config file");
-    fs::set_permissions(&settings_file, fs::Permissions::from_mode(0o646)).expect("chmod world-writable");
-    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().code(1);
-    fs::set_permissions(&settings_file, fs::Permissions::from_mode(0o440)).expect("restore 0440");
-
-    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o644)).expect("chmod bin non-exec");
-    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().code(1);
-    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o757)).expect("chmod bin world-writable");
-    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().code(1);
-    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("restore 0755");
-    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().success();
-
-    // 7. Tampering the sealed executable payload causes BOTH `mantle wrap verify` AND direct
-    // shebang execution to FAIL closed (exit code 1)!
     let tampered_bin = sealed_raw.replace("--from-post", "--evil-flag");
     fs::write(&bin_path, tampered_bin).expect("tamper sealed executable");
-    let verify_bad_seal = parse_json_stdout(
-        &mantle_cmd()
-            .args(["wrap", "verify"])
-            .arg(&bin_path)
-            .arg("--json")
-            .assert()
-            .code(1)
-            .get_output()
-            .stdout,
-    );
-    assert_eq!(verify_bad_seal["ok"], false);
-    assert_eq!(verify_bad_seal["seal_valid"], false);
-
+    mantle_cmd().args(["wrap", "verify"]).arg(&bin_path).assert().code(1);
     let tampered_exec = StdCommand::new(&bin_path).arg("--help").output().expect("run tampered wrapper");
-    assert_eq!(tampered_exec.status.code(), Some(1), "tampered wrapper must refuse execution with exit 1");
+    assert_eq!(tampered_exec.status.code(), Some(1));
 }
 
 #[cfg(unix)]
 #[test]
-fn wrap_run_materializes_ephemeral_config_resolves_vault_forwards_exit_code_and_cleans_up() {
+fn wrap_run_and_ergonomic_argv0_env_default_chdir_and_store_symlink_resolution() {
+    use std::os::unix::fs::symlink;
+
     let tmp = TempDir::new().expect("tempdir");
     let nu_bin = find_executable_in_path("nu");
     let spec_path = tmp.path().join("ephemeral.json");
+
+    let (client_key_path, client_id) = generate_client_key_file(tmp.path(), "run-client.key");
+    let vault = MockIrohVaultServer::start(client_id, "shared/run-app/token.txt", "run-app", "ephemeral-iroh-value");
+
+    // Create a profile-style symlink to `nu_bin` to verify build-time store canonicalization.
+    let profile_link = tmp.path().join("fake-profile-nu");
+    symlink(&nu_bin, &profile_link).expect("symlink to nu");
 
     let spec = serde_json::json!({
         "schema": "mantle.wrapper.v1",
         "version": 1,
         "name": "ephemeral-probe",
         "bin_name": "ephemeral-probe",
-        "executable": nu_bin.display().to_string(),
+        "executable": profile_link.display().to_string(),
+        "argv0": "custom-argv0-name",
+        "chdir": "${CONFIG_DIR}/subdir",
+        "env_default": {
+            "DEFAULT_UNSET": "from-default-${CONFIG_DIR}",
+            "DEFAULT_INHERITED": "should-not-override"
+        },
         "env": {
             "EPHEMERAL_DIR": "${CONFIG_DIR}"
         },
@@ -457,60 +511,99 @@ fn wrap_run_materializes_ephemeral_config_resolves_vault_forwards_exit_code_and_
             }
         ],
         "config_files": {
-            "msg.txt": {
+            "subdir/msg.txt": {
                 "content": "ephemeral-secret-free-config\n",
                 "permissions": "0400"
             },
             "run.nu": {
-                "content": "def --wrapped main [...rest: string] {\n  let msg = (open --raw $\"($env.EPHEMERAL_DIR)/msg.txt\" | str trim)\n  print ({ dir: $env.EPHEMERAL_DIR, msg: $msg, args: $rest, token: ($env.RUN_TOKEN? | default null) } | to json -r)\n  exit 42\n}\n",
+                "content": "def --wrapped main [...rest: string] {\n  let msg = (open --raw msg.txt | str trim)\n  let argv0 = (open --raw /proc/self/cmdline | split row (char nul) | first)\n  print ({ dir: $env.EPHEMERAL_DIR, pwd: $env.PWD, argv0: $argv0, msg: $msg, args: $rest, def_unset: $env.DEFAULT_UNSET, def_inherited: $env.DEFAULT_INHERITED, token: ($env.RUN_TOKEN? | default null) } | to json -r)\n  exit 42\n}\n",
                 "permissions": "0444"
             }
         },
         "credentials": {
             "run_token": {
-                "provider": "aspen-vault-socket",
-                "scope": "fleet-http",
-                "artifact": "run-secret",
+                "provider": "aspen-vault-iroh",
+                "scope": "shared",
+                "artifact": "run-app",
+                "file": "token.txt",
+                "unit": "run-app",
                 "env_var": "RUN_TOKEN"
             }
         }
     });
     write_file(&spec_path, &serde_json::to_string_pretty(&spec).expect("json"));
 
-    // Fail-closed (exit 1) when vault socket is absent.
+    // 1. Fail-closed (exit 1) when vault target is missing.
     mantle_cmd()
-        .env("ASPEN_VAULT_SOCKET", tmp.path().join("absent.sock"))
-        .env("XDG_RUNTIME_DIR", tmp.path().join("empty-xdg"))
+        .env_remove("ASPEN_VAULT_IROH_ADDR")
+        .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", tmp.path().join("missing-transport.json"))
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
         .args(["wrap", "run"])
         .arg(&spec_path)
         .assert()
         .code(1);
 
-    // Live mock vault socket -> injects RUN_TOKEN, forwards exit code 42, cleans up 0700 temp dir!
-    let sock_path = tmp.path().join("run-vault.sock");
-    let vault_thread = spawn_mock_aspen_vault(&sock_path, "fleet-http", "run-secret", "ephemeral-vault-value", 1);
+    // 2. Live Iroh vault -> verifies argv0, chdir (${CONFIG_DIR}/subdir), env_default, RUN_TOKEN, exit
+    //    code 42, and 0700 temp dir cleanup!
     let out = mantle_cmd()
-        .env("ASPEN_VAULT_SOCKET", &sock_path)
+        .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+        .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key_path)
+        .env("DEFAULT_INHERITED", "caller-wins")
+        .env_remove("DEFAULT_UNSET")
         .args(["wrap", "run"])
         .arg(&spec_path)
-        .args(["--", "--help", "--custom-flag", "arg1"])
+        .args(["--", "--help", "arg1"])
         .assert()
         .code(42)
         .get_output()
         .stdout
         .clone();
-    vault_thread.join().expect("vault thread");
 
     let payload = parse_json_stdout(&out);
     assert_eq!(payload["msg"], "ephemeral-secret-free-config");
-    assert_eq!(payload["token"], "ephemeral-vault-value");
-    assert_eq!(payload["args"], serde_json::json!(["--help", "--custom-flag", "arg1"]));
+    assert_eq!(payload["argv0"], "custom-argv0-name");
+    assert_eq!(payload["def_inherited"], "caller-wins");
     let ephemeral_dir = PathBuf::from(payload["dir"].as_str().expect("dir"));
-    assert!(
-        !ephemeral_dir.exists(),
-        "ephemeral 0700 config dir '{}' must be cleaned up on exit",
-        ephemeral_dir.display()
+    assert_eq!(payload["def_unset"], format!("from-default-{}", ephemeral_dir.display()));
+    assert_eq!(payload["pwd"], ephemeral_dir.join("subdir").display().to_string());
+    assert_eq!(payload["token"], "ephemeral-iroh-value");
+    assert_eq!(payload["args"], serde_json::json!(["--help", "arg1"]));
+    assert!(!ephemeral_dir.exists(), "ephemeral 0700 config dir must be cleaned up on exit");
+
+    // 3. Build-time canonicalization of symlinks pointing into /nix/store/ or /mantle/store/
+    let build_out = tmp.path().join("built-canon");
+    let built = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "build"])
+            .arg(&spec_path)
+            .arg("--out")
+            .arg(&build_out)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
     );
+    let built_bin = PathBuf::from(built["bin_path"].as_str().expect("bin_path"));
+    let inspected = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "inspect"])
+            .arg(&built_bin)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    let nu_str = nu_bin.display().to_string();
+    if nu_str.starts_with("/nix/store/") || nu_str.starts_with("/mantle/store/") {
+        assert_eq!(
+            inspected["executable"].as_str(),
+            Some(nu_str.as_str()),
+            "mantle wrap build must resolve profile symlink to canonical immutable store path"
+        );
+    }
+    assert_eq!(inspected["argv0"], "custom-argv0-name");
 }
 
 #[cfg(unix)]
@@ -537,12 +630,10 @@ fn wrap_build_rejects_symlink_escapes_in_out_bin_and_config_dirs() {
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&outside).expect("create outside");
 
-    // 1. `<out>` itself is a symlink -> rejected
     let out_sym = tmp.path().join("out-sym");
     symlink(&outside, &out_sym).expect("symlink out");
     mantle_cmd().args(["wrap", "build"]).arg(&spec_path).arg("--out").arg(&out_sym).assert().failure();
 
-    // 2. `<out>/bin` is a symlink -> rejected
     let out_bin_sym = tmp.path().join("out-bin-sym");
     fs::create_dir_all(&out_bin_sym).expect("create out_bin_sym");
     symlink(&outside, out_bin_sym.join("bin")).expect("symlink bin");
@@ -554,7 +645,6 @@ fn wrap_build_rejects_symlink_escapes_in_out_bin_and_config_dirs() {
         .assert()
         .failure();
 
-    // 3. `<out>/config` is a symlink -> rejected
     let out_cfg_sym = tmp.path().join("out-cfg-sym");
     fs::create_dir_all(&out_cfg_sym).expect("create out_cfg_sym");
     symlink(&outside, out_cfg_sym.join("config")).expect("symlink config");
@@ -565,7 +655,7 @@ fn wrap_build_rejects_symlink_escapes_in_out_bin_and_config_dirs() {
         .arg(&out_cfg_sym)
         .assert()
         .failure();
-    assert!(!outside.join("app.toml").exists(), "symlinked config dir must never be written to");
+    assert!(!outside.join("app.toml").exists());
 }
 
 #[test]

@@ -1,7 +1,14 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use assert_cmd::Command;
+use base64::Engine;
+use serde::Deserialize;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -19,6 +26,161 @@ fn write_file(path: &Path, content: &str) {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
     fs::write(path, content).expect("write fixture file");
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MockVaultFetchRequest {
+    id: String,
+    unit: String,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    capability_token: Option<String>,
+    #[serde(default)]
+    measured_uki_blake3: Option<String>,
+}
+
+struct MockHomeIrohVault {
+    addr_uri: String,
+    endpoint_id: iroh::EndpointId,
+    listen_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockHomeIrohVault {
+    fn start(
+        allowed_client_id: Option<iroh::EndpointId>,
+        secrets: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> Self {
+        let mut server_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_seed);
+        let server_key = iroh::SecretKey::from_bytes(&server_seed);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(iroh::EndpointId, SocketAddr)>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let secrets = Arc::new(secrets);
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("mock iroh rt");
+            rt.block_on(async move {
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback");
+                let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .secret_key(server_key)
+                    .alpns(vec![b"/onix/secrets/1".to_vec()])
+                    .clear_ip_transports()
+                    .bind_addr(bind_addr)
+                    .expect("bind addr")
+                    .bind()
+                    .await
+                    .expect("bind mock vault endpoint");
+                let endpoint_id = endpoint.id();
+                let local_addr = endpoint.addr().ip_addrs().next().copied().expect("local addr");
+                ready_tx.send((endpoint_id, local_addr)).expect("send ready");
+
+                let mut shutdown_rx = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else { break; };
+                            if stop_clone.load(Ordering::Relaxed) { break; }
+                            let secrets_ref = Arc::clone(&secrets);
+                            tokio::spawn(async move {
+                                let Ok(conn) = incoming.await else { return; };
+                                if conn.alpn() != b"/onix/secrets/1" {
+                                    conn.close(1_u32.into(), b"bad alpn");
+                                    return;
+                                }
+                                let peer_id = conn.remote_id();
+                                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                    let Ok(req_bytes) = recv.read_to_end(64 * 1024).await else { break; };
+                                    let resp = if allowed_client_id.is_some_and(|allowed| allowed != peer_id) {
+                                        serde_json::json!({
+                                            "status": 403,
+                                            "code": "unknown_iroh_endpoint_id",
+                                            "error": "unauthorized peer"
+                                        })
+                                    } else {
+                                        match serde_json::from_slice::<MockVaultFetchRequest>(&req_bytes) {
+                                            Ok(req) => {
+                                                let _ = (&req.machine, &req.capability_token, &req.measured_uki_blake3);
+                                                if let Some((_, _, plaintext)) = secrets_ref
+                                                    .iter()
+                                                    .find(|(id, unit, _)| *id == req.id && *unit == req.unit)
+                                                {
+                                                    let b64 = base64::engine::general_purpose::STANDARD
+                                                        .encode(plaintext.as_bytes());
+                                                    serde_json::json!({
+                                                        "status": 200,
+                                                        "id_canonical": req.id,
+                                                        "plaintext_b64": b64
+                                                    })
+                                                } else {
+                                                    serde_json::json!({
+                                                        "status": 403,
+                                                        "code": "secret_acl_denied",
+                                                        "error": format!("denied {} for {}", req.id, req.unit)
+                                                    })
+                                                }
+                                            }
+                                            Err(err) => serde_json::json!({
+                                                "status": 400,
+                                                "code": "secret_bad_request",
+                                                "error": err.to_string()
+                                            }),
+                                        }
+                                    };
+                                    let encoded = serde_json::to_vec(&resp).expect("encode resp");
+                                    let _ = send.write_all(&encoded).await;
+                                    let _ = send.finish();
+                                    let _ = send.stopped().await;
+                                }
+                            });
+                        }
+                    }
+                }
+                endpoint.close().await;
+            });
+        });
+
+        let (endpoint_id, listen_addr) = ready_rx.recv().expect("ready");
+        let addr_uri = format!("iroh://{endpoint_id}@{listen_addr}");
+        Self {
+            addr_uri,
+            endpoint_id,
+            listen_addr,
+            stop,
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockHomeIrohVault {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn generate_home_client_key(dir: &Path, name: &str) -> (PathBuf, iroh::EndpointId) {
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    let key = iroh::SecretKey::from_bytes(&seed);
+    let path = dir.join(name);
+    write_file(&path, &format!("{}\n", data_encoding::HEXLOWER.encode(&seed)));
+    (path, key.public())
 }
 
 #[test]
@@ -72,11 +234,12 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
   }},
   credentials = {{
     swarm_key = {{
-      provider = "aspen-vault-socket",
+      provider = "aspen-vault-iroh",
       unit = "onix-sync.service",
-      scope = "user",
-      artifact = "swarm-news-key",
-      file = ".config/onix/creds/swarm.key",
+      scope = "machine:aspen3",
+      artifact = "swarm-news",
+      file = "swarm.key",
+      runtime_rel_path = "swarm-news/swarm.key",
     }},
   }},
   reload_hooks = {{
@@ -120,7 +283,13 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
         .arg(&home)
         .arg("--state-dir")
         .arg(&state)
-        .args(["--expect-generation", "empty", "--skip-preflight", "--json"])
+        .args([
+            "--expect-generation",
+            "empty",
+            "--skip-preflight",
+            "--skip-credentials",
+            "--json",
+        ])
         .assert()
         .success()
         .get_output()
@@ -162,7 +331,13 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
-            .args(["--expect-generation", "1", "--skip-preflight", "--json"])
+            .args([
+                "--expect-generation",
+                "1",
+                "--skip-preflight",
+                "--skip-credentials",
+                "--json",
+            ])
             .assert()
             .success()
             .get_output()
@@ -194,7 +369,13 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
-            .args(["--expect-generation", "1", "--skip-preflight", "--json"])
+            .args([
+                "--expect-generation",
+                "1",
+                "--skip-preflight",
+                "--skip-credentials",
+                "--json",
+            ])
             .assert()
             .success()
             .get_output()
@@ -227,7 +408,13 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
-            .args(["--expect-generation", "2", "--skip-preflight", "--json"])
+            .args([
+                "--expect-generation",
+                "2",
+                "--skip-preflight",
+                "--skip-credentials",
+                "--json",
+            ])
             .assert()
             .success()
             .get_output()
@@ -1348,7 +1535,15 @@ fn cli_rejects_shell_bypasses_non_reactive_hooks_invalid_cred_unit_and_non_utf8_
         ),
         (
             "bad-cred-unit.json",
-            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","credentials":{"k":{"provider":"aspen-vault-socket","unit":"not-a-unit","scope":"user","artifact":"tok","file":".config/k"}}}"#,
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","credentials":{"k":{"provider":"aspen-vault-iroh","unit":"../bad","scope":"shared","artifact":"tok","file":"k.key"}}}"#,
+        ),
+        (
+            "legacy-cred-provider.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","credentials":{"k":{"provider":"aspen-vault-socket","unit":"u","scope":"shared","artifact":"tok","file":"k.key"}}}"#,
+        ),
+        (
+            "bad-cred-scope.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","credentials":{"k":{"provider":"aspen-vault-iroh","unit":"u","scope":"user","artifact":"tok","file":"k.key"}}}"#,
         ),
     ];
     for (name, body) in bad_manifests {
@@ -1677,7 +1872,8 @@ fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
     // 4. `mantle home doctor` reports completely healthy (exit 0).
     let doctor_clean = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", tmp.path().join("no-vault.sock"))
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", tmp.path().join("no-transport.json"))
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&target_home)
@@ -1703,7 +1899,8 @@ fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
 
     let doctor_drifted = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", tmp.path().join("no-vault.sock"))
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", tmp.path().join("no-transport.json"))
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&target_home)
@@ -1725,7 +1922,6 @@ fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
 #[cfg(unix)]
 fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledger() {
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
 
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
@@ -1748,11 +1944,12 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
   }},
   "credentials": {{
     "swarm_key": {{
-      "provider": "aspen-vault-socket",
+      "provider": "aspen-vault-iroh",
       "unit": "onix-sync.service",
-      "scope": "user",
-      "artifact": "swarm-key",
-      "file": ".config/onix/creds/swarm.key"
+      "scope": "machine:aspen3",
+      "artifact": "swarm-news",
+      "file": "swarm.key",
+      "runtime_rel_path": "swarm-news/swarm.key"
     }}
   }}
 }}"#,
@@ -1768,15 +1965,16 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
         .arg(&home)
         .arg("--state-dir")
         .arg(&state)
-        .arg("--skip-preflight")
+        .args(["--skip-preflight", "--skip-credentials"])
         .assert()
         .success();
 
-    // Missing vault socket with declared credentials -> degraded (exit 0).
-    let no_sock = tmp.path().join("missing-vault.sock");
+    // Missing Iroh vault endpoint with declared credentials -> degraded (exit 0).
+    let no_transport = tmp.path().join("missing-iroh-transport.json");
     let deg = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &no_sock)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &no_transport)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -1790,12 +1988,13 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     );
     assert_eq!(deg["status"], "degraded");
 
-    // Bind a real Unix socket -> healthy (exit 0)!
-    let vault_sock = tmp.path().join("aspen-vault.sock");
-    let _listener = UnixListener::bind(&vault_sock).expect("bind unix socket");
+    // Start a real in-process Iroh QUIC ALPN /onix/secrets/1 vault server -> healthy (exit 0)!
+    let (client_key, client_id) = generate_home_client_key(tmp.path(), "doctor-client.key");
+    let vault = MockHomeIrohVault::start(Some(client_id), vec![]);
     let ok = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -1813,7 +2012,8 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("chmod state 755");
     let bad_state = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -1834,7 +2034,8 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o666)).expect("chmod imm 666");
     let bad_perm = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -1854,7 +2055,8 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     fs::remove_file(&store_src).expect("remove symlink target");
     let broken_sym = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -1874,7 +2076,8 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     fs::write(state.join("generations.json"), "{ not valid json").expect("corrupt ledger");
     let corrupt = parse_json_stdout(
         &mantle_cmd()
-            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2008,8 +2211,7 @@ fn import_hm_preserves_dag_diamond_store_symlinks_and_writes_0600_output() {
 
 #[test]
 #[cfg(unix)]
-fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vault_url() {
-    use std::net::TcpListener;
+fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_iroh_vault_probe() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
 
@@ -2028,11 +2230,12 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
   },
   "credentials": {
     "swarm_key": {
-      "provider": "aspen-vault-socket",
+      "provider": "aspen-vault-iroh",
       "unit": "onix-sync.service",
-      "scope": "user",
-      "artifact": "swarm-key",
-      "file": ".config/onix/creds/swarm.key"
+      "scope": "machine:aspen3",
+      "artifact": "swarm-news",
+      "file": "swarm.key",
+      "runtime_rel_path": "swarm-news/swarm.key"
     }
   }
 }"#,
@@ -2045,18 +2248,27 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
         .arg(&home)
         .arg("--state-dir")
         .arg(&state)
-        .arg("--skip-preflight")
+        .args(["--skip-preflight", "--skip-credentials"])
         .assert()
         .success();
 
-    // MEDIUM-2: Loopback ASPEN_VAULT_URL TCP probe succeeds -> healthy!
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
-    let port = listener.local_addr().expect("local addr").port();
-    let vault_url = format!("https://127.0.0.1:{port}");
-    let ok_tcp = parse_json_stdout(
+    // Real Iroh QUIC ALPN /onix/secrets/1 discovery via iroh-transport.json -> healthy!
+    let vault = MockHomeIrohVault::start(None, vec![]);
+    let transport_json = tmp.path().join("iroh-transport.json");
+    write_file(
+        &transport_json,
+        &serde_json::json!({
+            "enabled": true,
+            "self_endpoint_id": vault.endpoint_id.to_string(),
+            "iroh_listen": vault.listen_addr.to_string(),
+            "machine": "aspen3"
+        })
+        .to_string(),
+    );
+    let ok_iroh = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2068,13 +2280,12 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
             .get_output()
             .stdout,
     );
-    assert_eq!(ok_tcp["status"], "healthy");
+    assert_eq!(ok_iroh["status"], "healthy");
 
-    // Non-loopback ASPEN_VAULT_URL must fail closed -> degraded (no external probe).
-    let non_loopback = parse_json_stdout(
+    // HTTP URL in ASPEN_VAULT_IROH_ADDR is rejected -> degraded!
+    let bad_http = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", "https://192.0.2.1:8443")
+            .env("ASPEN_VAULT_IROH_ADDR", format!("http://{}", vault.listen_addr))
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2086,14 +2297,32 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
             .get_output()
             .stdout,
     );
-    assert_eq!(non_loopback["status"], "degraded");
+    assert_eq!(bad_http["status"], "degraded");
+
+    // Wrong server EndpointId must fail verification -> degraded!
+    let (_, wrong_id) = generate_home_client_key(tmp.path(), "wrong-id.key");
+    let bad_id = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_IROH_ADDR", format!("iroh://{wrong_id}@{}", vault.listen_addr))
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(bad_id["status"], "degraded");
 
     // MEDIUM-1: Sticky bit (0o1700) on state_dir triggers permission violation -> unhealthy!
     fs::set_permissions(&state, fs::Permissions::from_mode(0o1700)).expect("chmod state 1700");
     let sticky_state = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2114,8 +2343,8 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
     fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o1444)).expect("chmod imm 1444");
     let sticky_file = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2137,8 +2366,8 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
     fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o644)).expect("chmod ledger 644");
     let bad_ledger_mode = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2159,8 +2388,8 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
     symlink(&ledger_path, &rogue_blob_link).expect("create rogue symlink in blobs/");
     let rogue = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2182,8 +2411,8 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
     fs::set_permissions(&expected_blob, fs::Permissions::from_mode(0o400)).expect("restore blob 400");
     let bad_blob = parse_json_stdout(
         &mantle_cmd()
-            .env_remove("ASPEN_VAULT_SOCKET")
-            .env("ASPEN_VAULT_URL", &vault_url)
+            .env_remove("ASPEN_VAULT_IROH_ADDR")
+            .env("ASPEN_VAULT_IROH_TRANSPORT_JSON", &transport_json)
             .args(["home", "doctor"])
             .arg("--home")
             .arg(&home)
@@ -2372,4 +2601,244 @@ fn find_large_utf8_nix_store_file() -> Option<(std::path::PathBuf, Vec<u8>)> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn home_apply_materializes_iroh_credentials_into_tmpfs_flushes_pending_hooks_and_gcs_pruned_blobs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let hook_log = tmp.path().join("flushed-hooks.log");
+    let (client_key, client_id) = generate_home_client_key(tmp.path(), "apply-client.key");
+    let vault = MockHomeIrohVault::start(Some(client_id), vec![(
+        "machine:aspen3/swarm-news/swarm.key",
+        "mantle-home-brittonr.service",
+        "super-secret-swarm-key-v1\n",
+    )]);
+
+    let hook_expr = format!("'flushed' + (char newline) | save --append '{}'", hook_log.display());
+    let manifest_path = tmp.path().join("iroh-home.json");
+    write_file(
+        &manifest_path,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "files": {
+                ".config/niri/bindings.kdl": {
+                    "mode": "reactive",
+                    "content": "binds { Mod+Return { spawn \"foot\"; } }\n",
+                    "reload_hook": "record-reload"
+                }
+            },
+            "credentials": {
+                "swarm_news_key": {
+                    "provider": "aspen-vault-iroh",
+                    "scope": "machine:aspen3",
+                    "artifact": "swarm-news",
+                    "file": "swarm.key",
+                    "unit": "mantle-home-brittonr.service",
+                    "runtime_rel_path": "swarm-news/swarm.key"
+                }
+            },
+            "reload_hooks": {
+                "record-reload": ["nu", "-c", hook_expr]
+            }
+        })
+        .to_string(),
+    );
+
+    // 1. Fail-closed: persistent non-tmpfs directory (e.g. under $HOME) MUST be rejected!
+    let persistent_dir = tmp.path().join("persistent-runtime");
+    fs::create_dir_all(&persistent_dir).expect("mkdir persistent");
+    if rustix::fs::statfs(&persistent_dir).ok().is_some_and(|st| {
+        u64::try_from(st.f_type).unwrap_or(0) != 0x0102_1994 && u64::try_from(st.f_type).unwrap_or(0) != 0x8584_58f6
+    }) {
+        let rejected = parse_json_stdout(
+            &mantle_cmd()
+                .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+                .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
+                .args(["home", "apply"])
+                .arg(&manifest_path)
+                .arg("--home")
+                .arg(&home)
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("--runtime-dir")
+                .arg(&persistent_dir)
+                .args(["--skip-preflight", "--json"])
+                .assert()
+                .failure()
+                .get_output()
+                .stdout,
+        );
+        assert_eq!(rejected["ok"], false);
+        assert!(
+            rejected["error"].as_str().unwrap_or("").contains("tmpfs/ramfs"),
+            "must refuse writing plaintext secrets to persistent disk: {rejected}"
+        );
+        assert!(!home.join(".config/niri/bindings.kdl").exists(), "must fail before mutating $HOME");
+    }
+
+    // 2. Boot-time apply with `--skip-hooks --skip-credentials` records pending_hooks &
+    //    pending_credentials in generations.json!
+    let boot_apply = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&manifest_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--skip-preflight", "--skip-hooks", "--skip-credentials", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(boot_apply["ok"], true);
+    assert_eq!(boot_apply["active_generation"], 1);
+    assert_eq!(boot_apply["hooks_skipped"].as_array().expect("skipped hooks").len(), 1);
+    assert_eq!(boot_apply["credentials_skipped"], serde_json::json!(["swarm_news_key"]));
+    assert!(!hook_log.exists(), "skipped hook must not have executed yet");
+
+    let ledger_after_boot: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    assert_eq!(ledger_after_boot["generations"]["1"]["pending_hooks"], serde_json::json!(["record-reload"]));
+    assert_eq!(ledger_after_boot["generations"]["1"]["pending_credentials"], serde_json::json!(["swarm_news_key"]));
+
+    // 3. Interactive apply on real tmpfs (/dev/shm) WITHOUT --skip-hooks / --skip-credentials:
+    //    - Fetches real secret over Iroh QUIC ALPN /onix/secrets/1
+    //    - Materializes 0o600 secret inside 0o700 dir on tmpfs
+    //    - Flushes pending_hooks (`record-reload`) AND clears pending_hooks + pending_credentials!
+    let tmpfs_runtime = tempfile::Builder::new()
+        .prefix("mantle-home-tmpfs-test-")
+        .tempdir_in("/dev/shm")
+        .expect("tempdir in /dev/shm");
+    let interactive_apply = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
+            .args(["home", "apply"])
+            .arg(&manifest_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--runtime-dir")
+            .arg(tmpfs_runtime.path())
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(interactive_apply["ok"], true);
+    assert_eq!(interactive_apply["applied"], true);
+    assert_eq!(interactive_apply["active_generation"], 2);
+    assert_eq!(interactive_apply["hooks_executed"].as_array().expect("hooks_executed").len(), 1);
+    assert_eq!(interactive_apply["credentials_materialized"], serde_json::json!(["swarm_news_key"]));
+    assert_eq!(fs::read_to_string(&hook_log).expect("hook log").lines().count(), 1);
+
+    let creds_dir = tmpfs_runtime.path().join("mantle-home/credentials");
+    let cred_file = creds_dir.join("swarm-news/swarm.key");
+    assert_eq!(fs::read_to_string(&cred_file).expect("read tmpfs cred"), "super-secret-swarm-key-v1\n");
+    assert_eq!(fs::symlink_metadata(&creds_dir).expect("dir meta").permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&cred_file).expect("cred meta").permissions().mode() & 0o777, 0o600);
+
+    let ledger_after_flush: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    assert!(ledger_after_flush["generations"]["2"].get("pending_hooks").is_none());
+    assert!(ledger_after_flush["generations"]["2"].get("pending_credentials").is_none());
+
+    // 4. Re-running apply is now a clean 0-mutation, 0-hook idempotent noop!
+    let idem = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
+            .args(["home", "apply"])
+            .arg(&manifest_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--runtime-dir")
+            .arg(tmpfs_runtime.path())
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(idem["applied"], false);
+    assert_eq!(fs::read_to_string(&hook_log).expect("hook log").lines().count(), 1);
+
+    // 5. Blob GC on generation pruning (LOW-2): seed ledger at MAX_GENERATIONS with an orphan blob only
+    //    referenced by generation 1, then trigger a new apply that prunes generation 1 and verifies the
+    //    orphan blob is GC'd while active blobs remain!
+    let orphan_bytes = b"orphan-generation-1-blob-payload\n";
+    let orphan_digest = blake3::hash(orphan_bytes).to_hex().to_string();
+    let orphan_blob_path = state.join("blobs").join(&orphan_digest);
+    fs::write(&orphan_blob_path, orphan_bytes).expect("write orphan blob");
+    fs::set_permissions(&orphan_blob_path, fs::Permissions::from_mode(0o400)).expect("chmod orphan 0400");
+
+    let mut ledger: mantle_home_core::HomeLedger =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("read ledger"))
+            .expect("parse ledger");
+    let template_gen = ledger.generations.get(&2).expect("gen 2").clone();
+    // Make generation 1 reference the orphan blob exclusively.
+    if let Some(g1) = ledger.generations.get_mut(&1) {
+        if let Some(rec) = g1.files.get_mut(".config/niri/bindings.kdl") {
+            rec.blake3 = orphan_digest.clone();
+            rec.blob_blake3 = Some(orphan_digest.clone());
+        }
+    }
+    // Fill generations 3..=MAX_GENERATIONS so the next apply prunes generation 1.
+    for gen_id in 3..=u64::from(mantle_home_core::MAX_GENERATIONS) {
+        let mut g = template_gen.clone();
+        g.generation = gen_id;
+        g.parent_generation = Some(gen_id - 1);
+        ledger.generations.insert(gen_id, g);
+    }
+    ledger.active_generation = Some(u64::from(mantle_home_core::MAX_GENERATIONS));
+    ledger.next_generation = u64::from(mantle_home_core::MAX_GENERATIONS) + 1;
+    let ledger_path = state.join("generations.json");
+    fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).expect("ser ledger")).expect("write full ledger");
+    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    // Mutate manifest slightly to trigger a new generation (which prunes gen 1 and GCs orphan blob).
+    let manifest_v2 = tmp.path().join("iroh-home-v2.json");
+    let v2_body = fs::read_to_string(&manifest_path).expect("read m1").replace("foot", "rio");
+    write_file(&manifest_v2, &v2_body);
+    let prune_apply = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_IROH_ADDR", &vault.addr_uri)
+            .env("ASPEN_VAULT_IROH_KEY_FILE", &client_key)
+            .args(["home", "apply"])
+            .arg(&manifest_v2)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--runtime-dir")
+            .arg(tmpfs_runtime.path())
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(prune_apply["ok"], true);
+    assert_eq!(prune_apply["applied"], true);
+    assert!(
+        !orphan_blob_path.exists(),
+        "LOW-2: blob only referenced by pruned generation 1 must be garbage-collected"
+    );
+    let active_blob = state
+        .join("blobs")
+        .join(blake3::hash(b"binds { Mod+Return { spawn \"rio\"; } }\n").to_hex().as_str());
+    assert!(active_blob.is_file(), "active generation blob must be preserved after GC");
 }

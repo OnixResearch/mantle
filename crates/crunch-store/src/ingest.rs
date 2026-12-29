@@ -226,6 +226,7 @@ pub struct VerifyTcbReport {
 struct PersistAddedPath<'a> {
     store_path: &'a StorePath<String>,
     node: &'a Node,
+    references: &'a [StorePath<String>],
     summary: NarDigestSummary,
     ca: &'a CAHash,
     signing_key: Option<&'a SigningKey<ed25519_dalek::SigningKey>>,
@@ -485,6 +486,14 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
 
     let ca = CAHash::Nar(NixHash::Sha256(summary.nar_sha256));
     let store_path = derive_nix_fixed_nar_store_path(request.name, &summary.nar_sha256, handle.store_dir())?;
+    let scan_source = request.source_path.to_path_buf();
+    let scan_store_dir = handle.store_dir().to_string();
+    let scan_output_dir = handle.output_dir_str().to_string();
+    let references = tokio::task::spawn_blocking(move || {
+        scan_add_path_references_sync(&scan_source, &scan_store_dir, &scan_output_dir)
+    })
+    .await
+    .map_err(|error| Error::Store(format!("add-path reference scan worker join error: {error}")))??;
     let output_dir = Path::new(handle.output_dir_str());
     // Materialize to disk (when requested or output_dir is writable) BEFORE committing PathInfo
     // so a materialization failure never leaves an orphan metadata record in pathinfo.redb.
@@ -505,6 +514,7 @@ pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_
     let already_present = match persist_or_verify_added_path(handle, &PersistAddedPath {
         store_path: &store_path,
         node: &node,
+        references: &references,
         summary,
         ca: &ca,
         signing_key: request.signing_key,
@@ -1442,7 +1452,7 @@ async fn persist_or_verify_added_path(handle: &StoreHandle, input: &PersistAdded
     let path_info = build_path_info(PathInfoBuild {
         store_path: input.store_path.clone(),
         node: input.node.clone(),
-        references: Vec::new(),
+        references: input.references.to_vec(),
         summary: input.summary,
         ca: Some(input.ca.clone()),
         signing_key: input.signing_key,
@@ -1665,6 +1675,127 @@ fn make_tree_writable_bounded(root: &Path) -> io::Result<()> {
                 stack.push(entry.path());
             }
         }
+    }
+    Ok(())
+}
+
+fn scan_add_path_references_sync(
+    source_path: &Path,
+    store_dir: &str,
+    output_dir: &str,
+) -> Result<Vec<StorePath<String>>, Error> {
+    let mut index = StoreHashIndex::new();
+    let mut seen_roots = Vec::<PathBuf>::with_capacity(2);
+    for candidate_root in [store_dir, output_dir] {
+        let Ok(canonical_root) = fs::canonicalize(candidate_root) else {
+            continue;
+        };
+        if seen_roots.contains(&canonical_root) {
+            continue;
+        }
+        seen_roots.push(canonical_root.clone());
+        let root_index = index_store_entries(&canonical_root)?;
+        for (hash_key, entry) in root_index {
+            match entry {
+                StoreHashIndexEntry::Unique(sp) => insert_store_hash_entry(&mut index, hash_key, sp),
+                StoreHashIndexEntry::Ambiguous => {
+                    index.insert(hash_key, StoreHashIndexEntry::Ambiguous);
+                }
+            }
+        }
+    }
+    let store_index = StoreRefIndex::from_hash_index(index);
+    if store_index.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ref_state = RefScanState {
+        found: BTreeSet::new(),
+        total_bytes: 0,
+    };
+    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
+    let mut read_buf = vec![0u8; SCAN_READ_BUFFER_BYTES];
+    let mut scan_window = Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(overlap_bytes));
+    let mut visited_nodes: u32 = 0;
+    let mut stack: Vec<(PathBuf, u32)> = vec![(source_path.to_path_buf(), 0)];
+
+    while let Some((path, depth)) = stack.pop() {
+        visited_nodes = visited_nodes.saturating_add(1);
+        if visited_nodes > MAX_ADOPT_SCAN_NODES || depth > MAX_ADOPT_SCAN_DEPTH {
+            return Err(Error::Store("add-path reference scan exceeded node or depth bound".to_string()));
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| Error::Store(format!("inspecting '{}' for reference scan: {error}", path.display())))?;
+        let ftype = meta.file_type();
+        if ftype.is_symlink() {
+            let target = fs::read_link(&path).map_err(|error| {
+                Error::Store(format!("reading symlink '{}' for reference scan: {error}", path.display()))
+            })?;
+            scan_bytes_for_store_hashes_indexed(
+                target.as_os_str().as_encoded_bytes(),
+                &store_index,
+                &mut ref_state.found,
+            )?;
+        } else if ftype.is_file() {
+            scan_regular_file_for_references(&path, &store_index, &mut ref_state, &mut read_buf, &mut scan_window)?;
+        } else if ftype.is_dir() {
+            let read_dir = fs::read_dir(&path).map_err(|error| {
+                Error::Store(format!("reading directory '{}' for reference scan: {error}", path.display()))
+            })?;
+            let mut children = Vec::new();
+            for entry_res in read_dir {
+                let entry = entry_res.map_err(|error| {
+                    Error::Store(format!("iterating directory '{}' for reference scan: {error}", path.display()))
+                })?;
+                children.push(entry.path());
+            }
+            children.sort();
+            for child in children {
+                stack.push((child, depth.saturating_add(1)));
+            }
+        }
+    }
+
+    let mut references = Vec::with_capacity(ref_state.found.len());
+    for base in ref_state.found {
+        let store_path = StorePath::<String>::from_bytes(base.as_bytes())
+            .map_err(|error| Error::Store(format!("scanned reference '{base}' failed parse: {error}")))?;
+        references.push(store_path);
+    }
+    assert!(references.len() <= MAX_ADOPT_REFERENCES);
+    Ok(references)
+}
+
+fn scan_regular_file_for_references(
+    file_path: &Path,
+    store_index: &StoreRefIndex,
+    ref_state: &mut RefScanState,
+    read_buf: &mut [u8],
+    scan_window: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut file = fs::File::open(file_path)
+        .map_err(|error| Error::Store(format!("opening '{}' for reference scan: {error}", file_path.display())))?;
+    let overlap_bytes = ENCODED_DIGEST_SIZE.saturating_sub(1);
+    scan_window.clear();
+    loop {
+        let read_count = file
+            .read(read_buf)
+            .map_err(|error| Error::Store(format!("reading '{}' for reference scan: {error}", file_path.display())))?;
+        if read_count == 0 {
+            break;
+        }
+        let chunk_bytes =
+            u64::try_from(read_count).map_err(|_| Error::Store("reference scan read count exceeds u64".to_string()))?;
+        ref_state.total_bytes = ref_state.total_bytes.saturating_add(chunk_bytes);
+        if ref_state.total_bytes > MAX_ADOPT_SCAN_BYTES {
+            return Err(Error::Store("add-path reference scan exceeded scanned-byte bound".to_string()));
+        }
+        scan_window.extend_from_slice(&read_buf[..read_count]);
+        scan_bytes_for_store_hashes_indexed(scan_window, store_index, &mut ref_state.found)?;
+        let keep_start = scan_window.len().saturating_sub(overlap_bytes);
+        let keep_len = scan_window.len().saturating_sub(keep_start);
+        scan_window.copy_within(keep_start.., 0);
+        scan_window.truncate(keep_len);
     }
     Ok(())
 }
@@ -3727,6 +3858,53 @@ pub(crate) mod tests {
         assert!(
             tree_dest.join("sub/data.txt").is_file(),
             "pre-existing path on disk must NEVER be deleted on persist_or_verify_added_path error"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_path_to_store_discovers_and_persists_embedded_store_references() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_dir = temp.path().join("store");
+        fs::create_dir_all(&store_dir).expect("mkdir store");
+        let store_dir_str = store_dir.to_str().expect("utf8 store dir");
+        let store = open_test_store(temp.path(), store_dir_str, store_dir.clone()).await;
+
+        // Seed two realistic store dependencies (e.g., glibc + gcc-lib) under the store root.
+        let dep_glibc = "pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57";
+        let dep_gcclib = "7a2cjhcgzyym5zaz6m4fksw47qvm150w-gcc-16.2.0-lib";
+        let dep_unused = "00000000000000000000000000000000-unused-dep";
+        fs::create_dir_all(store_dir.join(dep_glibc).join("lib")).expect("mkdir glibc");
+        fs::create_dir_all(store_dir.join(dep_gcclib).join("lib")).expect("mkdir gcclib");
+        fs::create_dir_all(store_dir.join(dep_unused)).expect("mkdir unused");
+
+        // Build a synthetic binary + tree embedding both store paths (like PT_INTERP & DT_RUNPATH).
+        let app_dir = temp.path().join("mantle-pkg");
+        fs::create_dir_all(app_dir.join("bin")).expect("mkdir bin");
+        let mut fake_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        fake_elf.extend_from_slice(format!("{store_dir_str}/{dep_glibc}/lib/ld-linux-x86-64.so.2\0").as_bytes());
+        fake_elf.extend_from_slice(format!("{store_dir_str}/{dep_gcclib}/lib\0").as_bytes());
+        fs::write(app_dir.join("bin/mantle"), &fake_elf).expect("write synthetic elf");
+
+        let added = add_path_to_store(&store, &AddPathRequest {
+            source_path: &app_dir,
+            name: "mantle-test-bin",
+            export: true,
+            assert_static_elf64: false,
+            verify_elf_arch: None,
+            signing_key: None,
+        })
+        .await
+        .expect("add_path_to_store");
+
+        let basename = Path::new(&added.store_path).file_name().and_then(|n| n.to_str()).expect("store path basename");
+        let sp = StorePath::<String>::from_bytes(basename.as_bytes()).expect("parse store path");
+        let pi = store.pathinfo_service().get(*sp.digest()).await.expect("get pathinfo").expect("persisted pathinfo");
+
+        let persisted_refs: Vec<String> = pi.references.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            persisted_refs,
+            vec![dep_gcclib.to_string(), dep_glibc.to_string()],
+            "add_path_to_store must persist sorted deduplicated embedded store references into PathInfo"
         );
     }
 }

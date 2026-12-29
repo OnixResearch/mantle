@@ -33,10 +33,16 @@ struct CanonicalSealedDigestView<'a> {
     name: &'a str,
     bin_name: &'a str,
     executable: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argv0: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chdir: Option<&'a str>,
     config_dir: &'a str,
     clean_env: bool,
     env_keep: &'a [String],
     env_unset: &'a [String],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env_default: &'a BTreeMap<String, String>,
     env: &'a BTreeMap<String, String>,
     path_prepend: &'a [String],
     path_append: &'a [String],
@@ -61,10 +67,17 @@ pub fn resolve_wrapper(spec: &WrapperSpec, config_dir: &str) -> Result<ResolvedW
     let prepend_args = substitute_arg_list(&flag_resolution.prepend_args, config_dir);
     let append_args = substitute_arg_list(&flag_resolution.append_args, config_dir);
 
+    let mut resolved_env_default = BTreeMap::new();
+    for (key, value) in &spec.env_default {
+        resolved_env_default.insert(key.clone(), substitute_config_dir(value, config_dir));
+    }
+
     let mut resolved_env = BTreeMap::new();
     for (key, value) in &spec.env {
         resolved_env.insert(key.clone(), substitute_config_dir(value, config_dir));
     }
+
+    let resolved_chdir = spec.chdir.as_deref().map(|dir| substitute_config_dir(dir, config_dir));
 
     let mut config_files_digests = BTreeMap::new();
     for (rel_path, cfg_file) in &spec.config_files {
@@ -78,10 +91,13 @@ pub fn resolve_wrapper(spec: &WrapperSpec, config_dir: &str) -> Result<ResolvedW
         name: spec.name.clone(),
         bin_name: spec.bin_name.clone(),
         executable: spec.executable.clone(),
+        argv0: spec.argv0.clone(),
+        chdir: resolved_chdir,
         config_dir: config_dir.to_string(),
         clean_env: spec.clean_env,
         env_keep: spec.env_keep.clone(),
         env_unset: spec.env_unset.clone(),
+        env_default: resolved_env_default,
         env: resolved_env,
         path_prepend: spec.path_prepend.clone(),
         path_append: spec.path_append.clone(),
@@ -110,10 +126,13 @@ pub fn compute_sealed_digest(sealed: &SealedWrapper) -> Result<String, WrapCoreE
         name: &sealed.name,
         bin_name: &sealed.bin_name,
         executable: &sealed.executable,
+        argv0: sealed.argv0.as_deref(),
+        chdir: sealed.chdir.as_deref(),
         config_dir: &sealed.config_dir,
         clean_env: sealed.clean_env,
         env_keep: &sealed.env_keep,
         env_unset: &sealed.env_unset,
+        env_default: &sealed.env_default,
         env: &sealed.env,
         path_prepend: &sealed.path_prepend,
         path_append: &sealed.path_append,
@@ -208,6 +227,10 @@ pub fn compute_exec_env(sealed: &SealedWrapper, inherited: &BTreeMap<String, Str
 
     for unset_key in &sealed.env_unset {
         env.remove(unset_key);
+    }
+
+    for (key, val) in &sealed.env_default {
+        env.entry(key.clone()).or_insert_with(|| val.clone());
     }
 
     for (key, val) in &sealed.env {
