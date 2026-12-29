@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `30d29e5d8f4a0d551fdaf627b8be5aabe639603f373c8bc9fe7b376268710a16`
+Catalog BLAKE3: `aa99cc41e09f2100a694cfb43dffcb83295e3b4b26dc9109001669fb9ef5c745`
 
 ## Daily commands
 

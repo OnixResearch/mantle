@@ -41,7 +41,10 @@ pub const DEFAULT_UNIT_MODE: u32 = 0o644;
 pub const MAX_PERMISSION_MODE: u32 = 0o777;
 
 const MANIFEST_DIGEST_DOMAIN: &[u8] = b"mantle.home-manifest.v1\0";
-const POSIX_SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ash", "ksh", "csh", "tcsh"];
+const POSIX_SHELL_NAMES: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ash", "ksh", "mksh", "pdksh", "csh", "tcsh", "yash", "posh",
+];
+const MULTICALL_WRAPPER_NAMES: &[&str] = &["busybox", "toybox"];
 const ALLOWED_UNIT_SUFFIXES: &[&str] = &[".service", ".path", ".timer"];
 
 /// Ownership tier for a managed file under `$HOME`.
@@ -423,7 +426,7 @@ fn validate_user(user: &str) -> Result<(), HomeError> {
     Ok(())
 }
 
-fn validate_identifier(field: &str, value: &str) -> Result<(), HomeError> {
+pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<(), HomeError> {
     if value.is_empty() {
         return Err(HomeError::InvalidIdentifier {
             field: field.to_string(),
@@ -577,6 +580,12 @@ fn validate_file_spec(path: &str, spec: &HomeFileSpec, hooks: &BTreeMap<String, 
         }
     }
     if let Some(hook_name) = &spec.reload_hook {
+        if spec.mode != FileOwnershipMode::Reactive {
+            return Err(HomeError::ReloadHookRequiresReactive {
+                path: path.to_string(),
+                hook: hook_name.clone(),
+            });
+        }
         validate_identifier("files.reload_hook", hook_name)?;
         if !hooks.contains_key(hook_name) {
             return Err(HomeError::UnknownReloadHook {
@@ -613,7 +622,7 @@ fn validate_credentials(credentials: &BTreeMap<String, CredentialSpec>) -> Resul
     check_count_bound(credentials.len(), MAX_CREDENTIALS, "credentials")?;
     for (name, cred) in credentials {
         validate_identifier("credentials.name", name)?;
-        validate_identifier("credentials.unit", &cred.unit)?;
+        validate_unit_name(&cred.unit)?;
         validate_identifier("credentials.scope", &cred.scope)?;
         validate_identifier("credentials.artifact", &cred.artifact)?;
         validate_relative_home_path("credentials.file", &cred.file)?;
@@ -662,7 +671,7 @@ fn validate_no_path_overlaps(
 }
 
 fn reject_posix_shell_eval(hook: &str, argv: &[String]) -> Result<(), HomeError> {
-    let Some((cmd_index, cmd_base)) = unwrap_env_prefix(hook, argv)? else {
+    let Some((cmd_index, cmd_base)) = unwrap_command_wrappers(hook, argv)? else {
         return Err(invalid_hook(hook, "env wrapper must name a target executable"));
     };
     if !is_posix_shell_name(cmd_base) {
@@ -682,41 +691,111 @@ fn reject_posix_shell_eval(hook: &str, argv: &[String]) -> Result<(), HomeError>
     Ok(())
 }
 
-fn unwrap_env_prefix<'a>(hook: &str, argv: &'a [String]) -> Result<Option<(usize, &'a str)>, HomeError> {
-    let Some(first_raw) = argv.first() else {
+fn unwrap_command_wrappers<'a>(hook: &str, argv: &'a [String]) -> Result<Option<(usize, &'a str)>, HomeError> {
+    let mut idx: usize = 0;
+    for _ in 0..argv.len() {
+        let Some(raw) = argv.get(idx) else {
+            return Ok(None);
+        };
+        let base = path_basename(raw.as_str());
+        if base.eq_ignore_ascii_case("env") {
+            idx = advance_past_env_args(hook, argv, idx.saturating_add(1))?;
+            continue;
+        }
+        if is_multicall_wrapper(base) {
+            let Some(next_idx) = unwrap_multicall_wrapper(hook, argv, idx)? else {
+                return Ok(Some((idx, base)));
+            };
+            idx = next_idx;
+            continue;
+        }
+        return Ok(Some((idx, base)));
+    }
+    Ok(None)
+}
+
+fn unwrap_multicall_wrapper(hook: &str, argv: &[String], idx: usize) -> Result<Option<usize>, HomeError> {
+    let next_idx = idx.saturating_add(1);
+    let Some(sub_raw) = argv.get(next_idx) else {
         return Ok(None);
     };
-    let first = path_basename(first_raw.as_str());
-    if !first.eq_ignore_ascii_case("env") {
-        return Ok(Some((0, first)));
+    let sub_base = path_basename(sub_raw.as_str());
+    if is_posix_shell_name(sub_base) {
+        return Err(invalid_hook(
+            hook,
+            "busybox/toybox shell subcommand is forbidden in reload_hooks; pass direct argv",
+        ));
     }
-    let mut idx: usize = 1;
-    while let Some(arg) = argv.get(idx) {
+    if sub_base.eq_ignore_ascii_case("env") || is_multicall_wrapper(sub_base) {
+        return Ok(Some(next_idx));
+    }
+    Ok(None)
+}
+
+fn advance_past_env_args(hook: &str, argv: &[String], start_idx: usize) -> Result<usize, HomeError> {
+    let mut idx = start_idx;
+    for _ in start_idx..argv.len() {
+        let Some(arg) = argv.get(idx) else {
+            return Ok(idx);
+        };
         if arg == "--" {
-            idx = idx.saturating_add(1);
-            break;
+            return Ok(idx.saturating_add(1));
         }
-        if arg == "-S" || arg == "--split-string" {
-            if let Some(next) = argv.get(idx.saturating_add(1)) {
-                reject_split_string_shell(hook, next.as_str())?;
+        if is_env_split_string_flag(arg) {
+            reject_env_split_string(hook, argv, idx, arg)?;
+        }
+        if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+            let val_idx = idx.saturating_add(1);
+            if argv.get(val_idx).is_none() {
+                return Err(invalid_hook(hook, "env flag requires an argument"));
             }
-            return Err(invalid_hook(hook, "env -S / --split-string is forbidden in reload_hooks"));
-        }
-        if let Some(rest) = arg.strip_prefix("-S").or_else(|| arg.strip_prefix("--split-string=")) {
-            reject_split_string_shell(hook, rest)?;
-            return Err(invalid_hook(hook, "env -S / --split-string is forbidden in reload_hooks"));
-        }
-        if arg == "-u" || arg == "-C" || arg == "--unset" || arg == "--chdir" {
             idx = idx.saturating_add(2);
             continue;
         }
-        if arg.starts_with('-') || arg.contains('=') {
+        if is_allowed_env_single_flag(arg) {
             idx = idx.saturating_add(1);
             continue;
         }
-        break;
+        if arg.starts_with('-') {
+            return Err(invalid_hook(hook, "unsupported env flag in reload_hooks; pass direct argv"));
+        }
+        if is_env_var_assignment(arg) {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        return Ok(idx);
     }
-    Ok(argv.get(idx).map(|cmd| (idx, path_basename(cmd.as_str()))))
+    Ok(idx)
+}
+
+fn is_env_split_string_flag(arg: &str) -> bool {
+    matches!(arg, "-S" | "--split-string") || arg.starts_with("-S") || arg.starts_with("--split-string=")
+}
+
+fn reject_env_split_string(hook: &str, argv: &[String], idx: usize, arg: &str) -> Result<(), HomeError> {
+    if matches!(arg, "-S" | "--split-string") {
+        if let Some(next) = argv.get(idx.saturating_add(1)) {
+            reject_split_string_shell(hook, next.as_str())?;
+        }
+    } else if let Some(rest) = arg.strip_prefix("-S").or_else(|| arg.strip_prefix("--split-string=")) {
+        reject_split_string_shell(hook, rest)?;
+    }
+    Err(invalid_hook(hook, "env -S / --split-string is forbidden in reload_hooks"))
+}
+
+fn is_allowed_env_single_flag(arg: &str) -> bool {
+    matches!(arg, "-i" | "--ignore-environment") || arg.starts_with("--unset=") || arg.starts_with("--chdir=")
+}
+
+fn is_env_var_assignment(arg: &str) -> bool {
+    match arg.split_once('=') {
+        Some((key, _)) => !key.is_empty(),
+        None => false,
+    }
+}
+
+fn is_multicall_wrapper(name: &str) -> bool {
+    MULTICALL_WRAPPER_NAMES.iter().any(|wrapper| name.eq_ignore_ascii_case(wrapper))
 }
 
 fn reject_split_string_shell(hook: &str, split_payload: &str) -> Result<(), HomeError> {
@@ -735,13 +814,13 @@ fn is_posix_shell_name(name: &str) -> bool {
 }
 
 fn is_shell_command_flag(arg: &str) -> bool {
-    if arg == "-c" || arg == "--command" {
+    if arg == "-c" || arg == "--command" || arg.starts_with("--command=") {
         return true;
     }
     if let Some(flags) = arg.strip_prefix('-')
         && !flags.starts_with('-')
         && !flags.is_empty()
-        && flags.bytes().all(|b| b.is_ascii_alphabetic())
+        && flags.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         return flags.bytes().any(|b| b == b'c');
     }
@@ -766,7 +845,7 @@ fn check_byte_bound(len: usize, limit: u32, field: &str) -> Result<(), HomeError
     Ok(())
 }
 
-fn check_count_bound(len: usize, limit: u32, field: &str) -> Result<(), HomeError> {
+pub(crate) fn check_count_bound(len: usize, limit: u32, field: &str) -> Result<(), HomeError> {
     let is_within = u32::try_from(len).is_ok_and(|value| value <= limit);
     if !is_within {
         return Err(HomeError::BoundExceeded {

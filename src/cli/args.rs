@@ -1859,6 +1859,10 @@ pub(crate) enum HomeAction {
         /// Override the target home directory (defaults to `$HOME`)
         #[arg(long)]
         home: Option<PathBuf>,
+
+        /// Overwrite locally modified or unmanaged targets blocking rollback
+        #[arg(long)]
+        adopt: bool,
     },
 
     /// List recorded `mantle home` generations with active marker, BLAKE3 digest, and file counts

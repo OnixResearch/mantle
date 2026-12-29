@@ -3156,6 +3156,7 @@
         "usage"
       ],
       "flags": [
+        "--adopt",
         "--base-store",
         "--help",
         "--home",

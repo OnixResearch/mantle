@@ -21,8 +21,9 @@ const LOCK_FILE_NAME: &str = "home.lock";
 const BLOBS_DIR_NAME: &str = "blobs";
 const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TEMP_ATTEMPTS: u32 = 64;
+const STATE_DIR_MODE: u32 = 0o700;
 const LEDGER_MODE: u32 = 0o600;
-const BLOB_MODE: u32 = 0o444;
+const BLOB_MODE: u32 = 0o400;
 
 /// Held exclusive lock guard on `<state_dir>/home.lock`.
 pub(super) struct HomeStateLock {
@@ -31,9 +32,7 @@ pub(super) struct HomeStateLock {
 
 /// Acquire an exclusive advisory lock on `<state_dir>/home.lock`, creating `<state_dir>` if absent.
 pub(super) fn lock_home_state(state_dir: &Path) -> Result<HomeStateLock, RunError> {
-    fs::create_dir_all(state_dir).map_err(|err| {
-        RunError::Internal(format!("creating mantle home state directory '{}': {err}", state_dir.display()))
-    })?;
+    ensure_private_dir(state_dir, "mantle home state directory")?;
     let lock_path = state_dir.join(LOCK_FILE_NAME);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
@@ -84,6 +83,7 @@ pub(super) fn write_ledger_atomically(state_dir: &Path, ledger: &HomeLedger) -> 
     ledger
         .validate()
         .map_err(|err| RunError::Internal(format!("refusing to persist invalid home ledger: {err}")))?;
+    ensure_private_dir(state_dir, "mantle home state directory")?;
     let mut rendered = serde_json::to_string_pretty(ledger)
         .map_err(|err| RunError::Internal(format!("serializing home generation ledger: {err}")))?;
     rendered.push('\n');
@@ -94,13 +94,14 @@ pub(super) fn write_ledger_atomically(state_dir: &Path, ledger: &HomeLedger) -> 
 /// Store content-addressed bytes under `<state_dir>/blobs/<blake3>` and return the hex digest.
 pub(super) fn store_blob(state_dir: &Path, bytes: &[u8]) -> Result<String, RunError> {
     let digest = content_blake3(bytes);
+    ensure_private_dir(state_dir, "mantle home state directory")?;
     let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
-    fs::create_dir_all(&blobs_dir)
-        .map_err(|err| RunError::Internal(format!("creating blob store '{}': {err}", blobs_dir.display())))?;
+    ensure_private_dir(&blobs_dir, "blob store")?;
     let blob_path = blobs_dir.join(&digest);
     if fs::symlink_metadata(&blob_path).is_ok() {
         let existing = read_bounded_bytes(&blob_path, u64::from(MAX_CONTENT_BYTES))?;
         if content_blake3(&existing) == digest {
+            set_path_mode(&blob_path, BLOB_MODE)?;
             return Ok(digest);
         }
     }
@@ -177,9 +178,53 @@ pub(super) fn atomic_write_symlink(dest: &Path, link_target: &str) -> Result<(),
 fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<(), RunError> {
     file.write_all(bytes)
         .map_err(|err| RunError::Internal(format!("writing temp file '{}': {err}", tmp_path.display())))?;
+    set_file_mode(file, tmp_path, mode)?;
     file.sync_all()
         .map_err(|err| RunError::Internal(format!("syncing temp file '{}': {err}", tmp_path.display())))?;
-    set_path_mode(tmp_path, mode)?;
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), RunError> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| RunError::Internal(format!("creating parent of {label} '{}': {err}", dir.display())))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(STATE_DIR_MODE);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(RunError::Internal(format!("creating {label} '{}': {err}", dir.display())));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .map_err(|err| RunError::Internal(format!("creating {label} '{}': {err}", dir.display())))?;
+    }
+    set_path_mode(dir, STATE_DIR_MODE)
+}
+
+fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(mode & 0o777);
+        file.set_permissions(perms).map_err(|err| {
+            RunError::Internal(format!("setting permissions 0o{:04o} on '{}': {err}", mode & 0o777, path.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path, mode);
+    }
     Ok(())
 }
 
@@ -203,7 +248,14 @@ fn create_sibling_temp_file(parent: &Path) -> Result<(PathBuf, File), RunError> 
     let pid = std::process::id();
     for attempt in 0..MAX_TEMP_ATTEMPTS {
         let candidate = parent.join(format!(".mantle-home-tmp-{pid}-{attempt}"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(LEDGER_MODE);
+        }
+        match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {

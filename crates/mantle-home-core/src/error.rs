@@ -82,6 +82,10 @@ pub enum HomeError {
         path: String,
         hook: String,
     },
+    ReloadHookRequiresReactive {
+        path: String,
+        hook: String,
+    },
     InvalidReloadHookArgv {
         hook: String,
         reason: String,
@@ -180,6 +184,9 @@ fn fmt_plan_and_ledger_error(err: &HomeError, f: &mut fmt::Formatter<'_>) -> fmt
         }
         HomeError::UnknownReloadHook { path, hook } => {
             write!(f, "file '{path}' references unknown reload_hook '{hook}'")
+        }
+        HomeError::ReloadHookRequiresReactive { path, hook } => {
+            write!(f, "file '{path}' specifies reload_hook '{hook}' but only 'reactive' files may trigger reload hooks")
         }
         HomeError::InvalidReloadHookArgv { hook, reason } => {
             write!(f, "invalid reload_hook '{hook}': {reason}")

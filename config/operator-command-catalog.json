@@ -1,6 +1,6 @@
 {
   "schema": "mantle-operator-command-catalog-v1",
-  "identity_blake3": "30d29e5d8f4a0d551fdaf627b8be5aabe639603f373c8bc9fe7b376268710a16",
+  "identity_blake3": "aa99cc41e09f2100a694cfb43dffcb83295e3b4b26dc9109001669fb9ef5c745",
   "entries": [
     {
       "descriptor": {
@@ -3998,6 +3998,7 @@
         "path": "home rollback",
         "aliases": [],
         "flags": [
+          "--adopt",
           "--base-store",
           "--help",
           "--home",
@@ -4032,6 +4033,7 @@
         "network": "none",
         "compatibility_state": "canonical",
         "flags": [
+          "--adopt",
           "--base-store",
           "--help",
           "--home",

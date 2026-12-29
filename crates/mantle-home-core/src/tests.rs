@@ -534,10 +534,12 @@ fn plan_rollback_restores_previous_generation_and_preserves_seeded() {
     ledger.active_generation = Some(2);
     ledger.next_generation = 3;
 
-    let rb = plan_home_rollback(&ledger, None).expect("rollback plan");
+    let snap2 = snapshot_matching_manifest(&m2);
+    let rb = plan_home_rollback(&ledger, None, &snap2, ConflictPolicy::FailClosed).expect("rollback plan");
     assert_eq!(rb.from_generation, 2);
     assert_eq!(rb.target_generation, 1);
     assert!(!rb.is_noop);
+    assert!(rb.conflicts.is_empty());
 
     let reactive_step = rb.files.iter().find(|f| f.path == ".config/niri/bindings.kdl").expect("reactive");
     assert_eq!(reactive_step.action, PlanAction::Update);
@@ -607,4 +609,234 @@ fn diff_and_status_detect_live_drift_and_ignore_seeded_user_edits() {
     let diff = plan_home_diff(&manifest, Some(&ledger), &snap).expect("diff");
     assert!(!diff.in_sync);
     assert_eq!(diff.conflict_count, 1);
+}
+
+#[test]
+fn rejects_chained_env_unknown_env_flags_multicall_shells_and_alnum_flags() {
+    let bypasses: &[&[&str]] = &[
+        &["env", "env", "sh", "-c", "id"],
+        &["/usr/bin/env", "--", "/usr/bin/env", "bash", "-c", "id"],
+        &["env", "FOO=1", "env", "BAR=2", "dash", "-ec", "id"],
+        &["env", "-a", "safe", "sh", "-c", "id"],
+        &["env", "-P", "/bin", "sh", "-c", "id"],
+        &["env", "--argv0=safe", "sh", "-c", "id"],
+        &["env", "-iS", "sh -c id"],
+        &["env", "-u"],
+        &["busybox", "sh", "-c", "id"],
+        &["/bin/busybox", "ash", "-c", "id"],
+        &["toybox", "sh", "-c", "id"],
+        &["busybox", "env", "sh", "-c", "id"],
+        &["env", "busybox", "sh", "-c", "id"],
+        &["zsh", "-1c", "id"],
+        &["bash", "--command=id"],
+        &["mksh", "-c", "id"],
+    ];
+    for case in bypasses {
+        let argv: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+        assert!(
+            matches!(validate_reload_hook_argv("bypass", &argv), Err(HomeError::InvalidReloadHookArgv { .. })),
+            "must reject shell bypass {case:?}"
+        );
+    }
+
+    // Safe env wrappers with explicit allowed flags and direct target argv still pass.
+    validate_reload_hook_argv("safe-env", &[
+        String::from("/usr/bin/env"),
+        String::from("-i"),
+        String::from("FOO=1"),
+        String::from("-u"),
+        String::from("BAR"),
+        String::from("niri"),
+        String::from("msg"),
+        String::from("action"),
+        String::from("load-config-file"),
+    ])
+    .expect("safe env wrapper must pass");
+}
+
+#[test]
+fn rejects_reload_hook_on_non_reactive_files_and_invalid_credential_unit() {
+    let mut m_imm = sample_manifest();
+    m_imm.files.get_mut(".config/onix/manifest.json").expect("imm").reload_hook = Some(String::from("niri-reload"));
+    assert_eq!(
+        m_imm.validate(),
+        Err(HomeError::ReloadHookRequiresReactive {
+            path: String::from(".config/onix/manifest.json"),
+            hook: String::from("niri-reload"),
+        })
+    );
+
+    let mut m_seed = sample_manifest();
+    m_seed.files.get_mut(".config/onix/local-overrides.kdl").expect("seed").reload_hook =
+        Some(String::from("niri-reload"));
+    assert_eq!(
+        m_seed.validate(),
+        Err(HomeError::ReloadHookRequiresReactive {
+            path: String::from(".config/onix/local-overrides.kdl"),
+            hook: String::from("niri-reload"),
+        })
+    );
+
+    let mut m_cred = sample_manifest();
+    m_cred.credentials.get_mut("swarm_key").expect("cred").unit = String::from("not-a-unit");
+    assert!(matches!(m_cred.validate(), Err(HomeError::InvalidUnitName { .. })));
+}
+
+#[test]
+fn ledger_validate_rejects_tampered_unit_path_backups_and_reload_hooks() {
+    let manifest = sample_manifest();
+
+    // 1. Tampered user_units[*].path escaping .config/systemd/user/
+    let mut bad_unit_path = ledger_from_manifest(&manifest, 1, None);
+    bad_unit_path
+        .generations
+        .get_mut(&1)
+        .expect("g1")
+        .user_units
+        .get_mut("onix-sync.service")
+        .expect("unit")
+        .path = String::from(".bashrc");
+    assert!(matches!(bad_unit_path.validate(), Err(HomeError::InvalidLedger { .. })));
+
+    // 2. Traversal path in backup_blobs key
+    let mut bad_backup_key = ledger_from_manifest(&manifest, 1, None);
+    bad_backup_key
+        .generations
+        .get_mut(&1)
+        .expect("g1")
+        .backup_blobs
+        .insert(String::from("../outside.conf"), BackupEntry::Absent);
+    assert!(matches!(bad_backup_key.validate(), Err(HomeError::InvalidRelativePath { .. })));
+
+    // 3. Invalid digest in backup_blobs
+    let mut bad_backup_digest = ledger_from_manifest(&manifest, 1, None);
+    bad_backup_digest.generations.get_mut(&1).expect("g1").backup_blobs.insert(
+        String::from(".config/a.conf"),
+        BackupEntry::RegularFile {
+            blob_blake3: String::from("not-hex"),
+            permissions: 0o644,
+        },
+    );
+    assert!(matches!(bad_backup_digest.validate(), Err(HomeError::InvalidBlake3Hex { .. })));
+
+    // 4. Invalid permissions in backup_blobs
+    let mut bad_backup_perms = ledger_from_manifest(&manifest, 1, None);
+    bad_backup_perms.generations.get_mut(&1).expect("g1").backup_blobs.insert(
+        String::from(".config/a.conf"),
+        BackupEntry::RegularFile {
+            blob_blake3: content_blake3(b"ok"),
+            permissions: 0o4755,
+        },
+    );
+    assert!(matches!(bad_backup_perms.validate(), Err(HomeError::InvalidPermissions { .. })));
+
+    // 5. Shell-eval reload_hook smuggled in ledger
+    let mut bad_hook = ledger_from_manifest(&manifest, 1, None);
+    bad_hook.generations.get_mut(&1).expect("g1").reload_hooks.insert(String::from("evil"), vec![
+        String::from("sh"),
+        String::from("-c"),
+        String::from("id"),
+    ]);
+    assert!(matches!(bad_hook.validate(), Err(HomeError::InvalidReloadHookArgv { .. })));
+}
+
+#[test]
+fn rollback_preserves_multi_gen_adopt_backups_seeded_backups_and_detects_live_drift() {
+    let m1 = sample_manifest();
+
+    // Gen 2: adopts pre-existing unmanaged `.config/adopted.conf` AND converts seeded file to
+    // immutable.
+    let mut m2 = m1.clone();
+    m2.files.insert(String::from(".config/adopted.conf"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: None,
+        content: Some(String::from("managed-v2\n")),
+        permissions: None,
+        reload_hook: None,
+        blake3: None,
+    });
+    m2.files.get_mut(".config/onix/local-overrides.kdl").expect("seeded").mode = FileOwnershipMode::Immutable;
+    m2.files.get_mut(".config/onix/local-overrides.kdl").expect("seeded").content =
+        Some(String::from("// locked-v2\n"));
+
+    // Gen 3: updates another file; `.config/adopted.conf` and `local-overrides.kdl` are unchanged so
+    // Gen 3 has NO backup_blobs for them.
+    let mut m3 = m2.clone();
+    let imm3 = m3.files.get_mut(".config/onix/manifest.json").expect("imm");
+    imm3.content = Some(String::from("{\"ok\":true,\"v\":3}\n"));
+    imm3.blake3 = Some(content_blake3(b"{\"ok\":true,\"v\":3}\n"));
+
+    let mut ledger = ledger_from_manifest(&m1, 1, None);
+    let mut gen2 = ledger_from_manifest(&m2, 2, Some(1)).generations.remove(&2).expect("g2");
+    let adopted_backup = BackupEntry::RegularFile {
+        blob_blake3: content_blake3(b"original-unmanaged\n"),
+        permissions: 0o600,
+    };
+    let seeded_backup = BackupEntry::RegularFile {
+        blob_blake3: content_blake3(b"// user-custom-seed\n"),
+        permissions: 0o644,
+    };
+    gen2.backup_blobs.insert(String::from(".config/adopted.conf"), adopted_backup.clone());
+    gen2.backup_blobs.insert(String::from(".config/onix/local-overrides.kdl"), seeded_backup.clone());
+    let gen3 = ledger_from_manifest(&m3, 3, Some(2)).generations.remove(&3).expect("g3");
+    ledger.generations.insert(2, gen2);
+    ledger.generations.insert(3, gen3);
+    ledger.active_generation = Some(3);
+    ledger.next_generation = 4;
+
+    // Clean live snapshot matching Gen 3 -> rollback --to 1 restores BOTH Gen 2 backups!
+    let snap3 = snapshot_matching_manifest(&m3);
+    let rb = plan_home_rollback(&ledger, Some(1), &snap3, ConflictPolicy::FailClosed).expect("rb");
+    assert!(rb.conflicts.is_empty());
+    let adopted_step = rb.files.iter().find(|f| f.path == ".config/adopted.conf").expect("adopted");
+    assert_eq!(adopted_step.action, PlanAction::Update);
+    assert_eq!(adopted_step.restore_backup, Some(adopted_backup));
+    let seeded_step = rb.files.iter().find(|f| f.path == ".config/onix/local-overrides.kdl").expect("seeded");
+    assert_eq!(seeded_step.action, PlanAction::Update);
+    assert_eq!(seeded_step.restore_backup, Some(seeded_backup));
+
+    // Locally modified active file -> fails closed unless ConflictPolicy::Adopt!
+    let mut drifted_snap = snap3.clone();
+    drifted_snap.entries.insert(String::from(".config/onix/manifest.json"), FsEntryState::RegularFile {
+        blake3: content_blake3(b"local-user-edit\n"),
+        mode: DEFAULT_IMMUTABLE_MODE,
+    });
+    let fail_rb = plan_home_rollback(&ledger, Some(1), &drifted_snap, ConflictPolicy::FailClosed).expect("fail rb");
+    assert_eq!(fail_rb.conflicts.len(), 1);
+    assert!(matches!(fail_rb.conflicts[0].reason, ConflictReason::LocallyModifiedManagedFile { .. }));
+
+    let adopt_rb = plan_home_rollback(&ledger, Some(1), &drifted_snap, ConflictPolicy::Adopt).expect("adopt rb");
+    assert!(adopt_rb.conflicts.is_empty());
+}
+
+#[test]
+fn ledger_prune_oldest_non_active_respects_max_generations_and_keeps_active() {
+    let m = sample_manifest();
+    let base = ledger_from_manifest(&m, 1, None);
+    let template = base.generations.get(&1).expect("g1").clone();
+    let mut ledger = HomeLedger::empty();
+    let max_gens = u64::from(crate::ledger::MAX_GENERATIONS);
+    for id in 1..=max_gens {
+        let mut rec = template.clone();
+        rec.generation = id;
+        rec.parent_generation = if id > 1 { Some(id - 1) } else { None };
+        ledger.generations.insert(id, rec);
+    }
+    // Pin active_generation to generation 1 (the oldest!) to prove active is NEVER evicted.
+    ledger.active_generation = Some(1);
+    ledger.next_generation = max_gens + 1;
+    ledger.validate().expect("full ledger valid");
+
+    let pruned = ledger.prune_oldest_non_active(crate::ledger::MAX_GENERATIONS - 1);
+    assert_eq!(pruned, vec![2]);
+    assert!(ledger.generations.contains_key(&1), "active generation must not be evicted");
+    assert!(!ledger.generations.contains_key(&2), "oldest non-active generation must be evicted");
+
+    let mut next_rec = template;
+    next_rec.generation = max_gens + 1;
+    next_rec.parent_generation = Some(1);
+    ledger.generations.insert(max_gens + 1, next_rec);
+    ledger.active_generation = Some(max_gens + 1);
+    ledger.next_generation = max_gens + 2;
+    ledger.validate().expect("pruned + inserted ledger must stay valid");
 }

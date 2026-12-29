@@ -109,7 +109,14 @@ pub(crate) fn run(
                 output_format,
             })
         }
-        HomeAction::Rollback { to, home } => run_rollback(*to, home.as_deref(), explicit_state_dir, output_format),
+        HomeAction::Rollback { to, home, adopt } => {
+            let policy = if *adopt {
+                ConflictPolicy::Adopt
+            } else {
+                ConflictPolicy::FailClosed
+            };
+            run_rollback(*to, home.as_deref(), explicit_state_dir, policy, output_format)
+        }
         HomeAction::Generations { home } => run_generations(home.as_deref(), explicit_state_dir, output_format),
         HomeAction::Status { home } => run_status(home.as_deref(), explicit_state_dir, output_format),
     }
@@ -191,11 +198,12 @@ fn run_rollback(
     target_gen: Option<u64>,
     cli_home: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    conflict_policy: ConflictPolicy,
     output_format: OutputFormat,
 ) -> Result<(), RunError> {
     let home_dir = resolve_home_dir(cli_home, None)?;
     let state_dir = resolve_home_state_dir(explicit_state_dir, &home_dir)?;
-    let outcome = execute_rollback(&home_dir, &state_dir, target_gen)?;
+    let outcome = execute_rollback(&home_dir, &state_dir, target_gen, conflict_policy)?;
     emit_rollback_outcome(&home_dir, &state_dir, &outcome, output_format)
 }
 
@@ -346,6 +354,9 @@ fn emit_rollback_outcome(
     }
     if let Some(err) = &outcome.error {
         eprintln!("error: {err}");
+    }
+    for conflict in &outcome.plan.conflicts {
+        eprintln!("  conflict [{}]: {:?}", conflict.path, conflict.reason);
     }
     Err(RunError::Reported(1))
 }

@@ -148,6 +148,7 @@ pub struct RollbackFileAction {
     pub restore_record: Option<ManagedFileRecord>,
     pub restore_backup: Option<BackupEntry>,
     pub digest_changed: bool,
+    pub conflict: Option<ConflictReason>,
 }
 
 /// Planned rollback step for one systemd user unit.
@@ -158,6 +159,7 @@ pub struct RollbackUnitAction {
     pub action: PlanAction,
     pub restore_record: Option<ManagedUnitRecord>,
     pub restore_backup: Option<BackupEntry>,
+    pub conflict: Option<ConflictReason>,
 }
 
 /// Complete deterministic rollback plan from active generation to a target generation.
@@ -165,9 +167,11 @@ pub struct RollbackUnitAction {
 pub struct HomeRollbackPlan {
     pub from_generation: u64,
     pub target_generation: u64,
+    pub conflict_policy: ConflictPolicy,
     pub is_noop: bool,
     pub files: Vec<RollbackFileAction>,
     pub user_units: Vec<RollbackUnitAction>,
+    pub conflicts: Vec<HomeConflict>,
     pub reload_hooks_to_run: Vec<ScheduledReloadHook>,
 }
 
@@ -269,6 +273,20 @@ struct UnitTargetCtx<'a> {
     policy: ConflictPolicy,
 }
 
+struct RollbackContext<'a> {
+    ledger: &'a HomeLedger,
+    active: &'a HomeGeneration,
+    target: &'a HomeGeneration,
+    fs_snapshot: &'a FsSnapshot,
+    conflict_policy: ConflictPolicy,
+}
+
+struct RollbackAccum {
+    files: Vec<RollbackFileAction>,
+    user_units: Vec<RollbackUnitAction>,
+    conflicts: Vec<HomeConflict>,
+}
+
 /// Compute a pure deterministic reconciliation plan for `manifest` against `ledger_opt` and
 /// `fs_snapshot` with fail-closed conflict detection and early-cutoff reactive hook selection.
 pub fn plan_home_apply(
@@ -327,8 +345,26 @@ pub fn plan_home_apply(
     })
 }
 
-/// Compute a pure deterministic rollback plan to `target_gen` (or active predecessor `gen - 1`).
-pub fn plan_home_rollback(ledger: &HomeLedger, target_gen: Option<u64>) -> Result<HomeRollbackPlan, HomeError> {
+/// Resolve the rollback target generation ID (`target_gen` or active predecessor).
+pub fn resolve_rollback_target_id(ledger: &HomeLedger, target_gen: Option<u64>) -> Result<u64, HomeError> {
+    ledger.validate()?;
+    let active_id = ledger.active_generation.ok_or(HomeError::NoActiveGeneration)?;
+    let active = ledger.generations.get(&active_id).ok_or_else(|| HomeError::InvalidLedger {
+        reason: format!("active generation {active_id} missing"),
+    })?;
+    resolve_rollback_target(ledger, active, target_gen)
+}
+
+/// Compute a pure deterministic rollback plan to `target_gen` (or active predecessor `gen - 1`),
+/// preserving earliest `--adopt` backups across intermediate generations and failing closed on
+/// live disk drift or unmanaged target collisions unless `conflict_policy ==
+/// ConflictPolicy::Adopt`.
+pub fn plan_home_rollback(
+    ledger: &HomeLedger,
+    target_gen: Option<u64>,
+    fs_snapshot: &FsSnapshot,
+    conflict_policy: ConflictPolicy,
+) -> Result<HomeRollbackPlan, HomeError> {
     ledger.validate()?;
     let active_id = ledger.active_generation.ok_or(HomeError::NoActiveGeneration)?;
     let active = ledger.generations.get(&active_id).ok_or_else(|| HomeError::InvalidLedger {
@@ -341,23 +377,42 @@ pub fn plan_home_rollback(ledger: &HomeLedger, target_gen: Option<u64>) -> Resul
         return Ok(HomeRollbackPlan {
             from_generation: active_id,
             target_generation: target_id,
+            conflict_policy,
             is_noop: true,
             files: Vec::new(),
             user_units: Vec::new(),
+            conflicts: Vec::new(),
             reload_hooks_to_run: Vec::new(),
         });
     }
 
-    let files = plan_rollback_files(active, target);
-    let user_units = plan_rollback_units(active, target);
-    let reload_hooks_to_run = select_rollback_hooks(target, &files);
+    let ctx = RollbackContext {
+        ledger,
+        active,
+        target,
+        fs_snapshot,
+        conflict_policy,
+    };
+    let file_cap = target.files.len().saturating_add(active.files.len());
+    let unit_cap = target.user_units.len().saturating_add(active.user_units.len());
+    let mut accum = RollbackAccum {
+        files: Vec::with_capacity(file_cap),
+        user_units: Vec::with_capacity(unit_cap),
+        conflicts: Vec::with_capacity(file_cap.saturating_add(unit_cap)),
+    };
+
+    plan_rollback_files(&ctx, &mut accum);
+    plan_rollback_units(&ctx, &mut accum);
+    let reload_hooks_to_run = select_rollback_hooks(target, &accum.files);
 
     Ok(HomeRollbackPlan {
         from_generation: active_id,
         target_generation: target_id,
+        conflict_policy,
         is_noop: false,
-        files,
-        user_units,
+        files: accum.files,
+        user_units: accum.user_units,
+        conflicts: accum.conflicts,
         reload_hooks_to_run,
     })
 }
@@ -963,112 +1018,372 @@ fn resolve_rollback_target(
     })
 }
 
-fn plan_rollback_files(active: &HomeGeneration, target: &HomeGeneration) -> Vec<RollbackFileAction> {
-    let cap = target.files.len().saturating_add(active.files.len());
-    let mut actions = Vec::with_capacity(cap);
-    for (path, target_rec) in &target.files {
-        if target_rec.mode == FileOwnershipMode::Seeded {
-            actions.push(RollbackFileAction {
-                path: path.clone(),
-                mode: FileOwnershipMode::Seeded,
-                action: PlanAction::SeedSkip,
-                restore_record: None,
-                restore_backup: None,
-                digest_changed: false,
-            });
-            continue;
+fn find_earliest_backup_since(ledger: &HomeLedger, target_id: u64, active_id: u64, path: &str) -> Option<BackupEntry> {
+    if target_id < active_id {
+        let start = target_id.saturating_add(1);
+        for record in ledger.generations.range(start..=active_id).map(|(_, rec)| rec) {
+            if let Some(backup) = record.backup_blobs.get(path) {
+                return Some(backup.clone());
+            }
         }
-        let prev = active.files.get(path);
-        let is_unchanged = prev.is_some_and(|cur| {
-            cur.materialization == target_rec.materialization
-                && cur.blake3 == target_rec.blake3
-                && cur.permissions == target_rec.permissions
-                && cur.symlink_target == target_rec.symlink_target
-        });
-        let is_digest_changed = prev.is_none_or(|cur| cur.blake3 != target_rec.blake3);
-        let action = if is_unchanged {
-            PlanAction::Keep
-        } else if prev.is_none() {
-            PlanAction::Create
-        } else {
-            PlanAction::Update
-        };
-        actions.push(RollbackFileAction {
-            path: path.clone(),
-            mode: target_rec.mode,
-            action,
-            restore_record: Some(target_rec.clone()),
-            restore_backup: None,
-            digest_changed: is_digest_changed,
-        });
+        return None;
     }
-    for (path, active_rec) in &active.files {
-        if target.files.contains_key(path) || active_rec.mode == FileOwnershipMode::Seeded {
-            continue;
-        }
-        let backup = active.backup_blobs.get(path).cloned();
-        let action = match &backup {
-            Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }) => PlanAction::Update,
-            _ => PlanAction::Remove,
-        };
-        actions.push(RollbackFileAction {
-            path: path.clone(),
-            mode: active_rec.mode,
-            action,
-            restore_record: None,
-            restore_backup: backup,
-            digest_changed: true,
-        });
-    }
-    actions
+    ledger.generations.get(&active_id).and_then(|rec| rec.backup_blobs.get(path)).cloned()
 }
 
-fn plan_rollback_units(active: &HomeGeneration, target: &HomeGeneration) -> Vec<RollbackUnitAction> {
-    let cap = target.user_units.len().saturating_add(active.user_units.len());
-    let mut actions = Vec::with_capacity(cap);
-    for (unit_name, target_rec) in &target.user_units {
-        let prev = active.user_units.get(unit_name);
-        let is_unchanged =
-            prev.is_some_and(|cur| cur.blake3 == target_rec.blake3 && cur.permissions == target_rec.permissions);
-        let action = if is_unchanged {
-            PlanAction::Keep
-        } else if prev.is_none() {
+fn plan_rollback_files(ctx: &RollbackContext<'_>, accum: &mut RollbackAccum) {
+    for (path, target_rec) in &ctx.target.files {
+        plan_rollback_target_file(ctx, path, target_rec, accum);
+    }
+    for (path, active_rec) in &ctx.active.files {
+        if ctx.target.files.contains_key(path) || active_rec.mode == FileOwnershipMode::Seeded {
+            continue;
+        }
+        plan_rollback_removed_file(ctx, path, active_rec, accum);
+    }
+}
+
+struct RollbackBackupFile<'a> {
+    path: &'a str,
+    mode: FileOwnershipMode,
+    active_rec: &'a ManagedFileRecord,
+    backup: Option<BackupEntry>,
+}
+
+fn plan_rollback_target_file(
+    ctx: &RollbackContext<'_>,
+    path: &str,
+    target_rec: &ManagedFileRecord,
+    accum: &mut RollbackAccum,
+) {
+    let current = ctx.fs_snapshot.entry_or_absent(path);
+    let active_rec = ctx.active.files.get(path);
+    if target_rec.mode == FileOwnershipMode::Seeded {
+        plan_rollback_seeded_target(ctx, path, active_rec, accum);
+        return;
+    }
+    if let Some(reason) = structural_conflict(current) {
+        push_rollback_file_conflict(accum, path, target_rec.mode, reason);
+        return;
+    }
+    if let Some(reason) = check_rollback_target_file_conflict(active_rec, current, ctx.conflict_policy) {
+        push_rollback_file_conflict(accum, path, target_rec.mode, reason);
+        return;
+    }
+    let is_exact = live_matches_file_record(target_rec, current);
+    let action = if is_exact {
+        PlanAction::Keep
+    } else if matches!(current, FsEntryState::Absent) {
+        PlanAction::Create
+    } else {
+        PlanAction::Update
+    };
+    let is_digest_changed = !live_digest_matches_file_record(target_rec, current);
+    accum.files.push(RollbackFileAction {
+        path: path.to_string(),
+        mode: target_rec.mode,
+        action,
+        restore_record: Some(target_rec.clone()),
+        restore_backup: None,
+        digest_changed: is_digest_changed,
+        conflict: None,
+    });
+}
+
+fn plan_rollback_seeded_target(
+    ctx: &RollbackContext<'_>,
+    path: &str,
+    active_rec: Option<&ManagedFileRecord>,
+    accum: &mut RollbackAccum,
+) {
+    let Some(act) = active_rec.filter(|rec| rec.mode != FileOwnershipMode::Seeded) else {
+        accum.files.push(RollbackFileAction {
+            path: path.to_string(),
+            mode: FileOwnershipMode::Seeded,
+            action: PlanAction::SeedSkip,
+            restore_record: None,
+            restore_backup: None,
+            digest_changed: false,
+            conflict: None,
+        });
+        return;
+    };
+    let Some(backup) = find_earliest_backup_since(ctx.ledger, ctx.target.generation, ctx.active.generation, path)
+    else {
+        accum.files.push(RollbackFileAction {
+            path: path.to_string(),
+            mode: FileOwnershipMode::Seeded,
+            action: PlanAction::SeedSkip,
+            restore_record: None,
+            restore_backup: None,
+            digest_changed: false,
+            conflict: None,
+        });
+        return;
+    };
+    let item = RollbackBackupFile {
+        path,
+        mode: FileOwnershipMode::Seeded,
+        active_rec: act,
+        backup: Some(backup),
+    };
+    plan_rollback_backup_file_action(ctx, item, accum);
+}
+
+fn plan_rollback_removed_file(
+    ctx: &RollbackContext<'_>,
+    path: &str,
+    active_rec: &ManagedFileRecord,
+    accum: &mut RollbackAccum,
+) {
+    let backup = find_earliest_backup_since(ctx.ledger, ctx.target.generation, ctx.active.generation, path);
+    let item = RollbackBackupFile {
+        path,
+        mode: active_rec.mode,
+        active_rec,
+        backup,
+    };
+    plan_rollback_backup_file_action(ctx, item, accum);
+}
+
+fn plan_rollback_backup_file_action(
+    ctx: &RollbackContext<'_>,
+    item: RollbackBackupFile<'_>,
+    accum: &mut RollbackAccum,
+) {
+    let current = ctx.fs_snapshot.entry_or_absent(item.path);
+    if let Some(reason) = structural_conflict(current) {
+        push_rollback_file_conflict(accum, item.path, item.mode, reason);
+        return;
+    }
+    if !matches!(current, FsEntryState::Absent)
+        && ctx.conflict_policy == ConflictPolicy::FailClosed
+        && let Some(reason) = managed_record_mismatch(item.active_rec, current)
+    {
+        push_rollback_file_conflict(accum, item.path, item.mode, reason);
+        return;
+    }
+    let is_restore_entry = matches!(item.backup, Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }));
+    let (action, is_digest_changed) = if is_restore_entry {
+        let act = if matches!(current, FsEntryState::Absent) {
             PlanAction::Create
         } else {
             PlanAction::Update
         };
-        actions.push(RollbackUnitAction {
-            unit_name: unit_name.clone(),
-            path: target_rec.path.clone(),
-            action,
-            restore_record: Some(target_rec.clone()),
-            restore_backup: None,
-        });
+        (act, true)
+    } else if matches!(current, FsEntryState::Absent) {
+        (PlanAction::Keep, false)
+    } else {
+        (PlanAction::Remove, true)
+    };
+    accum.files.push(RollbackFileAction {
+        path: item.path.to_string(),
+        mode: item.mode,
+        action,
+        restore_record: None,
+        restore_backup: item.backup,
+        digest_changed: is_digest_changed,
+        conflict: None,
+    });
+}
+
+fn check_rollback_target_file_conflict(
+    active_rec: Option<&ManagedFileRecord>,
+    current: &FsEntryState,
+    policy: ConflictPolicy,
+) -> Option<ConflictReason> {
+    if policy == ConflictPolicy::Adopt || matches!(current, FsEntryState::Absent) {
+        return None;
     }
-    for (unit_name, active_rec) in &active.user_units {
-        if target.user_units.contains_key(unit_name) {
+    if let Some(act) = active_rec.filter(|rec| rec.mode != FileOwnershipMode::Seeded) {
+        return managed_record_mismatch(act, current);
+    }
+    match current {
+        FsEntryState::RegularFile { .. } => Some(ConflictReason::UnmanagedRegularFile),
+        FsEntryState::Symlink { target, .. } => Some(ConflictReason::UnmanagedSymlink { target: target.clone() }),
+        FsEntryState::Absent
+        | FsEntryState::Directory
+        | FsEntryState::SpecialFile
+        | FsEntryState::ParentNotDirectory { .. } => None,
+    }
+}
+
+fn live_matches_file_record(target_rec: &ManagedFileRecord, current: &FsEntryState) -> bool {
+    match (target_rec.materialization, current) {
+        (MaterializationKind::RegularFile, FsEntryState::RegularFile { blake3, mode }) => {
+            *blake3 == target_rec.blake3 && target_rec.permissions.is_none_or(|expected| expected == *mode)
+        }
+        (MaterializationKind::Symlink, FsEntryState::Symlink { target, target_blake3 }) => {
+            target_rec.symlink_target.as_deref() == Some(target.as_str())
+                && target_blake3.as_deref() == Some(target_rec.blake3.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn live_digest_matches_file_record(target_rec: &ManagedFileRecord, current: &FsEntryState) -> bool {
+    match (target_rec.materialization, current) {
+        (MaterializationKind::RegularFile, FsEntryState::RegularFile { blake3, .. }) => *blake3 == target_rec.blake3,
+        (MaterializationKind::Symlink, FsEntryState::Symlink { target, target_blake3 }) => {
+            target_rec.symlink_target.as_deref() == Some(target.as_str())
+                && target_blake3.as_deref() == Some(target_rec.blake3.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn push_rollback_file_conflict(accum: &mut RollbackAccum, path: &str, mode: FileOwnershipMode, reason: ConflictReason) {
+    accum.conflicts.push(HomeConflict {
+        path: path.to_string(),
+        target_kind: ApplyTargetKind::File,
+        reason: reason.clone(),
+    });
+    accum.files.push(RollbackFileAction {
+        path: path.to_string(),
+        mode,
+        action: PlanAction::Conflict,
+        restore_record: None,
+        restore_backup: None,
+        digest_changed: false,
+        conflict: Some(reason),
+    });
+}
+
+fn plan_rollback_units(ctx: &RollbackContext<'_>, accum: &mut RollbackAccum) {
+    for (unit_name, target_rec) in &ctx.target.user_units {
+        plan_rollback_target_unit(ctx, unit_name, target_rec, accum);
+    }
+    for (unit_name, active_rec) in &ctx.active.user_units {
+        if ctx.target.user_units.contains_key(unit_name) {
             continue;
         }
-        let backup = active.backup_blobs.get(&active_rec.path).cloned();
-        let action = match &backup {
-            Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }) => PlanAction::Update,
-            _ => PlanAction::Remove,
-        };
-        actions.push(RollbackUnitAction {
-            unit_name: unit_name.clone(),
-            path: active_rec.path.clone(),
-            action,
-            restore_record: None,
-            restore_backup: backup,
-        });
+        plan_rollback_removed_unit(ctx, unit_name, active_rec, accum);
     }
-    actions
+}
+
+fn plan_rollback_target_unit(
+    ctx: &RollbackContext<'_>,
+    unit_name: &str,
+    target_rec: &ManagedUnitRecord,
+    accum: &mut RollbackAccum,
+) {
+    let current = ctx.fs_snapshot.entry_or_absent(&target_rec.path);
+    if let Some(reason) = structural_conflict(current) {
+        push_rollback_unit_conflict(accum, unit_name, &target_rec.path, reason);
+        return;
+    }
+    let active_rec = ctx.active.user_units.get(unit_name);
+    if let Some(reason) = check_rollback_target_unit_conflict(active_rec, current, ctx.conflict_policy) {
+        push_rollback_unit_conflict(accum, unit_name, &target_rec.path, reason);
+        return;
+    }
+    let is_exact = matches!(
+        current,
+        FsEntryState::RegularFile { blake3, mode } if *blake3 == target_rec.blake3 && *mode == target_rec.permissions
+    );
+    let action = if is_exact {
+        PlanAction::Keep
+    } else if matches!(current, FsEntryState::Absent) {
+        PlanAction::Create
+    } else {
+        PlanAction::Update
+    };
+    accum.user_units.push(RollbackUnitAction {
+        unit_name: unit_name.to_string(),
+        path: target_rec.path.clone(),
+        action,
+        restore_record: Some(target_rec.clone()),
+        restore_backup: None,
+        conflict: None,
+    });
+}
+
+fn plan_rollback_removed_unit(
+    ctx: &RollbackContext<'_>,
+    unit_name: &str,
+    active_rec: &ManagedUnitRecord,
+    accum: &mut RollbackAccum,
+) {
+    let current = ctx.fs_snapshot.entry_or_absent(&active_rec.path);
+    if let Some(reason) = structural_conflict(current) {
+        push_rollback_unit_conflict(accum, unit_name, &active_rec.path, reason);
+        return;
+    }
+    if let Some(reason) = check_rollback_target_unit_conflict(Some(active_rec), current, ctx.conflict_policy) {
+        push_rollback_unit_conflict(accum, unit_name, &active_rec.path, reason);
+        return;
+    }
+    let backup = find_earliest_backup_since(ctx.ledger, ctx.target.generation, ctx.active.generation, &active_rec.path);
+    let is_restore_entry = matches!(backup, Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }));
+    let action = if is_restore_entry {
+        if matches!(current, FsEntryState::Absent) {
+            PlanAction::Create
+        } else {
+            PlanAction::Update
+        }
+    } else if matches!(current, FsEntryState::Absent) {
+        PlanAction::Keep
+    } else {
+        PlanAction::Remove
+    };
+    accum.user_units.push(RollbackUnitAction {
+        unit_name: unit_name.to_string(),
+        path: active_rec.path.clone(),
+        action,
+        restore_record: None,
+        restore_backup: backup,
+        conflict: None,
+    });
+}
+
+fn check_rollback_target_unit_conflict(
+    active_rec: Option<&ManagedUnitRecord>,
+    current: &FsEntryState,
+    policy: ConflictPolicy,
+) -> Option<ConflictReason> {
+    if policy == ConflictPolicy::Adopt || matches!(current, FsEntryState::Absent) {
+        return None;
+    }
+    match current {
+        FsEntryState::RegularFile { blake3, .. } => match active_rec {
+            Some(act) if act.blake3 == *blake3 => None,
+            Some(act) => Some(ConflictReason::LocallyModifiedManagedFile {
+                expected_blake3: act.blake3.clone(),
+                actual_blake3: blake3.clone(),
+            }),
+            None => Some(ConflictReason::UnmanagedRegularFile),
+        },
+        FsEntryState::Symlink { target, .. } => Some(ConflictReason::UnmanagedSymlink { target: target.clone() }),
+        FsEntryState::Absent
+        | FsEntryState::Directory
+        | FsEntryState::SpecialFile
+        | FsEntryState::ParentNotDirectory { .. } => None,
+    }
+}
+
+fn push_rollback_unit_conflict(accum: &mut RollbackAccum, unit_name: &str, path: &str, reason: ConflictReason) {
+    accum.conflicts.push(HomeConflict {
+        path: path.to_string(),
+        target_kind: ApplyTargetKind::UserUnit,
+        reason: reason.clone(),
+    });
+    accum.user_units.push(RollbackUnitAction {
+        unit_name: unit_name.to_string(),
+        path: path.to_string(),
+        action: PlanAction::Conflict,
+        restore_record: None,
+        restore_backup: None,
+        conflict: Some(reason),
+    });
 }
 
 fn select_rollback_hooks(target: &HomeGeneration, files: &[RollbackFileAction]) -> Vec<ScheduledReloadHook> {
     let mut triggers = BTreeMap::<String, Vec<String>>::new();
     for step in files {
-        if step.mode != FileOwnershipMode::Reactive || !step.digest_changed {
+        if step.mode != FileOwnershipMode::Reactive
+            || !step.digest_changed
+            || !matches!(step.action, PlanAction::Create | PlanAction::Update)
+        {
             continue;
         }
         if let Some(rec) = &step.restore_record

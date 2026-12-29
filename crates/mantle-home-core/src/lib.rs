@@ -57,6 +57,7 @@ pub use planner::plan_home_apply;
 pub use planner::plan_home_diff;
 pub use planner::plan_home_rollback;
 pub use planner::plan_home_status;
+pub use planner::resolve_rollback_target_id;
 pub use schema::BLAKE3_HEX_LEN;
 pub use schema::CredentialProvider;
 pub use schema::CredentialSpec;

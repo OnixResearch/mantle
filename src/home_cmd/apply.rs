@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use mantle_home_core::BackupEntry;
 use mantle_home_core::ConflictPolicy;
-use mantle_home_core::FileOwnershipMode;
 use mantle_home_core::GenerationExpectation;
 use mantle_home_core::HomeApplyPlan;
 use mantle_home_core::HomeGeneration;
@@ -16,6 +16,7 @@ use mantle_home_core::HomeLedger;
 use mantle_home_core::HomeManifest;
 use mantle_home_core::HomeRollbackPlan;
 use mantle_home_core::MAX_CONTENT_BYTES;
+use mantle_home_core::MAX_GENERATIONS;
 use mantle_home_core::ManagedFileRecord;
 use mantle_home_core::ManagedUnitRecord;
 use mantle_home_core::MaterializationKind;
@@ -26,15 +27,19 @@ use mantle_home_core::RollbackFileAction;
 use mantle_home_core::RollbackUnitAction;
 use mantle_home_core::ScheduledReloadHook;
 use mantle_home_core::check_expected_generation;
+use mantle_home_core::content_blake3;
 use mantle_home_core::plan_home_apply;
 use mantle_home_core::plan_home_rollback;
 use serde::Serialize;
 
+use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_manifest_snapshot;
+use crate::home_cmd::manifest_io::collect_rollback_snapshot;
 use crate::home_cmd::manifest_io::metadata_mode;
 use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::read_bounded_utf8;
+use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
 use crate::home_cmd::manifest_io::verify_no_symlink_escape;
 use crate::home_cmd::storage::atomic_write_bytes;
 use crate::home_cmd::storage::atomic_write_symlink;
@@ -45,7 +50,10 @@ use crate::home_cmd::storage::store_blob;
 use crate::home_cmd::storage::write_ledger_atomically;
 
 const LATTICE_BIN: &str = "lattice";
+const MANTLE_BIN_ENV: &str = "MANTLE_BIN";
+const SYSTEMCTL_BIN: &str = "systemctl";
 const MAX_PREFLIGHT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REPO_ROOT_SEARCH_DEPTH: usize = 64;
 
 /// Whether to execute `manifest.preflight_workflow` before applying changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,6 +139,9 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
         is_preflight_ran = true;
     }
 
+    if let Ok(rel_state) = req.state_dir.strip_prefix(req.home_dir) {
+        verify_no_symlink_escape(req.home_dir, rel_state, "home state_dir")?;
+    }
     let _lock = lock_home_state(req.state_dir)?;
     let mut ledger = read_optional_ledger(req.state_dir)?.unwrap_or_else(HomeLedger::empty);
     check_expected_generation(req.expectation, ledger.active_generation)
@@ -166,11 +177,20 @@ pub(super) fn execute_rollback(
     home_dir: &Path,
     state_dir: &Path,
     target_gen: Option<u64>,
+    conflict_policy: ConflictPolicy,
 ) -> Result<RollbackOutcome, RunError> {
+    if let Ok(rel_state) = state_dir.strip_prefix(home_dir) {
+        verify_no_symlink_escape(home_dir, rel_state, "home state_dir")?;
+    }
     let _lock = lock_home_state(state_dir)?;
     let mut ledger = read_optional_ledger(state_dir)?
         .ok_or_else(|| RunError::Build("no mantle home generations recorded in state directory".to_string()))?;
-    let plan = plan_home_rollback(&ledger, target_gen).map_err(|err| RunError::Build(err.to_string()))?;
+    let snapshot = collect_rollback_snapshot(home_dir, &ledger, target_gen)?;
+    let plan = plan_home_rollback(&ledger, target_gen, &snapshot, conflict_policy)
+        .map_err(|err| RunError::Build(err.to_string()))?;
+    if !plan.conflicts.is_empty() {
+        return Ok(rollback_conflict_outcome(plan));
+    }
     if plan.is_noop {
         return Ok(RollbackOutcome {
             ok: true,
@@ -190,9 +210,14 @@ pub(super) fn execute_rollback(
 
     let journal_cap = plan.files.len().saturating_add(plan.user_units.len());
     let mut journal = Vec::<JournalEntry>::with_capacity(journal_cap);
+    let units_changed = plan
+        .user_units
+        .iter()
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
 
     if let Err(err) = apply_rollback_mutations(home_dir, state_dir, &plan, &mut journal) {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(RollbackOutcome {
             ok: false,
@@ -206,9 +231,12 @@ pub(super) fn execute_rollback(
         });
     }
 
+    maybe_daemon_reload_user_systemd(home_dir, units_changed);
+
     let (hooks_executed, hook_failure) = run_scheduled_hooks(home_dir, &plan.reload_hooks_to_run);
     if let Some(fail_msg) = hook_failure {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed);
         let detail = combine_rollback_message(&fail_msg, rb_err);
         return Ok(RollbackOutcome {
             ok: false,
@@ -225,6 +253,7 @@ pub(super) fn execute_rollback(
     ledger.active_generation = Some(plan.target_generation);
     if let Err(err) = write_ledger_atomically(state_dir, &ledger) {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed);
         return Err(RunError::Internal(combine_rollback_message(err.message(), rb_err)));
     }
 
@@ -252,27 +281,37 @@ fn commit_apply_transaction(
     let mut staged = stage_generation_blobs(req.manifest, req.state_dir, &plan)?;
     let journal_cap = plan.files.len().saturating_add(plan.user_units.len());
     let mut journal = Vec::<JournalEntry>::with_capacity(journal_cap);
+    let units_changed = plan
+        .user_units
+        .iter()
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
 
     if let Err(err) = apply_planned_mutations(req, &plan, &mut staged, &mut journal) {
         let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
+        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, Vec::new(), detail));
     }
 
+    maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+
     let (hooks_executed, hook_failure) = run_scheduled_hooks(req.home_dir, &plan.reload_hooks_to_run);
     if let Some(fail_msg) = hook_failure {
         let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
+        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
         let detail = combine_rollback_message(&fail_msg, rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, hooks_executed, detail));
     }
 
     let new_gen_id = plan.next_generation;
     let generation = build_generation_record(req.manifest, &plan, staged);
+    let _pruned = ledger.prune_oldest_non_active(MAX_GENERATIONS.saturating_sub(1));
     ledger.generations.insert(new_gen_id, generation);
     ledger.active_generation = Some(new_gen_id);
     ledger.next_generation = new_gen_id.saturating_add(1);
     if let Err(err) = write_ledger_atomically(req.state_dir, ledger) {
         let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
+        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, hooks_executed, detail));
     }
@@ -315,7 +354,21 @@ fn stage_generation_blobs(
         };
         let blob_blake3 = if planned.materialization == MaterializationKind::RegularFile {
             let bytes = resolve_file_payload_bytes(spec)?;
-            Some(store_blob(state_dir, &bytes)?)
+            let actual_digest = content_blake3(&bytes);
+            if actual_digest != *desired_digest {
+                return Err(RunError::Build(format!(
+                    "source content changed between snapshot and staging for '{}': planned {desired_digest}, got {actual_digest}",
+                    planned.path
+                )));
+            }
+            let stored_digest = store_blob(state_dir, &bytes)?;
+            if stored_digest != *desired_digest {
+                return Err(RunError::Build(format!(
+                    "staged blob digest mismatch for '{}': planned {desired_digest}, stored {stored_digest}",
+                    planned.path
+                )));
+            }
+            Some(stored_digest)
         } else {
             None
         };
@@ -343,6 +396,12 @@ fn stage_generation_blobs(
             continue;
         };
         let blob = store_blob(state_dir, unit_text.as_bytes())?;
+        if blob != *desired_digest {
+            return Err(RunError::Build(format!(
+                "staged unit blob digest mismatch for '{}': planned {desired_digest}, stored {blob}",
+                planned.unit_name
+            )));
+        }
         unit_records.insert(planned.unit_name.clone(), ManagedUnitRecord {
             unit_name: planned.unit_name.clone(),
             path: planned.path.clone(),
@@ -383,7 +442,9 @@ fn apply_one_planned_file(
     if !matches!(planned.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove) {
         return Ok(());
     }
-    let full_path = req.home_dir.join(&planned.path);
+    let rel_path = Path::new(&planned.path);
+    verify_home_target_no_symlink_escape(req.home_dir, rel_path, "home target")?;
+    let full_path = req.home_dir.join(rel_path);
     let previous = capture_live_backup(&full_path, req.state_dir)?;
     if planned.adopted || (planned.action == PlanAction::Create && matches!(previous, BackupEntry::Absent)) {
         staged.backup_blobs.insert(planned.path.clone(), previous.clone());
@@ -392,6 +453,7 @@ fn apply_one_planned_file(
         rel_path: planned.path.clone(),
         previous,
     });
+    verify_home_target_no_symlink_escape(req.home_dir, rel_path, "home target")?;
     if planned.action == PlanAction::Remove {
         return remove_file_if_exists(&full_path);
     }
@@ -410,7 +472,9 @@ fn apply_one_planned_unit(
     if !matches!(planned.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove) {
         return Ok(());
     }
-    let full_path = req.home_dir.join(&planned.path);
+    let rel_path = Path::new(&planned.path);
+    verify_home_target_no_symlink_escape(req.home_dir, rel_path, "home target")?;
+    let full_path = req.home_dir.join(rel_path);
     let previous = capture_live_backup(&full_path, req.state_dir)?;
     if planned.adopted || (planned.action == PlanAction::Create && matches!(previous, BackupEntry::Absent)) {
         staged.backup_blobs.insert(planned.path.clone(), previous.clone());
@@ -419,6 +483,7 @@ fn apply_one_planned_unit(
         rel_path: planned.path.clone(),
         previous,
     });
+    verify_home_target_no_symlink_escape(req.home_dir, rel_path, "home target")?;
     if planned.action == PlanAction::Remove {
         return remove_file_if_exists(&full_path);
     }
@@ -453,12 +518,15 @@ fn apply_one_rollback_file(
     if !matches!(step.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove) {
         return Ok(());
     }
-    let full_path = home_dir.join(&step.path);
+    let rel_path = Path::new(&step.path);
+    verify_home_target_no_symlink_escape(home_dir, rel_path, "home target")?;
+    let full_path = home_dir.join(rel_path);
     let previous = capture_live_backup(&full_path, state_dir)?;
     journal.push(JournalEntry {
         rel_path: step.path.clone(),
         previous,
     });
+    verify_home_target_no_symlink_escape(home_dir, rel_path, "home target")?;
     if let Some(record) = &step.restore_record {
         return materialize_file_record(state_dir, &full_path, record);
     }
@@ -477,12 +545,15 @@ fn apply_one_rollback_unit(
     if !matches!(step.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove) {
         return Ok(());
     }
-    let full_path = home_dir.join(&step.path);
+    let rel_path = Path::new(&step.path);
+    verify_home_target_no_symlink_escape(home_dir, rel_path, "home target")?;
+    let full_path = home_dir.join(rel_path);
     let previous = capture_live_backup(&full_path, state_dir)?;
     journal.push(JournalEntry {
         rel_path: step.path.clone(),
         previous,
     });
+    verify_home_target_no_symlink_escape(home_dir, rel_path, "home target")?;
     if let Some(record) = &step.restore_record {
         let bytes = read_verified_blob(state_dir, &record.blob_blake3)?;
         return atomic_write_bytes(&full_path, &bytes, record.permissions);
@@ -495,7 +566,7 @@ fn apply_one_rollback_unit(
 
 fn preflight_verify_rollback_blobs(state_dir: &Path, plan: &HomeRollbackPlan) -> Result<(), RunError> {
     for step in &plan.files {
-        if step.mode == FileOwnershipMode::Seeded || !matches!(step.action, PlanAction::Create | PlanAction::Update) {
+        if !matches!(step.action, PlanAction::Create | PlanAction::Update) {
             continue;
         }
         if let Some(record) = &step.restore_record
@@ -558,9 +629,16 @@ fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<BackupEntry
     if meta.file_type().is_symlink() {
         let target = fs::read_link(full_path)
             .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", full_path.display())))?;
-        return Ok(BackupEntry::Symlink {
-            target: target.to_string_lossy().into_owned(),
-        });
+        let target_utf8 = target
+            .to_str()
+            .ok_or_else(|| {
+                RunError::Eval(format!(
+                    "symlink '{}' has non-UTF-8 target path; refusing lossy backup",
+                    full_path.display()
+                ))
+            })?
+            .to_string();
+        return Ok(BackupEntry::Symlink { target: target_utf8 });
     }
     if meta.is_file() {
         let bytes = read_bounded_bytes(full_path, u64::from(MAX_CONTENT_BYTES))?;
@@ -576,7 +654,12 @@ fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<BackupEntry
 fn rollback_journal(home_dir: &Path, state_dir: &Path, journal: &[JournalEntry]) -> Result<(), String> {
     let mut failures = Vec::new();
     for entry in journal.iter().rev() {
-        let dest = home_dir.join(&entry.rel_path);
+        let rel_path = Path::new(&entry.rel_path);
+        if let Err(err) = verify_home_target_no_symlink_escape(home_dir, rel_path, "home rollback target") {
+            failures.push(format!("{}: {}", entry.rel_path, err.message()));
+            continue;
+        }
+        let dest = home_dir.join(rel_path);
         if let Err(err) = restore_backup_entry(state_dir, &dest, &entry.previous) {
             failures.push(format!("{}: {}", entry.rel_path, err.message()));
         }
@@ -664,27 +747,36 @@ fn run_scheduled_hooks(home_dir: &Path, hooks: &[ScheduledReloadHook]) -> (Vec<H
 
 fn execute_preflight_workflow(manifest_dir: &Path, rel_wf: &str) -> Result<(), RunError> {
     let rel_path = Path::new(rel_wf);
-    verify_no_symlink_escape(manifest_dir, rel_path, "preflight_workflow")?;
-    let wf_path = manifest_dir.join(rel_path);
+    let (root_dir, wf_path) = resolve_preflight_workflow_root(manifest_dir, rel_path)?;
     let meta = fs::symlink_metadata(&wf_path)
         .map_err(|err| RunError::Build(format!("preflight_workflow '{}' not found: {err}", wf_path.display())))?;
     if !meta.is_file() {
         return Err(RunError::Build(format!("preflight_workflow '{}' must be a regular file", wf_path.display())));
     }
     let wf_name = extract_preflight_workflow_name(&wf_path)?;
+    let mantle_bin = std::env::current_exe()
+        .map_err(|err| RunError::Internal(format!("preflight_workflow: resolving current executable: {err}")))?;
+    let path_env = build_preflight_path_env(&mantle_bin);
     let temp_store = tempfile::tempdir()
         .map_err(|err| RunError::Internal(format!("creating ephemeral Lattice preflight data dir: {err}")))?;
-    let import_out = Command::new(LATTICE_BIN)
+
+    let mut import_cmd = Command::new(LATTICE_BIN);
+    import_cmd
+        .current_dir(&root_dir)
         .arg("import")
         .arg("--data-dir")
         .arg(temp_store.path())
+        .arg("--")
         .arg(&wf_path)
-        .output()
-        .map_err(|err| {
-            RunError::Build(format!(
-                "preflight_workflow: failed to invoke `{LATTICE_BIN} import` (use --skip-preflight to bypass): {err}"
-            ))
-        })?;
+        .env(MANTLE_BIN_ENV, &mantle_bin);
+    if let Some(ref path_val) = path_env {
+        import_cmd.env("PATH", path_val);
+    }
+    let import_out = import_cmd.output().map_err(|err| {
+        RunError::Build(format!(
+            "preflight_workflow: failed to invoke `{LATTICE_BIN} import` (use --skip-preflight to bypass): {err}"
+        ))
+    })?;
     if !import_out.status.success() {
         let stderr = String::from_utf8_lossy(&import_out.stderr);
         return Err(RunError::Build(format!(
@@ -693,19 +785,121 @@ fn execute_preflight_workflow(manifest_dir: &Path, rel_wf: &str) -> Result<(), R
             stderr.trim()
         )));
     }
-    let run_out = Command::new(LATTICE_BIN)
+
+    let mut mantle_binding = OsString::from(format!("{MANTLE_BIN_ENV}="));
+    mantle_binding.push(mantle_bin.as_os_str());
+    let mut run_cmd = Command::new(LATTICE_BIN);
+    run_cmd
+        .current_dir(&root_dir)
         .arg("run")
         .arg("--data-dir")
         .arg(temp_store.path())
         .arg("--allow-local-effects")
-        .arg(&wf_name)
-        .output()
-        .map_err(|err| RunError::Build(format!("preflight_workflow: failed to invoke `{LATTICE_BIN} run`: {err}")))?;
+        .arg("--env")
+        .arg(&mantle_binding)
+        .env(MANTLE_BIN_ENV, &mantle_bin);
+    if let Some(ref path_val) = path_env {
+        let mut path_binding = OsString::from("PATH=");
+        path_binding.push(path_val);
+        run_cmd.arg("--env").arg(&path_binding).env("PATH", path_val);
+    }
+    let run_out =
+        run_cmd.arg("--").arg(&wf_name).output().map_err(|err| {
+            RunError::Build(format!("preflight_workflow: failed to invoke `{LATTICE_BIN} run`: {err}"))
+        })?;
     if !run_out.status.success() {
         let stderr = String::from_utf8_lossy(&run_out.stderr);
         return Err(RunError::Build(format!("preflight_workflow '{wf_name}' failed: {}", stderr.trim())));
     }
     Ok(())
+}
+
+fn resolve_preflight_workflow_root(manifest_dir: &Path, rel_path: &Path) -> Result<(PathBuf, PathBuf), RunError> {
+    if let Some(found) = try_preflight_candidate(manifest_dir, rel_path)? {
+        return Ok(found);
+    }
+    let repo_root = find_enclosing_repo_root(manifest_dir);
+    if let Some(ref root) = repo_root
+        && let Some(found) = try_preflight_candidate(root, rel_path)?
+    {
+        return Ok(found);
+    }
+    if let Ok(cwd) = current_dir_or_error()
+        && manifest_dir.starts_with(&cwd)
+        && cwd != manifest_dir
+        && repo_root.as_ref().is_none_or(|root| cwd.starts_with(root))
+        && let Some(found) = try_preflight_candidate(&cwd, rel_path)?
+    {
+        return Ok(found);
+    }
+    Err(RunError::Build(format!(
+        "preflight_workflow '{}' not found relative to '{}' or its enclosing repo root",
+        rel_path.display(),
+        manifest_dir.display()
+    )))
+}
+
+fn try_preflight_candidate(root: &Path, rel_path: &Path) -> Result<Option<(PathBuf, PathBuf)>, RunError> {
+    verify_no_symlink_escape(root, rel_path, "preflight_workflow")?;
+    let candidate = root.join(rel_path);
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => Ok(Some((root.to_path_buf(), candidate))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(RunError::Build(format!("preflight_workflow '{}' cannot be inspected: {err}", candidate.display())))
+        }
+    }
+}
+
+fn find_enclosing_repo_root(start_dir: &Path) -> Option<PathBuf> {
+    for ancestor in start_dir.ancestors().skip(1).take(MAX_REPO_ROOT_SEARCH_DEPTH) {
+        if fs::symlink_metadata(ancestor.join(".jj")).is_ok() || fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn build_preflight_path_env(mantle_bin: &Path) -> Option<OsString> {
+    let bin_dir = mantle_bin.parent()?;
+    if bin_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    entries.push(bin_dir.to_path_buf());
+    if let Some(existing) = std::env::var_os("PATH") {
+        for item in std::env::split_paths(&existing) {
+            if item != bin_dir {
+                entries.push(item);
+            }
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+fn maybe_daemon_reload_user_systemd(home_dir: &Path, units_changed: bool) {
+    if !units_changed {
+        return;
+    }
+    let has_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|val| !val.is_empty());
+    let has_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|val| !val.is_empty());
+    if !has_dbus && !has_runtime_dir {
+        return;
+    }
+    match Command::new(SYSTEMCTL_BIN).args(["--user", "daemon-reload"]).env("HOME", home_dir).output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!(
+                "best-effort `systemctl --user daemon-reload` exited {:?}: {}",
+                out.status.code(),
+                stderr.trim()
+            );
+        }
+        Err(err) => {
+            tracing::debug!("best-effort `systemctl --user daemon-reload` unavailable: {err}");
+        }
+    }
 }
 
 fn extract_preflight_workflow_name(wf_path: &Path) -> Result<String, RunError> {
@@ -785,6 +979,23 @@ fn conflict_outcome(plan: HomeApplyPlan) -> ApplyOutcome {
     }
 }
 
+fn rollback_conflict_outcome(plan: HomeRollbackPlan) -> RollbackOutcome {
+    let count = plan.conflicts.len();
+    let from_generation = plan.from_generation;
+    RollbackOutcome {
+        ok: false,
+        rolled_back: false,
+        from_generation,
+        active_generation: from_generation,
+        is_noop: false,
+        plan,
+        hooks_executed: Vec::new(),
+        error: Some(format!(
+            "refused to roll back: {count} fail-closed conflict(s) detected (pass --adopt to overwrite drifted or unmanaged targets)"
+        )),
+    }
+}
+
 fn rollback_apply_outcome(
     plan: HomeApplyPlan,
     is_preflight_ran: bool,
@@ -811,5 +1022,69 @@ fn combine_rollback_message(primary: &str, rb_result: Result<(), String>) -> Str
     match rb_result {
         Ok(()) => format!("{primary}; automatically rolled back to prior state"),
         Err(rb_err) => format!("{primary}; rollback encountered errors: {rb_err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mantle_home_core::FileOwnershipMode;
+    use mantle_home_core::FilePermissions;
+    use mantle_home_core::FsSnapshot;
+    use mantle_home_core::HOME_MANIFEST_SCHEMA;
+    use mantle_home_core::HOME_MANIFEST_VERSION;
+    use mantle_home_core::HomeFileSpec;
+    use mantle_home_core::SourceFileInfo;
+
+    use super::*;
+
+    #[test]
+    fn stage_generation_blobs_fails_closed_on_source_path_toctou_modification() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_path = tmp.path().join("source.conf");
+        let state_dir = tmp.path().join("state");
+        fs::write(&src_path, b"original-v1\n").expect("write original");
+
+        let mut files = BTreeMap::new();
+        files.insert(String::from(".config/app.conf"), HomeFileSpec {
+            mode: FileOwnershipMode::Reactive,
+            source_path: Some(src_path.display().to_string()),
+            content: None,
+            permissions: Some(FilePermissions::from_mode(0o600).expect("mode")),
+            reload_hook: None,
+            blake3: None,
+        });
+        let manifest = HomeManifest {
+            schema: HOME_MANIFEST_SCHEMA.to_string(),
+            version: HOME_MANIFEST_VERSION,
+            user: String::from("brittonr"),
+            home_dir: None,
+            packages: Vec::new(),
+            files,
+            user_units: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            preflight_workflow: None,
+            reload_hooks: BTreeMap::new(),
+        };
+
+        let mut snap = FsSnapshot::empty();
+        snap.source_digests.insert(src_path.display().to_string(), SourceFileInfo {
+            blake3: content_blake3(b"original-v1\n"),
+            size_bytes: 12,
+        });
+        let plan = plan_home_apply(&manifest, None, &snap, ConflictPolicy::FailClosed).expect("plan");
+
+        // Mutate source_path AFTER snapshot/planning and BEFORE staging!
+        fs::write(&src_path, b"tampered-after-snapshot\n").expect("tamper source");
+
+        let err = stage_generation_blobs(&manifest, &state_dir, &plan)
+            .err()
+            .expect("TOCTOU modification must fail closed");
+        assert!(
+            err.message().contains("source content changed between snapshot and staging"),
+            "unexpected error: {}",
+            err.message()
+        );
     }
 }

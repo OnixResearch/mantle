@@ -12,13 +12,19 @@ use serde::Serialize;
 use crate::error::HomeError;
 use crate::schema::CredentialSpec;
 use crate::schema::FileOwnershipMode;
+use crate::schema::FilePermissions;
+use crate::schema::MAX_RELOAD_HOOKS;
 use crate::schema::PackageSpec;
+use crate::schema::check_count_bound;
 use crate::schema::default_empty_credentials;
 use crate::schema::default_empty_packages;
 use crate::schema::default_empty_reload_hooks;
 use crate::schema::default_none_string;
+use crate::schema::unit_relative_path;
 use crate::schema::validate_blake3_hex;
+use crate::schema::validate_identifier;
 use crate::schema::validate_relative_home_path;
+use crate::schema::validate_reload_hook_argv;
 use crate::schema::validate_unit_name;
 
 pub const HOME_LEDGER_SCHEMA: &str = "mantle.home-ledger.v1";
@@ -187,6 +193,24 @@ impl HomeLedger {
         }
         Ok(())
     }
+
+    /// Evict the oldest non-active generations until at most `max_entries` remain.
+    pub fn prune_oldest_non_active(&mut self, max_entries: u32) -> Vec<u64> {
+        let Ok(limit) = usize::try_from(max_entries) else {
+            return Vec::new();
+        };
+        let to_prune = self.generations.len().saturating_sub(limit);
+        let mut pruned = Vec::with_capacity(to_prune);
+        for _ in 0..to_prune {
+            let oldest = self.generations.keys().copied().find(|&gen_id| Some(gen_id) != self.active_generation);
+            let Some(victim) = oldest else {
+                break;
+            };
+            let _ = self.generations.remove(&victim);
+            pruned.push(victim);
+        }
+        pruned
+    }
 }
 
 /// Parse `--expect-generation <N|empty>` into a typed `GenerationExpectation`.
@@ -267,7 +291,15 @@ fn validate_generation_entry(key: u64, record: &HomeGeneration, next_generation:
         });
     }
     validate_blake3_hex("generation.manifest_blake3", &record.manifest_blake3)?;
-    for (path, rec) in &record.files {
+    validate_ledger_files(&record.files)?;
+    validate_ledger_units(&record.user_units)?;
+    validate_ledger_backups(&record.backup_blobs)?;
+    validate_ledger_reload_hooks(&record.reload_hooks)?;
+    Ok(())
+}
+
+fn validate_ledger_files(files: &BTreeMap<String, ManagedFileRecord>) -> Result<(), HomeError> {
+    for (path, rec) in files {
         if path != &rec.path {
             return Err(HomeError::InvalidLedger {
                 reason: format!("file key '{path}' does not match record path '{}'", rec.path),
@@ -278,17 +310,75 @@ fn validate_generation_entry(key: u64, record: &HomeGeneration, next_generation:
         if let Some(blob) = &rec.blob_blake3 {
             validate_blake3_hex("ledger.files.blob_blake3", blob)?;
         }
+        if let Some(mode) = rec.permissions {
+            validate_ledger_permissions(path, mode)?;
+        }
+        if let Some(hook) = &rec.reload_hook {
+            validate_identifier("ledger.files.reload_hook", hook)?;
+        }
     }
-    for (unit_name, rec) in &record.user_units {
+    Ok(())
+}
+
+fn validate_ledger_units(units: &BTreeMap<String, ManagedUnitRecord>) -> Result<(), HomeError> {
+    for (unit_name, rec) in units {
         if unit_name != &rec.unit_name {
             return Err(HomeError::InvalidLedger {
                 reason: format!("unit key '{unit_name}' does not match record unit_name '{}'", rec.unit_name),
             });
         }
         validate_unit_name(unit_name)?;
+        let expected_path = unit_relative_path(unit_name);
+        if rec.path != expected_path {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("unit '{unit_name}' path '{}' does not match canonical '{expected_path}'", rec.path),
+            });
+        }
+        validate_ledger_permissions(&rec.path, rec.permissions)?;
         validate_blake3_hex("ledger.user_units.blake3", &rec.blake3)?;
         validate_blake3_hex("ledger.user_units.blob_blake3", &rec.blob_blake3)?;
     }
+    Ok(())
+}
+
+fn validate_ledger_backups(backups: &BTreeMap<String, BackupEntry>) -> Result<(), HomeError> {
+    for (path, entry) in backups {
+        validate_relative_home_path("ledger.backup_blobs", path)?;
+        match entry {
+            BackupEntry::Absent => {}
+            BackupEntry::RegularFile {
+                blob_blake3,
+                permissions,
+            } => {
+                validate_blake3_hex("ledger.backup_blobs.blob_blake3", blob_blake3)?;
+                validate_ledger_permissions(path, *permissions)?;
+            }
+            BackupEntry::Symlink { target } => {
+                if target.is_empty() || target.contains('\0') || target.chars().any(char::is_control) {
+                    return Err(HomeError::InvalidLedger {
+                        reason: format!("backup_blobs '{path}' symlink target is empty or contains control characters"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ledger_reload_hooks(hooks: &BTreeMap<String, Vec<String>>) -> Result<(), HomeError> {
+    check_count_bound(hooks.len(), MAX_RELOAD_HOOKS, "ledger.reload_hooks")?;
+    for (name, argv) in hooks {
+        validate_identifier("ledger.reload_hooks.name", name)?;
+        validate_reload_hook_argv(name, argv)?;
+    }
+    Ok(())
+}
+
+fn validate_ledger_permissions(path: &str, mode: u32) -> Result<(), HomeError> {
+    FilePermissions::from_mode(mode).map_err(|_| HomeError::InvalidPermissions {
+        path: path.to_string(),
+        reason: format!("mode 0o{mode:o} must be within 0o001..=0o777"),
+    })?;
     Ok(())
 }
 

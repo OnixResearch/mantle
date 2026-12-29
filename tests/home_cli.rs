@@ -734,3 +734,777 @@ fn preflight_workflow_fails_closed_unless_skip_preflight() {
     assert_eq!(applied["active_generation"], 1);
     assert_eq!(fs::read_to_string(home.join(".config/app.conf")).expect("applied"), "preflight-gated\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_intermediate_parent_and_state_dir_escape_fail_closed_on_apply_and_rollback() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let outside = tmp.path().join("outside-victim");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    write_file(&outside.join("secret.conf"), "untouched-victim\n");
+
+    // 1. Symlinked intermediate parent `$HOME/.config/app -> outside` must fail closed even with
+    //    --adopt!
+    fs::create_dir_all(home.join(".config")).expect("mkdir .config");
+    symlink(&outside, home.join(".config/app")).expect("symlink intermediate parent");
+
+    let manifest = tmp.path().join("escape.json");
+    write_file(
+        &manifest,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/app/secret.conf": { "mode": "immutable", "content": "overwritten\n" }
+  }
+}"#,
+    );
+
+    let fail_apply = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--adopt", "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(fail_apply["ok"], false);
+    assert_eq!(fail_apply["plan"]["conflicts"][0]["reason"]["kind"], "parent-path-is-not-directory");
+    assert_eq!(fs::read_to_string(outside.join("secret.conf")).expect("outside untouched"), "untouched-victim\n");
+
+    // 2. Symlinked default `.local/state` under `$HOME` must fail closed when --state-dir is omitted.
+    let home_state_escape = tmp.path().join("home-state-escape");
+    fs::create_dir_all(home_state_escape.join(".local")).expect("mkdir .local");
+    symlink(&outside, home_state_escape.join(".local/state")).expect("symlink .local/state");
+    mantle_cmd()
+        .args(["home", "plan"])
+        .arg(&manifest)
+        .arg("--home")
+        .arg(&home_state_escape)
+        .assert()
+        .failure();
+    assert!(!outside.join("mantle-home").exists());
+
+    // 3. Symlinked intermediate parent injected AFTER apply must block rollback even with --adopt!
+    let home_rb = tmp.path().join("home-rb");
+    let state_rb = tmp.path().join("state-rb");
+    let m1 = tmp.path().join("rb1.json");
+    let m2 = tmp.path().join("rb2.json");
+    write_file(
+        &m1,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/app/secret.conf": { "mode": "immutable", "content": "gen1\n" }
+  }
+}"#,
+    );
+    write_file(
+        &m2,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/app/secret.conf": { "mode": "immutable", "content": "gen2\n" }
+  }
+}"#,
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m1)
+        .arg("--home")
+        .arg(&home_rb)
+        .arg("--state-dir")
+        .arg(&state_rb)
+        .assert()
+        .success();
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m2)
+        .arg("--home")
+        .arg(&home_rb)
+        .arg("--state-dir")
+        .arg(&state_rb)
+        .assert()
+        .success();
+
+    fs::remove_dir_all(home_rb.join(".config/app")).expect("rm .config/app");
+    symlink(&outside, home_rb.join(".config/app")).expect("inject symlink before rollback");
+
+    let fail_rb = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--adopt", "--json"])
+            .arg("--home")
+            .arg(&home_rb)
+            .arg("--state-dir")
+            .arg(&state_rb)
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(fail_rb["ok"], false);
+    assert_eq!(fail_rb["plan"]["conflicts"][0]["reason"]["kind"], "parent-path-is-not-directory");
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.conf")).expect("victim untouched after blocked rollback"),
+        "untouched-victim\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_workflow_resolves_enclosing_repo_root_and_exports_mantle_bin_and_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let elsewhere = tmp.path().join("elsewhere");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_bin = tmp.path().join("fake-bin");
+    let log_file = tmp.path().join("lattice-invocations.jsonl");
+    fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+
+    // Simulate a git worktree root (`.git` file) with nested manifest and repo-root workflow.
+    write_file(&repo.join(".git"), "gitdir: /tmp/mock-gitdir\n");
+    write_file(&repo.join("workflows/verify.ncl"), "{ meta = { name = \"repo-verify\" } }\n");
+    let manifest = repo.join("modules/onix-home/brittonr.json");
+    write_file(
+        &manifest,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "preflight_workflow": "workflows/verify.ncl",
+  "files": {
+    ".config/app.conf": { "mode": "immutable", "content": "verified\n" }
+  }
+}"#,
+    );
+
+    // Stub `lattice` implemented in Nushell (zero POSIX sh/bash).
+    let fake_lattice = fake_bin.join("lattice");
+    write_file(
+        &fake_lattice,
+        &format!(
+            "#!/usr/bin/env nu\ndef --wrapped main [...args] {{\n  let rec = {{ cwd: $env.PWD, mantle_bin: ($env.MANTLE_BIN? | default ''), path_first: (($env.PATH | first) | default ''), args: $args }}\n  (($rec | to json --raw) + (char newline)) | save --append '{}'\n}}\n",
+            log_file.display()
+        ),
+    );
+    fs::set_permissions(&fake_lattice, fs::Permissions::from_mode(0o755)).expect("chmod fake lattice");
+
+    // Build a PATH that has fake_bin + nu's dir, deliberately omitting mantle's directory.
+    let mut path_entries = vec![fake_bin.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).expect("join PATH");
+
+    let applied = parse_json_stdout(
+        &mantle_cmd()
+            .current_dir(&elsewhere)
+            .env("PATH", &test_path)
+            .env_remove("MANTLE_BIN")
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["preflight_ran"], true);
+    assert_eq!(applied["active_generation"], 1);
+
+    let log_text = fs::read_to_string(&log_file).expect("read lattice log");
+    let rows: Vec<Value> = log_text.lines().map(|line| serde_json::from_str(line).expect("parse log row")).collect();
+    assert_eq!(rows.len(), 2, "expected lattice import + lattice run");
+    let canonical_repo = fs::canonicalize(&repo).expect("canonical repo");
+    for row in &rows {
+        let logged_cwd = fs::canonicalize(row["cwd"].as_str().expect("cwd")).expect("canon cwd");
+        assert_eq!(logged_cwd, canonical_repo, "lattice must execute with repo root as cwd");
+        let mantle_bin_str = row["mantle_bin"].as_str().expect("MANTLE_BIN");
+        assert!(Path::new(mantle_bin_str).is_file(), "MANTLE_BIN must point to running mantle binary");
+        let expected_bin_dir = Path::new(mantle_bin_str).parent().expect("bin dir");
+        assert_eq!(
+            Path::new(row["path_first"].as_str().expect("path_first")),
+            expected_bin_dir,
+            "current_exe().parent() must be prepended to PATH"
+        );
+    }
+    let run_args: Vec<&str> =
+        rows[1]["args"].as_array().expect("run args").iter().map(|v| v.as_str().expect("arg str")).collect();
+    assert!(
+        run_args.contains(&"repo-verify"),
+        "expected extracted workflow name in lattice run args: {run_args:?}"
+    );
+    assert!(
+        run_args.iter().any(|arg| arg.starts_with("MANTLE_BIN=")),
+        "expected --env MANTLE_BIN=... in lattice run args: {run_args:?}"
+    );
+
+    // Symlinked workflow inside repo root must fail closed!
+    let outside_wf = tmp.path().join("evil.ncl");
+    write_file(&outside_wf, "{ meta = { name = \"evil\" } }\n");
+    fs::remove_file(repo.join("workflows/verify.ncl")).expect("rm verify.ncl");
+    symlink(&outside_wf, repo.join("workflows/verify.ncl")).expect("symlink verify.ncl");
+    mantle_cmd()
+        .current_dir(&elsewhere)
+        .env("PATH", &test_path)
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn state_dir_blobs_and_ledger_enforce_strict_private_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    // Pre-create state dir with overly permissive 0o755 to verify tightening to 0o700.
+    fs::create_dir_all(&state).expect("mkdir state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+    write_file(&home.join(".config/secret.conf"), "existing-secret-data\n");
+    fs::set_permissions(home.join(".config/secret.conf"), fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    let manifest = tmp.path().join("priv.json");
+    write_file(
+        &manifest,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/secret.conf": { "mode": "reactive", "content": "new-secret-data\n", "permissions": "0600" }
+  }
+}"#,
+    );
+
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["--adopt", "--json"])
+        .assert()
+        .success();
+
+    assert_eq!(fs::metadata(&state).expect("state meta").permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(state.join("blobs")).expect("blobs meta").permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(state.join("generations.json")).expect("ledger meta").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(home.join(".config/secret.conf")).expect("target meta").permissions().mode() & 0o777,
+        0o600
+    );
+    let mut blob_count = 0usize;
+    for entry in fs::read_dir(state.join("blobs")).expect("read blobs dir") {
+        let entry = entry.expect("blob entry");
+        let mode = entry.metadata().expect("blob meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400, "blob {:?} must be 0o400, got 0o{:04o}", entry.path(), mode);
+        blob_count += 1;
+    }
+    assert!(blob_count >= 2, "expected staged + backup blobs");
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_generation_rollback_preserves_adopted_and_seeded_backups_and_gates_live_drift() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    // Unmanaged file present before Gen 1 and Gen 2.
+    write_file(&home.join(".config/precious.conf"), "original-user-precious\n");
+    fs::set_permissions(home.join(".config/precious.conf"), fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    // Gen 1 manages bar.conf + seeded seed.conf (NOT precious.conf).
+    let m1 = tmp.path().join("m1.json");
+    write_file(
+        &m1,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/bar.conf": { "mode": "immutable", "content": "bar-v1\n" },
+    ".config/seed.conf": { "mode": "seeded", "content": "seed-default\n" }
+  }
+}"#,
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m1)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+
+    // User customizes seeded file.
+    fs::write(home.join(".config/seed.conf"), "user-custom-seed\n").expect("customize seed");
+
+    // Gen 2 adopts precious.conf AND switches seed.conf from seeded -> immutable with --adopt.
+    let m2 = tmp.path().join("m2.json");
+    write_file(
+        &m2,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/bar.conf": { "mode": "immutable", "content": "bar-v2\n" },
+    ".config/precious.conf": { "mode": "immutable", "content": "managed-v2\n" },
+    ".config/seed.conf": { "mode": "immutable", "content": "locked-v2\n" }
+  }
+}"#,
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m2)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--adopt")
+        .assert()
+        .success();
+
+    // Gen 3 updates bar.conf only (so Gen 3 backup_blobs has NO precious.conf or seed.conf).
+    let m3 = tmp.path().join("m3.json");
+    write_file(
+        &m3,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/bar.conf": { "mode": "immutable", "content": "bar-v3\n" },
+    ".config/precious.conf": { "mode": "immutable", "content": "managed-v2\n" },
+    ".config/seed.conf": { "mode": "immutable", "content": "locked-v2\n" }
+  }
+}"#,
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m3)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+
+    // Locally modify bar.conf on disk -> rollback --to 1 MUST fail closed without --adopt!
+    fs::set_permissions(home.join(".config/bar.conf"), fs::Permissions::from_mode(0o644)).expect("chmod writable");
+    fs::write(home.join(".config/bar.conf"), "local-live-edit\n").expect("drift bar.conf");
+
+    let fail_rb = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--to", "1", "--json"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(fail_rb["ok"], false);
+    assert_eq!(fail_rb["active_generation"], 3);
+    assert_eq!(fail_rb["plan"]["conflicts"].as_array().expect("conflicts").len(), 1);
+    assert_eq!(fs::read_to_string(home.join(".config/bar.conf")).expect("drifted untouched"), "local-live-edit\n");
+
+    // With --adopt: rollback --to 1 succeeds AND restores BOTH Gen 2 backups!
+    let ok_rb = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--to", "1", "--adopt", "--json"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(ok_rb["ok"], true);
+    assert_eq!(ok_rb["active_generation"], 1);
+    assert_eq!(fs::read_to_string(home.join(".config/bar.conf")).expect("bar v1"), "bar-v1\n");
+    assert_eq!(
+        fs::read_to_string(home.join(".config/precious.conf")).expect("precious restored"),
+        "original-user-precious\n"
+    );
+    assert_eq!(
+        fs::metadata(home.join(".config/precious.conf")).expect("precious perms").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".config/seed.conf")).expect("seeded backup restored"),
+        "user-custom-seed\n"
+    );
+
+    // Unmanaged file colliding with target generation 2 (precious.conf was restored to unmanaged
+    // user file at gen 1) must fail closed when rolling forward to gen 2 without --adopt!
+    let fail_fwd = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--to", "2", "--json"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(fail_fwd["ok"], false);
+    assert_eq!(fail_fwd["active_generation"], 1);
+    assert!(
+        fail_fwd["plan"]["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .any(|c| c["path"] == ".config/precious.conf" && c["reason"]["kind"] == "unmanaged-regular-file")
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".config/precious.conf")).expect("still original"),
+        "original-user-precious\n"
+    );
+
+    // Tampered generations.json (shell hook or escaping unit path) must be rejected by CLI!
+    let ledger_path = state.join("generations.json");
+    let mut tampered: mantle_home_core::HomeLedger =
+        serde_json::from_str(&fs::read_to_string(&ledger_path).expect("read ledger")).expect("parse ledger");
+    tampered.generations.get_mut(&1).expect("gen 1").reload_hooks.insert(String::from("evil"), vec![
+        String::from("env"),
+        String::from("env"),
+        String::from("sh"),
+        String::from("-c"),
+        String::from("id"),
+    ]);
+    fs::write(&ledger_path, serde_json::to_string_pretty(&tampered).expect("ser tampered")).expect("write tampered");
+    mantle_cmd()
+        .args(["home", "status"])
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .failure();
+    mantle_cmd()
+        .args(["home", "rollback", "--to", "2", "--adopt"])
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .failure();
+}
+
+#[test]
+fn apply_prunes_oldest_non_active_generation_at_max_generations_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    let m1 = tmp.path().join("g1.json");
+    write_file(
+        &m1,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/app.conf": { "mode": "immutable", "content": "v1\n" }
+  }
+}"#,
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&m1)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+
+    // Expand ledger to MAX_GENERATIONS (1024) entries.
+    let ledger_path = state.join("generations.json");
+    let mut ledger: mantle_home_core::HomeLedger =
+        serde_json::from_str(&fs::read_to_string(&ledger_path).expect("read ledger")).expect("parse ledger");
+    let template = ledger.generations.get(&1).expect("gen 1").clone();
+    let max_gens = u64::from(mantle_home_core::MAX_GENERATIONS);
+    for id in 2..=max_gens {
+        let mut rec = template.clone();
+        rec.generation = id;
+        rec.parent_generation = Some(id - 1);
+        ledger.generations.insert(id, rec);
+    }
+    ledger.active_generation = Some(max_gens);
+    ledger.next_generation = max_gens + 1;
+    fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).expect("ser ledger")).expect("write full ledger");
+
+    // Applying generation 1025 must prune oldest non-active generation (1) and succeed cleanly!
+    let m2 = tmp.path().join("g1025.json");
+    write_file(
+        &m2,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/app.conf": { "mode": "immutable", "content": "v1025\n" }
+  }
+}"#,
+    );
+    let out = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&m2)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["active_generation"], max_gens + 1);
+    let updated: mantle_home_core::HomeLedger =
+        serde_json::from_str(&fs::read_to_string(&ledger_path).expect("read updated ledger")).expect("parse updated");
+    assert_eq!(updated.generations.len(), usize::try_from(max_gens).expect("usize"));
+    assert!(!updated.generations.contains_key(&1), "generation 1 must be pruned");
+    assert!(updated.generations.contains_key(&(max_gens + 1)), "generation 1025 must exist");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_shell_bypasses_non_reactive_hooks_invalid_cred_unit_and_non_utf8_symlinks() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    // Shell bypasses & L1 schema constraints
+    let bad_manifests = [
+        (
+            "chained-env.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","files":{".config/a":{"mode":"reactive","content":"x","reload_hook":"h"}},"reload_hooks":{"h":["env","env","sh","-c","id"]}}"#,
+        ),
+        (
+            "busybox-sh.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","files":{".config/a":{"mode":"reactive","content":"x","reload_hook":"h"}},"reload_hooks":{"h":["busybox","sh","-c","id"]}}"#,
+        ),
+        (
+            "non-reactive-hook.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","files":{".config/a":{"mode":"immutable","content":"x","reload_hook":"h"}},"reload_hooks":{"h":["niri","msg","action","load-config-file"]}}"#,
+        ),
+        (
+            "bad-cred-unit.json",
+            r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","credentials":{"k":{"provider":"aspen-vault-socket","unit":"not-a-unit","scope":"user","artifact":"tok","file":".config/k"}}}"#,
+        ),
+    ];
+    for (name, body) in bad_manifests {
+        let p = tmp.path().join(name);
+        write_file(&p, body);
+        mantle_cmd()
+            .args(["home", "plan"])
+            .arg(&p)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .assert()
+            .failure();
+    }
+
+    // Non-UTF-8 symlink target in $HOME must fail closed (no lossy U+FFFD coercion).
+    fs::create_dir_all(home.join(".config")).expect("mkdir .config");
+    let non_utf8_target = OsStr::from_bytes(b"/tmp/non-utf8-\xff-target");
+    symlink(non_utf8_target, home.join(".config/link.conf")).expect("create non-utf8 symlink");
+    let good = tmp.path().join("good.json");
+    write_file(
+        &good,
+        r#"{"schema":"mantle.home-manifest.v1","version":1,"user":"brittonr","files":{".config/link.conf":{"mode":"immutable","content":"clean\n"}}}"#,
+    );
+    mantle_cmd()
+        .args(["home", "plan"])
+        .arg(&good)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn user_unit_changes_trigger_best_effort_systemctl_user_daemon_reload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_bin = tmp.path().join("fake-bin");
+    let xdg_runtime = tmp.path().join("xdg-runtime");
+    let log_file = tmp.path().join("systemctl.log");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+    fs::create_dir_all(&xdg_runtime).expect("mkdir xdg-runtime");
+
+    let fake_systemctl = fake_bin.join("systemctl");
+    write_file(
+        &fake_systemctl,
+        &format!(
+            "#!/usr/bin/env nu\ndef --wrapped main [...args] {{\n  (($args | str join ' ') + (char newline)) | save --append '{}'\n}}\n",
+            log_file.display()
+        ),
+    );
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).expect("chmod systemctl");
+
+    let mut path_entries = vec![fake_bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).expect("join PATH");
+
+    // 1. Apply adding a user unit -> triggers `systemctl --user daemon-reload`.
+    let m1 = tmp.path().join("u1.json");
+    write_file(
+        &m1,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": { ".config/a.conf": { "mode": "immutable", "content": "v1\n" } },
+  "user_units": { "demo.service": "[Unit]\nDescription=v1\n" }
+}"#,
+    );
+    mantle_cmd()
+        .env("PATH", &test_path)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["home", "apply"])
+        .arg(&m1)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&log_file).expect("read log").lines().collect::<Vec<_>>(), vec![
+        "--user daemon-reload"
+    ]);
+
+    // 2. Apply changing ONLY a regular file (NOT user_units) -> does NOT trigger daemon-reload!
+    let m2 = tmp.path().join("u2.json");
+    write_file(
+        &m2,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": { ".config/a.conf": { "mode": "immutable", "content": "v2\n" } },
+  "user_units": { "demo.service": "[Unit]\nDescription=v1\n" }
+}"#,
+    );
+    mantle_cmd()
+        .env("PATH", &test_path)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["home", "apply"])
+        .arg(&m2)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&log_file).expect("read log").lines().count(), 1);
+
+    // 3. Apply changing user_units + rollback -> triggers daemon-reload on BOTH apply and rollback!
+    let m3 = tmp.path().join("u3.json");
+    write_file(
+        &m3,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": { ".config/a.conf": { "mode": "immutable", "content": "v2\n" } },
+  "user_units": { "demo.service": "[Unit]\nDescription=v3\n" }
+}"#,
+    );
+    mantle_cmd()
+        .env("PATH", &test_path)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["home", "apply"])
+        .arg(&m3)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&log_file).expect("read log").lines().count(), 2);
+
+    mantle_cmd()
+        .env("PATH", &test_path)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["home", "rollback"])
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&log_file).expect("read log").lines().count(), 3);
+}

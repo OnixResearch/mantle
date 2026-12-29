@@ -1438,6 +1438,7 @@
     "path": "home rollback",
     "aliases": [],
     "flags": [
+      "--adopt",
       "--base-store",
       "--help",
       "--home",

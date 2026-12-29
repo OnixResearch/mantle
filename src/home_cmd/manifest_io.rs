@@ -17,6 +17,7 @@ use mantle_home_core::HomeManifest;
 use mantle_home_core::MAX_CONTENT_BYTES;
 use mantle_home_core::SourceFileInfo;
 use mantle_home_core::content_blake3;
+use mantle_home_core::resolve_rollback_target_id;
 use mantle_home_core::unit_relative_path;
 
 use crate::cli::current_dir_or_error;
@@ -91,7 +92,9 @@ pub(super) fn resolve_home_state_dir(explicit_state_dir: Option<&Path>, home_dir
         validate_cli_path(explicit, "--state-dir")?;
         return resolve_path_against_cwd(explicit);
     }
-    Ok(home_dir.join(".local").join("state").join("mantle-home"))
+    let rel_state = Path::new(".local").join("state").join("mantle-home");
+    verify_no_symlink_escape(home_dir, &rel_state, "home state_dir")?;
+    Ok(home_dir.join(rel_state))
 }
 
 /// Snapshot all target paths referenced by `manifest` and `ledger_opt`, plus all `source_path`s.
@@ -135,6 +138,38 @@ pub(super) fn collect_active_snapshot(
             target_paths.insert(path.clone());
         }
         for rec in active.user_units.values() {
+            target_paths.insert(rec.path.clone());
+        }
+    }
+    let entries = snapshot_relative_paths(home_dir, &target_paths)?;
+    Ok(FsSnapshot {
+        entries,
+        source_digests: BTreeMap::new(),
+    })
+}
+
+/// Snapshot all target paths referenced by the active generation and rollback target generation.
+pub(super) fn collect_rollback_snapshot(
+    home_dir: &Path,
+    ledger: &HomeLedger,
+    target_gen: Option<u64>,
+) -> Result<FsSnapshot, RunError> {
+    let mut target_paths = BTreeSet::<String>::new();
+    if let Some(active) = ledger.active() {
+        for path in active.files.keys() {
+            target_paths.insert(path.clone());
+        }
+        for rec in active.user_units.values() {
+            target_paths.insert(rec.path.clone());
+        }
+    }
+    if let Ok(target_id) = resolve_rollback_target_id(ledger, target_gen)
+        && let Some(target) = ledger.generations.get(&target_id)
+    {
+        for path in target.files.keys() {
+            target_paths.insert(path.clone());
+        }
+        for rec in target.user_units.values() {
             target_paths.insert(rec.path.clone());
         }
     }
@@ -198,6 +233,59 @@ pub(super) fn verify_no_symlink_escape(base_dir: &Path, rel_path: &Path, label: 
                     "{label} '{}' contains disallowed path component",
                     rel_path.display()
                 )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check that a relative target path under `home_dir` contains only normal components and that
+/// NONE of its intermediate parent directories is a symlink or non-directory.
+///
+/// The leaf component itself may be a managed or adopted symlink (operations on the leaf use
+/// `symlink_metadata`, `read_link`, `rename`, and `remove_file`, which never follow leaf symlinks).
+pub(super) fn verify_home_target_no_symlink_escape(
+    home_dir: &Path,
+    rel_path: &Path,
+    label: &str,
+) -> Result<(), RunError> {
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => parts.push(part),
+            _ => {
+                return Err(RunError::Eval(format!(
+                    "{label} '{}' contains disallowed path component",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(RunError::Eval(format!("{label} path must not be empty")));
+    }
+    let mut current = home_dir.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(RunError::Eval(format!(
+                    "{label} '{}' traverses a symlinked parent at '{}'",
+                    rel_path.display(),
+                    current.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(RunError::Eval(format!(
+                    "{label} '{}' has non-directory parent at '{}'",
+                    rel_path.display(),
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(RunError::Internal(format!("inspecting parent '{}': {err}", current.display())));
             }
         }
     }
@@ -301,13 +389,8 @@ fn find_non_directory_ancestor(home_dir: &Path, rel_path: &str) -> Result<Option
         prefix.push_str(segment);
         cursor.push(segment);
         match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(prefix)),
             Ok(meta) if meta.is_dir() => {}
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let is_dir_target = fs::metadata(&cursor).is_ok_and(|resolved| resolved.is_dir());
-                if !is_dir_target {
-                    return Ok(Some(prefix));
-                }
-            }
             Ok(_) => return Ok(Some(prefix)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
@@ -321,7 +404,15 @@ fn find_non_directory_ancestor(home_dir: &Path, rel_path: &str) -> Result<Option
 fn inspect_symlink_entry(full_path: &Path) -> Result<FsEntryState, RunError> {
     let raw_target = fs::read_link(full_path)
         .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", full_path.display())))?;
-    let target = raw_target.to_string_lossy().into_owned();
+    let target = raw_target
+        .to_str()
+        .ok_or_else(|| {
+            RunError::Eval(format!(
+                "symlink '{}' has non-UTF-8 target path; refusing lossy coercion",
+                full_path.display()
+            ))
+        })?
+        .to_string();
     let target_blake3 = match fs::metadata(full_path) {
         Ok(resolved) if resolved.is_file() => {
             read_bounded_bytes(full_path, u64::from(MAX_CONTENT_BYTES)).ok().map(|bytes| content_blake3(&bytes))
