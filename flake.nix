@@ -38,7 +38,7 @@
       flake = false;
     };
     boundedTreeSource = {
-      url = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=250f3b25d0933c2fa106aa82d1cc17a496716f06";
+      url = "git+https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git?rev=4d5e4edd56d33427f3530a65e55c4fa62a73c354";
       flake = false;
     };
     transactionalReconciliationSource = {
@@ -283,7 +283,7 @@
             && durablePublicationManifest.package.publish == false
           ) "Mantle durable-file-publication Cargo/Nix source identity, package, RID, or license drifted";
           true;
-        boundedTreeRevision = "250f3b25d0933c2fa106aa82d1cc17a496716f06";
+        boundedTreeRevision = "4d5e4edd56d33427f3530a65e55c4fa62a73c354";
         boundedTreeRid = "rad:zqhtZvsteJhxCJE96dMAZSZ9y1PX";
         boundedTreeRepository = "https://seed.radicle.garden/zqhtZvsteJhxCJE96dMAZSZ9y1PX.git";
         boundedTreePackageNames = [
