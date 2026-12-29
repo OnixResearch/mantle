@@ -1915,6 +1915,56 @@ pub(crate) enum HomeImportFormat {
     Json,
 }
 
+#[derive(clap::Args, Debug)]
+pub(crate) struct WrapArgs {
+    #[command(subcommand)]
+    pub(crate) action: WrapAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum WrapAction {
+    /// Inspect a `mantle.wrapper.v1` spec or sealed wrapper executable
+    Inspect {
+        /// Path to a `.ncl`/`.json` `mantle.wrapper.v1` spec or a built sealed wrapper executable
+        target: PathBuf,
+
+        /// Override `${CONFIG_DIR}` when inspecting an unbuilt wrapper spec
+        #[arg(long, value_name = "DIR")]
+        config_dir: Option<PathBuf>,
+    },
+
+    /// Build a BLAKE3-sealed single-file wrapper executable and materialized config files
+    Build {
+        /// Path to a `.ncl` or `.json` `mantle.wrapper.v1` wrapper specification
+        spec: PathBuf,
+
+        /// Output directory (writes `<OUT>/bin/<bin_name>` and `<OUT>/config/<rel>`)
+        #[arg(long, value_name = "OUT_DIR")]
+        out: PathBuf,
+
+        /// Override the `mantle` binary path embedded in the `#!<mantle-bin> wrap-exec` shebang
+        #[arg(long, value_name = "PATH")]
+        mantle_bin: Option<PathBuf>,
+    },
+
+    /// Evaluate a `mantle.wrapper.v1` spec and run the wrapped executable directly
+    Run {
+        /// Path to a `.ncl` or `.json` `mantle.wrapper.v1` wrapper specification
+        spec: PathBuf,
+
+        /// Arguments forwarded transparently to the wrapped executable (pass after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Verify a sealed wrapper executable's BLAKE3 seal, target binary, and materialized config
+    /// files
+    Verify {
+        /// Path to a built sealed wrapper executable
+        sealed_bin: PathBuf,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Evaluate and build derivation(s).
@@ -2783,6 +2833,9 @@ pub(crate) enum Command {
 
     /// Transactionally plan, diff, apply, inspect, and roll back user home environments
     Home(HomeArgs),
+
+    /// Inspect, build, run, and verify zero-shell BLAKE3-sealed executable wrappers
+    Wrap(WrapArgs),
 
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,

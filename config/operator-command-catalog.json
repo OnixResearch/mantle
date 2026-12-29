@@ -1,6 +1,6 @@
 {
   "schema": "mantle-operator-command-catalog-v1",
-  "identity_blake3": "532604dd77ce4db70066934ef5224bd70d62313f8c4ab2d956d72f5b470e7adc",
+  "identity_blake3": "ae8f11ff060859c6167260688789387ca664d9fc7c7b658dde9ab9f9c03d0d9f",
   "entries": [
     {
       "descriptor": {
@@ -14995,6 +14995,317 @@
           "--log-level",
           "--nix-compat",
           "--progress",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "wrap",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Inspect, build, run, and verify zero-shell BLAKE3-sealed executable wrappers",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "wrap",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "wrap build",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--mantle-bin",
+          "--nix-compat",
+          "--out",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Build a BLAKE3-sealed single-file wrapper executable and materialized config files",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "wrap build",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "project-files",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--mantle-bin",
+          "--nix-compat",
+          "--out",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "wrap inspect",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--config-dir",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Inspect a `mantle.wrapper.v1` spec or sealed wrapper executable",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "wrap inspect",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--config-dir",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "wrap run",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Evaluate a `mantle.wrapper.v1` spec and run the wrapped executable directly",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "wrap run",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "wrap verify",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Verify a sealed wrapper executable's BLAKE3 seal, target binary, and materialized config files",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "wrap verify",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
           "--remote-binding-config",
           "--state-dir",
           "--store",

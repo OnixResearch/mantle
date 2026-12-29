@@ -6857,6 +6857,7 @@ dependencies = [
  "mantle-rust-plan-app",
  "mantle-rust-plan-core",
  "mantle-wasm-consumer-verifier",
+ "mantle-wrap-core",
  "mantlepkgs-core",
  "nickel-export-core",
  "nix-compat",
@@ -7130,6 +7131,15 @@ dependencies = [
  "cap-std",
  "crunch-wasm-component",
  "crunch-wasm-component-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mantle-wrap-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "serde",
  "serde_json",
 ]

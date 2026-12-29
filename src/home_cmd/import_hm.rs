@@ -444,10 +444,15 @@ fn ingest_candidate_file(path: &Path, meta: &fs::Metadata, rel_path: String, acc
         return;
     };
     let is_executable = (metadata_mode(meta) & 0o111) != 0;
+    let source_path = fs::canonicalize(path)
+        .ok()
+        .and_then(|canon| canon.to_str().map(str::to_string))
+        .or_else(|| path.to_str().map(str::to_string));
     accum.files.push(HmImportedFile {
         rel_path,
         content,
         is_executable,
+        source_path,
     });
 }
 

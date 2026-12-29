@@ -5395,5 +5395,113 @@
     ],
     "help": "Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls",
     "supports_json": true
+  },
+  {
+    "path": "wrap",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Inspect, build, run, and verify zero-shell BLAKE3-sealed executable wrappers",
+    "supports_json": true
+  },
+  {
+    "path": "wrap build",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--mantle-bin",
+      "--nix-compat",
+      "--out",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Build a BLAKE3-sealed single-file wrapper executable and materialized config files",
+    "supports_json": true
+  },
+  {
+    "path": "wrap inspect",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--config-dir",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Inspect a `mantle.wrapper.v1` spec or sealed wrapper executable",
+    "supports_json": true
+  },
+  {
+    "path": "wrap run",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Evaluate a `mantle.wrapper.v1` spec and run the wrapped executable directly",
+    "supports_json": true
+  },
+  {
+    "path": "wrap verify",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Verify a sealed wrapper executable's BLAKE3 seal, target binary, and materialized config files",
+    "supports_json": true
   }
 ]

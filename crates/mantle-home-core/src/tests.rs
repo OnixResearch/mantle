@@ -1144,41 +1144,49 @@ fn build_imported_manifest_populates_only_referenced_hooks_and_summary() {
             rel_path: String::from(".config/fish/config.fish"),
             content: String::from("set -gx EDITOR hx\n"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".local/bin/hello"),
             content: String::from("#!/usr/bin/env nu\nprint 'hi'\n"),
             is_executable: true,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/niri/config.kdl"),
             content: String::from("binds { Mod+Return { spawn \"rio\"; } }\n"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/onix/local-overrides.kdl"),
             content: String::from("// user overrides\n"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/systemd/user/onix-sync.service"),
             content: String::from("[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".ssh/id_ed25519"),
             content: String::from("PRIVATE KEY"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/fish/config.fish.hm-bak"),
             content: String::from("old"),
             is_executable: false,
+            source_path: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/bin.dat"),
             content: String::from("has\0nul"),
             is_executable: false,
+            source_path: None,
         },
     ];
 
@@ -1301,4 +1309,106 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
     assert_eq!(unhealthy.summary.fail_count, 4);
     assert_eq!(unhealthy.summary.permission_violation_count, 3);
     assert_eq!(unhealthy.summary.broken_symlink_count, 1);
+}
+
+#[test]
+fn large_immutable_store_files_emit_source_path_and_blake3_while_small_and_mutable_stay_inline() {
+    use crate::INLINE_STORE_FILE_THRESHOLD_BYTES;
+
+    let large_nix_body = "x".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES + 1);
+    let large_mantle_body = "y".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES + 512);
+    let exact_boundary_body = "z".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES);
+    let large_reactive_body = "r".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES + 128);
+    let large_seeded_body = "s".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES + 128);
+    let large_local_body = "l".repeat(INLINE_STORE_FILE_THRESHOLD_BYTES + 128);
+
+    let nix_store_path = String::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-large-theme.tmTheme");
+    let mantle_store_path = String::from("/mantle/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-large-dict.txt");
+
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".config/bat/themes/large.tmTheme"),
+            content: large_nix_body.clone(),
+            is_executable: false,
+            source_path: Some(nix_store_path.clone()),
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/spell/large.dict"),
+            content: large_mantle_body.clone(),
+            is_executable: true,
+            source_path: Some(mantle_store_path.clone()),
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/exact-4k.conf"),
+            content: exact_boundary_body.clone(),
+            is_executable: false,
+            source_path: Some(String::from("/nix/store/cccccccccccccccccccccccccccccccc-exact-4k.conf")),
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/niri/large.kdl"),
+            content: large_reactive_body.clone(),
+            is_executable: false,
+            source_path: Some(String::from("/nix/store/dddddddddddddddddddddddddddddddd-niri.kdl")),
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/wezterm/large.lua"),
+            content: large_seeded_body.clone(),
+            is_executable: false,
+            source_path: Some(String::from("/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-wezterm.lua")),
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/local-large.conf"),
+            content: large_local_body.clone(),
+            is_executable: false,
+            source_path: Some(String::from("/tmp/not-a-store/local-large.conf")),
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build imported manifest");
+    assert_eq!(build.summary.immutable_count, 4);
+    assert_eq!(build.summary.reactive_count, 1);
+    assert_eq!(build.summary.seeded_count, 1);
+
+    // > 4 KiB immutable /nix/store/ file -> store-backed source_path + blake3, no inline content.
+    let nix_spec = &build.manifest.files[".config/bat/themes/large.tmTheme"];
+    assert_eq!(nix_spec.mode, FileOwnershipMode::Immutable);
+    assert_eq!(nix_spec.source_path.as_deref(), Some(nix_store_path.as_str()));
+    assert_eq!(nix_spec.content, None);
+    assert_eq!(nix_spec.blake3, Some(content_blake3(large_nix_body.as_bytes())));
+
+    // > 4 KiB immutable /mantle/store/ file -> store-backed source_path + blake3, exec perms kept.
+    let mantle_spec = &build.manifest.files[".config/spell/large.dict"];
+    assert_eq!(mantle_spec.mode, FileOwnershipMode::Immutable);
+    assert_eq!(mantle_spec.source_path.as_deref(), Some(mantle_store_path.as_str()));
+    assert_eq!(mantle_spec.content, None);
+    assert_eq!(mantle_spec.permissions, Some(FilePermissions::IMMUTABLE_EXEC));
+    assert_eq!(mantle_spec.blake3, Some(content_blake3(large_mantle_body.as_bytes())));
+
+    // == 4 KiB immutable store file -> stays inline.
+    let boundary_spec = &build.manifest.files[".config/app/exact-4k.conf"];
+    assert_eq!(boundary_spec.source_path, None);
+    assert_eq!(boundary_spec.content.as_deref(), Some(exact_boundary_body.as_str()));
+
+    // Reactive and Seeded store files > 4 KiB -> stay inline!
+    let reactive_spec = &build.manifest.files[".config/niri/large.kdl"];
+    assert_eq!(reactive_spec.mode, FileOwnershipMode::Reactive);
+    assert_eq!(reactive_spec.source_path, None);
+    assert_eq!(reactive_spec.content.as_deref(), Some(large_reactive_body.as_str()));
+
+    let seeded_spec = &build.manifest.files[".config/wezterm/large.lua"];
+    assert_eq!(seeded_spec.mode, FileOwnershipMode::Seeded);
+    assert_eq!(seeded_spec.source_path, None);
+    assert_eq!(seeded_spec.content.as_deref(), Some(large_seeded_body.as_str()));
+
+    // Non-store immutable > 4 KiB -> stays inline.
+    let local_spec = &build.manifest.files[".config/app/local-large.conf"];
+    assert_eq!(local_spec.source_path, None);
+    assert_eq!(local_spec.content.as_deref(), Some(large_local_body.as_str()));
+
+    // Nickel renderer emits source_path + blake3 cleanly without inlining the >4 KiB store payload.
+    let ncl = render_manifest_nickel(&build.manifest);
+    assert!(ncl.contains(&format!("source_path = \"{nix_store_path}\"")));
+    assert!(ncl.contains(&format!("source_path = \"{mantle_store_path}\"")));
+    assert!(!ncl.contains(&large_nix_body));
+    assert!(!ncl.contains(&large_mantle_body));
 }

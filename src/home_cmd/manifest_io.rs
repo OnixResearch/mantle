@@ -23,7 +23,7 @@ use mantle_home_core::unit_relative_path;
 use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
 
-const MAX_MANIFEST_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MANIFEST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVALUATED_JSON_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(unix))]
 const DEFAULT_NON_UNIX_MODE: u32 = 0o644;

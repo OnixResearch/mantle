@@ -45,6 +45,7 @@ pub use import_hm::HmImportSummary;
 pub use import_hm::HmImportedFile;
 pub use import_hm::HmSkipReason;
 pub use import_hm::HmSkippedEntry;
+pub use import_hm::INLINE_STORE_FILE_THRESHOLD_BYTES;
 pub use import_hm::NIRI_RELOAD_HOOK;
 pub use import_hm::ONIX_THEME_SEED_HOOK;
 pub use import_hm::build_imported_manifest;

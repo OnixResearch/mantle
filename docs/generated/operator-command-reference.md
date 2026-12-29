@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `532604dd77ce4db70066934ef5224bd70d62313f8c4ab2d956d72f5b470e7adc`
+Catalog BLAKE3: `ae8f11ff060859c6167260688789387ca664d9fc7c7b658dde9ab9f9c03d0d9f`
 
 ## Daily commands
 
@@ -1991,6 +1991,51 @@ Project colocated `checks` / `runs` from a Nickel file into a Lattice workflow D
 Execute a Lattice workflow via `lattice run`, injecting `MANTLE_BIN` for native Mantle calls
 
 - Mutation: `store-state`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle wrap`
+
+Inspect, build, run, and verify zero-shell BLAKE3-sealed executable wrappers
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle wrap build`
+
+Build a BLAKE3-sealed single-file wrapper executable and materialized config files
+
+- Mutation: `project-files`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle wrap inspect`
+
+Inspect a `mantle.wrapper.v1` spec or sealed wrapper executable
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle wrap run`
+
+Evaluate a `mantle.wrapper.v1` spec and run the wrapped executable directly
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle wrap verify`
+
+Verify a sealed wrapper executable's BLAKE3 seal, target binary, and materialized config files
+
+- Mutation: `none`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`

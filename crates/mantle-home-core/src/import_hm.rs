@@ -25,10 +25,15 @@ use crate::schema::validate_unit_name;
 
 /// Maximum per-file payload size accepted when importing from a Home Manager generation (2 MiB).
 pub const HM_IMPORT_MAX_FILE_BYTES: u32 = 2 * 1024 * 1024;
+/// Byte threshold above which immutable store-backed files emit `source_path` + `blake3` instead
+/// of inlining their full text payload into the generated manifest (4 KiB).
+pub const INLINE_STORE_FILE_THRESHOLD_BYTES: usize = 4096;
 /// Built-in reload hook name for reactive Niri configuration files.
 pub const NIRI_RELOAD_HOOK: &str = "niri-reload";
 /// Built-in reload hook name for reactive Onix-themed applications.
 pub const ONIX_THEME_SEED_HOOK: &str = "onix-theme-seed";
+
+const STORE_ROOT_PREFIXES: &[&str] = &["/nix/store/", "/mantle/store/"];
 
 const SEEDED_EXACT_PATHS: &[&str] = &[
     ".config/rio/config.toml",
@@ -124,6 +129,8 @@ pub struct HmImportedFile {
     pub rel_path: String,
     pub content: String,
     pub is_executable: bool,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 /// Record of an entry skipped during classification or generation walking.
@@ -354,10 +361,18 @@ fn ingest_regular_hm_file(
         accum.reload_hooks.entry(hook_name.clone()).or_insert(argv);
     }
     let blake3 = Some(content_blake3(entry.content.as_bytes()));
+    let is_large_store_immutable = mode == FileOwnershipMode::Immutable
+        && entry.content.len() > INLINE_STORE_FILE_THRESHOLD_BYTES
+        && entry.source_path.as_deref().is_some_and(is_store_backed_path);
+    let (source_path, content) = if is_large_store_immutable {
+        (entry.source_path.clone(), None)
+    } else {
+        (None, Some(entry.content.clone()))
+    };
     accum.files.insert(entry.rel_path.clone(), HomeFileSpec {
         mode,
-        source_path: None,
-        content: Some(entry.content.clone()),
+        source_path,
+        content,
         permissions: Some(effective_perms),
         reload_hook,
         blake3,
@@ -468,5 +483,23 @@ fn reactive_hook_for_path(rel_path: &str) -> Option<&'static str> {
     if THEME_REACTIVE_PREFIXES.iter().any(|prefix| rel_path.starts_with(prefix)) {
         return Some(ONIX_THEME_SEED_HOOK);
     }
+    None
+}
+
+fn is_store_backed_path(path: &str) -> bool {
+    let has_store_prefix =
+        STORE_ROOT_PREFIXES.iter().any(|prefix| path.starts_with(prefix) && path.len() > prefix.len());
+    if !has_store_prefix {
+        return false;
+    }
+    if path.contains('\0') || path.contains('\\') || path.chars().any(char::is_control) {
+        return false;
+    }
+    path.trim_start_matches('/')
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+const fn default_none_string() -> Option<String> {
     None
 }

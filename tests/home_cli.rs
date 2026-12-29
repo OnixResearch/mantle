@@ -2205,3 +2205,171 @@ fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vaul
     assert_eq!(blob_check["status"], "fail");
     assert!(blob_check["detail"].as_str().unwrap_or("").contains("BLAKE3"));
 }
+
+#[cfg(unix)]
+#[test]
+fn import_hm_large_immutable_store_file_emits_source_path_and_roundtrips_eval_and_plan() {
+    use std::os::unix::fs::symlink;
+
+    // Locate a real readable UTF-8 text file > 4 KiB and <= 512 KiB in /nix/store/ (if present).
+    let store_sample = find_large_utf8_nix_store_file();
+    let Some((store_file_path, store_file_bytes)) = store_sample else {
+        // Fallback when running on a non-Nix host without /nix/store: still verify Nickel
+        // round-trip through `mantle eval` + `mantle home plan` on a store-backed manifest.
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let blob = tmp.path().join("large-immutable.txt");
+        let large_text = "m".repeat(mantle_home_core::INLINE_STORE_FILE_THRESHOLD_BYTES + 256);
+        write_file(&blob, &large_text);
+        let ncl_path = tmp.path().join("home.ncl");
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(String::from(".config/app/large.txt"), mantle_home_core::HomeFileSpec {
+            mode: mantle_home_core::FileOwnershipMode::Immutable,
+            source_path: Some(blob.display().to_string()),
+            content: None,
+            permissions: Some(mantle_home_core::FilePermissions::IMMUTABLE_DEFAULT),
+            reload_hook: None,
+            blake3: Some(mantle_home_core::content_blake3(large_text.as_bytes())),
+        });
+        let manifest = mantle_home_core::HomeManifest {
+            schema: String::from(mantle_home_core::HOME_MANIFEST_SCHEMA),
+            version: mantle_home_core::HOME_MANIFEST_VERSION,
+            user: String::from("brittonr"),
+            home_dir: None,
+            packages: Vec::new(),
+            files,
+            user_units: std::collections::BTreeMap::new(),
+            credentials: std::collections::BTreeMap::new(),
+            preflight_workflow: None,
+            reload_hooks: std::collections::BTreeMap::new(),
+        };
+        write_file(&ncl_path, &mantle_home_core::render_manifest_nickel(&manifest));
+        let eval_out = mantle_cmd().args(["eval"]).arg(&ncl_path).assert().success().get_output().stdout.clone();
+        let parsed = mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_out).expect("utf8"))
+            .expect("parse evaluated manifest");
+        assert_eq!(parsed.files[".config/app/large.txt"].source_path.as_deref(), Some(blob.to_str().expect("utf8")));
+        assert_eq!(parsed.files[".config/app/large.txt"].content, None);
+        mantle_cmd()
+            .args(["home", "plan"])
+            .arg(&ncl_path)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success();
+        return;
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gen_dir = tmp.path().join("hm-gen");
+    let home_files = gen_dir.join("home-files");
+    fs::create_dir_all(home_files.join(".config/app")).expect("create .config/app");
+    fs::create_dir_all(home_files.join(".config/niri")).expect("create .config/niri");
+
+    // Large immutable file backed by /nix/store/ -> MUST emit source_path + blake3 (not inline).
+    symlink(&store_file_path, home_files.join(".config/app/large-immutable.txt")).expect("symlink large immutable");
+    // Large reactive file backed by /nix/store/ -> MUST stay inline!
+    symlink(&store_file_path, home_files.join(".config/niri/large-reactive.kdl")).expect("symlink large reactive");
+    // Small immutable file -> MUST stay inline!
+    write_file(&home_files.join(".config/app/small.conf"), "small = true\n");
+
+    let out_ncl = tmp.path().join("imported.ncl");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&gen_dir)
+            .args(["--user", "brittonr", "--out"])
+            .arg(&out_ncl)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["summary"]["immutable_count"], 2);
+    assert_eq!(import_json["summary"]["reactive_count"], 1);
+
+    let expected_store_str = store_file_path.display().to_string();
+    let expected_blake3 = mantle_home_core::content_blake3(&store_file_bytes);
+    let rendered_ncl = fs::read_to_string(&out_ncl).expect("read rendered ncl");
+    assert!(
+        rendered_ncl.contains(&format!("source_path = \"{expected_store_str}\"")),
+        "large immutable store file must render source_path"
+    );
+    assert!(
+        rendered_ncl.contains(&format!("blake3 = \"{expected_blake3}\"")),
+        "large immutable store file must render blake3"
+    );
+
+    // Round-trip through `mantle eval` and verify parsed structure.
+    let eval_stdout = mantle_cmd().args(["eval"]).arg(&out_ncl).assert().success().get_output().stdout.clone();
+    let parsed = mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_stdout).expect("utf8"))
+        .expect("parse evaluated Nickel manifest");
+    let large_imm = &parsed.files[".config/app/large-immutable.txt"];
+    assert_eq!(large_imm.source_path.as_deref(), Some(expected_store_str.as_str()));
+    assert_eq!(large_imm.content, None);
+    assert_eq!(large_imm.blake3.as_deref(), Some(expected_blake3.as_str()));
+
+    let large_react = &parsed.files[".config/niri/large-reactive.kdl"];
+    assert_eq!(large_react.source_path, None);
+    assert!(large_react.content.is_some(), "reactive store file > 4 KiB must stay inline");
+
+    let small_imm = &parsed.files[".config/app/small.conf"];
+    assert_eq!(small_imm.source_path, None);
+    assert_eq!(small_imm.content.as_deref(), Some("small = true\n"));
+
+    // Round-trip through `mantle home plan`!
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let plan = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "plan"])
+            .arg(&out_ncl)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(plan["schema"], "mantle.home-plan.v1");
+    assert_eq!(plan["plan"]["conflicts"].as_array().expect("conflicts").len(), 0);
+}
+
+#[cfg(unix)]
+fn find_large_utf8_nix_store_file() -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let store_dir = Path::new("/nix/store");
+    let entries = fs::read_dir(store_dir).ok()?;
+    let min_bytes = u64::try_from(mantle_home_core::INLINE_STORE_FILE_THRESHOLD_BYTES).ok()? + 1;
+    let max_bytes: u64 = 512 * 1024;
+    let mut checked_roots: usize = 0;
+
+    for entry in entries.flatten() {
+        checked_roots += 1;
+        if checked_roots > 200 {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() >= min_bytes && meta.len() <= max_bytes {
+            if let Ok(bytes) = fs::read(&path)
+                && !bytes.contains(&0)
+                && std::str::from_utf8(&bytes).is_ok()
+            {
+                let canon = fs::canonicalize(&path).unwrap_or(path);
+                if canon.starts_with("/nix/store/") {
+                    return Some((canon, bytes));
+                }
+            }
+        }
+    }
+    None
+}

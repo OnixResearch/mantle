@@ -14,7 +14,7 @@ use serde::Serialize;
 
 pub const PORTABLE_CLIENT_PLAN_SCHEMA: &str = "mantle-portable-client-plan-v1";
 pub const PLATFORM_PROFILE_SCHEMA: &str = "mantle-platform-support-profile-v1";
-pub const ROOT_COMMAND_COUNT: usize = 47;
+pub const ROOT_COMMAND_COUNT: usize = 48;
 pub const PAYLOAD_KIND_COUNT_MAX: usize = 8;
 pub const STORE_PREFIX_BYTES_MAX: usize = 256;
 pub const PLATFORM_LABEL_BYTES_MAX: usize = 64;
@@ -161,6 +161,7 @@ pub const COMMAND_PROFILES: [CommandProfile; ROOT_COMMAND_COUNT] = [
     profile("sbom", CommandRole::PortableClient, LOCAL_FILE_IO),
     profile("workflow", CommandRole::PortableClient, WORKFLOW_IO),
     profile("home", CommandRole::PortableClient, WORKFLOW_IO),
+    profile("wrap", CommandRole::PortableClient, WORKFLOW_IO),
 ];
 
 const fn profile(root: &'static str, role: CommandRole, effects: CommandEffects) -> CommandProfile {
