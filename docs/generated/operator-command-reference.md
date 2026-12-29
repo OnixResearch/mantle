@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `aa99cc41e09f2100a694cfb43dffcb83295e3b4b26dc9109001669fb9ef5c745`
+Catalog BLAKE3: `e68a524d8948a4890782203e75f8006502bebc10fff1dbb0f9130266984a30b6`
 
 ## Daily commands
 
@@ -528,11 +528,29 @@ Compare a home manifest against live files, user units, and the active generatio
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
 
+### `mantle home doctor`
+
+Audit live `$HOME`, state directory permissions, ledger health, and managed drift
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
 ### `mantle home generations`
 
 List recorded `mantle home` generations with active marker, BLAKE3 digest, and file counts
 
 - Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home import-hm`
+
+Import an existing Home Manager generation into a `mantle.home-manifest.v1` manifest
+
+- Mutation: `project-files`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`

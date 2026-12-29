@@ -119,6 +119,9 @@ pub enum HomeError {
         path: String,
         source_path: String,
     },
+    InvalidManifestJson {
+        reason: String,
+    },
 }
 
 impl fmt::Display for HomeError {
@@ -213,6 +216,9 @@ fn fmt_plan_and_ledger_error(err: &HomeError, f: &mut fmt::Formatter<'_>) -> fmt
         HomeError::InvalidLedger { reason } => write!(f, "invalid home generation ledger: {reason}"),
         HomeError::MissingSourceContent { path, source_path } => {
             write!(f, "source_path '{source_path}' for file '{path}' was not found or unreadable")
+        }
+        HomeError::InvalidManifestJson { reason } => {
+            write!(f, "invalid home manifest JSON: {reason}")
         }
         HomeError::InvalidSchema { .. }
         | HomeError::UnsupportedVersion { .. }

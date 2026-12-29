@@ -1878,6 +1878,37 @@ pub(crate) enum HomeAction {
         #[arg(long)]
         home: Option<PathBuf>,
     },
+
+    /// Import an existing Home Manager generation into a `mantle.home-manifest.v1` manifest
+    ImportHm {
+        /// Path to a Home Manager generation directory (auto-discovered if omitted)
+        generation_dir: Option<PathBuf>,
+
+        /// Override the target username in the generated manifest (defaults to `$USER`)
+        #[arg(long)]
+        user: Option<String>,
+
+        /// Write the generated manifest atomically to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+
+        /// Output manifest format (`nickel` or `json`)
+        #[arg(long, value_enum, default_value = "nickel")]
+        format: HomeImportFormat,
+    },
+
+    /// Audit live `$HOME`, state directory permissions, ledger health, and managed drift
+    Doctor {
+        /// Override the target home directory (defaults to `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum HomeImportFormat {
+    Nickel,
+    Json,
 }
 
 #[derive(Subcommand, Debug)]

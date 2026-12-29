@@ -5,7 +5,22 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::doctor::DoctorObservation;
+use crate::doctor::DoctorStatus;
+use crate::doctor::EXPECTED_BLOB_MODE;
+use crate::doctor::EXPECTED_STATE_DIR_MODE;
+use crate::doctor::HOME_DOCTOR_SCHEMA;
+use crate::doctor::LedgerHealth;
+use crate::doctor::PermissionViolation;
+use crate::doctor::evaluate_doctor;
 use crate::error::HomeError;
+use crate::import_hm::HmEntryDisposition;
+use crate::import_hm::HmImportedFile;
+use crate::import_hm::HmSkipReason;
+use crate::import_hm::NIRI_RELOAD_HOOK;
+use crate::import_hm::ONIX_THEME_SEED_HOOK;
+use crate::import_hm::build_imported_manifest;
+use crate::import_hm::classify_hm_entry;
 use crate::ledger::BackupEntry;
 use crate::ledger::GenerationExpectation;
 use crate::ledger::HOME_LEDGER_SCHEMA;
@@ -18,6 +33,7 @@ use crate::ledger::MaterializationKind;
 use crate::ledger::check_expected_generation;
 use crate::ledger::parse_generation_expectation;
 use crate::ledger::summarize_generations;
+use crate::nickel_render::render_manifest_nickel;
 use crate::planner::ConflictPolicy;
 use crate::planner::ConflictReason;
 use crate::planner::DriftKind;
@@ -920,4 +936,298 @@ fn rollback_backup_follows_parent_lineage_and_never_resurrects_forward() {
     let foo_fwd = rb_fwd.files.iter().find(|f| f.path == ".config/foo.conf").expect("foo fwd");
     assert_eq!(foo_fwd.action, PlanAction::Remove);
     assert_eq!(foo_fwd.restore_backup, None);
+}
+
+#[test]
+fn classify_hm_entry_three_tiers_user_units_and_skips() {
+    // Seeded paths (0644, no reload hook)
+    for seeded in [
+        ".config/noctalia/settings.json",
+        ".config/rio/config.toml",
+        ".config/wezterm/wezterm.lua",
+        ".config/onix-theme/preferences.json",
+        ".config/onix/local-overrides.kdl",
+        ".config/vesktop/settings.json",
+        ".claude/settings.json",
+        ".gemini/settings.json",
+        ".omp/config.toml",
+    ] {
+        assert_eq!(
+            classify_hm_entry(seeded),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Seeded,
+                permissions: FilePermissions::WRITABLE_DEFAULT,
+                reload_hook: None,
+            },
+            "expected seeded for {seeded}"
+        );
+    }
+
+    // Reactive paths (0644 + typed reload_hook)
+    assert_eq!(classify_hm_entry(".config/niri/config.kdl"), HmEntryDisposition::File {
+        mode: FileOwnershipMode::Reactive,
+        permissions: FilePermissions::WRITABLE_DEFAULT,
+        reload_hook: Some(String::from(NIRI_RELOAD_HOOK)),
+    });
+    for themed in [
+        ".config/fuzzel/fuzzel.ini",
+        ".config/helix/config.toml",
+        ".config/btop/btop.conf",
+    ] {
+        assert_eq!(
+            classify_hm_entry(themed),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Reactive,
+                permissions: FilePermissions::WRITABLE_DEFAULT,
+                reload_hook: Some(String::from(ONIX_THEME_SEED_HOOK)),
+            },
+            "expected reactive onix-theme-seed for {themed}"
+        );
+    }
+
+    // Immutable paths (0444, no reload hook)
+    for immutable in [
+        ".config/fish/config.fish",
+        ".config/starship.toml",
+        ".config/git/config",
+        ".config/onix/banner.txt",
+    ] {
+        assert_eq!(
+            classify_hm_entry(immutable),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Immutable,
+                permissions: FilePermissions::IMMUTABLE_DEFAULT,
+                reload_hook: None,
+            },
+            "expected immutable for {immutable}"
+        );
+    }
+
+    // Valid systemd user units
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/onix-sync.service"),
+        HmEntryDisposition::UserUnit(String::from("onix-sync.service"))
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/onix-sync.timer"),
+        HmEntryDisposition::UserUnit(String::from("onix-sync.timer"))
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/watch-cfg.path"),
+        HmEntryDisposition::UserUnit(String::from("watch-cfg.path"))
+    );
+
+    // Skips: systemd symlink dirs, invalid units, .hm-bak, bad paths
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/default.target.wants/onix-sync.service"),
+        HmEntryDisposition::Skip(HmSkipReason::SystemdSymlinkDir)
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/graphical-session.target.requires/foo.service"),
+        HmEntryDisposition::Skip(HmSkipReason::SystemdSymlinkDir)
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/custom.target"),
+        HmEntryDisposition::Skip(HmSkipReason::InvalidUserUnit)
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/-bad.service"),
+        HmEntryDisposition::Skip(HmSkipReason::InvalidUserUnit)
+    );
+    assert_eq!(
+        classify_hm_entry(".config/fish/config.fish.hm-bak"),
+        HmEntryDisposition::Skip(HmSkipReason::HmBackup)
+    );
+    assert_eq!(classify_hm_entry(".hm-bak"), HmEntryDisposition::Skip(HmSkipReason::HmBackup));
+    assert_eq!(classify_hm_entry("/etc/passwd"), HmEntryDisposition::Skip(HmSkipReason::InvalidPath));
+    assert_eq!(classify_hm_entry("../escape"), HmEntryDisposition::Skip(HmSkipReason::InvalidPath));
+    assert_eq!(classify_hm_entry(".config/bad\x07file"), HmEntryDisposition::Skip(HmSkipReason::InvalidPath));
+}
+
+#[test]
+fn classify_hm_entry_blocks_all_plaintext_secret_patterns() {
+    for secret_path in [
+        ".ssh/id_ed25519",
+        ".ssh/id_rsa",
+        ".ssh/id_ecdsa.pub",
+        ".gnupg/secring.gpg",
+        ".gnupg/private-keys-v1.d/abc.key",
+        ".aws/credentials",
+        ".netrc",
+        ".config/tls/client.pem",
+        ".config/tls/server.KEY",
+        ".config/gh/api_token",
+        ".config/gh/oauth_token.json",
+        ".config/sops/secrets.yaml",
+        ".config/app/my-SECRET-env",
+        ".config/systemd/user/secret-agent.service",
+    ] {
+        let disp = classify_hm_entry(secret_path);
+        assert_eq!(
+            disp,
+            HmEntryDisposition::Skip(HmSkipReason::PlaintextSecret),
+            "expected secret skip for {secret_path}"
+        );
+        if let HmEntryDisposition::Skip(reason) = disp {
+            assert!(reason.is_secret());
+        }
+    }
+}
+
+#[test]
+fn build_imported_manifest_populates_only_referenced_hooks_and_summary() {
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".config/fish/config.fish"),
+            content: String::from("set -gx EDITOR hx\n"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".local/bin/hello"),
+            content: String::from("#!/usr/bin/env nu\nprint 'hi'\n"),
+            is_executable: true,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/niri/config.kdl"),
+            content: String::from("binds { Mod+Return { spawn \"rio\"; } }\n"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/onix/local-overrides.kdl"),
+            content: String::from("// user overrides\n"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/onix-sync.service"),
+            content: String::from("[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".ssh/id_ed25519"),
+            content: String::from("PRIVATE KEY"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/fish/config.fish.hm-bak"),
+            content: String::from("old"),
+            is_executable: false,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/bin.dat"),
+            content: String::from("has\0nul"),
+            is_executable: false,
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build imported manifest");
+    assert_eq!(build.summary.immutable_count, 2);
+    assert_eq!(build.summary.reactive_count, 1);
+    assert_eq!(build.summary.seeded_count, 1);
+    assert_eq!(build.summary.user_units_count, 1);
+    assert_eq!(build.summary.skipped_count, 3);
+    assert_eq!(build.summary.skipped_secrets_count, 1);
+
+    // Only niri-reload should be populated (onix-theme-seed was not referenced).
+    assert_eq!(build.manifest.reload_hooks.len(), 1);
+    assert!(build.manifest.reload_hooks.contains_key(NIRI_RELOAD_HOOK));
+    assert!(!build.manifest.reload_hooks.contains_key(ONIX_THEME_SEED_HOOK));
+
+    // Executable immutable file gets 0555 while regular immutable file gets 0444.
+    assert_eq!(build.manifest.files[".local/bin/hello"].permissions, Some(FilePermissions::IMMUTABLE_EXEC));
+    assert_eq!(
+        build.manifest.files[".config/fish/config.fish"].permissions,
+        Some(FilePermissions::IMMUTABLE_DEFAULT)
+    );
+
+    // JSON round-trip via HomeManifest::parse_json.
+    let json = serde_json::to_string_pretty(&build.manifest).expect("serialize");
+    let parsed = HomeManifest::parse_json(&json).expect("parse_json");
+    assert_eq!(parsed, build.manifest);
+    assert_eq!(parsed.canonical_blake3(), build.manifest.canonical_blake3());
+}
+
+#[test]
+fn render_manifest_nickel_escapes_special_chars_and_is_deterministic() {
+    let mut manifest = sample_manifest();
+    manifest.files.insert(String::from(".config/starship.toml"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: None,
+        content: Some(String::from(
+            "format = \"%{not_interp} \\%{also_lit} \\\"quoted\\\" \\\\ \t\r\n\x1b[32mgreen\x1b[0m\"\n",
+        )),
+        permissions: Some(FilePermissions::IMMUTABLE_DEFAULT),
+        reload_hook: None,
+        blake3: None,
+    });
+    manifest.validate().expect("valid manifest");
+
+    let ncl_a = render_manifest_nickel(&manifest);
+    let ncl_b = render_manifest_nickel(&manifest);
+    assert_eq!(ncl_a, ncl_b, "Nickel output must be deterministic");
+    assert!(ncl_a.contains("schema = \"mantle.home-manifest.v1\","));
+    assert!(ncl_a.contains("\\%{not_interp}"), "must escape Nickel interpolation %{{");
+    assert!(ncl_a.contains("\\\\\\%{also_lit}"), "must preserve escaped backslash before %{{");
+    assert!(ncl_a.contains("\\x1b[32m"), "must escape ASCII control characters");
+}
+
+#[test]
+fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
+    let base_healthy = DoctorObservation {
+        has_state_dir: true,
+        state_dir_mode: Some(EXPECTED_STATE_DIR_MODE),
+        has_blobs_dir: true,
+        blobs_dir_mode: Some(EXPECTED_STATE_DIR_MODE),
+        ledger: LedgerHealth::Valid {
+            active_generation: Some(3),
+            generation_count: 3,
+        },
+        blob_permission_violations: Vec::new(),
+        missing_blobs: Vec::new(),
+        managed_file_permission_violations: Vec::new(),
+        broken_managed_symlinks: Vec::new(),
+        drifted_paths: Vec::new(),
+        hm_bak_paths: Vec::new(),
+        has_vault_socket: false,
+        requires_vault_credentials: false,
+    };
+
+    let healthy = evaluate_doctor(&base_healthy);
+    assert_eq!(healthy.schema, HOME_DOCTOR_SCHEMA);
+    assert_eq!(healthy.status, DoctorStatus::Healthy);
+    assert_eq!(healthy.active_generation, Some(3));
+    assert_eq!(healthy.summary.total_checks, 8);
+    assert_eq!(healthy.summary.pass_count, 8);
+    assert_eq!(healthy.summary.warn_count, 0);
+    assert_eq!(healthy.summary.fail_count, 0);
+
+    // Degraded: drift + .hm-bak clutter + missing vault socket when credentials required.
+    let mut degraded_obs = base_healthy.clone();
+    degraded_obs.drifted_paths.push(String::from(".config/niri/config.kdl"));
+    degraded_obs.hm_bak_paths.push(String::from(".config/fish/config.fish.hm-bak"));
+    degraded_obs.requires_vault_credentials = true;
+    let degraded = evaluate_doctor(&degraded_obs);
+    assert_eq!(degraded.status, DoctorStatus::Degraded);
+    assert_eq!(degraded.summary.fail_count, 0);
+    assert_eq!(degraded.summary.warn_count, 3);
+    assert_eq!(degraded.summary.drift_count, 1);
+    assert_eq!(degraded.summary.hm_bak_count, 1);
+
+    // Unhealthy: corrupt ledger + bad state dir perms + bad blob perms + broken symlink.
+    let mut unhealthy_obs = base_healthy;
+    unhealthy_obs.ledger = LedgerHealth::Corrupt {
+        error: String::from("truncated JSON"),
+    };
+    unhealthy_obs.state_dir_mode = Some(0o755);
+    unhealthy_obs.blob_permission_violations.push(PermissionViolation {
+        path: String::from("blobs/abcd"),
+        expected_mode: EXPECTED_BLOB_MODE,
+        actual_mode: 0o644,
+    });
+    unhealthy_obs.broken_managed_symlinks.push(String::from(".config/onix/linked.txt"));
+    let unhealthy = evaluate_doctor(&unhealthy_obs);
+    assert_eq!(unhealthy.status, DoctorStatus::Unhealthy);
+    assert_eq!(unhealthy.active_generation, None);
+    assert_eq!(unhealthy.summary.fail_count, 4);
+    assert_eq!(unhealthy.summary.permission_violation_count, 2);
+    assert_eq!(unhealthy.summary.broken_symlink_count, 1);
 }

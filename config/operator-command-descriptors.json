@@ -1390,6 +1390,28 @@
     "supports_json": true
   },
   {
+    "path": "home doctor",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--help",
+      "--home",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Audit live `$HOME`, state directory permissions, ledger health, and managed drift",
+    "supports_json": true
+  },
+  {
     "path": "home generations",
     "aliases": [],
     "flags": [
@@ -1409,6 +1431,30 @@
       "-v"
     ],
     "help": "List recorded `mantle home` generations with active marker, BLAKE3 digest, and file counts",
+    "supports_json": true
+  },
+  {
+    "path": "home import-hm",
+    "aliases": [],
+    "flags": [
+      "--base-store",
+      "--format",
+      "--help",
+      "--json",
+      "--log-level",
+      "--nix-compat",
+      "--out",
+      "--remote-binding-config",
+      "--state-dir",
+      "--store",
+      "--store-backend",
+      "--store-prefix",
+      "--user",
+      "--verbose",
+      "-h",
+      "-v"
+    ],
+    "help": "Import an existing Home Manager generation into a `mantle.home-manifest.v1` manifest",
     "supports_json": true
   },
   {

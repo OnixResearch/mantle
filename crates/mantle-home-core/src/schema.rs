@@ -68,6 +68,15 @@ pub enum CredentialProvider {
 pub struct FilePermissions(u32);
 
 impl FilePermissions {
+    /// Default permissions for immutable regular files (`0444`).
+    pub const IMMUTABLE_DEFAULT: Self = Self(DEFAULT_IMMUTABLE_MODE);
+    /// Default permissions for executable immutable regular files (`0555`).
+    pub const IMMUTABLE_EXEC: Self = Self(0o555);
+    /// Default permissions for reactive and seeded regular files (`0644`).
+    pub const WRITABLE_DEFAULT: Self = Self(DEFAULT_REACTIVE_MODE);
+    /// Default permissions for executable reactive and seeded regular files (`0755`).
+    pub const WRITABLE_EXEC: Self = Self(0o755);
+
     /// Construct from a raw POSIX mode in `0o001..=0o777`.
     pub fn from_mode(mode: u32) -> Result<Self, HomeError> {
         if mode == 0 || mode > MAX_PERMISSION_MODE {
@@ -243,6 +252,15 @@ pub struct HomeManifest {
 }
 
 impl HomeManifest {
+    /// Parse a `mantle.home-manifest.v1` JSON document and enforce every schema invariant.
+    pub fn parse_json(raw: &str) -> Result<Self, HomeError> {
+        let manifest: Self = serde_json::from_str(raw).map_err(|err| HomeError::InvalidManifestJson {
+            reason: err.to_string(),
+        })?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
     /// Strictly validate every schema, path, permission, unit, hook, and overlap invariant.
     pub fn validate(&self) -> Result<(), HomeError> {
         if self.schema != HOME_MANIFEST_SCHEMA {

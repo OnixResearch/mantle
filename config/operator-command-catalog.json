@@ -1,6 +1,6 @@
 {
   "schema": "mantle-operator-command-catalog-v1",
-  "identity_blake3": "aa99cc41e09f2100a694cfb43dffcb83295e3b4b26dc9109001669fb9ef5c745",
+  "identity_blake3": "e68a524d8948a4890782203e75f8006502bebc10fff1dbb0f9130266984a30b6",
   "entries": [
     {
       "descriptor": {
@@ -3867,6 +3867,69 @@
     },
     {
       "descriptor": {
+        "path": "home doctor",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--help",
+          "--home",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Audit live `$HOME`, state directory permissions, ledger health, and managed drift",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "home doctor",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "none",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--help",
+          "--home",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
         "path": "home generations",
         "aliases": [],
         "flags": [
@@ -3914,6 +3977,73 @@
           "--store",
           "--store-backend",
           "--store-prefix",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "home import-hm",
+        "aliases": [],
+        "flags": [
+          "--base-store",
+          "--format",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--out",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--user",
+          "--verbose",
+          "-h",
+          "-v"
+        ],
+        "help": "Import an existing Home Manager generation into a `mantle.home-manifest.v1` manifest",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "home import-hm",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "project-files",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--base-store",
+          "--format",
+          "--help",
+          "--json",
+          "--log-level",
+          "--nix-compat",
+          "--out",
+          "--remote-binding-config",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--user",
           "--verbose",
           "-h",
           "-v"

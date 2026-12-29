@@ -12,8 +12,11 @@
 
 extern crate alloc;
 
+pub mod doctor;
 pub mod error;
+pub mod import_hm;
 pub mod ledger;
+pub mod nickel_render;
 pub mod planner;
 pub mod schema;
 pub mod snapshot;
@@ -21,7 +24,35 @@ pub mod snapshot;
 #[cfg(test)]
 mod tests;
 
+pub use doctor::DoctorCheck;
+pub use doctor::DoctorCheckStatus;
+pub use doctor::DoctorObservation;
+pub use doctor::DoctorReport;
+pub use doctor::DoctorStatus;
+pub use doctor::DoctorSummary;
+pub use doctor::EXPECTED_BLOB_MODE;
+pub use doctor::EXPECTED_STATE_DIR_MODE;
+pub use doctor::HOME_DOCTOR_SCHEMA;
+pub use doctor::LedgerHealth;
+pub use doctor::PermissionViolation;
+pub use doctor::evaluate_doctor;
 pub use error::HomeError;
+pub use import_hm::HM_IMPORT_MAX_FILE_BYTES;
+pub use import_hm::HmEntryDisposition;
+pub use import_hm::HmImportBuild;
+pub use import_hm::HmImportSummary;
+pub use import_hm::HmImportedFile;
+pub use import_hm::HmSkipReason;
+pub use import_hm::HmSkippedEntry;
+pub use import_hm::NIRI_RELOAD_HOOK;
+pub use import_hm::ONIX_THEME_SEED_HOOK;
+pub use import_hm::build_imported_manifest;
+pub use import_hm::classify_hm_entry;
+pub use import_hm::default_reload_hook_argv;
+pub use nickel_render::render_manifest_nickel;
+
+/// Alias for `HomeError` used by external callers referencing `HomeCoreError`.
+pub type HomeCoreError = HomeError;
 pub use ledger::BackupEntry;
 pub use ledger::GenerationExpectation;
 pub use ledger::GenerationSummary;

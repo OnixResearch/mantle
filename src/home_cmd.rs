@@ -8,6 +8,8 @@
 //! provides the thin imperative shell and CLI rendering.
 
 mod apply;
+mod doctor;
+mod import_hm;
 mod manifest_io;
 mod storage;
 
@@ -38,6 +40,9 @@ use crate::home_cmd::apply::PreflightPolicy;
 use crate::home_cmd::apply::RollbackOutcome;
 use crate::home_cmd::apply::execute_apply;
 use crate::home_cmd::apply::execute_rollback;
+use crate::home_cmd::doctor::run_doctor;
+use crate::home_cmd::import_hm::ImportHmOpts;
+use crate::home_cmd::import_hm::run_import_hm;
 use crate::home_cmd::manifest_io::collect_active_snapshot;
 use crate::home_cmd::manifest_io::collect_manifest_snapshot;
 use crate::home_cmd::manifest_io::load_and_validate_manifest;
@@ -119,6 +124,19 @@ pub(crate) fn run(
         }
         HomeAction::Generations { home } => run_generations(home.as_deref(), explicit_state_dir, output_format),
         HomeAction::Status { home } => run_status(home.as_deref(), explicit_state_dir, output_format),
+        HomeAction::ImportHm {
+            generation_dir,
+            user,
+            out,
+            format,
+        } => run_import_hm(&ImportHmOpts {
+            generation_dir: generation_dir.as_deref(),
+            user: user.as_deref(),
+            out_path: out.as_deref(),
+            format: *format,
+            output_format,
+        }),
+        HomeAction::Doctor { home } => run_doctor(home.as_deref(), explicit_state_dir, output_format),
     }
 }
 

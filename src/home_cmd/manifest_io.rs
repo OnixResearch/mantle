@@ -445,7 +445,7 @@ fn collect_source_digests(manifest: &HomeManifest) -> Result<BTreeMap<String, So
     Ok(digests)
 }
 
-fn validate_cli_path(path: &Path, label: &str) -> Result<(), RunError> {
+pub(super) fn validate_cli_path(path: &Path, label: &str) -> Result<(), RunError> {
     let text = path.to_str().ok_or_else(|| RunError::Eval(format!("{label} must be valid UTF-8")))?;
     if text.trim().is_empty() {
         return Err(RunError::Eval(format!("{label} must not be empty")));

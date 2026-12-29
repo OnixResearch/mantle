@@ -1508,3 +1508,384 @@ fn user_unit_changes_trigger_best_effort_systemctl_user_daemon_reload() {
         .success();
     assert_eq!(fs::read_to_string(&log_file).expect("read log").lines().count(), 3);
 }
+
+#[test]
+#[cfg(unix)]
+fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let hm_gen = tmp.path().join("hm-gen");
+    let hm_files = hm_gen.join("home-files");
+
+    // Immutable files (including tricky Nickel escaping chars and executable script).
+    let tricky_fish = "set -gx PROMPT \"%{not_interp} \\%{lit} \\\"quoted\\\" \\\\ \t\r\n\x1b[32mgreen\x1b[0m\"\n";
+    write_file(&hm_files.join(".config/fish/config.fish"), tricky_fish);
+    write_file(&hm_files.join(".config/starship.toml"), "add_newline = false\n");
+    let exec_script = hm_files.join(".local/bin/onix-hello");
+    write_file(&exec_script, "#!/usr/bin/env nu\nprint 'hello'\n");
+    fs::set_permissions(&exec_script, fs::Permissions::from_mode(0o755)).expect("chmod exec");
+
+    // Reactive files (niri + helix -> populates niri-reload + onix-theme-seed).
+    write_file(&hm_files.join(".config/niri/config.kdl"), "binds { Mod+Return { spawn \"rio\"; } }\n");
+    write_file(&hm_files.join(".config/helix/config.toml"), "theme = \"onix\"\n");
+
+    // Seeded files.
+    write_file(&hm_files.join(".config/onix/local-overrides.kdl"), "// user overrides\n");
+    write_file(&hm_files.join(".claude/settings.json"), "{\"theme\":\"dark\"}\n");
+
+    // Systemd user unit.
+    write_file(
+        &hm_files.join(".config/systemd/user/onix-sync.service"),
+        "[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n",
+    );
+
+    // Entries that MUST be skipped cleanly:
+    // 1. systemd .wants symlink dir entry
+    let wants_dir = hm_files.join(".config/systemd/user/default.target.wants");
+    fs::create_dir_all(&wants_dir).expect("mkdir wants");
+    symlink(hm_files.join(".config/systemd/user/onix-sync.service"), wants_dir.join("onix-sync.service"))
+        .expect("wants symlink");
+    // 2. .hm-bak clutter
+    write_file(&hm_files.join(".config/fish/config.fish.hm-bak"), "stale backup\n");
+    // 3. Plaintext secrets (4 distinct patterns)
+    write_file(&hm_files.join(".ssh/id_ed25519"), "PRIVATE_SSH_KEY_DO_NOT_IMPORT\n");
+    write_file(&hm_files.join(".aws/credentials"), "AWS_SECRET_KEY_DO_NOT_IMPORT\n");
+    write_file(&hm_files.join(".config/gh/api_token"), "GH_TOKEN_DO_NOT_IMPORT\n");
+    write_file(&hm_files.join(".config/sops/secrets.yaml"), "SOPS_SECRET_DO_NOT_IMPORT\n");
+    // 4. Binary file
+    fs::write(hm_files.join(".config/fish/binary.bin"), [0x00, 0xff, 0xfe, 0x42]).expect("write binary");
+    // 5. Oversized file (> 2 MiB)
+    let huge = vec![b'x'; 2 * 1024 * 1024 + 32];
+    fs::write(hm_files.join(".config/fish/huge.txt"), huge).expect("write huge");
+    // 6. Symlink escaping generation root
+    let outside = tmp.path().join("outside-file.txt");
+    write_file(&outside, "OUTSIDE_SECRET_DO_NOT_TRAVERSE\n");
+    symlink(&outside, hm_files.join(".config/escape.txt")).expect("escape symlink");
+
+    // 1. `mantle home import-hm` writes Nickel manifest atomically and emits JSON summary.
+    let imported_ncl = tmp.path().join("imported-home.ncl");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&hm_gen)
+            .args(["--user", "brittonr"])
+            .arg("--out")
+            .arg(&imported_ncl)
+            .args(["--format", "nickel", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["schema"], "mantle.home-import.v1");
+    assert_eq!(import_json["format"], "nickel");
+    assert_eq!(import_json["summary"]["immutable_count"], 3);
+    assert_eq!(import_json["summary"]["reactive_count"], 2);
+    assert_eq!(import_json["summary"]["seeded_count"], 2);
+    assert_eq!(import_json["summary"]["user_units_count"], 1);
+    assert_eq!(import_json["summary"]["skipped_secrets_count"], 4);
+    assert_eq!(import_json["summary"]["skipped_count"], 9);
+    assert!(import_json.get("manifest").is_none(), "manifest omitted when --out is specified");
+
+    let ncl_source = fs::read_to_string(&imported_ncl).expect("read imported ncl");
+    for forbidden in [
+        "PRIVATE_SSH_KEY_DO_NOT_IMPORT",
+        "AWS_SECRET_KEY_DO_NOT_IMPORT",
+        "GH_TOKEN_DO_NOT_IMPORT",
+        "SOPS_SECRET_DO_NOT_IMPORT",
+        "OUTSIDE_SECRET_DO_NOT_TRAVERSE",
+    ] {
+        assert!(!ncl_source.contains(forbidden), "imported manifest leaked {forbidden}");
+    }
+
+    // 2. Round-trip the rendered Nickel manifest through `mantle eval` and `HomeManifest::parse_json`!
+    let eval_stdout = mantle_cmd().args(["eval"]).arg(&imported_ncl).assert().success().get_output().stdout.clone();
+    let eval_text = String::from_utf8(eval_stdout).expect("utf8 eval stdout");
+    let eval_manifest = mantle_home_core::HomeManifest::parse_json(&eval_text).expect("parse_json after mantle eval");
+    assert_eq!(eval_manifest.canonical_blake3(), import_json["manifest_blake3"]);
+    assert_eq!(eval_manifest.files[".config/fish/config.fish"].content.as_deref(), Some(tricky_fish));
+
+    // Also verify auto-discovery from `$HOME/.local/state/onixos/home-manager/current-generation`
+    // and inline `manifest` when `--json` is used without `--out`.
+    let fake_discover_home = tmp.path().join("discover-home");
+    let auto_link = fake_discover_home.join(".local/state/onixos/home-manager/current-generation");
+    fs::create_dir_all(auto_link.parent().expect("parent")).expect("mkdir auto-link parent");
+    symlink(&hm_gen, &auto_link).expect("symlink current-generation");
+    let auto_json = parse_json_stdout(
+        &mantle_cmd()
+            .env("HOME", &fake_discover_home)
+            .env("USER", "brittonr")
+            .args(["home", "import-hm", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(auto_json["manifest_blake3"], import_json["manifest_blake3"]);
+    assert!(auto_json["manifest"].is_object(), "inline manifest included without --out");
+
+    // 3. Apply the imported Nickel manifest to a fresh $HOME using stub hook binaries on PATH.
+    let target_home = tmp.path().join("target-home");
+    let state_dir = tmp.path().join("state");
+    let fake_bin = tmp.path().join("fake-bin");
+    let hook_log = tmp.path().join("hooks.log");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+    for bin_name in ["niri", "onix-theme"] {
+        let stub = fake_bin.join(bin_name);
+        write_file(
+            &stub,
+            &format!(
+                "#!/usr/bin/env nu\ndef --wrapped main [...args] {{\n  ('{bin_name} ' + ($args | str join ' ') + (char newline)) | save --append '{}'\n}}\n",
+                hook_log.display()
+            ),
+        );
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    }
+    let mut path_entries = vec![fake_bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).expect("join PATH");
+
+    let apply_json = parse_json_stdout(
+        &mantle_cmd()
+            .env("PATH", &test_path)
+            .args(["home", "apply"])
+            .arg(&imported_ncl)
+            .arg("--home")
+            .arg(&target_home)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply_json["ok"], true);
+    assert_eq!(apply_json["active_generation"], 1);
+    assert_eq!(fs::read_to_string(target_home.join(".config/fish/config.fish")).expect("fish"), tricky_fish);
+    let exec_mode = fs::symlink_metadata(target_home.join(".local/bin/onix-hello"))
+        .expect("exec meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(exec_mode, 0o555, "executable immutable script must keep 0555");
+
+    // 4. `mantle home doctor` reports completely healthy (exit 0).
+    let doctor_clean = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", tmp.path().join("no-vault.sock"))
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&target_home)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(doctor_clean["schema"], "mantle.home-doctor.v1");
+    assert_eq!(doctor_clean["status"], "healthy");
+    assert_eq!(doctor_clean["active_generation"], 1);
+    assert_eq!(doctor_clean["summary"]["fail_count"], 0);
+    assert_eq!(doctor_clean["summary"]["warn_count"], 0);
+    assert_eq!(doctor_clean["summary"]["drift_count"], 0);
+
+    // 5. Modify a reactive file (drift) and drop a `.hm-bak` file under `.config/` -> doctor catches
+    //    BOTH as `degraded` (exit 0)!
+    fs::write(target_home.join(".config/niri/config.kdl"), "// drifted locally\n").expect("drift niri");
+    write_file(&target_home.join(".config/fish/old.hm-bak"), "clutter\n");
+
+    let doctor_drifted = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", tmp.path().join("no-vault.sock"))
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&target_home)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(doctor_drifted["status"], "degraded");
+    assert_eq!(doctor_drifted["summary"]["drift_count"], 1);
+    assert_eq!(doctor_drifted["summary"]["hm_bak_count"], 1);
+    assert_eq!(doctor_drifted["summary"]["fail_count"], 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let store_src = tmp.path().join("store-target.txt");
+    write_file(&store_src, "immutable-store-payload\n");
+    let src_b3 = blake3::hash(b"immutable-store-payload\n").to_hex().to_string();
+
+    let manifest_path = tmp.path().join("home.json");
+    write_file(
+        &manifest_path,
+        &format!(
+            r#"{{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {{
+    ".config/onix/imm.conf": {{ "mode": "immutable", "content": "locked\n" }},
+    ".config/onix/linked.txt": {{ "mode": "immutable", "source_path": "{}", "blake3": "{}" }}
+  }},
+  "credentials": {{
+    "swarm_key": {{
+      "provider": "aspen-vault-socket",
+      "unit": "onix-sync.service",
+      "scope": "user",
+      "artifact": "swarm-key",
+      "file": ".config/onix/creds/swarm.key"
+    }}
+  }}
+}}"#,
+            store_src.display(),
+            src_b3
+        ),
+    );
+
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest_path)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--skip-preflight")
+        .assert()
+        .success();
+
+    // Missing vault socket with declared credentials -> degraded (exit 0).
+    let no_sock = tmp.path().join("missing-vault.sock");
+    let deg = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &no_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(deg["status"], "degraded");
+
+    // Bind a real Unix socket -> healthy (exit 0)!
+    let vault_sock = tmp.path().join("aspen-vault.sock");
+    let _listener = UnixListener::bind(&vault_sock).expect("bind unix socket");
+    let ok = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(ok["status"], "healthy");
+
+    // 1. Permission violation on state_dir -> unhealthy (non-zero exit).
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("chmod state 755");
+    let bad_state = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(bad_state["status"], "unhealthy");
+    assert!(bad_state["summary"]["permission_violation_count"].as_u64().unwrap_or(0) >= 1);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("restore state 700");
+
+    // 2. Permission violation on a managed immutable file -> unhealthy (non-zero exit).
+    let imm_file = home.join(".config/onix/imm.conf");
+    fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o666)).expect("chmod imm 666");
+    let bad_perm = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(bad_perm["status"], "unhealthy");
+    assert!(bad_perm["summary"]["permission_violation_count"].as_u64().unwrap_or(0) >= 1);
+    fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o444)).expect("restore imm 444");
+
+    // 3. Broken managed symlink -> unhealthy (non-zero exit).
+    fs::remove_file(&store_src).expect("remove symlink target");
+    let broken_sym = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(broken_sym["status"], "unhealthy");
+    assert_eq!(broken_sym["summary"]["broken_symlink_count"], 1);
+    write_file(&store_src, "immutable-store-payload\n");
+
+    // 4. Corrupt ledger -> unhealthy (non-zero exit).
+    fs::write(state.join("generations.json"), "{ not valid json").expect("corrupt ledger");
+    let corrupt = parse_json_stdout(
+        &mantle_cmd()
+            .env("ASPEN_VAULT_SOCKET", &vault_sock)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(corrupt["status"], "unhealthy");
+    assert!(corrupt["summary"]["fail_count"].as_u64().unwrap_or(0) >= 1);
+}
