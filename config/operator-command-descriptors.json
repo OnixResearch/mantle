@@ -1355,6 +1355,7 @@
       "--log-level",
       "--nix-compat",
       "--remote-binding-config",
+      "--skip-hooks",
       "--skip-preflight",
       "--state-dir",
       "--store",

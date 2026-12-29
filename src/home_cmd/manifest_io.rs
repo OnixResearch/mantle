@@ -306,6 +306,21 @@ pub(super) fn metadata_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
+/// Extract full Unix permission bits including special bits (`0o7777`: setuid/setgid/sticky),
+/// falling back to `0o644` on non-Unix hosts.
+pub(super) fn metadata_full_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        DEFAULT_NON_UNIX_MODE
+    }
+}
+
 fn evaluate_nickel_manifest(file: &Path) -> Result<String, RunError> {
     let source = read_bounded_utf8(file, MAX_MANIFEST_SOURCE_BYTES)?;
     if source.trim().is_empty() {
@@ -369,7 +384,7 @@ fn inspect_relative_target(home_dir: &Path, rel_path: &str) -> Result<FsEntrySta
         let bytes = read_bounded_bytes(&full_path, u64::from(MAX_CONTENT_BYTES))?;
         return Ok(FsEntryState::RegularFile {
             blake3: content_blake3(&bytes),
-            mode: metadata_mode(&meta),
+            mode: metadata_full_mode(&meta),
         });
     }
     Ok(FsEntryState::SpecialFile)

@@ -1845,6 +1845,10 @@ pub(crate) enum HomeAction {
         #[arg(long)]
         skip_preflight: bool,
 
+        /// Skip executing reactive `reload_hooks` (for headless/boot-time activation)
+        #[arg(long)]
+        skip_hooks: bool,
+
         /// Adopt unmanaged existing files or symlinks (backing them up for rollback)
         #[arg(long)]
         adopt: bool,

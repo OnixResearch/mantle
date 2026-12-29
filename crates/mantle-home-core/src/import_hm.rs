@@ -44,6 +44,23 @@ const SEEDED_PREFIXES: &[&str] = &[
     ".omp/",
 ];
 const THEME_REACTIVE_PREFIXES: &[&str] = &[".config/fuzzel/", ".config/helix/", ".config/btop/"];
+const SECRET_EXTENSIONS: &[&str] = &[
+    ".agekey", ".age", ".asc", ".p12", ".pfx", ".kdbx", ".pem", ".key", ".token",
+];
+const SECRET_EXACT_BASENAMES: &[&str] = &[
+    "credentials",
+    ".credentials",
+    "oauth_creds.json",
+    "application_default_credentials.json",
+    ".git-credentials",
+    "auth.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "token",
+    "tokens",
+    ".env",
+];
 
 /// Typed reason why a Home Manager entry was excluded from the generated manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -227,7 +244,11 @@ pub fn default_reload_hook_argv(hook_name: &str) -> Option<Vec<String>> {
             String::from("action"),
             String::from("load-config-file"),
         ]),
-        ONIX_THEME_SEED_HOOK => Some(vec![String::from("onix-theme"), String::from("seed")]),
+        ONIX_THEME_SEED_HOOK => Some(vec![
+            String::from("onix-theme"),
+            String::from("seed"),
+            String::from("--quiet"),
+        ]),
         _ => None,
     }
 }
@@ -351,16 +372,73 @@ fn ingest_regular_hm_file(
 
 fn is_plaintext_secret_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
-    let is_prefix_secret = lower.starts_with(".ssh/id_")
-        || lower == ".gnupg"
-        || lower.starts_with(".gnupg/")
-        || lower == ".aws/credentials"
-        || lower.starts_with(".aws/credentials.");
-    if is_prefix_secret || lower.ends_with(".pem") || lower.ends_with(".key") || lower.contains("secret") {
+    if let Some(ssh_sub) = strip_ssh_dir_prefix(&lower)
+        && !is_allowed_ssh_subpath(ssh_sub)
+    {
+        return true;
+    }
+    if is_secret_directory_or_store(&lower) {
+        return true;
+    }
+    if lower.contains("secret") || SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return true;
     }
     let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    base == ".netrc" || base.ends_with("_token") || base.contains("_token.")
+    is_secret_basename(base)
+}
+
+fn strip_ssh_dir_prefix(lower: &str) -> Option<&str> {
+    if let Some(rest) = lower.strip_prefix(".ssh/").or_else(|| lower.strip_prefix("ssh/")) {
+        return Some(rest);
+    }
+    if let Some((_, rest)) = lower.split_once("/.ssh/") {
+        return Some(rest);
+    }
+    if let Some((_, rest)) = lower.split_once("/ssh/") {
+        return Some(rest);
+    }
+    None
+}
+
+fn is_allowed_ssh_subpath(sub: &str) -> bool {
+    sub == "config"
+        || sub.starts_with("config.d/")
+        || sub == "known_hosts"
+        || sub.starts_with("known_hosts.")
+        || sub == "authorized_keys"
+        || sub.starts_with("authorized_keys.")
+        || sub == "environment"
+        || sub.ends_with(".pub")
+}
+
+fn is_secret_directory_or_store(lower: &str) -> bool {
+    let has_secret_segment = lower.split('/').any(|seg| seg == ".gnupg" || seg == "credentials");
+    if has_secret_segment {
+        return true;
+    }
+    lower == "age/keys.txt"
+        || lower.ends_with("/age/keys.txt")
+        || lower == ".docker/config.json"
+        || lower.ends_with("/.docker/config.json")
+        || lower == ".kube/config"
+        || lower.ends_with("/.kube/config")
+        || lower == "gh/hosts.yml"
+        || lower.ends_with("/gh/hosts.yml")
+}
+
+fn is_secret_basename(base: &str) -> bool {
+    if SECRET_EXACT_BASENAMES.contains(&base) {
+        return true;
+    }
+    let is_prefixed = base.starts_with("credentials.")
+        || base.starts_with(".credentials.")
+        || base.starts_with("token.")
+        || base.starts_with("tokens.")
+        || base.starts_with(".env.");
+    if is_prefixed {
+        return true;
+    }
+    base.ends_with("_token") || base.contains("_token.") || base.ends_with("-token") || base.contains("-token.")
 }
 
 fn classify_systemd_user_path(rel_path: &str) -> Option<HmEntryDisposition> {

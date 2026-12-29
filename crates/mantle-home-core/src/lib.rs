@@ -31,6 +31,7 @@ pub use doctor::DoctorReport;
 pub use doctor::DoctorStatus;
 pub use doctor::DoctorSummary;
 pub use doctor::EXPECTED_BLOB_MODE;
+pub use doctor::EXPECTED_LEDGER_MODE;
 pub use doctor::EXPECTED_STATE_DIR_MODE;
 pub use doctor::HOME_DOCTOR_SCHEMA;
 pub use doctor::LedgerHealth;

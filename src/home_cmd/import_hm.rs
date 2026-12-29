@@ -33,7 +33,7 @@ pub(super) const HOME_IMPORT_SCHEMA: &str = "mantle.home-import.v1";
 
 const MAX_WALK_DEPTH: usize = 32;
 const MAX_WALK_ENTRIES: usize = 32_768;
-const OUTPUT_FILE_MODE: u32 = 0o644;
+const OUTPUT_FILE_MODE: u32 = 0o600;
 const ALLOWED_STORE_ROOTS: &[&str] = &["/nix/store", "/mantle/store"];
 const AUTO_DISCOVERY_RELATIVE_PATHS: &[&str] = &[
     ".local/state/onixos/home-manager/current-generation",
@@ -62,10 +62,22 @@ struct ImportHmJsonPayload<'a> {
     manifest: Option<&'a HomeManifest>,
 }
 
+enum WalkFrame {
+    EnterDir {
+        dir_path: PathBuf,
+        canon_path: PathBuf,
+        rel_prefix: String,
+        depth: usize,
+    },
+    LeaveDir {
+        canon_path: PathBuf,
+    },
+}
+
 struct WalkAccum {
     files: Vec<HmImportedFile>,
     skipped: Vec<HmSkippedEntry>,
-    visited_dirs: BTreeSet<PathBuf>,
+    ancestors: BTreeSet<PathBuf>,
     seen_entries: usize,
 }
 
@@ -207,43 +219,67 @@ fn walk_home_files(gen_dir: &Path) -> Result<WalkAccum, RunError> {
     let mut accum = WalkAccum {
         files: Vec::new(),
         skipped: Vec::new(),
-        visited_dirs: BTreeSet::new(),
+        ancestors: BTreeSet::new(),
         seen_entries: 0,
     };
-    accum.visited_dirs.insert(home_files_root.clone());
 
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(home_files_root, String::new(), 0)];
-    while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
-        if depth > MAX_WALK_DEPTH {
-            accum.skipped.push(HmSkippedEntry {
-                rel_path: rel_prefix,
-                reason: HmSkipReason::InvalidPath,
-            });
-            continue;
-        }
-        let entries = read_sorted_dir_entries(&dir_path)?;
-        // Push in reverse so pop() visits entries in ascending lexical order.
-        let mut child_dirs = Vec::new();
-        for (file_name, child_path) in entries {
-            accum.seen_entries = accum.seen_entries.saturating_add(1);
-            if accum.seen_entries > MAX_WALK_ENTRIES {
-                return Err(RunError::Eval(format!(
-                    "Home Manager generation exceeds maximum scan budget of {MAX_WALK_ENTRIES} entries"
-                )));
+    let mut stack: Vec<WalkFrame> = vec![WalkFrame::EnterDir {
+        dir_path: home_files_root.clone(),
+        canon_path: home_files_root,
+        rel_prefix: String::new(),
+        depth: 0,
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            WalkFrame::LeaveDir { canon_path } => {
+                accum.ancestors.remove(&canon_path);
             }
-            let Some(name_str) = file_name.to_str() else {
-                let lossy_rel = join_rel_path(&rel_prefix, &file_name.to_string_lossy());
-                accum.skipped.push(HmSkippedEntry {
-                    rel_path: lossy_rel,
-                    reason: HmSkipReason::InvalidPath,
-                });
-                continue;
-            };
-            let rel_path = join_rel_path(&rel_prefix, name_str);
-            visit_entry(&child_path, rel_path, depth, &allowed_roots, &mut accum, &mut child_dirs)?;
-        }
-        for dir_item in child_dirs.into_iter().rev() {
-            stack.push(dir_item);
+            WalkFrame::EnterDir {
+                dir_path,
+                canon_path,
+                rel_prefix,
+                depth,
+            } => {
+                if depth > MAX_WALK_DEPTH {
+                    accum.skipped.push(HmSkippedEntry {
+                        rel_path: rel_prefix,
+                        reason: HmSkipReason::InvalidPath,
+                    });
+                    continue;
+                }
+                if !accum.ancestors.insert(canon_path.clone()) {
+                    accum.skipped.push(HmSkippedEntry {
+                        rel_path: rel_prefix,
+                        reason: HmSkipReason::SymlinkEscape,
+                    });
+                    continue;
+                }
+                stack.push(WalkFrame::LeaveDir { canon_path });
+
+                let entries = read_sorted_dir_entries(&dir_path)?;
+                let mut child_dirs = Vec::new();
+                for (file_name, child_path) in entries {
+                    accum.seen_entries = accum.seen_entries.saturating_add(1);
+                    if accum.seen_entries > MAX_WALK_ENTRIES {
+                        return Err(RunError::Eval(format!(
+                            "Home Manager generation exceeds maximum scan budget of {MAX_WALK_ENTRIES} entries"
+                        )));
+                    }
+                    let Some(name_str) = file_name.to_str() else {
+                        let lossy_rel = join_rel_path(&rel_prefix, &file_name.to_string_lossy());
+                        accum.skipped.push(HmSkippedEntry {
+                            rel_path: lossy_rel,
+                            reason: HmSkipReason::InvalidPath,
+                        });
+                        continue;
+                    };
+                    let rel_path = join_rel_path(&rel_prefix, name_str);
+                    visit_entry(&child_path, rel_path, depth, &allowed_roots, &mut accum, &mut child_dirs)?;
+                }
+                for dir_frame in child_dirs.into_iter().rev() {
+                    stack.push(dir_frame);
+                }
+            }
         }
     }
 
@@ -256,7 +292,7 @@ fn visit_entry(
     depth: usize,
     allowed_roots: &[PathBuf],
     accum: &mut WalkAccum,
-    child_dirs: &mut Vec<(PathBuf, String, usize)>,
+    child_dirs: &mut Vec<WalkFrame>,
 ) -> Result<(), RunError> {
     let lmeta = match fs::symlink_metadata(entry_path) {
         Ok(meta) => meta,
@@ -275,9 +311,20 @@ fn visit_entry(
     if lmeta.is_dir() {
         if let Ok(canon) = fs::canonicalize(entry_path)
             && is_within_allowed_roots(&canon, allowed_roots)
-            && accum.visited_dirs.insert(canon.clone())
         {
-            child_dirs.push((canon, rel_path, depth.saturating_add(1)));
+            if accum.ancestors.contains(&canon) {
+                accum.skipped.push(HmSkippedEntry {
+                    rel_path,
+                    reason: HmSkipReason::SymlinkEscape,
+                });
+            } else {
+                child_dirs.push(WalkFrame::EnterDir {
+                    dir_path: canon.clone(),
+                    canon_path: canon,
+                    rel_prefix: rel_path,
+                    depth: depth.saturating_add(1),
+                });
+            }
         }
         return Ok(());
     }
@@ -298,7 +345,7 @@ fn visit_symlink_entry(
     depth: usize,
     allowed_roots: &[PathBuf],
     accum: &mut WalkAccum,
-    child_dirs: &mut Vec<(PathBuf, String, usize)>,
+    child_dirs: &mut Vec<WalkFrame>,
 ) -> Result<(), RunError> {
     if let HmEntryDisposition::Skip(reason) = classify_hm_entry(&rel_path) {
         accum.skipped.push(HmSkippedEntry { rel_path, reason });
@@ -326,8 +373,18 @@ fn visit_symlink_entry(
         return Ok(());
     };
     if target_meta.is_dir() {
-        if accum.visited_dirs.insert(canon.clone()) {
-            child_dirs.push((canon, rel_path, depth.saturating_add(1)));
+        if accum.ancestors.contains(&canon) {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path,
+                reason: HmSkipReason::SymlinkEscape,
+            });
+        } else {
+            child_dirs.push(WalkFrame::EnterDir {
+                dir_path: canon.clone(),
+                canon_path: canon,
+                rel_prefix: rel_path,
+                depth: depth.saturating_add(1),
+            });
         }
         return Ok(());
     }

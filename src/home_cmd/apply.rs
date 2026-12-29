@@ -62,6 +62,13 @@ pub(super) enum PreflightPolicy {
     Skip,
 }
 
+/// Whether to execute scheduled reactive `reload_hooks` after materializing files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HooksPolicy {
+    Run,
+    Skip,
+}
+
 /// Inputs for transactional `mantle home apply`.
 pub(super) struct ApplyRequest<'a> {
     pub(super) manifest: &'a HomeManifest,
@@ -71,6 +78,7 @@ pub(super) struct ApplyRequest<'a> {
     pub(super) expectation: GenerationExpectation,
     pub(super) conflict_policy: ConflictPolicy,
     pub(super) preflight_policy: PreflightPolicy,
+    pub(super) hooks_policy: HooksPolicy,
 }
 
 /// Result of executing one early-cutoff reactive reload hook.
@@ -96,6 +104,7 @@ pub(super) struct ApplyOutcome {
     pub(super) preflight_ran: bool,
     pub(super) plan: HomeApplyPlan,
     pub(super) hooks_executed: Vec<HookRunRecord>,
+    pub(super) hooks_skipped: Vec<ScheduledReloadHook>,
     pub(super) error: Option<String>,
 }
 
@@ -165,6 +174,7 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
             preflight_ran: is_preflight_ran,
             plan,
             hooks_executed: Vec::new(),
+            hooks_skipped: Vec::new(),
             error: None,
         });
     }
@@ -295,13 +305,18 @@ fn commit_apply_transaction(
 
     maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
 
-    let (hooks_executed, hook_failure) = run_scheduled_hooks(req.home_dir, &plan.reload_hooks_to_run);
-    if let Some(fail_msg) = hook_failure {
-        let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
-        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
-        let detail = combine_rollback_message(&fail_msg, rb_err);
-        return Ok(rollback_apply_outcome(plan, is_preflight_ran, hooks_executed, detail));
-    }
+    let (hooks_executed, hooks_skipped) = if req.hooks_policy == HooksPolicy::Skip {
+        (Vec::new(), plan.reload_hooks_to_run.clone())
+    } else {
+        let (executed, hook_failure) = run_scheduled_hooks(req.home_dir, &plan.reload_hooks_to_run);
+        if let Some(fail_msg) = hook_failure {
+            let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
+            maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+            let detail = combine_rollback_message(&fail_msg, rb_err);
+            return Ok(rollback_apply_outcome(plan, is_preflight_ran, executed, detail));
+        }
+        (executed, Vec::new())
+    };
 
     let new_gen_id = plan.next_generation;
     let generation = build_generation_record(req.manifest, &plan, staged);
@@ -326,6 +341,7 @@ fn commit_apply_transaction(
         preflight_ran: is_preflight_ran,
         plan,
         hooks_executed,
+        hooks_skipped,
         error: None,
     })
 }
@@ -973,6 +989,7 @@ fn conflict_outcome(plan: HomeApplyPlan) -> ApplyOutcome {
         preflight_ran: false,
         plan,
         hooks_executed: Vec::new(),
+        hooks_skipped: Vec::new(),
         error: Some(format!(
             "refused to apply: {count} fail-closed conflict(s) detected (pass --adopt to back up and replace unmanaged targets)"
         )),
@@ -1014,6 +1031,7 @@ fn rollback_apply_outcome(
         preflight_ran: is_preflight_ran,
         plan,
         hooks_executed,
+        hooks_skipped: Vec::new(),
         error: Some(error),
     }
 }

@@ -1889,3 +1889,319 @@ fn doctor_fails_nonzero_on_unhealthy_permissions_broken_symlink_and_corrupt_ledg
     assert_eq!(corrupt["status"], "unhealthy");
     assert!(corrupt["summary"]["fail_count"].as_u64().unwrap_or(0) >= 1);
 }
+
+#[test]
+#[cfg(unix)]
+fn apply_skip_hooks_commits_generation_without_executing_failing_reactive_hook() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let manifest = tmp.path().join("headless-home.json");
+    write_file(
+        &manifest,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/niri/config.kdl": {
+      "mode": "reactive",
+      "content": "binds { Mod+Return { spawn \"rio\"; } }\n",
+      "reload_hook": "niri-reload"
+    }
+  },
+  "reload_hooks": {
+    "niri-reload": ["/nonexistent-headless-niri-binary", "msg", "action", "load-config-file"]
+  }
+}"#,
+    );
+
+    // Without --skip-hooks: fails and rolls back because the headless compositor binary cannot run.
+    let failed = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["rolled_back"], true);
+    assert!(!home.join(".config/niri/config.kdl").exists());
+
+    // With --skip-hooks: commits generation 1 cleanly and records the skipped hook!
+    let applied = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["active_generation"], 1);
+    assert_eq!(applied["hooks_executed"].as_array().expect("hooks_executed").len(), 0);
+    let skipped = applied["hooks_skipped"].as_array().expect("hooks_skipped");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["name"], "niri-reload");
+    assert!(home.join(".config/niri/config.kdl").is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn import_hm_preserves_dag_diamond_store_symlinks_and_writes_0600_output() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let hm_gen = tmp.path().join("hm-gen");
+    let shared_dir = hm_gen.join("shared-pkg-config");
+    let hm_files = hm_gen.join("home-files");
+    write_file(&shared_dir.join("common.toml"), "enabled = true\n");
+    fs::create_dir_all(hm_files.join(".config")).expect("mkdir .config");
+
+    // Two distinct paths under home-files symlinking to the SAME shared directory (DAG diamond).
+    symlink(&shared_dir, hm_files.join(".config/app-a")).expect("symlink app-a");
+    symlink(&shared_dir, hm_files.join(".config/app-b")).expect("symlink app-b");
+    // Plus a real directory cycle that must terminate safely without looping.
+    symlink(hm_files.join(".config"), hm_files.join(".config/loop-back")).expect("symlink loop");
+
+    let out_file = tmp.path().join("imported.ncl");
+    let imported = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&hm_gen)
+            .args(["--user", "brittonr"])
+            .arg("--out")
+            .arg(&out_file)
+            .args(["--format", "nickel", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(imported["summary"]["immutable_count"], 2, "both DAG diamond branches must be imported");
+    assert_eq!(imported["summary"]["skipped_count"], 1, "directory cycle must be skipped safely");
+
+    let mode = fs::symlink_metadata(&out_file).expect("out meta").permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600, "import-hm --out must write manifest with mode 0600");
+
+    let eval_stdout = mantle_cmd().args(["eval"]).arg(&out_file).assert().success().get_output().stdout.clone();
+    let manifest =
+        mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_stdout).expect("utf8")).expect("parse");
+    assert_eq!(manifest.files[".config/app-a/common.toml"].content.as_deref(), Some("enabled = true\n"));
+    assert_eq!(manifest.files[".config/app-b/common.toml"].content.as_deref(), Some("enabled = true\n"));
+}
+
+#[test]
+#[cfg(unix)]
+fn doctor_catches_special_mode_bits_corrupt_blobs_ledger_perms_and_loopback_vault_url() {
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let manifest_path = tmp.path().join("home.json");
+    write_file(
+        &manifest_path,
+        r#"{
+  "schema": "mantle.home-manifest.v1",
+  "version": 1,
+  "user": "brittonr",
+  "files": {
+    ".config/onix/imm.conf": { "mode": "immutable", "content": "locked\n" }
+  },
+  "credentials": {
+    "swarm_key": {
+      "provider": "aspen-vault-socket",
+      "unit": "onix-sync.service",
+      "scope": "user",
+      "artifact": "swarm-key",
+      "file": ".config/onix/creds/swarm.key"
+    }
+  }
+}"#,
+    );
+
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest_path)
+        .arg("--home")
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--skip-preflight")
+        .assert()
+        .success();
+
+    // MEDIUM-2: Loopback ASPEN_VAULT_URL TCP probe succeeds -> healthy!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+    let port = listener.local_addr().expect("local addr").port();
+    let vault_url = format!("https://127.0.0.1:{port}");
+    let ok_tcp = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(ok_tcp["status"], "healthy");
+
+    // Non-loopback ASPEN_VAULT_URL must fail closed -> degraded (no external probe).
+    let non_loopback = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", "https://192.0.2.1:8443")
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(non_loopback["status"], "degraded");
+
+    // MEDIUM-1: Sticky bit (0o1700) on state_dir triggers permission violation -> unhealthy!
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o1700)).expect("chmod state 1700");
+    let sticky_state = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(sticky_state["status"], "unhealthy");
+    assert!(sticky_state["summary"]["permission_violation_count"].as_u64().unwrap_or(0) >= 1);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("restore state 700");
+
+    // MEDIUM-1: Sticky bit (0o1444) on managed file triggers permission violation AND drift!
+    let imm_file = home.join(".config/onix/imm.conf");
+    fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o1444)).expect("chmod imm 1444");
+    let sticky_file = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(sticky_file["status"], "unhealthy");
+    assert!(sticky_file["summary"]["permission_violation_count"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(sticky_file["summary"]["drift_count"], 1);
+    fs::set_permissions(&imm_file, fs::Permissions::from_mode(0o444)).expect("restore imm 444");
+
+    // LOW-3a: generations.json chmod 0o644 -> unhealthy (state_permissions fail).
+    let ledger_path = state.join("generations.json");
+    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o644)).expect("chmod ledger 644");
+    let bad_ledger_mode = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(bad_ledger_mode["status"], "unhealthy");
+    assert!(bad_ledger_mode["summary"]["permission_violation_count"].as_u64().unwrap_or(0) >= 1);
+    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).expect("restore ledger 600");
+
+    // LOW-3b: Non-regular entry inside blobs/ -> unhealthy (blob_store fail).
+    let rogue_blob_link = state.join("blobs/rogue-symlink");
+    symlink(&ledger_path, &rogue_blob_link).expect("create rogue symlink in blobs/");
+    let rogue = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rogue["status"], "unhealthy");
+    fs::remove_file(&rogue_blob_link).expect("remove rogue symlink");
+
+    // LOW-3c: Corrupt blob content (while keeping 0o400 mode!) -> unhealthy (BLAKE3 mismatch).
+    let expected_blob = state.join("blobs").join(blake3::hash(b"locked\n").to_hex().as_str());
+    fs::set_permissions(&expected_blob, fs::Permissions::from_mode(0o600)).expect("chmod blob writable");
+    fs::write(&expected_blob, b"tampered!\n").expect("corrupt blob bytes");
+    fs::set_permissions(&expected_blob, fs::Permissions::from_mode(0o400)).expect("restore blob 400");
+    let bad_blob = parse_json_stdout(
+        &mantle_cmd()
+            .env_remove("ASPEN_VAULT_SOCKET")
+            .env("ASPEN_VAULT_URL", &vault_url)
+            .args(["home", "doctor"])
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .failure()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(bad_blob["status"], "unhealthy");
+    let blob_check = bad_blob["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "blob_store")
+        .expect("blob_store check");
+    assert_eq!(blob_check["status"], "fail");
+    assert!(blob_check["detail"].as_str().unwrap_or("").contains("BLAKE3"));
+}

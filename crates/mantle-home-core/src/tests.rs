@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use crate::doctor::DoctorObservation;
 use crate::doctor::DoctorStatus;
 use crate::doctor::EXPECTED_BLOB_MODE;
+use crate::doctor::EXPECTED_LEDGER_MODE;
 use crate::doctor::EXPECTED_STATE_DIR_MODE;
 use crate::doctor::HOME_DOCTOR_SCHEMA;
 use crate::doctor::LedgerHealth;
@@ -21,6 +22,7 @@ use crate::import_hm::NIRI_RELOAD_HOOK;
 use crate::import_hm::ONIX_THEME_SEED_HOOK;
 use crate::import_hm::build_imported_manifest;
 use crate::import_hm::classify_hm_entry;
+use crate::import_hm::default_reload_hook_argv;
 use crate::ledger::BackupEntry;
 use crate::ledger::GenerationExpectation;
 use crate::ledger::HOME_LEDGER_SCHEMA;
@@ -1049,15 +1051,45 @@ fn classify_hm_entry_blocks_all_plaintext_secret_patterns() {
     for secret_path in [
         ".ssh/id_ed25519",
         ".ssh/id_rsa",
-        ".ssh/id_ecdsa.pub",
+        ".ssh/work/id_ed25519",
+        ".config/ssh/id_rsa",
+        ".ssh/github",
+        ".ssh/deploy",
+        ".ssh/identity",
         ".gnupg/secring.gpg",
         ".gnupg/private-keys-v1.d/abc.key",
-        ".aws/credentials",
-        ".netrc",
+        ".config/sops/age/keys.txt",
+        ".config/age/key.agekey",
+        ".config/vault/backup.age",
+        ".config/gpg/key.asc",
+        ".config/tls/client.p12",
+        ".config/tls/client.pfx",
+        ".config/keepass/db.kdbx",
         ".config/tls/client.pem",
         ".config/tls/server.KEY",
+        ".local/share/onix/credentials/kiln-client.token",
         ".config/gh/api_token",
         ".config/gh/oauth_token.json",
+        ".config/gh/api-token",
+        ".config/gh/oauth-token.json",
+        ".config/app/token",
+        ".config/app/token.json",
+        ".config/app/tokens.json",
+        ".claude/.credentials.json",
+        ".gemini/oauth_creds.json",
+        ".config/gcloud/application_default_credentials.json",
+        ".aws/credentials",
+        ".cargo/credentials.toml",
+        ".git-credentials",
+        ".config/app/auth.json",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".docker/config.json",
+        ".kube/config",
+        ".config/gh/hosts.yml",
+        ".env",
+        ".config/app/.env.local",
         ".config/sops/secrets.yaml",
         ".config/app/my-SECRET-env",
         ".config/systemd/user/secret-agent.service",
@@ -1072,6 +1104,37 @@ fn classify_hm_entry_blocks_all_plaintext_secret_patterns() {
             assert!(reason.is_secret());
         }
     }
+
+    // Explicit SSH public/config allowlist MUST remain allowed!
+    for allowed_ssh in [
+        ".ssh/config",
+        ".ssh/config.d/work.conf",
+        ".ssh/id_ed25519.pub",
+        ".ssh/known_hosts",
+        ".ssh/known_hosts.old",
+        ".ssh/authorized_keys",
+        ".ssh/environment",
+    ] {
+        assert_eq!(
+            classify_hm_entry(allowed_ssh),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Immutable,
+                permissions: FilePermissions::IMMUTABLE_DEFAULT,
+                reload_hook: None,
+            },
+            "expected allowed SSH config/public key for {allowed_ssh}"
+        );
+    }
+
+    // Default onix-theme-seed hook includes --quiet for OnixOS parity.
+    assert_eq!(
+        default_reload_hook_argv(ONIX_THEME_SEED_HOOK),
+        Some(vec![
+            String::from("onix-theme"),
+            String::from("seed"),
+            String::from("--quiet"),
+        ])
+    );
 }
 
 #[test]
@@ -1177,12 +1240,16 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
         state_dir_mode: Some(EXPECTED_STATE_DIR_MODE),
         has_blobs_dir: true,
         blobs_dir_mode: Some(EXPECTED_STATE_DIR_MODE),
+        has_ledger_file: true,
+        ledger_file_mode: Some(EXPECTED_LEDGER_MODE),
         ledger: LedgerHealth::Valid {
             active_generation: Some(3),
             generation_count: 3,
         },
         blob_permission_violations: Vec::new(),
+        unexpected_blob_entries: Vec::new(),
         missing_blobs: Vec::new(),
+        corrupted_blobs: Vec::new(),
         managed_file_permission_violations: Vec::new(),
         broken_managed_symlinks: Vec::new(),
         drifted_paths: Vec::new(),
@@ -1212,22 +1279,26 @@ fn evaluate_doctor_covers_healthy_degraded_and_unhealthy_states() {
     assert_eq!(degraded.summary.drift_count, 1);
     assert_eq!(degraded.summary.hm_bak_count, 1);
 
-    // Unhealthy: corrupt ledger + bad state dir perms + bad blob perms + broken symlink.
+    // Unhealthy: corrupt ledger + bad state/ledger perms + bad/corrupt/unexpected blobs + broken
+    // symlink.
     let mut unhealthy_obs = base_healthy;
     unhealthy_obs.ledger = LedgerHealth::Corrupt {
         error: String::from("truncated JSON"),
     };
-    unhealthy_obs.state_dir_mode = Some(0o755);
+    unhealthy_obs.state_dir_mode = Some(0o1700);
+    unhealthy_obs.ledger_file_mode = Some(0o0644);
     unhealthy_obs.blob_permission_violations.push(PermissionViolation {
         path: String::from("blobs/abcd"),
         expected_mode: EXPECTED_BLOB_MODE,
-        actual_mode: 0o644,
+        actual_mode: 0o0644,
     });
+    unhealthy_obs.unexpected_blob_entries.push(String::from("blobs/rogue-link"));
+    unhealthy_obs.corrupted_blobs.push(String::from("deadbeef"));
     unhealthy_obs.broken_managed_symlinks.push(String::from(".config/onix/linked.txt"));
     let unhealthy = evaluate_doctor(&unhealthy_obs);
     assert_eq!(unhealthy.status, DoctorStatus::Unhealthy);
     assert_eq!(unhealthy.active_generation, None);
     assert_eq!(unhealthy.summary.fail_count, 4);
-    assert_eq!(unhealthy.summary.permission_violation_count, 2);
+    assert_eq!(unhealthy.summary.permission_violation_count, 3);
     assert_eq!(unhealthy.summary.broken_symlink_count, 1);
 }

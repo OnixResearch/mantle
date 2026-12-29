@@ -36,6 +36,7 @@ use crate::cli::args::HomeArgs;
 use crate::errors::RunError;
 use crate::home_cmd::apply::ApplyOutcome;
 use crate::home_cmd::apply::ApplyRequest;
+use crate::home_cmd::apply::HooksPolicy;
 use crate::home_cmd::apply::PreflightPolicy;
 use crate::home_cmd::apply::RollbackOutcome;
 use crate::home_cmd::apply::execute_apply;
@@ -64,6 +65,7 @@ struct ApplyCliOpts<'a> {
     expectation: GenerationExpectation,
     conflict_policy: ConflictPolicy,
     preflight_policy: PreflightPolicy,
+    hooks_policy: HooksPolicy,
     output_format: OutputFormat,
 }
 
@@ -88,6 +90,7 @@ pub(crate) fn run(
             home,
             expect_generation,
             skip_preflight,
+            skip_hooks,
             adopt,
         } => {
             let policy = if *adopt {
@@ -100,6 +103,11 @@ pub(crate) fn run(
             } else {
                 PreflightPolicy::Run
             };
+            let hooks_policy = if *skip_hooks {
+                HooksPolicy::Skip
+            } else {
+                HooksPolicy::Run
+            };
             let expectation = match expect_generation {
                 Some(raw) => parse_generation_expectation(raw).map_err(|err| RunError::Eval(err.to_string()))?,
                 None => GenerationExpectation::Any,
@@ -111,6 +119,7 @@ pub(crate) fn run(
                 expectation,
                 conflict_policy: policy,
                 preflight_policy: preflight,
+                hooks_policy,
                 output_format,
             })
         }
@@ -207,6 +216,7 @@ fn run_apply(opts: &ApplyCliOpts<'_>) -> Result<(), RunError> {
         expectation: opts.expectation,
         conflict_policy: opts.conflict_policy,
         preflight_policy: opts.preflight_policy,
+        hooks_policy: opts.hooks_policy,
     };
     let outcome = execute_apply(&req)?;
     emit_apply_outcome(&home_dir, &state_dir, &outcome, opts.output_format)
@@ -298,6 +308,7 @@ fn emit_apply_outcome(
             "preflight_ran": outcome.preflight_ran,
             "plan": outcome.plan,
             "hooks_executed": outcome.hooks_executed,
+            "hooks_skipped": outcome.hooks_skipped,
             "error": outcome.error,
         });
         emit_json(&payload, "mantle home apply")?;
@@ -311,9 +322,10 @@ fn emit_apply_outcome(
         let gen_label = outcome.active_generation.map_or_else(|| String::from("none"), |id| id.to_string());
         if outcome.applied {
             println!(
-                "mantle home apply: generation {gen_label} active (blake3:{}, hooks_run={})",
+                "mantle home apply: generation {gen_label} active (blake3:{}, hooks_run={}, hooks_skipped={})",
                 short_digest(&outcome.manifest_blake3),
-                outcome.hooks_executed.len()
+                outcome.hooks_executed.len(),
+                outcome.hooks_skipped.len(),
             );
         } else {
             println!("mantle home apply: already in sync at generation {gen_label} (0 mutations, 0 hooks)");

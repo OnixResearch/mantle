@@ -11,6 +11,8 @@ use serde::Serialize;
 pub const HOME_DOCTOR_SCHEMA: &str = "mantle.home-doctor.v1";
 /// Required private directory permission mode for `<state_dir>` and `<state_dir>/blobs`.
 pub const EXPECTED_STATE_DIR_MODE: u32 = 0o700;
+/// Required private file permission mode for `<state_dir>/generations.json`.
+pub const EXPECTED_LEDGER_MODE: u32 = 0o600;
 /// Required read-only permission mode for content-addressed rollback blobs.
 pub const EXPECTED_BLOB_MODE: u32 = 0o400;
 
@@ -46,7 +48,7 @@ pub enum LedgerHealth {
     },
 }
 
-/// Recorded POSIX permission mismatch on a state directory, blob, or managed file.
+/// Recorded POSIX permission mismatch on a state directory, ledger, blob, or managed file.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PermissionViolation {
     pub path: String,
@@ -61,9 +63,13 @@ pub struct DoctorObservation {
     pub state_dir_mode: Option<u32>,
     pub has_blobs_dir: bool,
     pub blobs_dir_mode: Option<u32>,
+    pub has_ledger_file: bool,
+    pub ledger_file_mode: Option<u32>,
     pub ledger: LedgerHealth,
     pub blob_permission_violations: Vec<PermissionViolation>,
+    pub unexpected_blob_entries: Vec<String>,
     pub missing_blobs: Vec<String>,
+    pub corrupted_blobs: Vec<String>,
     pub managed_file_permission_violations: Vec<PermissionViolation>,
     pub broken_managed_symlinks: Vec<String>,
     pub drifted_paths: Vec<String>,
@@ -205,9 +211,13 @@ fn check_state_dir_permissions(obs: &DoctorObservation) -> DoctorCheck {
         let actual = obs.blobs_dir_mode.unwrap_or(0);
         issues.push(format!("blobs dir mode 0o{actual:04o} != 0o{EXPECTED_STATE_DIR_MODE:04o}"));
     }
+    if obs.has_ledger_file && obs.ledger_file_mode != Some(EXPECTED_LEDGER_MODE) {
+        let actual = obs.ledger_file_mode.unwrap_or(0);
+        issues.push(format!("generations.json mode 0o{actual:04o} != 0o{EXPECTED_LEDGER_MODE:04o}"));
+    }
     if issues.is_empty() {
         let detail = if obs.has_state_dir {
-            String::from("state directory and blobs directory permissions are 0700")
+            String::from("state directory (0700), blobs directory (0700), and ledger (0600) permissions are valid")
         } else {
             String::from("state directory not yet created")
         };
@@ -225,19 +235,29 @@ fn check_state_dir_permissions(obs: &DoctorObservation) -> DoctorCheck {
 }
 
 fn check_blob_store(obs: &DoctorObservation) -> DoctorCheck {
-    if obs.blob_permission_violations.is_empty() && obs.missing_blobs.is_empty() {
+    let is_clean = obs.blob_permission_violations.is_empty()
+        && obs.unexpected_blob_entries.is_empty()
+        && obs.missing_blobs.is_empty()
+        && obs.corrupted_blobs.is_empty();
+    if is_clean {
         return DoctorCheck {
             name: String::from("blob_store"),
             status: DoctorCheckStatus::Pass,
-            detail: String::from("stored blobs are 0400 and all active generation blobs are present"),
+            detail: String::from("stored blobs are 0400 and all retained generation/backup blobs verified by BLAKE3"),
         };
     }
     let mut parts = Vec::new();
     if !obs.blob_permission_violations.is_empty() {
         parts.push(format!("{} blob(s) do not have mode 0400", obs.blob_permission_violations.len()));
     }
+    if !obs.unexpected_blob_entries.is_empty() {
+        parts.push(format!("{} unexpected non-regular entry(s) in blobs/", obs.unexpected_blob_entries.len()));
+    }
     if !obs.missing_blobs.is_empty() {
-        parts.push(format!("{} active generation blob(s) missing", obs.missing_blobs.len()));
+        parts.push(format!("{} generation/backup blob(s) missing", obs.missing_blobs.len()));
+    }
+    if !obs.corrupted_blobs.is_empty() {
+        parts.push(format!("{} generation/backup blob(s) failed BLAKE3 verification", obs.corrupted_blobs.len()));
     }
     DoctorCheck {
         name: String::from("blob_store"),
@@ -324,20 +344,20 @@ fn check_vault_socket(obs: &DoctorObservation) -> DoctorCheck {
         return DoctorCheck {
             name: String::from("vault_socket"),
             status: DoctorCheckStatus::Pass,
-            detail: String::from("aspen-vault socket is present"),
+            detail: String::from("aspen-vault endpoint is reachable"),
         };
     }
     if obs.requires_vault_credentials {
         return DoctorCheck {
             name: String::from("vault_socket"),
             status: DoctorCheckStatus::Warn,
-            detail: String::from("aspen-vault socket not found (required by active generation credentials)"),
+            detail: String::from("aspen-vault endpoint not reachable (required by active generation credentials)"),
         };
     }
     DoctorCheck {
         name: String::from("vault_socket"),
         status: DoctorCheckStatus::Pass,
-        detail: String::from("aspen-vault socket not present (no credentials declared in active generation)"),
+        detail: String::from("aspen-vault endpoint not present (no credentials declared in active generation)"),
     }
 }
 
@@ -347,6 +367,9 @@ fn count_state_dir_violations(obs: &DoctorObservation) -> u32 {
         count = count.saturating_add(1);
     }
     if obs.has_blobs_dir && obs.blobs_dir_mode != Some(EXPECTED_STATE_DIR_MODE) {
+        count = count.saturating_add(1);
+    }
+    if obs.has_ledger_file && obs.ledger_file_mode != Some(EXPECTED_LEDGER_MODE) {
         count = count.saturating_add(1);
     }
     count

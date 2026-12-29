@@ -1,13 +1,19 @@
 //! Live health auditor (`mantle home doctor`): inspects `$HOME`, `mantle-home` state dir
 //! permissions, blob store integrity, ledger validity, managed drift, `.hm-bak` clutter, and
-//! `aspen-vault` socket availability.
+//! `aspen-vault` socket/loopback availability.
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
+use std::net::SocketAddr;
+use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use mantle_application_contract::OutputFormat;
+use mantle_home_core::BackupEntry;
 use mantle_home_core::DoctorCheckStatus;
 use mantle_home_core::DoctorObservation;
 use mantle_home_core::DoctorReport;
@@ -18,23 +24,29 @@ use mantle_home_core::FsEntryState;
 use mantle_home_core::HomeGeneration;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::LedgerHealth;
+use mantle_home_core::MAX_CONTENT_BYTES;
 use mantle_home_core::MaterializationKind;
 use mantle_home_core::PermissionViolation;
+use mantle_home_core::content_blake3;
 use mantle_home_core::evaluate_doctor;
 use mantle_home_core::plan_home_status;
 use serde::Serialize;
 
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_active_snapshot;
-use crate::home_cmd::manifest_io::metadata_mode;
+use crate::home_cmd::manifest_io::metadata_full_mode;
+use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
 use crate::home_cmd::storage::read_optional_ledger;
 
+const LEDGER_FILE_NAME: &str = "generations.json";
 const BLOBS_DIR_NAME: &str = "blobs";
 const HM_BAK_SCAN_MAX_DEPTH: usize = 16;
 const HM_BAK_SCAN_MAX_ENTRIES: usize = 16_384;
 const ASPEN_VAULT_SOCKET_ENV: &str = "ASPEN_VAULT_SOCKET";
+const ASPEN_VAULT_URL_ENV: &str = "ASPEN_VAULT_URL";
+const VAULT_TCP_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Serialize)]
 struct DoctorCliJsonPayload<'a> {
@@ -85,11 +97,12 @@ fn collect_doctor_observation(home_dir: &Path, state_dir: &Path) -> Result<Docto
     let (has_state_dir, state_dir_mode) = inspect_dir_mode(state_dir);
     let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
     let (has_blobs_dir, blobs_dir_mode) = inspect_dir_mode(&blobs_dir);
+    let (has_ledger_file, ledger_file_mode) = inspect_regular_file_mode(&state_dir.join(LEDGER_FILE_NAME));
 
     let (ledger_health, ledger_opt) = inspect_ledger_health(state_dir);
-    let blob_permission_violations = audit_blob_permissions(&blobs_dir);
+    let (blob_permission_violations, unexpected_blob_entries) = audit_blob_dir_entries(&blobs_dir);
+    let (missing_blobs, corrupted_blobs) = audit_retained_blobs(&blobs_dir, ledger_opt.as_ref());
     let active_gen = ledger_opt.as_ref().and_then(HomeLedger::active);
-    let missing_blobs = audit_active_blobs(&blobs_dir, active_gen);
 
     let mut managed_file_permission_violations = Vec::new();
     let mut broken_managed_symlinks = Vec::new();
@@ -123,9 +136,13 @@ fn collect_doctor_observation(home_dir: &Path, state_dir: &Path) -> Result<Docto
         state_dir_mode,
         has_blobs_dir,
         blobs_dir_mode,
+        has_ledger_file,
+        ledger_file_mode,
         ledger: ledger_health,
         blob_permission_violations,
+        unexpected_blob_entries,
         missing_blobs,
+        corrupted_blobs,
         managed_file_permission_violations,
         broken_managed_symlinks,
         drifted_paths,
@@ -137,7 +154,15 @@ fn collect_doctor_observation(home_dir: &Path, state_dir: &Path) -> Result<Docto
 
 fn inspect_dir_mode(dir: &Path) -> (bool, Option<u32>) {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => (true, Some(metadata_mode(&meta))),
+        Ok(meta) if meta.is_dir() => (true, Some(metadata_full_mode(&meta))),
+        Ok(_) => (true, Some(0)),
+        Err(_) => (false, None),
+    }
+}
+
+fn inspect_regular_file_mode(path: &Path) -> (bool, Option<u32>) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => (true, Some(metadata_full_mode(&meta))),
         Ok(_) => (true, Some(0)),
         Err(_) => (false, None),
     }
@@ -163,55 +188,73 @@ fn inspect_ledger_health(state_dir: &Path) -> (LedgerHealth, Option<HomeLedger>)
     }
 }
 
-fn audit_blob_permissions(blobs_dir: &Path) -> Vec<PermissionViolation> {
+fn audit_blob_dir_entries(blobs_dir: &Path) -> (Vec<PermissionViolation>, Vec<String>) {
     let Ok(rd) = fs::read_dir(blobs_dir) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut violations = Vec::new();
+    let mut unexpected = Vec::new();
     for item in rd.flatten() {
         let path = item.path();
+        let name = item.file_name().to_string_lossy().to_string();
+        let rel = format!("{BLOBS_DIR_NAME}/{name}");
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            unexpected.push(rel);
             continue;
         };
         if !meta.is_file() {
+            unexpected.push(rel);
             continue;
         }
-        let actual_mode = metadata_mode(&meta);
+        let actual_mode = metadata_full_mode(&meta);
         if actual_mode != EXPECTED_BLOB_MODE {
-            let name = item.file_name().to_string_lossy().to_string();
             violations.push(PermissionViolation {
-                path: format!("{BLOBS_DIR_NAME}/{name}"),
+                path: rel,
                 expected_mode: EXPECTED_BLOB_MODE,
                 actual_mode,
             });
         }
     }
     violations.sort_by(|a, b| a.path.cmp(&b.path));
-    violations
+    unexpected.sort();
+    (violations, unexpected)
 }
 
-fn audit_active_blobs(blobs_dir: &Path, active_opt: Option<&HomeGeneration>) -> Vec<String> {
-    let Some(active) = active_opt else {
-        return Vec::new();
+fn audit_retained_blobs(blobs_dir: &Path, ledger_opt: Option<&HomeLedger>) -> (Vec<String>, Vec<String>) {
+    let Some(ledger) = ledger_opt else {
+        return (Vec::new(), Vec::new());
     };
     let mut required = BTreeSet::<String>::new();
-    for rec in active.files.values() {
-        if let Some(blob) = &rec.blob_blake3 {
-            required.insert(blob.clone());
+    for gen_rec in ledger.generations.values() {
+        for rec in gen_rec.files.values() {
+            if let Some(blob) = &rec.blob_blake3 {
+                required.insert(blob.clone());
+            }
+        }
+        for rec in gen_rec.user_units.values() {
+            required.insert(rec.blob_blake3.clone());
+        }
+        for backup in gen_rec.backup_blobs.values() {
+            if let BackupEntry::RegularFile { blob_blake3, .. } = backup {
+                required.insert(blob_blake3.clone());
+            }
         }
     }
-    for rec in active.user_units.values() {
-        required.insert(rec.blob_blake3.clone());
-    }
     let mut missing = Vec::new();
+    let mut corrupted = Vec::new();
     for digest in required {
         let blob_path = blobs_dir.join(&digest);
         let is_present = fs::symlink_metadata(&blob_path).is_ok_and(|meta| meta.is_file());
         if !is_present {
             missing.push(digest);
+            continue;
+        }
+        match read_bounded_bytes(&blob_path, u64::from(MAX_CONTENT_BYTES)) {
+            Ok(bytes) if content_blake3(&bytes) == digest => {}
+            Ok(_) | Err(_) => corrupted.push(digest),
         }
     }
-    missing
+    (missing, corrupted)
 }
 
 fn audit_active_managed_paths(
@@ -276,7 +319,7 @@ fn scan_hm_bak_under_config(home_dir: &Path) -> Vec<String> {
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(config_dir, String::from(".config"), 0)];
     let mut seen: usize = 0;
 
-    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+    'scan: while let Some((dir, rel_prefix, depth)) = stack.pop() {
         if depth > HM_BAK_SCAN_MAX_DEPTH {
             continue;
         }
@@ -286,7 +329,7 @@ fn scan_hm_bak_under_config(home_dir: &Path) -> Vec<String> {
         for item in rd.flatten() {
             seen = seen.saturating_add(1);
             if seen > HM_BAK_SCAN_MAX_ENTRIES {
-                break;
+                break 'scan;
             }
             let name = item.file_name().to_string_lossy().to_string();
             let rel = format!("{rel_prefix}/{name}");
@@ -305,9 +348,23 @@ fn scan_hm_bak_under_config(home_dir: &Path) -> Vec<String> {
 }
 
 fn detect_aspen_vault_socket() -> bool {
-    if let Some(explicit) = std::env::var_os(ASPEN_VAULT_SOCKET_ENV).filter(|val| !val.is_empty()) {
-        return is_unix_socket(Path::new(&explicit));
+    let explicit_socket = std::env::var_os(ASPEN_VAULT_SOCKET_ENV).filter(|val| !val.is_empty());
+    let explicit_url = std::env::var(ASPEN_VAULT_URL_ENV).ok().filter(|val| !val.trim().is_empty());
+
+    if explicit_socket.is_some() || explicit_url.is_some() {
+        if let Some(sock) = explicit_socket
+            && is_unix_socket(Path::new(&sock))
+        {
+            return true;
+        }
+        if let Some(url) = explicit_url
+            && probe_loopback_vault_url(&url)
+        {
+            return true;
+        }
+        return false;
     }
+
     let mut candidates = Vec::<PathBuf>::new();
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|val| !val.is_empty()) {
         let base = PathBuf::from(runtime_dir);
@@ -317,6 +374,30 @@ fn detect_aspen_vault_socket() -> bool {
     candidates.push(PathBuf::from("/run/aspen-vault/vault.sock"));
     candidates.push(PathBuf::from("/run/aspen-vault.sock"));
     candidates.iter().any(|path| is_unix_socket(path))
+}
+
+fn probe_loopback_vault_url(raw_url: &str) -> bool {
+    let Some(addr) = parse_loopback_vault_addr(raw_url) else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, VAULT_TCP_TIMEOUT).is_ok()
+}
+
+fn parse_loopback_vault_addr(raw_url: &str) -> Option<SocketAddr> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let authority = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://"))?;
+    if authority.contains('/') || authority.contains('@') || authority.contains('?') || authority.contains('#') {
+        return None;
+    }
+    if let Some(port_str) = authority.strip_prefix("127.0.0.1:") {
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    if let Some(port_str) = authority.strip_prefix("[::1]:") {
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+    }
+    None
 }
 
 fn is_unix_socket(path: &Path) -> bool {
@@ -361,5 +442,33 @@ const fn check_status_tag(status: DoctorCheckStatus) -> &'static str {
         DoctorCheckStatus::Pass => "PASS",
         DoctorCheckStatus::Warn => "WARN",
         DoctorCheckStatus::Fail => "FAIL",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_vault_addr_accepts_only_strict_loopback_urls() {
+        assert_eq!(
+            parse_loopback_vault_addr("https://127.0.0.1:8443"),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8443)))
+        );
+        assert_eq!(
+            parse_loopback_vault_addr("http://127.0.0.1:9000/"),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)))
+        );
+        assert_eq!(
+            parse_loopback_vault_addr("https://[::1]:8443"),
+            Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 8443)))
+        );
+        // Fail closed on non-loopback, port 0, paths, userinfo, or bad schemes.
+        assert_eq!(parse_loopback_vault_addr("https://10.0.0.1:8443"), None);
+        assert_eq!(parse_loopback_vault_addr("https://localhost:8443"), None);
+        assert_eq!(parse_loopback_vault_addr("https://127.0.0.1:0"), None);
+        assert_eq!(parse_loopback_vault_addr("ftp://127.0.0.1:8443"), None);
+        assert_eq!(parse_loopback_vault_addr("https://127.0.0.1:8443/v1"), None);
+        assert_eq!(parse_loopback_vault_addr("https://user@127.0.0.1:8443"), None);
     }
 }
