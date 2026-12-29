@@ -689,6 +689,21 @@
       "remote_capability_required": false,
       "role": "portable-client",
       "trusted_builder_key_required": false
+    },
+    {
+      "blocker": null,
+      "command_root": "home",
+      "darwin_support": "supported",
+      "effects": {
+        "reads_files": true,
+        "requires_trust_material": false,
+        "starts_processes": true,
+        "uses_network": false,
+        "writes_files": true
+      },
+      "remote_capability_required": false,
+      "role": "portable-client",
+      "trusted_builder_key_required": false
     }
   ],
   "schema": "mantle-operator-surface-inventory-v1",
@@ -2910,6 +2925,283 @@
         "--max-steps",
         "--nix-compat",
         "--path-to",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "none",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--base-store",
+        "--help",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "none",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home apply",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--adopt",
+        "--base-store",
+        "--expect-generation",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--skip-preflight",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "project-and-store",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home diff",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--base-store",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "none",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home generations",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--base-store",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "none",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home plan",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--adopt",
+        "--base-store",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "none",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home rollback",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--base-store",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
+        "--remote-binding-config",
+        "--state-dir",
+        "--store",
+        "--store-backend",
+        "--store-prefix",
+        "--to",
+        "--verbose",
+        "-h",
+        "-v"
+      ],
+      "kind": "command",
+      "machine_schema": "mantle-command-json-v1",
+      "migration_reference": null,
+      "mutation": "project-and-store",
+      "network": "none",
+      "owner": "mantle-cli",
+      "removal_gate": null,
+      "role": "public-command",
+      "support_tier": "advanced",
+      "supported_operations": [
+        "invoke",
+        "read-help"
+      ]
+    },
+    {
+      "canonical": "home status",
+      "compatibility_spellings": [],
+      "compatibility_state": "canonical",
+      "exit_classes": [
+        "policy-rejection",
+        "success",
+        "usage"
+      ],
+      "flags": [
+        "--base-store",
+        "--help",
+        "--home",
+        "--json",
+        "--log-level",
+        "--nix-compat",
         "--remote-binding-config",
         "--state-dir",
         "--store",

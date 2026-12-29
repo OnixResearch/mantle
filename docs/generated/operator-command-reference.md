@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `f449564bc8ababf0fa6f469b00cc984be050dfd2fa4cc151cc5b2575531c5bb3`
+Catalog BLAKE3: `30d29e5d8f4a0d551fdaf627b8be5aabe639603f373c8bc9fe7b376268710a16`
 
 ## Daily commands
 
@@ -495,6 +495,69 @@ Evaluate a .ncl file in-process and print canonical JSON (zero nickel subprocess
 ### `mantle graph`
 
 Show a semantic build graph rooted at an output/proof/source identity or alias
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home`
+
+Transactionally plan, diff, apply, inspect, and roll back user home environments
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home apply`
+
+Transactionally apply a home manifest with fail-closed conflicts and automatic rollback
+
+- Mutation: `project-and-store`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home diff`
+
+Compare a home manifest against live files, user units, and the active generation ledger
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home generations`
+
+List recorded `mantle home` generations with active marker, BLAKE3 digest, and file counts
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home plan`
+
+Evaluate a home manifest and print a deterministic apply plan without mutating disk
+
+- Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home rollback`
+
+Atomically roll back `$HOME` to the previous or a specified generation
+
+- Mutation: `project-and-store`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home status`
+
+Report the active `mantle home` generation, ownership tier counts, and live drift
 
 - Mutation: `none`
 - Network: `none`

@@ -1,0 +1,324 @@
+//! Pure generation ledger (`generations.json`), CAS fencing, and rollback metadata.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::error::HomeError;
+use crate::schema::CredentialSpec;
+use crate::schema::FileOwnershipMode;
+use crate::schema::PackageSpec;
+use crate::schema::default_empty_credentials;
+use crate::schema::default_empty_packages;
+use crate::schema::default_empty_reload_hooks;
+use crate::schema::default_none_string;
+use crate::schema::validate_blake3_hex;
+use crate::schema::validate_relative_home_path;
+use crate::schema::validate_unit_name;
+
+pub const HOME_LEDGER_SCHEMA: &str = "mantle.home-ledger.v1";
+pub const HOME_LEDGER_VERSION: u32 = 1;
+pub const MAX_GENERATIONS: u32 = 1_024;
+
+/// How a managed target is materialized on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaterializationKind {
+    RegularFile,
+    Symlink,
+}
+
+/// Recorded state of one managed file in a generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedFileRecord {
+    pub path: String,
+    pub mode: FileOwnershipMode,
+    pub materialization: MaterializationKind,
+    pub blake3: String,
+    #[serde(default = "default_none_u32", skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<u32>,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub blob_blake3: Option<String>,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub reload_hook: Option<String>,
+}
+
+/// Recorded state of one managed systemd user unit in a generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedUnitRecord {
+    pub unit_name: String,
+    pub path: String,
+    pub blake3: String,
+    pub blob_blake3: String,
+    pub permissions: u32,
+}
+
+/// Backup of a pre-existing target replaced under `--adopt` so rollback can restore it faithfully.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum BackupEntry {
+    Absent,
+    RegularFile { blob_blake3: String, permissions: u32 },
+    Symlink { target: String },
+}
+
+/// One persisted `mantle home` generation entry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeGeneration {
+    pub generation: u64,
+    #[serde(default = "default_none_u64", skip_serializing_if = "Option::is_none")]
+    pub parent_generation: Option<u64>,
+    pub user: String,
+    pub manifest_blake3: String,
+    #[serde(default = "default_empty_packages")]
+    pub packages: Vec<PackageSpec>,
+    #[serde(default = "default_empty_managed_files")]
+    pub files: BTreeMap<String, ManagedFileRecord>,
+    #[serde(default = "default_empty_managed_units")]
+    pub user_units: BTreeMap<String, ManagedUnitRecord>,
+    #[serde(default = "default_empty_credentials")]
+    pub credentials: BTreeMap<String, CredentialSpec>,
+    #[serde(default = "default_empty_reload_hooks")]
+    pub reload_hooks: BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_empty_backups")]
+    pub backup_blobs: BTreeMap<String, BackupEntry>,
+}
+
+/// Top-level `generations.json` ledger persisted under `<state_dir>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeLedger {
+    pub schema: String,
+    pub version: u32,
+    #[serde(default = "default_none_u64", skip_serializing_if = "Option::is_none")]
+    pub active_generation: Option<u64>,
+    pub next_generation: u64,
+    #[serde(default = "default_empty_generations")]
+    pub generations: BTreeMap<u64, HomeGeneration>,
+}
+
+/// Parsed compare-and-swap `--expect-generation` fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum GenerationExpectation {
+    Any,
+    Empty,
+    Generation { generation: u64 },
+}
+
+/// Concise summary row for `mantle home generations`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GenerationSummary {
+    pub generation: u64,
+    pub active: bool,
+    pub parent_generation: Option<u64>,
+    pub user: String,
+    pub manifest_blake3: String,
+    pub immutable_count: u32,
+    pub reactive_count: u32,
+    pub seeded_count: u32,
+    pub file_count: u32,
+    pub unit_count: u32,
+    pub package_count: u32,
+    pub credential_count: u32,
+}
+
+impl HomeLedger {
+    /// Construct a fresh empty ledger starting at generation 1.
+    pub fn empty() -> Self {
+        Self {
+            schema: HOME_LEDGER_SCHEMA.to_string(),
+            version: HOME_LEDGER_VERSION,
+            active_generation: None,
+            next_generation: 1,
+            generations: BTreeMap::new(),
+        }
+    }
+
+    /// Borrow the currently active generation, if any.
+    pub fn active(&self) -> Option<&HomeGeneration> {
+        let active_id = self.active_generation?;
+        self.generations.get(&active_id)
+    }
+
+    /// Validate structural and cryptographic ledger invariants.
+    pub fn validate(&self) -> Result<(), HomeError> {
+        if self.schema != HOME_LEDGER_SCHEMA {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("expected schema '{HOME_LEDGER_SCHEMA}', got '{}'", self.schema),
+            });
+        }
+        if self.version != HOME_LEDGER_VERSION {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("expected version {HOME_LEDGER_VERSION}, got {}", self.version),
+            });
+        }
+        if self.next_generation == 0 {
+            return Err(HomeError::InvalidLedger {
+                reason: String::from("next_generation must be >= 1"),
+            });
+        }
+        let is_within_bound = u32::try_from(self.generations.len()).is_ok_and(|count| count <= MAX_GENERATIONS);
+        if !is_within_bound {
+            return Err(HomeError::BoundExceeded {
+                field: String::from("ledger.generations"),
+                limit: MAX_GENERATIONS,
+            });
+        }
+        if let Some(active_id) = self.active_generation
+            && !self.generations.contains_key(&active_id)
+        {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("active_generation {active_id} is missing from generations map"),
+            });
+        }
+        for (&key, record) in &self.generations {
+            validate_generation_entry(key, record, self.next_generation)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse `--expect-generation <N|empty>` into a typed `GenerationExpectation`.
+pub fn parse_generation_expectation(raw: &str) -> Result<GenerationExpectation, HomeError> {
+    if raw == "empty" {
+        return Ok(GenerationExpectation::Empty);
+    }
+    let parsed = raw.parse::<u64>().map_err(|_| HomeError::InvalidGenerationExpectation { value: raw.to_string() })?;
+    if parsed == 0 {
+        return Err(HomeError::InvalidGenerationExpectation { value: raw.to_string() });
+    }
+    Ok(GenerationExpectation::Generation { generation: parsed })
+}
+
+/// Enforce the compare-and-swap generation fence before mutating state.
+pub fn check_expected_generation(expectation: GenerationExpectation, actual: Option<u64>) -> Result<(), HomeError> {
+    match expectation {
+        GenerationExpectation::Any => Ok(()),
+        GenerationExpectation::Empty => match actual {
+            None => Ok(()),
+            Some(_) => Err(HomeError::GenerationMismatch { expected: None, actual }),
+        },
+        GenerationExpectation::Generation { generation } => {
+            if actual == Some(generation) {
+                Ok(())
+            } else {
+                Err(HomeError::GenerationMismatch {
+                    expected: Some(generation),
+                    actual,
+                })
+            }
+        }
+    }
+}
+
+/// Produce deterministic sorted summary rows for all retained generations.
+pub fn summarize_generations(ledger: &HomeLedger) -> Result<Vec<GenerationSummary>, HomeError> {
+    ledger.validate()?;
+    let mut rows = Vec::with_capacity(ledger.generations.len());
+    for record in ledger.generations.values() {
+        let mut immutable_count: u32 = 0;
+        let mut reactive_count: u32 = 0;
+        let mut seeded_count: u32 = 0;
+        for file in record.files.values() {
+            match file.mode {
+                FileOwnershipMode::Immutable => immutable_count = immutable_count.saturating_add(1),
+                FileOwnershipMode::Reactive => reactive_count = reactive_count.saturating_add(1),
+                FileOwnershipMode::Seeded => seeded_count = seeded_count.saturating_add(1),
+            }
+        }
+        rows.push(GenerationSummary {
+            generation: record.generation,
+            active: ledger.active_generation == Some(record.generation),
+            parent_generation: record.parent_generation,
+            user: record.user.clone(),
+            manifest_blake3: record.manifest_blake3.clone(),
+            immutable_count,
+            reactive_count,
+            seeded_count,
+            file_count: count_to_u32(record.files.len(), "generation.files")?,
+            unit_count: count_to_u32(record.user_units.len(), "generation.user_units")?,
+            package_count: count_to_u32(record.packages.len(), "generation.packages")?,
+            credential_count: count_to_u32(record.credentials.len(), "generation.credentials")?,
+        });
+    }
+    Ok(rows)
+}
+
+fn validate_generation_entry(key: u64, record: &HomeGeneration, next_generation: u64) -> Result<(), HomeError> {
+    if key == 0 || key != record.generation {
+        return Err(HomeError::InvalidLedger {
+            reason: format!("generation key {key} does not match record generation {}", record.generation),
+        });
+    }
+    if key >= next_generation {
+        return Err(HomeError::InvalidLedger {
+            reason: format!("generation {key} is >= next_generation {next_generation}"),
+        });
+    }
+    validate_blake3_hex("generation.manifest_blake3", &record.manifest_blake3)?;
+    for (path, rec) in &record.files {
+        if path != &rec.path {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("file key '{path}' does not match record path '{}'", rec.path),
+            });
+        }
+        validate_relative_home_path("ledger.files", path)?;
+        validate_blake3_hex("ledger.files.blake3", &rec.blake3)?;
+        if let Some(blob) = &rec.blob_blake3 {
+            validate_blake3_hex("ledger.files.blob_blake3", blob)?;
+        }
+    }
+    for (unit_name, rec) in &record.user_units {
+        if unit_name != &rec.unit_name {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("unit key '{unit_name}' does not match record unit_name '{}'", rec.unit_name),
+            });
+        }
+        validate_unit_name(unit_name)?;
+        validate_blake3_hex("ledger.user_units.blake3", &rec.blake3)?;
+        validate_blake3_hex("ledger.user_units.blob_blake3", &rec.blob_blake3)?;
+    }
+    Ok(())
+}
+
+fn count_to_u32(len: usize, field: &str) -> Result<u32, HomeError> {
+    u32::try_from(len).map_err(|_| HomeError::BoundExceeded {
+        field: field.to_string(),
+        limit: u32::MAX,
+    })
+}
+
+fn default_none_u32() -> Option<u32> {
+    None
+}
+
+fn default_none_u64() -> Option<u64> {
+    None
+}
+
+fn default_empty_managed_files() -> BTreeMap<String, ManagedFileRecord> {
+    BTreeMap::new()
+}
+
+fn default_empty_managed_units() -> BTreeMap<String, ManagedUnitRecord> {
+    BTreeMap::new()
+}
+
+fn default_empty_backups() -> BTreeMap<String, BackupEntry> {
+    BTreeMap::new()
+}
+
+fn default_empty_generations() -> BTreeMap<u64, HomeGeneration> {
+    BTreeMap::new()
+}

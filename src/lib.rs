@@ -89,6 +89,7 @@ mod generated_file_check;
 mod generated_file_write;
 mod global_reproducibility_cmd;
 mod global_reproducibility_release;
+mod home_cmd;
 mod host_environment;
 pub mod iets_bridge;
 mod linux_rename;

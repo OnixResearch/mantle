@@ -1,0 +1,1441 @@
+//! Pure deterministic reconciliation, diff, status, and rollback planners.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::error::HomeError;
+use crate::ledger::BackupEntry;
+use crate::ledger::HomeGeneration;
+use crate::ledger::HomeLedger;
+use crate::ledger::ManagedFileRecord;
+use crate::ledger::ManagedUnitRecord;
+use crate::ledger::MaterializationKind;
+use crate::schema::DEFAULT_UNIT_MODE;
+use crate::schema::FileOwnershipMode;
+use crate::schema::HomeFileSpec;
+use crate::schema::HomeManifest;
+use crate::schema::content_blake3;
+use crate::schema::unit_relative_path;
+use crate::snapshot::FsEntryState;
+use crate::snapshot::FsSnapshot;
+
+/// Whether unmanaged or locally modified files fail closed or are adopted (backed up).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictPolicy {
+    FailClosed,
+    Adopt,
+}
+
+/// Planned reconciliation action for a single target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanAction {
+    Create,
+    Update,
+    Keep,
+    Remove,
+    SeedSkip,
+    Conflict,
+}
+
+/// Distinguishes regular manifest files from systemd user units in conflicts/diffs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApplyTargetKind {
+    File,
+    UserUnit,
+}
+
+/// Exact fail-closed reason why a target cannot be overwritten safely.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ConflictReason {
+    UnmanagedRegularFile,
+    UnmanagedSymlink {
+        target: String,
+    },
+    LocallyModifiedManagedFile {
+        expected_blake3: String,
+        actual_blake3: String,
+    },
+    LocallyModifiedManagedSymlink {
+        expected_target: String,
+        actual_target: String,
+    },
+    TargetIsDirectory,
+    ParentPathIsNotDirectory {
+        blocking_ancestor: String,
+    },
+    NonRegularOrSpecialFile,
+}
+
+/// One conflict blocking an apply until resolved or explicitly adopted.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HomeConflict {
+    pub path: String,
+    pub target_kind: ApplyTargetKind,
+    pub reason: ConflictReason,
+}
+
+/// Planned reconciliation entry for a manifest `files` target (or removed managed file).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlannedFileAction {
+    pub path: String,
+    pub mode: FileOwnershipMode,
+    pub action: PlanAction,
+    pub materialization: MaterializationKind,
+    pub desired_blake3: Option<String>,
+    pub previous_blake3: Option<String>,
+    pub desired_permissions: Option<u32>,
+    pub desired_symlink_target: Option<String>,
+    pub source_path: Option<String>,
+    pub reload_hook: Option<String>,
+    pub digest_changed: bool,
+    pub adopted: bool,
+    pub conflict: Option<ConflictReason>,
+}
+
+/// Planned reconciliation entry for a systemd user unit under `.config/systemd/user/`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlannedUnitAction {
+    pub unit_name: String,
+    pub path: String,
+    pub action: PlanAction,
+    pub desired_blake3: Option<String>,
+    pub previous_blake3: Option<String>,
+    pub desired_permissions: u32,
+    pub digest_changed: bool,
+    pub adopted: bool,
+    pub conflict: Option<ConflictReason>,
+}
+
+/// One early-cutoff reactive hook scheduled because at least one referencing reactive file changed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledReloadHook {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub trigger_paths: Vec<String>,
+}
+
+/// Complete pure deterministic apply plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HomeApplyPlan {
+    pub manifest_blake3: String,
+    pub user: String,
+    pub from_generation: Option<u64>,
+    pub next_generation: u64,
+    pub conflict_policy: ConflictPolicy,
+    pub files: Vec<PlannedFileAction>,
+    pub user_units: Vec<PlannedUnitAction>,
+    pub conflicts: Vec<HomeConflict>,
+    pub reload_hooks_to_run: Vec<ScheduledReloadHook>,
+    pub has_changes: bool,
+}
+
+/// Planned rollback step for one file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RollbackFileAction {
+    pub path: String,
+    pub mode: FileOwnershipMode,
+    pub action: PlanAction,
+    pub restore_record: Option<ManagedFileRecord>,
+    pub restore_backup: Option<BackupEntry>,
+    pub digest_changed: bool,
+}
+
+/// Planned rollback step for one systemd user unit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RollbackUnitAction {
+    pub unit_name: String,
+    pub path: String,
+    pub action: PlanAction,
+    pub restore_record: Option<ManagedUnitRecord>,
+    pub restore_backup: Option<BackupEntry>,
+}
+
+/// Complete deterministic rollback plan from active generation to a target generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HomeRollbackPlan {
+    pub from_generation: u64,
+    pub target_generation: u64,
+    pub is_noop: bool,
+    pub files: Vec<RollbackFileAction>,
+    pub user_units: Vec<RollbackUnitAction>,
+    pub reload_hooks_to_run: Vec<ScheduledReloadHook>,
+}
+
+/// Exact drift classification for `mantle home diff` and `mantle home status`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriftKind {
+    InSync,
+    Missing,
+    ContentChanged,
+    PermissionsChanged,
+    SymlinkTargetChanged,
+    TypeMismatch,
+    ExtraManaged,
+    SeededPresent,
+    UnmanagedConflict,
+}
+
+/// One entry in a diff or live-drift report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub path: String,
+    pub target_kind: ApplyTargetKind,
+    pub mode: Option<FileOwnershipMode>,
+    pub drift: DriftKind,
+    pub desired_blake3: Option<String>,
+    pub actual_blake3: Option<String>,
+    pub detail: String,
+}
+
+/// Pure diff report comparing a manifest against live disk and active generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HomeDiffReport {
+    pub manifest_blake3: String,
+    pub active_generation: Option<u64>,
+    pub entries: Vec<DiffEntry>,
+    pub drifted_count: u32,
+    pub conflict_count: u32,
+    pub in_sync: bool,
+}
+
+/// Tier and resource counts for `mantle home status`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TierCounts {
+    pub immutable: u32,
+    pub reactive: u32,
+    pub seeded: u32,
+    pub user_units: u32,
+    pub packages: u32,
+    pub credentials: u32,
+    pub reload_hooks: u32,
+}
+
+/// Live status report for the currently active generation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HomeStatusReport {
+    pub active_generation: Option<u64>,
+    pub generation_count: u32,
+    pub user: Option<String>,
+    pub manifest_blake3: Option<String>,
+    pub tiers: TierCounts,
+    pub drifted: Vec<DiffEntry>,
+    pub clean: bool,
+}
+
+struct DesiredFile {
+    materialization: MaterializationKind,
+    blake3: String,
+    permissions: Option<u32>,
+    symlink_target: Option<String>,
+}
+
+struct PlanContext<'a> {
+    manifest: &'a HomeManifest,
+    active_gen: Option<&'a HomeGeneration>,
+    fs_snapshot: &'a FsSnapshot,
+    conflict_policy: ConflictPolicy,
+}
+
+struct PlanAccum {
+    files: Vec<PlannedFileAction>,
+    user_units: Vec<PlannedUnitAction>,
+    conflicts: Vec<HomeConflict>,
+}
+
+struct FileTargetCtx<'a> {
+    path: &'a str,
+    spec: &'a HomeFileSpec,
+    desired: &'a DesiredFile,
+    prev: Option<&'a ManagedFileRecord>,
+    policy: ConflictPolicy,
+}
+
+struct UnitTargetCtx<'a> {
+    unit_name: &'a str,
+    path: &'a str,
+    desired_blake3: &'a str,
+    prev: Option<&'a ManagedUnitRecord>,
+    policy: ConflictPolicy,
+}
+
+/// Compute a pure deterministic reconciliation plan for `manifest` against `ledger_opt` and
+/// `fs_snapshot` with fail-closed conflict detection and early-cutoff reactive hook selection.
+pub fn plan_home_apply(
+    manifest: &HomeManifest,
+    ledger_opt: Option<&HomeLedger>,
+    fs_snapshot: &FsSnapshot,
+    conflict_policy: ConflictPolicy,
+) -> Result<HomeApplyPlan, HomeError> {
+    manifest.validate()?;
+    if let Some(ledger) = ledger_opt {
+        ledger.validate()?;
+    }
+    let active_gen = ledger_opt.and_then(HomeLedger::active);
+    let from_generation = active_gen.map(|record| record.generation);
+    let next_generation = match ledger_opt {
+        Some(ledger) => ledger.next_generation,
+        None => 1,
+    };
+
+    let ctx = PlanContext {
+        manifest,
+        active_gen,
+        fs_snapshot,
+        conflict_policy,
+    };
+    let active_files_len = active_gen.map_or(0, |record| record.files.len());
+    let active_units_len = active_gen.map_or(0, |record| record.user_units.len());
+    let file_cap = manifest.files.len().saturating_add(active_files_len);
+    let unit_cap = manifest.user_units.len().saturating_add(active_units_len);
+    let mut accum = PlanAccum {
+        files: Vec::with_capacity(file_cap),
+        user_units: Vec::with_capacity(unit_cap),
+        conflicts: Vec::with_capacity(file_cap.saturating_add(unit_cap)),
+    };
+
+    plan_manifest_files(&ctx, &mut accum)?;
+    plan_removed_files(&ctx, &mut accum);
+    plan_manifest_units(&ctx, &mut accum);
+    plan_removed_units(&ctx, &mut accum);
+
+    let reload_hooks_to_run = select_early_cutoff_hooks(manifest, &accum.files);
+    let manifest_blake3 = manifest.canonical_blake3();
+    let has_changes = compute_has_changes(active_gen, &manifest_blake3, &accum.files, &accum.user_units);
+
+    Ok(HomeApplyPlan {
+        manifest_blake3,
+        user: manifest.user.clone(),
+        from_generation,
+        next_generation,
+        conflict_policy,
+        files: accum.files,
+        user_units: accum.user_units,
+        conflicts: accum.conflicts,
+        reload_hooks_to_run,
+        has_changes,
+    })
+}
+
+/// Compute a pure deterministic rollback plan to `target_gen` (or active predecessor `gen - 1`).
+pub fn plan_home_rollback(ledger: &HomeLedger, target_gen: Option<u64>) -> Result<HomeRollbackPlan, HomeError> {
+    ledger.validate()?;
+    let active_id = ledger.active_generation.ok_or(HomeError::NoActiveGeneration)?;
+    let active = ledger.generations.get(&active_id).ok_or_else(|| HomeError::InvalidLedger {
+        reason: format!("active generation {active_id} missing"),
+    })?;
+    let target_id = resolve_rollback_target(ledger, active, target_gen)?;
+    let target = ledger.generations.get(&target_id).ok_or(HomeError::GenerationNotFound { requested: target_id })?;
+
+    if target_id == active_id {
+        return Ok(HomeRollbackPlan {
+            from_generation: active_id,
+            target_generation: target_id,
+            is_noop: true,
+            files: Vec::new(),
+            user_units: Vec::new(),
+            reload_hooks_to_run: Vec::new(),
+        });
+    }
+
+    let files = plan_rollback_files(active, target);
+    let user_units = plan_rollback_units(active, target);
+    let reload_hooks_to_run = select_rollback_hooks(target, &files);
+
+    Ok(HomeRollbackPlan {
+        from_generation: active_id,
+        target_generation: target_id,
+        is_noop: false,
+        files,
+        user_units,
+        reload_hooks_to_run,
+    })
+}
+
+/// Compute exact drift across `immutable`, `reactive`, `seeded` files and `user_units`.
+pub fn plan_home_diff(
+    manifest: &HomeManifest,
+    ledger_opt: Option<&HomeLedger>,
+    fs_snapshot: &FsSnapshot,
+) -> Result<HomeDiffReport, HomeError> {
+    let apply_plan = plan_home_apply(manifest, ledger_opt, fs_snapshot, ConflictPolicy::FailClosed)?;
+    let total_cap = apply_plan.files.len().saturating_add(apply_plan.user_units.len());
+    let mut entries = Vec::with_capacity(total_cap);
+    let mut drifted_count: u32 = 0;
+    let mut conflict_count: u32 = 0;
+
+    for file in &apply_plan.files {
+        let entry = diff_from_file_plan(file, fs_snapshot.entry_or_absent(&file.path));
+        tally_diff_entry(&entry, &mut drifted_count, &mut conflict_count);
+        entries.push(entry);
+    }
+    for unit in &apply_plan.user_units {
+        let entry = diff_from_unit_plan(unit, fs_snapshot.entry_or_absent(&unit.path));
+        tally_diff_entry(&entry, &mut drifted_count, &mut conflict_count);
+        entries.push(entry);
+    }
+
+    Ok(HomeDiffReport {
+        manifest_blake3: apply_plan.manifest_blake3,
+        active_generation: apply_plan.from_generation,
+        entries,
+        drifted_count,
+        conflict_count,
+        in_sync: drifted_count == 0,
+    })
+}
+
+/// Report active generation summary, tier counts, and live drift against `fs_snapshot`.
+pub fn plan_home_status(
+    ledger_opt: Option<&HomeLedger>,
+    fs_snapshot: &FsSnapshot,
+) -> Result<HomeStatusReport, HomeError> {
+    if let Some(ledger) = ledger_opt {
+        ledger.validate()?;
+    }
+    let generation_count = match ledger_opt {
+        Some(ledger) => to_u32_len(ledger.generations.len(), "generations")?,
+        None => 0,
+    };
+    let Some(active) = ledger_opt.and_then(HomeLedger::active) else {
+        return Ok(HomeStatusReport {
+            active_generation: None,
+            generation_count,
+            user: None,
+            manifest_blake3: None,
+            tiers: empty_tier_counts(),
+            drifted: Vec::new(),
+            clean: true,
+        });
+    };
+
+    let tiers = count_generation_tiers(active)?;
+    let drifted = collect_live_drift(active, fs_snapshot);
+    let is_clean = drifted.is_empty();
+
+    Ok(HomeStatusReport {
+        active_generation: Some(active.generation),
+        generation_count,
+        user: Some(active.user.clone()),
+        manifest_blake3: Some(active.manifest_blake3.clone()),
+        tiers,
+        drifted,
+        clean: is_clean,
+    })
+}
+
+fn tally_diff_entry(entry: &DiffEntry, drifted_count: &mut u32, conflict_count: &mut u32) {
+    if matches!(entry.drift, DriftKind::UnmanagedConflict) {
+        *conflict_count = conflict_count.saturating_add(1);
+        *drifted_count = drifted_count.saturating_add(1);
+    } else if !matches!(entry.drift, DriftKind::InSync | DriftKind::SeededPresent) {
+        *drifted_count = drifted_count.saturating_add(1);
+    }
+}
+
+fn plan_manifest_files(ctx: &PlanContext<'_>, accum: &mut PlanAccum) -> Result<(), HomeError> {
+    for (path, spec) in &ctx.manifest.files {
+        let desired = resolve_desired_file(path, spec, ctx.fs_snapshot)?;
+        let current = ctx.fs_snapshot.entry_or_absent(path);
+        let target = FileTargetCtx {
+            path,
+            spec,
+            desired: &desired,
+            prev: ctx.active_gen.and_then(|record| record.files.get(path)),
+            policy: ctx.conflict_policy,
+        };
+        let planned = classify_manifest_file(&target, current);
+        if let Some(reason) = &planned.conflict {
+            accum.conflicts.push(HomeConflict {
+                path: path.clone(),
+                target_kind: ApplyTargetKind::File,
+                reason: reason.clone(),
+            });
+        }
+        accum.files.push(planned);
+    }
+    Ok(())
+}
+
+fn resolve_desired_file(path: &str, spec: &HomeFileSpec, fs_snapshot: &FsSnapshot) -> Result<DesiredFile, HomeError> {
+    if let Some(content) = &spec.content {
+        return Ok(DesiredFile {
+            materialization: MaterializationKind::RegularFile,
+            blake3: content_blake3(content.as_bytes()),
+            permissions: Some(spec.effective_permissions()),
+            symlink_target: None,
+        });
+    }
+    let Some(src) = &spec.source_path else {
+        return Err(HomeError::MissingFileSource { path: path.to_string() });
+    };
+    let Some(info) = fs_snapshot.source_digests.get(src) else {
+        return Err(HomeError::MissingSourceContent {
+            path: path.to_string(),
+            source_path: src.clone(),
+        });
+    };
+    if let Some(expected) = &spec.blake3
+        && expected != &info.blake3
+    {
+        return Err(HomeError::ContentDigestMismatch {
+            path: path.to_string(),
+            expected: expected.clone(),
+            actual: info.blake3.clone(),
+        });
+    }
+    if spec.mode == FileOwnershipMode::Immutable && spec.permissions.is_none() {
+        return Ok(DesiredFile {
+            materialization: MaterializationKind::Symlink,
+            blake3: info.blake3.clone(),
+            permissions: None,
+            symlink_target: Some(src.clone()),
+        });
+    }
+    Ok(DesiredFile {
+        materialization: MaterializationKind::RegularFile,
+        blake3: info.blake3.clone(),
+        permissions: Some(spec.effective_permissions()),
+        symlink_target: None,
+    })
+}
+
+fn classify_manifest_file(target: &FileTargetCtx<'_>, current: &FsEntryState) -> PlannedFileAction {
+    if let Some(blocker) = structural_conflict(current) {
+        return build_file_conflict(target, None, blocker);
+    }
+    if target.spec.mode == FileOwnershipMode::Seeded {
+        return classify_seeded_file(target, current);
+    }
+    match current {
+        FsEntryState::Absent => PlannedFileAction {
+            path: target.path.to_string(),
+            mode: target.spec.mode,
+            action: PlanAction::Create,
+            materialization: target.desired.materialization,
+            desired_blake3: Some(target.desired.blake3.clone()),
+            previous_blake3: None,
+            desired_permissions: target.desired.permissions,
+            desired_symlink_target: target.desired.symlink_target.clone(),
+            source_path: target.spec.source_path.clone(),
+            reload_hook: target.spec.reload_hook.clone(),
+            digest_changed: true,
+            adopted: false,
+            conflict: None,
+        },
+        FsEntryState::RegularFile { blake3, mode } => classify_existing_regular(target, blake3, *mode),
+        FsEntryState::Symlink {
+            target: disk_target,
+            target_blake3,
+        } => classify_existing_symlink(target, disk_target, target_blake3.as_deref()),
+        FsEntryState::Directory | FsEntryState::SpecialFile | FsEntryState::ParentNotDirectory { .. } => {
+            build_file_conflict(target, None, ConflictReason::NonRegularOrSpecialFile)
+        }
+    }
+}
+
+fn classify_seeded_file(target: &FileTargetCtx<'_>, current: &FsEntryState) -> PlannedFileAction {
+    let (action, previous_blake3, is_digest_changed) = match current {
+        FsEntryState::Absent => (PlanAction::Create, None, true),
+        FsEntryState::RegularFile { blake3, .. } => (PlanAction::SeedSkip, Some(blake3.clone()), false),
+        FsEntryState::Symlink { target_blake3, .. } => (PlanAction::SeedSkip, target_blake3.clone(), false),
+        FsEntryState::Directory | FsEntryState::SpecialFile | FsEntryState::ParentNotDirectory { .. } => {
+            return build_file_conflict(target, None, ConflictReason::NonRegularOrSpecialFile);
+        }
+    };
+    PlannedFileAction {
+        path: target.path.to_string(),
+        mode: FileOwnershipMode::Seeded,
+        action,
+        materialization: target.desired.materialization,
+        desired_blake3: Some(target.desired.blake3.clone()),
+        previous_blake3,
+        desired_permissions: target.desired.permissions,
+        desired_symlink_target: target.desired.symlink_target.clone(),
+        source_path: target.spec.source_path.clone(),
+        reload_hook: target.spec.reload_hook.clone(),
+        digest_changed: is_digest_changed,
+        adopted: false,
+        conflict: None,
+    }
+}
+
+fn classify_existing_regular(target: &FileTargetCtx<'_>, disk_blake3: &str, disk_mode: u32) -> PlannedFileAction {
+    let is_cleanly_managed = target.prev.is_some_and(|rec| {
+        rec.mode != FileOwnershipMode::Seeded
+            && rec.materialization == MaterializationKind::RegularFile
+            && rec.blake3 == disk_blake3
+    });
+    if !is_cleanly_managed && target.policy == ConflictPolicy::FailClosed {
+        let reason = match target.prev.filter(|rec| rec.mode != FileOwnershipMode::Seeded) {
+            Some(rec) => ConflictReason::LocallyModifiedManagedFile {
+                expected_blake3: rec.blake3.clone(),
+                actual_blake3: disk_blake3.to_string(),
+            },
+            None => ConflictReason::UnmanagedRegularFile,
+        };
+        return build_file_conflict(target, Some(disk_blake3.to_string()), reason);
+    }
+    let is_exact_match = target.desired.materialization == MaterializationKind::RegularFile
+        && disk_blake3 == target.desired.blake3
+        && target.desired.permissions == Some(disk_mode);
+    let action = if is_exact_match {
+        PlanAction::Keep
+    } else {
+        PlanAction::Update
+    };
+    let is_digest_changed = disk_blake3 != target.desired.blake3;
+    PlannedFileAction {
+        path: target.path.to_string(),
+        mode: target.spec.mode,
+        action,
+        materialization: target.desired.materialization,
+        desired_blake3: Some(target.desired.blake3.clone()),
+        previous_blake3: Some(disk_blake3.to_string()),
+        desired_permissions: target.desired.permissions,
+        desired_symlink_target: target.desired.symlink_target.clone(),
+        source_path: target.spec.source_path.clone(),
+        reload_hook: target.spec.reload_hook.clone(),
+        digest_changed: is_digest_changed,
+        adopted: !is_cleanly_managed,
+        conflict: None,
+    }
+}
+
+fn classify_existing_symlink(
+    target: &FileTargetCtx<'_>,
+    disk_target: &str,
+    disk_target_blake3: Option<&str>,
+) -> PlannedFileAction {
+    let is_cleanly_managed = target.prev.is_some_and(|rec| {
+        rec.mode != FileOwnershipMode::Seeded
+            && rec.materialization == MaterializationKind::Symlink
+            && rec.symlink_target.as_deref() == Some(disk_target)
+    });
+    if !is_cleanly_managed && target.policy == ConflictPolicy::FailClosed {
+        let reason = match target.prev.filter(|rec| rec.mode != FileOwnershipMode::Seeded) {
+            Some(rec) => ConflictReason::LocallyModifiedManagedSymlink {
+                expected_target: rec.symlink_target.clone().unwrap_or_default(),
+                actual_target: disk_target.to_string(),
+            },
+            None => ConflictReason::UnmanagedSymlink {
+                target: disk_target.to_string(),
+            },
+        };
+        return build_file_conflict(target, disk_target_blake3.map(str::to_string), reason);
+    }
+    let is_exact_match = target.desired.materialization == MaterializationKind::Symlink
+        && target.desired.symlink_target.as_deref() == Some(disk_target)
+        && disk_target_blake3 == Some(target.desired.blake3.as_str());
+    let action = if is_exact_match {
+        PlanAction::Keep
+    } else {
+        PlanAction::Update
+    };
+    let is_digest_changed = disk_target_blake3 != Some(target.desired.blake3.as_str());
+    PlannedFileAction {
+        path: target.path.to_string(),
+        mode: target.spec.mode,
+        action,
+        materialization: target.desired.materialization,
+        desired_blake3: Some(target.desired.blake3.clone()),
+        previous_blake3: disk_target_blake3.map(str::to_string),
+        desired_permissions: target.desired.permissions,
+        desired_symlink_target: target.desired.symlink_target.clone(),
+        source_path: target.spec.source_path.clone(),
+        reload_hook: target.spec.reload_hook.clone(),
+        digest_changed: is_digest_changed,
+        adopted: !is_cleanly_managed,
+        conflict: None,
+    }
+}
+
+fn plan_removed_files(ctx: &PlanContext<'_>, accum: &mut PlanAccum) {
+    let Some(active) = ctx.active_gen else {
+        return;
+    };
+    for (path, prev) in &active.files {
+        if ctx.manifest.files.contains_key(path) || prev.mode == FileOwnershipMode::Seeded {
+            continue;
+        }
+        let current = ctx.fs_snapshot.entry_or_absent(path);
+        if matches!(current, FsEntryState::Absent) {
+            continue;
+        }
+        let planned = classify_removal_file(path, prev, current, ctx.conflict_policy);
+        if let Some(reason) = &planned.conflict {
+            accum.conflicts.push(HomeConflict {
+                path: path.clone(),
+                target_kind: ApplyTargetKind::File,
+                reason: reason.clone(),
+            });
+        }
+        accum.files.push(planned);
+    }
+}
+
+fn classify_removal_file(
+    path: &str,
+    prev: &ManagedFileRecord,
+    current: &FsEntryState,
+    conflict_policy: ConflictPolicy,
+) -> PlannedFileAction {
+    if let Some(blocker) = structural_conflict(current) {
+        return build_removed_file_conflict(path, prev, blocker);
+    }
+    let mismatch = managed_record_mismatch(prev, current);
+    let was_modified = mismatch.is_some();
+    if let Some(reason) = mismatch
+        && conflict_policy == ConflictPolicy::FailClosed
+    {
+        return build_removed_file_conflict(path, prev, reason);
+    }
+    PlannedFileAction {
+        path: path.to_string(),
+        mode: prev.mode,
+        action: PlanAction::Remove,
+        materialization: prev.materialization,
+        desired_blake3: None,
+        previous_blake3: Some(prev.blake3.clone()),
+        desired_permissions: None,
+        desired_symlink_target: None,
+        source_path: None,
+        reload_hook: None,
+        digest_changed: true,
+        adopted: was_modified,
+        conflict: None,
+    }
+}
+
+fn build_removed_file_conflict(path: &str, prev: &ManagedFileRecord, reason: ConflictReason) -> PlannedFileAction {
+    PlannedFileAction {
+        path: path.to_string(),
+        mode: prev.mode,
+        action: PlanAction::Conflict,
+        materialization: prev.materialization,
+        desired_blake3: None,
+        previous_blake3: Some(prev.blake3.clone()),
+        desired_permissions: None,
+        desired_symlink_target: None,
+        source_path: None,
+        reload_hook: None,
+        digest_changed: false,
+        adopted: false,
+        conflict: Some(reason),
+    }
+}
+
+fn plan_manifest_units(ctx: &PlanContext<'_>, accum: &mut PlanAccum) {
+    for (unit_name, unit_text) in &ctx.manifest.user_units {
+        let path = unit_relative_path(unit_name);
+        let desired_blake3 = content_blake3(unit_text.as_bytes());
+        let current = ctx.fs_snapshot.entry_or_absent(&path);
+        let unit_ctx = UnitTargetCtx {
+            unit_name,
+            path: &path,
+            desired_blake3: &desired_blake3,
+            prev: ctx.active_gen.and_then(|record| record.user_units.get(unit_name)),
+            policy: ctx.conflict_policy,
+        };
+        let planned = classify_unit(&unit_ctx, current);
+        if let Some(reason) = &planned.conflict {
+            accum.conflicts.push(HomeConflict {
+                path,
+                target_kind: ApplyTargetKind::UserUnit,
+                reason: reason.clone(),
+            });
+        }
+        accum.user_units.push(planned);
+    }
+}
+
+fn classify_unit(ctx: &UnitTargetCtx<'_>, current: &FsEntryState) -> PlannedUnitAction {
+    if let Some(blocker) = structural_conflict(current) {
+        return build_unit_conflict(ctx, None, blocker);
+    }
+    match current {
+        FsEntryState::Absent => PlannedUnitAction {
+            unit_name: ctx.unit_name.to_string(),
+            path: ctx.path.to_string(),
+            action: PlanAction::Create,
+            desired_blake3: Some(ctx.desired_blake3.to_string()),
+            previous_blake3: None,
+            desired_permissions: DEFAULT_UNIT_MODE,
+            digest_changed: true,
+            adopted: false,
+            conflict: None,
+        },
+        FsEntryState::RegularFile { blake3, mode } => classify_existing_regular_unit(ctx, blake3, *mode),
+        FsEntryState::Symlink { target, target_blake3 } => {
+            classify_existing_symlink_unit(ctx, target, target_blake3.as_deref())
+        }
+        FsEntryState::Directory | FsEntryState::SpecialFile | FsEntryState::ParentNotDirectory { .. } => {
+            build_unit_conflict(ctx, None, ConflictReason::NonRegularOrSpecialFile)
+        }
+    }
+}
+
+fn classify_existing_regular_unit(ctx: &UnitTargetCtx<'_>, disk_blake3: &str, disk_mode: u32) -> PlannedUnitAction {
+    let is_cleanly_managed = ctx.prev.is_some_and(|rec| rec.blake3 == disk_blake3);
+    if !is_cleanly_managed && ctx.policy == ConflictPolicy::FailClosed {
+        let reason = match ctx.prev {
+            Some(rec) => ConflictReason::LocallyModifiedManagedFile {
+                expected_blake3: rec.blake3.clone(),
+                actual_blake3: disk_blake3.to_string(),
+            },
+            None => ConflictReason::UnmanagedRegularFile,
+        };
+        return build_unit_conflict(ctx, Some(disk_blake3.to_string()), reason);
+    }
+    let is_exact_match = disk_blake3 == ctx.desired_blake3 && disk_mode == DEFAULT_UNIT_MODE;
+    PlannedUnitAction {
+        unit_name: ctx.unit_name.to_string(),
+        path: ctx.path.to_string(),
+        action: if is_exact_match {
+            PlanAction::Keep
+        } else {
+            PlanAction::Update
+        },
+        desired_blake3: Some(ctx.desired_blake3.to_string()),
+        previous_blake3: Some(disk_blake3.to_string()),
+        desired_permissions: DEFAULT_UNIT_MODE,
+        digest_changed: disk_blake3 != ctx.desired_blake3,
+        adopted: !is_cleanly_managed,
+        conflict: None,
+    }
+}
+
+fn classify_existing_symlink_unit(
+    ctx: &UnitTargetCtx<'_>,
+    disk_target: &str,
+    disk_target_blake3: Option<&str>,
+) -> PlannedUnitAction {
+    if ctx.policy == ConflictPolicy::FailClosed {
+        return build_unit_conflict(ctx, disk_target_blake3.map(str::to_string), ConflictReason::UnmanagedSymlink {
+            target: disk_target.to_string(),
+        });
+    }
+    PlannedUnitAction {
+        unit_name: ctx.unit_name.to_string(),
+        path: ctx.path.to_string(),
+        action: PlanAction::Update,
+        desired_blake3: Some(ctx.desired_blake3.to_string()),
+        previous_blake3: disk_target_blake3.map(str::to_string),
+        desired_permissions: DEFAULT_UNIT_MODE,
+        digest_changed: disk_target_blake3 != Some(ctx.desired_blake3),
+        adopted: true,
+        conflict: None,
+    }
+}
+
+fn plan_removed_units(ctx: &PlanContext<'_>, accum: &mut PlanAccum) {
+    let Some(active) = ctx.active_gen else {
+        return;
+    };
+    for (unit_name, prev) in &active.user_units {
+        if ctx.manifest.user_units.contains_key(unit_name) {
+            continue;
+        }
+        let current = ctx.fs_snapshot.entry_or_absent(&prev.path);
+        if matches!(current, FsEntryState::Absent) {
+            continue;
+        }
+        let planned = classify_removed_unit(unit_name, prev, current, ctx.conflict_policy);
+        if let Some(reason) = &planned.conflict {
+            accum.conflicts.push(HomeConflict {
+                path: prev.path.clone(),
+                target_kind: ApplyTargetKind::UserUnit,
+                reason: reason.clone(),
+            });
+        }
+        accum.user_units.push(planned);
+    }
+}
+
+fn classify_removed_unit(
+    unit_name: &str,
+    prev: &ManagedUnitRecord,
+    current: &FsEntryState,
+    policy: ConflictPolicy,
+) -> PlannedUnitAction {
+    if let Some(blocker) = structural_conflict(current) {
+        return build_removed_unit_conflict(unit_name, prev, blocker);
+    }
+    let modified_reason = match current {
+        FsEntryState::RegularFile { blake3, .. } if blake3 == &prev.blake3 => None,
+        FsEntryState::RegularFile { blake3, .. } => Some(ConflictReason::LocallyModifiedManagedFile {
+            expected_blake3: prev.blake3.clone(),
+            actual_blake3: blake3.clone(),
+        }),
+        FsEntryState::Symlink { target, .. } => Some(ConflictReason::UnmanagedSymlink { target: target.clone() }),
+        _ => Some(ConflictReason::NonRegularOrSpecialFile),
+    };
+    let was_modified = modified_reason.is_some();
+    if let Some(reason) = modified_reason
+        && policy == ConflictPolicy::FailClosed
+    {
+        return build_removed_unit_conflict(unit_name, prev, reason);
+    }
+    PlannedUnitAction {
+        unit_name: unit_name.to_string(),
+        path: prev.path.clone(),
+        action: PlanAction::Remove,
+        desired_blake3: None,
+        previous_blake3: Some(prev.blake3.clone()),
+        desired_permissions: DEFAULT_UNIT_MODE,
+        digest_changed: true,
+        adopted: was_modified,
+        conflict: None,
+    }
+}
+
+fn build_removed_unit_conflict(unit_name: &str, prev: &ManagedUnitRecord, reason: ConflictReason) -> PlannedUnitAction {
+    PlannedUnitAction {
+        unit_name: unit_name.to_string(),
+        path: prev.path.clone(),
+        action: PlanAction::Conflict,
+        desired_blake3: None,
+        previous_blake3: Some(prev.blake3.clone()),
+        desired_permissions: DEFAULT_UNIT_MODE,
+        digest_changed: false,
+        adopted: false,
+        conflict: Some(reason),
+    }
+}
+
+fn select_early_cutoff_hooks(manifest: &HomeManifest, files: &[PlannedFileAction]) -> Vec<ScheduledReloadHook> {
+    let mut triggers = BTreeMap::<String, Vec<String>>::new();
+    for file in files {
+        if file.mode != FileOwnershipMode::Reactive {
+            continue;
+        }
+        if !file.digest_changed || !matches!(file.action, PlanAction::Create | PlanAction::Update) {
+            continue;
+        }
+        if let Some(hook_name) = &file.reload_hook {
+            let paths = triggers.entry(hook_name.clone()).or_insert_with(|| Vec::with_capacity(files.len()));
+            paths.push(file.path.clone());
+        }
+    }
+    let mut scheduled = Vec::with_capacity(triggers.len());
+    for (hook_name, trigger_paths) in triggers {
+        if let Some(argv) = manifest.reload_hooks.get(&hook_name) {
+            scheduled.push(ScheduledReloadHook {
+                name: hook_name,
+                argv: argv.clone(),
+                trigger_paths,
+            });
+        }
+    }
+    scheduled
+}
+
+fn resolve_rollback_target(
+    ledger: &HomeLedger,
+    active: &HomeGeneration,
+    requested: Option<u64>,
+) -> Result<u64, HomeError> {
+    if let Some(gen_id) = requested {
+        if ledger.generations.contains_key(&gen_id) {
+            return Ok(gen_id);
+        }
+        return Err(HomeError::GenerationNotFound { requested: gen_id });
+    }
+    if let Some(parent_id) = active.parent_generation
+        && parent_id < active.generation
+        && ledger.generations.contains_key(&parent_id)
+    {
+        return Ok(parent_id);
+    }
+    let predecessor = ledger.generations.keys().rev().find(|&&gen_id| gen_id < active.generation).copied();
+    predecessor.ok_or(HomeError::NoPreviousGeneration {
+        active: active.generation,
+    })
+}
+
+fn plan_rollback_files(active: &HomeGeneration, target: &HomeGeneration) -> Vec<RollbackFileAction> {
+    let cap = target.files.len().saturating_add(active.files.len());
+    let mut actions = Vec::with_capacity(cap);
+    for (path, target_rec) in &target.files {
+        if target_rec.mode == FileOwnershipMode::Seeded {
+            actions.push(RollbackFileAction {
+                path: path.clone(),
+                mode: FileOwnershipMode::Seeded,
+                action: PlanAction::SeedSkip,
+                restore_record: None,
+                restore_backup: None,
+                digest_changed: false,
+            });
+            continue;
+        }
+        let prev = active.files.get(path);
+        let is_unchanged = prev.is_some_and(|cur| {
+            cur.materialization == target_rec.materialization
+                && cur.blake3 == target_rec.blake3
+                && cur.permissions == target_rec.permissions
+                && cur.symlink_target == target_rec.symlink_target
+        });
+        let is_digest_changed = prev.is_none_or(|cur| cur.blake3 != target_rec.blake3);
+        let action = if is_unchanged {
+            PlanAction::Keep
+        } else if prev.is_none() {
+            PlanAction::Create
+        } else {
+            PlanAction::Update
+        };
+        actions.push(RollbackFileAction {
+            path: path.clone(),
+            mode: target_rec.mode,
+            action,
+            restore_record: Some(target_rec.clone()),
+            restore_backup: None,
+            digest_changed: is_digest_changed,
+        });
+    }
+    for (path, active_rec) in &active.files {
+        if target.files.contains_key(path) || active_rec.mode == FileOwnershipMode::Seeded {
+            continue;
+        }
+        let backup = active.backup_blobs.get(path).cloned();
+        let action = match &backup {
+            Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }) => PlanAction::Update,
+            _ => PlanAction::Remove,
+        };
+        actions.push(RollbackFileAction {
+            path: path.clone(),
+            mode: active_rec.mode,
+            action,
+            restore_record: None,
+            restore_backup: backup,
+            digest_changed: true,
+        });
+    }
+    actions
+}
+
+fn plan_rollback_units(active: &HomeGeneration, target: &HomeGeneration) -> Vec<RollbackUnitAction> {
+    let cap = target.user_units.len().saturating_add(active.user_units.len());
+    let mut actions = Vec::with_capacity(cap);
+    for (unit_name, target_rec) in &target.user_units {
+        let prev = active.user_units.get(unit_name);
+        let is_unchanged =
+            prev.is_some_and(|cur| cur.blake3 == target_rec.blake3 && cur.permissions == target_rec.permissions);
+        let action = if is_unchanged {
+            PlanAction::Keep
+        } else if prev.is_none() {
+            PlanAction::Create
+        } else {
+            PlanAction::Update
+        };
+        actions.push(RollbackUnitAction {
+            unit_name: unit_name.clone(),
+            path: target_rec.path.clone(),
+            action,
+            restore_record: Some(target_rec.clone()),
+            restore_backup: None,
+        });
+    }
+    for (unit_name, active_rec) in &active.user_units {
+        if target.user_units.contains_key(unit_name) {
+            continue;
+        }
+        let backup = active.backup_blobs.get(&active_rec.path).cloned();
+        let action = match &backup {
+            Some(BackupEntry::RegularFile { .. } | BackupEntry::Symlink { .. }) => PlanAction::Update,
+            _ => PlanAction::Remove,
+        };
+        actions.push(RollbackUnitAction {
+            unit_name: unit_name.clone(),
+            path: active_rec.path.clone(),
+            action,
+            restore_record: None,
+            restore_backup: backup,
+        });
+    }
+    actions
+}
+
+fn select_rollback_hooks(target: &HomeGeneration, files: &[RollbackFileAction]) -> Vec<ScheduledReloadHook> {
+    let mut triggers = BTreeMap::<String, Vec<String>>::new();
+    for step in files {
+        if step.mode != FileOwnershipMode::Reactive || !step.digest_changed {
+            continue;
+        }
+        if let Some(rec) = &step.restore_record
+            && let Some(hook_name) = &rec.reload_hook
+        {
+            let paths = triggers.entry(hook_name.clone()).or_insert_with(|| Vec::with_capacity(files.len()));
+            paths.push(step.path.clone());
+        }
+    }
+    let mut scheduled = Vec::with_capacity(triggers.len());
+    for (hook_name, trigger_paths) in triggers {
+        if let Some(argv) = target.reload_hooks.get(&hook_name) {
+            scheduled.push(ScheduledReloadHook {
+                name: hook_name,
+                argv: argv.clone(),
+                trigger_paths,
+            });
+        }
+    }
+    scheduled
+}
+
+fn diff_from_file_plan(plan: &PlannedFileAction, current: &FsEntryState) -> DiffEntry {
+    let (drift, detail) = match plan.action {
+        PlanAction::Keep => (DriftKind::InSync, String::from("in sync")),
+        PlanAction::SeedSkip => (DriftKind::SeededPresent, String::from("seeded file present (user-owned)")),
+        PlanAction::Create => (DriftKind::Missing, String::from("target missing on disk")),
+        PlanAction::Remove => (DriftKind::ExtraManaged, String::from("managed file removed from manifest")),
+        PlanAction::Conflict => (DriftKind::UnmanagedConflict, format_conflict(plan.conflict.as_ref())),
+        PlanAction::Update => classify_update_drift(plan, current),
+    };
+    DiffEntry {
+        path: plan.path.clone(),
+        target_kind: ApplyTargetKind::File,
+        mode: Some(plan.mode),
+        drift,
+        desired_blake3: plan.desired_blake3.clone(),
+        actual_blake3: plan.previous_blake3.clone(),
+        detail,
+    }
+}
+
+fn classify_update_drift(plan: &PlannedFileAction, current: &FsEntryState) -> (DriftKind, String) {
+    match (plan.materialization, current) {
+        (MaterializationKind::RegularFile, FsEntryState::Symlink { .. })
+        | (MaterializationKind::Symlink, FsEntryState::RegularFile { .. }) => {
+            (DriftKind::TypeMismatch, String::from("filesystem entry type changed (file vs symlink)"))
+        }
+        (MaterializationKind::Symlink, FsEntryState::Symlink { target, .. })
+            if plan.desired_symlink_target.as_deref() != Some(target.as_str()) =>
+        {
+            (DriftKind::SymlinkTargetChanged, format!("symlink target changed from '{target}'"))
+        }
+        _ if plan.digest_changed => (DriftKind::ContentChanged, String::from("BLAKE3 content digest differs")),
+        _ => (DriftKind::PermissionsChanged, String::from("file permissions differ")),
+    }
+}
+
+fn diff_from_unit_plan(plan: &PlannedUnitAction, current: &FsEntryState) -> DiffEntry {
+    let (drift, detail) = match plan.action {
+        PlanAction::Keep | PlanAction::SeedSkip => (DriftKind::InSync, String::from("in sync")),
+        PlanAction::Create => (DriftKind::Missing, String::from("unit missing on disk")),
+        PlanAction::Remove => (DriftKind::ExtraManaged, String::from("managed unit removed from manifest")),
+        PlanAction::Conflict => (DriftKind::UnmanagedConflict, format_conflict(plan.conflict.as_ref())),
+        PlanAction::Update => match current {
+            FsEntryState::Symlink { .. } => (DriftKind::TypeMismatch, String::from("expected regular unit file")),
+            _ if plan.digest_changed => (DriftKind::ContentChanged, String::from("unit content differs")),
+            _ => (DriftKind::PermissionsChanged, String::from("unit permissions differ")),
+        },
+    };
+    DiffEntry {
+        path: plan.path.clone(),
+        target_kind: ApplyTargetKind::UserUnit,
+        mode: None,
+        drift,
+        desired_blake3: plan.desired_blake3.clone(),
+        actual_blake3: plan.previous_blake3.clone(),
+        detail,
+    }
+}
+
+fn collect_live_drift(active: &HomeGeneration, fs_snapshot: &FsSnapshot) -> Vec<DiffEntry> {
+    let cap = active.files.len().saturating_add(active.user_units.len());
+    let mut drifted = Vec::with_capacity(cap);
+    for rec in active.files.values() {
+        if rec.mode == FileOwnershipMode::Seeded {
+            continue;
+        }
+        let current = fs_snapshot.entry_or_absent(&rec.path);
+        if let Some(entry) = check_managed_file_drift(rec, current) {
+            drifted.push(entry);
+        }
+    }
+    for rec in active.user_units.values() {
+        let current = fs_snapshot.entry_or_absent(&rec.path);
+        if let Some(entry) = check_managed_unit_drift(rec, current) {
+            drifted.push(entry);
+        }
+    }
+    drifted
+}
+
+fn check_managed_file_drift(rec: &ManagedFileRecord, current: &FsEntryState) -> Option<DiffEntry> {
+    match (rec.materialization, current) {
+        (_, FsEntryState::Absent) => {
+            Some(file_drift_entry(rec, DriftKind::Missing, None, "managed file is missing on disk"))
+        }
+        (MaterializationKind::RegularFile, FsEntryState::RegularFile { blake3, mode }) => {
+            if *blake3 != rec.blake3 {
+                return Some(file_drift_entry(
+                    rec,
+                    DriftKind::ContentChanged,
+                    Some(blake3.clone()),
+                    "managed file content drifted on disk",
+                ));
+            }
+            if rec.permissions.is_some_and(|expected| expected != *mode) {
+                return Some(file_drift_entry(
+                    rec,
+                    DriftKind::PermissionsChanged,
+                    Some(blake3.clone()),
+                    "managed file permissions drifted on disk",
+                ));
+            }
+            None
+        }
+        (MaterializationKind::Symlink, FsEntryState::Symlink { target, target_blake3 }) => {
+            if rec.symlink_target.as_deref() != Some(target.as_str()) {
+                return Some(DiffEntry {
+                    path: rec.path.clone(),
+                    target_kind: ApplyTargetKind::File,
+                    mode: Some(rec.mode),
+                    drift: DriftKind::SymlinkTargetChanged,
+                    desired_blake3: Some(rec.blake3.clone()),
+                    actual_blake3: target_blake3.clone(),
+                    detail: format!("symlink target drifted to '{target}'"),
+                });
+            }
+            if target_blake3.as_deref() != Some(rec.blake3.as_str()) {
+                return Some(file_drift_entry(
+                    rec,
+                    DriftKind::ContentChanged,
+                    target_blake3.clone(),
+                    "symlink target content drifted or is broken",
+                ));
+            }
+            None
+        }
+        _ => Some(file_drift_entry(rec, DriftKind::TypeMismatch, None, "managed file entry type changed on disk")),
+    }
+}
+
+fn file_drift_entry(
+    rec: &ManagedFileRecord,
+    drift: DriftKind,
+    actual_blake3: Option<String>,
+    detail: &str,
+) -> DiffEntry {
+    DiffEntry {
+        path: rec.path.clone(),
+        target_kind: ApplyTargetKind::File,
+        mode: Some(rec.mode),
+        drift,
+        desired_blake3: Some(rec.blake3.clone()),
+        actual_blake3,
+        detail: detail.to_string(),
+    }
+}
+
+fn check_managed_unit_drift(rec: &ManagedUnitRecord, current: &FsEntryState) -> Option<DiffEntry> {
+    match current {
+        FsEntryState::Absent => {
+            Some(unit_drift_entry(rec, DriftKind::Missing, None, "managed user unit is missing on disk"))
+        }
+        FsEntryState::RegularFile { blake3, mode } => {
+            if *blake3 != rec.blake3 {
+                return Some(unit_drift_entry(
+                    rec,
+                    DriftKind::ContentChanged,
+                    Some(blake3.clone()),
+                    "managed user unit content drifted on disk",
+                ));
+            }
+            if *mode != rec.permissions {
+                return Some(unit_drift_entry(
+                    rec,
+                    DriftKind::PermissionsChanged,
+                    Some(blake3.clone()),
+                    "managed user unit permissions drifted on disk",
+                ));
+            }
+            None
+        }
+        _ => Some(unit_drift_entry(rec, DriftKind::TypeMismatch, None, "managed user unit entry type changed on disk")),
+    }
+}
+
+fn unit_drift_entry(
+    rec: &ManagedUnitRecord,
+    drift: DriftKind,
+    actual_blake3: Option<String>,
+    detail: &str,
+) -> DiffEntry {
+    DiffEntry {
+        path: rec.path.clone(),
+        target_kind: ApplyTargetKind::UserUnit,
+        mode: None,
+        drift,
+        desired_blake3: Some(rec.blake3.clone()),
+        actual_blake3,
+        detail: detail.to_string(),
+    }
+}
+
+fn count_generation_tiers(record: &HomeGeneration) -> Result<TierCounts, HomeError> {
+    let mut immutable: u32 = 0;
+    let mut reactive: u32 = 0;
+    let mut seeded: u32 = 0;
+    for rec in record.files.values() {
+        match rec.mode {
+            FileOwnershipMode::Immutable => immutable = immutable.saturating_add(1),
+            FileOwnershipMode::Reactive => reactive = reactive.saturating_add(1),
+            FileOwnershipMode::Seeded => seeded = seeded.saturating_add(1),
+        }
+    }
+    Ok(TierCounts {
+        immutable,
+        reactive,
+        seeded,
+        user_units: to_u32_len(record.user_units.len(), "user_units")?,
+        packages: to_u32_len(record.packages.len(), "packages")?,
+        credentials: to_u32_len(record.credentials.len(), "credentials")?,
+        reload_hooks: to_u32_len(record.reload_hooks.len(), "reload_hooks")?,
+    })
+}
+
+fn empty_tier_counts() -> TierCounts {
+    TierCounts {
+        immutable: 0,
+        reactive: 0,
+        seeded: 0,
+        user_units: 0,
+        packages: 0,
+        credentials: 0,
+        reload_hooks: 0,
+    }
+}
+
+fn structural_conflict(entry: &FsEntryState) -> Option<ConflictReason> {
+    match entry {
+        FsEntryState::Directory => Some(ConflictReason::TargetIsDirectory),
+        FsEntryState::SpecialFile => Some(ConflictReason::NonRegularOrSpecialFile),
+        FsEntryState::ParentNotDirectory { blocking_ancestor } => Some(ConflictReason::ParentPathIsNotDirectory {
+            blocking_ancestor: blocking_ancestor.clone(),
+        }),
+        FsEntryState::Absent | FsEntryState::RegularFile { .. } | FsEntryState::Symlink { .. } => None,
+    }
+}
+
+fn managed_record_mismatch(prev: &ManagedFileRecord, current: &FsEntryState) -> Option<ConflictReason> {
+    match (prev.materialization, current) {
+        (MaterializationKind::RegularFile, FsEntryState::RegularFile { blake3, .. }) => {
+            if *blake3 == prev.blake3 {
+                None
+            } else {
+                Some(ConflictReason::LocallyModifiedManagedFile {
+                    expected_blake3: prev.blake3.clone(),
+                    actual_blake3: blake3.clone(),
+                })
+            }
+        }
+        (MaterializationKind::Symlink, FsEntryState::Symlink { target, .. }) => {
+            if prev.symlink_target.as_deref() == Some(target.as_str()) {
+                None
+            } else {
+                Some(ConflictReason::LocallyModifiedManagedSymlink {
+                    expected_target: prev.symlink_target.clone().unwrap_or_default(),
+                    actual_target: target.clone(),
+                })
+            }
+        }
+        (_, FsEntryState::RegularFile { blake3, .. }) => Some(ConflictReason::LocallyModifiedManagedFile {
+            expected_blake3: prev.blake3.clone(),
+            actual_blake3: blake3.clone(),
+        }),
+        (_, FsEntryState::Symlink { target, .. }) => Some(ConflictReason::UnmanagedSymlink { target: target.clone() }),
+        _ => Some(ConflictReason::NonRegularOrSpecialFile),
+    }
+}
+
+fn compute_has_changes(
+    active_gen: Option<&HomeGeneration>,
+    manifest_blake3: &str,
+    files: &[PlannedFileAction],
+    user_units: &[PlannedUnitAction],
+) -> bool {
+    let has_file_mutation = files
+        .iter()
+        .any(|f| matches!(f.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+    let has_unit_mutation = user_units
+        .iter()
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+    let has_manifest_change = active_gen.is_none_or(|record| record.manifest_blake3 != manifest_blake3);
+    has_file_mutation || has_unit_mutation || has_manifest_change
+}
+
+fn build_file_conflict(
+    target: &FileTargetCtx<'_>,
+    previous_blake3: Option<String>,
+    reason: ConflictReason,
+) -> PlannedFileAction {
+    PlannedFileAction {
+        path: target.path.to_string(),
+        mode: target.spec.mode,
+        action: PlanAction::Conflict,
+        materialization: target.desired.materialization,
+        desired_blake3: Some(target.desired.blake3.clone()),
+        previous_blake3,
+        desired_permissions: target.desired.permissions,
+        desired_symlink_target: target.desired.symlink_target.clone(),
+        source_path: target.spec.source_path.clone(),
+        reload_hook: target.spec.reload_hook.clone(),
+        digest_changed: false,
+        adopted: false,
+        conflict: Some(reason),
+    }
+}
+
+fn build_unit_conflict(
+    ctx: &UnitTargetCtx<'_>,
+    previous_blake3: Option<String>,
+    reason: ConflictReason,
+) -> PlannedUnitAction {
+    PlannedUnitAction {
+        unit_name: ctx.unit_name.to_string(),
+        path: ctx.path.to_string(),
+        action: PlanAction::Conflict,
+        desired_blake3: Some(ctx.desired_blake3.to_string()),
+        previous_blake3,
+        desired_permissions: DEFAULT_UNIT_MODE,
+        digest_changed: false,
+        adopted: false,
+        conflict: Some(reason),
+    }
+}
+
+fn format_conflict(reason: Option<&ConflictReason>) -> String {
+    match reason {
+        Some(ConflictReason::UnmanagedRegularFile) => String::from("unmanaged regular file exists"),
+        Some(ConflictReason::UnmanagedSymlink { target }) => format!("unmanaged symlink exists -> {target}"),
+        Some(ConflictReason::LocallyModifiedManagedFile { .. }) => {
+            String::from("managed file was modified outside mantle home")
+        }
+        Some(ConflictReason::LocallyModifiedManagedSymlink { actual_target, .. }) => {
+            format!("managed symlink was retargeted to {actual_target}")
+        }
+        Some(ConflictReason::TargetIsDirectory) => String::from("target path is an existing directory"),
+        Some(ConflictReason::ParentPathIsNotDirectory { blocking_ancestor }) => {
+            format!("parent path '{blocking_ancestor}' is not a directory")
+        }
+        Some(ConflictReason::NonRegularOrSpecialFile) => String::from("target is a special filesystem object"),
+        None => String::from("conflict"),
+    }
+}
+
+fn to_u32_len(len: usize, field: &str) -> Result<u32, HomeError> {
+    u32::try_from(len).map_err(|_| HomeError::InvalidLedger {
+        reason: format!("{field} count exceeds u32"),
+    })
+}

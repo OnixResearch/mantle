@@ -14,7 +14,7 @@ use serde::Serialize;
 
 pub const PORTABLE_CLIENT_PLAN_SCHEMA: &str = "mantle-portable-client-plan-v1";
 pub const PLATFORM_PROFILE_SCHEMA: &str = "mantle-platform-support-profile-v1";
-pub const ROOT_COMMAND_COUNT: usize = 46;
+pub const ROOT_COMMAND_COUNT: usize = 47;
 pub const PAYLOAD_KIND_COUNT_MAX: usize = 8;
 pub const STORE_PREFIX_BYTES_MAX: usize = 256;
 pub const PLATFORM_LABEL_BYTES_MAX: usize = 64;
@@ -160,6 +160,7 @@ pub const COMMAND_PROFILES: [CommandProfile; ROOT_COMMAND_COUNT] = [
     profile("run", CommandRole::LinuxLocalExecutor, LOCAL_EXECUTION),
     profile("sbom", CommandRole::PortableClient, LOCAL_FILE_IO),
     profile("workflow", CommandRole::PortableClient, WORKFLOW_IO),
+    profile("home", CommandRole::PortableClient, WORKFLOW_IO),
 ];
 
 const fn profile(root: &'static str, role: CommandRole, effects: CommandEffects) -> CommandProfile {
@@ -699,5 +700,39 @@ mod tests {
             .expect_err("unreviewed platforms must still be rejected for workflow");
         assert_eq!(unsupported.code, "portable-client-platform-unsupported");
         assert_eq!(unsupported.command_root, "workflow");
+    }
+
+    #[test]
+    fn home_is_admitted_on_linux_darwin_and_windows() {
+        let profile = find_command_profile("home").expect("home must be registered in COMMAND_PROFILES");
+        assert_eq!(profile.role, CommandRole::PortableClient);
+        assert!(profile.effects.reads_files);
+        assert!(profile.effects.writes_files);
+        assert!(!profile.effects.uses_network);
+        assert!(profile.effects.starts_processes);
+
+        let facts = AdmissionFacts {
+            remote_route_selected: false,
+            remote_operation_is_client: false,
+        };
+        let linux = admit_command(PlatformFamily::Linux, "home", facts).expect("home must be admitted on Linux");
+        assert_eq!(linux.command_root, "home");
+        assert_eq!(linux.client_platform, PlatformFamily::Linux);
+        assert!(linux.local_executor_allowed);
+        assert!(!linux.remote_route_required);
+
+        for platform in [PlatformFamily::Darwin, PlatformFamily::Windows] {
+            let admitted = admit_command(platform, "home", facts)
+                .expect("home must be admitted as a portable client command on Darwin and Windows");
+            assert_eq!(admitted.command_root, "home");
+            assert_eq!(admitted.client_platform, platform);
+            assert!(!admitted.local_executor_allowed);
+            assert!(!admitted.remote_route_required);
+        }
+
+        let unsupported = admit_command(PlatformFamily::Other, "home", facts)
+            .expect_err("unreviewed platforms must still be rejected for home");
+        assert_eq!(unsupported.code, "portable-client-platform-unsupported");
+        assert_eq!(unsupported.command_root, "home");
     }
 }

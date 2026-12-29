@@ -1796,6 +1796,86 @@ pub(crate) enum WorkflowAction {
     },
 }
 
+#[derive(clap::Args, Debug)]
+pub(crate) struct HomeArgs {
+    #[command(subcommand)]
+    pub(crate) action: HomeAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HomeAction {
+    /// Evaluate a home manifest and print a deterministic apply plan without mutating disk
+    Plan {
+        /// Path to a `.ncl` or `.json` `mantle.home-manifest.v1` manifest
+        manifest: PathBuf,
+
+        /// Override the target home directory (defaults to manifest `home_dir` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+
+        /// Plan adopting unmanaged existing files or symlinks instead of rejecting conflicts
+        #[arg(long)]
+        adopt: bool,
+    },
+
+    /// Compare a home manifest against live files, user units, and the active generation ledger
+    Diff {
+        /// Path to a `.ncl` or `.json` `mantle.home-manifest.v1` manifest
+        manifest: PathBuf,
+
+        /// Override the target home directory (defaults to manifest `home_dir` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+
+    /// Transactionally apply a home manifest with fail-closed conflicts and automatic rollback
+    Apply {
+        /// Path to a `.ncl` or `.json` `mantle.home-manifest.v1` manifest
+        manifest: PathBuf,
+
+        /// Override the target home directory (defaults to manifest `home_dir` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+
+        /// Compare-and-swap generation fence (`empty` or a positive generation number)
+        #[arg(long, value_name = "N|empty")]
+        expect_generation: Option<String>,
+
+        /// Skip executing the manifest's optional Lattice `preflight_workflow`
+        #[arg(long)]
+        skip_preflight: bool,
+
+        /// Adopt unmanaged existing files or symlinks (backing them up for rollback)
+        #[arg(long)]
+        adopt: bool,
+    },
+
+    /// Atomically roll back `$HOME` to the previous or a specified generation
+    Rollback {
+        /// Target generation number (defaults to the active generation's predecessor)
+        #[arg(long, value_name = "GEN")]
+        to: Option<u64>,
+
+        /// Override the target home directory (defaults to `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+
+    /// List recorded `mantle home` generations with active marker, BLAKE3 digest, and file counts
+    Generations {
+        /// Override the target home directory when resolving the default state directory
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+
+    /// Report the active `mantle home` generation, ownership tier counts, and live drift
+    Status {
+        /// Override the target home directory (defaults to `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
     /// Evaluate and build derivation(s).
@@ -2661,6 +2741,9 @@ pub(crate) enum Command {
 
     /// Discover, validate, run, and project Lattice Nickel workflows
     Workflow(WorkflowArgs),
+
+    /// Transactionally plan, diff, apply, inspect, and roll back user home environments
+    Home(HomeArgs),
 
     /// List all advanced, compatibility, bootstrap, and internal plumbing commands
     Plumbing,

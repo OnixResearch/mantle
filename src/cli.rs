@@ -917,6 +917,7 @@ fn command_root(command: &Command) -> &'static str {
         Command::Adopt { .. } => "adopt",
         Command::Sbom(_) => "sbom",
         Command::Workflow(_) => "workflow",
+        Command::Home(_) => "home",
         Command::Plumbing => "plumbing",
     }
 }
@@ -1017,6 +1018,7 @@ fn build_run_context(args: &Args) -> Result<RunContext, RunError> {
         | Command::AspenMesh { .. }
         | Command::Sbom(_)
         | Command::Workflow(_)
+        | Command::Home(_)
         | Command::Plumbing => CommandFamily::Realization,
         command => CommandFamily::of_root(command_root(command))
             .ok_or_else(|| RunError::Internal("unclassified root environment command".to_string()))?,
@@ -1166,6 +1168,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Adopt { .. } => "adopt",
         Command::Sbom(_) => "sbom",
         Command::Workflow(_) => "workflow",
+        Command::Home(_) => "home",
         Command::Plumbing => "plumbing",
     }
 }
@@ -2301,6 +2304,7 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         }),
         Command::Sbom(sbom_args) => run_ux_sbom_command(ctx, sbom_args),
         Command::Workflow(workflow_args) => crate::workflow_cmd::run(workflow_args, ctx.json),
+        Command::Home(home_args) => crate::home_cmd::run(home_args, args.state_dir.as_deref(), ctx.output_format()),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),
     }

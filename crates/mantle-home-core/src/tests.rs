@@ -1,0 +1,610 @@
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::error::HomeError;
+use crate::ledger::BackupEntry;
+use crate::ledger::GenerationExpectation;
+use crate::ledger::HOME_LEDGER_SCHEMA;
+use crate::ledger::HOME_LEDGER_VERSION;
+use crate::ledger::HomeGeneration;
+use crate::ledger::HomeLedger;
+use crate::ledger::ManagedFileRecord;
+use crate::ledger::ManagedUnitRecord;
+use crate::ledger::MaterializationKind;
+use crate::ledger::check_expected_generation;
+use crate::ledger::parse_generation_expectation;
+use crate::ledger::summarize_generations;
+use crate::planner::ConflictPolicy;
+use crate::planner::ConflictReason;
+use crate::planner::DriftKind;
+use crate::planner::PlanAction;
+use crate::planner::plan_home_apply;
+use crate::planner::plan_home_diff;
+use crate::planner::plan_home_rollback;
+use crate::planner::plan_home_status;
+use crate::schema::CredentialProvider;
+use crate::schema::CredentialSpec;
+use crate::schema::DEFAULT_IMMUTABLE_MODE;
+use crate::schema::DEFAULT_REACTIVE_MODE;
+use crate::schema::DEFAULT_UNIT_MODE;
+use crate::schema::FileOwnershipMode;
+use crate::schema::FilePermissions;
+use crate::schema::HOME_MANIFEST_SCHEMA;
+use crate::schema::HOME_MANIFEST_VERSION;
+use crate::schema::HomeFileSpec;
+use crate::schema::HomeManifest;
+use crate::schema::NamedPackage;
+use crate::schema::PackageSpec;
+use crate::schema::content_blake3;
+use crate::schema::unit_relative_path;
+use crate::schema::validate_reload_hook_argv;
+use crate::snapshot::FsEntryState;
+use crate::snapshot::FsSnapshot;
+use crate::snapshot::SourceFileInfo;
+
+fn sample_manifest() -> HomeManifest {
+    let mut files = BTreeMap::new();
+    files.insert(String::from(".config/onix/manifest.json"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: None,
+        content: Some(String::from("{\"ok\":true}\n")),
+        permissions: None,
+        reload_hook: None,
+        blake3: Some(content_blake3(b"{\"ok\":true}\n")),
+    });
+    files.insert(String::from(".config/niri/bindings.kdl"), HomeFileSpec {
+        mode: FileOwnershipMode::Reactive,
+        source_path: None,
+        content: Some(String::from("binds { Mod+Return { spawn \"foot\"; } }\n")),
+        permissions: Some(FilePermissions::parse_octal("0640").expect("valid mode")),
+        reload_hook: Some(String::from("niri-reload")),
+        blake3: None,
+    });
+    files.insert(String::from(".config/onix/local-overrides.kdl"), HomeFileSpec {
+        mode: FileOwnershipMode::Seeded,
+        source_path: None,
+        content: Some(String::from("// user-owned overrides\n")),
+        permissions: None,
+        reload_hook: None,
+        blake3: None,
+    });
+
+    let mut user_units = BTreeMap::new();
+    user_units.insert(
+        String::from("onix-sync.service"),
+        String::from("[Unit]\nDescription=Onix Sync\n[Service]\nExecStart=/usr/bin/true\n"),
+    );
+
+    let mut credentials = BTreeMap::new();
+    credentials.insert(String::from("swarm_key"), CredentialSpec {
+        provider: CredentialProvider::AspenVaultSocket,
+        unit: String::from("onix-sync.service"),
+        scope: String::from("user"),
+        artifact: String::from("swarm-news-key"),
+        file: String::from(".config/onix/creds/swarm.key"),
+    });
+
+    let mut reload_hooks = BTreeMap::new();
+    reload_hooks.insert(String::from("niri-reload"), vec![
+        String::from("niri"),
+        String::from("msg"),
+        String::from("action"),
+        String::from("load-config-file"),
+    ]);
+
+    HomeManifest {
+        schema: HOME_MANIFEST_SCHEMA.to_string(),
+        version: HOME_MANIFEST_VERSION,
+        user: String::from("brittonr"),
+        home_dir: None,
+        packages: vec![
+            PackageSpec::Named(NamedPackage {
+                name: String::from("ripgrep"),
+                store_path: String::from("/mantle/store/abc123-ripgrep"),
+            }),
+            PackageSpec::StorePath(String::from("/nix/store/def456-fd")),
+        ],
+        files,
+        user_units,
+        credentials,
+        preflight_workflow: Some(String::from("workflows/home-verify.ncl")),
+        reload_hooks,
+    }
+}
+
+fn ledger_from_manifest(manifest: &HomeManifest, generation: u64, parent: Option<u64>) -> HomeLedger {
+    let mut files = BTreeMap::new();
+    for (path, spec) in &manifest.files {
+        let content = spec.content.as_deref().expect("inline content for helper");
+        let digest = content_blake3(content.as_bytes());
+        files.insert(path.clone(), ManagedFileRecord {
+            path: path.clone(),
+            mode: spec.mode,
+            materialization: MaterializationKind::RegularFile,
+            blake3: digest.clone(),
+            permissions: Some(spec.effective_permissions()),
+            symlink_target: None,
+            blob_blake3: Some(digest),
+            reload_hook: spec.reload_hook.clone(),
+        });
+    }
+    let mut user_units = BTreeMap::new();
+    for (name, text) in &manifest.user_units {
+        let digest = content_blake3(text.as_bytes());
+        user_units.insert(name.clone(), ManagedUnitRecord {
+            unit_name: name.clone(),
+            path: unit_relative_path(name),
+            blake3: digest.clone(),
+            blob_blake3: digest,
+            permissions: DEFAULT_UNIT_MODE,
+        });
+    }
+    let record = HomeGeneration {
+        generation,
+        parent_generation: parent,
+        user: manifest.user.clone(),
+        manifest_blake3: manifest.canonical_blake3(),
+        packages: manifest.packages.clone(),
+        files,
+        user_units,
+        credentials: manifest.credentials.clone(),
+        reload_hooks: manifest.reload_hooks.clone(),
+        backup_blobs: BTreeMap::new(),
+    };
+    let mut generations = BTreeMap::new();
+    generations.insert(generation, record);
+    HomeLedger {
+        schema: HOME_LEDGER_SCHEMA.to_string(),
+        version: HOME_LEDGER_VERSION,
+        active_generation: Some(generation),
+        next_generation: generation + 1,
+        generations,
+    }
+}
+
+fn snapshot_matching_manifest(manifest: &HomeManifest) -> FsSnapshot {
+    let mut snap = FsSnapshot::empty();
+    for (path, spec) in &manifest.files {
+        let content = spec.content.as_deref().expect("inline content");
+        snap.entries.insert(path.clone(), FsEntryState::RegularFile {
+            blake3: content_blake3(content.as_bytes()),
+            mode: spec.effective_permissions(),
+        });
+    }
+    for (name, text) in &manifest.user_units {
+        snap.entries.insert(unit_relative_path(name), FsEntryState::RegularFile {
+            blake3: content_blake3(text.as_bytes()),
+            mode: DEFAULT_UNIT_MODE,
+        });
+    }
+    snap
+}
+
+#[test]
+fn valid_manifest_roundtrips_json_and_canonical_digest_is_deterministic() {
+    let manifest = sample_manifest();
+    manifest.validate().expect("sample manifest must validate");
+    let json = serde_json::to_string_pretty(&manifest).expect("serialize");
+    let parsed: HomeManifest = serde_json::from_str(&json).expect("deserialize");
+    parsed.validate().expect("roundtripped manifest must validate");
+    assert_eq!(parsed, manifest);
+    assert_eq!(parsed.canonical_blake3(), manifest.canonical_blake3());
+    assert_eq!(parsed.canonical_blake3().len(), 64);
+}
+
+#[test]
+fn permissions_accept_octal_string_and_integer_and_reject_invalid() {
+    let json = r#"{
+      "schema": "mantle.home-manifest.v1",
+      "version": 1,
+      "user": "brittonr",
+      "files": {
+        "a.conf": { "mode": "reactive", "content": "a\n", "permissions": "0600" },
+        "b.conf": { "mode": "reactive", "content": "b\n", "permissions": 420 }
+      }
+    }"#;
+    let parsed: HomeManifest = serde_json::from_str(json).expect("valid permissions");
+    parsed.validate().expect("validate");
+    assert_eq!(parsed.files["a.conf"].permissions.expect("a perms").mode(), 0o600);
+    assert_eq!(parsed.files["b.conf"].permissions.expect("b perms").mode(), 0o644);
+
+    for bad in [r#""0999""#, r#""0000""#, r#""4755""#, r#""rwx""#, "0", "2541", "-1"] {
+        let bad_json = format!(
+            r#"{{ "schema": "mantle.home-manifest.v1", "version": 1, "user": "brittonr", "files": {{ "a": {{ "mode": "immutable", "content": "x", "permissions": {bad} }} }} }}"#
+        );
+        assert!(serde_json::from_str::<HomeManifest>(&bad_json).is_err(), "must reject {bad}");
+    }
+}
+
+#[test]
+fn rejects_unknown_fields_and_invalid_schema_or_version() {
+    let unknown = r#"{ "schema": "mantle.home-manifest.v1", "version": 1, "user": "brittonr", "extra": 1 }"#;
+    assert!(serde_json::from_str::<HomeManifest>(unknown).is_err());
+
+    let mut m = sample_manifest();
+    m.schema = String::from("wrong.schema.v1");
+    assert!(matches!(m.validate(), Err(HomeError::InvalidSchema { .. })));
+
+    let mut m2 = sample_manifest();
+    m2.version = 2;
+    assert!(matches!(m2.validate(), Err(HomeError::UnsupportedVersion { .. })));
+}
+
+#[test]
+fn rejects_path_traversal_nul_and_escaping_paths() {
+    let bad_paths = [
+        "",
+        "/etc/passwd",
+        "../escape",
+        ".config/../../etc/shadow",
+        "./relative",
+        ".config/foo/",
+        ".config//foo",
+        ".config/foo\0bar",
+        ".config/foo\nbar",
+        ".config\\foo",
+    ];
+    for bad in bad_paths {
+        let mut m = sample_manifest();
+        m.files.insert(bad.to_string(), HomeFileSpec {
+            mode: FileOwnershipMode::Immutable,
+            source_path: None,
+            content: Some(String::from("x")),
+            permissions: None,
+            reload_hook: None,
+            blake3: None,
+        });
+        assert!(matches!(m.validate(), Err(HomeError::InvalidRelativePath { .. })), "path '{bad}' must be rejected");
+    }
+}
+
+#[test]
+fn rejects_overlapping_parent_child_and_cross_section_duplicate_paths() {
+    // Non-adjacent in lexicographical order because '-' < '/'.
+    let mut m = sample_manifest();
+    m.files.clear();
+    m.user_units.clear();
+    m.credentials.clear();
+    for p in ["a/b", "a/b-extra", "a/b/c"] {
+        m.files.insert(p.to_string(), HomeFileSpec {
+            mode: FileOwnershipMode::Immutable,
+            source_path: None,
+            content: Some(String::from("x")),
+            permissions: None,
+            reload_hook: None,
+            blake3: None,
+        });
+    }
+    assert_eq!(
+        m.validate(),
+        Err(HomeError::OverlappingPaths {
+            parent: String::from("a/b"),
+            child: String::from("a/b/c"),
+        })
+    );
+
+    // Cross-section collision between files and user_units.
+    let mut m2 = sample_manifest();
+    m2.files.insert(String::from(".config/systemd/user/onix-sync.service"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: None,
+        content: Some(String::from("collision")),
+        permissions: None,
+        reload_hook: None,
+        blake3: None,
+    });
+    assert_eq!(
+        m2.validate(),
+        Err(HomeError::DuplicateTargetPath {
+            path: String::from(".config/systemd/user/onix-sync.service"),
+        })
+    );
+}
+
+#[test]
+fn rejects_unknown_reload_hooks_and_shell_wrapper_argvs() {
+    let mut m = sample_manifest();
+    m.files.get_mut(".config/niri/bindings.kdl").expect("entry").reload_hook = Some(String::from("does-not-exist"));
+    assert_eq!(
+        m.validate(),
+        Err(HomeError::UnknownReloadHook {
+            path: String::from(".config/niri/bindings.kdl"),
+            hook: String::from("does-not-exist"),
+        })
+    );
+
+    let forbidden: &[&[&str]] = &[
+        &[],
+        &[""],
+        &["niri", ""],
+        &["niri", "msg\0bad"],
+        &["niri", "msg\nbad"],
+        &["sh", "-c", "echo hi"],
+        &["/bin/sh", "-c", "echo hi"],
+        &["/usr/bin/bash", "-lc", "echo hi"],
+        &["bash", "--command", "echo hi"],
+        &["/usr/bin/env", "sh", "-c", "echo hi"],
+        &["env", "FOO=1", "/bin/bash", "-ec", "echo hi"],
+        &["env", "-S", "sh -c id"],
+    ];
+    for case in forbidden {
+        let argv: Vec<String> = case.iter().map(|s| s.to_string()).collect();
+        assert!(
+            matches!(validate_reload_hook_argv("test", &argv), Err(HomeError::InvalidReloadHookArgv { .. })),
+            "must reject hook argv {case:?}"
+        );
+    }
+
+    // Valid direct argv passes cleanly.
+    validate_reload_hook_argv("ok", &[
+        String::from("systemctl"),
+        String::from("--user"),
+        String::from("reload"),
+        String::from("foo.service"),
+    ])
+    .expect("direct argv must pass");
+}
+
+#[test]
+fn rejects_invalid_unit_names_and_file_source_or_digest_errors() {
+    for bad in [
+        "",
+        ".service",
+        "bad.socket",
+        "../a.service",
+        "dir/a.service",
+        "-a.timer",
+        "a b.path",
+    ] {
+        let mut m = sample_manifest();
+        m.user_units.insert(bad.to_string(), String::from("[Unit]\n"));
+        assert!(matches!(m.validate(), Err(HomeError::InvalidUnitName { .. })), "bad unit '{bad}' must fail");
+    }
+
+    let mut m = sample_manifest();
+    m.files.get_mut(".config/onix/manifest.json").expect("entry").blake3 = Some("0".repeat(64));
+    assert!(matches!(m.validate(), Err(HomeError::ContentDigestMismatch { .. })));
+
+    let mut m_both = sample_manifest();
+    let entry = m_both.files.get_mut(".config/onix/manifest.json").expect("entry");
+    entry.source_path = Some(String::from("/mantle/store/abc-file"));
+    assert!(matches!(m_both.validate(), Err(HomeError::AmbiguousFileSource { .. })));
+
+    let mut m_none = sample_manifest();
+    let entry2 = m_none.files.get_mut(".config/onix/manifest.json").expect("entry");
+    entry2.content = None;
+    assert!(matches!(m_none.validate(), Err(HomeError::MissingFileSource { .. })));
+}
+
+#[test]
+fn plan_apply_initial_idempotent_and_early_cutoff_reactive_hooks() {
+    let manifest = sample_manifest();
+    // 1. Fresh home -> Create everything, trigger reactive hook once.
+    let plan1 =
+        plan_home_apply(&manifest, None, &FsSnapshot::empty(), ConflictPolicy::FailClosed).expect("initial plan");
+    assert!(plan1.conflicts.is_empty());
+    assert!(plan1.has_changes);
+    assert_eq!(plan1.next_generation, 1);
+    assert!(plan1.files.iter().all(|f| f.action == PlanAction::Create));
+    assert_eq!(plan1.reload_hooks_to_run.len(), 1);
+    assert_eq!(plan1.reload_hooks_to_run[0].name, "niri-reload");
+    assert_eq!(plan1.reload_hooks_to_run[0].trigger_paths, vec![".config/niri/bindings.kdl"]);
+
+    // 2. Re-apply unchanged manifest -> Keep immutable/reactive/unit, SeedSkip seeded, ZERO hooks!
+    let ledger1 = ledger_from_manifest(&manifest, 1, None);
+    let mut snap1 = snapshot_matching_manifest(&manifest);
+    // Simulate user editing the seeded file! Must still SeedSkip cleanly with zero conflicts!
+    snap1.entries.insert(String::from(".config/onix/local-overrides.kdl"), FsEntryState::RegularFile {
+        blake3: content_blake3(b"// my personal edits!\n"),
+        mode: 0o644,
+    });
+    let plan2 =
+        plan_home_apply(&manifest, Some(&ledger1), &snap1, ConflictPolicy::FailClosed).expect("idempotent plan");
+    assert!(plan2.conflicts.is_empty());
+    assert!(!plan2.has_changes);
+    assert!(plan2.reload_hooks_to_run.is_empty(), "unchanged reactive file must NOT run hook");
+    let seeded_plan = plan2.files.iter().find(|f| f.path == ".config/onix/local-overrides.kdl").expect("seeded");
+    assert_eq!(seeded_plan.action, PlanAction::SeedSkip);
+
+    // 3. Modify ONLY the immutable file -> reactive hook STILL does NOT run!
+    let mut manifest_imm = manifest.clone();
+    let imm = manifest_imm.files.get_mut(".config/onix/manifest.json").expect("imm");
+    imm.content = Some(String::from("{\"ok\":true,\"v\":2}\n"));
+    imm.blake3 = Some(content_blake3(b"{\"ok\":true,\"v\":2}\n"));
+    let plan3 = plan_home_apply(&manifest_imm, Some(&ledger1), &snap1, ConflictPolicy::FailClosed)
+        .expect("immutable-only update");
+    assert!(plan3.conflicts.is_empty());
+    assert!(plan3.has_changes);
+    assert!(plan3.reload_hooks_to_run.is_empty(), "immutable change must NOT trigger reactive hook");
+
+    // 4. Modify reactive file content -> reactive hook DOES run!
+    let mut manifest_react = manifest.clone();
+    manifest_react.files.get_mut(".config/niri/bindings.kdl").expect("reactive").content =
+        Some(String::from("binds { Mod+T { spawn \"foot\"; } }\n"));
+    let plan4 =
+        plan_home_apply(&manifest_react, Some(&ledger1), &snap1, ConflictPolicy::FailClosed).expect("reactive update");
+    assert!(plan4.conflicts.is_empty());
+    assert_eq!(plan4.reload_hooks_to_run.len(), 1);
+    assert_eq!(plan4.reload_hooks_to_run[0].name, "niri-reload");
+}
+
+#[test]
+fn plan_apply_fail_closed_conflicts_and_adopt_policy() {
+    let manifest = sample_manifest();
+    let mut snap = FsSnapshot::empty();
+    snap.entries.insert(String::from(".config/onix/manifest.json"), FsEntryState::RegularFile {
+        blake3: content_blake3(b"unmanaged"),
+        mode: 0o644,
+    });
+    snap.entries.insert(String::from(".config/niri/bindings.kdl"), FsEntryState::Symlink {
+        target: String::from("/home/brittonr/old-dotfiles/niri.kdl"),
+        target_blake3: Some(content_blake3(b"old")),
+    });
+
+    let fail_plan = plan_home_apply(&manifest, None, &snap, ConflictPolicy::FailClosed).expect("plan");
+    assert_eq!(fail_plan.conflicts.len(), 2);
+    assert!(matches!(fail_plan.conflicts[0].reason, ConflictReason::UnmanagedSymlink { .. }));
+    assert!(matches!(fail_plan.conflicts[1].reason, ConflictReason::UnmanagedRegularFile));
+
+    let adopt_plan = plan_home_apply(&manifest, None, &snap, ConflictPolicy::Adopt).expect("adopt plan");
+    assert!(adopt_plan.conflicts.is_empty());
+    assert!(
+        adopt_plan
+            .files
+            .iter()
+            .filter(|f| f.mode != FileOwnershipMode::Seeded)
+            .all(|f| f.action == PlanAction::Update && f.adopted)
+    );
+
+    // TargetIsDirectory MUST remain fail-closed even under Adopt!
+    snap.entries.insert(String::from(".config/onix/manifest.json"), FsEntryState::Directory);
+    let dir_plan = plan_home_apply(&manifest, None, &snap, ConflictPolicy::Adopt).expect("dir conflict");
+    assert_eq!(dir_plan.conflicts.len(), 1);
+    assert_eq!(dir_plan.conflicts[0].reason, ConflictReason::TargetIsDirectory);
+}
+
+#[test]
+fn plan_apply_source_path_symlink_and_digest_verification() {
+    let mut manifest = sample_manifest();
+    manifest.files.clear();
+    manifest.user_units.clear();
+    manifest.credentials.clear();
+    let expected = content_blake3(b"store payload\n");
+    manifest.files.insert(String::from(".config/app/linked.conf"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: Some(String::from("/mantle/store/xyz-app/linked.conf")),
+        content: None,
+        permissions: None,
+        reload_hook: None,
+        blake3: Some(expected.clone()),
+    });
+
+    // Missing source digest -> error
+    assert!(matches!(
+        plan_home_apply(&manifest, None, &FsSnapshot::empty(), ConflictPolicy::FailClosed),
+        Err(HomeError::MissingSourceContent { .. })
+    ));
+
+    // Wrong source digest -> error
+    let mut bad_snap = FsSnapshot::empty();
+    bad_snap.source_digests.insert(String::from("/mantle/store/xyz-app/linked.conf"), SourceFileInfo {
+        blake3: content_blake3(b"tampered"),
+        size_bytes: 8,
+    });
+    assert!(matches!(
+        plan_home_apply(&manifest, None, &bad_snap, ConflictPolicy::FailClosed),
+        Err(HomeError::ContentDigestMismatch { .. })
+    ));
+
+    // Matching source digest -> Symlink materialization
+    let mut good_snap = FsSnapshot::empty();
+    good_snap.source_digests.insert(String::from("/mantle/store/xyz-app/linked.conf"), SourceFileInfo {
+        blake3: expected,
+        size_bytes: 14,
+    });
+    let plan = plan_home_apply(&manifest, None, &good_snap, ConflictPolicy::FailClosed).expect("ok");
+    assert_eq!(plan.files[0].materialization, MaterializationKind::Symlink);
+    assert_eq!(plan.files[0].desired_symlink_target.as_deref(), Some("/mantle/store/xyz-app/linked.conf"));
+}
+
+#[test]
+fn plan_rollback_restores_previous_generation_and_preserves_seeded() {
+    let m1 = sample_manifest();
+    let mut m2 = m1.clone();
+    m2.files.get_mut(".config/niri/bindings.kdl").expect("reactive").content =
+        Some(String::from("binds { Mod+X { quit; } }\n"));
+    m2.files.insert(String::from(".config/new-only-in-gen2.conf"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: None,
+        content: Some(String::from("gen2-only\n")),
+        permissions: None,
+        reload_hook: None,
+        blake3: None,
+    });
+
+    let mut ledger = ledger_from_manifest(&m1, 1, None);
+    let l2 = ledger_from_manifest(&m2, 2, Some(1));
+    let mut gen2 = l2.generations.get(&2).expect("gen2").clone();
+    gen2.backup_blobs.insert(String::from(".config/new-only-in-gen2.conf"), BackupEntry::Absent);
+    ledger.generations.insert(2, gen2);
+    ledger.active_generation = Some(2);
+    ledger.next_generation = 3;
+
+    let rb = plan_home_rollback(&ledger, None).expect("rollback plan");
+    assert_eq!(rb.from_generation, 2);
+    assert_eq!(rb.target_generation, 1);
+    assert!(!rb.is_noop);
+
+    let reactive_step = rb.files.iter().find(|f| f.path == ".config/niri/bindings.kdl").expect("reactive");
+    assert_eq!(reactive_step.action, PlanAction::Update);
+    assert!(reactive_step.digest_changed);
+
+    let removed_step = rb.files.iter().find(|f| f.path == ".config/new-only-in-gen2.conf").expect("removed");
+    assert_eq!(removed_step.action, PlanAction::Remove);
+
+    let seeded_step = rb.files.iter().find(|f| f.path == ".config/onix/local-overrides.kdl").expect("seeded");
+    assert_eq!(seeded_step.action, PlanAction::SeedSkip);
+
+    assert_eq!(rb.reload_hooks_to_run.len(), 1);
+    assert_eq!(rb.reload_hooks_to_run[0].name, "niri-reload");
+
+    // Summaries and CAS fences
+    let summaries = summarize_generations(&ledger).expect("summaries");
+    assert_eq!(summaries.len(), 2);
+    assert!(!summaries[0].active);
+    assert!(summaries[1].active);
+    assert_eq!(summaries[1].immutable_count, 2);
+    assert_eq!(summaries[1].reactive_count, 1);
+    assert_eq!(summaries[1].seeded_count, 1);
+
+    assert_eq!(parse_generation_expectation("empty").expect("empty"), GenerationExpectation::Empty);
+    assert_eq!(parse_generation_expectation("2").expect("gen 2"), GenerationExpectation::Generation {
+        generation: 2
+    });
+    assert!(parse_generation_expectation("0").is_err());
+    assert!(check_expected_generation(GenerationExpectation::Generation { generation: 2 }, Some(2)).is_ok());
+    assert!(matches!(
+        check_expected_generation(GenerationExpectation::Empty, Some(2)),
+        Err(HomeError::GenerationMismatch {
+            expected: None,
+            actual: Some(2)
+        })
+    ));
+}
+
+#[test]
+fn diff_and_status_detect_live_drift_and_ignore_seeded_user_edits() {
+    let manifest = sample_manifest();
+    let ledger = ledger_from_manifest(&manifest, 1, None);
+    let mut snap = snapshot_matching_manifest(&manifest);
+
+    // User edits seeded file -> status stays clean!
+    snap.entries.insert(String::from(".config/onix/local-overrides.kdl"), FsEntryState::RegularFile {
+        blake3: content_blake3(b"custom user edits"),
+        mode: DEFAULT_REACTIVE_MODE,
+    });
+    let status_clean = plan_home_status(Some(&ledger), &snap).expect("status");
+    assert!(status_clean.clean);
+    assert_eq!(status_clean.tiers.immutable, 1);
+    assert_eq!(status_clean.tiers.reactive, 1);
+    assert_eq!(status_clean.tiers.seeded, 1);
+    assert_eq!(status_clean.tiers.user_units, 1);
+
+    // Tamper immutable file -> status detects drift AND diff flags UnmanagedConflict!
+    snap.entries.insert(String::from(".config/onix/manifest.json"), FsEntryState::RegularFile {
+        blake3: content_blake3(b"tampered"),
+        mode: DEFAULT_IMMUTABLE_MODE,
+    });
+    let status_drifted = plan_home_status(Some(&ledger), &snap).expect("status drifted");
+    assert!(!status_drifted.clean);
+    assert_eq!(status_drifted.drifted.len(), 1);
+    assert_eq!(status_drifted.drifted[0].drift, DriftKind::ContentChanged);
+
+    let diff = plan_home_diff(&manifest, Some(&ledger), &snap).expect("diff");
+    assert!(!diff.in_sync);
+    assert_eq!(diff.conflict_count, 1);
+}

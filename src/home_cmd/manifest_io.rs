@@ -1,0 +1,377 @@
+//! Bounded manifest loading (`.ncl` via `crunch_eval` or `.json`) and `$HOME` snapshotting.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::fs::File;
+use std::io::Read;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+use mantle_home_core::FsEntryState;
+use mantle_home_core::FsSnapshot;
+use mantle_home_core::HomeLedger;
+use mantle_home_core::HomeManifest;
+use mantle_home_core::MAX_CONTENT_BYTES;
+use mantle_home_core::SourceFileInfo;
+use mantle_home_core::content_blake3;
+use mantle_home_core::unit_relative_path;
+
+use crate::cli::current_dir_or_error;
+use crate::errors::RunError;
+
+const MAX_MANIFEST_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EVALUATED_JSON_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(unix))]
+const DEFAULT_NON_UNIX_MODE: u32 = 0o644;
+
+/// Loaded and validated manifest together with its resolved source directory.
+pub(super) struct LoadedManifest {
+    pub(super) manifest: HomeManifest,
+    pub(super) manifest_dir: PathBuf,
+}
+
+/// Load a `.ncl` (via Mantle's built-in Nickel evaluator) or `.json` home manifest and validate it.
+pub(super) fn load_and_validate_manifest(path: &Path) -> Result<LoadedManifest, RunError> {
+    validate_cli_path(path, "manifest path")?;
+    let resolved = resolve_path_against_cwd(path)?;
+    let meta = fs::metadata(&resolved).map_err(|err| {
+        RunError::Eval(format!("home manifest does not exist or cannot be read ({}): {err}", resolved.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("home manifest is not a regular file: {}", resolved.display())));
+    }
+    let json_text = if has_extension_ci(&resolved, "ncl") {
+        evaluate_nickel_manifest(&resolved)?
+    } else if has_extension_ci(&resolved, "json") {
+        read_bounded_utf8(&resolved, MAX_MANIFEST_SOURCE_BYTES)?
+    } else {
+        return Err(RunError::Eval(format!(
+            "home manifest '{}' must have a .ncl or .json extension",
+            resolved.display()
+        )));
+    };
+    let manifest: HomeManifest = serde_json::from_str(&json_text)
+        .map_err(|err| RunError::Eval(format!("parsing home manifest {}: {err}", resolved.display())))?;
+    manifest
+        .validate()
+        .map_err(|err| RunError::Eval(format!("invalid home manifest {}: {err}", resolved.display())))?;
+    let manifest_dir = match resolved.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => current_dir_or_error()?,
+    };
+    Ok(LoadedManifest { manifest, manifest_dir })
+}
+
+/// Resolve the target `$HOME` directory: CLI `--home` > manifest `home_dir` > `$HOME` env var.
+pub(super) fn resolve_home_dir(cli_home: Option<&Path>, manifest_home: Option<&str>) -> Result<PathBuf, RunError> {
+    if let Some(explicit) = cli_home {
+        validate_cli_path(explicit, "--home")?;
+        return resolve_path_against_cwd(explicit);
+    }
+    if let Some(configured) = manifest_home {
+        return Ok(PathBuf::from(configured));
+    }
+    let env_home = std::env::var_os("HOME")
+        .filter(|val| !val.is_empty())
+        .ok_or_else(|| RunError::Internal("cannot determine home directory: pass --home or set $HOME".to_string()))?;
+    let path = PathBuf::from(env_home);
+    if !path.is_absolute() {
+        return Err(RunError::Internal(format!("$HOME must be an absolute path, got '{}'", path.display())));
+    }
+    Ok(path)
+}
+
+/// Resolve the `mantle home` state directory: explicit `--state-dir` >
+/// `<home>/.local/state/mantle-home`.
+pub(super) fn resolve_home_state_dir(explicit_state_dir: Option<&Path>, home_dir: &Path) -> Result<PathBuf, RunError> {
+    if let Some(explicit) = explicit_state_dir {
+        validate_cli_path(explicit, "--state-dir")?;
+        return resolve_path_against_cwd(explicit);
+    }
+    Ok(home_dir.join(".local").join("state").join("mantle-home"))
+}
+
+/// Snapshot all target paths referenced by `manifest` and `ledger_opt`, plus all `source_path`s.
+pub(super) fn collect_manifest_snapshot(
+    home_dir: &Path,
+    manifest: &HomeManifest,
+    ledger_opt: Option<&HomeLedger>,
+) -> Result<FsSnapshot, RunError> {
+    let mut target_paths = BTreeSet::<String>::new();
+    for path in manifest.files.keys() {
+        target_paths.insert(path.clone());
+    }
+    for unit_name in manifest.user_units.keys() {
+        target_paths.insert(unit_relative_path(unit_name));
+    }
+    if let Some(active) = ledger_opt.and_then(HomeLedger::active) {
+        for path in active.files.keys() {
+            target_paths.insert(path.clone());
+        }
+        for rec in active.user_units.values() {
+            target_paths.insert(rec.path.clone());
+        }
+    }
+
+    let entries = snapshot_relative_paths(home_dir, &target_paths)?;
+    let source_digests = collect_source_digests(manifest)?;
+    Ok(FsSnapshot {
+        entries,
+        source_digests,
+    })
+}
+
+/// Snapshot all managed file and unit paths recorded in the active generation (for `status`).
+pub(super) fn collect_active_snapshot(
+    home_dir: &Path,
+    ledger_opt: Option<&HomeLedger>,
+) -> Result<FsSnapshot, RunError> {
+    let mut target_paths = BTreeSet::<String>::new();
+    if let Some(active) = ledger_opt.and_then(HomeLedger::active) {
+        for path in active.files.keys() {
+            target_paths.insert(path.clone());
+        }
+        for rec in active.user_units.values() {
+            target_paths.insert(rec.path.clone());
+        }
+    }
+    let entries = snapshot_relative_paths(home_dir, &target_paths)?;
+    Ok(FsSnapshot {
+        entries,
+        source_digests: BTreeMap::new(),
+    })
+}
+
+/// Read bounded bytes from a file path, rejecting files larger than `max_bytes`.
+pub(super) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
+    let file = File::open(path).map_err(|err| RunError::Internal(format!("opening {}: {err}", path.display())))?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| RunError::Internal(format!("reading {}: {err}", path.display())))?;
+    let len_u64 = u64::try_from(bytes.len())
+        .map_err(|_| RunError::Internal(format!("file {} size overflows u64", path.display())))?;
+    if len_u64 > max_bytes {
+        return Err(RunError::Eval(format!(
+            "file {} exceeds maximum bounded read size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Read bounded UTF-8 text from a file path.
+pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, RunError> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| RunError::Eval(format!("file {} is not valid UTF-8: {err}", path.display())))
+}
+
+/// Check that a relative path under `base_dir` has no symlink component escaping `base_dir`.
+pub(super) fn verify_no_symlink_escape(base_dir: &Path, rel_path: &Path, label: &str) -> Result<(), RunError> {
+    let mut current = base_dir.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(RunError::Eval(format!(
+                            "{label} '{}' traverses a symlink at '{}'",
+                            rel_path.display(),
+                            current.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(RunError::Internal(format!("inspecting '{}': {err}", current.display())));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(RunError::Eval(format!(
+                    "{label} '{}' contains disallowed path component",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract Unix permission bits (`0o777`), falling back to `0o644` on non-Unix hosts.
+pub(super) fn metadata_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        DEFAULT_NON_UNIX_MODE
+    }
+}
+
+fn evaluate_nickel_manifest(file: &Path) -> Result<String, RunError> {
+    let source = read_bounded_utf8(file, MAX_MANIFEST_SOURCE_BYTES)?;
+    if source.trim().is_empty() {
+        return Err(RunError::Eval(format!("Nickel home manifest {} is empty", file.display())));
+    }
+    let mut import_paths = Vec::<OsString>::with_capacity(2);
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        import_paths.push(parent.as_os_str().to_os_string());
+    }
+    if let Ok(stdlib_dir) = crunch_eval::stdlib::stdlib_import_path() {
+        import_paths.push(stdlib_dir.into_os_string());
+    }
+    let source_name = file.display().to_string();
+    let json_text = crunch_eval::evaluate_source_to_json(&source, &import_paths, &source_name)
+        .map_err(|err| RunError::Eval(format!("evaluating {}: {err}", file.display())))?;
+    if json_text.len() > MAX_EVALUATED_JSON_BYTES {
+        return Err(RunError::Eval(format!(
+            "evaluated Nickel manifest {} ({} bytes) exceeds maximum of {MAX_EVALUATED_JSON_BYTES} bytes",
+            file.display(),
+            json_text.len()
+        )));
+    }
+    Ok(json_text)
+}
+
+fn snapshot_relative_paths(
+    home_dir: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, FsEntryState>, RunError> {
+    let mut entries = BTreeMap::new();
+    for rel in paths {
+        let state = inspect_relative_target(home_dir, rel)?;
+        entries.insert(rel.clone(), state);
+    }
+    Ok(entries)
+}
+
+fn inspect_relative_target(home_dir: &Path, rel_path: &str) -> Result<FsEntryState, RunError> {
+    if let Some(blocking) = find_non_directory_ancestor(home_dir, rel_path)? {
+        return Ok(FsEntryState::ParentNotDirectory {
+            blocking_ancestor: blocking,
+        });
+    }
+    let full_path = home_dir.join(rel_path);
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(FsEntryState::Absent),
+        Err(err) => {
+            return Err(RunError::Internal(format!("inspecting '{}': {err}", full_path.display())));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return inspect_symlink_entry(&full_path);
+    }
+    if meta.is_dir() {
+        return Ok(FsEntryState::Directory);
+    }
+    if meta.is_file() {
+        let bytes = read_bounded_bytes(&full_path, u64::from(MAX_CONTENT_BYTES))?;
+        return Ok(FsEntryState::RegularFile {
+            blake3: content_blake3(&bytes),
+            mode: metadata_mode(&meta),
+        });
+    }
+    Ok(FsEntryState::SpecialFile)
+}
+
+fn find_non_directory_ancestor(home_dir: &Path, rel_path: &str) -> Result<Option<String>, RunError> {
+    let mut cursor = home_dir.to_path_buf();
+    let mut prefix = String::new();
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    if segments.len() <= 1 {
+        return Ok(None);
+    }
+    for segment in &segments[..segments.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        cursor.push(segment);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let is_dir_target = fs::metadata(&cursor).is_ok_and(|resolved| resolved.is_dir());
+                if !is_dir_target {
+                    return Ok(Some(prefix));
+                }
+            }
+            Ok(_) => return Ok(Some(prefix)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(RunError::Internal(format!("inspecting ancestor '{}': {err}", cursor.display())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn inspect_symlink_entry(full_path: &Path) -> Result<FsEntryState, RunError> {
+    let raw_target = fs::read_link(full_path)
+        .map_err(|err| RunError::Internal(format!("reading symlink '{}': {err}", full_path.display())))?;
+    let target = raw_target.to_string_lossy().into_owned();
+    let target_blake3 = match fs::metadata(full_path) {
+        Ok(resolved) if resolved.is_file() => {
+            read_bounded_bytes(full_path, u64::from(MAX_CONTENT_BYTES)).ok().map(|bytes| content_blake3(&bytes))
+        }
+        _ => None,
+    };
+    Ok(FsEntryState::Symlink { target, target_blake3 })
+}
+
+fn collect_source_digests(manifest: &HomeManifest) -> Result<BTreeMap<String, SourceFileInfo>, RunError> {
+    let mut digests = BTreeMap::new();
+    for spec in manifest.files.values() {
+        let Some(src) = &spec.source_path else {
+            continue;
+        };
+        if digests.contains_key(src) {
+            continue;
+        }
+        let src_path = Path::new(src);
+        let meta = match fs::metadata(src_path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) | Err(_) => continue,
+        };
+        let bytes = read_bounded_bytes(src_path, u64::from(MAX_CONTENT_BYTES))?;
+        digests.insert(src.clone(), SourceFileInfo {
+            blake3: content_blake3(&bytes),
+            size_bytes: meta.len(),
+        });
+    }
+    Ok(digests)
+}
+
+fn validate_cli_path(path: &Path, label: &str) -> Result<(), RunError> {
+    let text = path.to_str().ok_or_else(|| RunError::Eval(format!("{label} must be valid UTF-8")))?;
+    if text.trim().is_empty() {
+        return Err(RunError::Eval(format!("{label} must not be empty")));
+    }
+    if text.contains('\0') || text.chars().any(char::is_control) {
+        return Err(RunError::Eval(format!("{label} must not contain NUL or control characters")));
+    }
+    Ok(())
+}
+
+fn resolve_path_against_cwd(path: &Path) -> Result<PathBuf, RunError> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(current_dir_or_error()?.join(path))
+}
+
+fn has_extension_ci(path: &Path, expected: &str) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}

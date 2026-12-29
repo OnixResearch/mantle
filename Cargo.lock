@@ -6848,6 +6848,7 @@ dependencies = [
  "mantle-cargo-build-bundle-core",
  "mantle-causal-trace-core",
  "mantle-dice",
+ "mantle-home-core",
  "mantle-iroh-mesh",
  "mantle-lock-vendor-core",
  "mantle-nix-eval",
@@ -6989,6 +6990,15 @@ dependencies = [
 [[package]]
 name = "mantle-fast"
 version = "0.1.0"
+
+[[package]]
+name = "mantle-home-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "mantle-iroh-mesh"
