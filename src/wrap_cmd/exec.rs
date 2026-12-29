@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::errors::RunError;
 use crate::wrap_cmd::io::MAX_SEALED_WRAPPER_BYTES;
 use crate::wrap_cmd::io::has_unsafe_mode_bits;
+use crate::wrap_cmd::io::is_executable_metadata;
 use crate::wrap_cmd::io::load_wrapper_spec;
 use crate::wrap_cmd::io::materialize_config_files;
 use crate::wrap_cmd::io::path_to_utf8;
@@ -75,17 +76,31 @@ pub fn exec_sealed_wrapper_from_os_args(args: &[OsString]) -> ExitCode {
     let wrapper_path = Path::new(wrapper_os);
     let user_args = &args[1..];
 
-    let (raw, wrapper_meta) = match read_regular_utf8_nofollow(wrapper_path, MAX_SEALED_WRAPPER_BYTES) {
-        Ok(pair) => pair,
+    let canonical_wrapper = match std::fs::canonicalize(wrapper_path) {
+        Ok(path) => path,
         Err(err) => {
-            eprintln!("mantle wrap-exec: failed reading '{}': {}", wrapper_path.display(), err.message());
+            eprintln!("mantle wrap-exec: resolving wrapper '{}': {err}", wrapper_path.display());
             return ExitCode::from(1);
         }
     };
+    let (raw, wrapper_meta) = match read_regular_utf8_nofollow(&canonical_wrapper, MAX_SEALED_WRAPPER_BYTES) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("mantle wrap-exec: failed reading '{}': {}", canonical_wrapper.display(), err.message());
+            return ExitCode::from(1);
+        }
+    };
+    if !is_executable_metadata(&wrapper_meta) {
+        eprintln!(
+            "mantle wrap-exec: refusing wrapper '{}' without execute permission bit",
+            canonical_wrapper.display()
+        );
+        return ExitCode::from(1);
+    }
     if has_unsafe_mode_bits(&wrapper_meta) {
         eprintln!(
             "mantle wrap-exec: refusing wrapper '{}' with forbidden special or world-writable mode bits",
-            wrapper_path.display()
+            canonical_wrapper.display()
         );
         return ExitCode::from(1);
     }
@@ -291,12 +306,23 @@ fn discover_aspen_vault_socket(ambient_utf8: &BTreeMap<String, String>) -> Resul
     use std::os::unix::fs::FileTypeExt;
     use std::path::PathBuf;
 
-    let mut candidates = Vec::<PathBuf>::with_capacity(5);
-    if let Some(explicit) = ambient_utf8.get("ASPEN_VAULT_SOCKET")
-        && !explicit.trim().is_empty()
-    {
-        candidates.push(PathBuf::from(explicit));
+    if let Some(explicit_os) = std::env::var_os("ASPEN_VAULT_SOCKET") {
+        let is_blank = explicit_os.is_empty() || explicit_os.to_str().is_some_and(|text| text.trim().is_empty());
+        if !is_blank {
+            let explicit_path = PathBuf::from(&explicit_os);
+            if let Ok(meta) = std::fs::metadata(&explicit_path)
+                && meta.file_type().is_socket()
+            {
+                return Ok(explicit_path);
+            }
+            return Err(format!(
+                "explicit $ASPEN_VAULT_SOCKET '{}' is missing or not a Unix socket",
+                explicit_path.display()
+            ));
+        }
     }
+
+    let mut candidates = Vec::<PathBuf>::with_capacity(4);
     if let Some(xdg_runtime) = ambient_utf8.get("XDG_RUNTIME_DIR")
         && !xdg_runtime.trim().is_empty()
     {
@@ -316,7 +342,7 @@ fn discover_aspen_vault_socket(ambient_utf8: &BTreeMap<String, String>) -> Resul
     }
 
     Err(String::from(
-        "aspen-vault-socket unavailable (checked $ASPEN_VAULT_SOCKET, $XDG_RUNTIME_DIR/aspen-vault/vault.sock, $XDG_RUNTIME_DIR/aspen-vault.sock, /run/aspen-vault/vault.sock, /run/aspen-vault.sock)",
+        "aspen-vault-socket unavailable (checked $XDG_RUNTIME_DIR/aspen-vault/vault.sock, $XDG_RUNTIME_DIR/aspen-vault.sock, /run/aspen-vault/vault.sock, /run/aspen-vault.sock)",
     ))
 }
 

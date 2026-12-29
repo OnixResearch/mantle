@@ -231,25 +231,31 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
         .assert()
         .failure();
 
-    // 4a. HIGH-2 fail-closed: executing a wrapper with declared credentials fails with exit 1 when
-    // no aspen-vault socket is reachable!
+    // 4a. HIGH-2 + MEDIUM-R1 fail-closed: executing a wrapper with declared credentials fails with
+    // exit 1 when explicit $ASPEN_VAULT_SOCKET is missing — EVEN IF a live vault socket exists at
+    // $XDG_RUNTIME_DIR/aspen-vault/vault.sock (must never silently fall back!).
+    let xdg_runtime = tmp.path().join("xdg-runtime");
+    fs::create_dir_all(xdg_runtime.join("aspen-vault")).expect("create xdg aspen-vault dir");
+    let xdg_sock = xdg_runtime.join("aspen-vault/vault.sock");
+    let _xdg_fallback_listener = std::os::unix::net::UnixListener::bind(&xdg_sock).expect("bind xdg fallback sock");
     let missing_sock = tmp.path().join("no-vault.sock");
     let missing_vault_exec = StdCommand::new(&bin_path)
         .arg("--help")
         .env("ASPEN_VAULT_SOCKET", &missing_sock)
-        .env("XDG_RUNTIME_DIR", tmp.path().join("empty-runtime"))
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .output()
         .expect("run wrapper without vault socket");
     assert_eq!(
         missing_vault_exec.status.code(),
         Some(1),
-        "wrapper with declared credentials must fail closed (exit 1) when vault socket is absent"
+        "MEDIUM-R1: explicit missing $ASPEN_VAULT_SOCKET must fail closed (exit 1) without falling back to XDG_RUNTIME_DIR"
     );
+    drop(_xdg_fallback_listener);
 
     // 4b. DIRECT OS KERNEL SHEBANG EXECUTION with live mock aspen-vault Unix socket AND a
     // non-UTF-8 ambient env var (HIGH-2 + MEDIUM-2):
     let sock_path = tmp.path().join("vault.sock");
-    let vault_thread = spawn_mock_aspen_vault(&sock_path, "user", "probe-api-key", "vault-injected-secret-token", 1);
+    let vault_thread = spawn_mock_aspen_vault(&sock_path, "user", "probe-api-key", "vault-injected-secret-token", 2);
     let non_utf8_val = OsStr::from_bytes(b"\xff\xfenon-utf8-ambient");
     let exec_out = StdCommand::new(&bin_path)
         .args(["--help", "-v", "--json", "foo"])
@@ -260,7 +266,6 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
         .env("NON_UTF8_AMBIENT", non_utf8_val)
         .output()
         .expect("execute sealed wrapper via OS kernel shebang");
-    vault_thread.join().expect("vault server thread");
     assert!(
         exec_out.status.success(),
         "direct shebang exec failed (status={:?}):\nstdout: {}\nstderr: {}",
@@ -291,6 +296,42 @@ fn nickel_spec_inspect_build_kernel_shebang_exec_and_verify() {
     assert_eq!(runtime["path"], serde_json::json!(["/mantle/prepend/bin", "/mantle/append/bin"]));
     assert_eq!(runtime["literal"], "${HOME}:$(id)");
     assert_eq!(runtime["api_key"], "vault-injected-secret-token");
+
+    // 4c. HIGH-R1: Profile symlink (`profile-bin/onix-probe -> <out>/bin/onix-probe`) must work
+    // seamlessly for direct OS kernel shebang execution, `mantle wrap verify`, and `inspect`!
+    let profile_bin_dir = tmp.path().join("profile-bin");
+    fs::create_dir_all(&profile_bin_dir).expect("create profile-bin");
+    let profile_symlink = profile_bin_dir.join("onix-probe");
+    symlink(&bin_path, &profile_symlink).expect("create profile symlink");
+    let sym_exec_out = StdCommand::new(&profile_symlink)
+        .args(["--help", "via-profile-symlink"])
+        .env("ASPEN_VAULT_SOCKET", &sock_path)
+        .env("KEPT_VAR", "symlink-ok")
+        .output()
+        .expect("execute sealed wrapper via profile symlink");
+    vault_thread.join().expect("vault server thread");
+    assert!(
+        sym_exec_out.status.success(),
+        "HIGH-R1: profile symlink shebang exec failed (status={:?}):\nstderr: {}",
+        sym_exec_out.status,
+        String::from_utf8_lossy(&sym_exec_out.stderr),
+    );
+    let sym_runtime = parse_json_stdout(&sym_exec_out.stdout);
+    assert_eq!(sym_runtime["kept"], "symlink-ok");
+    assert_eq!(sym_runtime["api_key"], "vault-injected-secret-token");
+    assert_eq!(
+        sym_runtime["args"],
+        serde_json::json!([
+            "--from-pre-a",
+            expected_cfg_file,
+            "--from-pre-b",
+            "--help",
+            "via-profile-symlink",
+            "--from-post"
+        ])
+    );
+    mantle_cmd().args(["wrap", "verify"]).arg(&profile_symlink).assert().success();
+    mantle_cmd().args(["wrap", "inspect"]).arg(&profile_symlink).arg("--json").assert().success();
 
     // 5. `mantle wrap verify` passes on intact wrapper
     let verify_ok = parse_json_stdout(

@@ -102,9 +102,12 @@ pub(super) fn run_inspect(
                 "--config-dir cannot be used when inspecting an already-built sealed wrapper executable".to_string(),
             ));
         }
-        let (raw, _) = read_regular_utf8_nofollow(&resolved_target, MAX_SEALED_WRAPPER_BYTES)?;
+        let canonical_target = fs::canonicalize(&resolved_target).map_err(|err| {
+            RunError::Eval(format!("resolving sealed wrapper '{}': {err}", resolved_target.display()))
+        })?;
+        let (raw, _) = read_regular_utf8_nofollow(&canonical_target, MAX_SEALED_WRAPPER_BYTES)?;
         let sealed = parse_and_verify_sealed_executable(&raw).map_err(|err| {
-            RunError::Eval(format!("verifying sealed wrapper '{}': {err}", resolved_target.display()))
+            RunError::Eval(format!("verifying sealed wrapper '{}': {err}", canonical_target.display()))
         })?;
         ("sealed", sealed, None)
     };
@@ -204,24 +207,33 @@ pub(super) fn run_verify(sealed_bin: &Path, output_format: OutputFormat) -> Resu
     let resolved_bin = resolve_clean_abs_path(sealed_bin)?;
     let mut errors = Vec::<String>::new();
 
-    let (raw, bin_mode_valid) = match read_regular_utf8_nofollow(&resolved_bin, MAX_SEALED_WRAPPER_BYTES) {
-        Ok((text, meta)) => {
-            let mut mode_ok = true;
-            if !is_executable_metadata(&meta) {
-                errors.push(format!("sealed wrapper '{}' is missing execute permission bit", resolved_bin.display()));
-                mode_ok = false;
+    let (raw, bin_mode_valid) = match fs::canonicalize(&resolved_bin) {
+        Ok(canonical_bin) => match read_regular_utf8_nofollow(&canonical_bin, MAX_SEALED_WRAPPER_BYTES) {
+            Ok((text, meta)) => {
+                let mut mode_ok = true;
+                if !is_executable_metadata(&meta) {
+                    errors.push(format!(
+                        "sealed wrapper '{}' is missing execute permission bit",
+                        canonical_bin.display()
+                    ));
+                    mode_ok = false;
+                }
+                if has_unsafe_mode_bits(&meta) {
+                    errors.push(format!(
+                        "sealed wrapper '{}' has forbidden special or world-writable mode bits",
+                        canonical_bin.display()
+                    ));
+                    mode_ok = false;
+                }
+                (Some(text), mode_ok)
             }
-            if has_unsafe_mode_bits(&meta) {
-                errors.push(format!(
-                    "sealed wrapper '{}' has forbidden special or world-writable mode bits",
-                    resolved_bin.display()
-                ));
-                mode_ok = false;
+            Err(err) => {
+                errors.push(format!("reading sealed wrapper '{}': {}", canonical_bin.display(), err.message()));
+                (None, false)
             }
-            (Some(text), mode_ok)
-        }
+        },
         Err(err) => {
-            errors.push(format!("reading sealed wrapper '{}': {}", resolved_bin.display(), err.message()));
+            errors.push(format!("resolving sealed wrapper '{}': {err}", resolved_bin.display()));
             (None, false)
         }
     };
