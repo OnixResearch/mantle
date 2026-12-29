@@ -181,6 +181,14 @@ pub fn parse_and_verify_sealed_executable(content: &str) -> Result<SealedWrapper
     })?;
     validate_sealed_wrapper(&sealed)?;
     verify_sealed_digest(&sealed)?;
+    let canonical_line = serde_json::to_string(&sealed).map_err(|err| WrapCoreError::SerializationFailed {
+        reason: err.to_string(),
+    })?;
+    if !constant_time_eq(payload.as_bytes(), canonical_line.as_bytes()) {
+        return Err(WrapCoreError::InvalidSealedFormat {
+            reason: String::from("sealed wrapper JSON payload must match canonical single-line form"),
+        });
+    }
     Ok(sealed)
 }
 
@@ -259,7 +267,8 @@ fn verify_sealed_digest(sealed: &SealedWrapper) -> Result<(), WrapCoreError> {
     Ok(())
 }
 
-fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+/// Constant-time byte slice equality check for cryptographic digests and canonical payloads.
+pub fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     if lhs.len() != rhs.len() {
         return false;
     }

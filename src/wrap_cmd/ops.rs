@@ -7,10 +7,8 @@ use std::path::PathBuf;
 
 use mantle_application_contract::OutputFormat;
 use mantle_wrap_core::FilePermissions;
-use mantle_wrap_core::MAX_CONFIG_FILE_BYTES;
 use mantle_wrap_core::SealedWrapper;
 use mantle_wrap_core::WrapperCredential;
-use mantle_wrap_core::content_blake3;
 use mantle_wrap_core::parse_and_verify_sealed_executable;
 use mantle_wrap_core::render_sealed_executable;
 use mantle_wrap_core::resolve_wrapper;
@@ -20,14 +18,16 @@ use crate::errors::RunError;
 use crate::wrap_cmd::io::MAX_SEALED_WRAPPER_BYTES;
 use crate::wrap_cmd::io::atomic_write_bytes;
 use crate::wrap_cmd::io::has_extension_ci;
+use crate::wrap_cmd::io::has_unsafe_mode_bits;
 use crate::wrap_cmd::io::is_executable_metadata;
 use crate::wrap_cmd::io::load_wrapper_spec;
 use crate::wrap_cmd::io::materialize_config_files;
 use crate::wrap_cmd::io::path_to_utf8;
-use crate::wrap_cmd::io::read_bounded_bytes;
-use crate::wrap_cmd::io::read_bounded_utf8;
+use crate::wrap_cmd::io::read_regular_utf8_nofollow;
 use crate::wrap_cmd::io::resolve_clean_abs_path;
 use crate::wrap_cmd::io::validate_cli_path;
+use crate::wrap_cmd::io::verify_config_files_on_disk;
+use crate::wrap_cmd::io::verify_existing_dir_not_symlink;
 use crate::wrap_cmd::io::verify_no_symlink_escape;
 
 pub const WRAP_INSPECT_SCHEMA: &str = "mantle.wrapper-inspect.v1";
@@ -97,7 +97,12 @@ pub(super) fn run_inspect(
             .map_err(|err| RunError::Eval(format!("resolving wrapper spec {}: {err}", spec_abs.display())))?;
         ("spec", resolved.sealed, Some(resolved.flag_order))
     } else {
-        let raw = read_bounded_utf8(&resolved_target, MAX_SEALED_WRAPPER_BYTES)?;
+        if explicit_config_dir.is_some() {
+            return Err(RunError::Eval(
+                "--config-dir cannot be used when inspecting an already-built sealed wrapper executable".to_string(),
+            ));
+        }
+        let (raw, _) = read_regular_utf8_nofollow(&resolved_target, MAX_SEALED_WRAPPER_BYTES)?;
         let sealed = parse_and_verify_sealed_executable(&raw).map_err(|err| {
             RunError::Eval(format!("verifying sealed wrapper '{}': {err}", resolved_target.display()))
         })?;
@@ -145,6 +150,8 @@ pub(super) fn run_build(
     validate_cli_path(out_dir, "--out")?;
     let (spec, _) = load_wrapper_spec(spec_path)?;
     let abs_out = resolve_clean_abs_path(out_dir)?;
+    verify_existing_dir_not_symlink(&abs_out, "--out")?;
+
     let config_dir = abs_out.join("config");
     let config_dir_str = path_to_utf8(&config_dir, "output config_dir")?;
 
@@ -154,9 +161,15 @@ pub(super) fn run_build(
     let sealed_text = render_sealed_executable(&mantle_bin_str, &resolved.sealed)
         .map_err(|err| RunError::Eval(format!("rendering sealed wrapper executable: {err}")))?;
 
+    // Guard both `<out>/bin/<bin_name>` and `<out>/config/<rel>` against symlink escapes BEFORE
+    // writing.
+    let bin_rel = Path::new("bin").join(&resolved.sealed.bin_name);
+    verify_no_symlink_escape(&abs_out, &bin_rel, "wrapper bin output")?;
+    verify_existing_dir_not_symlink(&abs_out.join("bin"), "wrapper bin directory")?;
+
     // Write config files first, then atomically publish the sealed executable.
-    materialize_config_files(&config_dir, &resolved.config_files)?;
-    let bin_path = abs_out.join("bin").join(&resolved.sealed.bin_name);
+    materialize_config_files(&abs_out, Some(Path::new("config")), &config_dir, &resolved.config_files)?;
+    let bin_path = abs_out.join(&bin_rel);
     atomic_write_bytes(&bin_path, sealed_text.as_bytes(), FilePermissions::EXECUTABLE_DEFAULT.mode())?;
 
     let config_file_count = resolved.config_files.len();
@@ -191,11 +204,25 @@ pub(super) fn run_verify(sealed_bin: &Path, output_format: OutputFormat) -> Resu
     let resolved_bin = resolve_clean_abs_path(sealed_bin)?;
     let mut errors = Vec::<String>::new();
 
-    let raw = match read_bounded_utf8(&resolved_bin, MAX_SEALED_WRAPPER_BYTES) {
-        Ok(text) => Some(text),
+    let (raw, bin_mode_valid) = match read_regular_utf8_nofollow(&resolved_bin, MAX_SEALED_WRAPPER_BYTES) {
+        Ok((text, meta)) => {
+            let mut mode_ok = true;
+            if !is_executable_metadata(&meta) {
+                errors.push(format!("sealed wrapper '{}' is missing execute permission bit", resolved_bin.display()));
+                mode_ok = false;
+            }
+            if has_unsafe_mode_bits(&meta) {
+                errors.push(format!(
+                    "sealed wrapper '{}' has forbidden special or world-writable mode bits",
+                    resolved_bin.display()
+                ));
+                mode_ok = false;
+            }
+            (Some(text), mode_ok)
+        }
         Err(err) => {
             errors.push(format!("reading sealed wrapper '{}': {}", resolved_bin.display(), err.message()));
-            None
+            (None, false)
         }
     };
 
@@ -224,7 +251,7 @@ pub(super) fn run_verify(sealed_bin: &Path, output_format: OutputFormat) -> Resu
         config_files_valid = all_ok;
     }
 
-    let ok = seal_valid && executable_valid && config_files_valid && errors.is_empty();
+    let ok = bin_mode_valid && seal_valid && executable_valid && config_files_valid && errors.is_empty();
     let payload = VerifyPayload {
         schema: WRAP_VERIFY_SCHEMA,
         ok,
@@ -265,57 +292,6 @@ fn verify_target_executable(executable: &str, errors: &mut Vec<String>) -> bool 
             false
         }
     }
-}
-
-fn verify_config_files_on_disk(sealed: &SealedWrapper, errors: &mut Vec<String>) -> (usize, bool) {
-    if sealed.config_files_digests.is_empty() {
-        return (0, true);
-    }
-    let config_dir = Path::new(&sealed.config_dir);
-    let mut checked: usize = 0;
-    let mut all_valid = true;
-
-    for (rel_path, expected_digest) in &sealed.config_files_digests {
-        checked = checked.saturating_add(1);
-        let rel = Path::new(rel_path);
-        if let Err(err) = verify_no_symlink_escape(config_dir, rel, "config_dir") {
-            errors.push(format!("config file '{rel_path}': {}", err.message()));
-            all_valid = false;
-            continue;
-        }
-        let full_path = config_dir.join(rel);
-        let meta = match fs::symlink_metadata(&full_path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                errors.push(format!("missing config file '{}': {err}", full_path.display()));
-                all_valid = false;
-                continue;
-            }
-        };
-        if !meta.is_file() {
-            errors.push(format!("config file '{}' is not a regular file", full_path.display()));
-            all_valid = false;
-            continue;
-        }
-        let bytes = match read_bounded_bytes(&full_path, u64::from(MAX_CONFIG_FILE_BYTES)) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                errors.push(format!("reading config file '{}': {}", full_path.display(), err.message()));
-                all_valid = false;
-                continue;
-            }
-        };
-        let actual_digest = content_blake3(&bytes);
-        if actual_digest != *expected_digest {
-            errors.push(format!(
-                "config file '{}' BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}",
-                full_path.display()
-            ));
-            all_valid = false;
-        }
-    }
-
-    (checked, all_valid)
 }
 
 fn resolve_inspect_config_dir(explicit: Option<&Path>, spec_abs: &Path) -> Result<PathBuf, RunError> {

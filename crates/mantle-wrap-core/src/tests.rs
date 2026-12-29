@@ -215,18 +215,31 @@ fn kahn_dag_rejects_cycles_self_loops_and_unknown_targets() {
     dup.flags = vec![
         FlagNode {
             id: String::from("same"),
-            args: vec![],
+            args: vec![String::from("-a")],
             before: vec![],
             after: vec![],
         },
         FlagNode {
             id: String::from("same"),
-            args: vec![],
+            args: vec![String::from("-b")],
             before: vec![],
             after: vec![],
         },
     ];
     assert!(matches!(resolve_wrapper(&dup, "/opt/cfg"), Err(WrapCoreError::DuplicateFlagId { .. })));
+
+    // Empty flag args rejected (LOW-3a)
+    let mut empty_args = sample_spec();
+    empty_args.flags = vec![FlagNode {
+        id: String::from("noop"),
+        args: vec![],
+        before: vec![],
+        after: vec![],
+    }];
+    assert!(matches!(
+        resolve_wrapper(&empty_args, "/opt/cfg"),
+        Err(WrapCoreError::InvalidToken { field, .. }) if field == "flags.args"
+    ));
 }
 
 #[test]
@@ -273,6 +286,24 @@ fn sealed_executable_detects_tampering_and_enforces_shebang_limit() {
     let bad_shebang = ok_rendered.replacen(" wrap-exec\n", " run\n", 1);
     assert!(matches!(
         parse_and_verify_sealed_executable(&bad_shebang),
+        Err(WrapCoreError::InvalidSealedFormat { .. })
+    ));
+
+    // Line-2 whitespace smuggling fails closed (LOW-4).
+    let (shebang, rest) = ok_rendered.split_once('\n').expect("shebang + json");
+    let leading_ws = format!("{shebang}\n {rest}");
+    assert!(matches!(
+        parse_and_verify_sealed_executable(&leading_ws),
+        Err(WrapCoreError::InvalidSealedFormat { .. })
+    ));
+    let trailing_ws = format!("{shebang}\n{} \n", rest.trim_end_matches('\n'));
+    assert!(matches!(
+        parse_and_verify_sealed_executable(&trailing_ws),
+        Err(WrapCoreError::InvalidSealedFormat { .. })
+    ));
+    let interior_ws = ok_rendered.replacen(":\"", ": \"", 1);
+    assert!(matches!(
+        parse_and_verify_sealed_executable(&interior_ws),
         Err(WrapCoreError::InvalidSealedFormat { .. })
     ));
 }
@@ -329,6 +360,12 @@ fn validation_rejects_malformed_specs_paths_permissions_and_credentials() {
     let mut bad_exec = sample_spec();
     bad_exec.executable = String::from("bin/app");
     assert!(matches!(bad_exec.validate(), Err(WrapCoreError::InvalidPath { .. })));
+
+    // Leading double-slash absolute paths rejected (LOW-1)
+    let mut double_slash_exec = sample_spec();
+    double_slash_exec.executable = String::from("//usr/bin/hx");
+    assert!(matches!(double_slash_exec.validate(), Err(WrapCoreError::InvalidPath { .. })));
+    assert!(matches!(resolve_wrapper(&sample_spec(), "//opt/cfg"), Err(WrapCoreError::InvalidPath { .. })));
 
     // Colon in path_prepend rejected
     let mut bad_path = sample_spec();

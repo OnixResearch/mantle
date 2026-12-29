@@ -55,6 +55,7 @@ pub use schema::WrapperCredential;
 pub use schema::WrapperSpec;
 pub use seal::compute_exec_env;
 pub use seal::compute_sealed_digest;
+pub use seal::constant_time_eq;
 pub use seal::content_blake3;
 pub use seal::parse_and_verify_sealed_executable;
 pub use seal::render_sealed_executable;

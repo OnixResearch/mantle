@@ -103,7 +103,9 @@ pub(crate) fn validate_absolute_path(field: &str, path: &str, forbid_colon: bool
     if forbid_colon && path.contains(':') {
         return Err(invalid_path(field, path, "PATH directory entries must not contain ':'"));
     }
-    let trimmed = path.trim_start_matches('/');
+    let Some(trimmed) = path.strip_prefix('/') else {
+        return Err(invalid_path(field, path, "must be an absolute path starting with '/'"));
+    };
     if trimmed.is_empty() {
         return Err(invalid_path(field, path, "root '/' alone is not valid"));
     }
@@ -261,6 +263,9 @@ fn validate_flags(flags: &[FlagNode]) -> Result<(), WrapCoreError> {
         }
         if !ids.insert(node.id.as_str()) {
             return Err(WrapCoreError::DuplicateFlagId { id: node.id.clone() });
+        }
+        if node.args.is_empty() {
+            return Err(invalid_token("flags.args", &node.id, "flag args must not be empty"));
         }
         check_bound(node.args.len(), MAX_FLAG_ARGS, "flags.args")?;
         for arg in &node.args {

@@ -1,5 +1,4 @@
-//! Bounded I/O, Nickel/JSON wrapper spec loading, and atomic file materialization for `mantle
-//! wrap`.
+//! Bounded I/O, Nickel/JSON wrapper spec loading, O_NOFOLLOW verification, and atomic writes.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,8 +12,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use mantle_wrap_core::MAX_CONFIG_FILE_BYTES;
+use mantle_wrap_core::SealedWrapper;
 use mantle_wrap_core::WrapperConfigFile;
 use mantle_wrap_core::WrapperSpec;
+use mantle_wrap_core::constant_time_eq;
+use mantle_wrap_core::content_blake3;
 use mantle_wrap_core::validate_relative_config_path;
 
 use crate::cli::current_dir_or_error;
@@ -25,17 +27,13 @@ pub(super) const MAX_EVALUATED_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_SEALED_WRAPPER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEMP_ATTEMPTS: u32 = 64;
 const TEMP_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const UNSAFE_MODE_BITS_MASK: u32 = 0o7002;
 
 /// Load and strictly validate a `.ncl` or `.json` `mantle.wrapper.v1` specification.
 pub(super) fn load_wrapper_spec(path: &Path) -> Result<(WrapperSpec, PathBuf), RunError> {
     validate_cli_path(path, "wrapper spec path")?;
     let resolved = resolve_clean_abs_path(path)?;
-    let meta = fs::metadata(&resolved).map_err(|err| {
-        RunError::Eval(format!("wrapper spec does not exist or cannot be read ({}): {err}", resolved.display()))
-    })?;
-    if !meta.is_file() {
-        return Err(RunError::Eval(format!("wrapper spec is not a regular file: {}", resolved.display())));
-    }
     let json_text = if has_extension_ci(&resolved, "ncl") {
         evaluate_nickel_spec(&resolved)?
     } else if has_extension_ci(&resolved, "json") {
@@ -79,23 +77,14 @@ fn evaluate_nickel_spec(file: &Path) -> Result<String, RunError> {
     Ok(json_text)
 }
 
-/// Read bounded bytes from `path`, failing closed if the file exceeds `max_bytes`.
+/// Read bounded bytes from `path`, verifying `file.metadata()?.is_file()` on the opened fd.
 pub(super) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
     let file = File::open(path).map_err(|err| RunError::Internal(format!("opening {}: {err}", path.display())))?;
-    let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|err| RunError::Internal(format!("reading {}: {err}", path.display())))?;
-    let len_u64 = u64::try_from(bytes.len())
-        .map_err(|_| RunError::Internal(format!("file {} size overflows u64", path.display())))?;
-    if len_u64 > max_bytes {
-        return Err(RunError::Eval(format!(
-            "file {} exceeds maximum bounded read size of {max_bytes} bytes",
-            path.display()
-        )));
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat {}: {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
     }
-    Ok(bytes)
+    read_file_bounded(file, path, max_bytes)
 }
 
 /// Read bounded UTF-8 text from `path`.
@@ -104,24 +93,138 @@ pub(super) fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, R
     String::from_utf8(bytes).map_err(|err| RunError::Eval(format!("file {} is not valid UTF-8: {err}", path.display())))
 }
 
-/// Materialize validated config files atomically under `config_dir` with declared permissions.
+/// Open `path` with `O_NOFOLLOW` on Unix, verify `file.metadata()?.is_file()` on the opened fd,
+/// and return `(bytes, metadata)`.
+pub(super) fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, fs::Metadata), RunError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|err| RunError::Internal(format!("opening '{}' (no-follow): {err}", path.display())))?;
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat '{}': {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
+    }
+    let bytes = read_file_bounded(file, path, max_bytes)?;
+    Ok((bytes, meta))
+}
+
+/// Open `path` with `O_NOFOLLOW` on Unix, verify regular file on the fd, and decode bounded UTF-8.
+pub(super) fn read_regular_utf8_nofollow(path: &Path, max_bytes: u64) -> Result<(String, fs::Metadata), RunError> {
+    let (bytes, meta) = read_regular_file_nofollow(path, max_bytes)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| RunError::Eval(format!("file {} is not valid UTF-8: {err}", path.display())))?;
+    Ok((text, meta))
+}
+
+/// Verify all materialized `sealed.config_files_digests` on disk:
+/// - `sealed.config_dir` is an existing non-symlink directory
+/// - zero symlink traversal from `config_dir` to each leaf
+/// - leaf opened with `O_NOFOLLOW` + `file.metadata()?.is_file()`
+/// - zero special or world-writable mode bits (`mode & 0o7002 == 0`)
+/// - constant-time BLAKE3 digest match against `config_files_digests`
+pub(super) fn verify_config_files_on_disk(sealed: &SealedWrapper, errors: &mut Vec<String>) -> (usize, bool) {
+    if sealed.config_files_digests.is_empty() {
+        return (0, true);
+    }
+    let config_dir = Path::new(&sealed.config_dir);
+    let total = sealed.config_files_digests.len();
+    match fs::symlink_metadata(config_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            errors.push(format!("config_dir '{}' must not be a symlink", config_dir.display()));
+            return (total, false);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            errors.push(format!("config_dir '{}' is not a directory", config_dir.display()));
+            return (total, false);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            errors.push(format!("config_dir '{}' missing or unreadable: {err}", config_dir.display()));
+            return (total, false);
+        }
+    }
+
+    let mut checked: usize = 0;
+    let mut all_valid = true;
+
+    for (rel_path, expected_digest) in &sealed.config_files_digests {
+        checked = checked.saturating_add(1);
+        if let Err(err) = validate_relative_config_path(rel_path) {
+            errors.push(format!("invalid config file path '{rel_path}': {err}"));
+            all_valid = false;
+            continue;
+        }
+        let rel = Path::new(rel_path);
+        if let Err(err) = verify_no_symlink_escape(config_dir, rel, "config_dir") {
+            errors.push(format!("config file '{rel_path}': {}", err.message()));
+            all_valid = false;
+            continue;
+        }
+        let full_path = config_dir.join(rel);
+        let (bytes, meta) = match read_regular_file_nofollow(&full_path, u64::from(MAX_CONFIG_FILE_BYTES)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                errors.push(format!("config file '{}': {}", full_path.display(), err.message()));
+                all_valid = false;
+                continue;
+            }
+        };
+        if has_unsafe_mode_bits(&meta) {
+            errors.push(format!(
+                "config file '{}' has forbidden special or world-writable mode bits",
+                full_path.display()
+            ));
+            all_valid = false;
+            continue;
+        }
+        let actual_digest = content_blake3(&bytes);
+        if !constant_time_eq(actual_digest.as_bytes(), expected_digest.as_bytes()) {
+            errors.push(format!(
+                "config file '{}' BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}",
+                full_path.display()
+            ));
+            all_valid = false;
+        }
+    }
+
+    (checked, all_valid)
+}
+
+/// Materialize validated config files atomically under `config_dir` with declared permissions,
+/// verifying zero symlink escapes starting from `guard_root` (including `rel_prefix` such as
+/// `"config"` when building under `--out`).
 pub(super) fn materialize_config_files(
+    guard_root: &Path,
+    rel_prefix: Option<&Path>,
     config_dir: &Path,
     files: &BTreeMap<String, WrapperConfigFile>,
 ) -> Result<(), RunError> {
     if files.is_empty() {
         return Ok(());
     }
+    if let Some(prefix) = rel_prefix {
+        verify_no_symlink_escape(guard_root, prefix, "wrapper config_dir")?;
+    }
+    verify_existing_dir_not_symlink(config_dir, "wrapper config_dir")?;
     fs::create_dir_all(config_dir)
         .map_err(|err| RunError::Internal(format!("creating config directory '{}': {err}", config_dir.display())))?;
     for (rel_path, cfg_file) in files {
         validate_relative_config_path(rel_path).map_err(|err| RunError::Eval(err.to_string()))?;
         let rel = Path::new(rel_path);
-        verify_no_symlink_escape(config_dir, rel, "wrapper config_files")?;
+        let guarded_rel = match rel_prefix {
+            Some(prefix) => prefix.join(rel),
+            None => rel.to_path_buf(),
+        };
+        verify_no_symlink_escape(guard_root, &guarded_rel, "wrapper config_files")?;
         let dest = config_dir.join(rel);
-        if u32::try_from(cfg_file.content.len()).is_err_and(|_| true)
-            || u32::try_from(cfg_file.content.len()).is_ok_and(|n| n > MAX_CONFIG_FILE_BYTES)
-        {
+        let within_cap = u32::try_from(cfg_file.content.len()).is_ok_and(|n| n <= MAX_CONFIG_FILE_BYTES);
+        if !within_cap {
             return Err(RunError::Eval(format!(
                 "config file '{rel_path}' exceeds maximum size of {MAX_CONFIG_FILE_BYTES} bytes"
             )));
@@ -129,6 +232,21 @@ pub(super) fn materialize_config_files(
         atomic_write_bytes(&dest, cfg_file.content.as_bytes(), cfg_file.permissions.mode())?;
     }
     Ok(())
+}
+
+/// Verify that if `dir` already exists on disk, it is a real non-symlink directory.
+pub(super) fn verify_existing_dir_not_symlink(dir: &Path, label: &str) -> Result<(), RunError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(RunError::Eval(format!("{label} '{}' must not be a symlink", dir.display())))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            Err(RunError::Eval(format!("{label} '{}' exists and is not a directory", dir.display())))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(RunError::Internal(format!("inspecting {label} '{}': {err}", dir.display()))),
+    }
 }
 
 /// Atomically write `bytes` with POSIX `mode` to `dest` via sibling temp file + `sync_all` +
@@ -251,7 +369,8 @@ pub(super) fn set_private_dir_mode(path: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-/// Return `true` when `meta` represents an executable file (at least one execute bit on Unix).
+/// Return `true` when `meta` represents an executable regular file (at least one execute bit on
+/// Unix).
 pub(super) fn is_executable_metadata(meta: &fs::Metadata) -> bool {
     if !meta.is_file() {
         return false;
@@ -265,6 +384,38 @@ pub(super) fn is_executable_metadata(meta: &fs::Metadata) -> bool {
     {
         true
     }
+}
+
+/// Return `true` when `meta` has any special (setuid/setgid/sticky) or world-writable mode bits
+/// (`mode & 0o7002 != 0`).
+pub(super) fn has_unsafe_mode_bits(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & UNSAFE_MODE_BITS_MASK) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn read_file_bounded(file: File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, RunError> {
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| RunError::Internal(format!("reading {}: {err}", path.display())))?;
+    let len_u64 = u64::try_from(bytes.len())
+        .map_err(|_| RunError::Internal(format!("file {} size overflows u64", path.display())))?;
+    if len_u64 > max_bytes {
+        return Err(RunError::Eval(format!(
+            "file {} exceeds maximum bounded read size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<(), RunError> {
