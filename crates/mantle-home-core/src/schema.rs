@@ -464,8 +464,12 @@ pub fn validate_unit_name(name: &str) -> Result<(), HomeError> {
     let Some(stem) = name.strip_suffix(suffix) else {
         return Err(invalid_unit(name, "unit name must end with .service, .path, .timer, .socket, or .target"));
     };
-    if stem.is_empty() || stem.starts_with('.') || stem.starts_with('-') || stem.ends_with('.') {
-        return Err(invalid_unit(name, "unit name stem must be non-empty and must not start with '.' or '-'"));
+    let is_first_ok = stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    if !is_first_ok || stem.ends_with('.') {
+        return Err(invalid_unit(
+            name,
+            "unit name stem must start with an ASCII alphanumeric character and not end with '.'",
+        ));
     }
     let is_valid_chars = stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
     if !is_valid_chars {
@@ -513,7 +517,8 @@ pub fn is_valid_systemd_user_drop_in_path(rel_path: &str) -> bool {
     let Some(stem) = file_name.strip_suffix(".conf") else {
         return false;
     };
-    if stem.is_empty() || stem.starts_with('.') || stem.starts_with('-') || stem.ends_with('.') {
+    let is_first_ok = stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    if !is_first_ok || stem.ends_with('.') {
         return false;
     }
     stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -668,6 +673,13 @@ fn validate_reload_hooks(hooks: &BTreeMap<String, Vec<String>>) -> Result<(), Ho
     Ok(())
 }
 
+fn is_under_systemd_user_drop_in_dir(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(SYSTEMD_USER_UNIT_DIR).and_then(|s| s.strip_prefix('/')) else {
+        return false;
+    };
+    rest.split('/').next().is_some_and(|seg| seg.ends_with(".d"))
+}
+
 fn validate_files(
     files: &BTreeMap<String, HomeFileSpec>,
     hooks: &BTreeMap<String, Vec<String>>,
@@ -675,6 +687,13 @@ fn validate_files(
     check_count_bound(files.len(), MAX_FILES, "files")?;
     for (path, spec) in files {
         validate_relative_home_path("files", path)?;
+        if is_under_systemd_user_drop_in_dir(path) && !is_valid_systemd_user_drop_in_path(path) {
+            return Err(invalid_rel(
+                "files",
+                path,
+                "systemd user drop-in path must match .config/systemd/user/<valid-unit>.d/<valid-name>.conf",
+            ));
+        }
         validate_file_spec(path, spec, hooks)?;
     }
     Ok(())

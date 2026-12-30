@@ -426,7 +426,7 @@ fn relocate_single_file_entry(
         source_store: cleaned_source.parent(),
         self_entry_basename: request.preserve_basename.then_some(source_basename),
         self_package_suffix: Some(package_name),
-        self_entry_dir: Some(cleaned_source),
+        self_entry_dir: None,
     };
     let stage_ctx = StageFileContext {
         normalized_dest,

@@ -2543,4 +2543,91 @@ mod tests {
         unlock_writable_recursive(&dest_store);
         unlock_writable_recursive(&dest_store_2);
     }
+
+    #[test]
+    fn graduate_closure_existing_32e_entry_with_missing_subdir_fails_closed_and_traversal_rejected_and_non_preserve_keeps_self()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let e32 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        // Case 1: An actual 32-e store entry EXISTS on disk in source_store, so a missing
+        // subdirectory inside it MUST fail closed with MissingRunpathDependency (never dropped).
+        let existing_e32_dep = format!("{e32}-real-e32-dep-1.0");
+        fs::create_dir_all(fake_nix.join(&existing_e32_dep).join("lib")).expect("mkdir existing e32 dep");
+        let app = "aaaa1111aaaa1111aaaa1111aaaa1111-app-e32-1.0";
+        fs::create_dir_all(fake_nix.join(app).join("bin")).expect("mkdir app");
+        let app_elf =
+            build_synthetic_elf64(EM_X86_64, None, Some(&format!("/nix/store/{existing_e32_dep}/missing-subdir")), &[
+                "libc.so.6",
+            ]);
+        fs::write(fake_nix.join(app).join("bin/app"), &app_elf).expect("write app");
+
+        let dest_store_1 = temp.path().join("mantle-store-1");
+        let err = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[fake_nix.join(app)],
+            dest_store: &dest_store_1,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 1,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("existing 32-e entry with missing RUNPATH subdir must fail closed");
+        assert!(matches!(err, ClosureGraduateError::MissingRunpathDependency { .. }));
+        unlock_writable_recursive(&dest_store_1);
+
+        // Case 2: `..` traversal in a 32-e placeholder subpath MUST be rejected (never rewritten to
+        // self or probing outside the store entry), while valid self-matching subpath succeeds.
+        let libidn2 = "bbbb2222bbbb2222bbbb2222bbbb2222-libidn2-2.3.8";
+        fs::create_dir_all(fake_nix.join(libidn2).join("lib")).expect("mkdir libidn2");
+        let traversal_rp = format!(
+            "/nix/store/{e32}-libidn2-2.3.8/lib:/nix/store/{e32}-libidn2-2.3.8/lib/../../etc:/nix/store/{e32}-libidn2-2.3.8/../escape"
+        );
+        let lib_elf = build_synthetic_elf64(EM_X86_64, None, Some(&traversal_rp), &["libc.so.6"]);
+        fs::write(fake_nix.join(libidn2).join("lib/libidn2.so.0.4.0"), &lib_elf).expect("write libidn2");
+
+        let dest_store_2 = temp.path().join("mantle-store-2");
+        let witness = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[fake_nix.join(libidn2)],
+            dest_store: &dest_store_2,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 1,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect("libidn2 with traversal placeholder must reject traversal segments and graduate cleanly");
+        assert_eq!(witness.runpath_dirs_verified(), 1);
+        let lib_w = verify_relocatable_elf64_file(&dest_store_2.join(libidn2).join("lib/libidn2.so.0.4.0"))
+            .expect("verify libidn2");
+        assert_eq!(
+            lib_w.runpath(),
+            Some(format!("{}/{libidn2}/lib", dest_store_2.display()).as_str()),
+            "traversal placeholder segments must never be rewritten into RUNPATH"
+        );
+        unlock_writable_recursive(&dest_store_2);
+
+        // Case 3: `relocate_store_entry_immutable` with `preserve_basename: false` MUST preserve
+        // self-matching 32-e CA `lib/` RUNPATH via `$ORIGIN/../lib` instead of dropping it.
+        let dest_store_3 = temp.path().join("mantle-store-3");
+        let receipt =
+            crate::store_relocate::relocate_store_entry_immutable(&crate::store_relocate::RelocateStoreEntryRequest {
+                source_path: &fake_nix.join(libidn2),
+                dest_store: &dest_store_3,
+                preserve_basename: false,
+                provenance: None,
+            })
+            .expect("relocate_store_entry_immutable preserve_basename=false must succeed");
+        let np_w = verify_relocatable_elf64_file(&receipt.dest_path.join("lib/libidn2.so.0.4.0"))
+            .expect("verify non-preserve libidn2");
+        assert_eq!(
+            np_w.runpath(),
+            Some("$ORIGIN/../lib"),
+            "preserve_basename=false must preserve self-matching 32-e CA lib dir via $ORIGIN"
+        );
+        unlock_writable_recursive(&dest_store_3);
+    }
 }

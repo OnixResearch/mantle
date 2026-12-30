@@ -2055,6 +2055,8 @@ fn systemd_user_drop_in_files_classify_as_immutable_and_reject_invalid_drop_ins(
         ".config/systemd/user/ssh-clipboard.service.d/50-bad.txt",
         ".config/systemd/user/ssh-clipboard.service.d/.hidden.conf",
         ".config/systemd/user/ssh-clipboard.service.d/-leading-dash.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/_leading-underscore.conf",
+        ".config/systemd/user/_bad.service.d/50-bad.conf",
         ".config/systemd/user/ssh-clipboard.service.d/bad..name.conf",
         ".config/systemd/user/ssh-clipboard.service.d/bad space.conf",
     ];
@@ -2064,6 +2066,44 @@ fn systemd_user_drop_in_files_classify_as_immutable_and_reject_invalid_drop_ins(
             classify_hm_entry(path),
             HmEntryDisposition::Skip(HmSkipReason::InvalidUserUnit),
             "invalid drop-in must skip as InvalidUserUnit: {path}"
+        );
+    }
+    assert!(crate::validate_unit_name("_bad.service").is_err(), "leading underscore unit name must fail closed");
+
+    // Manifest schema `validate_files` must also reject invalid drop-ins directly in JSON/Nickel
+    // manifests.
+    for bad_manifest_path in [
+        ".config/systemd/user/bad.mount.d/50.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/nested/50.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/_override.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/50.txt",
+        ".config/systemd/user/ssh-clipboard.service.d",
+    ] {
+        let mut bad_files = BTreeMap::new();
+        bad_files.insert(String::from(bad_manifest_path), HomeFileSpec {
+            mode: FileOwnershipMode::Immutable,
+            source_path: None,
+            content: Some(String::from("[Service]\n")),
+            permissions: Some(FilePermissions::IMMUTABLE_DEFAULT),
+            reload_hook: None,
+            blake3: None,
+        });
+        let bad_manifest = HomeManifest {
+            schema: String::from(HOME_MANIFEST_SCHEMA),
+            version: HOME_MANIFEST_VERSION,
+            user: String::from("brittonr"),
+            home_dir: None,
+            packages: Vec::new(),
+            files: bad_files,
+            user_units: BTreeMap::new(),
+            enabled_user_units: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            preflight_workflow: None,
+            reload_hooks: BTreeMap::new(),
+        };
+        assert!(
+            bad_manifest.validate().is_err(),
+            "manifest.validate() must reject invalid systemd drop-in path: {bad_manifest_path}"
         );
     }
 
@@ -2147,12 +2187,41 @@ fn completion_and_man_paths_exempt_from_filename_secret_heuristic_but_still_cont
             source_path: None,
             blake3: None,
         },
+        // Secret basenames inside completions/ or man/ MUST STILL fail closed as PlaintextSecret!
+        HmImportedFile {
+            rel_path: String::from(".config/fish/completions/.env"),
+            content: Some(String::from("PLAIN=1\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".local/share/man/.netrc"),
+            content: Some(String::from("machine example.com\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/fish/completions/oauth_creds.json"),
+            content: Some(String::from("{}\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".local/share/man/man1/api_token"),
+            content: Some(String::from("plain\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
     ];
 
     let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
     assert_eq!(build.summary.immutable_count, 3);
-    assert_eq!(build.summary.skipped_count, 3);
-    assert_eq!(build.summary.skipped_secrets_count, 3);
+    assert_eq!(build.summary.skipped_count, 7);
+    assert_eq!(build.summary.skipped_secrets_count, 7);
     assert!(
         build
             .manifest

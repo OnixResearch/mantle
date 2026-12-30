@@ -148,7 +148,13 @@ pub fn parse_nixpkgs_ca_placeholder_rest(entry_and_rest: &str) -> Option<(&str, 
         None => (entry_and_rest, None),
     };
     let pkg_suffix = entry_basename.strip_prefix(NIXPKGS_CA_PLACEHOLDER_HASH)?.strip_prefix('-')?;
-    if pkg_suffix.is_empty() {
+    if pkg_suffix.is_empty()
+        || pkg_suffix == "."
+        || pkg_suffix == ".."
+        || pkg_suffix.contains("..")
+        || pkg_suffix.contains('\\')
+        || pkg_suffix.contains('\0')
+    {
         return None;
     }
     let clean_subpath = raw_subpath.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
@@ -371,7 +377,7 @@ pub fn relocate_elf64_bytes_with_context(
 ) -> Result<(Vec<u8>, ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
     let normalized_dest = validate_mode(mode)?;
     let arch = validate_elf64_le_supported_arch(elf_bytes)?;
-    let origin_up = resolve_origin_up_depth(logical_path, None, mode);
+    let origin_up = resolve_origin_up_depth(logical_path, placeholder_ctx.and_then(|c| c.self_entry_dir), mode);
     if origin_up > MAX_REL_UP_DEPTH {
         return Err(RunError::Build(format!(
             "$ORIGIN relative-up depth {origin_up} exceeds maximum bound {MAX_REL_UP_DEPTH}"
@@ -1164,7 +1170,7 @@ fn rewrite_runpath_segment(
         let source_store_str = ctx.source_store.and_then(|p| p.to_str()).map(|s| s.trim_end_matches('/'));
         if let Some((matched_store, pkg_suffix, clean_subpath)) =
             split_placeholder_segment(part, normalized_dest, source_store_str)
-            && !placeholder_exists_in_source_store(matched_store, ctx.source_store, pkg_suffix, clean_subpath)
+            && !placeholder_exists_in_source_store(matched_store, ctx.source_store, pkg_suffix)
         {
             return resolve_or_drop_placeholder(mode, origin_up_depth, normalized_dest, ctx, pkg_suffix, clean_subpath);
         }
@@ -1195,26 +1201,19 @@ fn split_placeholder_segment<'a>(
     None
 }
 
-fn placeholder_exists_in_source_store(
-    matched_store: &str,
-    source_store: Option<&Path>,
-    pkg_suffix: &str,
-    clean_subpath: Option<&str>,
-) -> bool {
+fn placeholder_exists_in_source_store(matched_store: &str, source_store: Option<&Path>, pkg_suffix: &str) -> bool {
     let placeholder_entry = format!("{NIXPKGS_CA_PLACEHOLDER_HASH}-{pkg_suffix}");
-    let rel = match clean_subpath {
-        Some(sub) => format!("{placeholder_entry}/{sub}"),
-        None => placeholder_entry,
-    };
-    if fs::symlink_metadata(Path::new(matched_store).join(&rel)).is_ok() {
+    if fs::symlink_metadata(Path::new(matched_store).join(&placeholder_entry)).is_ok() {
         return true;
     }
     if let Some(src) = source_store
-        && fs::symlink_metadata(src.join(&rel)).is_ok()
+        && fs::symlink_metadata(src.join(&placeholder_entry)).is_ok()
     {
         return true;
     }
-    if matched_store != NIX_STORE_PREFIX && fs::symlink_metadata(Path::new(NIX_STORE_PREFIX).join(&rel)).is_ok() {
+    if matched_store != NIX_STORE_PREFIX
+        && fs::symlink_metadata(Path::new(NIX_STORE_PREFIX).join(&placeholder_entry)).is_ok()
+    {
         return true;
     }
     false
@@ -1241,12 +1240,14 @@ fn resolve_or_drop_placeholder(
     }
     match mode {
         RelocateMode::Prefix { .. } => {
-            let dest = normalized_dest?;
-            let self_base = ctx.self_entry_basename?;
-            Some(match clean_subpath {
-                Some(sub) => format!("{dest}/{self_base}/{sub}"),
-                None => format!("{dest}/{self_base}"),
-            })
+            if let (Some(dest), Some(self_base)) = (normalized_dest, ctx.self_entry_basename) {
+                Some(match clean_subpath {
+                    Some(sub) => format!("{dest}/{self_base}/{sub}"),
+                    None => format!("{dest}/{self_base}"),
+                })
+            } else {
+                Some(format_origin_self_path(origin_up_depth.saturating_sub(1), clean_subpath))
+            }
         }
         RelocateMode::Origin { .. } => Some(format_origin_self_path(origin_up_depth.saturating_sub(1), clean_subpath)),
     }

@@ -598,23 +598,20 @@ fn is_plaintext_secret_path(rel_path: &str) -> bool {
     if is_secret_directory_or_store(&lower) {
         return true;
     }
+    if SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if !is_onix_design_token_path(&lower) && is_secret_basename(base) {
+        return true;
+    }
     if is_non_secret_doc_or_completion_path(&lower) {
         return false;
     }
-    if lower.contains("secret") || SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-        return true;
-    }
-    if is_onix_design_token_path(&lower) {
-        return false;
-    }
-    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    is_secret_basename(base)
+    lower.contains("secret")
 }
 
 fn is_non_secret_doc_or_completion_path(lower: &str) -> bool {
-    if SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-        return false;
-    }
     if let Some(after_gen) = strip_segment_prefix(lower, "generated_completions")
         && !after_gen.contains('/')
         && after_gen.ends_with(".fish")
