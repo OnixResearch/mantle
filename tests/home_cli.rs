@@ -4387,3 +4387,421 @@ fn import_hm_allows_onix_design_tokens_and_rejects_secret_content_markers() {
     assert!(parsed.files.contains_key(".config/onix/design-tokens-dark.json"));
     assert!(!parsed.files.contains_key(".config/onix/tokens.json"));
 }
+
+#[test]
+fn import_hm_scans_large_and_binary_files_for_secrets_and_allows_public_certs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gen_dir = tmp.path().join("hm-scan-gen");
+    let hm_files = gen_dir.join("home-files");
+
+    // 1. > 4 KiB (70 KiB, straddling 64 KiB chunk boundary!) `.config/onix/tokens.json` with a real
+    //    OPENSSH PRIVATE KEY header -> MUST skip as PlaintextSecret!
+    let mut big_secret_tokens = vec![b' '; 65_526];
+    big_secret_tokens.extend_from_slice(b"-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n");
+    fs::create_dir_all(hm_files.join(".config/onix")).expect("mkdir onix");
+    fs::write(hm_files.join(".config/onix/tokens.json"), &big_secret_tokens).expect("write big secret");
+
+    // 2. Non-UTF-8 binary file containing embedded `sk-live-...` -> MUST skip as PlaintextSecret!
+    let mut bin_with_secret = vec![0x00_u8, 0xff, 0xfe, 0x89, b'P', b'N', b'G'];
+    bin_with_secret.extend_from_slice(b"sk-live-embedded-secret-999");
+    bin_with_secret.extend_from_slice(&[0x00, 0xab, 0xcd]);
+    fs::create_dir_all(hm_files.join(".config/app")).expect("mkdir app");
+    fs::write(hm_files.join(".config/app/asset.bin"), &bin_with_secret).expect("write bin secret");
+
+    // 3. Public PEM certificate (`-----BEGIN CERTIFICATE-----`) -> MUST NOT be falsely skipped!
+    write_file(
+        &hm_files.join(".config/onix/ca-bundle.crt"),
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+    );
+
+    let out_ncl = tmp.path().join("scanned.ncl");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&gen_dir)
+            .args(["--user", "brittonr", "--out"])
+            .arg(&out_ncl)
+            .args(["--format", "nickel", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["summary"]["immutable_count"], 1);
+    assert_eq!(import_json["summary"]["skipped_count"], 2);
+    assert_eq!(import_json["summary"]["skipped_secrets_count"], 2);
+
+    let ncl_text = fs::read_to_string(&out_ncl).expect("read ncl");
+    assert!(ncl_text.contains(".config/onix/ca-bundle.crt"), "public cert must be imported");
+    assert!(!ncl_text.contains("OPENSSH PRIVATE KEY"), "private key must not leak");
+    assert!(!ncl_text.contains("sk-live-embedded-secret-999"), "binary secret must not leak");
+}
+
+#[cfg(unix)]
+#[test]
+fn large_5mib_assets_align_plan_and_apply_and_adopt_drifted_regular_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    let store_5m = tmp.path().join("asset-5m.bin");
+    let mut bytes_5m = vec![0x00_u8, 0xff, 0xfe, 0x42];
+    bytes_5m.resize(5 * 1024 * 1024, 0x5a);
+    fs::write(&store_5m, &bytes_5m).expect("write 5 MiB store asset");
+    let digest_5m = mantle_home_core::content_blake3(&bytes_5m);
+
+    // (a) 5 MiB source_path with RegularFile materialization (`permissions = "0444"`) MUST fail
+    //     closed in `plan` (matching `apply`, zero split-brain!).
+    let bad_reg_manifest = tmp.path().join("bad-5m-reg.ncl");
+    write_file(
+        &bad_reg_manifest,
+        &format!(
+            r#"{{
+  schema = "mantle.home-manifest.v1",
+  version = 1,
+  user = "brittonr",
+  files = {{
+    ".local/share/assets/reg5m.bin" = {{
+      mode = "immutable",
+      source_path = "{}",
+      permissions = "0444",
+      blake3 = "{}",
+    }},
+  }},
+}}"#,
+            store_5m.display(),
+            digest_5m
+        ),
+    );
+    mantle_cmd()
+        .args(["home", "plan"])
+        .arg(&bad_reg_manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .failure();
+
+    // (b) Pre-existing 5 MiB regular file in $HOME at a symlink asset path MUST NOT crash `plan`,
+    //     `diff`, `apply --adopt`, `status`, or `doctor`!
+    let sym_manifest = tmp.path().join("sym-5m.ncl");
+    write_file(
+        &sym_manifest,
+        &format!(
+            r#"{{
+  schema = "mantle.home-manifest.v1",
+  version = 1,
+  user = "brittonr",
+  files = {{
+    ".local/share/assets/sym5m.bin" = {{
+      mode = "immutable",
+      source_path = "{}",
+      blake3 = "{}",
+    }},
+  }},
+}}"#,
+            store_5m.display(),
+            digest_5m
+        ),
+    );
+    let preexisting = home.join(".local/share/assets/sym5m.bin");
+    fs::create_dir_all(preexisting.parent().expect("parent")).expect("mkdir");
+    let mut user_5m = vec![0xde_u8, 0xad, 0xbe, 0xef];
+    user_5m.resize(5 * 1024 * 1024, 0x11);
+    fs::write(&preexisting, &user_5m).expect("write 5 MiB preexisting file");
+
+    // `plan` succeeds and reports UnmanagedRegularFile conflict (NOT exit-2 crash!).
+    let plan_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "plan"])
+            .arg(&sym_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(plan_json["plan"]["conflicts"].as_array().expect("conflicts").len(), 1);
+
+    // `diff` reports unmanaged-conflict cleanly without crashing.
+    let diff_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "diff"])
+            .arg(&sym_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(diff_json["diff"]["conflict_count"], 1);
+
+    // `apply --adopt` streams the 5 MiB backup blob and swaps in the symlink cleanly!
+    let adopt_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&sym_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--adopt", "--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(adopt_json["ok"], true);
+    assert_eq!(fs::read_link(&preexisting).expect("adopted symlink"), store_5m);
+
+    // `status` and `doctor` verify the 5 MiB symlink AND the 5 MiB backup blob cleanly!
+    let status_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "status"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(status_json["status"]["clean"], true);
+
+    let doctor_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "doctor"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(doctor_json["status"], "healthy");
+
+    // Simulate live drift by replacing symlink with a 5 MiB regular file: `status` & `doctor --fix`
+    // must handle it without crashing and restore the symlink!
+    fs::remove_file(&preexisting).expect("rm symlink");
+    fs::write(&preexisting, &user_5m).expect("write drifted 5 MiB regular file");
+
+    let drifted_status = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "status"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(drifted_status["status"]["clean"], false);
+
+    mantle_cmd()
+        .args(["home", "doctor", "--fix"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .success();
+    assert_eq!(fs::read_link(&preexisting).expect("repaired symlink"), store_5m);
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_at_source_path_fails_closed_immediately_without_hanging() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+
+    // 1. Apply a valid symlink asset first so we have an active generation referencing `src`.
+    let src = tmp.path().join("store-asset.bin");
+    fs::write(&src, b"immutable-payload\n").expect("write asset");
+    let digest = mantle_home_core::content_blake3(b"immutable-payload\n");
+    let manifest = tmp.path().join("fifo.ncl");
+    write_file(
+        &manifest,
+        &format!(
+            r#"{{
+  schema = "mantle.home-manifest.v1",
+  version = 1,
+  user = "brittonr",
+  files = {{
+    ".local/share/assets/a.bin" = {{
+      mode = "immutable",
+      source_path = "{}",
+      blake3 = "{}",
+    }},
+  }},
+}}"#,
+            src.display(),
+            digest
+        ),
+    );
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--skip-preflight", "--json"])
+        .assert()
+        .success();
+
+    // 2. Replace `src` with a FIFO (no writer!) -> BOTH `plan` AND `doctor --fix` MUST return
+    //    immediately (fail closed) without blocking in `open(2)`!
+    fs::remove_file(&src).expect("rm regular file");
+    rustix::fs::mknodat(rustix::fs::CWD, &src, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0)
+        .expect("mkfifo at source_path");
+
+    // `plan` fails closed immediately with MissingSourceContent (does NOT hang!).
+    mantle_cmd()
+        .args(["home", "plan"])
+        .arg(&manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .failure();
+
+    // Remove the symlink in $HOME so `doctor --fix` attempts `restore_immutable_symlink` on the FIFO
+    // target -> MUST complete immediately without hanging and refuse to recreate the broken link!
+    fs::remove_file(home.join(".local/share/assets/a.bin")).expect("rm symlink");
+    let _ = mantle_cmd()
+        .args(["home", "doctor", "--fix"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .output()
+        .expect("doctor --fix must not hang on FIFO");
+    assert!(
+        !home.join(".local/share/assets/a.bin").exists(),
+        "doctor --fix must fail closed and not recreate symlink to FIFO"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn systemd_target_template_and_socket_units_are_strictly_idempotent_without_generation_churn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir_all(&runtime).expect("mkdir runtime");
+    // Presence of `$XDG_RUNTIME_DIR/bus` marks a live user D-Bus session for the test.
+    fs::write(runtime.join("bus"), "").expect("create fake bus");
+
+    let systemctl_log = tmp.path().join("systemctl.log");
+    let mock_systemctl = tmp.path().join("mock-systemctl");
+    write_file(
+        &mock_systemctl,
+        &format!(
+            r#"#!/usr/bin/env nu
+def --wrapped main [...args] {{
+  let line = ($args | str join ' ')
+  ($line + (char newline)) | save --append '{}'
+  if ($line | str contains "flaky.service") {{
+    exit 1
+  }}
+}}
+"#,
+            systemctl_log.display()
+        ),
+    );
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).expect("chmod mock systemctl");
+
+    let manifest = tmp.path().join("units-idempotent.ncl");
+    write_file(
+        &manifest,
+        r#"{
+  schema = "mantle.home-manifest.v1",
+  version = 1,
+  user = "brittonr",
+  user_units = {
+    "tray.target" = "[Unit]\nDescription=Tray\nRefuseManualStart=yes\n",
+    "sync@.service" = "[Unit]\nDescription=Sync Template\n[Service]\nExecStart=/usr/bin/true\n",
+    "yubikey-agent.socket" = "[Unit]\nDescription=Yubikey\n[Socket]\nListenStream=%t/yk.sock\n",
+    "flaky.service" = "[Unit]\nDescription=Flaky\n[Service]\nExecStart=/usr/bin/false\n",
+  },
+}"#,
+    );
+
+    // Run 1: applies generation 1, calls daemon-reload + try-restart for .socket + restart for
+    // flaky.service (which exits 1), and NEVER calls restart/stop on tray.target or sync@.service!
+    let run1 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(run1["ok"], true);
+    assert_eq!(run1["applied"], true);
+    assert_eq!(run1["active_generation"], 1);
+
+    let log = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert!(log.contains("--user daemon-reload"), "log={log}");
+    assert!(log.contains("--user try-restart yubikey-agent.socket"), "socket must use try-restart: log={log}");
+    assert!(!log.contains("tray.target"), "target must never be restarted/stopped: log={log}");
+    assert!(!log.contains("sync@.service"), "template unit must never be restarted/stopped: log={log}");
+
+    // Runs 2 & 3 of the identical manifest MUST stay strictly idempotent at active_generation == 1
+    // (ZERO infinite generation churn even though flaky.service exited non-zero on run 1!).
+    for run_idx in 2..=3 {
+        let next = parse_json_stdout(
+            &mantle_cmd()
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+                .args(["home", "apply"])
+                .arg(&manifest)
+                .args(["--home"])
+                .arg(&home)
+                .args(["--state-dir"])
+                .arg(&state)
+                .args(["--skip-preflight", "--json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        );
+        assert_eq!(next["ok"], true, "run {run_idx}");
+        assert_eq!(next["applied"], false, "run {run_idx} must be strictly idempotent");
+        assert_eq!(next["active_generation"], 1, "run {run_idx} must not churn generations");
+    }
+}

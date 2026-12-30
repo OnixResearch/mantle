@@ -26,6 +26,7 @@ const SYSTEMCTL_BIN_OVERRIDE_ENV: &str = "MANTLE_HOME_SYSTEMCTL_BIN";
 pub(super) struct SystemdSyncOutcome {
     pub(super) units_reloaded: Vec<String>,
     pub(super) units_skipped: Vec<String>,
+    pub(super) bus_synced: bool,
 }
 
 /// Materialize `.wants` symlinks (`<home>/.config/systemd/user/<target>.wants/<unit>` ->
@@ -128,8 +129,10 @@ pub(super) fn wants_symlinks_in_sync(home_dir: &Path, enabled: &BTreeMap<String,
 /// Synchronize live `systemd --user` with early-cutoff semantics:
 /// - Skips cleanly when `skip_hooks` is true or when no live user D-Bus session
 ///   (`$XDG_RUNTIME_DIR/bus`) is active for `home_dir`.
-/// - Runs `systemctl --user daemon-reload`, stops every unit in `removed_units`, and restarts ONLY
-///   units in `changed_units` (untouched units are never restarted).
+/// - Runs `systemctl --user daemon-reload`, stops removed concrete units, and reloads ONLY changed
+///   concrete units (never `stop`/`restart` on `.target` or uninstantiated `*@.<ext>` templates;
+///   uses `try-restart` for `.socket` units so inactive graphical sockets are not started during
+///   headless applies).
 pub(super) fn sync_user_systemd_units(
     home_dir: &Path,
     changed_units: &[String],
@@ -141,10 +144,15 @@ pub(super) fn sync_user_systemd_units(
         return SystemdSyncOutcome {
             units_reloaded: Vec::new(),
             units_skipped: changed_units.to_vec(),
+            bus_synced: false,
         };
     }
     if changed_units.is_empty() && removed_units.is_empty() && !unit_files_mutated {
-        return SystemdSyncOutcome::default();
+        return SystemdSyncOutcome {
+            units_reloaded: Vec::new(),
+            units_skipped: Vec::new(),
+            bus_synced: true,
+        };
     }
 
     let explicit_bin = std::env::var_os(SYSTEMCTL_BIN_OVERRIDE_ENV).filter(|val| !val.is_empty());
@@ -158,6 +166,7 @@ pub(super) fn sync_user_systemd_units(
         return SystemdSyncOutcome {
             units_reloaded: Vec::new(),
             units_skipped: changed_units.to_vec(),
+            bus_synced: false,
         };
     }
 
@@ -165,6 +174,7 @@ pub(super) fn sync_user_systemd_units(
         return SystemdSyncOutcome {
             units_reloaded: Vec::new(),
             units_skipped: changed_units.to_vec(),
+            bus_synced: false,
         };
     }
 
@@ -172,26 +182,57 @@ pub(super) fn sync_user_systemd_units(
         return SystemdSyncOutcome {
             units_reloaded: Vec::new(),
             units_skipped: changed_units.to_vec(),
+            bus_synced: false,
         };
     }
 
-    for unit in removed_units {
-        let _ = run_systemctl_cmd(&systemctl, home_dir, &["--user", "stop", unit.as_str()]);
-    }
+    reload_concrete_units(&systemctl, home_dir, changed_units, removed_units)
+}
 
+fn reload_concrete_units(
+    systemctl: &Path,
+    home_dir: &Path,
+    changed_units: &[String],
+    removed_units: &[String],
+) -> SystemdSyncOutcome {
+    for unit in removed_units {
+        if !is_template_or_target_unit(unit) {
+            let _ = run_systemctl_cmd(systemctl, home_dir, &["--user", "stop", unit.as_str()]);
+        }
+    }
     let mut units_reloaded = Vec::with_capacity(changed_units.len());
     let mut units_skipped = Vec::new();
     for unit in changed_units {
-        if run_systemctl_cmd(&systemctl, home_dir, &["--user", "restart", unit.as_str()]) {
+        if is_template_or_target_unit(unit) {
+            units_skipped.push(unit.clone());
+            continue;
+        }
+        let verb = restart_verb_for_unit(unit);
+        if run_systemctl_cmd(systemctl, home_dir, &["--user", verb, unit.as_str()]) {
             units_reloaded.push(unit.clone());
         } else {
             units_skipped.push(unit.clone());
         }
     }
-
     SystemdSyncOutcome {
         units_reloaded,
         units_skipped,
+        bus_synced: true,
+    }
+}
+
+fn is_template_or_target_unit(unit: &str) -> bool {
+    if unit.ends_with(".target") {
+        return true;
+    }
+    unit.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with('@'))
+}
+
+fn restart_verb_for_unit(unit: &str) -> &'static str {
+    if unit.ends_with(".socket") {
+        "try-restart"
+    } else {
+        "restart"
     }
 }
 

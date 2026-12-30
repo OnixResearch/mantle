@@ -21,6 +21,7 @@ use mantle_home_core::HomeManifest;
 use mantle_home_core::INLINE_STORE_FILE_THRESHOLD_BYTES;
 use mantle_home_core::build_imported_manifest;
 use mantle_home_core::classify_hm_entry;
+use mantle_home_core::contains_plaintext_secret_marker_bytes;
 use mantle_home_core::content_blake3;
 use mantle_home_core::is_store_backed_path;
 use mantle_home_core::is_systemd_wants_dir;
@@ -30,8 +31,10 @@ use serde::Serialize;
 use crate::cli::args::HomeImportFormat;
 use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
-use crate::home_cmd::manifest_io::hash_file_blake3_bounded;
+use crate::home_cmd::manifest_io::StreamSecretScanOutcome;
+use crate::home_cmd::manifest_io::hash_file_blake3_and_scan_secrets;
 use crate::home_cmd::manifest_io::metadata_mode;
+use crate::home_cmd::manifest_io::open_regular_file_nonblocking;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::validate_cli_path;
 use crate::home_cmd::storage::atomic_write_bytes;
@@ -525,6 +528,13 @@ fn ingest_candidate_file(path: &Path, meta: &fs::Metadata, rel_path: String, acc
     let Some(bytes) = read_inline_candidate_bytes(path, meta, &rel_path, accum) else {
         return;
     };
+    if contains_plaintext_secret_marker_bytes(&bytes) {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::PlaintextSecret,
+        });
+        return;
+    }
     if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
         if is_immutable_file && let Some(store_path) = canonical_store_path {
             accum.files.push(HmImportedFile {
@@ -630,17 +640,23 @@ fn ingest_streamed_store_asset(
         });
         return;
     }
-    match hash_file_blake3_bounded(path, HM_IMPORT_MAX_STORE_ASSET_BYTES) {
-        Ok(Some((digest, _))) => {
+    match hash_file_blake3_and_scan_secrets(path, HM_IMPORT_MAX_STORE_ASSET_BYTES) {
+        Ok(StreamSecretScanOutcome::Clean { blake3 }) => {
             accum.files.push(HmImportedFile {
                 rel_path,
                 content: None,
                 is_executable,
                 source_path: Some(store_path),
-                blake3: Some(digest),
+                blake3: Some(blake3),
             });
         }
-        Ok(None) => {
+        Ok(StreamSecretScanOutcome::SecretDetected) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path,
+                reason: HmSkipReason::PlaintextSecret,
+            });
+        }
+        Ok(StreamSecretScanOutcome::ExceedsMaxBytes) => {
             accum.skipped.push(HmSkippedEntry {
                 rel_path,
                 reason: HmSkipReason::OversizedFile,
@@ -656,7 +672,7 @@ fn ingest_streamed_store_asset(
 }
 
 fn read_import_file_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let file = fs::File::open(path)?;
+    let (file, _) = open_regular_file_nonblocking(path, false)?;
     let limit = max_bytes.saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes)?;

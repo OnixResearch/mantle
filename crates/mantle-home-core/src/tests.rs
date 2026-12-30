@@ -1988,3 +1988,34 @@ fn import_hm_allows_onix_design_tokens_while_blocking_real_secrets_and_content_m
     assert!(build.manifest.files.contains_key(".config/onix/design-tokens-dark.json"));
     assert!(!build.manifest.files.contains_key(".config/onix/tokens.json"));
 }
+
+#[test]
+fn secret_content_marker_bytes_allows_public_certs_and_catches_binary_embedded_secrets() {
+    use crate::MAX_SECRET_MARKER_LEN;
+    use crate::contains_plaintext_secret_marker;
+    use crate::contains_plaintext_secret_marker_bytes;
+
+    assert!(MAX_SECRET_MARKER_LEN >= 26);
+
+    // Public PEM certificates and public keys must NOT trigger false-positive secret skips.
+    assert!(!contains_plaintext_secret_marker(
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n"
+    ));
+    assert!(!contains_plaintext_secret_marker(
+        "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----\n"
+    ));
+
+    // Real private PEM blocks and credential markers MUST match even inside non-UTF-8 raw bytes.
+    for secret in [
+        &b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc"[..],
+        &b"-----BEGIN RSA PRIVATE KEY-----\nabc"[..],
+        &b"-----BEGIN PRIVATE KEY-----\nabc"[..],
+        &b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc"[..],
+        &b"-----BEGIN AGE ENCRYPTED FILE-----\nabc"[..],
+        &b"\x00\xff\xfePREFIXsk-live-secret123\x00\xab"[..],
+        &b"\x89PNG\r\n\x1a\nghp_0123456789abcdef\x00"[..],
+        &b"\xff\xfeAKIAIOSFODNN7EXAMPLE\xff"[..],
+    ] {
+        assert!(contains_plaintext_secret_marker_bytes(secret), "expected secret marker match for {:?}", secret);
+    }
+}

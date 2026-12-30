@@ -24,11 +24,9 @@ use mantle_home_core::HOME_PROFILE_REL_PATH;
 use mantle_home_core::HomeGeneration;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::LedgerHealth;
-use mantle_home_core::MAX_CONTENT_BYTES;
 use mantle_home_core::MAX_SOURCE_ASSET_BYTES;
 use mantle_home_core::MaterializationKind;
 use mantle_home_core::PermissionViolation;
-use mantle_home_core::content_blake3;
 use mantle_home_core::evaluate_doctor;
 use mantle_home_core::plan_home_status;
 use mantle_home_core::unit_wants_relative_path;
@@ -38,8 +36,8 @@ use crate::aspen_vault_iroh::probe_vault_iroh;
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_active_snapshot;
 use crate::home_cmd::manifest_io::hash_file_blake3_bounded;
+use crate::home_cmd::manifest_io::hash_file_blake3_bounded_nofollow;
 use crate::home_cmd::manifest_io::metadata_full_mode;
-use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
 use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
@@ -364,8 +362,10 @@ fn restore_immutable_regular_file(
     repairs: &mut Vec<DoctorRepair>,
 ) {
     let expected_mode = rec.permissions.unwrap_or(DEFAULT_IMMUTABLE_MODE);
-    let is_clean = read_regular_file_nofollow(dest, u64::from(MAX_CONTENT_BYTES))
-        .is_ok_and(|(bytes, meta)| content_blake3(&bytes) == rec.blake3 && metadata_full_mode(&meta) == expected_mode);
+    let is_clean = hash_file_blake3_bounded_nofollow(dest, MAX_SOURCE_ASSET_BYTES)
+        .ok()
+        .flatten()
+        .is_some_and(|(digest, _, meta)| digest == rec.blake3 && metadata_full_mode(&meta) == expected_mode);
     if is_clean {
         return;
     }
@@ -636,8 +636,8 @@ fn audit_retained_blobs(blobs_dir: &Path, ledger_opt: Option<&HomeLedger>) -> (V
             missing.push(digest);
             continue;
         }
-        match read_regular_file_nofollow(&blob_path, u64::from(MAX_CONTENT_BYTES)) {
-            Ok((bytes, _)) if content_blake3(&bytes) == digest => {}
+        match hash_file_blake3_bounded_nofollow(&blob_path, MAX_SOURCE_ASSET_BYTES) {
+            Ok(Some((actual, _, _))) if actual == digest => {}
             Ok(_) | Err(_) => corrupted.push(digest),
         }
     }

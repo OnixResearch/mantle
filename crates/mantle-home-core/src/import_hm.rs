@@ -76,7 +76,13 @@ const SECRET_EXACT_BASENAMES: &[&str] = &[
     ".env",
 ];
 const SECRET_CONTENT_MARKERS: &[&str] = &[
-    "-----BEGIN ",
+    "PRIVATE KEY-----",
+    "-----BEGIN PGP PRIVATE KEY",
+    "-----BEGIN AGE ENCRYPTED",
+    "-----BEGIN OPENSSH PRIVATE",
+    "-----BEGIN RSA PRIVATE",
+    "-----BEGIN EC PRIVATE",
+    "-----BEGIN DSA PRIVATE",
     "AGE-SECRET-KEY-1",
     "sk-live-",
     "sk_live_",
@@ -86,6 +92,22 @@ const SECRET_CONTENT_MARKERS: &[&str] = &[
     "github_pat_",
     "AKIA",
 ];
+
+const fn max_marker_len(markers: &[&str]) -> usize {
+    let mut max = 0;
+    let mut idx = 0;
+    while idx < markers.len() {
+        let len = markers[idx].len();
+        if len > max {
+            max = len;
+        }
+        idx += 1;
+    }
+    max
+}
+
+/// Maximum byte length of any secret marker scanned by `contains_plaintext_secret_marker_bytes`.
+pub const MAX_SECRET_MARKER_LEN: usize = max_marker_len(SECRET_CONTENT_MARKERS);
 
 /// Typed reason why a Home Manager entry was excluded from the generated manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -243,9 +265,36 @@ impl ImportAccum {
     }
 }
 
+/// Returns `true` when raw `bytes` contain a well-known plaintext secret or credential marker.
+pub fn contains_plaintext_secret_marker_bytes(bytes: &[u8]) -> bool {
+    SECRET_CONTENT_MARKERS.iter().any(|marker| bytes_contain_slice(bytes, marker.as_bytes()))
+}
+
 /// Returns `true` when `content` contains a well-known plaintext secret or credential marker.
 pub fn contains_plaintext_secret_marker(content: &str) -> bool {
-    SECRET_CONTENT_MARKERS.iter().any(|marker| content.contains(marker))
+    contains_plaintext_secret_marker_bytes(content.as_bytes())
+}
+
+fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0;
+    let limit = haystack.len() - rest.len();
+    while offset < limit {
+        let Some(rel) = haystack[offset..limit].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = offset + rel;
+        if haystack.get(pos + 1..pos + needle.len()) == Some(rest) {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
 }
 
 /// Returns `true` when `rel_path` is a valid `.config/systemd/user/<target>.wants` directory

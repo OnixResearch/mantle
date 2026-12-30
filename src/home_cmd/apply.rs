@@ -19,6 +19,7 @@ use mantle_home_core::HomeManifest;
 use mantle_home_core::HomeRollbackPlan;
 use mantle_home_core::MAX_CONTENT_BYTES;
 use mantle_home_core::MAX_GENERATIONS;
+use mantle_home_core::MAX_SOURCE_ASSET_BYTES;
 use mantle_home_core::ManagedFileRecord;
 use mantle_home_core::ManagedUnitRecord;
 use mantle_home_core::MaterializationKind;
@@ -45,7 +46,6 @@ use crate::home_cmd::manifest_io::collect_rollback_snapshot;
 use crate::home_cmd::manifest_io::metadata_mode;
 use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::read_bounded_utf8;
-use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::validate_cli_path;
 use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
 use crate::home_cmd::manifest_io::verify_no_symlink_escape;
@@ -62,7 +62,10 @@ use crate::home_cmd::storage::gc_unreferenced_blobs;
 use crate::home_cmd::storage::lock_home_state;
 use crate::home_cmd::storage::read_optional_ledger;
 use crate::home_cmd::storage::read_verified_blob;
+use crate::home_cmd::storage::restore_blob_to_file_atomically;
 use crate::home_cmd::storage::store_blob;
+use crate::home_cmd::storage::store_blob_from_file_nofollow;
+use crate::home_cmd::storage::verify_blob_bounded;
 use crate::home_cmd::storage::write_ledger_atomically;
 use crate::home_cmd::systemd::can_sync_live_user_systemd;
 use crate::home_cmd::systemd::reconcile_wants_symlinks;
@@ -538,8 +541,10 @@ fn commit_apply_transaction(
     );
     let mut pending_units = if skip_hooks {
         plan.changed_units.clone()
-    } else {
+    } else if !systemd_sync.bus_synced {
         systemd_sync.units_skipped.clone()
+    } else {
+        Vec::new()
     };
     pending_units.sort();
     pending_units.dedup();
@@ -868,7 +873,7 @@ fn preflight_verify_rollback_blobs(state_dir: &Path, plan: &HomeRollbackPlan) ->
             let _ = read_verified_blob(state_dir, blob)?;
         }
         if let Some(BackupEntry::RegularFile { blob_blake3, .. }) = &step.restore_backup {
-            let _ = read_verified_blob(state_dir, blob_blake3)?;
+            verify_blob_bounded(state_dir, blob_blake3, MAX_SOURCE_ASSET_BYTES)?;
         }
     }
     for step in &plan.user_units {
@@ -879,7 +884,7 @@ fn preflight_verify_rollback_blobs(state_dir: &Path, plan: &HomeRollbackPlan) ->
             let _ = read_verified_blob(state_dir, &record.blob_blake3)?;
         }
         if let Some(BackupEntry::RegularFile { blob_blake3, .. }) = &step.restore_backup {
-            let _ = read_verified_blob(state_dir, blob_blake3)?;
+            verify_blob_bounded(state_dir, blob_blake3, MAX_SOURCE_ASSET_BYTES)?;
         }
     }
     Ok(())
@@ -930,8 +935,7 @@ pub(super) fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<
         return Ok(BackupEntry::Symlink { target: target_utf8 });
     }
     if meta.is_file() {
-        let (bytes, fd_meta) = read_regular_file_nofollow(full_path, u64::from(MAX_CONTENT_BYTES))?;
-        let blob_blake3 = store_blob(state_dir, &bytes)?;
+        let (blob_blake3, fd_meta) = store_blob_from_file_nofollow(state_dir, full_path, MAX_SOURCE_ASSET_BYTES)?;
         return Ok(BackupEntry::RegularFile {
             blob_blake3,
             permissions: metadata_mode(&fd_meta),
@@ -966,10 +970,7 @@ fn restore_backup_entry(state_dir: &Path, dest: &Path, entry: &BackupEntry) -> R
         BackupEntry::RegularFile {
             blob_blake3,
             permissions,
-        } => {
-            let bytes = read_verified_blob(state_dir, blob_blake3)?;
-            atomic_write_bytes(dest, &bytes, *permissions)
-        }
+        } => restore_blob_to_file_atomically(state_dir, blob_blake3, dest, *permissions, MAX_SOURCE_ASSET_BYTES),
     }
 }
 
