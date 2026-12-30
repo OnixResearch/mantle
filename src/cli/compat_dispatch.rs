@@ -276,6 +276,13 @@ pub(super) fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result
 
             let result =
                 direnv_fast::direnv_export_cached(&cwd, fmt, effective_selector, &cache_extra_args, &cfg, || {
+                    let host_env = shell_cmd::snapshot_host_env_fast();
+                    if from_flake_lock.is_none()
+                        && from_devenv.is_none()
+                        && let Some(rendered) = direnv_fast::try_export_native_mantle_devshell(&cwd, &host_env, fmt)?
+                    {
+                        return Ok(rendered);
+                    }
                     let ctx = build_run_context(args)?;
                     let sidecar =
                         shell_cmd::compute_bridged_or_project_sidecar_for_direnv(&shell_cmd::DirenvResolveRequest {
@@ -290,7 +297,6 @@ pub(super) fn run_direnv_command(args: &Args, command: &DirenvCommand) -> Result
                             is_verbose: ctx.verbose,
                             source_admission: ctx.store_source_admission().as_ref(),
                         })?;
-                    let host_env = shell_cmd::snapshot_host_env_fast();
                     direnv_fast::render_sidecar_for_shell(&sidecar, &host_env, fmt)
                 })?;
             print!("{}", result.output);

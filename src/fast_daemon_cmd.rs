@@ -137,14 +137,16 @@ impl InMemoryDrvCache {
     }
 
     fn get(&mut self, key: crunch_rust_cache_core::rising_tide::DrvStatKey) -> Option<String> {
-        let index = self.index.take().expect("drv cache index present");
+        let index = self.index.take()?;
         let (next, hit) = index.lookup_and_touch(key);
         self.index = Some(next);
         hit.map(|idx| self.payloads[idx].clone())
     }
 
     fn put(&mut self, key: crunch_rust_cache_core::rising_tide::DrvStatKey, rendered: String) {
-        let index = self.index.take().expect("drv cache index present");
+        let Some(index) = self.index.take() else {
+            return;
+        };
         let (next, outcome) = index.insert_or_replace(key);
         self.index = Some(next);
         match outcome {
@@ -1062,6 +1064,10 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
             if let Ok(fmt) = fmt_str.parse::<direnv_fast::DirenvShellFormat>() {
                 let cfg = direnv_fast::DirenvFastCacheConfig::from_env();
                 let res = direnv_fast::direnv_export_cached(&req.cwd, fmt, None, &[], &cfg, || {
+                    let host_env = crate::shell_cmd::snapshot_host_env_fast();
+                    if let Some(rendered) = direnv_fast::try_export_native_mantle_devshell(&req.cwd, &host_env, fmt)? {
+                        return Ok(rendered);
+                    }
                     let Some(lock) = crate::nix_accel_cmd::ensure_cold_flake_devshell_autolock(
                         &req.cwd,
                         None,
@@ -1071,7 +1077,6 @@ fn dispatch_request(req: &Request, state: &DaemonState) -> Response {
                     else {
                         return Err(RunError::Internal("no cold flake devshell found".into()));
                     };
-                    let host_env = crate::shell_cmd::snapshot_host_env_fast();
                     direnv_fast::render_sidecar_for_shell(&lock.sidecar, &host_env, fmt)
                 });
                 if let Ok(exported) = res {

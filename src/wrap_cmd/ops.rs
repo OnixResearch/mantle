@@ -297,23 +297,82 @@ pub(super) fn run_verify(sealed_bin: &Path, output_format: OutputFormat) -> Resu
     if ok { Ok(()) } else { Err(RunError::Reported(1)) }
 }
 
+const MAX_EXECUTABLE_SYMLINK_HOPS: usize = 40;
+
 fn resolve_immutable_store_executable(spec: &mut mantle_wrap_core::WrapperSpec) {
-    if spec.executable.starts_with("/nix/store/") || spec.executable.starts_with("/mantle/store/") {
+    if is_immutable_store_path_str(&spec.executable) {
         return;
     }
     let exec_path = Path::new(&spec.executable);
-    let Ok(canonical) = fs::canonicalize(exec_path) else {
+    let Some(resolved) = resolve_store_symlink_preserving_multicall(exec_path) else {
         return;
     };
-    if canonical == exec_path {
+    if resolved == exec_path {
         return;
     }
-    let Some(canonical_str) = canonical.to_str() else {
+    let Some(resolved_str) = resolved.to_str() else {
         return;
     };
-    let is_immutable_store = canonical_str.starts_with("/nix/store/") || canonical_str.starts_with("/mantle/store/");
-    if is_immutable_store && fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
-        spec.executable = canonical_str.to_string();
+    if is_immutable_store_path_str(resolved_str) && fs::metadata(&resolved).is_ok_and(|meta| meta.is_file()) {
+        preserve_multicall_argv0(&mut spec.argv0, exec_path, &resolved);
+        spec.executable = resolved_str.to_string();
+    }
+}
+
+fn is_immutable_store_path_str(path: &str) -> bool {
+    path.starts_with("/nix/store/") || path.starts_with("/mantle/store/")
+}
+
+fn canonicalize_parent_preserve_leaf(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(file_name))
+}
+
+/// Follow executable symlinks into `/nix/store/` or `/mantle/store/` while stopping
+/// before an internal store-to-store multicall basename change (e.g. `bin/env -> coreutils`),
+/// so both `AT_EXECFN`-based (`uutils-coreutils`) and `argv0`-based (GNU `coreutils`/BusyBox)
+/// multicall binaries continue to dispatch the expected applet.
+fn resolve_store_symlink_preserving_multicall(exec_path: &Path) -> Option<PathBuf> {
+    let mut current = canonicalize_parent_preserve_leaf(exec_path).unwrap_or_else(|| exec_path.to_path_buf());
+    for _ in 0..MAX_EXECUTABLE_SYMLINK_HOPS {
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if !meta.file_type().is_symlink() {
+            return Some(current);
+        }
+        let target = fs::read_link(&current).ok()?;
+        let next_raw = if target.is_absolute() {
+            target
+        } else {
+            current.parent()?.join(target)
+        };
+        let next = canonicalize_parent_preserve_leaf(&next_raw).unwrap_or(next_raw);
+        let current_in_store = current.to_str().is_some_and(is_immutable_store_path_str);
+        if current_in_store && current.file_name() != next.file_name() {
+            return Some(current);
+        }
+        current = next;
+    }
+    None
+}
+
+fn preserve_multicall_argv0(argv0: &mut Option<String>, original: &Path, resolved: &Path) {
+    if argv0.is_some() {
+        return;
+    }
+    let Some(orig_name) = original.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return;
+    };
+    let Some(resolved_name) = resolved.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return;
+    };
+    if orig_name != resolved_name
+        && !orig_name.is_empty()
+        && !orig_name.contains('\0')
+        && !orig_name.chars().any(char::is_control)
+    {
+        *argv0 = Some(orig_name.to_string());
     }
 }
 

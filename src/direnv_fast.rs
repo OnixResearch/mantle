@@ -5,6 +5,9 @@
 //! content-addressed shell exports under `${XDG_CACHE_HOME:-$HOME/.cache}/mantle/direnv`
 //! keyed by an in-process BLAKE3 fingerprint over all watched devShell inputs.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::Read as _;
@@ -41,7 +44,48 @@ const MAX_GIT_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_PRUNE_SCAN_ENTRIES: usize = 4096;
 const READ_BUF_BYTES: usize = 64 * 1024;
 
+pub const MANTLE_DEVSHELL_SCHEMA: &str = "mantle.devshell.v1";
+pub const MANTLE_DEVSHELL_FILENAME: &str = "mantle-devshell.ncl";
+
+const MAX_DEVSHELL_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DEVSHELL_EVAL_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DEVSHELL_NAME_BYTES: usize = 128;
+const MAX_DEVSHELL_PACKAGES: usize = 512;
+const MAX_DEVSHELL_ENV_ENTRIES: usize = 512;
+const MAX_DEVSHELL_ENV_VALUE_BYTES: usize = 16 * 1024;
+const MAX_DEVSHELL_PATH_ENTRIES: usize = 256;
+const MAX_DEVSHELL_PATH_BYTES: usize = 4_096;
+const MAX_DEVSHELL_UNSET_ENTRIES: usize = 256;
+
+const DEVSHELL_FORBIDDEN_ENV_VARS: &[&str] = &[
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "CREDENTIALS_DIRECTORY",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "GCONV_PATH",
+];
+
+const DEVSHELL_FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "ASPEN_VAULT_IROH_"];
+
+const DEVSHELL_SECRET_MARKERS: &[&str] = &[
+    "sk-live-",
+    "sk-proj-",
+    "sk-ant-",
+    "-----BEGIN ",
+    "ghp_",
+    "github_pat_",
+    "AKIA",
+];
+
 const WATCHED_INPUT_FILES: &[&str] = &[
+    MANTLE_DEVSHELL_FILENAME,
     "crunch.ncl",
     "crunch.lock",
     "mantle-project.ncl",
@@ -112,11 +156,7 @@ pub struct DirenvFormatParseError {
 
 impl fmt::Display for DirenvFormatParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "unsupported direnv shell format '{}': expected one of sh, bash, zsh, fish, nu, json",
-            self.raw
-        )
+        write!(f, "unsupported direnv shell format '{}': expected one of sh, bash, zsh, fish, nu, json", self.raw)
     }
 }
 
@@ -233,11 +273,8 @@ pub fn compute_direnv_input_fingerprint(
         "",
     )?;
 
-    let local_lock_count = hash_sorted_lock_dir(
-        &mut hasher,
-        b"local_devshell_lock",
-        &project_dir.join(DEVSHELL_LOCK_REL_DIR),
-    )?;
+    let local_lock_count =
+        hash_sorted_lock_dir(&mut hasher, b"local_devshell_lock", &project_dir.join(DEVSHELL_LOCK_REL_DIR))?;
 
     // Inspect linked git worktree `.git` pointer (`gitdir:` -> `commondir`) so worktrees
     // automatically pick up and invalidate against inherited main-worktree locks when no
@@ -248,11 +285,8 @@ pub fn compute_direnv_input_fingerprint(
     {
         update_framed(&mut hasher, b"git_main_worktree", main_root.as_os_str().as_encoded_bytes());
         if local_lock_count == 0 {
-            let _ = hash_sorted_lock_dir(
-                &mut hasher,
-                b"inherited_devshell_lock",
-                &main_root.join(DEVSHELL_LOCK_REL_DIR),
-            )?;
+            let _ =
+                hash_sorted_lock_dir(&mut hasher, b"inherited_devshell_lock", &main_root.join(DEVSHELL_LOCK_REL_DIR))?;
         }
         for rel in INHERITED_LOCK_FILES {
             if !project_dir.join(rel).exists() {
@@ -368,10 +402,7 @@ pub fn render_sidecar_for_shell(
     format: DirenvShellFormat,
 ) -> Result<String, RunError> {
     if sidecar.version != 1 {
-        return Err(RunError::Internal(format!(
-            "unsupported ShellSidecar version {} (expected 1)",
-            sidecar.version
-        )));
+        return Err(RunError::Internal(format!("unsupported ShellSidecar version {} (expected 1)", sidecar.version)));
     }
 
     let effective_host_env = if host_env.shell.is_absolute() {
@@ -394,11 +425,362 @@ pub fn render_sidecar_for_shell(
                 .map_err(|err| RunError::Internal(format!("rendering sh direnv export: {err}")))
         }
         DirenvShellFormat::Nu => render_print_env(&plan, PrintEnvFormat::Nu, &store_paths)
-            .map_err(|err| RunError::Internal(format!("rendering nu direnv export: {err}"))) ,
+            .map_err(|err| RunError::Internal(format!("rendering nu direnv export: {err}"))),
         DirenvShellFormat::Json => render_print_env(&plan, PrintEnvFormat::Json, &store_paths)
             .map_err(|err| RunError::Internal(format!("rendering json direnv export: {err}"))),
         DirenvShellFormat::Fish => render_fish_export(&plan),
     }
+}
+
+/// Declarative pure-Nickel zero-Nix devShell specification (`mantle.devshell.v1`).
+///
+/// Evaluated directly from `mantle-devshell.ncl` via Mantle's built-in Nickel
+/// evaluator (`crunch-eval`) with zero `nix` binary and zero `flake.nix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleDevshellSpec {
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub path_prepend: Vec<String>,
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+/// Strictly validate all schema, path, store-prefix, env-var, and secret-marker
+/// security invariants of a [`MantleDevshellSpec`].
+pub fn validate_mantle_devshell_spec(spec: &MantleDevshellSpec) -> Result<(), RunError> {
+    if spec.schema != MANTLE_DEVSHELL_SCHEMA {
+        return Err(RunError::Eval(format!(
+            "unsupported devshell schema '{}': expected '{MANTLE_DEVSHELL_SCHEMA}'",
+            spec.schema
+        )));
+    }
+    validate_devshell_name(&spec.name)?;
+    validate_devshell_packages(&spec.packages)?;
+    validate_devshell_path_prepend(&spec.path_prepend)?;
+    validate_devshell_env(&spec.env)?;
+    validate_devshell_unset(&spec.unset, &spec.env)?;
+    Ok(())
+}
+
+/// Load, evaluate via built-in Nickel (`crunch-eval`), and strictly validate
+/// `<project_dir>/mantle-devshell.ncl` if present.
+///
+/// Returns `Ok(None)` when `mantle-devshell.ncl` does not exist; fails closed
+/// (`Err`) on any evaluation, schema, or security validation violation.
+pub fn load_mantle_devshell_from_dir(project_dir: &Path) -> Result<Option<MantleDevshellSpec>, RunError> {
+    let manifest_path = project_dir.join(MANTLE_DEVSHELL_FILENAME);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(RunError::Eval(format!("inspecting '{}': {err}", manifest_path.display())));
+        }
+    }
+
+    let source = read_bounded_utf8_file(&manifest_path, MAX_DEVSHELL_SOURCE_BYTES)?;
+    if source.trim().is_empty() {
+        return Err(RunError::Eval(format!("Nickel devshell manifest '{}' is empty", manifest_path.display())));
+    }
+
+    let mut import_paths = Vec::<OsString>::with_capacity(2);
+    if !project_dir.as_os_str().is_empty() {
+        import_paths.push(project_dir.as_os_str().to_os_string());
+    }
+    if let Ok(stdlib_dir) = crunch_eval::stdlib::stdlib_import_path() {
+        import_paths.push(stdlib_dir.into_os_string());
+    }
+
+    let source_name = manifest_path.display().to_string();
+    let json_text = crunch_eval::evaluate_source_to_json(&source, &import_paths, &source_name)
+        .map_err(|err| RunError::Eval(format!("evaluating '{}': {err}", manifest_path.display())))?;
+    if json_text.len() > MAX_DEVSHELL_EVAL_JSON_BYTES {
+        return Err(RunError::Eval(format!(
+            "evaluated '{}' ({} bytes) exceeds maximum of {MAX_DEVSHELL_EVAL_JSON_BYTES} bytes",
+            manifest_path.display(),
+            json_text.len()
+        )));
+    }
+
+    let spec: MantleDevshellSpec = serde_json::from_str(&json_text)
+        .map_err(|err| RunError::Eval(format!("invalid devshell spec '{}': {err}", manifest_path.display())))?;
+    validate_mantle_devshell_spec(&spec)?;
+    Ok(Some(spec))
+}
+
+/// Convert a validated [`MantleDevshellSpec`] into a [`ShellSidecar`] and render it
+/// for `format` (including `unset` handling and `devshell_name` JSON metadata).
+pub fn render_mantle_devshell_for_shell(
+    spec: &MantleDevshellSpec,
+    host_env: &HostEnv,
+    format: DirenvShellFormat,
+) -> Result<String, RunError> {
+    validate_mantle_devshell_spec(spec)?;
+
+    let mut path_entries = Vec::<PathBuf>::with_capacity(spec.packages.len().saturating_add(spec.path_prepend.len()));
+    let mut seen_paths = BTreeSet::<String>::new();
+    for pkg in &spec.packages {
+        let bin_dir = if pkg.ends_with("/bin") {
+            pkg.clone()
+        } else {
+            format!("{pkg}/bin")
+        };
+        if seen_paths.insert(bin_dir.clone()) {
+            path_entries.push(PathBuf::from(bin_dir));
+        }
+    }
+    for dir in &spec.path_prepend {
+        if seen_paths.insert(dir.clone()) {
+            path_entries.push(PathBuf::from(dir));
+        }
+    }
+
+    let mut env = spec.env.clone();
+    if !spec.unset.iter().any(|var| var == "MANTLE_DEVSHELL_NAME") {
+        env.entry(String::from("MANTLE_DEVSHELL_NAME")).or_insert_with(|| spec.name.clone());
+    }
+
+    let sidecar = ShellSidecar {
+        version: 1,
+        env,
+        path_entries,
+        hook: None,
+    };
+    let rendered = render_sidecar_for_shell(&sidecar, host_env, format)?;
+    apply_devshell_unset_and_metadata(rendered, spec, format)
+}
+
+/// Evaluate `<project_dir>/mantle-devshell.ncl` (if present) directly via Mantle's
+/// built-in Nickel evaluator and render its shell export for `format`.
+pub fn try_export_native_mantle_devshell(
+    project_dir: &Path,
+    host_env: &HostEnv,
+    format: DirenvShellFormat,
+) -> Result<Option<String>, RunError> {
+    let Some(spec) = load_mantle_devshell_from_dir(project_dir)? else {
+        return Ok(None);
+    };
+    let rendered = render_mantle_devshell_for_shell(&spec, host_env, format)?;
+    Ok(Some(rendered))
+}
+
+fn validate_devshell_name(name: &str) -> Result<(), RunError> {
+    if name.is_empty() || name.len() > MAX_DEVSHELL_NAME_BYTES {
+        return Err(RunError::Eval(format!("devshell name '{name}' must be 1..={MAX_DEVSHELL_NAME_BYTES} bytes")));
+    }
+    let first_ok = name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let rest_ok = name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !first_ok || !rest_ok || name.contains("..") {
+        return Err(RunError::Eval(format!(
+            "devshell name '{name}' must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ without '..'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_devshell_clean_abs_path(field: &str, path: &str) -> Result<(), RunError> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(RunError::Eval(format!("{field} path '{path}' must be an absolute path starting with '/'")));
+    }
+    if path.len() > MAX_DEVSHELL_PATH_BYTES {
+        return Err(RunError::Eval(format!("{field} path exceeds limit of {MAX_DEVSHELL_PATH_BYTES} bytes")));
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        return Err(RunError::Eval(format!("{field} path '{path}' must not contain NUL or control characters")));
+    }
+    if path.contains('\\') || path.contains(':') {
+        return Err(RunError::Eval(format!("{field} path '{path}' must not contain '\\' or ':'")));
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(RunError::Eval(format!("{field} path '/' alone is forbidden")));
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(RunError::Eval(format!("{field} path '{path}' must not contain empty, '.', or '..' segments")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_devshell_packages(packages: &[String]) -> Result<(), RunError> {
+    if packages.len() > MAX_DEVSHELL_PACKAGES {
+        return Err(RunError::Eval(format!(
+            "devshell packages count ({}) exceeds limit of {MAX_DEVSHELL_PACKAGES}",
+            packages.len()
+        )));
+    }
+    for pkg in packages {
+        validate_devshell_clean_abs_path("packages", pkg)?;
+        let store_suffix = pkg.strip_prefix("/mantle/store/").or_else(|| pkg.strip_prefix("/nix/store/"));
+        if store_suffix.is_none_or(str::is_empty) {
+            return Err(RunError::Eval(format!(
+                "devshell package '{pkg}' must be a store path under /mantle/store/ or /nix/store/"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_devshell_path_prepend(dirs: &[String]) -> Result<(), RunError> {
+    if dirs.len() > MAX_DEVSHELL_PATH_ENTRIES {
+        return Err(RunError::Eval(format!(
+            "devshell path_prepend count ({}) exceeds limit of {MAX_DEVSHELL_PATH_ENTRIES}",
+            dirs.len()
+        )));
+    }
+    for dir in dirs {
+        validate_devshell_clean_abs_path("path_prepend", dir)?;
+    }
+    Ok(())
+}
+
+fn validate_devshell_env(env: &BTreeMap<String, String>) -> Result<(), RunError> {
+    if env.len() > MAX_DEVSHELL_ENV_ENTRIES {
+        return Err(RunError::Eval(format!(
+            "devshell env count ({}) exceeds limit of {MAX_DEVSHELL_ENV_ENTRIES}",
+            env.len()
+        )));
+    }
+    for (key, value) in env {
+        if key.len() > MAX_DEVSHELL_NAME_BYTES || !is_valid_shell_identifier(key) {
+            return Err(RunError::Eval(format!("devshell env var name '{key}' must match ^[A-Za-z_][A-Za-z0-9_]*$")));
+        }
+        if is_forbidden_devshell_env_var(key) {
+            return Err(RunError::Eval(format!("devshell env var '{key}' is forbidden by security policy")));
+        }
+        if value.len() > MAX_DEVSHELL_ENV_VALUE_BYTES {
+            return Err(RunError::Eval(format!(
+                "devshell env var '{key}' value exceeds limit of {MAX_DEVSHELL_ENV_VALUE_BYTES} bytes"
+            )));
+        }
+        if value.contains('\0') || value.chars().any(char::is_control) {
+            return Err(RunError::Eval(format!(
+                "devshell env var '{key}' value must not contain NUL or control characters"
+            )));
+        }
+        for marker in DEVSHELL_SECRET_MARKERS {
+            if value.contains(marker) {
+                return Err(RunError::Eval(format!(
+                    "devshell env var '{key}' contains forbidden secret marker '{marker}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_devshell_unset(unset: &[String], env: &BTreeMap<String, String>) -> Result<(), RunError> {
+    if unset.len() > MAX_DEVSHELL_UNSET_ENTRIES {
+        return Err(RunError::Eval(format!(
+            "devshell unset count ({}) exceeds limit of {MAX_DEVSHELL_UNSET_ENTRIES}",
+            unset.len()
+        )));
+    }
+    for var in unset {
+        if var.len() > MAX_DEVSHELL_NAME_BYTES || !is_valid_shell_identifier(var) {
+            return Err(RunError::Eval(format!("devshell unset var name '{var}' must match ^[A-Za-z_][A-Za-z0-9_]*$")));
+        }
+        if var == "PATH" {
+            return Err(RunError::Eval(String::from("devshell unset must not remove PATH")));
+        }
+        if env.contains_key(var) {
+            return Err(RunError::Eval(format!("devshell var '{var}' cannot appear in both env and unset")));
+        }
+    }
+    Ok(())
+}
+
+fn is_forbidden_devshell_env_var(key: &str) -> bool {
+    DEVSHELL_FORBIDDEN_ENV_VARS.contains(&key)
+        || DEVSHELL_FORBIDDEN_ENV_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
+fn apply_devshell_unset_and_metadata(
+    mut rendered: String,
+    spec: &MantleDevshellSpec,
+    format: DirenvShellFormat,
+) -> Result<String, RunError> {
+    match format {
+        DirenvShellFormat::Sh | DirenvShellFormat::Bash | DirenvShellFormat::Zsh => {
+            for var in &spec.unset {
+                rendered.push_str("unset ");
+                rendered.push_str(var);
+                rendered.push('\n');
+            }
+            Ok(rendered)
+        }
+        DirenvShellFormat::Fish => {
+            for var in &spec.unset {
+                rendered.push_str("set -e ");
+                rendered.push_str(var);
+                rendered.push('\n');
+            }
+            Ok(rendered)
+        }
+        DirenvShellFormat::Nu => {
+            for var in &spec.unset {
+                rendered.push_str("if (\"");
+                rendered.push_str(var);
+                rendered.push_str("\" in $env) { hide-env ");
+                rendered.push_str(var);
+                rendered.push_str(" }\n");
+            }
+            Ok(rendered)
+        }
+        DirenvShellFormat::Json => {
+            let mut doc: serde_json::Value = serde_json::from_str(&rendered)
+                .map_err(|err| RunError::Internal(format!("parsing rendered devshell JSON: {err}")))?;
+            if let Some(obj) = doc.as_object_mut() {
+                if let Some(env_obj) = obj.get_mut("env").and_then(serde_json::Value::as_object_mut) {
+                    for var in &spec.unset {
+                        env_obj.remove(var);
+                    }
+                }
+                obj.insert(String::from("devshell_name"), serde_json::Value::String(spec.name.clone()));
+                obj.insert(
+                    String::from("unset"),
+                    serde_json::Value::Array(
+                        spec.unset.iter().map(|var| serde_json::Value::String(var.clone())).collect(),
+                    ),
+                );
+            }
+            let mut out = serde_json::to_string_pretty(&doc)
+                .map_err(|err| RunError::Internal(format!("serializing devshell JSON: {err}")))?;
+            out.push('\n');
+            Ok(out)
+        }
+    }
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, RunError> {
+    let file = fs::File::open(path).map_err(|err| RunError::Eval(format!("opening '{}': {err}", path.display())))?;
+    let meta = file.metadata().map_err(|err| RunError::Eval(format!("stat '{}': {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(RunError::Eval(format!(
+            "'{}' ({} bytes) exceeds limit of {max_bytes} bytes",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| RunError::Eval(format!("reading '{}': {err}", path.display())))?;
+    let observed_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if observed_u64 > max_bytes {
+        return Err(RunError::Eval(format!("'{}' grew beyond limit of {max_bytes} bytes", path.display())));
+    }
+    String::from_utf8(bytes).map_err(|err| RunError::Eval(format!("'{}' is not valid UTF-8: {err}", path.display())))
 }
 
 /// Emit a direct zero-direnv native shell auto-activation hook for the target shell.
@@ -434,14 +816,10 @@ fn render_fish_export(plan: &crunch_shell::ActivationPlan) -> Result<String, Run
             continue;
         }
         if !is_valid_shell_identifier(key) {
-            return Err(RunError::Internal(format!(
-                "invalid environment variable name '{key}' for fish export"
-            )));
+            return Err(RunError::Internal(format!("invalid environment variable name '{key}' for fish export")));
         }
         if value.contains('\0') {
-            return Err(RunError::Internal(format!(
-                "environment variable '{key}' value contains NUL byte"
-            )));
+            return Err(RunError::Internal(format!("environment variable '{key}' value contains NUL byte")));
         }
         out.push_str("set -gx ");
         out.push_str(key);
@@ -454,10 +832,7 @@ fn render_fish_export(plan: &crunch_shell::ActivationPlan) -> Result<String, Run
         let mut path_strings = Vec::with_capacity(plan.path.len());
         for entry in &plan.path {
             let Some(text) = entry.to_str() else {
-                return Err(RunError::Internal(format!(
-                    "non-UTF-8 PATH entry '{}' for fish export",
-                    entry.display()
-                )));
+                return Err(RunError::Internal(format!("non-UTF-8 PATH entry '{}' for fish export", entry.display())));
             };
             if text.contains('\0') {
                 return Err(RunError::Internal("PATH entry contains NUL byte".to_string()));
@@ -548,7 +923,8 @@ $env.config.hooks.env_change.PWD = (
         }
 
         let has_marker = (
-          (($after | path join "crunch.ncl") | path exists)
+          (($after | path join "mantle-devshell.ncl") | path exists)
+          or (($after | path join "crunch.ncl") | path exists)
           or (($after | path join "mantle-project.ncl") | path exists)
           or (($after | path join ".mantle" "devshell-lock") | path exists)
           or (($after | path join "flake.lock") | path exists)
@@ -593,7 +969,8 @@ $env.config.hooks.env_change.PWD = (
 const NATIVE_HOOK_ZSH: &str = r#"# Mantle native zero-direnv auto-activation hook for Zsh.
 # Add to ~/.zshrc: eval "$(mantle direnv hook zsh)"
 _mantle_has_project_marker() {
-  [ -f "$PWD/crunch.ncl" ] \
+  [ -f "$PWD/mantle-devshell.ncl" ] \
+    || [ -f "$PWD/crunch.ncl" ] \
     || [ -f "$PWD/mantle-project.ncl" ] \
     || [ -d "$PWD/.mantle/devshell-lock" ] \
     || [ -f "$PWD/flake.lock" ] \
@@ -646,7 +1023,7 @@ function _mantle_pwd_hook --on-variable PWD
         set -e IN_MANTLE_SHELL
     end
 
-    if test -f "$PWD/crunch.ncl" -o -f "$PWD/mantle-project.ncl" -o -d "$PWD/.mantle/devshell-lock" -o -f "$PWD/flake.lock" -o -f "$PWD/devenv.nix" -o -e "$PWD/.devenv/profile"
+    if test -f "$PWD/mantle-devshell.ncl" -o -f "$PWD/crunch.ncl" -o -f "$PWD/mantle-project.ncl" -o -d "$PWD/.mantle/devshell-lock" -o -f "$PWD/flake.lock" -o -f "$PWD/devenv.nix" -o -e "$PWD/.devenv/profile"
         set -l _mantle_export (mantle direnv export --format fish 2>/dev/null | string collect)
         if test $status -eq 0; and test -n "$_mantle_export"
             if not set -q _MANTLE_DIRENV_PREV_PATH
@@ -663,7 +1040,8 @@ _mantle_pwd_hook
 const NATIVE_HOOK_BASH: &str = r#"# Mantle native zero-direnv auto-activation hook for Bash/POSIX sh.
 # Add to ~/.bashrc: eval "$(mantle direnv hook bash)"
 _mantle_has_project_marker() {
-  [ -f "$PWD/crunch.ncl" ] \
+  [ -f "$PWD/mantle-devshell.ncl" ] \
+    || [ -f "$PWD/crunch.ncl" ] \
     || [ -f "$PWD/mantle-project.ncl" ] \
     || [ -d "$PWD/.mantle/devshell-lock" ] \
     || [ -f "$PWD/flake.lock" ] \
@@ -759,12 +1137,7 @@ fn update_framed(hasher: &mut blake3::Hasher, label: &[u8], value: &[u8]) {
     hasher.update(value);
 }
 
-fn hash_watched_file(
-    hasher: &mut blake3::Hasher,
-    tag: &[u8],
-    rel_label: &str,
-    path: &Path,
-) -> Result<(), RunError> {
+fn hash_watched_file(hasher: &mut blake3::Hasher, tag: &[u8], rel_label: &str, path: &Path) -> Result<(), RunError> {
     update_framed(hasher, tag, rel_label.as_bytes());
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -773,17 +1146,13 @@ fn hash_watched_file(
             return Ok(());
         }
         Err(err) => {
-            return Err(RunError::Internal(format!(
-                "inspecting watched direnv input '{}': {err}",
-                path.display()
-            )));
+            return Err(RunError::Internal(format!("inspecting watched direnv input '{}': {err}", path.display())));
         }
     };
 
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(path).map_err(|err| {
-            RunError::Internal(format!("reading symlink target '{}': {err}", path.display()))
-        })?;
+        let target = fs::read_link(path)
+            .map_err(|err| RunError::Internal(format!("reading symlink target '{}': {err}", path.display())))?;
         update_framed(hasher, b"state", b"symlink");
         update_framed(hasher, b"target", target.as_os_str().as_encoded_bytes());
         // If the symlink resolves to a regular file, hash its contents as well.
@@ -850,10 +1219,7 @@ fn hash_devenv_profile(hasher: &mut blake3::Hasher, profile_path: &Path) -> Resu
             return Ok(());
         }
         Err(err) => {
-            return Err(RunError::Internal(format!(
-                "inspecting devenv profile '{}': {err}",
-                profile_path.display()
-            )));
+            return Err(RunError::Internal(format!("inspecting devenv profile '{}': {err}", profile_path.display())));
         }
     };
 
@@ -908,24 +1274,18 @@ fn hash_sorted_matching_dir(
             return Ok(0);
         }
         Err(err) => {
-            return Err(RunError::Internal(format!(
-                "reading watched direnv directory '{}': {err}",
-                dir.display()
-            )));
+            return Err(RunError::Internal(format!("reading watched direnv directory '{}': {err}", dir.display())));
         }
     };
 
     let mut matched_entries: Vec<(String, PathBuf)> = Vec::new();
     for item in read_dir.take(MAX_LOCK_DIR_ENTRIES) {
-        let entry = item.map_err(|err| {
-            RunError::Internal(format!("reading entry in '{}': {err}", dir.display()))
-        })?;
+        let entry = item.map_err(|err| RunError::Internal(format!("reading entry in '{}': {err}", dir.display())))?;
         let fname = entry.file_name();
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        if (!prefix.is_empty() && !name_str.starts_with(prefix))
-            || (!suffix.is_empty() && !name_str.ends_with(suffix))
+        if (!prefix.is_empty() && !name_str.starts_with(prefix)) || (!suffix.is_empty() && !name_str.ends_with(suffix))
         {
             continue;
         }
@@ -954,10 +1314,7 @@ fn resolve_git_main_worktree_dir(project_dir: &Path) -> Option<PathBuf> {
     }
 
     let raw = fs::read_to_string(&dot_git).ok()?;
-    let gitdir_line = raw
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
-        .trim();
+    let gitdir_line = raw.lines().find_map(|line| line.trim().strip_prefix("gitdir:"))?.trim();
     if gitdir_line.is_empty() || gitdir_line.contains('\0') {
         return None;
     }
@@ -991,40 +1348,22 @@ fn resolve_git_main_worktree_dir(project_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn write_cache_file_atomic(
-    cache_dir: &Path,
-    cache_path: &Path,
-    repo_hash: &str,
-    bytes: &[u8],
-) -> Result<(), RunError> {
+fn write_cache_file_atomic(cache_dir: &Path, cache_path: &Path, repo_hash: &str, bytes: &[u8]) -> Result<(), RunError> {
     fs::create_dir_all(cache_dir).map_err(|err| {
-        RunError::Internal(format!(
-            "creating direnv cache directory '{}': {err}",
-            cache_dir.display()
-        ))
+        RunError::Internal(format!("creating direnv cache directory '{}': {err}", cache_dir.display()))
     })?;
 
     let prefix = format!(".{repo_hash}.tmp.");
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&prefix)
-        .tempfile_in(cache_dir)
-        .map_err(|err| {
-            RunError::Internal(format!(
-                "creating temporary direnv cache file in '{}': {err}",
-                cache_dir.display()
-            ))
-        })?;
+    let mut tmp = tempfile::Builder::new().prefix(&prefix).tempfile_in(cache_dir).map_err(|err| {
+        RunError::Internal(format!("creating temporary direnv cache file in '{}': {err}", cache_dir.display()))
+    })?;
 
     tmp.as_file_mut()
         .write_all(bytes)
         .map_err(|err| RunError::Internal(format!("writing direnv cache file: {err}")))?;
 
     tmp.persist(cache_path).map_err(|err| {
-        RunError::Internal(format!(
-            "atomically persisting direnv cache file '{}': {}",
-            cache_path.display(),
-            err.error
-        ))
+        RunError::Internal(format!("atomically persisting direnv cache file '{}': {}", cache_path.display(), err.error))
     })?;
     Ok(())
 }
@@ -1174,11 +1513,7 @@ mod tests {
         assert_eq!(second.output, "export FOO='bar'\n");
         assert_eq!(second.cache_path, first.cache_path);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            second.elapsed_us < 5_000,
-            "warm cache hit took {}us (expected < 5000us)",
-            second.elapsed_us
-        );
+        assert!(second.elapsed_us < 5_000, "warm cache hit took {}us (expected < 5000us)", second.elapsed_us);
         assert!(!project.path().join(".direnv").exists());
     }
 
@@ -1328,15 +1663,14 @@ mod tests {
         let json_str = render_sidecar_for_shell(&sidecar, &host, DirenvShellFormat::Json).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["env"]["RUST_LOG"], "info");
-        assert_eq!(
-            parsed["store_paths"][0],
-            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool"
-        );
+        assert_eq!(parsed["store_paths"][0], "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool");
 
         let fish = render_sidecar_for_shell(&sidecar, &host, DirenvShellFormat::Fish).unwrap();
         assert!(fish.contains("set -gx RUST_LOG 'info'\n"));
         assert!(fish.contains("set -gx GREETING 'it\\'s a\\\\b $USER `id` $(uname)\nline2'\n"));
-        assert!(fish.contains("fish_add_path -p -P -m '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool/bin' '/opt/it\\'s/bin'"));
+        assert!(fish.contains(
+            "fish_add_path -p -P -m '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool/bin' '/opt/it\\'s/bin'"
+        ));
         assert!(fish.contains("set -gx MANTLE_SHELL_HOOK 'echo \\'ready\\''\n"));
     }
 
@@ -1411,5 +1745,210 @@ mod tests {
         fs::write(&task_cfg, r#"{"tasks":{"test":{"exec":"cargo test"}}}"#).unwrap();
         let after_task_cfg_edit = compute_direnv_input_fingerprint(dir, DirenvShellFormat::Sh, None, &[]).unwrap();
         assert_ne!(after_task_cfg, after_task_cfg_edit);
+    }
+
+    #[test]
+    fn native_mantle_devshell_cold_warm_cache_invalidation_and_formats() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let manifest_path = project.path().join(MANTLE_DEVSHELL_FILENAME);
+        fs::write(
+            &manifest_path,
+            r#"let pkg_root = "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep" in
+{
+  schema = "mantle.devshell.v1",
+  name = "zero-nix-demo",
+  packages = [
+    pkg_root,
+    "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nushell",
+  ],
+  env = {
+    RUST_LOG = "debug",
+    PROJECT_MODE = "zero-nix",
+  },
+  path_prepend = ["/opt/custom/bin"],
+  unset = ["LEGACY_NIX_FLAG"],
+}
+"#,
+        )
+        .unwrap();
+
+        let cfg = DirenvFastCacheConfig {
+            cache_dir: cache.path().to_path_buf(),
+            no_cache: false,
+        };
+        let host = sample_host_env();
+
+        let cold = direnv_export_cached(project.path(), DirenvShellFormat::Json, None, &[], &cfg, || {
+            try_export_native_mantle_devshell(project.path(), &host, DirenvShellFormat::Json)?
+                .ok_or_else(|| RunError::Internal("missing mantle-devshell.ncl".into()))
+        })
+        .unwrap();
+        assert!(!cold.cache_hit);
+
+        let parsed: serde_json::Value = serde_json::from_str(&cold.output).unwrap();
+        assert_eq!(parsed["schema"], "mantle.dev-env.v1");
+        assert_eq!(parsed["devshell_name"], "zero-nix-demo");
+        assert_eq!(parsed["env"]["RUST_LOG"], "debug");
+        assert_eq!(parsed["env"]["PROJECT_MODE"], "zero-nix");
+        assert_eq!(parsed["env"]["MANTLE_DEVSHELL_NAME"], "zero-nix-demo");
+        assert_eq!(parsed["env"]["IN_MANTLE_SHELL"], "1");
+        assert_eq!(parsed["unset"], serde_json::json!(["LEGACY_NIX_FLAG"]));
+        assert_eq!(parsed["path_entries"][0], "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep/bin");
+        assert_eq!(parsed["path_entries"][1], "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nushell/bin");
+        assert_eq!(parsed["path_entries"][2], "/opt/custom/bin");
+        assert_eq!(
+            parsed["store_paths"],
+            serde_json::json!([
+                "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep",
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nushell"
+            ])
+        );
+
+        let warm = direnv_export_cached(project.path(), DirenvShellFormat::Json, None, &[], &cfg, || {
+            Err(RunError::Internal("warm cache hit must not re-evaluate".into()))
+        })
+        .unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(warm.output, cold.output);
+        assert!(
+            warm.elapsed_us < 5_000,
+            "warm mantle-devshell.ncl cache hit took {}us (expected < 5000us)",
+            warm.elapsed_us
+        );
+
+        // Editing mantle-devshell.ncl immediately invalidates cache and prunes stale file.
+        fs::write(
+            &manifest_path,
+            r#"{
+  schema = "mantle.devshell.v1",
+  name = "zero-nix-demo-v2",
+  packages = ["/mantle/store/cccccccccccccccccccccccccccccccc-fd"],
+  env = { RUST_LOG = "trace" },
+  path_prepend = [],
+  unset = ["LEGACY_NIX_FLAG"],
+}
+"#,
+        )
+        .unwrap();
+        let after_edit = direnv_export_cached(project.path(), DirenvShellFormat::Json, None, &[], &cfg, || {
+            try_export_native_mantle_devshell(project.path(), &host, DirenvShellFormat::Json)?
+                .ok_or_else(|| RunError::Internal("missing mantle-devshell.ncl".into()))
+        })
+        .unwrap();
+        assert!(!after_edit.cache_hit);
+        assert_ne!(after_edit.cache_path, cold.cache_path);
+        assert!(!cold.cache_path.exists());
+        let parsed_v2: serde_json::Value = serde_json::from_str(&after_edit.output).unwrap();
+        assert_eq!(parsed_v2["devshell_name"], "zero-nix-demo-v2");
+        assert_eq!(parsed_v2["env"]["RUST_LOG"], "trace");
+
+        // Verify shell formats emit unset commands cleanly.
+        let sh_out = try_export_native_mantle_devshell(project.path(), &host, DirenvShellFormat::Sh).unwrap().unwrap();
+        assert!(sh_out.contains("unset LEGACY_NIX_FLAG\n"));
+        let fish_out =
+            try_export_native_mantle_devshell(project.path(), &host, DirenvShellFormat::Fish).unwrap().unwrap();
+        assert!(fish_out.contains("set -e LEGACY_NIX_FLAG\n"));
+        let nu_out = try_export_native_mantle_devshell(project.path(), &host, DirenvShellFormat::Nu).unwrap().unwrap();
+        assert!(nu_out.contains("hide-env LEGACY_NIX_FLAG"));
+    }
+
+    #[test]
+    fn mantle_devshell_rejects_traversal_non_store_packages_forbidden_env_and_secrets() {
+        let base = || MantleDevshellSpec {
+            schema: MANTLE_DEVSHELL_SCHEMA.to_string(),
+            name: "valid-dev".to_string(),
+            packages: vec!["/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool".to_string()],
+            env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+            path_prepend: vec!["/run/current-system/sw/bin".to_string()],
+            unset: vec!["OLD_FLAG".to_string()],
+        };
+        validate_mantle_devshell_spec(&base()).expect("valid spec must pass");
+
+        // 1. Non-store package paths and traversal rejected.
+        for bad_pkg in [
+            "/usr/bin/env",
+            "/opt/tools/bin",
+            "/mantle/store/../etc/passwd",
+            "/nix/store/abc/../../escape",
+            "/nix/store/",
+            "/mantle/store/bad\0pkg",
+            "/mantle/store/bad\npkg",
+        ] {
+            let mut spec = base();
+            spec.packages = vec![bad_pkg.to_string()];
+            assert!(validate_mantle_devshell_spec(&spec).is_err(), "must reject package path {bad_pkg:?}");
+        }
+
+        // 2. Traversal / control chars / relative paths in path_prepend rejected.
+        for bad_dir in ["relative/bin", "/usr/../bin", "/tmp/a\x07b", "/tmp/a:b", "/tmp/a\0b"] {
+            let mut spec = base();
+            spec.path_prepend = vec![bad_dir.to_string()];
+            assert!(validate_mantle_devshell_spec(&spec).is_err(), "must reject path_prepend {bad_dir:?}");
+        }
+
+        // 3. Forbidden loader / shell / vault env vars rejected.
+        for bad_var in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "IFS",
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+            "CREDENTIALS_DIRECTORY",
+            "ASPEN_VAULT_IROH_ADDR",
+            "ASPEN_VAULT_IROH_KEY_FILE",
+            "PATH",
+        ] {
+            let mut spec = base();
+            spec.env.insert(bad_var.to_string(), "value".to_string());
+            assert!(validate_mantle_devshell_spec(&spec).is_err(), "must reject forbidden env var {bad_var:?}");
+        }
+
+        // 4. Secret markers in env values rejected.
+        for secret_val in [
+            "sk-live-1234567890",
+            "sk-proj-abcdef",
+            "sk-ant-api03-xyz",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ghp_0123456789abcdef",
+            "github_pat_0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+        ] {
+            let mut spec = base();
+            spec.env.insert("API_TOKEN".to_string(), secret_val.to_string());
+            assert!(validate_mantle_devshell_spec(&spec).is_err(), "must reject secret marker {secret_val:?}");
+        }
+
+        // 5. Control chars / NUL in env values and conflicting unset rejected.
+        let mut ctrl = base();
+        ctrl.env.insert("GREETING".to_string(), "hello\nworld".to_string());
+        assert!(validate_mantle_devshell_spec(&ctrl).is_err());
+
+        let mut conflict = base();
+        conflict.unset.push("RUST_LOG".to_string());
+        assert!(validate_mantle_devshell_spec(&conflict).is_err());
+
+        let mut unset_path = base();
+        unset_path.unset.push("PATH".to_string());
+        assert!(validate_mantle_devshell_spec(&unset_path).is_err());
+    }
+
+    #[test]
+    fn repo_root_mantle_devshell_ncl_evaluates_and_validates() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = load_mantle_devshell_from_dir(repo_root)
+            .expect("repo root mantle-devshell.ncl must evaluate cleanly")
+            .expect("repo root mantle-devshell.ncl must exist");
+        assert_eq!(spec.schema, MANTLE_DEVSHELL_SCHEMA);
+        assert_eq!(spec.name, "mantle-dev");
+        let rendered = render_mantle_devshell_for_shell(&spec, &sample_host_env(), DirenvShellFormat::Json)
+            .expect("render repo root devshell");
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["devshell_name"], "mantle-dev");
+        assert_eq!(parsed["env"]["CARGO_INCREMENTAL"], "0");
     }
 }

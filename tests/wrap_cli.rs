@@ -23,11 +23,16 @@ fn parse_json_stdout(bytes: &[u8]) -> Value {
 }
 
 fn find_executable_in_path(name: &str) -> PathBuf {
+    let raw = find_raw_executable_in_path(name);
+    fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+fn find_raw_executable_in_path(name: &str) -> PathBuf {
     let path_var = std::env::var_os("PATH").expect("PATH must be set");
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return fs::canonicalize(&candidate).unwrap_or(candidate);
+            return candidate;
         }
     }
     panic!("required test executable '{name}' not found in PATH");
@@ -729,14 +734,16 @@ fn wrap_rejects_flag_dag_cycle_and_oversized_shebang() {
 fn wrap_exec_env_default_preserves_inherited_non_utf8_value() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new().expect("tempdir");
-    let env_bin = find_executable_in_path("env");
-    let env_args: Vec<&str> = if env_bin.file_name().and_then(OsStr::to_str) == Some("coreutils") {
-        vec!["env", "-0"]
-    } else {
-        vec!["-0"]
-    };
+    // Use an un-canonicalized `env` symlink (works identically for GNU coreutils single-binary,
+    // uutils-coreutils, BusyBox multicall, and standalone `env` inside or outside Nix devshells).
+    let raw_env = find_raw_executable_in_path("env");
+    let env_symlink = tmp.path().join("bin").join("env");
+    fs::create_dir_all(env_symlink.parent().expect("parent")).expect("create bin dir");
+    symlink(&raw_env, &env_symlink).expect("symlink env");
+
     let spec_path = tmp.path().join("non-utf8-default.json");
     write_file(
         &spec_path,
@@ -745,7 +752,7 @@ fn wrap_exec_env_default_preserves_inherited_non_utf8_value() {
             "version": 1,
             "name": "non-utf8-probe",
             "bin_name": "non-utf8-probe",
-            "executable": env_bin.display().to_string(),
+            "executable": env_symlink.display().to_string(),
             "chdir": "/",
             "clean_env": false,
             "env_default": {
@@ -755,7 +762,7 @@ fn wrap_exec_env_default_preserves_inherited_non_utf8_value() {
             "flags": [
                 {
                     "id": "dump-env",
-                    "args": env_args,
+                    "args": ["-0"],
                     "before": ["user-args"]
                 }
             ]
@@ -763,32 +770,203 @@ fn wrap_exec_env_default_preserves_inherited_non_utf8_value() {
         .to_string(),
     );
 
+    // Build sealed wrapper so `resolve_immutable_store_executable` canonicalizes `bin/env` ->
+    // `/nix/store/.../coreutils` while preserving `argv0 = "env"` automatically!
+    let out_dir = tmp.path().join("out");
+    let build_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "build"])
+            .arg(&spec_path)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    let bin_path = PathBuf::from(build_json["bin_path"].as_str().expect("bin_path"));
+
     let raw_val = OsStr::from_bytes(b"\xff\xfecaller-raw-bytes");
-    let env_bytes = mantle_cmd()
+    let built_exec = StdCommand::new(&bin_path)
         .env("NON_UTF8_DEFAULT", raw_val)
         .env_remove("MISSING_DEFAULT")
-        .args(["wrap", "run"])
-        .arg(&spec_path)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
+        .output()
+        .expect("execute built env wrapper");
+    assert!(
+        built_exec.status.success(),
+        "sealed env wrapper failed (status={:?}): {}",
+        built_exec.status,
+        String::from_utf8_lossy(&built_exec.stderr)
+    );
 
-    let expected_entry = b"NON_UTF8_DEFAULT=\xff\xfecaller-raw-bytes\0";
-    assert!(
-        env_bytes.windows(expected_entry.len()).any(|w| w == expected_entry),
-        "LOW-B: env_default must preserve inherited non-UTF-8 value; environ={:?}",
-        String::from_utf8_lossy(&env_bytes)
+    for env_bytes in [
+        // 1. Ephemeral `mantle wrap run` via the un-canonicalized `env` symlink
+        mantle_cmd()
+            .env("NON_UTF8_DEFAULT", raw_val)
+            .env_remove("MISSING_DEFAULT")
+            .args(["wrap", "run"])
+            .arg(&spec_path)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+        // 2. Sealed kernel-shebang execution after store canonicalization + multicall preservation
+        built_exec.stdout,
+    ] {
+        let expected_entry = b"NON_UTF8_DEFAULT=\xff\xfecaller-raw-bytes\0";
+        assert!(
+            env_bytes.windows(expected_entry.len()).any(|w| w == expected_entry),
+            "LOW-B: env_default must preserve inherited non-UTF-8 value; environ={:?}",
+            String::from_utf8_lossy(&env_bytes)
+        );
+        let forbidden_override = b"NON_UTF8_DEFAULT=should-not-override";
+        assert!(
+            !env_bytes.windows(forbidden_override.len()).any(|w| w == forbidden_override),
+            "LOW-B: env_default must not overwrite inherited non-UTF-8 value"
+        );
+        let expected_missing = b"MISSING_DEFAULT=desk-mode\0";
+        assert!(
+            env_bytes.windows(expected_missing.len()).any(|w| w == expected_missing),
+            "unset env_default with non-secret 'desk-mode' value must still apply"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wrap_build_preserves_multicall_symlink_argv0_on_store_canonicalization() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let nu_bin = find_executable_in_path("nu");
+    let nu_str = nu_bin.display().to_string();
+    let is_immutable_store = nu_str.starts_with("/nix/store/") || nu_str.starts_with("/mantle/store/");
+
+    // Create a multicall-style symlink whose basename differs from `nu`'s canonical basename.
+    let alias_link = tmp.path().join("multicall-nu-alias");
+    symlink(&nu_bin, &alias_link).expect("symlink multicall alias");
+
+    let spec_path = tmp.path().join("multicall.json");
+    write_file(
+        &spec_path,
+        &serde_json::json!({
+            "schema": "mantle.wrapper.v1",
+            "version": 1,
+            "name": "multicall-probe",
+            "bin_name": "multicall-probe",
+            "executable": alias_link.display().to_string(),
+            "flags": [
+                {
+                    "id": "script",
+                    "args": ["${CONFIG_DIR}/argv0.nu"],
+                    "before": ["user-args"]
+                }
+            ],
+            "config_files": {
+                "argv0.nu": {
+                    "content": "def main [] {\n  let argv0 = (open --raw /proc/self/cmdline | split row (char nul) | first)\n  print ({ argv0: $argv0 } | to json -r)\n}\n",
+                    "permissions": "0444"
+                }
+            }
+        })
+        .to_string(),
     );
-    let forbidden_override = b"NON_UTF8_DEFAULT=should-not-override";
-    assert!(
-        !env_bytes.windows(forbidden_override.len()).any(|w| w == forbidden_override),
-        "LOW-B: env_default must not overwrite inherited non-UTF-8 value"
+
+    let out_dir = tmp.path().join("out");
+    let build_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "build"])
+            .arg(&spec_path)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
     );
-    let expected_missing = b"MISSING_DEFAULT=desk-mode\0";
+    let bin_path = PathBuf::from(build_json["bin_path"].as_str().expect("bin_path"));
+    let inspected = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "inspect"])
+            .arg(&bin_path)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+
+    if is_immutable_store {
+        assert_eq!(inspected["executable"].as_str(), Some(nu_str.as_str()));
+        assert_eq!(
+            inspected["argv0"].as_str(),
+            Some("multicall-nu-alias"),
+            "LOW-B: canonicalizing a symlink with a different basename must preserve argv0 automatically"
+        );
+    }
+
+    let exec_out = StdCommand::new(&bin_path).output().expect("execute multicall sealed wrapper");
     assert!(
-        env_bytes.windows(expected_missing.len()).any(|w| w == expected_missing),
-        "unset env_default with non-secret 'desk-mode' value must still apply"
+        exec_out.status.success(),
+        "multicall wrapper exec failed: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let runtime = parse_json_stdout(&exec_out.stdout);
+    let observed_argv0 = runtime["argv0"].as_str().expect("argv0 string");
+    if is_immutable_store {
+        assert_eq!(observed_argv0, "multicall-nu-alias");
+    } else {
+        assert!(observed_argv0.ends_with("multicall-nu-alias"));
+    }
+
+    // Same-basename symlink must NOT synthesize a redundant argv0.
+    let same_name_dir = tmp.path().join("same-name");
+    fs::create_dir_all(&same_name_dir).expect("create same-name dir");
+    let same_name = nu_bin.file_name().expect("nu basename");
+    let same_link = same_name_dir.join(same_name);
+    symlink(&nu_bin, &same_link).expect("symlink same basename");
+    let same_spec = tmp.path().join("same-name.json");
+    write_file(
+        &same_spec,
+        &serde_json::json!({
+            "schema": "mantle.wrapper.v1",
+            "version": 1,
+            "name": "same-name-probe",
+            "bin_name": "same-name-probe",
+            "executable": same_link.display().to_string()
+        })
+        .to_string(),
+    );
+    let same_out = tmp.path().join("same-out");
+    let same_build = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "build"])
+            .arg(&same_spec)
+            .arg("--out")
+            .arg(&same_out)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    let same_bin = PathBuf::from(same_build["bin_path"].as_str().expect("bin_path"));
+    let same_inspected = parse_json_stdout(
+        &mantle_cmd()
+            .args(["wrap", "inspect"])
+            .arg(&same_bin)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert!(
+        same_inspected.get("argv0").is_none(),
+        "same-basename symlink must leave argv0 unset, got {:?}",
+        same_inspected.get("argv0")
     );
 }
