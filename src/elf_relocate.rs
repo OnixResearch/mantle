@@ -82,7 +82,10 @@ const MAX_SECTIONS: usize = 65_535;
 const MAX_DYNAMIC_ENTRIES: usize = 8_192;
 const MAX_DYNSTR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INTERP_BYTES: usize = 4_096;
-const MAX_BSS_MATERIALIZE_BYTES: u64 = 64 * 1024 * 1024;
+/// Bounded `.bss` zero-materialization ceiling when an appended `PT_LOAD` segment
+/// is required (128 MiB: accommodates large BPF ringbuffers such as `scx_rlfifo`'s
+/// ~64 MiB `.bss` while remaining strictly bounded against multi-GB DoS).
+const MAX_BSS_MATERIALIZE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PRESERVED_LOAD_ALIGN: u64 = 2 * 1024 * 1024;
 
 const PT_LOAD: u32 = 1;
@@ -1174,8 +1177,66 @@ fn rewrite_runpath_segment(
         {
             return resolve_or_drop_placeholder(mode, origin_up_depth, normalized_dest, ctx, pkg_suffix, clean_subpath);
         }
+        if is_dead_self_subpath_segment(part, ctx, normalized_dest, source_store_str) {
+            return None;
+        }
     }
     Some(rewrite_single_path(part, mode, origin_up_depth, normalized_dest))
+}
+
+fn is_dead_self_subpath_segment(
+    part: &str,
+    ctx: &RunpathPlaceholderContext<'_>,
+    normalized_dest: Option<&str>,
+    source_store: Option<&str>,
+) -> bool {
+    let Some(self_dir) = ctx.self_entry_dir else {
+        return false;
+    };
+    let self_basename = ctx.self_entry_basename.or_else(|| {
+        let name = self_dir.file_name()?.to_str()?;
+        let suffix = extract_store_package_suffix(name)?;
+        (ctx.self_package_suffix == Some(suffix)).then_some(name)
+    });
+    let Some(self_basename) = self_basename else {
+        return false;
+    };
+    let Some(subpath) = split_self_entry_subpath(part, self_basename, normalized_dest, source_store) else {
+        return false;
+    };
+    if !is_safe_relative_subpath(subpath) {
+        return false;
+    }
+    // Fail-closed: drop ONLY when the current entry's own subdirectory does NOT exist on disk
+    // in the source store entry (never follow symlinks, never drop external store dependencies).
+    fs::symlink_metadata(self_dir.join(subpath)).is_err()
+}
+
+fn split_self_entry_subpath<'a>(
+    part: &'a str,
+    self_basename: &str,
+    normalized_dest: Option<&str>,
+    source_store: Option<&str>,
+) -> Option<&'a str> {
+    let candidates = [
+        Some(NIX_STORE_PREFIX),
+        Some("/mantle/store"),
+        normalized_dest.filter(|s| !s.is_empty()),
+        source_store.filter(|s| !s.is_empty()),
+    ];
+    for prefix in candidates.into_iter().flatten() {
+        let Some(rest) = part.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
+            continue;
+        };
+        let Some(raw_subpath) = rest.strip_prefix(self_basename).and_then(|s| s.strip_prefix('/')) else {
+            continue;
+        };
+        let clean_subpath = raw_subpath.trim_end_matches('/');
+        if !clean_subpath.is_empty() {
+            return Some(clean_subpath);
+        }
+    }
+    None
 }
 
 fn split_placeholder_segment<'a>(
@@ -2622,5 +2683,133 @@ mod tests {
         let mut et_core = et_rel_le;
         et_core[16..18].copy_from_slice(&4u16.to_le_bytes());
         assert!(is_elf_relocatable_target_header(&et_core));
+    }
+
+    fn build_synthetic_elf64_with_bss(
+        e_machine: u16,
+        interp: Option<&str>,
+        runpath: Option<&str>,
+        needed: &[&str],
+        bss_gap: u64,
+    ) -> Vec<u8> {
+        let mut img = build_synthetic_elf64(e_machine, interp, runpath, None, needed);
+        let phoff = read_u64_le(&img, 32) as usize;
+        let phnum = read_u16_le(&img, 56) as usize;
+        let mut patched = false;
+        for idx in 0..phnum {
+            let base = phoff + idx * ELF64_PHDR_SIZE;
+            if read_u32_le(&img, base) == PT_LOAD {
+                let filesz = read_u64_le(&img, base + 32);
+                write_u64_le(&mut img, base + 40, filesz + bss_gap);
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "synthetic ELF64 must contain a PT_LOAD header");
+        img
+    }
+
+    #[test]
+    fn bss_zero_materialization_admits_65_mib_and_fails_closed_above_cap() {
+        let sixty_five_mib: u64 = 65 * 1024 * 1024;
+        let elf_65m = build_synthetic_elf64_with_bss(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"),
+            &["libc.so.6"],
+            sixty_five_mib,
+        );
+        let mode = RelocateMode::Prefix {
+            dest_store: "/mantle/store".to_string(),
+        };
+        let (relocated, report, witness) = relocate_elf64_bytes(&elf_65m, Path::new("/tmp/scx_rlfifo"), &mode)
+            .expect("65 MiB .bss ELF must relocate cleanly within 128 MiB cap");
+        assert!(report.changed);
+        assert!(report.segment_appended);
+        assert_eq!(
+            witness.interp(),
+            Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(witness.runpath(), Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"));
+        assert!(relocated.len() as u64 >= sixty_five_mib);
+
+        // Over-limit .bss (> MAX_BSS_MATERIALIZE_BYTES) must still fail closed before allocating.
+        let over_cap = MAX_BSS_MATERIALIZE_BYTES + 4096;
+        let elf_over_cap = build_synthetic_elf64_with_bss(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"),
+            &["libc.so.6"],
+            over_cap,
+        );
+        let err = relocate_elf64_bytes(&elf_over_cap, Path::new("/tmp/huge_bss"), &mode)
+            .expect_err("over-cap .bss must fail closed");
+        assert!(
+            err.to_string().contains("exceeds limit"),
+            "expected .bss zero-materialization limit error, got: {err}"
+        );
+
+        // In-place same/shorter PT_INTERP rewrite with unchanged .dynstr must NOT append or
+        // materialize .bss even when .bss exceeds MAX_BSS_MATERIALIZE_BYTES.
+        let elf_inplace = build_synthetic_elf64_with_bss(
+            EM_X86_64,
+            Some("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2"),
+            None,
+            &["libc.so.6"],
+            over_cap,
+        );
+        let shorter_mode = RelocateMode::Prefix {
+            dest_store: "/m/s".to_string(),
+        };
+        let (_out_inplace, inplace_report, inplace_witness) =
+            relocate_elf64_bytes(&elf_inplace, Path::new("/tmp/inplace_bss"), &shorter_mode)
+                .expect("in-place shorter PT_INTERP rewrite must not materialize .bss");
+        assert!(inplace_report.changed);
+        assert!(!inplace_report.segment_appended);
+        assert_eq!(
+            inplace_witness.interp(),
+            Some("/m/s/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2")
+        );
+    }
+
+    #[test]
+    fn dead_self_runpath_subpath_dropped_while_existing_self_and_external_preserved() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let self_base = "s2v6mkcgb2phqpmb5xq04hpwjf27v7zh-radicle-node-1.10.3";
+        let external_base = "dddd4444dddd4444dddd4444dddd4444-missing-ext-1.0";
+        let glibc_base = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+
+        let self_dir = fake_nix.join(self_base);
+        fs::create_dir_all(self_dir.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(self_dir.join("existing-lib")).expect("mkdir existing-lib");
+
+        let ctx = RunpathPlaceholderContext {
+            source_store: Some(&fake_nix),
+            self_entry_basename: Some(self_base),
+            self_package_suffix: Some("radicle-node-1.10.3"),
+            self_entry_dir: Some(&self_dir),
+        };
+        let runpath = format!(
+            "/nix/store/{self_base}/lib:/nix/store/{self_base}/existing-lib:/nix/store/{self_base}/lib/../../etc:/nix/store/{glibc_base}/lib:/nix/store/{external_base}/lib"
+        );
+        let elf = build_synthetic_elf64(EM_X86_64, None, Some(&runpath), None, &["libc.so.6"]);
+        let mode = RelocateMode::Prefix {
+            dest_store: "/mantle/store".to_string(),
+        };
+        let (_out, _report, witness) =
+            relocate_elf64_bytes_with_context(&elf, &self_dir.join("bin/git-remote-rad"), &mode, Some(&ctx))
+                .expect("relocation should succeed");
+
+        assert_eq!(
+            witness.runpath(),
+            Some(
+                format!(
+                    "/mantle/store/{self_base}/existing-lib:/mantle/store/{self_base}/lib/../../etc:/mantle/store/{glibc_base}/lib:/mantle/store/{external_base}/lib"
+                )
+                .as_str()
+            ),
+            "only dead non-existent safe self-subpath must be dropped; existing self, traversal, and external segments must remain"
+        );
     }
 }

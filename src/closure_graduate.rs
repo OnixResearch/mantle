@@ -71,6 +71,7 @@ use crate::store_relocate::RelocateStoreEntryRequest;
 pub use crate::store_relocate::SigningKey;
 pub use crate::store_relocate::StoreRelocateError;
 use crate::store_relocate::relocate_store_entry_immutable;
+use crate::store_relocate::resolve_safe_store_symlink;
 
 /// Canonical JSON receipt schema for `mantle store graduate-closure --json`.
 pub const CLOSURE_GRADUATE_RECEIPT_SCHEMA_V1: &str = "mantle.store-graduate-closure-receipt.v1";
@@ -558,7 +559,7 @@ pub fn discover_transitive_closure(
             ClosureGraduateError::InvalidTreeStructure(format!("missing graph node '{current_name}'"))
         })?;
 
-        let referenced = scan_entry_for_store_references(&inspect_path, &scan_prefixes)?;
+        let referenced = scan_entry_for_store_references(&inspect_path, &scan_prefixes, &normalized_dest)?;
         let mut in_closure_deps: BTreeSet<String> = BTreeSet::new();
         let mut missing_deps: BTreeSet<String> = BTreeSet::new();
 
@@ -1014,6 +1015,7 @@ fn resolve_dependency_on_disk(
 fn scan_entry_for_store_references(
     entry_path: &Path,
     scan_prefixes: &[String],
+    normalized_dest: &str,
 ) -> Result<BTreeSet<String>, ClosureGraduateError> {
     let meta = fs::symlink_metadata(entry_path).map_err(|err| ClosureGraduateError::Io {
         path: entry_path.display().to_string(),
@@ -1065,7 +1067,7 @@ fn scan_entry_for_store_references(
                     path: abs_child.display().to_string(),
                     detail: err.to_string(),
                 })?;
-                validate_symlink_safety(&rel_child, &raw_target)?;
+                validate_symlink_safety(entry_path, &rel_child, &raw_target, normalized_dest)?;
                 if let Some(target_str) = raw_target.to_str() {
                     extract_store_entries_from_text(target_str, scan_prefixes, &mut refs);
                 }
@@ -1240,60 +1242,21 @@ fn parse_leading_store_entry(input: &str) -> Option<String> {
     input.get(..name_end).map(str::to_string)
 }
 
-fn validate_symlink_safety(rel_link_path: &Path, raw_target: &Path) -> Result<(), ClosureGraduateError> {
-    let target_display = raw_target.to_string_lossy().into_owned();
-    if target_display.is_empty() || target_display.as_bytes().contains(&0) {
-        return Err(ClosureGraduateError::UnsafeSymlink {
-            path: rel_link_path.display().to_string(),
-            target: target_display,
-        });
-    }
-    if raw_target.is_absolute() {
-        if raw_target.components().any(|comp| matches!(comp, Component::ParentDir)) {
-            return Err(ClosureGraduateError::UnsafeSymlink {
+fn validate_symlink_safety(
+    entry_path: &Path,
+    rel_link_path: &Path,
+    raw_target: &Path,
+    normalized_dest: &str,
+) -> Result<(), ClosureGraduateError> {
+    resolve_safe_store_symlink(entry_path, rel_link_path, raw_target, normalized_dest)
+        .map(|_| ())
+        .map_err(|err| match err {
+            StoreRelocateError::UnsafeSymlink { path, target } => ClosureGraduateError::UnsafeSymlink { path, target },
+            other => ClosureGraduateError::UnsafeSymlink {
                 path: rel_link_path.display().to_string(),
-                target: target_display,
-            });
-        }
-        return Ok(());
-    }
-
-    let rel_parent_depth = rel_link_path
-        .parent()
-        .map(|parent| parent.components().filter(|c| matches!(c, Component::Normal(_))).count())
-        .unwrap_or(0);
-    if !validate_relative_symlink_no_escape(rel_parent_depth, raw_target) {
-        return Err(ClosureGraduateError::UnsafeSymlink {
-            path: rel_link_path.display().to_string(),
-            target: target_display,
-        });
-    }
-    Ok(())
-}
-
-fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -> bool {
-    let Ok(mut depth) = isize::try_from(rel_parent_depth) else {
-        return false;
-    };
-    for comp in target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(_) => {
-                let Some(next) = depth.checked_add(1) else {
-                    return false;
-                };
-                depth = next;
-            }
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    true
+                target: format!("{} ({other})", raw_target.display()),
+            },
+        })
 }
 
 fn compute_cycle_safe_topological_order(nodes: &BTreeMap<String, ClosureGraphNode>) -> (Vec<String>, usize) {
@@ -2629,5 +2592,186 @@ mod tests {
             "preserve_basename=false must preserve self-matching 32-e CA lib dir via $ORIGIN"
         );
         unlock_writable_recursive(&dest_store_3);
+    }
+
+    #[test]
+    fn graduate_closure_admits_canonical_etc_symlinks_and_rejects_other_escapes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let systemd = "aaaa1111aaaa1111aaaa1111aaaa1111-systemd-256";
+        let systemd_dir = fake_nix.join(systemd);
+        fs::create_dir_all(systemd_dir.join("lib/environment.d")).expect("mkdir env.d");
+        fs::create_dir_all(systemd_dir.join("share/ca")).expect("mkdir share/ca");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // (a) Relative Nixpkgs systemd symlink -> canonical `/etc/environment`
+            symlink("../../../../../etc/environment", systemd_dir.join("lib/environment.d/99-environment.conf"))
+                .expect("symlink env.conf");
+            // (b) Absolute canonical `/etc/ssl/certs/ca-bundle.crt`
+            symlink("/etc/ssl/certs/ca-bundle.crt", systemd_dir.join("share/ca/ca-bundle.crt"))
+                .expect("symlink ca-bundle");
+        }
+
+        let witness = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[systemd_dir],
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect("canonical /etc symlinks must graduate cleanly");
+
+        assert_eq!(witness.total_entries(), 1);
+        assert_eq!(witness.graduated_count(), 1);
+        let grad_entry = dest_store.join(systemd);
+        assert_eq!(
+            fs::read_link(grad_entry.join("lib/environment.d/99-environment.conf")).expect("read env.conf"),
+            PathBuf::from("/etc/environment")
+        );
+        assert_eq!(
+            fs::read_link(grad_entry.join("share/ca/ca-bundle.crt")).expect("read ca-bundle"),
+            PathBuf::from("/etc/ssl/certs/ca-bundle.crt")
+        );
+        unlock_writable_recursive(&dest_store);
+
+        // (c) Negative cases MUST fail closed with `UnsafeSymlink` during discovery/graduation.
+        let forbidden_targets = [
+            "../../../tmp/evil",
+            "../../../../../root/.ssh/id_ed25519",
+            "../../../../../etc/../tmp/pwn",
+            "../../../../../var/lib/secret",
+            "/etc",
+            "/etc/",
+        ];
+        #[cfg(unix)]
+        for (idx, bad_target) in forbidden_targets.iter().enumerate() {
+            let pkg = format!("bbbb2222bbbb2222bbbb2222bbbb22{idx:02x}-bad-sym-1.0");
+            let pkg_dir = fake_nix.join(&pkg);
+            let bad_dest = temp.path().join(format!("mantle-bad-{idx}"));
+            fs::create_dir_all(pkg_dir.join("lib/environment.d")).expect("mkdir bad env.d");
+            std::os::unix::fs::symlink(bad_target, pkg_dir.join("lib/environment.d/bad.conf"))
+                .expect("symlink bad target");
+
+            let err = graduate_closure(&GraduateClosureRequest {
+                root_paths: &[pkg_dir],
+                dest_store: &bad_dest,
+                extra_source_stores: &[],
+                provenance: None,
+                allowlist_out: None,
+                max_entries: 128,
+                max_jobs: 1,
+                max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+            })
+            .expect_err(&format!("unsafe symlink {bad_target:?} must fail closed"));
+            assert!(
+                matches!(err, ClosureGraduateError::UnsafeSymlink { .. }),
+                "expected UnsafeSymlink for {bad_target:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graduate_closure_drops_dead_self_lib_preserves_existing_self_lib_and_rejects_missing_external() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+        let radicle = "s2v6mkcgb2phqpmb5xq04hpwjf27v7zh-radicle-node-1.10.3";
+        let with_lib = "683np6siz4wz99941qislhwx8950xcxn-vulkan-tools-1.4.363.0";
+
+        fs::create_dir_all(fake_nix.join(glibc).join("lib")).expect("mkdir glibc");
+        let ld_elf = build_synthetic_elf64(EM_X86_64, None, None, &[]);
+        fs::write(fake_nix.join(glibc).join("lib/ld-linux-x86-64.so.2"), &ld_elf).expect("write ld");
+
+        // (a) Bin-only package (`radicle-node`): has NO `$out/lib`, only `bin/git-remote-rad`
+        // embedding `-Wl,-rpath,$out/lib` + glibc/lib. Dead self `$out/lib` must be dropped cleanly.
+        fs::create_dir_all(fake_nix.join(radicle).join("bin")).expect("mkdir radicle bin");
+        let rad_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{radicle}/lib:/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+        );
+        fs::write(fake_nix.join(radicle).join("bin/git-remote-rad"), &rad_elf).expect("write git-remote-rad");
+
+        // (b) Package where `$out/lib` DOES exist: self `$out/lib` must be preserved & rewritten.
+        fs::create_dir_all(fake_nix.join(with_lib).join("bin")).expect("mkdir with_lib bin");
+        fs::create_dir_all(fake_nix.join(with_lib).join("lib")).expect("mkdir with_lib lib");
+        let vk_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{with_lib}/lib:/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+        );
+        fs::write(fake_nix.join(with_lib).join("bin/vkcube"), &vk_elf).expect("write vkcube");
+
+        let roots = vec![fake_nix.join(radicle), fake_nix.join(with_lib)];
+        let witness = graduate_closure(&GraduateClosureRequest {
+            root_paths: &roots,
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect("dead self-lib must be dropped and existing self-lib preserved");
+
+        assert_eq!(witness.total_entries(), 3);
+        assert_eq!(witness.graduated_count(), 3);
+        let dest_str = dest_store.display().to_string();
+
+        let rad_w = verify_relocatable_elf64_file(&dest_store.join(radicle).join("bin/git-remote-rad"))
+            .expect("graduated radicle-node must verify with 0 /nix/store refs");
+        assert_eq!(
+            rad_w.runpath(),
+            Some(format!("{dest_str}/{glibc}/lib").as_str()),
+            "dead non-existent self $out/lib must be dropped"
+        );
+
+        let vk_w = verify_relocatable_elf64_file(&dest_store.join(with_lib).join("bin/vkcube"))
+            .expect("graduated vulkan-tools must verify with 0 /nix/store refs");
+        assert_eq!(
+            vk_w.runpath(),
+            Some(format!("{dest_str}/{with_lib}/lib:{dest_str}/{glibc}/lib").as_str()),
+            "existing self $out/lib must be preserved and rewritten"
+        );
+        unlock_writable_recursive(&dest_store);
+
+        // (c) Missing EXTERNAL dependency MUST still fail closed with `MissingRunpathDependency`!
+        let ext_missing = "dddd4444dddd4444dddd4444dddd4444-missing-ext-1.0";
+        let broken_pkg = "eeee5555eeee5555eeee5555eeee5555-broken-ext-1.0";
+        fs::create_dir_all(fake_nix.join(broken_pkg).join("bin")).expect("mkdir broken_pkg");
+        let broken_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{broken_pkg}/lib:/nix/store/{ext_missing}/lib:/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+        );
+        fs::write(fake_nix.join(broken_pkg).join("bin/app"), &broken_elf).expect("write broken_pkg app");
+
+        let dest_store_fail = temp.path().join("mantle-store-fail");
+        let err = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[fake_nix.join(broken_pkg)],
+            dest_store: &dest_store_fail,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 1,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("missing external RUNPATH dependency must still fail closed");
+        assert!(matches!(err, ClosureGraduateError::MissingRunpathDependency { .. }));
+        unlock_writable_recursive(&dest_store_fail);
     }
 }

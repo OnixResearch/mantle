@@ -337,6 +337,7 @@ fn relocate_directory_entry(
         self_entry_dir: Some(cleaned_source),
     };
     let stage_ctx = StageFileContext {
+        source_entry_path: cleaned_source,
         normalized_dest,
         prefix_mode: &prefix_mode,
         placeholder_ctx,
@@ -429,6 +430,7 @@ fn relocate_single_file_entry(
         self_entry_dir: None,
     };
     let stage_ctx = StageFileContext {
+        source_entry_path: cleaned_source,
         normalized_dest,
         prefix_mode: &prefix_mode,
         placeholder_ctx,
@@ -545,6 +547,7 @@ impl Drop for StageDirGuard {
 }
 
 struct StageFileContext<'a> {
+    source_entry_path: &'a Path,
     normalized_dest: &'a str,
     prefix_mode: &'a RelocateMode,
     placeholder_ctx: RunpathPlaceholderContext<'a>,
@@ -784,7 +787,7 @@ fn stage_dir_tree_with_cow(
                 detail: err.to_string(),
             })?;
             let (final_target, was_retargeted) =
-                retarget_or_validate_symlink(&rel_child, &raw_target, ctx.normalized_dest)?;
+                resolve_safe_store_symlink(ctx.source_entry_path, &rel_child, &raw_target, ctx.normalized_dest)?;
             create_symlink(&final_target, &dst_child)?;
             if was_retargeted {
                 stats.symlinks_retargeted = stats.symlinks_retargeted.saturating_add(1);
@@ -942,47 +945,272 @@ fn stage_untouched_file_cow(
     Ok(())
 }
 
-fn retarget_or_validate_symlink(
+const READONLY_ETC_PREFIX: &str = "/etc/";
+const FORBIDDEN_SYMLINK_ESCAPE_PREFIXES: &[&str] = &[
+    "/nix/store",
+    "/mantle/store",
+    "/tmp",
+    "/root",
+    "/home",
+    "/var",
+    "/proc",
+    "/dev",
+];
+
+fn has_empty_nul_or_control_bytes(path: &Path) -> bool {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let lossy = path.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+    bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+}
+
+/// Validates and (when required) retargets a symlink inside `source_entry_path` without ever
+/// dereferencing or following it on disk.
+///
+/// Admits ONLY:
+/// 1. Safe relative symlinks contained strictly within the store entry (preserved verbatim).
+/// 2. Valid absolute store symlinks under `/nix/store`, `/mantle/store`, `<source_store>`, or
+///    `<dest_store>` with zero `..` traversal (retargeting `/nix/store/...` and
+///    `<source_store>/...` to `<normalized_dest>/...`).
+/// 3. Symlinks (absolute or escaping relative) whose lexically normalized target lands strictly
+///    inside the read-only system-config prefix `/etc/` (`/etc/<clean-subpath>`), materialized as
+///    the canonical absolute symlink `/etc/<clean-subpath>`.
+///
+/// All other escaping or malformed symlinks fail closed with [`StoreRelocateError::UnsafeSymlink`].
+pub(crate) fn resolve_safe_store_symlink(
+    source_entry_path: &Path,
     rel_link_path: &Path,
     raw_target: &Path,
     normalized_dest: &str,
 ) -> Result<(PathBuf, bool), StoreRelocateError> {
     let target_display = raw_target.to_string_lossy().into_owned();
-    if target_display.is_empty() || target_display.as_bytes().contains(&0) {
-        return Err(StoreRelocateError::UnsafeSymlink {
-            path: rel_link_path.display().to_string(),
-            target: target_display,
-        });
+    let reject = || StoreRelocateError::UnsafeSymlink {
+        path: rel_link_path.display().to_string(),
+        target: target_display.clone(),
+    };
+    if has_empty_nul_or_control_bytes(raw_target) {
+        return Err(reject());
     }
+
+    let source_store_str = source_entry_path
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != "/" && *s != "/etc");
+
     if raw_target.is_absolute() {
-        if raw_target.components().any(|comp| matches!(comp, Component::ParentDir)) {
-            return Err(StoreRelocateError::UnsafeSymlink {
-                path: rel_link_path.display().to_string(),
-                target: target_display,
-            });
+        let Some(target_utf8) = raw_target.to_str() else {
+            return Err(reject());
+        };
+        if target_utf8.contains('\\')
+            || raw_target.components().any(|comp| matches!(comp, Component::ParentDir))
+            || target_utf8[1..].split('/').any(|seg| seg == "..")
+        {
+            return Err(reject());
         }
-        if let Some(target_utf8) = raw_target.to_str() {
-            if let Some(rest) = target_utf8.strip_prefix(NIX_STORE_SLASH) {
+        if let Some(rest) = target_utf8.strip_prefix(NIX_STORE_SLASH) {
+            if !rest.is_empty() {
                 return Ok((PathBuf::from(format!("{normalized_dest}/{rest}")), true));
             }
-            if target_utf8 == NIX_STORE_PREFIX {
-                return Ok((PathBuf::from(normalized_dest), true));
-            }
+            return Err(reject());
         }
-        return Ok((raw_target.to_path_buf(), false));
+        if target_utf8 == NIX_STORE_PREFIX {
+            return Ok((PathBuf::from(normalized_dest), true));
+        }
+        if target_utf8 == normalized_dest
+            || target_utf8
+                .strip_prefix(normalized_dest)
+                .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+        {
+            return Ok((raw_target.to_path_buf(), false));
+        }
+        if target_utf8 == "/mantle/store"
+            || target_utf8.strip_prefix("/mantle/store/").is_some_and(|rest| !rest.is_empty())
+        {
+            return Ok((raw_target.to_path_buf(), false));
+        }
+        if let Some(src_store) = source_store_str
+            && let Some(rest) = target_utf8.strip_prefix(src_store).and_then(|s| s.strip_prefix('/'))
+            && !rest.is_empty()
+        {
+            if src_store != normalized_dest {
+                return Ok((PathBuf::from(format!("{normalized_dest}/{rest}")), true));
+            }
+            return Ok((raw_target.to_path_buf(), false));
+        }
+        if target_utf8 == "/dev/null" {
+            // Standard systemd unit mask target (e.g. zfs-user `etc/systemd/system/zfs-import.service ->
+            // /dev/null`). Strictly exact `/dev/null` only; every other `/dev/*` path remains
+            // forbidden.
+            return Ok((PathBuf::from("/dev/null"), false));
+        }
+        if let Some(canonical_etc) =
+            validate_canonical_readonly_etc_target(target_utf8, normalized_dest, source_store_str)
+        {
+            return Ok((PathBuf::from(canonical_etc), false));
+        }
+        return Err(reject());
     }
 
     let rel_parent_depth = rel_link_path
         .parent()
         .map(|parent| parent.components().filter(|c| matches!(c, Component::Normal(_))).count())
         .unwrap_or(0);
-    if !validate_relative_symlink_no_escape(rel_parent_depth, raw_target) {
-        return Err(StoreRelocateError::UnsafeSymlink {
-            path: rel_link_path.display().to_string(),
-            target: target_display,
-        });
+    if validate_relative_symlink_no_escape(rel_parent_depth, raw_target) {
+        return Ok((raw_target.to_path_buf(), false));
     }
-    Ok((raw_target.to_path_buf(), false))
+
+    // Relative symlink escapes the store entry: admit ONLY if lexical normalization lands
+    // cleanly inside strict `/etc/<clean-subpath>` and materialize as canonical absolute `/etc/...`.
+    let Some(target_utf8) = raw_target.to_str() else {
+        return Err(reject());
+    };
+    if target_utf8.contains('\\') {
+        return Err(reject());
+    }
+    if let Some(canonical_etc) = resolve_escaping_relative_to_canonical_etc(
+        source_entry_path,
+        rel_link_path,
+        target_utf8,
+        normalized_dest,
+        source_store_str,
+    ) {
+        return Ok((PathBuf::from(canonical_etc), true));
+    }
+    Err(reject())
+}
+
+fn resolve_escaping_relative_to_canonical_etc(
+    source_entry_path: &Path,
+    rel_link_path: &Path,
+    rel_target: &str,
+    normalized_dest: &str,
+    source_store_str: Option<&str>,
+) -> Option<String> {
+    let mut rel_parent_components: Vec<&str> = Vec::new();
+    if let Some(parent) = rel_link_path.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(seg) => rel_parent_components.push(seg.to_str()?),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+    }
+
+    // 1. Lexically normalize `<source_store>/<entry>/<rel_parent>/<target>`.
+    if source_entry_path.is_absolute() {
+        let mut actual_base: Vec<&str> = Vec::new();
+        let mut valid_base = true;
+        for comp in source_entry_path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(seg) => {
+                    if let Some(s) = seg.to_str() {
+                        actual_base.push(s);
+                    } else {
+                        valid_base = false;
+                        break;
+                    }
+                }
+                Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                    valid_base = false;
+                    break;
+                }
+            }
+        }
+        if valid_base {
+            actual_base.extend_from_slice(&rel_parent_components);
+            if let Some(norm) = lexically_normalize_relative_escape(&actual_base, rel_target)
+                && let Some(canonical_etc) =
+                    validate_canonical_readonly_etc_target(&norm, normalized_dest, source_store_str)
+            {
+                return Some(canonical_etc);
+            }
+        }
+    }
+
+    // 2. When graduating from a staged/chroot mirror store (not `/nix/store` or `/mantle/store`),
+    // Nixpkgs packages still encode relative depth for canonical `/nix/store/<entry>/<rel_parent>`.
+    if !matches!(source_store_str, Some("/nix/store" | "/mantle/store"))
+        && let Some(entry_basename) = source_entry_path.file_name().and_then(|n| n.to_str())
+    {
+        let mut canonical_nix_base: Vec<&str> = vec!["nix", "store", entry_basename];
+        canonical_nix_base.extend_from_slice(&rel_parent_components);
+        if let Some(norm) = lexically_normalize_relative_escape(&canonical_nix_base, rel_target)
+            && let Some(canonical_etc) =
+                validate_canonical_readonly_etc_target(&norm, normalized_dest, source_store_str)
+        {
+            return Some(canonical_etc);
+        }
+    }
+
+    None
+}
+
+fn lexically_normalize_relative_escape(base_components: &[&str], rel_target: &str) -> Option<String> {
+    let mut stack: Vec<&str> = base_components.to_vec();
+    let mut seen_normal = false;
+    for seg in rel_target.split('/') {
+        match seg {
+            "" | "." => return None,
+            ".." => {
+                if seen_normal {
+                    return None;
+                }
+                // Reject excessive `..` traversal above `/`.
+                stack.pop()?;
+            }
+            other => {
+                seen_normal = true;
+                stack.push(other);
+            }
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for seg in stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    Some(out)
+}
+
+fn validate_canonical_readonly_etc_target(
+    candidate: &str,
+    normalized_dest: &str,
+    source_store: Option<&str>,
+) -> Option<String> {
+    if candidate.is_empty() || candidate.contains('\\') || candidate.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    for forbidden in FORBIDDEN_SYMLINK_ESCAPE_PREFIXES {
+        if candidate == *forbidden || candidate.strip_prefix(forbidden).is_some_and(|rest| rest.starts_with('/')) {
+            return None;
+        }
+    }
+    if candidate == normalized_dest || candidate.strip_prefix(normalized_dest).is_some_and(|rest| rest.starts_with('/'))
+    {
+        return None;
+    }
+    if let Some(src_store) = source_store
+        && (candidate == src_store || candidate.strip_prefix(src_store).is_some_and(|rest| rest.starts_with('/')))
+    {
+        return None;
+    }
+    let rest = candidate.strip_prefix(READONLY_ETC_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    if !rest.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..") {
+        return None;
+    }
+    Some(format!("{READONLY_ETC_PREFIX}{rest}"))
 }
 
 fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -> bool {
@@ -2292,5 +2520,127 @@ mod tests {
 
         cleanup_readonly_dir(&src_entry);
         cleanup_readonly_dir(&receipt.dest_path);
+    }
+
+    #[test]
+    fn admits_canonical_etc_symlinks_and_rejects_all_other_escapes_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let src_entry = fake_nix.join("0000000000000000000000000000001e-systemd-256");
+        fs::create_dir_all(src_entry.join("lib/environment.d")).expect("mkdir env.d");
+        fs::create_dir_all(src_entry.join("share/ca")).expect("mkdir share/ca");
+
+        // (a) Relative Nixpkgs systemd symlink `lib/environment.d/99-environment.conf ->
+        // ../../../../../etc/environment`
+        create_symlink(
+            Path::new("../../../../../etc/environment"),
+            &src_entry.join("lib/environment.d/99-environment.conf"),
+        )
+        .expect("create relative etc symlink");
+        // (b) Canonical absolute `/etc/ssl/certs/ca-bundle.crt` symlink
+        create_symlink(Path::new("/etc/ssl/certs/ca-bundle.crt"), &src_entry.join("share/ca/ca-bundle.crt"))
+            .expect("create absolute etc symlink");
+
+        let receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &src_entry,
+            dest_store: &dest_store,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("canonical /etc symlinks must relocate cleanly");
+
+        assert_eq!(receipt.symlinks_retargeted, 1);
+        assert_eq!(receipt.symlinks_preserved, 1);
+        assert_eq!(
+            fs::read_link(receipt.dest_path.join("lib/environment.d/99-environment.conf")).expect("read env.conf"),
+            PathBuf::from("/etc/environment")
+        );
+        assert_eq!(
+            fs::read_link(receipt.dest_path.join("share/ca/ca-bundle.crt")).expect("read ca-bundle"),
+            PathBuf::from("/etc/ssl/certs/ca-bundle.crt")
+        );
+        cleanup_readonly_dir(&receipt.dest_path);
+
+        // (c) All non-/etc escapes, traversal tricks, bare `/etc` / `/etc/`, and excessive traversal
+        // MUST fail closed with `UnsafeSymlink` and leave no destination artifacts!
+        let rejected_targets = [
+            "../../../tmp/evil",
+            "../../../../../root/.ssh/id_ed25519",
+            "../../../../../etc/../tmp/pwn",
+            "../../../../../var/lib/secret",
+            "../../../../../../../../etc/environment",
+            "/etc",
+            "/etc/",
+            "/etc/./environment",
+            "/etc/../tmp/pwn",
+            "/tmp/evil",
+            "/root/.ssh/id_ed25519",
+            "/var/lib/secret",
+            "/proc/self/environ",
+            "/dev/mem",
+            "/dev/sda",
+            "/dev/null/extra",
+        ];
+        for (idx, bad_target) in rejected_targets.iter().enumerate() {
+            let bad_entry = fake_nix.join(format!("000000000000000000000000000001{idx:02x}-bad-sym"));
+            let bad_dest = temp.path().join(format!("bad-dest-{idx}"));
+            fs::create_dir_all(bad_entry.join("lib/environment.d")).expect("mkdir bad env.d");
+            create_symlink(Path::new(bad_target), &bad_entry.join("lib/environment.d/bad.conf"))
+                .expect("create bad symlink");
+
+            let err = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+                source_path: &bad_entry,
+                dest_store: &bad_dest,
+                preserve_basename: true,
+                provenance: None,
+            })
+            .expect_err(&format!("unsafe symlink target {bad_target:?} must fail closed"));
+            assert!(
+                matches!(err, StoreRelocateError::UnsafeSymlink { .. }),
+                "expected UnsafeSymlink for {bad_target:?}, got: {err:?}"
+            );
+            let remaining: Vec<_> = fs::read_dir(&bad_dest).expect("read bad_dest").flatten().collect();
+            assert!(remaining.is_empty(), "dest must remain clean after rejecting {bad_target:?}");
+        }
+
+        // Also verify direct resolver rejects excessive traversal above root on canonical `/nix/store`
+        // (6 `..` from depth 5 `/nix/store/<entry>/lib/environment.d`).
+        let nix_entry = Path::new("/nix/store/0000000000000000000000000000001e-systemd-256");
+        let ok_res = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("lib/environment.d/99-environment.conf"),
+            Path::new("../../../../../etc/environment"),
+            "/mantle/store",
+        )
+        .expect("exact depth 5 -> /etc/environment must be admitted");
+        assert_eq!(ok_res, (PathBuf::from("/etc/environment"), true));
+
+        let ok_devnull = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("etc/systemd/system/zfs-import.service"),
+            Path::new("/dev/null"),
+            "/mantle/store",
+        )
+        .expect("exact /dev/null systemd mask symlink must be admitted");
+        assert_eq!(ok_devnull, (PathBuf::from("/dev/null"), false));
+
+        let too_deep = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("lib/environment.d/99-environment.conf"),
+            Path::new("../../../../../../etc/environment"),
+            "/mantle/store",
+        )
+        .expect_err("excessive traversal above / must fail closed");
+        assert!(matches!(too_deep, StoreRelocateError::UnsafeSymlink { .. }));
+
+        let ctrl_err = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("lib/environment.d/99-environment.conf"),
+            Path::new("/etc/env\nironment"),
+            "/mantle/store",
+        )
+        .expect_err("control characters in symlink target must fail closed");
+        assert!(matches!(ctrl_err, StoreRelocateError::UnsafeSymlink { .. }));
     }
 }
