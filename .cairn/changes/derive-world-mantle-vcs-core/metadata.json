@@ -1,1 +1,11 @@
-{"workflow_profile":{"id":"spec-driven","source":"change_create","version":1},"groups":["derive-world","wave-0"]}
+{
+  "groups": [
+    "feature:derive-world",
+    "feature:wave-0"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
