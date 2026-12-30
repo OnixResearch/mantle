@@ -20,6 +20,7 @@ pub const HOME_MANIFEST_SCHEMA: &str = "mantle.home-manifest.v1";
 pub const HOME_MANIFEST_VERSION: u32 = 1;
 pub const BLAKE3_HEX_LEN: u32 = 64;
 pub const SYSTEMD_USER_UNIT_DIR: &str = ".config/systemd/user";
+pub const HOME_PROFILE_REL_PATH: &str = ".local/share/mantle-home/profile";
 
 pub const MAX_PACKAGES: u32 = 4_096;
 pub const MAX_FILES: u32 = 8_192;
@@ -311,7 +312,7 @@ impl HomeManifest {
         validate_user_units(&self.user_units)?;
         validate_enabled_user_units(&self.enabled_user_units, &self.user_units)?;
         validate_credentials(&self.credentials)?;
-        validate_no_path_overlaps(&self.files, &self.user_units, &self.enabled_user_units)?;
+        validate_no_path_overlaps(&self.files, &self.user_units, &self.enabled_user_units, !self.packages.is_empty())?;
         Ok(())
     }
 
@@ -839,6 +840,7 @@ fn validate_no_path_overlaps(
     files: &BTreeMap<String, HomeFileSpec>,
     units: &BTreeMap<String, String>,
     enabled_units: &BTreeMap<String, Vec<String>>,
+    has_packages: bool,
 ) -> Result<(), HomeError> {
     let mut all_paths = BTreeSet::<String>::new();
     for path in files.keys() {
@@ -859,6 +861,11 @@ fn validate_no_path_overlaps(
                 return Err(HomeError::DuplicateTargetPath { path: rel });
             }
         }
+    }
+    if has_packages && !all_paths.insert(String::from(HOME_PROFILE_REL_PATH)) {
+        return Err(HomeError::DuplicateTargetPath {
+            path: String::from(HOME_PROFILE_REL_PATH),
+        });
     }
     check_path_set_overlaps(&all_paths)
 }

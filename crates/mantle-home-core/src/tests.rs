@@ -164,6 +164,7 @@ fn ledger_from_manifest(manifest: &HomeManifest, generation: u64, parent: Option
             permissions: DEFAULT_UNIT_MODE,
         });
     }
+    let profile_dir = (!manifest.packages.is_empty()).then(|| alloc::format!("/state/profiles/gen-{generation}"));
     let record = HomeGeneration {
         generation,
         parent_generation: parent,
@@ -171,7 +172,7 @@ fn ledger_from_manifest(manifest: &HomeManifest, generation: u64, parent: Option
         manifest_blake3: manifest.canonical_blake3(),
         packages: manifest.packages.clone(),
         profile_bins: BTreeMap::new(),
-        profile_dir: None,
+        profile_dir,
         files,
         user_units,
         enabled_user_units: manifest.enabled_user_units.clone(),
@@ -206,6 +207,21 @@ fn snapshot_matching_manifest(manifest: &HomeManifest) -> FsSnapshot {
         snap.entries.insert(unit_relative_path(name), FsEntryState::RegularFile {
             blake3: content_blake3(text.as_bytes()),
             mode: DEFAULT_UNIT_MODE,
+        });
+    }
+    for (unit_name, targets) in &manifest.enabled_user_units {
+        let link_target = alloc::format!("../{unit_name}");
+        for target in targets {
+            snap.entries.insert(crate::unit_wants_relative_path(target, unit_name), FsEntryState::Symlink {
+                target: link_target.clone(),
+                target_blake3: None,
+            });
+        }
+    }
+    if !manifest.packages.is_empty() {
+        snap.entries.insert(String::from(crate::HOME_PROFILE_REL_PATH), FsEntryState::Symlink {
+            target: String::from("/state/profiles/gen-1"),
+            target_blake3: None,
         });
     }
     snap

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+use mantle_home_core::BackupEntry;
 use mantle_home_core::unit_wants_relative_path;
 
 use crate::errors::RunError;
@@ -38,6 +39,7 @@ pub(super) fn reconcile_wants_symlinks(
     prev_enabled: Option<&BTreeMap<String, Vec<String>>>,
     next_enabled: &BTreeMap<String, Vec<String>>,
     journal: &mut Vec<JournalEntry>,
+    mut backup_blobs: Option<&mut BTreeMap<String, BackupEntry>>,
 ) -> Result<bool, RunError> {
     let mut desired = BTreeMap::<String, String>::new();
     for (unit_name, targets) in next_enabled {
@@ -66,6 +68,11 @@ pub(super) fn reconcile_wants_symlinks(
             continue;
         }
         let backup = capture_live_backup(&full_path, state_dir)?;
+        if let Some(blobs) = backup_blobs.as_deref_mut()
+            && !previous.contains(rel_path_str)
+        {
+            blobs.insert(rel_path_str.clone(), backup.clone());
+        }
         journal.push(JournalEntry {
             rel_path: rel_path_str.clone(),
             previous: backup,
@@ -96,6 +103,14 @@ pub(super) fn reconcile_wants_symlinks(
     Ok(changed)
 }
 
+/// Return true when a live user systemd D-Bus session (`$XDG_RUNTIME_DIR/bus`) is reachable for
+/// `home_dir` (or an explicit test override `MANTLE_HOME_SYSTEMCTL_BIN` is configured with a live
+/// bus).
+pub(super) fn can_sync_live_user_systemd(home_dir: &Path) -> bool {
+    let explicit_bin = std::env::var_os(SYSTEMCTL_BIN_OVERRIDE_ENV).filter(|val| !val.is_empty());
+    has_live_user_dbus() && (explicit_bin.is_some() || is_live_user_home(home_dir))
+}
+
 /// Return true when every declared `.wants` symlink in `enabled` exists with target `../<unit>`.
 pub(super) fn wants_symlinks_in_sync(home_dir: &Path, enabled: &BTreeMap<String, Vec<String>>) -> bool {
     for (unit_name, targets) in enabled {
@@ -119,7 +134,7 @@ pub(super) fn sync_user_systemd_units(
     home_dir: &Path,
     changed_units: &[String],
     removed_units: &[String],
-    wants_changed: bool,
+    unit_files_mutated: bool,
     skip_hooks: bool,
 ) -> SystemdSyncOutcome {
     if skip_hooks {
@@ -128,7 +143,7 @@ pub(super) fn sync_user_systemd_units(
             units_skipped: changed_units.to_vec(),
         };
     }
-    if changed_units.is_empty() && removed_units.is_empty() && !wants_changed {
+    if changed_units.is_empty() && removed_units.is_empty() && !unit_files_mutated {
         return SystemdSyncOutcome::default();
     }
 
@@ -137,7 +152,7 @@ pub(super) fn sync_user_systemd_units(
 
     let has_bus = has_live_user_dbus();
     if !has_bus {
-        if has_systemd_user_env() {
+        if unit_files_mutated && has_systemd_user_env() {
             let _ = run_systemctl_cmd(&systemctl, home_dir, &["--user", "daemon-reload"]);
         }
         return SystemdSyncOutcome {

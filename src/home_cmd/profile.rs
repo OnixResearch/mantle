@@ -9,6 +9,8 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use mantle_home_core::BackupEntry;
+use mantle_home_core::HOME_PROFILE_REL_PATH;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::PackageSpec;
 
@@ -21,7 +23,7 @@ use crate::home_cmd::storage::atomic_write_symlink;
 use crate::home_cmd::storage::ensure_private_dir;
 use crate::home_cmd::storage::fsync_parent_dir;
 
-pub(super) const PROFILE_REL_PATH: &str = ".local/share/mantle-home/profile";
+pub(super) const PROFILE_REL_PATH: &str = HOME_PROFILE_REL_PATH;
 const PROFILES_DIR_NAME: &str = "profiles";
 const MAX_TEMP_DIR_ATTEMPTS: u32 = 64;
 const MAX_PACKAGE_BIN_ENTRIES: usize = 65_536;
@@ -92,12 +94,14 @@ pub(super) fn materialize_generation_profile(
 }
 
 /// Atomically point `<home_dir>/.local/share/mantle-home/profile` at `target_dir` (or remove it
-/// when `target_dir` is `None`), journaling the previous entry for atomic rollback on failure.
+/// when `target_dir` is `None`), journaling the previous entry and persisting any adopted backup.
 pub(super) fn update_home_profile_symlink(
     home_dir: &Path,
     state_dir: &Path,
     target_dir: Option<&Path>,
     journal: &mut Vec<JournalEntry>,
+    backup_blobs: Option<&mut BTreeMap<String, BackupEntry>>,
+    prev_managed_dir: Option<&str>,
 ) -> Result<(), RunError> {
     let rel_path = Path::new(PROFILE_REL_PATH);
     verify_home_target_no_symlink_escape(home_dir, rel_path, "home profile symlink")?;
@@ -108,6 +112,15 @@ pub(super) fn update_home_profile_symlink(
     }
 
     let previous = capture_live_backup(&link_path, state_dir)?;
+    let was_unmanaged = match (&previous, prev_managed_dir) {
+        (BackupEntry::Symlink { target }, Some(prev)) if target == prev => false,
+        _ => true,
+    };
+    if let Some(blobs) = backup_blobs
+        && was_unmanaged
+    {
+        blobs.insert(PROFILE_REL_PATH.to_string(), previous.clone());
+    }
     journal.push(JournalEntry {
         rel_path: PROFILE_REL_PATH.to_string(),
         previous,

@@ -20,6 +20,7 @@ use mantle_home_core::EXPECTED_LEDGER_MODE;
 use mantle_home_core::EXPECTED_STATE_DIR_MODE;
 use mantle_home_core::FileOwnershipMode;
 use mantle_home_core::FsEntryState;
+use mantle_home_core::HOME_PROFILE_REL_PATH;
 use mantle_home_core::HomeGeneration;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::LedgerHealth;
@@ -29,6 +30,7 @@ use mantle_home_core::PermissionViolation;
 use mantle_home_core::content_blake3;
 use mantle_home_core::evaluate_doctor;
 use mantle_home_core::plan_home_status;
+use mantle_home_core::unit_wants_relative_path;
 use serde::Serialize;
 
 use crate::aspen_vault_iroh::probe_vault_iroh;
@@ -40,13 +42,15 @@ use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
 use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
+use crate::home_cmd::manifest_io::verify_no_symlink_escape;
 use crate::home_cmd::storage::atomic_write_bytes;
 use crate::home_cmd::storage::atomic_write_symlink;
 use crate::home_cmd::storage::lock_home_state;
+#[cfg(unix)]
+use crate::home_cmd::storage::open_dir_nofollow;
 use crate::home_cmd::storage::read_optional_ledger;
 use crate::home_cmd::storage::read_verified_blob;
 use crate::home_cmd::storage::set_file_mode;
-use crate::home_cmd::storage::set_path_mode;
 
 const LEDGER_FILE_NAME: &str = "generations.json";
 const BLOBS_DIR_NAME: &str = "blobs";
@@ -121,17 +125,19 @@ pub(super) fn run_doctor(
 }
 
 /// Apply ONLY safe, deterministic, audited repairs before computing the post-fix `DoctorReport`:
-/// 1. Repair drifted state/blobs/ledger/blob permissions after verifying non-symlink
-///    (`O_NOFOLLOW`).
+/// 1. Verify no symlink traversal in `state_dir` and repair drifted state/blobs/ledger/blob
+///    permissions via `O_NOFOLLOW` + fd-based `fchmod`.
 /// 2. Remove legacy regular `*.hm-bak` clutter files (never symlinks, never other files).
-/// 3. Re-materialize drifted/missing `immutable` files from BLAKE3-verified blobs.
+/// 3. Re-materialize drifted/missing `immutable` files from BLAKE3-verified blobs and restore
+///    drifted/missing `.wants` and `profile` symlinks.
 /// 4. Never touch `seeded` user files or delete non-`.hm-bak` files.
 fn apply_safe_repairs(home_dir: &Path, state_dir: &Path) -> Result<Vec<DoctorRepair>, RunError> {
+    verify_state_dir_no_symlink_escape(home_dir, state_dir)?;
     let mut repairs = Vec::<DoctorRepair>::new();
 
     // Acquire exclusive lock only if state_dir already exists as a real non-symlink directory.
     let _lock = if fs::symlink_metadata(state_dir).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir()) {
-        // First repair state_dir permissions if drifted before opening lock file.
+        // First repair state_dir permissions via O_DIRECTORY|O_NOFOLLOW + fchmod before locking.
         repair_dir_mode(state_dir, EXPECTED_STATE_DIR_MODE, state_dir.display().to_string(), &mut repairs)?;
         Some(lock_home_state(state_dir)?)
     } else {
@@ -139,12 +145,15 @@ fn apply_safe_repairs(home_dir: &Path, state_dir: &Path) -> Result<Vec<DoctorRep
     };
 
     let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
-    repair_dir_mode(&blobs_dir, EXPECTED_STATE_DIR_MODE, blobs_dir.display().to_string(), &mut repairs)?;
+    if verify_no_symlink_escape(state_dir, Path::new(BLOBS_DIR_NAME), "doctor blobs dir").is_ok() {
+        repair_dir_mode(&blobs_dir, EXPECTED_STATE_DIR_MODE, blobs_dir.display().to_string(), &mut repairs)?;
+        repair_blob_file_modes(&blobs_dir, &mut repairs)?;
+    }
 
     let ledger_path = state_dir.join(LEDGER_FILE_NAME);
-    repair_file_mode_nofollow(&ledger_path, EXPECTED_LEDGER_MODE, ledger_path.display().to_string(), &mut repairs)?;
-
-    repair_blob_file_modes(&blobs_dir, &mut repairs)?;
+    if verify_no_symlink_escape(state_dir, Path::new(LEDGER_FILE_NAME), "doctor ledger file").is_ok() {
+        repair_file_mode_nofollow(&ledger_path, EXPECTED_LEDGER_MODE, ledger_path.display().to_string(), &mut repairs)?;
+    }
 
     let ledger_opt = read_optional_ledger(state_dir).ok().flatten();
     let active_gen = ledger_opt.as_ref().and_then(HomeLedger::active);
@@ -153,9 +162,20 @@ fn apply_safe_repairs(home_dir: &Path, state_dir: &Path) -> Result<Vec<DoctorRep
 
     if let Some(active) = active_gen {
         restore_drifted_immutable_files(home_dir, state_dir, active, &mut repairs);
+        restore_drifted_wants_symlinks(home_dir, active, &mut repairs);
+        restore_drifted_profile_symlink(home_dir, state_dir, active, &mut repairs);
     }
 
     Ok(repairs)
+}
+
+fn verify_state_dir_no_symlink_escape(home_dir: &Path, state_dir: &Path) -> Result<(), RunError> {
+    if let Ok(rel_state) = state_dir.strip_prefix(home_dir) {
+        verify_no_symlink_escape(home_dir, rel_state, "doctor state_dir")?;
+    } else if let Ok(rel_from_root) = state_dir.strip_prefix("/") {
+        verify_no_symlink_escape(Path::new("/"), rel_from_root, "doctor state_dir")?;
+    }
+    Ok(())
 }
 
 fn repair_dir_mode(
@@ -164,22 +184,38 @@ fn repair_dir_mode(
     display_path: String,
     repairs: &mut Vec<DoctorRepair>,
 ) -> Result<(), RunError> {
-    let Ok(meta) = fs::symlink_metadata(dir) else {
+    let Ok(sym_meta) = fs::symlink_metadata(dir) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
         return Ok(());
     }
-    let actual_mode = metadata_full_mode(&meta);
-    if actual_mode == expected_mode {
-        return Ok(());
+    #[cfg(unix)]
+    {
+        let Ok(file) = open_dir_nofollow(dir) else {
+            return Ok(());
+        };
+        let Ok(meta) = file.metadata() else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        let actual_mode = metadata_full_mode(&meta);
+        if actual_mode == expected_mode {
+            return Ok(());
+        }
+        set_file_mode(&file, dir, expected_mode)?;
+        repairs.push(DoctorRepair {
+            kind: "repair-permission",
+            path: display_path,
+            detail: format!("repaired directory permissions 0o{actual_mode:04o} -> 0o{expected_mode:04o}"),
+        });
     }
-    set_path_mode(dir, expected_mode)?;
-    repairs.push(DoctorRepair {
-        kind: "repair-permission",
-        path: display_path,
-        detail: format!("repaired directory permissions 0o{actual_mode:04o} -> 0o{expected_mode:04o}"),
-    });
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_mode, display_path, repairs);
+    }
     Ok(())
 }
 
@@ -369,6 +405,72 @@ fn restore_immutable_symlink(dest: &Path, rec: &mantle_home_core::ManagedFileRec
             kind: "restore-immutable",
             path: rec.path.clone(),
             detail: format!("re-materialized immutable symlink -> '{expected_target}'"),
+        });
+    }
+}
+
+fn restore_drifted_wants_symlinks(home_dir: &Path, active: &HomeGeneration, repairs: &mut Vec<DoctorRepair>) {
+    for (unit_name, targets) in &active.enabled_user_units {
+        let expected_target = format!("../{unit_name}");
+        for target in targets {
+            let rel = unit_wants_relative_path(target, unit_name);
+            let rel_path = Path::new(&rel);
+            if verify_home_target_no_symlink_escape(home_dir, rel_path, "doctor restore wants").is_err() {
+                continue;
+            }
+            let dest = home_dir.join(rel_path);
+            let can_replace = match fs::symlink_metadata(&dest) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    !fs::read_link(&dest).is_ok_and(|actual| actual == Path::new(&expected_target))
+                }
+                _ => false,
+            };
+            if can_replace && atomic_write_symlink(&dest, &expected_target).is_ok() {
+                repairs.push(DoctorRepair {
+                    kind: "restore-wants",
+                    path: rel,
+                    detail: format!("restored systemd .wants symlink -> '{expected_target}'"),
+                });
+            }
+        }
+    }
+}
+
+fn restore_drifted_profile_symlink(
+    home_dir: &Path,
+    state_dir: &Path,
+    active: &HomeGeneration,
+    repairs: &mut Vec<DoctorRepair>,
+) {
+    let Some(expected_dir_str) = active.profile_dir.as_deref() else {
+        return;
+    };
+    let expected_dir = Path::new(expected_dir_str);
+    let profiles_root = state_dir.join("profiles");
+    if !expected_dir.starts_with(&profiles_root) {
+        return;
+    }
+    let is_real_profile_dir =
+        fs::symlink_metadata(expected_dir).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+    if !is_real_profile_dir {
+        return;
+    }
+    let rel_path = Path::new(HOME_PROFILE_REL_PATH);
+    if verify_home_target_no_symlink_escape(home_dir, rel_path, "doctor restore profile").is_err() {
+        return;
+    }
+    let dest = home_dir.join(rel_path);
+    let can_replace = match fs::symlink_metadata(&dest) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_symlink() => !fs::read_link(&dest).is_ok_and(|actual| actual == expected_dir),
+        _ => false,
+    };
+    if can_replace && atomic_write_symlink(&dest, expected_dir_str).is_ok() {
+        repairs.push(DoctorRepair {
+            kind: "restore-profile",
+            path: String::from(HOME_PROFILE_REL_PATH),
+            detail: format!("restored home profile symlink -> '{expected_dir_str}'"),
         });
     }
 }
@@ -578,6 +680,21 @@ fn audit_active_managed_paths(
                 expected_mode: rec.permissions,
                 actual_mode: *mode,
             });
+        }
+    }
+    for (unit_name, targets) in &active.enabled_user_units {
+        for target in targets {
+            let rel = unit_wants_relative_path(target, unit_name);
+            let state = snapshot.entry_or_absent(&rel);
+            if matches!(state, FsEntryState::Symlink { .. }) && is_dangling_symlink(&home_dir.join(&rel)) {
+                broken_symlinks.push(rel);
+            }
+        }
+    }
+    if active.profile_dir.is_some() {
+        let state = snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+        if matches!(state, FsEntryState::Symlink { .. }) && is_dangling_symlink(&home_dir.join(HOME_PROFILE_REL_PATH)) {
+            broken_symlinks.push(String::from(HOME_PROFILE_REL_PATH));
         }
     }
     perm_violations.sort_by(|a, b| a.path.cmp(&b.path));

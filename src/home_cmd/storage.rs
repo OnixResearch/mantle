@@ -292,7 +292,7 @@ pub(super) fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), RunError
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(RunError::Eval(format!("refusing non-directory or symlink {label} '{}'", dir.display())));
     }
-    set_path_mode(dir, STATE_DIR_MODE)
+    set_dir_mode_nofollow(dir, STATE_DIR_MODE)
 }
 
 fn collect_referenced_blobs(ledger: &HomeLedger) -> BTreeSet<String> {
@@ -386,11 +386,9 @@ fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -
 pub(super) fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(mode & 0o777);
-        file.set_permissions(perms).map_err(|err| {
-            RunError::Internal(format!("setting permissions 0o{:04o} on '{}': {err}", mode & 0o777, path.display()))
-        })?;
+        let raw_mode = mode & 0o777;
+        rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(raw_mode))
+            .map_err(|err| RunError::Internal(format!("fchmod 0o{raw_mode:04o} on '{}': {err}", path.display())))?;
     }
     #[cfg(not(unix))]
     {
@@ -399,20 +397,35 @@ pub(super) fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), R
     Ok(())
 }
 
-pub(super) fn set_path_mode(path: &Path, mode: u32) -> Result<(), RunError> {
+/// Open `dir` via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and apply `fchmod(2)` on the opened fd,
+/// preventing TOCTOU symlink swaps.
+pub(super) fn set_dir_mode_nofollow(dir: &Path, mode: u32) -> Result<(), RunError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(mode & 0o777);
-        fs::set_permissions(path, perms).map_err(|err| {
-            RunError::Internal(format!("setting permissions 0o{:04o} on '{}': {err}", mode & 0o777, path.display()))
-        })?;
+        let file = open_dir_nofollow(dir)?;
+        set_file_mode(&file, dir, mode)
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, mode);
+        let _ = (dir, mode);
+        Ok(())
     }
-    Ok(())
+}
+
+/// Open an existing non-symlink directory via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`.
+#[cfg(unix)]
+pub(super) fn open_dir_nofollow(dir: &Path) -> Result<File, RunError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let file = opts.open(dir).map_err(|err| {
+        RunError::Eval(format!("opening directory '{}' (O_DIRECTORY|O_NOFOLLOW): {err}", dir.display()))
+    })?;
+    let meta = file.metadata().map_err(|err| RunError::Internal(format!("stat '{}': {err}", dir.display())))?;
+    if !meta.is_dir() {
+        return Err(RunError::Eval(format!("'{}' is not a directory", dir.display())));
+    }
+    Ok(file)
 }
 
 fn create_sibling_temp_file(parent: &Path) -> Result<(PathBuf, File), RunError> {

@@ -19,10 +19,12 @@ use crate::ledger::ManagedUnitRecord;
 use crate::ledger::MaterializationKind;
 use crate::schema::DEFAULT_UNIT_MODE;
 use crate::schema::FileOwnershipMode;
+use crate::schema::HOME_PROFILE_REL_PATH;
 use crate::schema::HomeFileSpec;
 use crate::schema::HomeManifest;
 use crate::schema::content_blake3;
 use crate::schema::unit_relative_path;
+use crate::schema::unit_wants_relative_path;
 use crate::snapshot::FsEntryState;
 use crate::snapshot::FsSnapshot;
 
@@ -46,12 +48,14 @@ pub enum PlanAction {
     Conflict,
 }
 
-/// Distinguishes regular manifest files from systemd user units in conflicts/diffs.
+/// Distinguishes regular manifest files, systemd user units, `.wants` links, and profiles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApplyTargetKind {
     File,
     UserUnit,
+    UserUnitWants,
+    Profile,
 }
 
 /// Exact fail-closed reason why a target cannot be overwritten safely.
@@ -335,6 +339,8 @@ pub fn plan_home_apply(
     plan_removed_files(&ctx, &mut accum);
     plan_manifest_units(&ctx, &mut accum);
     plan_removed_units(&ctx, &mut accum);
+    check_apply_wants_conflicts(&ctx, &mut accum);
+    check_apply_profile_conflicts(&ctx, &mut accum);
 
     let reload_hooks_to_run = select_early_cutoff_hooks(manifest, active_gen, &accum.files);
     let (changed_units, removed_units) = compute_apply_unit_lifecycle(manifest, active_gen, &accum.user_units);
@@ -418,6 +424,8 @@ pub fn plan_home_rollback(
 
     plan_rollback_files(&ctx, &mut accum);
     plan_rollback_units(&ctx, &mut accum);
+    check_rollback_wants_conflicts(&ctx, &mut accum);
+    check_rollback_profile_conflicts(&ctx, &mut accum);
     let reload_hooks_to_run = select_rollback_hooks(target, &accum.files);
     let (changed_units, removed_units) = compute_rollback_unit_lifecycle(active, target, &accum.user_units);
 
@@ -454,6 +462,15 @@ pub fn plan_home_diff(
     }
     for unit in &apply_plan.user_units {
         let entry = diff_from_unit_plan(unit, fs_snapshot.entry_or_absent(&unit.path));
+        tally_diff_entry(&entry, &mut drifted_count, &mut conflict_count);
+        entries.push(entry);
+    }
+    let active_gen = ledger_opt.and_then(HomeLedger::active);
+    for entry in collect_wants_diff_entries(manifest, active_gen, fs_snapshot) {
+        tally_diff_entry(&entry, &mut drifted_count, &mut conflict_count);
+        entries.push(entry);
+    }
+    if let Some(entry) = collect_profile_diff_entry(manifest, active_gen, fs_snapshot) {
         tally_diff_entry(&entry, &mut drifted_count, &mut conflict_count);
         entries.push(entry);
     }
@@ -1530,6 +1547,10 @@ fn collect_live_drift(active: &HomeGeneration, fs_snapshot: &FsSnapshot) -> Vec<
             drifted.push(entry);
         }
     }
+    collect_live_wants_drift(active, fs_snapshot, &mut drifted);
+    if let Some(entry) = check_live_profile_drift(active, fs_snapshot) {
+        drifted.push(entry);
+    }
     drifted
 }
 
@@ -1809,7 +1830,390 @@ fn compute_has_changes(
                 || !record.pending_credentials.is_empty()
                 || !record.pending_units.is_empty()
         });
-    has_file_mutation || has_unit_mutation || has_manifest_change || has_pending_work
+    let has_aux_symlink_drift = has_wants_or_profile_drift(ctx);
+    has_file_mutation || has_unit_mutation || has_manifest_change || has_pending_work || has_aux_symlink_drift
+}
+
+fn check_apply_wants_conflicts(ctx: &PlanContext<'_>, accum: &mut PlanAccum) {
+    let mut desired = BTreeMap::<String, String>::new();
+    for (unit_name, targets) in &ctx.manifest.enabled_user_units {
+        let expected_target = format!("../{unit_name}");
+        for target in targets {
+            desired.insert(unit_wants_relative_path(target, unit_name), expected_target.clone());
+        }
+    }
+    let mut prev_managed = BTreeMap::<String, String>::new();
+    if let Some(active) = ctx.active_gen {
+        for (unit_name, targets) in &active.enabled_user_units {
+            let expected_target = format!("../{unit_name}");
+            for target in targets {
+                prev_managed.insert(unit_wants_relative_path(target, unit_name), expected_target.clone());
+            }
+        }
+    }
+    for (rel_path, expected_target) in &desired {
+        let current = ctx.fs_snapshot.entry_or_absent(rel_path);
+        let prev_target = prev_managed.get(rel_path).map(String::as_str);
+        if let Some(reason) =
+            check_managed_symlink_conflict(current, Some(expected_target.as_str()), prev_target, ctx.conflict_policy)
+        {
+            accum.conflicts.push(HomeConflict {
+                path: rel_path.clone(),
+                target_kind: ApplyTargetKind::UserUnitWants,
+                reason,
+            });
+        }
+    }
+    for (rel_path, prev_target) in &prev_managed {
+        if desired.contains_key(rel_path) {
+            continue;
+        }
+        let current = ctx.fs_snapshot.entry_or_absent(rel_path);
+        if let Some(reason) =
+            check_managed_symlink_conflict(current, None, Some(prev_target.as_str()), ctx.conflict_policy)
+        {
+            accum.conflicts.push(HomeConflict {
+                path: rel_path.clone(),
+                target_kind: ApplyTargetKind::UserUnitWants,
+                reason,
+            });
+        }
+    }
+}
+
+fn check_apply_profile_conflicts(ctx: &PlanContext<'_>, accum: &mut PlanAccum) {
+    let prev_dir = ctx.active_gen.and_then(|g| g.profile_dir.as_deref());
+    if ctx.manifest.packages.is_empty() && prev_dir.is_none() {
+        return;
+    }
+    let current = ctx.fs_snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+    if let Some(reason) = check_managed_symlink_conflict(current, None, prev_dir, ctx.conflict_policy) {
+        accum.conflicts.push(HomeConflict {
+            path: String::from(HOME_PROFILE_REL_PATH),
+            target_kind: ApplyTargetKind::Profile,
+            reason,
+        });
+    }
+}
+
+fn check_rollback_wants_conflicts(ctx: &RollbackContext<'_>, accum: &mut RollbackAccum) {
+    let mut active_wants = BTreeMap::<String, String>::new();
+    for (unit_name, targets) in &ctx.active.enabled_user_units {
+        let link_target = format!("../{unit_name}");
+        for target in targets {
+            active_wants.insert(unit_wants_relative_path(target, unit_name), link_target.clone());
+        }
+    }
+    let mut target_wants = BTreeMap::<String, String>::new();
+    for (unit_name, targets) in &ctx.target.enabled_user_units {
+        let link_target = format!("../{unit_name}");
+        for target in targets {
+            target_wants.insert(unit_wants_relative_path(target, unit_name), link_target.clone());
+        }
+    }
+    for (rel_path, desired_target) in &target_wants {
+        let current = ctx.fs_snapshot.entry_or_absent(rel_path);
+        let prev_target = active_wants.get(rel_path).map(String::as_str);
+        if let Some(reason) =
+            check_managed_symlink_conflict(current, Some(desired_target.as_str()), prev_target, ctx.conflict_policy)
+        {
+            accum.conflicts.push(HomeConflict {
+                path: rel_path.clone(),
+                target_kind: ApplyTargetKind::UserUnitWants,
+                reason,
+            });
+        }
+    }
+    for (rel_path, prev_target) in &active_wants {
+        if target_wants.contains_key(rel_path) {
+            continue;
+        }
+        let current = ctx.fs_snapshot.entry_or_absent(rel_path);
+        if let Some(reason) =
+            check_managed_symlink_conflict(current, None, Some(prev_target.as_str()), ctx.conflict_policy)
+        {
+            accum.conflicts.push(HomeConflict {
+                path: rel_path.clone(),
+                target_kind: ApplyTargetKind::UserUnitWants,
+                reason,
+            });
+        }
+    }
+}
+
+fn check_rollback_profile_conflicts(ctx: &RollbackContext<'_>, accum: &mut RollbackAccum) {
+    let active_dir = ctx.active.profile_dir.as_deref();
+    let target_dir = ctx.target.profile_dir.as_deref();
+    if active_dir.is_none() && target_dir.is_none() {
+        return;
+    }
+    let current = ctx.fs_snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+    if let Some(reason) = check_managed_symlink_conflict(current, target_dir, active_dir, ctx.conflict_policy) {
+        accum.conflicts.push(HomeConflict {
+            path: String::from(HOME_PROFILE_REL_PATH),
+            target_kind: ApplyTargetKind::Profile,
+            reason,
+        });
+    }
+}
+
+fn check_managed_symlink_conflict(
+    current: &FsEntryState,
+    desired_target: Option<&str>,
+    prev_target: Option<&str>,
+    policy: ConflictPolicy,
+) -> Option<ConflictReason> {
+    if let Some(blocker) = structural_conflict(current) {
+        return Some(blocker);
+    }
+    if policy == ConflictPolicy::Adopt || matches!(current, FsEntryState::Absent) {
+        return None;
+    }
+    match current {
+        FsEntryState::Symlink { target, .. } => {
+            if prev_target == Some(target.as_str()) || desired_target == Some(target.as_str()) {
+                return None;
+            }
+            match prev_target {
+                Some(expected) => Some(ConflictReason::LocallyModifiedManagedSymlink {
+                    expected_target: expected.to_string(),
+                    actual_target: target.clone(),
+                }),
+                None => Some(ConflictReason::UnmanagedSymlink { target: target.clone() }),
+            }
+        }
+        FsEntryState::RegularFile { .. } => Some(ConflictReason::UnmanagedRegularFile),
+        FsEntryState::Absent
+        | FsEntryState::Directory
+        | FsEntryState::SpecialFile
+        | FsEntryState::ParentNotDirectory { .. } => None,
+    }
+}
+
+fn has_wants_or_profile_drift(ctx: &PlanContext<'_>) -> bool {
+    for (unit_name, targets) in &ctx.manifest.enabled_user_units {
+        let expected = format!("../{unit_name}");
+        for target in targets {
+            let rel = unit_wants_relative_path(target, unit_name);
+            let is_ok = matches!(
+                ctx.fs_snapshot.entry_or_absent(&rel),
+                FsEntryState::Symlink { target: actual, .. } if *actual == expected
+            );
+            if !is_ok {
+                return true;
+            }
+        }
+    }
+    if let Some(active) = ctx.active_gen {
+        for (unit_name, targets) in &active.enabled_user_units {
+            for target in targets {
+                let is_still_enabled =
+                    ctx.manifest.enabled_user_units.get(unit_name).is_some_and(|list| list.contains(target));
+                if !is_still_enabled {
+                    let rel = unit_wants_relative_path(target, unit_name);
+                    if !matches!(ctx.fs_snapshot.entry_or_absent(&rel), FsEntryState::Absent) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let profile_entry = ctx.fs_snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+    if !ctx.manifest.packages.is_empty() {
+        let expected_dir = ctx.active_gen.and_then(|g| g.profile_dir.as_deref());
+        let is_ok = matches!(
+            profile_entry,
+            FsEntryState::Symlink { target, .. } if expected_dir == Some(target.as_str())
+        );
+        if !is_ok {
+            return true;
+        }
+    } else if ctx.active_gen.and_then(|g| g.profile_dir.as_deref()).is_some()
+        && !matches!(profile_entry, FsEntryState::Absent)
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_wants_diff_entries(
+    manifest: &HomeManifest,
+    active_gen: Option<&HomeGeneration>,
+    fs_snapshot: &FsSnapshot,
+) -> Vec<DiffEntry> {
+    let mut entries = Vec::new();
+    let mut desired = BTreeMap::<String, String>::new();
+    for (unit_name, targets) in &manifest.enabled_user_units {
+        let expected_target = format!("../{unit_name}");
+        for target in targets {
+            desired.insert(unit_wants_relative_path(target, unit_name), expected_target.clone());
+        }
+    }
+    let mut prev_managed = BTreeMap::<String, String>::new();
+    if let Some(active) = active_gen {
+        for (unit_name, targets) in &active.enabled_user_units {
+            let expected_target = format!("../{unit_name}");
+            for target in targets {
+                prev_managed.insert(unit_wants_relative_path(target, unit_name), expected_target.clone());
+            }
+        }
+    }
+    for (rel_path, expected) in &desired {
+        let current = fs_snapshot.entry_or_absent(rel_path);
+        let prev = prev_managed.get(rel_path).map(String::as_str);
+        entries.push(diff_managed_symlink(
+            rel_path,
+            ApplyTargetKind::UserUnitWants,
+            Some(expected.as_str()),
+            prev,
+            current,
+        ));
+    }
+    for (rel_path, prev) in &prev_managed {
+        if desired.contains_key(rel_path) {
+            continue;
+        }
+        let current = fs_snapshot.entry_or_absent(rel_path);
+        if matches!(current, FsEntryState::Absent) {
+            continue;
+        }
+        entries.push(diff_managed_symlink(
+            rel_path,
+            ApplyTargetKind::UserUnitWants,
+            None,
+            Some(prev.as_str()),
+            current,
+        ));
+    }
+    entries
+}
+
+fn collect_profile_diff_entry(
+    manifest: &HomeManifest,
+    active_gen: Option<&HomeGeneration>,
+    fs_snapshot: &FsSnapshot,
+) -> Option<DiffEntry> {
+    let prev_dir = active_gen.and_then(|g| g.profile_dir.as_deref());
+    let current = fs_snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+    if manifest.packages.is_empty() {
+        if prev_dir.is_some() && !matches!(current, FsEntryState::Absent) {
+            return Some(diff_managed_symlink(
+                HOME_PROFILE_REL_PATH,
+                ApplyTargetKind::Profile,
+                None,
+                prev_dir,
+                current,
+            ));
+        }
+        return None;
+    }
+    let packages_same = active_gen.is_some_and(|g| g.packages == manifest.packages && g.profile_dir.is_some());
+    let desired = if packages_same {
+        prev_dir
+    } else {
+        Some("<next-profile>")
+    };
+    Some(diff_managed_symlink(HOME_PROFILE_REL_PATH, ApplyTargetKind::Profile, desired, prev_dir, current))
+}
+
+fn diff_managed_symlink(
+    rel_path: &str,
+    target_kind: ApplyTargetKind,
+    desired_target: Option<&str>,
+    prev_target: Option<&str>,
+    current: &FsEntryState,
+) -> DiffEntry {
+    if let Some(conflict) =
+        check_managed_symlink_conflict(current, desired_target, prev_target, ConflictPolicy::FailClosed)
+    {
+        return DiffEntry {
+            path: rel_path.to_string(),
+            target_kind,
+            mode: None,
+            drift: DriftKind::UnmanagedConflict,
+            desired_blake3: None,
+            actual_blake3: None,
+            detail: format_conflict(Some(&conflict)),
+        };
+    }
+    let (drift, detail) = match (desired_target, current) {
+        (Some(expected), FsEntryState::Symlink { target, .. }) if target == expected => {
+            (DriftKind::InSync, String::from("in sync"))
+        }
+        (Some(_), FsEntryState::Absent) => (DriftKind::Missing, String::from("managed symlink missing on disk")),
+        (Some(_), FsEntryState::Symlink { target, .. }) => {
+            (DriftKind::SymlinkTargetChanged, format!("symlink target differs ('{target}')"))
+        }
+        (Some(_), _) => (DriftKind::TypeMismatch, String::from("expected managed symlink")),
+        (None, FsEntryState::Absent) => (DriftKind::InSync, String::from("in sync")),
+        (None, _) => (DriftKind::ExtraManaged, String::from("managed symlink removed from manifest")),
+    };
+    DiffEntry {
+        path: rel_path.to_string(),
+        target_kind,
+        mode: None,
+        drift,
+        desired_blake3: None,
+        actual_blake3: None,
+        detail,
+    }
+}
+
+fn collect_live_wants_drift(active: &HomeGeneration, fs_snapshot: &FsSnapshot, drifted: &mut Vec<DiffEntry>) {
+    for (unit_name, targets) in &active.enabled_user_units {
+        let expected = format!("../{unit_name}");
+        for target in targets {
+            let rel = unit_wants_relative_path(target, unit_name);
+            let current = fs_snapshot.entry_or_absent(&rel);
+            if let Some(entry) = check_live_symlink_drift(&rel, ApplyTargetKind::UserUnitWants, &expected, current) {
+                drifted.push(entry);
+            }
+        }
+    }
+}
+
+fn check_live_profile_drift(active: &HomeGeneration, fs_snapshot: &FsSnapshot) -> Option<DiffEntry> {
+    let expected = active.profile_dir.as_deref()?;
+    let current = fs_snapshot.entry_or_absent(HOME_PROFILE_REL_PATH);
+    check_live_symlink_drift(HOME_PROFILE_REL_PATH, ApplyTargetKind::Profile, expected, current)
+}
+
+fn check_live_symlink_drift(
+    rel_path: &str,
+    target_kind: ApplyTargetKind,
+    expected_target: &str,
+    current: &FsEntryState,
+) -> Option<DiffEntry> {
+    match current {
+        FsEntryState::Symlink { target, .. } if target == expected_target => None,
+        FsEntryState::Absent => Some(DiffEntry {
+            path: rel_path.to_string(),
+            target_kind,
+            mode: None,
+            drift: DriftKind::Missing,
+            desired_blake3: None,
+            actual_blake3: None,
+            detail: format!("managed symlink missing (expected -> '{expected_target}')"),
+        }),
+        FsEntryState::Symlink { target, .. } => Some(DiffEntry {
+            path: rel_path.to_string(),
+            target_kind,
+            mode: None,
+            drift: DriftKind::SymlinkTargetChanged,
+            desired_blake3: None,
+            actual_blake3: None,
+            detail: format!("managed symlink drifted to '{target}' (expected '{expected_target}')"),
+        }),
+        _ => Some(DiffEntry {
+            path: rel_path.to_string(),
+            target_kind,
+            mode: None,
+            drift: DriftKind::TypeMismatch,
+            desired_blake3: None,
+            actual_blake3: None,
+            detail: format!("managed symlink replaced by non-symlink (expected -> '{expected_target}')"),
+        }),
+    }
 }
 
 fn build_file_conflict(

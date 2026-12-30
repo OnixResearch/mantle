@@ -102,6 +102,7 @@ pub use schema::FileOwnershipMode;
 pub use schema::FilePermissions;
 pub use schema::HOME_MANIFEST_SCHEMA;
 pub use schema::HOME_MANIFEST_VERSION;
+pub use schema::HOME_PROFILE_REL_PATH;
 pub use schema::HomeFileSpec;
 pub use schema::HomeManifest;
 pub use schema::MAX_CONTENT_BYTES;

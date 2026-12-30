@@ -64,6 +64,7 @@ use crate::home_cmd::storage::read_optional_ledger;
 use crate::home_cmd::storage::read_verified_blob;
 use crate::home_cmd::storage::store_blob;
 use crate::home_cmd::storage::write_ledger_atomically;
+use crate::home_cmd::systemd::can_sync_live_user_systemd;
 use crate::home_cmd::systemd::reconcile_wants_symlinks;
 use crate::home_cmd::systemd::sync_user_systemd_units;
 use crate::home_cmd::systemd::wants_symlinks_in_sync;
@@ -217,8 +218,8 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
             .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
     let has_manifest_change = ledger.active().is_none_or(|g| g.manifest_blake3 != plan.manifest_blake3);
     let has_hooks_to_flush = req.hooks_policy == HooksPolicy::Run && !plan.reload_hooks_to_run.is_empty();
-    let has_units_to_flush =
-        req.hooks_policy == HooksPolicy::Run && (!plan.changed_units.is_empty() || !plan.removed_units.is_empty());
+    let can_flush_units = req.hooks_policy == HooksPolicy::Run && can_sync_live_user_systemd(req.home_dir);
+    let has_units_to_flush = can_flush_units && (!plan.changed_units.is_empty() || !plan.removed_units.is_empty());
     let has_wants_drift = !wants_symlinks_in_sync(req.home_dir, &req.manifest.enabled_user_units);
     let has_profile_drift =
         !profile_symlink_matches(req.home_dir, ledger.active().and_then(|g| g.profile_dir.as_deref()));
@@ -242,7 +243,7 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
         } else {
             Vec::new()
         };
-        let skipped_units = if req.hooks_policy == HooksPolicy::Skip {
+        let skipped_units = if req.hooks_policy == HooksPolicy::Skip || !can_flush_units {
             plan.changed_units.clone()
         } else {
             Vec::new()
@@ -344,11 +345,17 @@ pub(super) fn execute_rollback(
     let mut wants_changed = false;
     let mutate_res = apply_rollback_mutations(home_dir, state_dir, &plan, &mut journal)
         .and_then(|()| {
-            wants_changed =
-                reconcile_wants_symlinks(home_dir, state_dir, Some(&active_enabled), &target_enabled, &mut journal)?;
+            wants_changed = reconcile_wants_symlinks(
+                home_dir,
+                state_dir,
+                Some(&active_enabled),
+                &target_enabled,
+                &mut journal,
+                None,
+            )?;
             Ok(())
         })
-        .and_then(|()| update_home_profile_symlink(home_dir, state_dir, target_profile_path, &mut journal));
+        .and_then(|()| update_home_profile_symlink(home_dir, state_dir, target_profile_path, &mut journal, None, None));
 
     if let Err(err) = mutate_res {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
@@ -369,8 +376,13 @@ pub(super) fn execute_rollback(
         });
     }
 
-    let systemd_sync =
-        sync_user_systemd_units(home_dir, &plan.changed_units, &plan.removed_units, wants_changed, false);
+    let systemd_sync = sync_user_systemd_units(
+        home_dir,
+        &plan.changed_units,
+        &plan.removed_units,
+        units_changed || wants_changed,
+        false,
+    );
 
     let (hooks_executed, hook_failure) = run_scheduled_hooks(home_dir, &plan.reload_hooks_to_run);
     if let Some(fail_msg) = hook_failure {
@@ -460,6 +472,7 @@ fn commit_apply_transaction(
         .iter()
         .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
     let prev_enabled = ledger.active().map(|g| g.enabled_user_units.clone());
+    let prev_profile_dir = ledger.active().and_then(|g| g.profile_dir.clone());
 
     let mut wants_changed = false;
     let mutate_res = apply_planned_mutations(req, &plan, &mut staged, &mut journal)
@@ -470,11 +483,19 @@ fn commit_apply_transaction(
                 prev_enabled.as_ref(),
                 &req.manifest.enabled_user_units,
                 &mut journal,
+                Some(&mut staged.backup_blobs),
             )?;
             Ok(())
         })
         .and_then(|()| {
-            update_home_profile_symlink(req.home_dir, req.state_dir, staged_profile_dir.as_deref(), &mut journal)
+            update_home_profile_symlink(
+                req.home_dir,
+                req.state_dir,
+                staged_profile_dir.as_deref(),
+                &mut journal,
+                Some(&mut staged.backup_blobs),
+                prev_profile_dir.as_deref(),
+            )
         });
 
     if let Err(err) = mutate_res {
@@ -508,13 +529,20 @@ fn commit_apply_transaction(
     };
 
     let skip_hooks = req.hooks_policy == HooksPolicy::Skip;
-    let systemd_sync =
-        sync_user_systemd_units(req.home_dir, &plan.changed_units, &plan.removed_units, wants_changed, skip_hooks);
-    let pending_units = if skip_hooks {
+    let systemd_sync = sync_user_systemd_units(
+        req.home_dir,
+        &plan.changed_units,
+        &plan.removed_units,
+        units_changed || wants_changed,
+        skip_hooks,
+    );
+    let mut pending_units = if skip_hooks {
         plan.changed_units.clone()
     } else {
-        Vec::new()
+        systemd_sync.units_skipped.clone()
     };
+    pending_units.sort();
+    pending_units.dedup();
 
     let (hooks_executed, hooks_skipped, pending_hooks) = if skip_hooks {
         let mut pending: Vec<String> = plan.reload_hooks_to_run.iter().map(|h| h.name.clone()).collect();

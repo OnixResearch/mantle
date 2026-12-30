@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use mantle_home_core::FsEntryState;
 use mantle_home_core::FsSnapshot;
+use mantle_home_core::HOME_PROFILE_REL_PATH;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::HomeManifest;
 use mantle_home_core::MAX_CONTENT_BYTES;
@@ -20,6 +21,7 @@ use mantle_home_core::SourceFileInfo;
 use mantle_home_core::content_blake3;
 use mantle_home_core::resolve_rollback_target_id;
 use mantle_home_core::unit_relative_path;
+use mantle_home_core::unit_wants_relative_path;
 
 use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
@@ -111,12 +113,20 @@ pub(super) fn collect_manifest_snapshot(
     for unit_name in manifest.user_units.keys() {
         target_paths.insert(unit_relative_path(unit_name));
     }
+    collect_enabled_wants_paths(&manifest.enabled_user_units, &mut target_paths);
+    if !manifest.packages.is_empty() {
+        target_paths.insert(String::from(HOME_PROFILE_REL_PATH));
+    }
     if let Some(active) = ledger_opt.and_then(HomeLedger::active) {
         for path in active.files.keys() {
             target_paths.insert(path.clone());
         }
         for rec in active.user_units.values() {
             target_paths.insert(rec.path.clone());
+        }
+        collect_enabled_wants_paths(&active.enabled_user_units, &mut target_paths);
+        if active.profile_dir.is_some() {
+            target_paths.insert(String::from(HOME_PROFILE_REL_PATH));
         }
     }
 
@@ -128,7 +138,7 @@ pub(super) fn collect_manifest_snapshot(
     })
 }
 
-/// Snapshot all managed file and unit paths recorded in the active generation (for `status`).
+/// Snapshot all managed file, unit, `.wants`, and profile paths recorded in the active generation.
 pub(super) fn collect_active_snapshot(
     home_dir: &Path,
     ledger_opt: Option<&HomeLedger>,
@@ -140,6 +150,10 @@ pub(super) fn collect_active_snapshot(
         }
         for rec in active.user_units.values() {
             target_paths.insert(rec.path.clone());
+        }
+        collect_enabled_wants_paths(&active.enabled_user_units, &mut target_paths);
+        if active.profile_dir.is_some() {
+            target_paths.insert(String::from(HOME_PROFILE_REL_PATH));
         }
     }
     let entries = snapshot_relative_paths(home_dir, &target_paths)?;
@@ -163,6 +177,10 @@ pub(super) fn collect_rollback_snapshot(
         for rec in active.user_units.values() {
             target_paths.insert(rec.path.clone());
         }
+        collect_enabled_wants_paths(&active.enabled_user_units, &mut target_paths);
+        if active.profile_dir.is_some() {
+            target_paths.insert(String::from(HOME_PROFILE_REL_PATH));
+        }
     }
     if let Ok(target_id) = resolve_rollback_target_id(ledger, target_gen)
         && let Some(target) = ledger.generations.get(&target_id)
@@ -173,12 +191,24 @@ pub(super) fn collect_rollback_snapshot(
         for rec in target.user_units.values() {
             target_paths.insert(rec.path.clone());
         }
+        collect_enabled_wants_paths(&target.enabled_user_units, &mut target_paths);
+        if target.profile_dir.is_some() {
+            target_paths.insert(String::from(HOME_PROFILE_REL_PATH));
+        }
     }
     let entries = snapshot_relative_paths(home_dir, &target_paths)?;
     Ok(FsSnapshot {
         entries,
         source_digests: BTreeMap::new(),
     })
+}
+
+fn collect_enabled_wants_paths(enabled: &BTreeMap<String, Vec<String>>, target_paths: &mut BTreeSet<String>) {
+    for (unit_name, targets) in enabled {
+        for target in targets {
+            target_paths.insert(unit_wants_relative_path(target, unit_name));
+        }
+    }
 }
 
 /// Read bounded bytes from a file path, verifying `file.metadata()?.is_file()` on the opened fd

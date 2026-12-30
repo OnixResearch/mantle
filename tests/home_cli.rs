@@ -3669,3 +3669,343 @@ fn direnv_hook_nu_and_fish_emit_clean_native_hooks() {
     assert!(fish_text.contains("function _mantle_pwd_hook --on-variable PWD"), "fish hook={fish_text}");
     assert!(fish_text.contains("mantle direnv export --format fish"), "fish hook={fish_text}");
 }
+
+#[test]
+fn apply_without_user_dbus_preserves_pending_units_and_flushes_when_bus_appears() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let run_dir = tmp.path().join("run");
+    fs::create_dir_all(&run_dir).expect("mkdir run");
+
+    let systemctl_log = tmp.path().join("systemctl.log");
+    let mock_systemctl = tmp.path().join("mock-systemctl");
+    write_file(
+        &mock_systemctl,
+        &format!(
+            "#!/usr/bin/env nu\ndef --wrapped main [...rest] {{\n  (($rest | str join ' ') + (char newline)) | save --append '{}'\n}}\n",
+            systemctl_log.display()
+        ),
+    );
+    #[cfg(unix)]
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).expect("chmod mock systemctl");
+
+    let manifest = tmp.path().join("headless-units.json");
+    write_file(
+        &manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "user_units": {
+                "alpha.service": "[Unit]\nDescription=Alpha\n[Service]\nExecStart=/usr/bin/true\n"
+            },
+            "enabled_user_units": {
+                "alpha.service": ["default.target"]
+            }
+        })
+        .to_string(),
+    );
+
+    // 1. Apply WITHOUT --skip-hooks and WITHOUT $XDG_RUNTIME_DIR/bus (headless SSH/console apply).
+    let headless = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(headless["active_generation"], 1);
+    assert_eq!(headless["units_reloaded"], serde_json::json!([]));
+    assert_eq!(headless["units_skipped"], serde_json::json!(["alpha.service"]));
+
+    // Pending units MUST be persisted in generation 1 so a later interactive apply flushes them!
+    let ledger1: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    assert_eq!(ledger1["generations"]["1"]["pending_units"], serde_json::json!(["alpha.service"]));
+
+    // 2. Re-applying identical manifest while STILL headless is an idempotent noop (no gen churn).
+    let still_headless = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(still_headless["applied"], false);
+    assert_eq!(still_headless["active_generation"], 1);
+
+    // 3. Once user D-Bus becomes live ($XDG_RUNTIME_DIR/bus), identical apply flushes pending_units!
+    let _ = fs::remove_file(&systemctl_log);
+    write_file(&run_dir.join("bus"), "live-dbus\n");
+    let flushed = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(flushed["applied"], true);
+    assert_eq!(flushed["active_generation"], 2);
+    assert_eq!(flushed["units_reloaded"], serde_json::json!(["alpha.service"]));
+    assert_eq!(flushed["units_skipped"], serde_json::json!([]));
+
+    let log = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert!(log.contains("--user daemon-reload"), "log={log}");
+    assert!(log.contains("--user restart alpha.service"), "log={log}");
+    let ledger2: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    assert!(ledger2["generations"]["2"].get("pending_units").is_none());
+}
+
+#[test]
+fn wants_and_profile_enforce_fail_closed_conflicts_and_drift_tracking_and_doctor_fix() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let store = tmp.path().join("store");
+    let pkg = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool");
+    write_file(&pkg.join("bin/tool"), "#!/usr/bin/env nu\nprint ok\n");
+
+    let manifest = tmp.path().join("wants-profile.json");
+    write_file(
+        &manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [{ "name": "tool", "store_path": pkg.display().to_string() }],
+            "user_units": {
+                "alpha.service": "[Unit]\nDescription=Alpha\n[Service]\nExecStart=/usr/bin/true\n"
+            },
+            "enabled_user_units": {
+                "alpha.service": ["default.target"]
+            }
+        })
+        .to_string(),
+    );
+
+    // Pre-plant unmanaged file at .wants and unmanaged symlink at .local/share/mantle-home/profile!
+    let wants_path = home.join(".config/systemd/user/default.target.wants/alpha.service");
+    write_file(&wants_path, "unmanaged-wants-file\n");
+    let profile_link = home.join(".local/share/mantle-home/profile");
+    fs::create_dir_all(profile_link.parent().expect("profile parent")).expect("mkdir profile parent");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/tmp/unmanaged-profile", &profile_link).expect("unmanaged profile symlink");
+
+    // 1. FailClosed apply MUST reject both unmanaged targets with zero mutations!
+    let fail_out = mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--store-prefix"])
+        .arg(&store)
+        .args(["--skip-preflight", "--skip-hooks", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let fail_json = parse_json_stdout(&fail_out);
+    assert_eq!(fail_json["ok"], false);
+    let conflicts = fail_json["plan"]["conflicts"].as_array().expect("conflicts");
+    assert!(
+        conflicts.iter().any(|c| c["path"] == ".config/systemd/user/default.target.wants/alpha.service"),
+        "expected .wants conflict in {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c["path"] == ".local/share/mantle-home/profile"),
+        "expected profile conflict in {conflicts:?}"
+    );
+    assert_eq!(fs::read_to_string(&wants_path).expect("unmodified wants"), "unmanaged-wants-file\n");
+
+    // 2. Apply with --adopt succeeds and persists backups in ledger backup_blobs!
+    let adopt_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply", "--adopt"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--store-prefix"])
+            .arg(&store)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(adopt_json["active_generation"], 1);
+    let ledger: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    let backups = &ledger["generations"]["1"]["backup_blobs"];
+    assert_eq!(backups[".config/systemd/user/default.target.wants/alpha.service"]["kind"], "regular-file");
+    assert_eq!(backups[".local/share/mantle-home/profile"]["kind"], "symlink");
+
+    // 3. Delete .wants symlink and retarget profile symlink -> status, diff, and doctor MUST report
+    //    drift!
+    fs::remove_file(&wants_path).expect("delete wants");
+    fs::remove_file(&profile_link).expect("delete profile");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/tmp/tampered-profile", &profile_link).expect("tamper profile");
+
+    let status_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "status"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(status_json["status"]["clean"], false);
+    let drifted = status_json["status"]["drifted"].as_array().expect("drifted");
+    assert!(drifted.iter().any(|d| d["path"] == ".config/systemd/user/default.target.wants/alpha.service"));
+    assert!(drifted.iter().any(|d| d["path"] == ".local/share/mantle-home/profile"));
+
+    let diff_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "diff"])
+            .arg(&manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(diff_json["diff"]["in_sync"], false);
+    assert!(diff_json["diff"]["drifted_count"].as_u64().expect("drifted_count") >= 2);
+
+    // 4. `mantle home doctor --fix` restores BOTH .wants and profile symlinks!
+    let fix_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "doctor", "--fix"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    let repairs = fix_json["repairs"].as_array().expect("repairs");
+    assert!(repairs.iter().any(|r| r["kind"] == "restore-wants"), "repairs={repairs:?}");
+    assert!(repairs.iter().any(|r| r["kind"] == "restore-profile"), "repairs={repairs:?}");
+    assert_eq!(fs::read_link(&wants_path).expect("restored wants"), Path::new("../alpha.service"));
+    assert_eq!(fs::read_link(&profile_link).expect("restored profile"), state.join("profiles/gen-1"));
+
+    let clean_status = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "status"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(clean_status["status"]["clean"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fix_rejects_symlinked_state_dir_and_blobs_without_chmodding_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    // 1. Explicit --state-dir pointing to a symlink -> doctor --fix MUST reject and NEVER chmod target!
+    let outside_dir = tmp.path().join("outside-state");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    fs::set_permissions(&outside_dir, fs::Permissions::from_mode(0o755)).expect("chmod outside 0755");
+    let symlink_state = tmp.path().join("symlink-state");
+    std::os::unix::fs::symlink(&outside_dir, &symlink_state).expect("symlink state");
+
+    mantle_cmd()
+        .args(["home", "doctor", "--fix"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&symlink_state)
+        .arg("--json")
+        .assert()
+        .failure();
+    assert_eq!(
+        fs::symlink_metadata(&outside_dir).expect("outside meta").permissions().mode() & 0o777,
+        0o755,
+        "doctor --fix must NEVER chmod symlinked state_dir target"
+    );
+
+    // 2. Real state_dir containing a symlinked blobs/ -> doctor --fix refuses to chmod blobs target!
+    let real_state = tmp.path().join("real-state");
+    fs::create_dir_all(&real_state).expect("mkdir real state");
+    fs::set_permissions(&real_state, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let outside_blobs = tmp.path().join("outside-blobs");
+    fs::create_dir_all(&outside_blobs).expect("mkdir outside blobs");
+    fs::set_permissions(&outside_blobs, fs::Permissions::from_mode(0o755)).expect("chmod blobs 0755");
+    std::os::unix::fs::symlink(&outside_blobs, real_state.join("blobs")).expect("symlink blobs");
+
+    let _ = mantle_cmd()
+        .args(["home", "doctor", "--fix"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&real_state)
+        .arg("--json")
+        .output()
+        .expect("run doctor fix");
+    assert_eq!(
+        fs::symlink_metadata(&outside_blobs).expect("outside blobs meta").permissions().mode() & 0o777,
+        0o755,
+        "doctor --fix must NEVER chmod symlinked blobs target"
+    );
+}
