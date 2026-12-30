@@ -6,6 +6,7 @@
 //! This crate still owns manifest probing, substitution orchestration, and
 //! runtime/store/network conversion while the no-std core crate grows under it.
 
+pub mod binary_delta;
 pub mod fastcdc;
 mod fixtures;
 mod manifest;
@@ -16,11 +17,33 @@ pub mod store_transfer;
 pub mod streaming_sync;
 mod substitution;
 
+pub use binary_delta::BinaryDeltaCodec;
+pub use binary_delta::DeltaCodec;
+pub use binary_delta::DeltaCodecConfig;
+pub use binary_delta::DeltaCodecError;
+pub use binary_delta::ELF_MAGIC;
+pub use binary_delta::EncodedCodecDelta;
+pub use binary_delta::SelectedDeltaCodec;
+pub use binary_delta::SerializedBinaryDelta;
+pub use binary_delta::VerifiedCodecDelta;
+pub use binary_delta::decode_and_verify_delta_with_codec;
+pub use binary_delta::encode_delta_with_codec;
+pub use binary_delta::is_elf_payload;
+pub use crunch_delta_core::BINARY_DELTA_HEADER_BYTES;
+pub use crunch_delta_core::BINARY_DELTA_MAGIC;
+pub use crunch_delta_core::BINARY_DELTA_MIN_WIRE_BYTES;
+pub use crunch_delta_core::BINARY_DELTA_TRAILER_BYTES;
+pub use crunch_delta_core::BINARY_DELTA_VERSION_V1;
+pub use crunch_delta_core::BinaryDeltaConfig;
+pub use crunch_delta_core::BinaryDeltaError;
+pub use crunch_delta_core::BinaryDeltaHeader;
+pub use crunch_delta_core::BinaryDeltaStats;
 pub use crunch_delta_core::ChunkDeltaPlan;
 pub use crunch_delta_core::ChunkDeltaStats;
 pub use crunch_delta_core::ChunkDeltaStep;
 pub use crunch_delta_core::ChunkDigestEntry;
 pub use crunch_delta_core::ChunkSpan;
+pub use crunch_delta_core::EncodedBinaryDelta;
 pub use crunch_delta_core::FastCdcChunk;
 pub use crunch_delta_core::FastCdcChunkSource;
 pub use crunch_delta_core::FastCdcConfig;
@@ -28,11 +51,16 @@ pub use crunch_delta_core::FastCdcConfigError;
 pub use crunch_delta_core::FastCdcDeltaVerifier;
 pub use crunch_delta_core::FastCdcRecipe;
 pub use crunch_delta_core::FastCdcVerifyError;
+pub use crunch_delta_core::MAX_BINARY_DELTA_PAYLOAD_BYTES;
 pub use crunch_delta_core::MissingChunkPlan;
 pub use crunch_delta_core::MissingChunkSpec;
+pub use crunch_delta_core::VerifiedBinaryDelta;
 pub use crunch_delta_core::VerifiedFastCdcDelta;
 pub use crunch_delta_core::chunk_bytes_fastcdc;
+pub use crunch_delta_core::decode_and_verify_binary_delta;
+pub use crunch_delta_core::encode_binary_delta;
 pub use crunch_delta_core::find_fastcdc_cut_point;
+pub use crunch_delta_core::inspect_binary_delta_header;
 pub use crunch_delta_core::plan_chunk_delta;
 pub use crunch_delta_core::plan_missing_chunks;
 pub use crunch_delta_core::verify_and_reconstruct_fastcdc_delta;

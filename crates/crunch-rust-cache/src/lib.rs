@@ -56,6 +56,7 @@ use tempfile::Builder;
 use thiserror::Error;
 
 pub mod shared;
+pub mod shared_cas_backing;
 
 pub use cas_server::MANTLE_CAS_UCAN_TOKEN_ENV;
 pub use cas_server::MANTLE_CAS_UCAN_TOKEN_FILE_ENV;
@@ -67,7 +68,14 @@ pub use crunch_rust_cache_core::bao_stream;
 pub use crunch_rust_cache_core::cas_http;
 pub use crunch_rust_cache_core::fleet_peers;
 pub use crunch_rust_cache_core::repro_diff;
+pub use crunch_rust_cache_core::shared_cas_backing as shared_cas_backing_core;
 pub use crunch_rust_cache_core::ucan;
+pub use shared_cas_backing::QuicPeerCasFetcher;
+pub use shared_cas_backing::RemoteCasObjectFetcher;
+pub use shared_cas_backing::SharedCasBackingBridge;
+pub use shared_cas_backing::SharedCasBridgeError;
+pub use shared_cas_backing::SharedCasLookupOutcome;
+pub use shared_cas_backing::SharedCasMaterializeOutcome;
 
 /// Load and strictly validate a fleet Tailscale CAS peer manifest from disk.
 ///
