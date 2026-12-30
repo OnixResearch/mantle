@@ -104,6 +104,56 @@ const DT_RPATH: u64 = 15;
 const DT_RUNPATH: u64 = 29;
 
 const NIX_STORE_PREFIX: &str = "/nix/store";
+const STORE_HASH_CHARS: usize = 32;
+
+/// Nixpkgs content-addressed dummy placeholder hash (32 `'e'` characters,
+/// forbidden in valid nixbase32 hashes).
+pub const NIXPKGS_CA_PLACEHOLDER_HASH: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+/// Context for handling Nixpkgs 32-`e` CA dummy placeholder segments
+/// (`eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-<pkg_suffix>`) in `DT_RUNPATH`/`DT_RPATH`
+/// during prefix or `$ORIGIN` graduation.
+#[derive(Clone, Copy, Debug)]
+pub struct RunpathPlaceholderContext<'a> {
+    /// Source store root (e.g. `/nix/store` or a staged test store) used to
+    /// verify the placeholder entry does NOT exist on disk.
+    pub source_store: Option<&'a Path>,
+    /// Current graduated entry's store basename (`<32-char-hash>-<pkg_suffix>`),
+    /// when preserved in the destination store.
+    pub self_entry_basename: Option<&'a str>,
+    /// Current graduated entry's package suffix (substring after
+    /// `<32-char-hash>-`).
+    pub self_package_suffix: Option<&'a str>,
+    /// Concrete directory on disk for the current entry (source or staging
+    /// directory) used to verify `<self_entry>/<subpath>` exists before
+    /// rewriting to the self directory.
+    pub self_entry_dir: Option<&'a Path>,
+}
+
+/// Returns `true` iff `entry_name` starts with the exact 32-`e` Nixpkgs CA
+/// dummy placeholder hash (`eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-<non-empty>`).
+pub fn is_nixpkgs_ca_placeholder_entry(entry_name: &str) -> bool {
+    entry_name
+        .strip_prefix(NIXPKGS_CA_PLACEHOLDER_HASH)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('/'))
+}
+
+/// Parses `<entry_basename>[/<subpath>]` when `<entry_basename>` is a strict
+/// 32-`e` Nixpkgs CA placeholder (`eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-<pkg_suffix>`).
+/// Returns `(pkg_suffix, optional_clean_subpath)`.
+pub fn parse_nixpkgs_ca_placeholder_rest(entry_and_rest: &str) -> Option<(&str, Option<&str>)> {
+    let (entry_basename, raw_subpath) = match entry_and_rest.split_once('/') {
+        Some((base, sub)) => (base, Some(sub)),
+        None => (entry_and_rest, None),
+    };
+    let pkg_suffix = entry_basename.strip_prefix(NIXPKGS_CA_PLACEHOLDER_HASH)?.strip_prefix('-')?;
+    if pkg_suffix.is_empty() {
+        return None;
+    }
+    let clean_subpath = raw_subpath.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty());
+    Some((pkg_suffix, clean_subpath))
+}
 
 const fn min_page_align(arch: Elf64TargetArch) -> u64 {
     match arch {
@@ -307,6 +357,18 @@ pub fn relocate_elf64_bytes(
     logical_path: &Path,
     mode: &RelocateMode,
 ) -> Result<(Vec<u8>, ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
+    relocate_elf64_bytes_with_context(elf_bytes, logical_path, mode, None)
+}
+
+/// Relocates an in-memory ELF64 little-endian image according to `mode` and
+/// optional [`RunpathPlaceholderContext`] for Nixpkgs 32-`e` CA dummy
+/// `DT_RUNPATH`/`DT_RPATH` placeholders.
+pub fn relocate_elf64_bytes_with_context(
+    elf_bytes: &[u8],
+    logical_path: &Path,
+    mode: &RelocateMode,
+    placeholder_ctx: Option<&RunpathPlaceholderContext<'_>>,
+) -> Result<(Vec<u8>, ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
     let normalized_dest = validate_mode(mode)?;
     let arch = validate_elf64_le_supported_arch(elf_bytes)?;
     let origin_up = resolve_origin_up_depth(logical_path, None, mode);
@@ -337,10 +399,12 @@ pub fn relocate_elf64_bytes(
     let orig_runpath = dyn_info.as_ref().and_then(|d| d.runpath.as_ref().map(|(_, s)| s.clone()));
     let new_runpath = orig_runpath
         .as_ref()
-        .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref()));
+        .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref(), placeholder_ctx));
 
     let orig_rpath = dyn_info.as_ref().and_then(|d| d.rpath.as_ref().map(|(_, s)| s.clone()));
-    let new_rpath = orig_rpath.as_ref().map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref()));
+    let new_rpath = orig_rpath
+        .as_ref()
+        .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref(), placeholder_ctx));
 
     let mut needed_updates: Vec<(usize, String)> = Vec::new();
     if let Some(ref d) = dyn_info {
@@ -475,10 +539,21 @@ pub fn relocate_elf64_file(
     out_path: Option<&Path>,
     mode: &RelocateMode,
 ) -> Result<(ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
+    relocate_elf64_file_with_context(input_path, out_path, mode, None)
+}
+
+/// Relocates a single ELF64 file on disk with optional [`RunpathPlaceholderContext`].
+pub fn relocate_elf64_file_with_context(
+    input_path: &Path,
+    out_path: Option<&Path>,
+    mode: &RelocateMode,
+    placeholder_ctx: Option<&RunpathPlaceholderContext<'_>>,
+) -> Result<(ElfRelocateFileReport, VerifiedRelocatableElf), RunError> {
     let orig_bytes = fs::read(input_path)
         .map_err(|err| RunError::Internal(format!("failed to read ELF binary {}: {err}", input_path.display())))?;
     let dest_path = out_path.unwrap_or(input_path);
-    let (new_bytes, mut report, _mem_witness) = relocate_elf64_bytes(&orig_bytes, input_path, mode)?;
+    let (new_bytes, mut report, _mem_witness) =
+        relocate_elf64_bytes_with_context(&orig_bytes, input_path, mode, placeholder_ctx)?;
     report.path = dest_path.to_path_buf();
 
     if report.changed || out_path.is_some() {
@@ -509,6 +584,15 @@ pub fn relocate_store_entry_dir(store_entry_dir: &Path, mode: &RelocateMode) -> 
     let mut files = Vec::new();
     collect_regular_files_deterministic(store_entry_dir, &mut files)?;
 
+    let entry_basename = store_entry_dir.file_name().and_then(|n| n.to_str());
+    let entry_pkg_suffix = entry_basename.and_then(extract_store_package_suffix);
+    let placeholder_ctx = entry_pkg_suffix.map(|pkg_suffix| RunpathPlaceholderContext {
+        source_store: store_entry_dir.parent(),
+        self_entry_basename: entry_basename,
+        self_package_suffix: Some(pkg_suffix),
+        self_entry_dir: Some(store_entry_dir),
+    });
+
     let mut entries = Vec::new();
     let mut processed_files: usize = 0;
     let mut relocated_files: usize = 0;
@@ -532,7 +616,8 @@ pub fn relocate_store_entry_dir(store_entry_dir: &Path, mode: &RelocateMode) -> 
                 dest_store: dest_store.clone(),
             },
         };
-        let (report, _witness) = relocate_elf64_file(&file_path, None, &per_file_mode)?;
+        let (report, _witness) =
+            relocate_elf64_file_with_context(&file_path, None, &per_file_mode, placeholder_ctx.as_ref())?;
         if report.changed {
             relocated_files += 1;
         }
@@ -1046,6 +1131,7 @@ fn rewrite_colon_list(
     mode: &RelocateMode,
     origin_up_depth: usize,
     normalized_dest: Option<&str>,
+    placeholder_ctx: Option<&RunpathPlaceholderContext<'_>>,
 ) -> String {
     if value.is_empty() {
         return String::new();
@@ -1056,12 +1142,173 @@ fn rewrite_colon_list(
         if part.is_empty() {
             continue;
         }
-        let rewritten = rewrite_single_path(part, mode, origin_up_depth, normalized_dest);
+        let Some(rewritten) = rewrite_runpath_segment(part, mode, origin_up_depth, normalized_dest, placeholder_ctx)
+        else {
+            continue;
+        };
         if seen.insert(rewritten.clone()) {
             out.push(rewritten);
         }
     }
     out.join(":")
+}
+
+fn rewrite_runpath_segment(
+    part: &str,
+    mode: &RelocateMode,
+    origin_up_depth: usize,
+    normalized_dest: Option<&str>,
+    placeholder_ctx: Option<&RunpathPlaceholderContext<'_>>,
+) -> Option<String> {
+    if let Some(ctx) = placeholder_ctx {
+        let source_store_str = ctx.source_store.and_then(|p| p.to_str()).map(|s| s.trim_end_matches('/'));
+        if let Some((matched_store, pkg_suffix, clean_subpath)) =
+            split_placeholder_segment(part, normalized_dest, source_store_str)
+            && !placeholder_exists_in_source_store(matched_store, ctx.source_store, pkg_suffix, clean_subpath)
+        {
+            return resolve_or_drop_placeholder(mode, origin_up_depth, normalized_dest, ctx, pkg_suffix, clean_subpath);
+        }
+    }
+    Some(rewrite_single_path(part, mode, origin_up_depth, normalized_dest))
+}
+
+fn split_placeholder_segment<'a>(
+    part: &'a str,
+    normalized_dest: Option<&str>,
+    source_store: Option<&str>,
+) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+    let candidates = [
+        Some("/nix/store"),
+        Some("/mantle/store"),
+        normalized_dest.filter(|s| !s.is_empty()),
+        source_store.filter(|s| !s.is_empty()),
+    ];
+    for prefix in candidates.into_iter().flatten() {
+        let Some(rest) = part.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
+            continue;
+        };
+        if let Some((pkg_suffix, clean_subpath)) = parse_nixpkgs_ca_placeholder_rest(rest) {
+            let matched = &part[..prefix.len()];
+            return Some((matched, pkg_suffix, clean_subpath));
+        }
+    }
+    None
+}
+
+fn placeholder_exists_in_source_store(
+    matched_store: &str,
+    source_store: Option<&Path>,
+    pkg_suffix: &str,
+    clean_subpath: Option<&str>,
+) -> bool {
+    let placeholder_entry = format!("{NIXPKGS_CA_PLACEHOLDER_HASH}-{pkg_suffix}");
+    let rel = match clean_subpath {
+        Some(sub) => format!("{placeholder_entry}/{sub}"),
+        None => placeholder_entry,
+    };
+    if fs::symlink_metadata(Path::new(matched_store).join(&rel)).is_ok() {
+        return true;
+    }
+    if let Some(src) = source_store
+        && fs::symlink_metadata(src.join(&rel)).is_ok()
+    {
+        return true;
+    }
+    if matched_store != NIX_STORE_PREFIX && fs::symlink_metadata(Path::new(NIX_STORE_PREFIX).join(&rel)).is_ok() {
+        return true;
+    }
+    false
+}
+
+fn resolve_or_drop_placeholder(
+    mode: &RelocateMode,
+    origin_up_depth: usize,
+    normalized_dest: Option<&str>,
+    ctx: &RunpathPlaceholderContext<'_>,
+    pkg_suffix: &str,
+    clean_subpath: Option<&str>,
+) -> Option<String> {
+    if let Some(sub) = clean_subpath
+        && !is_safe_relative_subpath(sub)
+    {
+        return None;
+    }
+    if ctx.self_package_suffix != Some(pkg_suffix) {
+        return None;
+    }
+    if !self_target_dir_exists(ctx, normalized_dest, clean_subpath) {
+        return None;
+    }
+    match mode {
+        RelocateMode::Prefix { .. } => {
+            let dest = normalized_dest?;
+            let self_base = ctx.self_entry_basename?;
+            Some(match clean_subpath {
+                Some(sub) => format!("{dest}/{self_base}/{sub}"),
+                None => format!("{dest}/{self_base}"),
+            })
+        }
+        RelocateMode::Origin { .. } => Some(format_origin_self_path(origin_up_depth.saturating_sub(1), clean_subpath)),
+    }
+}
+
+fn is_safe_relative_subpath(sub: &str) -> bool {
+    if sub.is_empty() || sub.starts_with('/') || sub.contains('\0') || sub.contains('\\') {
+        return false;
+    }
+    sub.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn self_target_dir_exists(
+    ctx: &RunpathPlaceholderContext<'_>,
+    normalized_dest: Option<&str>,
+    clean_subpath: Option<&str>,
+) -> bool {
+    let candidate = if let Some(self_dir) = ctx.self_entry_dir {
+        match clean_subpath {
+            Some(sub) => self_dir.join(sub),
+            None => self_dir.to_path_buf(),
+        }
+    } else if let (Some(dest), Some(self_base)) = (normalized_dest, ctx.self_entry_basename) {
+        let base = Path::new(dest).join(self_base);
+        match clean_subpath {
+            Some(sub) => base.join(sub),
+            None => base,
+        }
+    } else {
+        return false;
+    };
+    fs::metadata(&candidate).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn format_origin_self_path(self_up_depth: usize, clean_subpath: Option<&str>) -> String {
+    if self_up_depth == 0 {
+        return match clean_subpath {
+            Some(sub) => format!("$ORIGIN/{sub}"),
+            None => "$ORIGIN".to_string(),
+        };
+    }
+    match clean_subpath {
+        Some(sub) => format!("$ORIGIN/{}{sub}", "../".repeat(self_up_depth)),
+        None => {
+            let mut out = String::from("$ORIGIN");
+            for _ in 0..self_up_depth {
+                out.push_str("/..");
+            }
+            out
+        }
+    }
+}
+
+fn extract_store_package_suffix(entry_name: &str) -> Option<&str> {
+    let (hash_part, suffix) = entry_name.split_once('-')?;
+    if hash_part.len() != STORE_HASH_CHARS
+        || !hash_part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || suffix.is_empty()
+    {
+        return None;
+    }
+    Some(suffix)
 }
 
 fn normalize_posix_path(raw: &str) -> String {

@@ -22,6 +22,7 @@ use crate::schema::MAX_ENABLED_UNIT_TARGETS;
 use crate::schema::MAX_SOURCE_ASSET_BYTES;
 use crate::schema::SYSTEMD_USER_UNIT_DIR;
 use crate::schema::content_blake3;
+use crate::schema::is_valid_systemd_user_drop_in_path;
 use crate::schema::unit_relative_path;
 use crate::schema::validate_blake3_hex;
 use crate::schema::validate_relative_home_path;
@@ -32,7 +33,7 @@ use crate::schema::validate_unit_name;
 /// generation (2 MiB).
 pub const HM_IMPORT_MAX_FILE_BYTES: u32 = 2 * 1024 * 1024;
 /// Maximum per-file payload size accepted for immutable store-backed assets (`/nix/store/` or
-/// `/mantle/store/`) imported via `source_path` + streaming BLAKE3 digest (64 MiB).
+/// `/mantle/store/`) imported via `source_path` + streaming BLAKE3 digest (512 MiB).
 pub const HM_IMPORT_MAX_STORE_ASSET_BYTES: u64 = MAX_SOURCE_ASSET_BYTES;
 /// Byte threshold above which immutable store-backed files emit `source_path` + `blake3` instead
 /// of inlining their full text payload into the generated manifest (4 KiB).
@@ -139,7 +140,7 @@ impl HmSkipReason {
             Self::InvalidUserUnit => "unsupported or invalid systemd user unit path",
             Self::PlaintextSecret => "plaintext secret path excluded (use aspen-vault-iroh credentials)",
             Self::BinaryContent => "binary or non-UTF-8 file content",
-            Self::OversizedFile => "file exceeds import size cap (2 MiB inline / 64 MiB store asset)",
+            Self::OversizedFile => "file exceeds import size cap (2 MiB inline / 512 MiB store asset)",
             Self::SymlinkEscape => "symlink target escapes generation root and store",
             Self::UnsupportedEntry => "unsupported filesystem entry type or dangling symlink",
         }
@@ -597,6 +598,9 @@ fn is_plaintext_secret_path(rel_path: &str) -> bool {
     if is_secret_directory_or_store(&lower) {
         return true;
     }
+    if is_non_secret_doc_or_completion_path(&lower) {
+        return false;
+    }
     if lower.contains("secret") || SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return true;
     }
@@ -605,6 +609,41 @@ fn is_plaintext_secret_path(rel_path: &str) -> bool {
     }
     let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
     is_secret_basename(base)
+}
+
+fn is_non_secret_doc_or_completion_path(lower: &str) -> bool {
+    if SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    if let Some(after_gen) = strip_segment_prefix(lower, "generated_completions")
+        && !after_gen.contains('/')
+        && after_gen.ends_with(".fish")
+    {
+        return true;
+    }
+    if let Some(after_comp) = strip_segment_prefix(lower, "completions")
+        && !after_comp.is_empty()
+    {
+        return true;
+    }
+    if let Some(after_man) = strip_segment_prefix(lower, "man")
+        && !after_man.is_empty()
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_segment_prefix<'a>(path: &'a str, segment: &str) -> Option<&'a str> {
+    let mut offset = 0usize;
+    for part in path.split('/') {
+        let next_offset = offset.saturating_add(part.len());
+        if part == segment {
+            return path.get(next_offset.saturating_add(1)..);
+        }
+        offset = next_offset.saturating_add(1);
+    }
+    None
 }
 
 fn is_onix_design_token_path(lower: &str) -> bool {
@@ -681,6 +720,13 @@ fn classify_systemd_user_path(rel_path: &str) -> Option<HmEntryDisposition> {
             return Some(HmEntryDisposition::UserUnitWants {
                 target: target.to_string(),
                 unit: sub.to_string(),
+            });
+        }
+        if is_valid_systemd_user_drop_in_path(rel_path) {
+            return Some(HmEntryDisposition::File {
+                mode: FileOwnershipMode::Immutable,
+                permissions: FilePermissions::IMMUTABLE_DEFAULT,
+                reload_hook: None,
             });
         }
         let reason = if first_seg.ends_with(".wants") || first_seg.ends_with(".requires") {

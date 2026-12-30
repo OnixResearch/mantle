@@ -34,7 +34,7 @@ pub const MAX_PATH_BYTES: u32 = 1_024;
 pub const MAX_PATH_DEPTH: u32 = 32;
 pub const MAX_IDENTIFIER_BYTES: u32 = 128;
 pub const MAX_CONTENT_BYTES: u32 = 4 * 1024 * 1024;
-pub const MAX_SOURCE_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SOURCE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_UNIT_BYTES: u32 = 256 * 1024;
 
 pub const DEFAULT_IMMUTABLE_MODE: u32 = 0o444;
@@ -472,6 +472,51 @@ pub fn validate_unit_name(name: &str) -> Result<(), HomeError> {
         return Err(invalid_unit(name, "unit name contains disallowed characters"));
     }
     Ok(())
+}
+
+/// Returns `true` when `rel_path` is a valid systemd user drop-in directory
+/// (`.config/systemd/user/<valid-unit>.d`).
+pub fn is_systemd_drop_in_dir(rel_path: &str) -> bool {
+    let Some(rest) = rel_path.strip_prefix(SYSTEMD_USER_UNIT_DIR).and_then(|s| s.strip_prefix('/')) else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    let Some(unit_name) = rest.strip_suffix(".d") else {
+        return false;
+    };
+    validate_unit_name(unit_name).is_ok()
+}
+
+/// Returns `true` when `rel_path` is a valid systemd user unit drop-in file
+/// (`.config/systemd/user/<valid-unit>.d/<valid-name>.conf`, no `..`, no `/`, no nested subdirs).
+pub fn is_valid_systemd_user_drop_in_path(rel_path: &str) -> bool {
+    let Some(rest) = rel_path.strip_prefix(SYSTEMD_USER_UNIT_DIR).and_then(|s| s.strip_prefix('/')) else {
+        return false;
+    };
+    let Some((dir_seg, file_name)) = rest.split_once('/') else {
+        return false;
+    };
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return false;
+    }
+    let Some(unit_name) = dir_seg.strip_suffix(".d") else {
+        return false;
+    };
+    if validate_unit_name(unit_name).is_err() {
+        return false;
+    }
+    if check_byte_bound(file_name.len(), MAX_IDENTIFIER_BYTES, "systemd_drop_in").is_err() {
+        return false;
+    }
+    let Some(stem) = file_name.strip_suffix(".conf") else {
+        return false;
+    };
+    if stem.is_empty() || stem.starts_with('.') || stem.starts_with('-') || stem.ends_with('.') {
+        return false;
+    }
+    stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Validate a reload hook argv: non-empty, no empty/NUL/control args, no `sh -c`/`bash -c`.

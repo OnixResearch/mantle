@@ -31,6 +31,7 @@ use mantle_home_core::RollbackUnitAction;
 use mantle_home_core::ScheduledReloadHook;
 use mantle_home_core::check_expected_generation;
 use mantle_home_core::content_blake3;
+use mantle_home_core::is_valid_systemd_user_drop_in_path;
 use mantle_home_core::plan_home_apply;
 use mantle_home_core::plan_home_rollback;
 use serde::Serialize;
@@ -338,7 +339,11 @@ pub(super) fn execute_rollback(
     let units_changed = plan
         .user_units
         .iter()
-        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove))
+        || plan.files.iter().any(|f| {
+            matches!(f.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove)
+                && is_valid_systemd_user_drop_in_path(&f.path)
+        });
 
     let target_profile_path = target_profile_dir
         .as_deref()
@@ -473,7 +478,11 @@ fn commit_apply_transaction(
     let units_changed = plan
         .user_units
         .iter()
-        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove))
+        || plan.files.iter().any(|f| {
+            matches!(f.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove)
+                && is_valid_systemd_user_drop_in_path(&f.path)
+        });
     let prev_enabled = ledger.active().map(|g| g.enabled_user_units.clone());
     let prev_profile_dir = ledger.active().and_then(|g| g.profile_dir.clone());
 

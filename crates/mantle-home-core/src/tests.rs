@@ -2019,3 +2019,212 @@ fn secret_content_marker_bytes_allows_public_certs_and_catches_binary_embedded_s
         assert!(contains_plaintext_secret_marker_bytes(secret), "expected secret marker match for {:?}", secret);
     }
 }
+
+#[test]
+fn systemd_user_drop_in_files_classify_as_immutable_and_reject_invalid_drop_ins() {
+    use crate::is_systemd_drop_in_dir;
+    use crate::is_valid_systemd_user_drop_in_path;
+
+    let valid_drop_ins = [
+        ".config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf",
+        ".config/systemd/user/yubikey-agent.socket.d/10_override.v2.conf",
+    ];
+    for path in valid_drop_ins {
+        assert!(is_valid_systemd_user_drop_in_path(path), "expected valid drop-in: {path}");
+        assert_eq!(
+            classify_hm_entry(path),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Immutable,
+                permissions: FilePermissions::IMMUTABLE_DEFAULT,
+                reload_hook: None,
+            },
+            "valid drop-in must classify as Immutable file: {path}"
+        );
+    }
+
+    assert!(is_systemd_drop_in_dir(".config/systemd/user/graphical-session.target.d"));
+    assert!(is_systemd_drop_in_dir(".config/systemd/user/ssh-clipboard.service.d"));
+    assert!(!is_systemd_drop_in_dir(".config/systemd/user/custom.mount.d"));
+    assert!(!is_systemd_drop_in_dir(".config/systemd/user/-bad.service.d"));
+
+    let invalid_drop_ins = [
+        ".config/systemd/user/custom.mount.d/50-bad.conf",
+        ".config/systemd/user/-bad.service.d/50-bad.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/nested/50-bad.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/50-bad.txt",
+        ".config/systemd/user/ssh-clipboard.service.d/.hidden.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/-leading-dash.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/bad..name.conf",
+        ".config/systemd/user/ssh-clipboard.service.d/bad space.conf",
+    ];
+    for path in invalid_drop_ins {
+        assert!(!is_valid_systemd_user_drop_in_path(path), "expected invalid drop-in: {path}");
+        assert_eq!(
+            classify_hm_entry(path),
+            HmEntryDisposition::Skip(HmSkipReason::InvalidUserUnit),
+            "invalid drop-in must skip as InvalidUserUnit: {path}"
+        );
+    }
+
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf"),
+            content: Some(String::from("[Unit]\nWants=ssh-clipboard.service\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf"),
+            content: Some(String::from("[Service]\nEnvironment=WAYLAND_DISPLAY=wayland-1\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+    ];
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
+    assert_eq!(build.summary.immutable_count, 2);
+    assert_eq!(build.summary.skipped_count, 0);
+    assert!(
+        build
+            .manifest
+            .files
+            .contains_key(".config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf")
+    );
+    assert!(
+        build
+            .manifest
+            .files
+            .contains_key(".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf")
+    );
+}
+
+#[test]
+fn completion_and_man_paths_exempt_from_filename_secret_heuristic_but_still_content_scanned() {
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".local/share/fish/home-manager/generated_completions/secret-tool.fish"),
+            content: Some(String::from("complete -c secret-tool -d 'Store and retrieve passwords'\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/fish/completions/secret-tool.fish"),
+            content: Some(String::from("complete -c secret-tool -l label\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".local/share/man/man1/secret-tool.1"),
+            content: Some(String::from(".TH SECRET-TOOL 1\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        // Real secret embedded inside an exempted completion path MUST STILL be rejected!
+        HmImportedFile {
+            rel_path: String::from(".local/share/fish/home-manager/generated_completions/secret-leaked.fish"),
+            content: Some(String::from("# -----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        // Secret extensions or .ssh/.gnupg paths MUST STILL be rejected even under completions/man!
+        HmImportedFile {
+            rel_path: String::from(".local/share/man/man1/leaked.pem"),
+            content: Some(String::from("not-a-secret\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".ssh/completions/id_ed25519"),
+            content: Some(String::from("not-a-secret\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
+    assert_eq!(build.summary.immutable_count, 3);
+    assert_eq!(build.summary.skipped_count, 3);
+    assert_eq!(build.summary.skipped_secrets_count, 3);
+    assert!(
+        build
+            .manifest
+            .files
+            .contains_key(".local/share/fish/home-manager/generated_completions/secret-tool.fish")
+    );
+    assert!(build.manifest.files.contains_key(".config/fish/completions/secret-tool.fish"));
+    assert!(build.manifest.files.contains_key(".local/share/man/man1/secret-tool.1"));
+    assert!(
+        !build
+            .manifest
+            .files
+            .contains_key(".local/share/fish/home-manager/generated_completions/secret-leaked.fish")
+    );
+}
+
+#[test]
+fn large_immutable_store_asset_cap_is_512_mib_while_regular_file_stays_4_mib() {
+    use crate::HM_IMPORT_MAX_STORE_ASSET_BYTES;
+    use crate::MAX_CONTENT_BYTES;
+    use crate::MAX_SOURCE_ASSET_BYTES;
+
+    assert_eq!(MAX_SOURCE_ASSET_BYTES, 512 * 1024 * 1024);
+    assert_eq!(HM_IMPORT_MAX_STORE_ASSET_BYTES, 512 * 1024 * 1024);
+    assert_eq!(MAX_CONTENT_BYTES, 4 * 1024 * 1024);
+
+    let asset_path = String::from("/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-wallpapers/swampcat.mp4");
+    let digest = content_blake3(b"fake-video-header");
+
+    // 100 MiB immutable symlink (permissions: None) plans cleanly!
+    let mut files = BTreeMap::new();
+    files.insert(String::from("Pictures/Wallpapers/swampcat.mp4"), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: Some(asset_path.clone()),
+        content: None,
+        permissions: None,
+        reload_hook: None,
+        blake3: Some(digest.clone()),
+    });
+    let manifest = HomeManifest {
+        schema: String::from(HOME_MANIFEST_SCHEMA),
+        version: HOME_MANIFEST_VERSION,
+        user: String::from("brittonr"),
+        home_dir: None,
+        packages: Vec::new(),
+        files,
+        user_units: BTreeMap::new(),
+        enabled_user_units: BTreeMap::new(),
+        credentials: BTreeMap::new(),
+        preflight_workflow: None,
+        reload_hooks: BTreeMap::new(),
+    };
+    let mut snap = FsSnapshot::empty();
+    snap.source_digests.insert(asset_path.clone(), SourceFileInfo {
+        blake3: digest.clone(),
+        size_bytes: 100 * 1024 * 1024,
+    });
+    let plan = plan_home_apply(&manifest, None, &snap, ConflictPolicy::FailClosed).expect("100 MiB symlink plans");
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.files[0].materialization, MaterializationKind::Symlink);
+
+    // 5 MiB RegularFile (Immutable with explicit permissions OR Reactive) MUST fail closed at plan
+    // time!
+    let mut reg_manifest = manifest.clone();
+    reg_manifest.files.get_mut("Pictures/Wallpapers/swampcat.mp4").expect("entry").permissions =
+        Some(FilePermissions::IMMUTABLE_DEFAULT);
+    let mut small_over_snap = FsSnapshot::empty();
+    small_over_snap.source_digests.insert(asset_path, SourceFileInfo {
+        blake3: digest,
+        size_bytes: 5 * 1024 * 1024,
+    });
+    let err = plan_home_apply(&reg_manifest, None, &small_over_snap, ConflictPolicy::FailClosed)
+        .expect_err("RegularFile > 4 MiB must fail closed in planner");
+    assert!(matches!(err, HomeError::BoundExceeded { limit, .. } if limit == MAX_CONTENT_BYTES));
+}

@@ -60,6 +60,7 @@ use crate::elf_provenance::TRAILER_SIZE_BYTES;
 use crate::elf_provenance::decode_elf_note_section;
 use crate::elf_provenance::verify_elf_provenance;
 use crate::elf_relocate::RelocateMode;
+use crate::elf_relocate::is_nixpkgs_ca_placeholder_entry;
 use crate::elf_relocate::relocate_elf64_bytes;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
@@ -583,7 +584,7 @@ pub fn discover_transitive_closure(
                 });
                 queue.push_back(dep_name.clone());
                 in_closure_deps.insert(dep_name);
-            } else {
+            } else if !is_nixpkgs_ca_placeholder_entry(&dep_name) {
                 missing_deps.insert(dep_name);
             }
         }
@@ -2406,5 +2407,140 @@ mod tests {
         assert!(allowlist.is_file());
 
         unlock_writable_recursive(&dest_store);
+    }
+
+    #[test]
+    fn graduate_closure_rewrites_self_32e_ca_placeholder_and_drops_foreign_placeholder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+        let libidn2 = "bbbb2222bbbb2222bbbb2222bbbb2222-libidn2-2.3.8";
+        let curl = "cccc3333cccc3333cccc3333cccc3333-curl-8.12.0";
+        let e32 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        fs::create_dir_all(fake_nix.join(glibc).join("lib")).expect("mkdir glibc");
+        let ld_elf = build_synthetic_elf64(EM_X86_64, None, None, &[]);
+        fs::write(fake_nix.join(glibc).join("lib/ld-linux-x86-64.so.2"), &ld_elf).expect("write ld");
+
+        // Synthetic libidn2-2.3.8/lib/libidn2.so.0.4.0 embedding:
+        // 1) self-matching 32-e CA placeholder pointing to existing `lib/` -> rewritten to real graduated
+        //    dir
+        // 2) self-matching 32-e CA placeholder pointing to non-existent `missing-sub/` -> dropped
+        // 3) foreign non-existent 32-e CA placeholder -> dropped
+        // 4) real glibc dependency -> rewritten to dest_store/glibc/lib and verified
+        fs::create_dir_all(fake_nix.join(libidn2).join("lib")).expect("mkdir libidn2");
+        let libidn2_runpath = format!(
+            "/nix/store/{e32}-libidn2-2.3.8/lib:/nix/store/{e32}-libidn2-2.3.8/missing-sub:/nix/store/{e32}-foreign-pkg-1.0/lib:/nix/store/{glibc}/lib"
+        );
+        let libidn2_so = build_synthetic_elf64(EM_X86_64, None, Some(&libidn2_runpath), &["libc.so.6"]);
+        fs::write(fake_nix.join(libidn2).join("lib/libidn2.so.0.4.0"), &libidn2_so).expect("write libidn2");
+
+        // Synthetic curl-8.12.0/bin/curl depending on libidn2 + glibc, plus a foreign 32-e placeholder.
+        fs::create_dir_all(fake_nix.join(curl).join("bin")).expect("mkdir curl");
+        let curl_runpath =
+            format!("/nix/store/{libidn2}/lib:/nix/store/{glibc}/lib:/nix/store/{e32}-build-only-0.1/lib");
+        let curl_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&curl_runpath),
+            &["libidn2.so.0", "libc.so.6"],
+        );
+        fs::write(fake_nix.join(curl).join("bin/curl"), &curl_elf).expect("write curl");
+        let _ = set_path_mode(&fake_nix.join(curl).join("bin/curl"), 0o755);
+
+        let roots = vec![fake_nix.join(curl)];
+        let witness = graduate_closure(&GraduateClosureRequest {
+            root_paths: &roots,
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 2,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect("libidn2 + curl closure with 32-e CA placeholders must graduate cleanly");
+
+        assert_eq!(witness.total_entries(), 3);
+        assert_eq!(witness.graduated_count(), 3);
+        assert_eq!(witness.elf_files_verified(), 3);
+        // libidn2 has 2 verified dirs (self lib + glibc lib); curl has 2 verified dirs (libidn2 lib + glibc
+        // lib).
+        assert_eq!(witness.runpath_dirs_verified(), 4);
+
+        let dest_str = dest_store.display().to_string();
+        let libidn2_witness = verify_relocatable_elf64_file(&dest_store.join(libidn2).join("lib/libidn2.so.0.4.0"))
+            .expect("graduated libidn2 must verify with 0 /nix/store refs");
+        assert_eq!(
+            libidn2_witness.runpath(),
+            Some(format!("{dest_str}/{libidn2}/lib:{dest_str}/{glibc}/lib").as_str())
+        );
+
+        let curl_witness = verify_relocatable_elf64_file(&dest_store.join(curl).join("bin/curl"))
+            .expect("graduated curl must verify with 0 /nix/store refs");
+        assert_eq!(curl_witness.runpath(), Some(format!("{dest_str}/{libidn2}/lib:{dest_str}/{glibc}/lib").as_str()));
+
+        unlock_writable_recursive(&dest_store);
+    }
+
+    #[test]
+    fn graduate_closure_still_fails_closed_on_real_and_near_miss_missing_runpath() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let libidn2 = "bbbb2222bbbb2222bbbb2222bbbb2222-libidn2-2.3.8";
+        // 31 'e's + '0' is NOT a 32-e CA placeholder and MUST still fail closed!
+        let near_miss = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0-libidn2-2.3.8";
+        let real_missing = "dddd4444dddd4444dddd4444dddd4444-missing-real-dep-1.0";
+
+        fs::create_dir_all(fake_nix.join(libidn2).join("lib")).expect("mkdir libidn2");
+        let bad_near_miss =
+            build_synthetic_elf64(EM_X86_64, None, Some(&format!("/nix/store/{near_miss}/lib")), &["libc.so.6"]);
+        fs::write(fake_nix.join(libidn2).join("lib/libidn2.so.0.4.0"), &bad_near_miss).expect("write near-miss elf");
+
+        let err_near = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[fake_nix.join(libidn2)],
+            dest_store: &dest_store,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 1,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("31-e near-miss missing RUNPATH must fail closed");
+        assert!(matches!(err_near, ClosureGraduateError::MissingRunpathDependency { .. }));
+
+        // Also verify a regular non-32-e missing directory fails closed even alongside a valid 32-e
+        // placeholder.
+        let dest_store_2 = temp.path().join("mantle-store-2");
+        let bad_real = build_synthetic_elf64(
+            EM_X86_64,
+            None,
+            Some(&format!(
+                "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-libidn2-2.3.8/lib:/nix/store/{real_missing}/lib"
+            )),
+            &["libc.so.6"],
+        );
+        fs::write(fake_nix.join(libidn2).join("lib/libidn2.so.0.4.0"), &bad_real).expect("write real-missing elf");
+
+        let err_real = graduate_closure(&GraduateClosureRequest {
+            root_paths: &[fake_nix.join(libidn2)],
+            dest_store: &dest_store_2,
+            extra_source_stores: &[],
+            provenance: None,
+            allowlist_out: None,
+            max_entries: 128,
+            max_jobs: 1,
+            max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+        })
+        .expect_err("real missing RUNPATH dependency must fail closed");
+        assert!(matches!(err_real, ClosureGraduateError::MissingRunpathDependency { .. }));
+
+        unlock_writable_recursive(&dest_store);
+        unlock_writable_recursive(&dest_store_2);
     }
 }

@@ -130,6 +130,8 @@ pub use schema::NamedPackage;
 pub use schema::PackageSpec;
 pub use schema::SYSTEMD_USER_UNIT_DIR;
 pub use schema::content_blake3;
+pub use schema::is_systemd_drop_in_dir;
+pub use schema::is_valid_systemd_user_drop_in_path;
 pub use schema::unit_relative_path;
 pub use schema::unit_wants_relative_path;
 pub use schema::validate_blake3_hex;

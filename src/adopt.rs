@@ -46,7 +46,8 @@ use crate::elf_provenance::stamp_elf_provenance;
 use crate::elf_provenance::verify_elf_provenance;
 pub use crate::elf_relocate::Elf64TargetArch;
 use crate::elf_relocate::RelocateMode;
-use crate::elf_relocate::relocate_elf64_file;
+use crate::elf_relocate::RunpathPlaceholderContext;
+use crate::elf_relocate::relocate_elf64_file_with_context;
 use crate::elf_relocate::verify_relocatable_elf64;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
@@ -402,7 +403,20 @@ pub fn adopt_artifact(request: &AdoptRequest<'_>) -> Result<VerifiedAdoptionRece
         ));
     }
 
-    let relocated_flags = relocate_staged_elfs(stage.path(), &staged_files, request.source_kind)?;
+    let source_pkg_suffix = request
+        .source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(strip_store_hash_prefix)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&package_name);
+    let relocated_flags = relocate_staged_elfs(
+        stage.path(),
+        &staged_files,
+        request.source_kind,
+        request.source_path.parent(),
+        source_pkg_suffix,
+    )?;
     let content_blake3_hex = compute_tree_blake3(stage.path(), &staged_files)?;
     let hash_prefix = content_blake3_hex
         .get(..STORE_HASH_PREFIX_CHARS)
@@ -967,7 +981,15 @@ fn relocate_staged_elfs(
     stage_dir: &Path,
     staged_files: &[PathBuf],
     source_kind: AdoptSourceKind,
+    source_store: Option<&Path>,
+    self_package_suffix: &str,
 ) -> Result<Vec<bool>, AdoptionError> {
+    let placeholder_ctx = RunpathPlaceholderContext {
+        source_store,
+        self_entry_basename: None,
+        self_package_suffix: Some(self_package_suffix),
+        self_entry_dir: Some(stage_dir),
+    };
     let mut relocated_flags = Vec::with_capacity(staged_files.len());
     for rel_path in staged_files {
         let abs_path = stage_dir.join(rel_path);
@@ -993,8 +1015,8 @@ fn relocate_staged_elfs(
         let mode = RelocateMode::Origin {
             origin_up_depth: Some(depth),
         };
-        let (report, _witness) =
-            relocate_elf64_file(&abs_path, None, &mode).map_err(|err| AdoptionError::RelocationFailed {
+        let (report, _witness) = relocate_elf64_file_with_context(&abs_path, None, &mode, Some(&placeholder_ctx))
+            .map_err(|err| AdoptionError::RelocationFailed {
                 path: abs_path.display().to_string(),
                 detail: err.to_string(),
             })?;
@@ -1870,5 +1892,40 @@ mod tests {
         fs::write(&bin_path, &mut mutated).expect("write mutated");
         let tampered = verify_adopted_store_entry(receipt.store_entry_path(), &[key.verifying_key()]);
         assert!(matches!(tampered, Err(AdoptionError::ProvenanceFailed { .. })));
+    }
+
+    #[test]
+    fn adopt_origin_rewrites_self_32e_ca_placeholder_and_drops_foreign_placeholder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let src_entry = fake_nix.join("bbbb2222bbbb2222bbbb2222bbbb2222-libidn2-2.3.8");
+        fs::create_dir_all(src_entry.join("lib")).expect("mkdir lib");
+
+        let e32 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+        let runpath =
+            format!("/nix/store/{e32}-libidn2-2.3.8/lib:/nix/store/{e32}-foreign-1.0/lib:/nix/store/{glibc}/lib");
+        let elf = build_synthetic_elf64(EM_X86_64, None, Some(&runpath), &["libc.so.6"]);
+        fs::write(src_entry.join("lib/libidn2.so.0.4.0"), &elf).expect("write libidn2");
+
+        let dest_store = temp.path().join("mantle-store");
+        let key = test_signing_key(0xd4);
+        let hw_digest = test_hw_digest(b"leap7-ca-placeholder");
+
+        let receipt = adopt_artifact(&AdoptRequest {
+            source_kind: AdoptSourceKind::NixStoreDir,
+            source_path: &src_entry,
+            package_name: None,
+            dest_store: &dest_store,
+            signing_key: &key,
+            hw_attestation_kind: HwAttestationKind::Tpm2,
+            hw_attestation_digest: &hw_digest,
+        })
+        .expect("adopt libidn2 with 32-e CA placeholders must succeed");
+
+        assert_eq!(receipt.nix_store_elf_refs_remaining(), 0);
+        let lib_w = verify_relocatable_elf64_file(&receipt.store_entry_path().join("lib/libidn2.so.0.4.0"))
+            .expect("adopted libidn2 must verify");
+        assert_eq!(lib_w.runpath(), Some(format!("$ORIGIN/../lib:$ORIGIN/../../{glibc}/lib").as_str()));
     }
 }

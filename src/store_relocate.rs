@@ -63,7 +63,8 @@ use crate::elf_provenance::parse_elf64_arch;
 use crate::elf_provenance::stamp_elf_provenance;
 use crate::elf_provenance::verify_elf_provenance;
 use crate::elf_relocate::RelocateMode;
-use crate::elf_relocate::relocate_elf64_bytes;
+use crate::elf_relocate::RunpathPlaceholderContext;
+use crate::elf_relocate::relocate_elf64_bytes_with_context;
 use crate::elf_relocate::verify_relocatable_elf64;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
@@ -329,9 +330,16 @@ fn relocate_directory_entry(
         dest_store: normalized_dest.to_string(),
     };
     let replacement_prefix = format!("{normalized_dest}/");
+    let placeholder_ctx = RunpathPlaceholderContext {
+        source_store: cleaned_source.parent(),
+        self_entry_basename: request.preserve_basename.then_some(source_basename),
+        self_package_suffix: Some(package_name),
+        self_entry_dir: Some(cleaned_source),
+    };
     let stage_ctx = StageFileContext {
         normalized_dest,
         prefix_mode: &prefix_mode,
+        placeholder_ctx,
         replacement_prefix: &replacement_prefix,
         stamping_enabled: request.provenance.is_some(),
     };
@@ -414,9 +422,16 @@ fn relocate_single_file_entry(
         dest_store: normalized_dest.to_string(),
     };
     let replacement_prefix = format!("{normalized_dest}/");
+    let placeholder_ctx = RunpathPlaceholderContext {
+        source_store: cleaned_source.parent(),
+        self_entry_basename: request.preserve_basename.then_some(source_basename),
+        self_package_suffix: Some(package_name),
+        self_entry_dir: Some(cleaned_source),
+    };
     let stage_ctx = StageFileContext {
         normalized_dest,
         prefix_mode: &prefix_mode,
+        placeholder_ctx,
         replacement_prefix: &replacement_prefix,
         stamping_enabled: request.provenance.is_some(),
     };
@@ -532,6 +547,7 @@ impl Drop for StageDirGuard {
 struct StageFileContext<'a> {
     normalized_dest: &'a str,
     prefix_mode: &'a RelocateMode,
+    placeholder_ctx: RunpathPlaceholderContext<'a>,
     replacement_prefix: &'a str,
     stamping_enabled: bool,
 }
@@ -830,12 +846,11 @@ fn stage_regular_file_with_cow(
                 detail: err.to_string(),
             })?;
             let (relocated_bytes, report, _witness) =
-                relocate_elf64_bytes(&src_bytes, src, ctx.prefix_mode).map_err(|err| {
-                    StoreRelocateError::ElfRelocationFailed {
+                relocate_elf64_bytes_with_context(&src_bytes, src, ctx.prefix_mode, Some(&ctx.placeholder_ctx))
+                    .map_err(|err| StoreRelocateError::ElfRelocationFailed {
                         path: src.display().to_string(),
                         detail: err.to_string(),
-                    }
-                })?;
+                    })?;
 
             let will_be_stamped = if !ctx.stamping_enabled {
                 false

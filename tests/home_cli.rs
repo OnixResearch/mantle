@@ -4805,3 +4805,296 @@ def --wrapped main [...args] {{
         assert_eq!(next["active_generation"], 1, "run {run_idx} must not churn generations");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn import_hm_and_full_lifecycle_handles_systemd_drop_ins_secret_tool_completions_and_large_store_assets() {
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gen_dir = tmp.path().join("hm-gen");
+    let home_files = gen_dir.join("home-files");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir_all(&runtime).expect("mkdir runtime");
+    fs::write(runtime.join("bus"), "").expect("create fake bus");
+
+    let systemctl_log = tmp.path().join("systemctl.log");
+    let mock_systemctl = tmp.path().join("mock-systemctl");
+    write_file(
+        &mock_systemctl,
+        &format!(
+            r#"#!/usr/bin/env nu
+def --wrapped main [...args] {{
+  let line = ($args | str join ' ')
+  ($line + (char newline)) | save --append '{}'
+}}
+"#,
+            systemctl_log.display()
+        ),
+    );
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).expect("chmod mock systemctl");
+
+    // 1. Create Home Manager generation with:
+    //    - regular drop-in: .config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf
+    //    - symlinked drop-in dir: .config/systemd/user/ssh-clipboard.service.d -> store dir containing
+    //      50-onix-session.conf
+    //    - clean fish completion: .local/share/fish/home-manager/generated_completions/secret-tool.fish
+    //    - poisoned fish completion with real secret marker -> MUST STILL skip as plaintext-secret
+    write_file(
+        &home_files.join(".config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf"),
+        "[Unit]\nWants=ssh-clipboard.service\n",
+    );
+    let drop_in_store_dir = gen_dir.join("store-dropin");
+    write_file(
+        &drop_in_store_dir.join("50-onix-session.conf"),
+        "[Service]\nEnvironment=WAYLAND_DISPLAY=wayland-1\n",
+    );
+    std::os::unix::fs::symlink(&drop_in_store_dir, home_files.join(".config/systemd/user/ssh-clipboard.service.d"))
+        .expect("symlink drop-in dir");
+
+    write_file(
+        &home_files.join(".local/share/fish/home-manager/generated_completions/secret-tool.fish"),
+        "complete -c secret-tool -d 'Store and retrieve passwords'\n",
+    );
+    write_file(
+        &home_files.join(".local/share/fish/home-manager/generated_completions/secret-leaked.fish"),
+        "# -----BEGIN OPENSSH PRIVATE KEY-----\nleaked\n",
+    );
+
+    let imported_manifest = tmp.path().join("imported.json");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&gen_dir)
+            .args(["--user", "brittonr", "--format", "json", "--out"])
+            .arg(&imported_manifest)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["summary"]["immutable_count"], 3, "import={import_json}");
+    assert_eq!(import_json["summary"]["skipped_count"], 1, "import={import_json}");
+    assert_eq!(import_json["summary"]["skipped_secrets_count"], 1, "import={import_json}");
+    assert_eq!(
+        import_json["skipped"][0]["rel_path"],
+        ".local/share/fish/home-manager/generated_completions/secret-leaked.fish"
+    );
+    assert_eq!(import_json["skipped"][0]["reason"], "plaintext-secret");
+
+    // 2. Add a 70 MiB sparse immutable symlink asset (>64 MiB, <512 MiB) to the imported manifest and
+    //    verify plan -> apply -> status -> diff -> doctor -> update -> rollback end-to-end!
+    let large_asset = tmp.path().join("swampcat.mp4");
+    {
+        let mut f = fs::File::create(&large_asset).expect("create large asset");
+        f.write_all(b"MP4-HEADER").expect("write header");
+        f.seek(SeekFrom::Start(70 * 1024 * 1024 - 10)).expect("seek 70 MiB");
+        f.write_all(b"MP4-FOOTER").expect("write footer");
+    }
+
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&imported_manifest).expect("read imported")).expect("parse json");
+    manifest_val["files"]["Pictures/Wallpapers/swampcat.mp4"] = serde_json::json!({
+        "mode": "immutable",
+        "source_path": large_asset.display().to_string(),
+    });
+    let v1_manifest = tmp.path().join("home-v1.json");
+    write_file(&v1_manifest, &serde_json::to_string_pretty(&manifest_val).expect("serialize v1"));
+
+    // Plan succeeds with 70 MiB immutable symlink + drop-ins + secret-tool.fish!
+    let plan1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "plan"])
+            .arg(&v1_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(plan1["plan"]["conflicts"].as_array().expect("conflicts").len(), 0);
+
+    // Apply v1 -> materializes drop-ins, completion, 70 MiB symlink AND fires `systemctl --user
+    // daemon-reload`!
+    let apply1 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&v1_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply1["ok"], true);
+    assert_eq!(apply1["applied"], true);
+    assert_eq!(apply1["active_generation"], 1);
+    assert!(home.join(".config/systemd/user/graphical-session.target.d/50-ssh-clipboard.conf").is_file());
+    assert!(home.join(".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf").is_file());
+    assert!(home.join(".local/share/fish/home-manager/generated_completions/secret-tool.fish").is_file());
+    assert_eq!(fs::read_link(home.join("Pictures/Wallpapers/swampcat.mp4")).expect("read symlink"), large_asset);
+    let log_after_apply1 = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert_eq!(
+        log_after_apply1.matches("--user daemon-reload").count(),
+        1,
+        "creating systemd user drop-in must trigger daemon-reload: {log_after_apply1}"
+    );
+
+    // Status, diff, and doctor must all be 100% clean!
+    let status1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "status", "--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(status1["status"]["drifted"].as_array().expect("drifted").len(), 0);
+
+    let diff1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "diff"])
+            .arg(&v1_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(diff1["diff"]["in_sync"], true);
+    assert_eq!(diff1["diff"]["drifted_count"], 0);
+
+    let doctor1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "doctor", "--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_ne!(doctor1["status"], "unhealthy", "doctor={doctor1}");
+
+    // Update a drop-in in v2 -> must trigger a 2nd `daemon-reload`, then rollback -> 3rd
+    // `daemon-reload`!
+    let mut v2_val = manifest_val.clone();
+    v2_val["files"][".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf"]["content"] =
+        serde_json::json!("[Service]\nEnvironment=WAYLAND_DISPLAY=wayland-2\n");
+    v2_val["files"][".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf"]
+        .as_object_mut()
+        .expect("obj")
+        .remove("blake3");
+    let v2_manifest = tmp.path().join("home-v2.json");
+    write_file(&v2_manifest, &serde_json::to_string_pretty(&v2_val).expect("serialize v2"));
+
+    let apply2 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&v2_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply2["active_generation"], 2);
+    let log_after_apply2 = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert_eq!(
+        log_after_apply2.matches("--user daemon-reload").count(),
+        2,
+        "updating systemd user drop-in must trigger daemon-reload: {log_after_apply2}"
+    );
+
+    let rb = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "rollback", "--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rb["ok"], true);
+    assert_eq!(rb["active_generation"], 1);
+    assert!(
+        fs::read_to_string(home.join(".config/systemd/user/ssh-clipboard.service.d/50-onix-session.conf"))
+            .expect("read rolled back drop-in")
+            .contains("wayland-1")
+    );
+    let log_after_rb = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert_eq!(
+        log_after_rb.matches("--user daemon-reload").count(),
+        3,
+        "rolling back systemd user drop-in must trigger daemon-reload: {log_after_rb}"
+    );
+
+    // Negative: RegularFile (`mode != Immutable || permissions.is_some()`) > 4 MiB MUST STILL fail
+    // closed in BOTH `plan` and `apply` (zero split-brain!).
+    let mut bad_reg_val = manifest_val;
+    bad_reg_val["files"]["Pictures/Wallpapers/swampcat.mp4"] = serde_json::json!({
+        "mode": "immutable",
+        "source_path": large_asset.display().to_string(),
+        "permissions": "0444",
+    });
+    let bad_reg_manifest = tmp.path().join("home-bad-regular.json");
+    write_file(&bad_reg_manifest, &serde_json::to_string_pretty(&bad_reg_val).expect("serialize bad"));
+
+    mantle_cmd()
+        .args(["home", "plan"])
+        .arg(&bad_reg_manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .failure();
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&bad_reg_manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--skip-preflight", "--json"])
+        .assert()
+        .failure();
+}

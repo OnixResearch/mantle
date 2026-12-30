@@ -24,6 +24,7 @@ use mantle_home_core::classify_hm_entry;
 use mantle_home_core::contains_plaintext_secret_marker_bytes;
 use mantle_home_core::content_blake3;
 use mantle_home_core::is_store_backed_path;
+use mantle_home_core::is_systemd_drop_in_dir;
 use mantle_home_core::is_systemd_wants_dir;
 use mantle_home_core::render_manifest_nickel;
 use serde::Serialize;
@@ -358,8 +359,10 @@ fn visit_symlink_entry(
     child_dirs: &mut Vec<WalkFrame>,
 ) -> Result<(), RunError> {
     let is_wants_dir = is_systemd_wants_dir(&rel_path);
+    let is_drop_in_dir = is_systemd_drop_in_dir(&rel_path);
+    let is_systemd_dir = is_wants_dir || is_drop_in_dir;
     match classify_hm_entry(&rel_path) {
-        HmEntryDisposition::Skip(reason) if !is_wants_dir => {
+        HmEntryDisposition::Skip(reason) if !is_systemd_dir => {
             accum.skipped.push(HmSkippedEntry { rel_path, reason });
             return Ok(());
         }
@@ -381,6 +384,13 @@ fn visit_symlink_entry(
         accum.skipped.push(HmSkippedEntry {
             rel_path,
             reason: HmSkipReason::SystemdSymlinkDir,
+        });
+        return Ok(());
+    }
+    if is_drop_in_dir {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::InvalidUserUnit,
         });
         return Ok(());
     }

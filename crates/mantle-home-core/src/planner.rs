@@ -592,6 +592,12 @@ fn resolve_desired_file(path: &str, spec: &HomeFileSpec, fs_snapshot: &FsSnapsho
             symlink_target: Some(src.clone()),
         });
     }
+    if info.size_bytes > u64::from(crate::schema::MAX_CONTENT_BYTES) {
+        return Err(HomeError::BoundExceeded {
+            field: String::from("files.source_path"),
+            limit: crate::schema::MAX_CONTENT_BYTES,
+        });
+    }
     Ok(DesiredFile {
         materialization: MaterializationKind::RegularFile,
         blake3: info.blake3.clone(),
