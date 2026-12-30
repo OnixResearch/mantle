@@ -358,7 +358,7 @@ fn read_opened_file_bounded(mut file: &File, path: &Path, max_bytes: u64) -> Res
     Ok(bytes)
 }
 
-fn fsync_parent_dir(parent: &Path) -> Result<(), RunError> {
+pub(super) fn fsync_parent_dir(parent: &Path) -> Result<(), RunError> {
     #[cfg(unix)]
     {
         let dir = File::open(parent).map_err(|err| {
@@ -383,7 +383,7 @@ fn write_sync_chmod(file: &mut File, tmp_path: &Path, bytes: &[u8], mode: u32) -
     Ok(())
 }
 
-fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {
+pub(super) fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -399,7 +399,7 @@ fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), RunError> {
     Ok(())
 }
 
-fn set_path_mode(path: &Path, mode: u32) -> Result<(), RunError> {
+pub(super) fn set_path_mode(path: &Path, mode: u32) -> Result<(), RunError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

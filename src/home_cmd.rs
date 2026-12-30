@@ -11,7 +11,10 @@ mod apply;
 mod doctor;
 mod import_hm;
 mod manifest_io;
+mod profile;
 mod storage;
+mod systemd;
+mod watch;
 
 use std::path::Path;
 
@@ -51,6 +54,8 @@ use crate::home_cmd::manifest_io::load_and_validate_manifest;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
 use crate::home_cmd::storage::read_optional_ledger;
+use crate::home_cmd::watch::WatchCliOpts;
+use crate::home_cmd::watch::run_watch;
 
 pub const HOME_PLAN_SCHEMA: &str = "mantle.home-plan.v1";
 pub const HOME_DIFF_SCHEMA: &str = "mantle.home-diff.v1";
@@ -64,6 +69,7 @@ struct ApplyCliOpts<'a> {
     cli_home: Option<&'a Path>,
     explicit_state_dir: Option<&'a Path>,
     runtime_dir: Option<&'a Path>,
+    store_prefix: Option<&'a Path>,
     expectation: GenerationExpectation,
     conflict_policy: ConflictPolicy,
     preflight_policy: PreflightPolicy,
@@ -76,6 +82,7 @@ struct ApplyCliOpts<'a> {
 pub(crate) fn run(
     args: &HomeArgs,
     explicit_state_dir: Option<&Path>,
+    store_prefix: Option<&Path>,
     output_format: OutputFormat,
 ) -> Result<(), RunError> {
     match &args.action {
@@ -127,6 +134,7 @@ pub(crate) fn run(
                 cli_home: home.as_deref(),
                 explicit_state_dir,
                 runtime_dir: runtime_dir.as_deref(),
+                store_prefix,
                 expectation,
                 conflict_policy: policy,
                 preflight_policy: preflight,
@@ -157,7 +165,53 @@ pub(crate) fn run(
             format: *format,
             output_format,
         }),
-        HomeAction::Doctor { home } => run_doctor(home.as_deref(), explicit_state_dir, output_format),
+        HomeAction::Doctor { home, fix } => run_doctor(home.as_deref(), explicit_state_dir, *fix, output_format),
+        HomeAction::Watch {
+            manifest,
+            home,
+            watch_dir,
+            debounce_ms,
+            poll_ms,
+            max_events,
+            once,
+            adopt,
+            skip_preflight,
+            skip_hooks,
+            skip_credentials,
+            runtime_dir,
+        } => run_watch(&WatchCliOpts {
+            manifest_path: manifest,
+            watch_dir: watch_dir.as_deref(),
+            cli_home: home.as_deref(),
+            explicit_state_dir,
+            runtime_dir: runtime_dir.as_deref(),
+            store_prefix,
+            debounce_ms: *debounce_ms,
+            poll_ms: *poll_ms,
+            max_events: *max_events,
+            once: *once,
+            conflict_policy: if *adopt {
+                ConflictPolicy::Adopt
+            } else {
+                ConflictPolicy::FailClosed
+            },
+            preflight_policy: if *skip_preflight {
+                PreflightPolicy::Skip
+            } else {
+                PreflightPolicy::Run
+            },
+            hooks_policy: if *skip_hooks {
+                HooksPolicy::Skip
+            } else {
+                HooksPolicy::Run
+            },
+            credentials_policy: if *skip_credentials {
+                CredentialsPolicy::Skip
+            } else {
+                CredentialsPolicy::Materialize
+            },
+            output_format,
+        }),
     }
 }
 
@@ -226,6 +280,7 @@ fn run_apply(opts: &ApplyCliOpts<'_>) -> Result<(), RunError> {
         home_dir: &home_dir,
         state_dir: &state_dir,
         runtime_dir: opts.runtime_dir,
+        store_prefix: opts.store_prefix,
         expectation: opts.expectation,
         conflict_policy: opts.conflict_policy,
         preflight_policy: opts.preflight_policy,
@@ -323,6 +378,10 @@ fn emit_apply_outcome(
             "plan": outcome.plan,
             "hooks_executed": outcome.hooks_executed,
             "hooks_skipped": outcome.hooks_skipped,
+            "units_reloaded": outcome.units_reloaded,
+            "units_skipped": outcome.units_skipped,
+            "profile_dir": outcome.profile_dir,
+            "profile_bins_count": outcome.profile_bins_count,
             "credentials_materialized": outcome.credentials_materialized,
             "credentials_skipped": outcome.credentials_skipped,
             "error": outcome.error,
@@ -376,6 +435,9 @@ fn emit_rollback_outcome(
             "is_noop": outcome.is_noop,
             "plan": outcome.plan,
             "hooks_executed": outcome.hooks_executed,
+            "units_reloaded": outcome.units_reloaded,
+            "units_skipped": outcome.units_skipped,
+            "profile_dir": outcome.profile_dir,
             "error": outcome.error,
         });
         emit_json(&payload, "mantle home rollback")?;

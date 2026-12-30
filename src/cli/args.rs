@@ -1916,6 +1916,64 @@ pub(crate) enum HomeAction {
         /// Override the target home directory (defaults to `$HOME`)
         #[arg(long)]
         home: Option<PathBuf>,
+
+        /// Perform safe, deterministic, audited repairs (state/blob permissions, `.hm-bak` clutter,
+        /// and drifted/missing immutable files from BLAKE3-verified blobs) before re-auditing
+        #[arg(long)]
+        fix: bool,
+    },
+
+    /// Watch a home manifest (and optional directory) by BLAKE3 digest and live-apply on change
+    Watch {
+        /// Path to a `.ncl` or `.json` `mantle.home-manifest.v1` manifest
+        manifest: PathBuf,
+
+        /// Override the target home directory (defaults to manifest `home_dir` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+
+        /// Optional directory whose `.ncl` and `.json` files are included in the watched BLAKE3
+        /// digest
+        #[arg(long, value_name = "DIR")]
+        watch_dir: Option<PathBuf>,
+
+        /// Debounce window in milliseconds after a digest change before applying
+        #[arg(long, default_value_t = 150, value_name = "MS")]
+        debounce_ms: u64,
+
+        /// Poll interval in milliseconds between BLAKE3 digest checks
+        #[arg(long, default_value_t = 100, value_name = "MS")]
+        poll_ms: u64,
+
+        /// Exit cleanly after processing this many watch apply events
+        #[arg(long, value_name = "N")]
+        max_events: Option<usize>,
+
+        /// Exit cleanly after processing the first manifest change event (equivalent to
+        /// `--max-events 1`)
+        #[arg(long)]
+        once: bool,
+
+        /// Adopt unmanaged existing files or symlinks (backing them up for rollback)
+        #[arg(long)]
+        adopt: bool,
+
+        /// Skip executing the manifest's optional Lattice `preflight_workflow`
+        #[arg(long)]
+        skip_preflight: bool,
+
+        /// Skip executing reactive `reload_hooks` and `systemctl --user` unit reloads
+        #[arg(long)]
+        skip_hooks: bool,
+
+        /// Skip materializing `aspen-vault-iroh` credentials into tmpfs
+        #[arg(long)]
+        skip_credentials: bool,
+
+        /// Override the tmpfs runtime directory for credential materialization (defaults to
+        /// `$XDG_RUNTIME_DIR`)
+        #[arg(long, value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
     },
 }
 

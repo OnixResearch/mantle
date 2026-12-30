@@ -2307,7 +2307,12 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         }),
         Command::Sbom(sbom_args) => run_ux_sbom_command(ctx, sbom_args),
         Command::Workflow(workflow_args) => crate::workflow_cmd::run(workflow_args, ctx.json),
-        Command::Home(home_args) => crate::home_cmd::run(home_args, args.state_dir.as_deref(), ctx.output_format()),
+        Command::Home(home_args) => crate::home_cmd::run(
+            home_args,
+            args.state_dir.as_deref(),
+            Some(Path::new(&ctx.store_prefix)),
+            ctx.output_format(),
+        ),
         Command::Wrap(wrap_args) => crate::wrap_cmd::run(wrap_args, ctx.output_format()),
         Command::Plumbing => run_ux_plumbing_command(),
         _ => Err(RunError::Internal("unexpected command in tail dispatcher".to_string())),

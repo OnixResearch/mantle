@@ -202,6 +202,11 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let state = tmp.path().join("state");
+    let store = tmp.path().join("store");
+    let pkg_rg = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep");
+    let pkg_fd = store.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fd");
+    write_file(&pkg_rg.join("bin/rg"), "#!/usr/bin/env true\n");
+    write_file(&pkg_fd.join("bin/fd"), "#!/usr/bin/env true\n");
     let hook_log = tmp.path().join("hook-runs.log");
     let src_blob = tmp.path().join("store-payload.txt");
     write_file(&src_blob, "immutable-store-source-v1\n");
@@ -218,8 +223,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
   version = 1,
   user = "brittonr",
   packages = [
-    {{ name = "ripgrep", store_path = "/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep" }},
-    "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fd",
+    {{ name = "ripgrep", store_path = "{}" }},
+    "{}",
   ],
   files = {{
     ".config/onix/banner.txt" = {{
@@ -261,6 +266,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
   }},
 }}
 "#,
+            pkg_rg.display(),
+            pkg_fd.display(),
             src_blob.display(),
             src_blake3,
             hook_expr
@@ -297,6 +304,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
         .arg(&home)
         .arg("--state-dir")
         .arg(&state)
+        .arg("--store-prefix")
+        .arg(&store)
         .args([
             "--expect-generation",
             "empty",
@@ -345,6 +354,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
+            .arg("--store-prefix")
+            .arg(&store)
             .args([
                 "--expect-generation",
                 "1",
@@ -383,6 +394,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
+            .arg("--store-prefix")
+            .arg(&store)
             .args([
                 "--expect-generation",
                 "1",
@@ -422,6 +435,8 @@ fn pure_nickel_manifest_apply_three_tiers_and_early_cutoff_hooks() {
             .arg(&home)
             .arg("--state-dir")
             .arg(&state)
+            .arg("--store-prefix")
+            .arg(&store)
             .args([
                 "--expect-generation",
                 "2",
@@ -2529,6 +2544,7 @@ fn import_hm_large_immutable_store_file_emits_source_path_and_roundtrips_eval_an
             packages: Vec::new(),
             files,
             user_units: std::collections::BTreeMap::new(),
+            enabled_user_units: std::collections::BTreeMap::new(),
             credentials: std::collections::BTreeMap::new(),
             preflight_workflow: None,
             reload_hooks: std::collections::BTreeMap::new(),
@@ -2944,4 +2960,712 @@ fn home_apply_materializes_iroh_credentials_into_tmpfs_flushes_pending_hooks_and
         .join("blobs")
         .join(blake3::hash(b"binds { Mod+Return { spawn \"rio\"; } }\n").to_hex().as_str());
     assert!(active_blob.is_file(), "active generation blob must be preserved after GC");
+}
+
+#[test]
+fn packages_profile_materialization_collision_rollback_and_pruning() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let store = tmp.path().join("store");
+
+    let pkg_a = store.join("11111111111111111111111111111111-alpha");
+    let pkg_b = store.join("22222222222222222222222222222222-beta");
+    let pkg_dup_same = store.join("33333333333333333333333333333333-alpha-alias");
+    let pkg_collide = store.join("44444444444444444444444444444444-alpha-conflict");
+
+    write_file(&pkg_a.join("bin/alpha"), "#!/usr/bin/env nu\nprint alpha\n");
+    write_file(&pkg_b.join("bin/beta"), "#!/usr/bin/env nu\nprint beta\n");
+    write_file(&pkg_collide.join("bin/alpha"), "#!/usr/bin/env nu\nprint conflict\n");
+    fs::create_dir_all(pkg_dup_same.join("bin")).expect("mkdir dup bin");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(pkg_a.join("bin/alpha"), pkg_dup_same.join("bin/alpha")).expect("symlink same");
+
+    // 1. Outside-store package path fails closed BEFORE mutating $HOME.
+    let outside_pkg = tmp.path().join("outside-pkg");
+    write_file(&outside_pkg.join("bin/evil"), "evil\n");
+    let bad_store_manifest = tmp.path().join("bad-store.json");
+    write_file(
+        &bad_store_manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [outside_pkg.display().to_string()],
+            "files": { ".config/onix/p.txt": { "mode": "immutable", "content": "v1\n" } }
+        })
+        .to_string(),
+    );
+    let bad_out = mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&bad_store_manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--store-prefix"])
+        .arg(&store)
+        .args(["--skip-preflight", "--skip-hooks", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let bad_json = parse_json_stdout(&bad_out);
+    assert_eq!(bad_json["ok"], false);
+    assert!(bad_json["error"].as_str().expect("err").contains("/nix/store/"));
+    assert!(!home.join(".config/onix/p.txt").exists(), "must fail closed without mutating $HOME");
+
+    // 2. Collision across two packages with DIFFERENT targets fails closed!
+    let collide_manifest = tmp.path().join("collide.json");
+    write_file(
+        &collide_manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [pkg_a.display().to_string(), pkg_collide.display().to_string()],
+            "files": { ".config/onix/p.txt": { "mode": "immutable", "content": "v1\n" } }
+        })
+        .to_string(),
+    );
+    let col_out = mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&collide_manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--store-prefix"])
+        .arg(&store)
+        .args(["--skip-preflight", "--skip-hooks", "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let col_json = parse_json_stdout(&col_out);
+    assert_eq!(col_json["ok"], false);
+    assert!(col_json["error"].as_str().expect("err").contains("collision for 'alpha'"));
+
+    // 3. Gen 1: pkg_a + pkg_dup_same (identical target deduplicates cleanly) + pkg_b.
+    let gen1_manifest = tmp.path().join("gen1.json");
+    write_file(
+        &gen1_manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [
+                { "name": "alpha", "store_path": pkg_a.display().to_string() },
+                pkg_dup_same.display().to_string(),
+                { "name": "beta", "store_path": pkg_b.display().to_string() },
+            ],
+            "files": { ".config/onix/p.txt": { "mode": "immutable", "content": "gen1\n" } }
+        })
+        .to_string(),
+    );
+    let apply1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&gen1_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--store-prefix"])
+            .arg(&store)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply1["active_generation"], 1);
+    assert_eq!(apply1["profile_bins_count"], 2);
+    let profile_link = home.join(".local/share/mantle-home/profile");
+    let gen1_profile = state.join("profiles/gen-1");
+    assert_eq!(fs::read_link(&profile_link).expect("profile link"), gen1_profile);
+    assert!(profile_link.join("bin/alpha").is_file());
+    assert!(profile_link.join("bin/beta").is_file());
+
+    // 4. Gen 2: empty packages cleanly removes `.local/share/mantle-home/profile` symlink!
+    let gen2_manifest = tmp.path().join("gen2.json");
+    write_file(
+        &gen2_manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [],
+            "files": { ".config/onix/p.txt": { "mode": "immutable", "content": "gen2\n" } }
+        })
+        .to_string(),
+    );
+    let apply2 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&gen2_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--store-prefix"])
+            .arg(&store)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply2["active_generation"], 2);
+    assert!(fs::symlink_metadata(&profile_link).is_err(), "empty packages must remove profile symlink");
+
+    // 5. Rollback 2 -> 1 atomically repoints `.local/share/mantle-home/profile` -> gen-1!
+    let rb_to_1 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--to", "1"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rb_to_1["active_generation"], 1);
+    assert_eq!(fs::read_link(&profile_link).expect("restored profile link"), gen1_profile);
+    assert!(profile_link.join("bin/alpha").is_file());
+
+    // 6. Rollback 1 -> 2 removes profile symlink again (target gen 2 had no packages).
+    let rb_to_2 = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "rollback", "--to", "2"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rb_to_2["active_generation"], 2);
+    assert!(
+        fs::symlink_metadata(&profile_link).is_err(),
+        "rollback to empty-packages gen must remove profile link"
+    );
+
+    // 7. Pruning old generations beyond MAX_GENERATIONS prunes orphaned profiles/gen-1!
+    let mut ledger: mantle_home_core::HomeLedger =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("read ledger"))
+            .expect("parse ledger");
+    let template_gen = ledger.generations.get(&2).expect("gen 2").clone();
+    for gen_id in 3..=u64::from(mantle_home_core::MAX_GENERATIONS) {
+        let mut g = template_gen.clone();
+        g.generation = gen_id;
+        g.parent_generation = Some(gen_id - 1);
+        ledger.generations.insert(gen_id, g);
+    }
+    ledger.active_generation = Some(u64::from(mantle_home_core::MAX_GENERATIONS));
+    ledger.next_generation = u64::from(mantle_home_core::MAX_GENERATIONS) + 1;
+    let ledger_path = state.join("generations.json");
+    fs::write(&ledger_path, serde_json::to_string_pretty(&ledger).expect("ser ledger")).expect("write full ledger");
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert!(gen1_profile.is_dir(), "gen-1 profile exists before prune");
+
+    let gen_next_manifest = tmp.path().join("gen-next.json");
+    write_file(
+        &gen_next_manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "packages": [pkg_b.display().to_string()],
+            "files": { ".config/onix/p.txt": { "mode": "immutable", "content": "gen-next\n" } }
+        })
+        .to_string(),
+    );
+    let prune_apply = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&gen_next_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--store-prefix"])
+            .arg(&store)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(prune_apply["ok"], true);
+    assert!(!gen1_profile.exists(), "pruned generation 1 profile dir must be removed");
+    assert!(profile_link.join("bin/beta").is_file(), "new active profile must be live");
+}
+
+#[test]
+fn enabled_user_units_wants_symlinks_pending_units_and_early_cutoff_systemctl() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let run_dir = tmp.path().join("run");
+    fs::create_dir_all(&run_dir).expect("mkdir run");
+
+    // Mock systemctl executable written in pure Nushell (zero POSIX shell).
+    let systemctl_log = tmp.path().join("systemctl.log");
+    let mock_systemctl = tmp.path().join("mock-systemctl");
+    write_file(
+        &mock_systemctl,
+        &format!(
+            "#!/usr/bin/env nu\ndef --wrapped main [...rest] {{\n  (($rest | str join ' ') + (char newline)) | save --append '{}'\n}}\n",
+            systemctl_log.display()
+        ),
+    );
+    #[cfg(unix)]
+    fs::set_permissions(&mock_systemctl, fs::Permissions::from_mode(0o755)).expect("chmod mock systemctl");
+
+    // 1. Apply gen 1 with --skip-hooks -> creates .wants symlinks and records pending_units.
+    let m1 = tmp.path().join("units-v1.json");
+    write_file(
+        &m1,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "user_units": {
+                "alpha.service": "[Unit]\nDescription=Alpha v1\n[Service]\nExecStart=/usr/bin/true\n",
+                "beta.service": "[Unit]\nDescription=Beta v1\n[Service]\nExecStart=/usr/bin/true\n"
+            },
+            "enabled_user_units": {
+                "alpha.service": ["default.target", "graphical-session.target"],
+                "beta.service": ["default.target"]
+            }
+        })
+        .to_string(),
+    );
+
+    let apply1 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&m1)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply1["active_generation"], 1);
+    assert_eq!(apply1["units_reloaded"], serde_json::json!([]));
+    assert_eq!(apply1["units_skipped"], serde_json::json!(["alpha.service", "beta.service"]));
+    assert!(!systemctl_log.exists(), "--skip-hooks must not invoke systemctl");
+
+    let alpha_default_wants = home.join(".config/systemd/user/default.target.wants/alpha.service");
+    let alpha_gfx_wants = home.join(".config/systemd/user/graphical-session.target.wants/alpha.service");
+    let beta_default_wants = home.join(".config/systemd/user/default.target.wants/beta.service");
+    assert_eq!(fs::read_link(&alpha_default_wants).expect("alpha default wants"), Path::new("../alpha.service"));
+    assert_eq!(fs::read_link(&alpha_gfx_wants).expect("alpha gfx wants"), Path::new("../alpha.service"));
+    assert_eq!(fs::read_link(&beta_default_wants).expect("beta default wants"), Path::new("../beta.service"));
+
+    let ledger_v1: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("generations.json")).expect("ledger")).expect("json");
+    assert_eq!(ledger_v1["generations"]["1"]["pending_units"], serde_json::json!(["alpha.service", "beta.service"]));
+
+    // 2. Interactive apply WITH live $XDG_RUNTIME_DIR/bus flushes pending_units!
+    write_file(&run_dir.join("bus"), "mock-dbus\n");
+    let flush_apply = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&m1)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(flush_apply["active_generation"], 2);
+    assert_eq!(flush_apply["units_reloaded"], serde_json::json!(["alpha.service", "beta.service"]));
+    assert_eq!(flush_apply["units_skipped"], serde_json::json!([]));
+    let log1 = fs::read_to_string(&systemctl_log).expect("read systemctl log");
+    assert!(log1.contains("--user daemon-reload"), "log={log1}");
+    assert!(log1.contains("--user restart alpha.service"), "log={log1}");
+    assert!(log1.contains("--user restart beta.service"), "log={log1}");
+
+    // 3. Gen 3 updates ONLY alpha.service and removes beta.service (and drops alpha from
+    //    graphical-session.target): early-cutoff restarts ONLY alpha.service, stops beta.service,
+    //    removes stale .wants!
+    fs::write(&systemctl_log, "").expect("clear log");
+    let m2 = tmp.path().join("units-v2.json");
+    write_file(
+        &m2,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "user_units": {
+                "alpha.service": "[Unit]\nDescription=Alpha v2\n[Service]\nExecStart=/usr/bin/true\n",
+                "gamma.service": "[Unit]\nDescription=Gamma v1\n[Service]\nExecStart=/usr/bin/true\n"
+            },
+            "enabled_user_units": {
+                "alpha.service": ["default.target"]
+            }
+        })
+        .to_string(),
+    );
+    let apply3 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&m2)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply3["active_generation"], 3);
+    assert_eq!(apply3["units_reloaded"], serde_json::json!(["alpha.service", "gamma.service"]));
+    assert!(fs::symlink_metadata(&alpha_gfx_wants).is_err(), "removed target .wants must be deleted");
+    assert!(fs::symlink_metadata(&beta_default_wants).is_err(), "removed unit .wants must be deleted");
+    let log2 = fs::read_to_string(&systemctl_log).expect("read systemctl log 2");
+    assert!(log2.contains("--user stop beta.service"), "log2={log2}");
+    assert!(log2.contains("--user restart alpha.service"), "log2={log2}");
+    assert!(log2.contains("--user restart gamma.service"), "log2={log2}");
+
+    // 4. Gen 4 edits ONLY gamma.service -> alpha.service MUST NOT be restarted (early cutoff)!
+    fs::write(&systemctl_log, "").expect("clear log");
+    let m3 = tmp.path().join("units-v3.json");
+    write_file(
+        &m3,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "user_units": {
+                "alpha.service": "[Unit]\nDescription=Alpha v2\n[Service]\nExecStart=/usr/bin/true\n",
+                "gamma.service": "[Unit]\nDescription=Gamma v2\n[Service]\nExecStart=/usr/bin/true\n"
+            },
+            "enabled_user_units": {
+                "alpha.service": ["default.target"]
+            }
+        })
+        .to_string(),
+    );
+    let apply4 = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "apply"])
+            .arg(&m3)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply4["units_reloaded"], serde_json::json!(["gamma.service"]));
+    let log3 = fs::read_to_string(&systemctl_log).expect("read systemctl log 3");
+    assert!(!log3.contains("restart alpha.service"), "untouched unit must NEVER be restarted: {log3}");
+    assert!(log3.contains("restart gamma.service"), "changed unit must be restarted: {log3}");
+
+    // 5. Rollback to gen 2 restores beta.service + graphical-session.target.wants/alpha.service!
+    let rb = parse_json_stdout(
+        &mantle_cmd()
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env("MANTLE_HOME_SYSTEMCTL_BIN", &mock_systemctl)
+            .args(["home", "rollback", "--to", "2"])
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rb["active_generation"], 2);
+    assert_eq!(fs::read_link(&alpha_gfx_wants).expect("restored alpha gfx wants"), Path::new("../alpha.service"));
+    assert_eq!(fs::read_link(&beta_default_wants).expect("restored beta wants"), Path::new("../beta.service"));
+}
+
+#[test]
+fn doctor_fix_repairs_permissions_hm_bak_and_immutable_files_while_preserving_seeded() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let manifest = tmp.path().join("doctor-fix.json");
+
+    write_file(
+        &manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "files": {
+                ".config/onix/immutable.txt": {
+                    "mode": "immutable",
+                    "content": "immutable-canonical\n"
+                },
+                ".config/onix/missing.txt": {
+                    "mode": "immutable",
+                    "content": "immutable-restore-me\n"
+                },
+                ".config/onix/seeded.txt": {
+                    "mode": "seeded",
+                    "content": "default-seed\n"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--skip-preflight", "--skip-hooks", "--json"])
+        .assert()
+        .success();
+
+    // User customizes seeded file -> doctor --fix MUST NEVER touch it!
+    let seeded_path = home.join(".config/onix/seeded.txt");
+    fs::write(&seeded_path, "user-customized-seeded\n").expect("edit seeded");
+
+    // Introduce 4 drift/clutter conditions:
+    // 1. Drift state_dir, blobs dir, generations.json, and blob file permissions.
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("chmod state");
+        fs::set_permissions(state.join("blobs"), fs::Permissions::from_mode(0o755)).expect("chmod blobs");
+        fs::set_permissions(state.join("generations.json"), fs::Permissions::from_mode(0o644)).expect("chmod ledger");
+        for entry in fs::read_dir(state.join("blobs")).expect("read blobs").flatten() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644)).expect("chmod blob");
+        }
+    }
+
+    // 2. Plant regular .hm-bak clutter + a non-.hm-bak file + a symlinked .hm-bak (must NOT delete
+    //    symlink!).
+    let reg_bak = home.join(".config/onix/old.conf.hm-bak");
+    write_file(&reg_bak, "legacy backup\n");
+    let keep_other = home.join(".config/onix/keep.conf");
+    write_file(&keep_other, "keep me\n");
+    let symlink_target = tmp.path().join("outside-target.txt");
+    write_file(&symlink_target, "do-not-delete\n");
+    let sym_bak = home.join(".config/onix/sym.hm-bak");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&symlink_target, &sym_bak).expect("symlink hm-bak");
+
+    // 3. Tamper one immutable file and delete another immutable file.
+    let imm_path = home.join(".config/onix/immutable.txt");
+    #[cfg(unix)]
+    fs::set_permissions(&imm_path, fs::Permissions::from_mode(0o644)).expect("make writable");
+    fs::write(&imm_path, "drifted-immutable\n").expect("tamper immutable");
+    let missing_imm = home.join(".config/onix/missing.txt");
+    fs::remove_file(&missing_imm).expect("delete immutable");
+
+    // Pre-fix doctor must report unhealthy (permission violations).
+    mantle_cmd()
+        .args(["home", "doctor"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .failure();
+
+    // Run `mantle home doctor --fix --json`!
+    let fixed_out = mantle_cmd()
+        .args(["home", "doctor", "--fix"])
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .arg("--json")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let fixed_json = parse_json_stdout(&fixed_out);
+    assert!(fixed_json["repairs_applied"].as_u64().expect("repairs_applied") >= 6);
+    assert!(fixed_json["repairs"].as_array().expect("repairs").len() >= 6);
+
+    // Post-fix verifications:
+    assert_eq!(fs::read_to_string(&imm_path).expect("restored imm"), "immutable-canonical\n");
+    assert_eq!(fs::read_to_string(&missing_imm).expect("restored missing"), "immutable-restore-me\n");
+    assert_eq!(
+        fs::read_to_string(&seeded_path).expect("seeded preserved"),
+        "user-customized-seeded\n",
+        "doctor --fix must NEVER touch seeded user files"
+    );
+    assert!(!reg_bak.exists(), "regular .hm-bak clutter must be removed");
+    assert!(keep_other.is_file(), "non-.hm-bak file must never be deleted");
+    assert!(fs::symlink_metadata(&sym_bak).is_ok(), "symlink .hm-bak must NOT be deleted");
+    assert!(symlink_target.is_file(), "symlink target must remain untouched");
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::symlink_metadata(&state).expect("state").permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(state.join("blobs")).expect("blobs").permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::symlink_metadata(state.join("generations.json")).expect("ledger").permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn home_watch_once_live_applies_manifest_edit_and_emits_ndjson() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let manifest = tmp.path().join("watch.json");
+
+    write_file(
+        &manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "files": {
+                ".config/onix/live.txt": {
+                    "mode": "reactive",
+                    "content": "live-v1\n"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // Apply gen 1 first.
+    mantle_cmd()
+        .args(["home", "apply"])
+        .arg(&manifest)
+        .args(["--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--skip-preflight", "--skip-hooks", "--json"])
+        .assert()
+        .success();
+
+    let bin = assert_cmd::cargo::cargo_bin("mantle");
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "home",
+            "watch",
+            "--once",
+            "--poll-ms",
+            "20",
+            "--debounce-ms",
+            "30",
+            "--skip-preflight",
+            "--skip-hooks",
+            "--skip-credentials",
+            "--json",
+            "--home",
+        ])
+        .arg(&home)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg(&manifest)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mantle home watch");
+
+    // Wait for watcher ready message on stderr to avoid any startup race.
+    let stderr = child.stderr.take().expect("stderr");
+    let mut stderr_reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    stderr_reader.read_line(&mut ready_line).expect("read ready line");
+    assert!(ready_line.contains("watching"), "unexpected ready line: {ready_line}");
+
+    // Edit manifest to v2 while watcher is running!
+    write_file(
+        &manifest,
+        &serde_json::json!({
+            "schema": "mantle.home-manifest.v1",
+            "version": 1,
+            "user": "brittonr",
+            "files": {
+                ".config/onix/live.txt": {
+                    "mode": "reactive",
+                    "content": "live-v2-watched\n"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let output = child.wait_with_output().expect("wait watch");
+    assert!(output.status.success(), "watch failed: status={:?}", output.status);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 NDJSON line, got:\n{stdout}");
+    let event: Value = serde_json::from_str(lines[0]).expect("valid NDJSON event");
+    assert_eq!(event["schema"], "mantle.home-watch-event.v1");
+    assert_eq!(event["event"], 1);
+    assert_eq!(event["ok"], true);
+    assert_eq!(event["applied"], true);
+    assert_eq!(event["active_generation"], 2);
+    assert_eq!(fs::read_to_string(home.join(".config/onix/live.txt")).expect("live file"), "live-v2-watched\n");
+}
+
+#[test]
+fn direnv_hook_nu_and_fish_emit_clean_native_hooks() {
+    let nu_out = mantle_cmd().args(["direnv", "hook", "nu"]).assert().success().get_output().stdout.clone();
+    let nu_text = String::from_utf8(nu_out).expect("utf8 nu");
+    assert!(nu_text.contains("$env.config.hooks.env_change.PWD"), "nu hook={nu_text}");
+    assert!(nu_text.contains("mantle direnv export --format json"), "nu hook={nu_text}");
+
+    let fish_out = mantle_cmd().args(["direnv", "hook", "fish"]).assert().success().get_output().stdout.clone();
+    let fish_text = String::from_utf8(fish_out).expect("utf8 fish");
+    assert!(fish_text.contains("function _mantle_pwd_hook --on-variable PWD"), "fish hook={fish_text}");
+    assert!(fish_text.contains("mantle direnv export --format fish"), "fish hook={fish_text}");
 }

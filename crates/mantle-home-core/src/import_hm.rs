@@ -283,6 +283,7 @@ pub fn build_imported_manifest(
         packages: Vec::new(),
         files: accum.files,
         user_units: accum.units,
+        enabled_user_units: BTreeMap::new(),
         credentials: BTreeMap::new(),
         preflight_workflow: None,
         reload_hooks: accum.reload_hooks,

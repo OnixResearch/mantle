@@ -15,14 +15,17 @@ use crate::schema::FileOwnershipMode;
 use crate::schema::FilePermissions;
 use crate::schema::MAX_CREDENTIALS;
 use crate::schema::MAX_RELOAD_HOOKS;
+use crate::schema::MAX_USER_UNITS;
 use crate::schema::PackageSpec;
 use crate::schema::check_count_bound;
 use crate::schema::default_empty_credentials;
+use crate::schema::default_empty_enabled_units;
 use crate::schema::default_empty_packages;
 use crate::schema::default_empty_reload_hooks;
 use crate::schema::default_none_string;
 use crate::schema::unit_relative_path;
 use crate::schema::validate_blake3_hex;
+use crate::schema::validate_enabled_user_units;
 use crate::schema::validate_identifier;
 use crate::schema::validate_relative_home_path;
 use crate::schema::validate_reload_hook_argv;
@@ -89,10 +92,16 @@ pub struct HomeGeneration {
     pub manifest_blake3: String,
     #[serde(default = "default_empty_packages")]
     pub packages: Vec<PackageSpec>,
+    #[serde(default = "default_empty_string_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_bins: BTreeMap<String, String>,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<String>,
     #[serde(default = "default_empty_managed_files")]
     pub files: BTreeMap<String, ManagedFileRecord>,
     #[serde(default = "default_empty_managed_units")]
     pub user_units: BTreeMap<String, ManagedUnitRecord>,
+    #[serde(default = "default_empty_enabled_units", skip_serializing_if = "BTreeMap::is_empty")]
+    pub enabled_user_units: BTreeMap<String, Vec<String>>,
     #[serde(default = "default_empty_credentials")]
     pub credentials: BTreeMap<String, CredentialSpec>,
     #[serde(default = "default_empty_reload_hooks")]
@@ -103,6 +112,8 @@ pub struct HomeGeneration {
     pub pending_hooks: Vec<String>,
     #[serde(default = "default_empty_strings", skip_serializing_if = "Vec::is_empty")]
     pub pending_credentials: Vec<String>,
+    #[serde(default = "default_empty_strings", skip_serializing_if = "Vec::is_empty")]
+    pub pending_units: Vec<String>,
 }
 
 /// Top-level `generations.json` ledger persisted under `<state_dir>`.
@@ -296,12 +307,65 @@ fn validate_generation_entry(key: u64, record: &HomeGeneration, next_generation:
         });
     }
     validate_blake3_hex("generation.manifest_blake3", &record.manifest_blake3)?;
+    validate_ledger_profile_bins(&record.profile_bins)?;
+    validate_ledger_profile_dir(record.profile_dir.as_deref())?;
     validate_ledger_files(&record.files)?;
     validate_ledger_units(&record.user_units)?;
+    validate_enabled_user_units(&record.enabled_user_units, &record.user_units)?;
     validate_ledger_backups(&record.backup_blobs)?;
     validate_ledger_reload_hooks(&record.reload_hooks)?;
     validate_ledger_pending_ids("ledger.pending_hooks", &record.pending_hooks, MAX_RELOAD_HOOKS)?;
     validate_ledger_pending_ids("ledger.pending_credentials", &record.pending_credentials, MAX_CREDENTIALS)?;
+    validate_ledger_pending_units(&record.pending_units)?;
+    Ok(())
+}
+
+fn validate_ledger_profile_bins(profile_bins: &BTreeMap<String, String>) -> Result<(), HomeError> {
+    for (bin_name, target_path) in profile_bins {
+        if bin_name.is_empty()
+            || bin_name == "."
+            || bin_name == ".."
+            || bin_name.contains('/')
+            || bin_name.contains('\\')
+            || bin_name.contains('\0')
+            || bin_name.chars().any(char::is_control)
+        {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("invalid profile_bins entry name '{bin_name}'"),
+            });
+        }
+        if !target_path.starts_with('/')
+            || target_path.contains('\0')
+            || target_path.chars().any(char::is_control)
+            || target_path.split('/').any(|seg| seg == "..")
+        {
+            return Err(HomeError::InvalidLedger {
+                reason: format!("invalid profile_bins target '{target_path}' for '{bin_name}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_ledger_profile_dir(profile_dir: Option<&str>) -> Result<(), HomeError> {
+    if let Some(dir) = profile_dir
+        && (!dir.starts_with('/')
+            || dir.contains('\0')
+            || dir.chars().any(char::is_control)
+            || dir.split('/').any(|seg| seg == ".."))
+    {
+        return Err(HomeError::InvalidLedger {
+            reason: format!("invalid profile_dir '{dir}'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_ledger_pending_units(pending_units: &[String]) -> Result<(), HomeError> {
+    check_count_bound(pending_units.len(), MAX_USER_UNITS, "ledger.pending_units")?;
+    for unit_name in pending_units {
+        validate_unit_name(unit_name)?;
+    }
     Ok(())
 }
 
@@ -430,4 +494,8 @@ fn default_empty_generations() -> BTreeMap<u64, HomeGeneration> {
 
 fn default_empty_strings() -> Vec<String> {
     Vec::new()
+}
+
+fn default_empty_string_map() -> BTreeMap<String, String> {
+    BTreeMap::new()
 }

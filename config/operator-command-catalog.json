@@ -1,6 +1,6 @@
 {
   "schema": "mantle-operator-command-catalog-v1",
-  "identity_blake3": "3fe1c5018e9443454101302e4d1a5449123a063092f08e65ee5b5b5bd1aff77d",
+  "identity_blake3": "7eb2279cb967384376eac4b6d4eb9aba9a87de7b5d4cd4198e6a76945d1b2d9a",
   "entries": [
     {
       "descriptor": {
@@ -3877,6 +3877,7 @@
         "aliases": [],
         "flags": [
           "--base-store",
+          "--fix",
           "--help",
           "--home",
           "--json",
@@ -3905,11 +3906,12 @@
           "read-help"
         ],
         "support_tier": "advanced",
-        "mutation": "none",
+        "mutation": "project-and-store",
         "network": "none",
         "compatibility_state": "canonical",
         "flags": [
           "--base-store",
+          "--fix",
           "--help",
           "--home",
           "--json",
@@ -4246,6 +4248,89 @@
           "--store-backend",
           "--store-prefix",
           "--verbose",
+          "-h",
+          "-v"
+        ],
+        "exit_classes": [
+          "policy-rejection",
+          "success",
+          "usage"
+        ],
+        "machine_schema": "mantle-command-json-v1",
+        "migration_reference": null,
+        "removal_gate": null
+      }
+    },
+    {
+      "descriptor": {
+        "path": "home watch",
+        "aliases": [],
+        "flags": [
+          "--adopt",
+          "--base-store",
+          "--debounce-ms",
+          "--help",
+          "--home",
+          "--json",
+          "--log-level",
+          "--max-events",
+          "--nix-compat",
+          "--once",
+          "--poll-ms",
+          "--remote-binding-config",
+          "--runtime-dir",
+          "--skip-credentials",
+          "--skip-hooks",
+          "--skip-preflight",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "--watch-dir",
+          "-h",
+          "-v"
+        ],
+        "help": "Watch a home manifest (and optional directory) by BLAKE3 digest and live-apply on change",
+        "supports_json": true
+      },
+      "policy": {
+        "kind": "command",
+        "canonical": "home watch",
+        "compatibility_spellings": [],
+        "owner": "mantle-cli",
+        "role": "public-command",
+        "supported_operations": [
+          "invoke",
+          "read-help"
+        ],
+        "support_tier": "advanced",
+        "mutation": "project-and-store",
+        "network": "none",
+        "compatibility_state": "canonical",
+        "flags": [
+          "--adopt",
+          "--base-store",
+          "--debounce-ms",
+          "--help",
+          "--home",
+          "--json",
+          "--log-level",
+          "--max-events",
+          "--nix-compat",
+          "--once",
+          "--poll-ms",
+          "--remote-binding-config",
+          "--runtime-dir",
+          "--skip-credentials",
+          "--skip-hooks",
+          "--skip-preflight",
+          "--state-dir",
+          "--store",
+          "--store-backend",
+          "--store-prefix",
+          "--verbose",
+          "--watch-dir",
           "-h",
           "-v"
         ],

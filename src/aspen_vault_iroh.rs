@@ -44,8 +44,12 @@ pub const ALPN_ONIX_SECRETS_V1: &[u8] = b"/onix/secrets/1";
 pub const ASPEN_VAULT_IROH_ADDR_ENV: &str = "ASPEN_VAULT_IROH_ADDR";
 /// Path to the vault Iroh transport discovery JSON file.
 pub const ASPEN_VAULT_IROH_TRANSPORT_JSON_ENV: &str = "ASPEN_VAULT_IROH_TRANSPORT_JSON";
-/// Default host path for Aspen Vault Iroh transport discovery metadata.
-pub const DEFAULT_IROH_TRANSPORT_JSON_PATH: &str = "/etc/aspen-vault/iroh-transport.json";
+/// Default runtime roaming path for Aspen Vault Iroh transport discovery metadata.
+pub const DEFAULT_RUNTIME_IROH_TRANSPORT_JSON: &str = "/run/aspen-vault/iroh-transport.json";
+/// Default static host path for Aspen Vault Iroh transport discovery metadata.
+pub const DEFAULT_IROH_TRANSPORT_JSON: &str = "/etc/aspen-vault/iroh-transport.json";
+/// Backwards-compatible alias for `DEFAULT_IROH_TRANSPORT_JSON`.
+pub const DEFAULT_IROH_TRANSPORT_JSON_PATH: &str = DEFAULT_IROH_TRANSPORT_JSON;
 /// Explicit client Ed25519 Iroh secret key path override.
 pub const ASPEN_VAULT_IROH_KEY_FILE_ENV: &str = "ASPEN_VAULT_IROH_KEY_FILE";
 /// Optional explicit client machine override for `VaultFetchRequest.machine`.
@@ -162,11 +166,29 @@ pub fn parse_iroh_vault_addr(raw: &str) -> Result<(EndpointId, SocketAddr), Stri
     Ok((endpoint_id, sock_addr))
 }
 
-/// Resolve the Aspen Vault Iroh target from `ASPEN_VAULT_IROH_ADDR` or
-/// `ASPEN_VAULT_IROH_TRANSPORT_JSON` (default `/etc/aspen-vault/iroh-transport.json`).
+/// Resolve the Aspen Vault Iroh target from `ASPEN_VAULT_IROH_ADDR`,
+/// `ASPEN_VAULT_IROH_TRANSPORT_JSON`, runtime `/run/aspen-vault/iroh-transport.json`,
+/// or static fallback `/etc/aspen-vault/iroh-transport.json`.
 pub fn resolve_iroh_target() -> Result<IrohVaultTarget, String> {
-    if let Some(raw_addr) = std::env::var(ASPEN_VAULT_IROH_ADDR_ENV).ok().filter(|v| !v.trim().is_empty()) {
-        let (endpoint_id, socket_addr) = parse_iroh_vault_addr(&raw_addr)?;
+    let raw_addr = std::env::var(ASPEN_VAULT_IROH_ADDR_ENV).ok();
+    let explicit_transport =
+        std::env::var_os(ASPEN_VAULT_IROH_TRANSPORT_JSON_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    resolve_iroh_target_with_paths(
+        raw_addr.as_deref(),
+        explicit_transport.as_deref(),
+        Path::new(DEFAULT_RUNTIME_IROH_TRANSPORT_JSON),
+        Path::new(DEFAULT_IROH_TRANSPORT_JSON),
+    )
+}
+
+fn resolve_iroh_target_with_paths(
+    raw_addr_env: Option<&str>,
+    explicit_transport_json: Option<&Path>,
+    runtime_default: &Path,
+    static_default: &Path,
+) -> Result<IrohVaultTarget, String> {
+    if let Some(raw_addr) = raw_addr_env.filter(|v| !v.trim().is_empty()) {
+        let (endpoint_id, socket_addr) = parse_iroh_vault_addr(raw_addr)?;
         return Ok(IrohVaultTarget {
             endpoint_id,
             socket_addr,
@@ -175,11 +197,15 @@ pub fn resolve_iroh_target() -> Result<IrohVaultTarget, String> {
         });
     }
 
-    let transport_path = std::env::var_os(ASPEN_VAULT_IROH_TRANSPORT_JSON_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IROH_TRANSPORT_JSON_PATH));
-    load_iroh_target_from_transport_json(&transport_path)
+    if let Some(explicit_path) = explicit_transport_json {
+        return load_iroh_target_from_transport_json(explicit_path);
+    }
+
+    if fs::symlink_metadata(runtime_default).is_ok() {
+        return load_iroh_target_from_transport_json(runtime_default);
+    }
+
+    load_iroh_target_from_transport_json(static_default)
 }
 
 /// Parse an Aspen Vault `iroh-transport.json` discovery document.
@@ -191,7 +217,7 @@ pub fn load_iroh_target_from_transport_json(path: &Path) -> Result<IrohVaultTarg
             .map_err(|err| format!("resolving Iroh transport config symlink '{}': {err}", path.display()))?;
         if !is_allowed_transport_symlink_target(&canonical) {
             return Err(format!(
-                "refusing Iroh transport config symlink '{}' pointing outside /etc/, /nix/store/, or /mantle/store/ (resolved '{}')",
+                "refusing Iroh transport config symlink '{}' pointing outside /run/aspen-vault/, /etc/, /nix/store/, or /mantle/store/ (resolved '{}')",
                 path.display(),
                 canonical.display()
             ));
@@ -569,7 +595,10 @@ fn reject_immutable_store_path_with_cwd(path: &Path, cwd: Option<&Path>) -> Resu
 }
 
 fn is_allowed_transport_symlink_target(canonical: &Path) -> bool {
-    canonical.starts_with("/etc") || canonical.starts_with("/nix/store") || canonical.starts_with("/mantle/store")
+    canonical.starts_with("/run/aspen-vault")
+        || canonical.starts_with("/etc")
+        || canonical.starts_with("/nix/store")
+        || canonical.starts_with("/mantle/store")
 }
 
 fn is_immutable_store_path(path: &Path) -> bool {
@@ -757,7 +786,97 @@ mod tests {
             let bad_link = tmp.path().join("bad-transport-link.json");
             std::os::unix::fs::symlink(&target, &bad_link).expect("symlink");
             let link_err = load_iroh_target_from_transport_json(&bad_link).expect_err("untrusted symlink must fail");
-            assert!(link_err.contains("pointing outside /etc/, /nix/store/, or /mantle/store/"), "err={link_err}");
+            assert!(
+                link_err.contains("pointing outside /run/aspen-vault/, /etc/, /nix/store/, or /mantle/store/"),
+                "err={link_err}"
+            );
         }
+    }
+
+    #[test]
+    fn resolve_iroh_target_prefers_runtime_over_static_and_respects_env_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runtime_key = generate_ephemeral_secret_key();
+        let static_key = generate_ephemeral_secret_key();
+        let explicit_key = generate_ephemeral_secret_key();
+        let env_addr_key = generate_ephemeral_secret_key();
+
+        let runtime_path = tmp.path().join("run-aspen-vault-iroh-transport.json");
+        let static_path = tmp.path().join("etc-aspen-vault-iroh-transport.json");
+        let explicit_path = tmp.path().join("explicit-iroh-transport.json");
+
+        fs::write(
+            &static_path,
+            serde_json::json!({
+                "enabled": true,
+                "self_endpoint_id": static_key.public().to_string(),
+                "iroh_listen": "10.0.0.2:8444",
+                "machine": "static-vault"
+            })
+            .to_string(),
+        )
+        .expect("write static transport");
+
+        // 1. Only static exists -> falls back to static default.
+        let fallback = resolve_iroh_target_with_paths(None, None, &runtime_path, &static_path).expect("static");
+        assert_eq!(fallback.endpoint_id, static_key.public());
+        assert_eq!(fallback.socket_addr, "10.0.0.2:8444".parse::<SocketAddr>().expect("v4"));
+        assert_eq!(fallback.source, static_path.display().to_string());
+
+        // 2. Both runtime and static exist -> runtime takes precedence over static.
+        fs::write(
+            &runtime_path,
+            serde_json::json!({
+                "enabled": true,
+                "self_endpoint_id": runtime_key.public().to_string(),
+                "iroh_listen": "10.99.0.5:8444",
+                "machine": "roaming-vault"
+            })
+            .to_string(),
+        )
+        .expect("write runtime transport");
+        let runtime = resolve_iroh_target_with_paths(None, None, &runtime_path, &static_path).expect("runtime");
+        assert_eq!(runtime.endpoint_id, runtime_key.public());
+        assert_eq!(runtime.socket_addr, "10.99.0.5:8444".parse::<SocketAddr>().expect("v4"));
+        assert_eq!(runtime.source, runtime_path.display().to_string());
+
+        // 3. Explicit ASPEN_VAULT_IROH_TRANSPORT_JSON overrides runtime & static.
+        fs::write(
+            &explicit_path,
+            serde_json::json!({
+                "enabled": true,
+                "self_endpoint_id": explicit_key.public().to_string(),
+                "iroh_listen": "192.168.1.9:8444"
+            })
+            .to_string(),
+        )
+        .expect("write explicit transport");
+        let explicit =
+            resolve_iroh_target_with_paths(None, Some(&explicit_path), &runtime_path, &static_path).expect("explicit");
+        assert_eq!(explicit.endpoint_id, explicit_key.public());
+        assert_eq!(explicit.socket_addr, "192.168.1.9:8444".parse::<SocketAddr>().expect("v4"));
+        assert_eq!(explicit.source, explicit_path.display().to_string());
+
+        // 4. Explicit ASPEN_VAULT_IROH_ADDR overrides everything.
+        let addr_raw = format!("iroh://{}@127.0.0.1:9444", env_addr_key.public());
+        let env_target =
+            resolve_iroh_target_with_paths(Some(&addr_raw), Some(&explicit_path), &runtime_path, &static_path)
+                .expect("addr override");
+        assert_eq!(env_target.endpoint_id, env_addr_key.public());
+        assert_eq!(env_target.socket_addr, "127.0.0.1:9444".parse::<SocketAddr>().expect("v4"));
+        assert_eq!(env_target.source, ASPEN_VAULT_IROH_ADDR_ENV);
+    }
+
+    #[test]
+    fn allowed_transport_symlink_targets_enforce_strict_prefixes() {
+        assert!(is_allowed_transport_symlink_target(Path::new("/run/aspen-vault/iroh-transport.json")));
+        assert!(is_allowed_transport_symlink_target(Path::new("/etc/aspen-vault/iroh-transport.json")));
+        assert!(is_allowed_transport_symlink_target(Path::new("/nix/store/abc-vault/iroh-transport.json")));
+        assert!(is_allowed_transport_symlink_target(Path::new("/mantle/store/abc-vault/iroh-transport.json")));
+
+        assert!(!is_allowed_transport_symlink_target(Path::new("/run/aspen-vault-evil/iroh-transport.json")));
+        assert!(!is_allowed_transport_symlink_target(Path::new("/tmp/iroh-transport.json")));
+        assert!(!is_allowed_transport_symlink_target(Path::new("/var/tmp/iroh-transport.json")));
+        assert!(!is_allowed_transport_symlink_target(Path::new("/home/brittonr/iroh-transport.json")));
     }
 }

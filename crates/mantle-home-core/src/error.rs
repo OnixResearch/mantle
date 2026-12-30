@@ -59,6 +59,18 @@ pub enum HomeError {
         name: String,
         reason: String,
     },
+    UnknownEnabledUnit {
+        unit: String,
+    },
+    InvalidSystemdTarget {
+        unit: String,
+        target: String,
+        reason: String,
+    },
+    DuplicateEnabledTarget {
+        unit: String,
+        target: String,
+    },
     MissingFileSource {
         path: String,
     },
@@ -163,6 +175,15 @@ fn fmt_schema_error(err: &HomeError, f: &mut fmt::Formatter<'_>) -> Option<fmt::
         HomeError::InvalidUnitContent { name, reason } => {
             write!(f, "invalid content for user unit '{name}': {reason}")
         }
+        HomeError::UnknownEnabledUnit { unit } => {
+            write!(f, "enabled_user_units references undeclared user unit '{unit}'")
+        }
+        HomeError::InvalidSystemdTarget { unit, target, reason } => {
+            write!(f, "invalid systemd target '{target}' for enabled unit '{unit}': {reason}")
+        }
+        HomeError::DuplicateEnabledTarget { unit, target } => {
+            write!(f, "enabled_user_units for '{unit}' lists duplicate target '{target}'")
+        }
         HomeError::MissingFileSource { path } => {
             write!(f, "file '{path}' must specify either 'source_path' or 'content'")
         }
@@ -232,6 +253,9 @@ fn fmt_plan_and_ledger_error(err: &HomeError, f: &mut fmt::Formatter<'_>) -> fmt
         | HomeError::InvalidIdentifier { .. }
         | HomeError::InvalidUnitName { .. }
         | HomeError::InvalidUnitContent { .. }
+        | HomeError::UnknownEnabledUnit { .. }
+        | HomeError::InvalidSystemdTarget { .. }
+        | HomeError::DuplicateEnabledTarget { .. }
         | HomeError::MissingFileSource { .. }
         | HomeError::AmbiguousFileSource { .. } => Ok(()),
     }

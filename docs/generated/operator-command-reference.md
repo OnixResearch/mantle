@@ -1,6 +1,6 @@
 # Mantle command reference
 
-Catalog BLAKE3: `3fe1c5018e9443454101302e4d1a5449123a063092f08e65ee5b5b5bd1aff77d`
+Catalog BLAKE3: `7eb2279cb967384376eac4b6d4eb9aba9a87de7b5d4cd4198e6a76945d1b2d9a`
 
 ## Daily commands
 
@@ -532,7 +532,7 @@ Compare a home manifest against live files, user units, and the active generatio
 
 Audit live `$HOME`, state directory permissions, ledger health, and managed drift
 
-- Mutation: `none`
+- Mutation: `project-and-store`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`
@@ -578,6 +578,15 @@ Atomically roll back `$HOME` to the previous or a specified generation
 Report the active `mantle home` generation, ownership tier counts, and live drift
 
 - Mutation: `none`
+- Network: `none`
+- Exit classes: `policy-rejection, success, usage`
+- JSON schema: `mantle-command-json-v1`
+
+### `mantle home watch`
+
+Watch a home manifest (and optional directory) by BLAKE3 digest and live-apply on change
+
+- Mutation: `project-and-store`
 - Network: `none`
 - Exit classes: `policy-rejection, success, usage`
 - JSON schema: `mantle-command-json-v1`

@@ -4,16 +4,20 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 
 use mantle_application_contract::OutputFormat;
 use mantle_home_core::BackupEntry;
+use mantle_home_core::DEFAULT_IMMUTABLE_MODE;
 use mantle_home_core::DoctorCheckStatus;
 use mantle_home_core::DoctorObservation;
 use mantle_home_core::DoctorReport;
 use mantle_home_core::DoctorStatus;
 use mantle_home_core::EXPECTED_BLOB_MODE;
+use mantle_home_core::EXPECTED_LEDGER_MODE;
+use mantle_home_core::EXPECTED_STATE_DIR_MODE;
 use mantle_home_core::FileOwnershipMode;
 use mantle_home_core::FsEntryState;
 use mantle_home_core::HomeGeneration;
@@ -31,15 +35,31 @@ use crate::aspen_vault_iroh::probe_vault_iroh;
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_active_snapshot;
 use crate::home_cmd::manifest_io::metadata_full_mode;
+use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
+use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
+use crate::home_cmd::storage::atomic_write_bytes;
+use crate::home_cmd::storage::atomic_write_symlink;
+use crate::home_cmd::storage::lock_home_state;
 use crate::home_cmd::storage::read_optional_ledger;
+use crate::home_cmd::storage::read_verified_blob;
+use crate::home_cmd::storage::set_file_mode;
+use crate::home_cmd::storage::set_path_mode;
 
 const LEDGER_FILE_NAME: &str = "generations.json";
 const BLOBS_DIR_NAME: &str = "blobs";
 const HM_BAK_SCAN_MAX_DEPTH: usize = 16;
 const HM_BAK_SCAN_MAX_ENTRIES: usize = 16_384;
+
+/// Single audited self-healing repair performed by `mantle home doctor --fix`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct DoctorRepair {
+    pub(super) kind: &'static str,
+    pub(super) path: String,
+    pub(super) detail: String,
+}
 
 #[derive(Serialize)]
 struct DoctorCliJsonPayload<'a> {
@@ -50,16 +70,28 @@ struct DoctorCliJsonPayload<'a> {
     state_dir: String,
     summary: mantle_home_core::DoctorSummary,
     checks: &'a [mantle_home_core::DoctorCheck],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repairs_applied: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repairs: Option<&'a [DoctorRepair]>,
 }
 
-/// Execute `mantle home doctor`.
+/// Execute `mantle home doctor [--fix]`.
 pub(super) fn run_doctor(
     cli_home: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    fix: bool,
     output_format: OutputFormat,
 ) -> Result<(), RunError> {
     let home_dir = resolve_home_dir(cli_home, None)?;
     let state_dir = resolve_home_state_dir(explicit_state_dir, &home_dir)?;
+
+    let repairs = if fix {
+        apply_safe_repairs(&home_dir, &state_dir)?
+    } else {
+        Vec::new()
+    };
+
     let observation = collect_doctor_observation(&home_dir, &state_dir)?;
     let report = evaluate_doctor(&observation);
 
@@ -72,18 +104,273 @@ pub(super) fn run_doctor(
             state_dir: state_dir.display().to_string(),
             summary: report.summary,
             checks: &report.checks,
+            repairs_applied: fix.then_some(repairs.len()),
+            repairs: fix.then_some(repairs.as_slice()),
         };
         let rendered = serde_json::to_string_pretty(&payload)
             .map_err(|err| RunError::Internal(format!("mantle home doctor: serializing JSON: {err}")))?;
         println!("{rendered}");
     } else {
-        print!("{}", render_doctor_human(&home_dir, &state_dir, &report));
+        print!("{}", render_doctor_human(&home_dir, &state_dir, &report, fix, &repairs));
     }
 
     if report.status == DoctorStatus::Unhealthy {
         return Err(RunError::Reported(1));
     }
     Ok(())
+}
+
+/// Apply ONLY safe, deterministic, audited repairs before computing the post-fix `DoctorReport`:
+/// 1. Repair drifted state/blobs/ledger/blob permissions after verifying non-symlink
+///    (`O_NOFOLLOW`).
+/// 2. Remove legacy regular `*.hm-bak` clutter files (never symlinks, never other files).
+/// 3. Re-materialize drifted/missing `immutable` files from BLAKE3-verified blobs.
+/// 4. Never touch `seeded` user files or delete non-`.hm-bak` files.
+fn apply_safe_repairs(home_dir: &Path, state_dir: &Path) -> Result<Vec<DoctorRepair>, RunError> {
+    let mut repairs = Vec::<DoctorRepair>::new();
+
+    // Acquire exclusive lock only if state_dir already exists as a real non-symlink directory.
+    let _lock = if fs::symlink_metadata(state_dir).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir()) {
+        // First repair state_dir permissions if drifted before opening lock file.
+        repair_dir_mode(state_dir, EXPECTED_STATE_DIR_MODE, state_dir.display().to_string(), &mut repairs)?;
+        Some(lock_home_state(state_dir)?)
+    } else {
+        None
+    };
+
+    let blobs_dir = state_dir.join(BLOBS_DIR_NAME);
+    repair_dir_mode(&blobs_dir, EXPECTED_STATE_DIR_MODE, blobs_dir.display().to_string(), &mut repairs)?;
+
+    let ledger_path = state_dir.join(LEDGER_FILE_NAME);
+    repair_file_mode_nofollow(&ledger_path, EXPECTED_LEDGER_MODE, ledger_path.display().to_string(), &mut repairs)?;
+
+    repair_blob_file_modes(&blobs_dir, &mut repairs)?;
+
+    let ledger_opt = read_optional_ledger(state_dir).ok().flatten();
+    let active_gen = ledger_opt.as_ref().and_then(HomeLedger::active);
+
+    remove_hm_bak_clutter(home_dir, active_gen, &mut repairs);
+
+    if let Some(active) = active_gen {
+        restore_drifted_immutable_files(home_dir, state_dir, active, &mut repairs);
+    }
+
+    Ok(repairs)
+}
+
+fn repair_dir_mode(
+    dir: &Path,
+    expected_mode: u32,
+    display_path: String,
+    repairs: &mut Vec<DoctorRepair>,
+) -> Result<(), RunError> {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let actual_mode = metadata_full_mode(&meta);
+    if actual_mode == expected_mode {
+        return Ok(());
+    }
+    set_path_mode(dir, expected_mode)?;
+    repairs.push(DoctorRepair {
+        kind: "repair-permission",
+        path: display_path,
+        detail: format!("repaired directory permissions 0o{actual_mode:04o} -> 0o{expected_mode:04o}"),
+    });
+    Ok(())
+}
+
+fn repair_file_mode_nofollow(
+    path: &Path,
+    expected_mode: u32,
+    display_path: String,
+    repairs: &mut Vec<DoctorRepair>,
+) -> Result<(), RunError> {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Ok(());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(file) = opts.open(path) else {
+        return Ok(());
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let actual_mode = metadata_full_mode(&meta);
+    if actual_mode == expected_mode {
+        return Ok(());
+    }
+    set_file_mode(&file, path, expected_mode)?;
+    repairs.push(DoctorRepair {
+        kind: "repair-permission",
+        path: display_path,
+        detail: format!("repaired file permissions 0o{actual_mode:04o} -> 0o{expected_mode:04o}"),
+    });
+    Ok(())
+}
+
+fn repair_blob_file_modes(blobs_dir: &Path, repairs: &mut Vec<DoctorRepair>) -> Result<(), RunError> {
+    let Ok(rd) = fs::read_dir(blobs_dir) else {
+        return Ok(());
+    };
+    let mut entries = Vec::<(String, PathBuf)>::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        entries.push((format!("{BLOBS_DIR_NAME}/{name}"), item.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path) in entries {
+        repair_file_mode_nofollow(&path, EXPECTED_BLOB_MODE, rel, repairs)?;
+    }
+    Ok(())
+}
+
+fn remove_hm_bak_clutter(home_dir: &Path, active_gen: Option<&HomeGeneration>, repairs: &mut Vec<DoctorRepair>) {
+    let mut candidates = BTreeSet::<String>::new();
+    for rel in scan_hm_bak_under_config(home_dir) {
+        candidates.insert(rel);
+    }
+    if let Some(active) = active_gen {
+        let mut parent_dirs = BTreeSet::<String>::new();
+        for path in active.files.keys() {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                parent_dirs.insert(parent.to_string());
+            }
+        }
+        for parent_rel in parent_dirs {
+            let parent_path = home_dir.join(&parent_rel);
+            let Ok(meta) = fs::symlink_metadata(&parent_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&parent_path) else {
+                continue;
+            };
+            for item in rd.flatten() {
+                let name = item.file_name().to_string_lossy().to_string();
+                if name == ".hm-bak" || name.ends_with(".hm-bak") {
+                    candidates.insert(format!("{parent_rel}/{name}"));
+                }
+            }
+        }
+    }
+
+    for rel in candidates {
+        let rel_path = Path::new(&rel);
+        if verify_home_target_no_symlink_escape(home_dir, rel_path, "doctor hm-bak cleanup").is_err() {
+            continue;
+        }
+        let full_path = home_dir.join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        // Strictly remove ONLY regular non-symlink `.hm-bak` files.
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if fs::remove_file(&full_path).is_ok() {
+            repairs.push(DoctorRepair {
+                kind: "remove-hm-bak",
+                path: rel,
+                detail: String::from("removed legacy regular .hm-bak clutter file"),
+            });
+        }
+    }
+}
+
+fn restore_drifted_immutable_files(
+    home_dir: &Path,
+    state_dir: &Path,
+    active: &HomeGeneration,
+    repairs: &mut Vec<DoctorRepair>,
+) {
+    for rec in active.files.values() {
+        if rec.mode != FileOwnershipMode::Immutable {
+            continue;
+        }
+        let rel_path = Path::new(&rec.path);
+        if verify_home_target_no_symlink_escape(home_dir, rel_path, "doctor restore immutable").is_err() {
+            continue;
+        }
+        let dest = home_dir.join(rel_path);
+        if fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        match rec.materialization {
+            MaterializationKind::RegularFile => restore_immutable_regular_file(state_dir, &dest, rec, repairs),
+            MaterializationKind::Symlink => restore_immutable_symlink(&dest, rec, repairs),
+        }
+    }
+}
+
+fn restore_immutable_regular_file(
+    state_dir: &Path,
+    dest: &Path,
+    rec: &mantle_home_core::ManagedFileRecord,
+    repairs: &mut Vec<DoctorRepair>,
+) {
+    let expected_mode = rec.permissions.unwrap_or(DEFAULT_IMMUTABLE_MODE);
+    let is_clean = read_regular_file_nofollow(dest, u64::from(MAX_CONTENT_BYTES))
+        .is_ok_and(|(bytes, meta)| content_blake3(&bytes) == rec.blake3 && metadata_full_mode(&meta) == expected_mode);
+    if is_clean {
+        return;
+    }
+    let Some(blob_hex) = rec.blob_blake3.as_deref() else {
+        return;
+    };
+    if blob_hex != rec.blake3 {
+        return;
+    }
+    let Ok(bytes) = read_verified_blob(state_dir, blob_hex) else {
+        return;
+    };
+    if atomic_write_bytes(dest, &bytes, expected_mode).is_ok() {
+        repairs.push(DoctorRepair {
+            kind: "restore-immutable",
+            path: rec.path.clone(),
+            detail: format!("re-materialized immutable file from BLAKE3-verified blob (mode 0o{expected_mode:04o})"),
+        });
+    }
+}
+
+fn restore_immutable_symlink(dest: &Path, rec: &mantle_home_core::ManagedFileRecord, repairs: &mut Vec<DoctorRepair>) {
+    let Some(expected_target) = rec.symlink_target.as_deref() else {
+        return;
+    };
+    let target_verified = read_bounded_bytes(Path::new(expected_target), u64::from(MAX_CONTENT_BYTES))
+        .is_ok_and(|bytes| content_blake3(&bytes) == rec.blake3);
+    if !target_verified {
+        return;
+    }
+    let is_clean = fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::read_link(dest).is_ok_and(|actual| actual == Path::new(expected_target));
+    if is_clean {
+        return;
+    }
+    if atomic_write_symlink(dest, expected_target).is_ok() {
+        repairs.push(DoctorRepair {
+            kind: "restore-immutable",
+            path: rec.path.clone(),
+            detail: format!("re-materialized immutable symlink -> '{expected_target}'"),
+        });
+    }
 }
 
 fn collect_doctor_observation(home_dir: &Path, state_dir: &Path) -> Result<DoctorObservation, RunError> {
@@ -342,9 +629,22 @@ fn scan_hm_bak_under_config(home_dir: &Path) -> Vec<String> {
     found
 }
 
-fn render_doctor_human(home_dir: &Path, state_dir: &Path, report: &DoctorReport) -> String {
+fn render_doctor_human(
+    home_dir: &Path,
+    state_dir: &Path,
+    report: &DoctorReport,
+    fix: bool,
+    repairs: &[DoctorRepair],
+) -> String {
     let gen_label = report.active_generation.map_or_else(|| String::from("none"), |id| id.to_string());
-    let mut out = format!(
+    let mut out = String::new();
+    if fix {
+        out.push_str(&format!("mantle home doctor --fix: applied {} repair(s)\n", repairs.len()));
+        for repair in repairs {
+            out.push_str(&format!("  [FIX ] {:<18} {} ({})\n", repair.kind, repair.path, repair.detail));
+        }
+    }
+    out.push_str(&format!(
         "mantle home doctor: status={} active_gen={gen_label} pass={} warn={} fail={} home={} state={}\n",
         status_label(report.status),
         report.summary.pass_count,
@@ -352,7 +652,7 @@ fn render_doctor_human(home_dir: &Path, state_dir: &Path, report: &DoctorReport)
         report.summary.fail_count,
         home_dir.display(),
         state_dir.display(),
-    );
+    ));
     for check in &report.checks {
         out.push_str(&format!("  [{:<4}] {:<20} {}\n", check_status_tag(check.status), check.name, check.detail));
     }

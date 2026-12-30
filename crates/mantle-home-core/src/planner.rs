@@ -1,6 +1,7 @@
 //! Pure deterministic reconciliation, diff, status, and rollback planners.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -136,6 +137,10 @@ pub struct HomeApplyPlan {
     pub user_units: Vec<PlannedUnitAction>,
     pub conflicts: Vec<HomeConflict>,
     pub reload_hooks_to_run: Vec<ScheduledReloadHook>,
+    #[serde(default)]
+    pub changed_units: Vec<String>,
+    #[serde(default)]
+    pub removed_units: Vec<String>,
     pub has_changes: bool,
 }
 
@@ -173,6 +178,10 @@ pub struct HomeRollbackPlan {
     pub user_units: Vec<RollbackUnitAction>,
     pub conflicts: Vec<HomeConflict>,
     pub reload_hooks_to_run: Vec<ScheduledReloadHook>,
+    #[serde(default)]
+    pub changed_units: Vec<String>,
+    #[serde(default)]
+    pub removed_units: Vec<String>,
 }
 
 /// Exact drift classification for `mantle home diff` and `mantle home status`.
@@ -328,9 +337,10 @@ pub fn plan_home_apply(
     plan_removed_units(&ctx, &mut accum);
 
     let reload_hooks_to_run = select_early_cutoff_hooks(manifest, active_gen, &accum.files);
+    let (changed_units, removed_units) = compute_apply_unit_lifecycle(manifest, active_gen, &accum.user_units);
     let manifest_blake3 = manifest.canonical_blake3();
     let has_changes =
-        compute_has_changes(active_gen, &manifest_blake3, &accum.files, &accum.user_units, &reload_hooks_to_run);
+        compute_has_changes(&ctx, &manifest_blake3, &accum, &reload_hooks_to_run, &changed_units, &removed_units);
 
     Ok(HomeApplyPlan {
         manifest_blake3,
@@ -342,6 +352,8 @@ pub fn plan_home_apply(
         user_units: accum.user_units,
         conflicts: accum.conflicts,
         reload_hooks_to_run,
+        changed_units,
+        removed_units,
         has_changes,
     })
 }
@@ -384,6 +396,8 @@ pub fn plan_home_rollback(
             user_units: Vec::new(),
             conflicts: Vec::new(),
             reload_hooks_to_run: Vec::new(),
+            changed_units: Vec::new(),
+            removed_units: Vec::new(),
         });
     }
 
@@ -405,6 +419,7 @@ pub fn plan_home_rollback(
     plan_rollback_files(&ctx, &mut accum);
     plan_rollback_units(&ctx, &mut accum);
     let reload_hooks_to_run = select_rollback_hooks(target, &accum.files);
+    let (changed_units, removed_units) = compute_rollback_unit_lifecycle(active, target, &accum.user_units);
 
     Ok(HomeRollbackPlan {
         from_generation: active_id,
@@ -415,6 +430,8 @@ pub fn plan_home_rollback(
         user_units: accum.user_units,
         conflicts: accum.conflicts,
         reload_hooks_to_run,
+        changed_units,
+        removed_units,
     })
 }
 
@@ -1704,22 +1721,94 @@ fn managed_record_mismatch(prev: &ManagedFileRecord, current: &FsEntryState) -> 
     }
 }
 
-fn compute_has_changes(
+fn compute_apply_unit_lifecycle(
+    manifest: &HomeManifest,
     active_gen: Option<&HomeGeneration>,
-    manifest_blake3: &str,
-    files: &[PlannedFileAction],
     user_units: &[PlannedUnitAction],
+) -> (Vec<String>, Vec<String>) {
+    let mut changed = BTreeSet::<String>::new();
+    let mut removed = BTreeSet::<String>::new();
+    for unit in user_units {
+        match unit.action {
+            PlanAction::Create | PlanAction::Update => {
+                changed.insert(unit.unit_name.clone());
+            }
+            PlanAction::Remove => {
+                removed.insert(unit.unit_name.clone());
+            }
+            PlanAction::Keep | PlanAction::SeedSkip | PlanAction::Conflict => {}
+        }
+    }
+    if let Some(active) = active_gen {
+        for pending in &active.pending_units {
+            if manifest.user_units.contains_key(pending) {
+                changed.insert(pending.clone());
+            }
+        }
+        for unit_name in active.user_units.keys() {
+            if !manifest.user_units.contains_key(unit_name) {
+                removed.insert(unit_name.clone());
+            }
+        }
+    }
+    (changed.into_iter().collect(), removed.into_iter().collect())
+}
+
+fn compute_rollback_unit_lifecycle(
+    active: &HomeGeneration,
+    target: &HomeGeneration,
+    user_units: &[RollbackUnitAction],
+) -> (Vec<String>, Vec<String>) {
+    let mut changed = BTreeSet::<String>::new();
+    let mut removed = BTreeSet::<String>::new();
+    for unit in user_units {
+        match unit.action {
+            PlanAction::Create | PlanAction::Update => {
+                if target.user_units.contains_key(&unit.unit_name) {
+                    changed.insert(unit.unit_name.clone());
+                }
+            }
+            PlanAction::Remove => {
+                removed.insert(unit.unit_name.clone());
+            }
+            PlanAction::Keep | PlanAction::SeedSkip | PlanAction::Conflict => {}
+        }
+    }
+    for unit_name in active.user_units.keys() {
+        if !target.user_units.contains_key(unit_name) {
+            removed.insert(unit_name.clone());
+        }
+    }
+    (changed.into_iter().collect(), removed.into_iter().collect())
+}
+
+fn compute_has_changes(
+    ctx: &PlanContext<'_>,
+    manifest_blake3: &str,
+    accum: &PlanAccum,
     reload_hooks_to_run: &[ScheduledReloadHook],
+    changed_units: &[String],
+    removed_units: &[String],
 ) -> bool {
-    let has_file_mutation = files
+    let has_file_mutation = accum
+        .files
         .iter()
         .any(|f| matches!(f.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
-    let has_unit_mutation = user_units
+    let has_unit_mutation = accum
+        .user_units
         .iter()
-        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
-    let has_manifest_change = active_gen.is_none_or(|record| record.manifest_blake3 != manifest_blake3);
+        .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove))
+        || !changed_units.is_empty()
+        || !removed_units.is_empty();
+    let has_manifest_change = ctx.active_gen.is_none_or(|record| {
+        record.manifest_blake3 != manifest_blake3 || record.enabled_user_units != ctx.manifest.enabled_user_units
+    });
     let has_pending_work = !reload_hooks_to_run.is_empty()
-        || active_gen.is_some_and(|record| !record.pending_hooks.is_empty() || !record.pending_credentials.is_empty());
+        || ctx.active_gen.is_some_and(|record| {
+            !record.pending_hooks.is_empty()
+                || !record.pending_credentials.is_empty()
+                || !record.pending_units.is_empty()
+        });
     has_file_mutation || has_unit_mutation || has_manifest_change || has_pending_work
 }
 

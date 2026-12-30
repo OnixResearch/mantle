@@ -24,6 +24,7 @@ pub const SYSTEMD_USER_UNIT_DIR: &str = ".config/systemd/user";
 pub const MAX_PACKAGES: u32 = 4_096;
 pub const MAX_FILES: u32 = 8_192;
 pub const MAX_USER_UNITS: u32 = 512;
+pub const MAX_ENABLED_UNIT_TARGETS: u32 = 8;
 pub const MAX_CREDENTIALS: u32 = 512;
 pub const MAX_RELOAD_HOOKS: u32 = 256;
 pub const MAX_HOOK_ARGS: u32 = 64;
@@ -260,6 +261,8 @@ pub struct HomeManifest {
     pub files: BTreeMap<String, HomeFileSpec>,
     #[serde(default = "default_empty_units")]
     pub user_units: BTreeMap<String, String>,
+    #[serde(default = "default_empty_enabled_units", skip_serializing_if = "BTreeMap::is_empty")]
+    pub enabled_user_units: BTreeMap<String, Vec<String>>,
     #[serde(default = "default_empty_credentials")]
     pub credentials: BTreeMap<String, CredentialSpec>,
     #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
@@ -306,8 +309,9 @@ impl HomeManifest {
         validate_reload_hooks(&self.reload_hooks)?;
         validate_files(&self.files, &self.reload_hooks)?;
         validate_user_units(&self.user_units)?;
+        validate_enabled_user_units(&self.enabled_user_units, &self.user_units)?;
         validate_credentials(&self.credentials)?;
-        validate_no_path_overlaps(&self.files, &self.user_units)?;
+        validate_no_path_overlaps(&self.files, &self.user_units, &self.enabled_user_units)?;
         Ok(())
     }
 
@@ -322,6 +326,7 @@ impl HomeManifest {
         hash_packages(&mut hasher, &self.packages);
         hash_files(&mut hasher, &self.files);
         hash_units(&mut hasher, &self.user_units);
+        hash_enabled_user_units(&mut hasher, &self.enabled_user_units);
         hash_credentials(&mut hasher, &self.credentials);
         hash_opt_str(&mut hasher, self.preflight_workflow.as_deref());
         hash_reload_hooks(&mut hasher, &self.reload_hooks);
@@ -337,6 +342,54 @@ pub fn content_blake3(bytes: &[u8]) -> String {
 /// Return the relative path under `$HOME` where a systemd user unit is materialized.
 pub fn unit_relative_path(unit_name: &str) -> String {
     format!("{SYSTEMD_USER_UNIT_DIR}/{unit_name}")
+}
+
+/// Return the relative path under `$HOME` where a `.wants` enablement symlink is materialized.
+pub fn unit_wants_relative_path(target: &str, unit_name: &str) -> String {
+    format!("{SYSTEMD_USER_UNIT_DIR}/{target}.wants/{unit_name}")
+}
+
+/// Validate a systemd target name (`^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}\.target$`, no `..`, `/`,
+/// `:`).
+pub fn validate_systemd_target_name(unit: &str, target: &str) -> Result<(), HomeError> {
+    if target.is_empty() || target.contains('\0') || target.chars().any(char::is_control) {
+        return Err(HomeError::InvalidSystemdTarget {
+            unit: unit.to_string(),
+            target: target.to_string(),
+            reason: String::from("target name must not be empty or contain control characters"),
+        });
+    }
+    if target.contains('/') || target.contains('\\') || target.contains("..") || target.contains(':') {
+        return Err(HomeError::InvalidSystemdTarget {
+            unit: unit.to_string(),
+            target: target.to_string(),
+            reason: String::from("target name must not contain '/', '\\\\', ':', or '..'"),
+        });
+    }
+    let Some(stem) = target.strip_suffix(".target") else {
+        return Err(HomeError::InvalidSystemdTarget {
+            unit: unit.to_string(),
+            target: target.to_string(),
+            reason: String::from("target name must end with '.target'"),
+        });
+    };
+    if stem.is_empty() || stem.len() > 128 {
+        return Err(HomeError::InvalidSystemdTarget {
+            unit: unit.to_string(),
+            target: target.to_string(),
+            reason: String::from("target name stem must be 1..=128 ASCII characters"),
+        });
+    }
+    let is_first_ok = stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric);
+    let is_rest_ok = stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+    if !is_first_ok || !is_rest_ok || stem.ends_with('.') {
+        return Err(HomeError::InvalidSystemdTarget {
+            unit: unit.to_string(),
+            target: target.to_string(),
+            reason: String::from("target name must match ^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}\\.target$ without '..'"),
+        });
+    }
+    Ok(())
 }
 
 /// Validate a 64-character lowercase hex BLAKE3 digest.
@@ -653,6 +706,40 @@ fn validate_user_units(units: &BTreeMap<String, String>) -> Result<(), HomeError
     Ok(())
 }
 
+pub(crate) fn validate_enabled_user_units<V>(
+    enabled: &BTreeMap<String, Vec<String>>,
+    declared_units: &BTreeMap<String, V>,
+) -> Result<(), HomeError> {
+    check_count_bound(enabled.len(), MAX_USER_UNITS, "enabled_user_units")?;
+    for (unit_name, targets) in enabled {
+        validate_unit_name(unit_name)?;
+        if !declared_units.contains_key(unit_name) {
+            return Err(HomeError::UnknownEnabledUnit {
+                unit: unit_name.clone(),
+            });
+        }
+        if targets.is_empty() {
+            return Err(HomeError::InvalidSystemdTarget {
+                unit: unit_name.clone(),
+                target: String::new(),
+                reason: String::from("enabled_user_units target list must not be empty"),
+            });
+        }
+        check_count_bound(targets.len(), MAX_ENABLED_UNIT_TARGETS, "enabled_user_units.targets")?;
+        let mut seen = BTreeSet::<&str>::new();
+        for target in targets {
+            validate_systemd_target_name(unit_name, target)?;
+            if !seen.insert(target.as_str()) {
+                return Err(HomeError::DuplicateEnabledTarget {
+                    unit: unit_name.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 const MAX_VAULT_HOST_BYTES: u32 = 64;
 
 fn validate_vault_scope(field: &str, scope: &str) -> Result<(), HomeError> {
@@ -751,6 +838,7 @@ fn validate_credentials(credentials: &BTreeMap<String, CredentialSpec>) -> Resul
 fn validate_no_path_overlaps(
     files: &BTreeMap<String, HomeFileSpec>,
     units: &BTreeMap<String, String>,
+    enabled_units: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), HomeError> {
     let mut all_paths = BTreeSet::<String>::new();
     for path in files.keys() {
@@ -762,6 +850,14 @@ fn validate_no_path_overlaps(
         let rel = unit_relative_path(unit_name);
         if !all_paths.insert(rel.clone()) {
             return Err(HomeError::DuplicateTargetPath { path: rel });
+        }
+    }
+    for (unit_name, targets) in enabled_units {
+        for target in targets {
+            let rel = unit_wants_relative_path(target, unit_name);
+            if !all_paths.insert(rel.clone()) {
+                return Err(HomeError::DuplicateTargetPath { path: rel });
+            }
         }
     }
     check_path_set_overlaps(&all_paths)
@@ -1066,6 +1162,17 @@ fn hash_units(hasher: &mut blake3::Hasher, units: &BTreeMap<String, String>) {
     }
 }
 
+fn hash_enabled_user_units(hasher: &mut blake3::Hasher, enabled: &BTreeMap<String, Vec<String>>) {
+    hash_len(hasher, enabled.len());
+    for (unit_name, targets) in enabled {
+        hash_str(hasher, unit_name);
+        hash_len(hasher, targets.len());
+        for target in targets {
+            hash_str(hasher, target);
+        }
+    }
+}
+
 fn hash_credentials(hasher: &mut blake3::Hasher, credentials: &BTreeMap<String, CredentialSpec>) {
     hash_len(hasher, credentials.len());
     for (name, cred) in credentials {
@@ -1107,6 +1214,10 @@ fn default_empty_files() -> BTreeMap<String, HomeFileSpec> {
 }
 
 fn default_empty_units() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+pub(crate) fn default_empty_enabled_units() -> BTreeMap<String, Vec<String>> {
     BTreeMap::new()
 }
 

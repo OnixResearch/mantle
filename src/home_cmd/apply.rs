@@ -49,6 +49,12 @@ use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::validate_cli_path;
 use crate::home_cmd::manifest_io::verify_home_target_no_symlink_escape;
 use crate::home_cmd::manifest_io::verify_no_symlink_escape;
+use crate::home_cmd::profile::cleanup_profile_dir;
+use crate::home_cmd::profile::materialize_generation_profile;
+use crate::home_cmd::profile::profile_symlink_matches;
+use crate::home_cmd::profile::prune_orphaned_profiles;
+use crate::home_cmd::profile::scan_package_bins;
+use crate::home_cmd::profile::update_home_profile_symlink;
 use crate::home_cmd::storage::atomic_write_bytes;
 use crate::home_cmd::storage::atomic_write_symlink;
 use crate::home_cmd::storage::ensure_private_dir;
@@ -58,6 +64,9 @@ use crate::home_cmd::storage::read_optional_ledger;
 use crate::home_cmd::storage::read_verified_blob;
 use crate::home_cmd::storage::store_blob;
 use crate::home_cmd::storage::write_ledger_atomically;
+use crate::home_cmd::systemd::reconcile_wants_symlinks;
+use crate::home_cmd::systemd::sync_user_systemd_units;
+use crate::home_cmd::systemd::wants_symlinks_in_sync;
 
 const LATTICE_BIN: &str = "lattice";
 const MANTLE_BIN_ENV: &str = "MANTLE_BIN";
@@ -99,6 +108,7 @@ pub(super) struct ApplyRequest<'a> {
     pub(super) home_dir: &'a Path,
     pub(super) state_dir: &'a Path,
     pub(super) runtime_dir: Option<&'a Path>,
+    pub(super) store_prefix: Option<&'a Path>,
     pub(super) expectation: GenerationExpectation,
     pub(super) conflict_policy: ConflictPolicy,
     pub(super) preflight_policy: PreflightPolicy,
@@ -130,6 +140,10 @@ pub(super) struct ApplyOutcome {
     pub(super) plan: HomeApplyPlan,
     pub(super) hooks_executed: Vec<HookRunRecord>,
     pub(super) hooks_skipped: Vec<ScheduledReloadHook>,
+    pub(super) units_reloaded: Vec<String>,
+    pub(super) units_skipped: Vec<String>,
+    pub(super) profile_dir: Option<String>,
+    pub(super) profile_bins_count: usize,
     pub(super) credentials_materialized: Vec<String>,
     pub(super) credentials_skipped: Vec<String>,
     pub(super) error: Option<String>,
@@ -145,12 +159,15 @@ pub(super) struct RollbackOutcome {
     pub(super) is_noop: bool,
     pub(super) plan: HomeRollbackPlan,
     pub(super) hooks_executed: Vec<HookRunRecord>,
+    pub(super) units_reloaded: Vec<String>,
+    pub(super) units_skipped: Vec<String>,
+    pub(super) profile_dir: Option<String>,
     pub(super) error: Option<String>,
 }
 
-struct JournalEntry {
-    rel_path: String,
-    previous: BackupEntry,
+pub(super) struct JournalEntry {
+    pub(super) rel_path: String,
+    pub(super) previous: BackupEntry,
 }
 
 /// Execute transactional `mantle home apply` with fail-closed conflicts, CAS fence, optional
@@ -200,6 +217,11 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
             .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
     let has_manifest_change = ledger.active().is_none_or(|g| g.manifest_blake3 != plan.manifest_blake3);
     let has_hooks_to_flush = req.hooks_policy == HooksPolicy::Run && !plan.reload_hooks_to_run.is_empty();
+    let has_units_to_flush =
+        req.hooks_policy == HooksPolicy::Run && (!plan.changed_units.is_empty() || !plan.removed_units.is_empty());
+    let has_wants_drift = !wants_symlinks_in_sync(req.home_dir, &req.manifest.enabled_user_units);
+    let has_profile_drift =
+        !profile_symlink_matches(req.home_dir, ledger.active().and_then(|g| g.profile_dir.as_deref()));
     let has_creds_to_materialize = !req.manifest.credentials.is_empty()
         && req.credentials_policy == CredentialsPolicy::Materialize
         && (ledger.active().is_some_and(|g| !g.pending_credentials.is_empty())
@@ -209,6 +231,9 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
         || has_file_or_unit_mutation
         || has_manifest_change
         || has_hooks_to_flush
+        || has_units_to_flush
+        || has_wants_drift
+        || has_profile_drift
         || has_creds_to_materialize;
 
     if !needs_apply {
@@ -217,11 +242,18 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
         } else {
             Vec::new()
         };
+        let skipped_units = if req.hooks_policy == HooksPolicy::Skip {
+            plan.changed_units.clone()
+        } else {
+            Vec::new()
+        };
         let skipped_creds = if req.credentials_policy == CredentialsPolicy::Skip {
             req.manifest.credentials.keys().cloned().collect()
         } else {
             Vec::new()
         };
+        let active_profile_dir = ledger.active().and_then(|g| g.profile_dir.clone());
+        let active_profile_bins = ledger.active().map_or(0, |g| g.profile_bins.len());
         return Ok(ApplyOutcome {
             ok: true,
             applied: false,
@@ -233,6 +265,10 @@ pub(super) fn execute_apply(req: &ApplyRequest<'_>) -> Result<ApplyOutcome, RunE
             plan,
             hooks_executed: Vec::new(),
             hooks_skipped: skipped_hooks,
+            units_reloaded: Vec::new(),
+            units_skipped: skipped_units,
+            profile_dir: active_profile_dir,
+            profile_bins_count: active_profile_bins,
             credentials_materialized: Vec::new(),
             credentials_skipped: skipped_creds,
             error: None,
@@ -261,6 +297,7 @@ pub(super) fn execute_rollback(
     if !plan.conflicts.is_empty() {
         return Ok(rollback_conflict_outcome(plan));
     }
+    let target_profile_dir = ledger.generations.get(&plan.target_generation).and_then(|g| g.profile_dir.clone());
     if plan.is_noop {
         return Ok(RollbackOutcome {
             ok: true,
@@ -270,24 +307,52 @@ pub(super) fn execute_rollback(
             is_noop: true,
             plan,
             hooks_executed: Vec::new(),
+            units_reloaded: Vec::new(),
+            units_skipped: Vec::new(),
+            profile_dir: target_profile_dir,
             error: None,
         });
     }
+
+    let active_enabled = ledger
+        .generations
+        .get(&plan.from_generation)
+        .map(|g| g.enabled_user_units.clone())
+        .unwrap_or_default();
+    let target_enabled = ledger
+        .generations
+        .get(&plan.target_generation)
+        .map(|g| g.enabled_user_units.clone())
+        .unwrap_or_default();
 
     preflight_verify_rollback_blobs(state_dir, &plan)?;
     fs::create_dir_all(home_dir)
         .map_err(|err| RunError::Internal(format!("creating home directory '{}': {err}", home_dir.display())))?;
 
-    let journal_cap = plan.files.len().saturating_add(plan.user_units.len());
+    let journal_cap = plan.files.len().saturating_add(plan.user_units.len()).saturating_add(8);
     let mut journal = Vec::<JournalEntry>::with_capacity(journal_cap);
     let units_changed = plan
         .user_units
         .iter()
         .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
 
-    if let Err(err) = apply_rollback_mutations(home_dir, state_dir, &plan, &mut journal) {
+    let target_profile_path = target_profile_dir
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_dir()));
+
+    let mut wants_changed = false;
+    let mutate_res = apply_rollback_mutations(home_dir, state_dir, &plan, &mut journal)
+        .and_then(|()| {
+            wants_changed =
+                reconcile_wants_symlinks(home_dir, state_dir, Some(&active_enabled), &target_enabled, &mut journal)?;
+            Ok(())
+        })
+        .and_then(|()| update_home_profile_symlink(home_dir, state_dir, target_profile_path, &mut journal));
+
+    if let Err(err) = mutate_res {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
-        maybe_daemon_reload_user_systemd(home_dir, units_changed);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed || wants_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(RollbackOutcome {
             ok: false,
@@ -297,16 +362,20 @@ pub(super) fn execute_rollback(
             is_noop: false,
             plan,
             hooks_executed: Vec::new(),
+            units_reloaded: Vec::new(),
+            units_skipped: Vec::new(),
+            profile_dir: None,
             error: Some(detail),
         });
     }
 
-    maybe_daemon_reload_user_systemd(home_dir, units_changed);
+    let systemd_sync =
+        sync_user_systemd_units(home_dir, &plan.changed_units, &plan.removed_units, wants_changed, false);
 
     let (hooks_executed, hook_failure) = run_scheduled_hooks(home_dir, &plan.reload_hooks_to_run);
     if let Some(fail_msg) = hook_failure {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
-        maybe_daemon_reload_user_systemd(home_dir, units_changed);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed || wants_changed);
         let detail = combine_rollback_message(&fail_msg, rb_err);
         return Ok(RollbackOutcome {
             ok: false,
@@ -316,6 +385,9 @@ pub(super) fn execute_rollback(
             is_noop: false,
             plan,
             hooks_executed,
+            units_reloaded: systemd_sync.units_reloaded,
+            units_skipped: systemd_sync.units_skipped,
+            profile_dir: None,
             error: Some(detail),
         });
     }
@@ -323,7 +395,7 @@ pub(super) fn execute_rollback(
     ledger.active_generation = Some(plan.target_generation);
     if let Err(err) = write_ledger_atomically(state_dir, &ledger) {
         let rb_err = rollback_journal(home_dir, state_dir, &journal);
-        maybe_daemon_reload_user_systemd(home_dir, units_changed);
+        maybe_daemon_reload_user_systemd(home_dir, units_changed || wants_changed);
         return Err(RunError::Internal(combine_rollback_message(err.message(), rb_err)));
     }
 
@@ -335,6 +407,9 @@ pub(super) fn execute_rollback(
         is_noop: false,
         plan,
         hooks_executed,
+        units_reloaded: systemd_sync.units_reloaded,
+        units_skipped: systemd_sync.units_skipped,
+        profile_dir: target_profile_path.map(|p| p.display().to_string()),
         error: None,
     })
 }
@@ -345,6 +420,14 @@ fn commit_apply_transaction(
     plan: HomeApplyPlan,
     is_preflight_ran: bool,
 ) -> Result<ApplyOutcome, RunError> {
+    // Validate packages & detect binary collisions BEFORE mutating any `$HOME` files.
+    let profile_bins = match scan_package_bins(&req.manifest.packages, req.store_prefix) {
+        Ok(bins) => bins,
+        Err(err) => {
+            return Ok(preflight_apply_failure(plan, is_preflight_ran, err.message().to_string()));
+        }
+    };
+
     // Validate tmpfs runtime dir & fetch Iroh credentials BEFORE mutating any `$HOME` files so
     // non-tmpfs runtime dirs or unreachable vaults fail closed without side effects.
     let prepared_creds =
@@ -363,16 +446,43 @@ fn commit_apply_transaction(
         .map_err(|err| RunError::Internal(format!("creating home directory '{}': {err}", req.home_dir.display())))?;
 
     let mut staged = stage_generation_blobs(req.manifest, req.state_dir, &plan)?;
-    let journal_cap = plan.files.len().saturating_add(plan.user_units.len());
+    let new_gen_id = plan.next_generation;
+    let staged_profile_dir = if !req.manifest.packages.is_empty() {
+        Some(materialize_generation_profile(req.state_dir, new_gen_id, &profile_bins)?)
+    } else {
+        None
+    };
+
+    let journal_cap = plan.files.len().saturating_add(plan.user_units.len()).saturating_add(8);
     let mut journal = Vec::<JournalEntry>::with_capacity(journal_cap);
     let units_changed = plan
         .user_units
         .iter()
         .any(|u| matches!(u.action, PlanAction::Create | PlanAction::Update | PlanAction::Remove));
+    let prev_enabled = ledger.active().map(|g| g.enabled_user_units.clone());
 
-    if let Err(err) = apply_planned_mutations(req, &plan, &mut staged, &mut journal) {
+    let mut wants_changed = false;
+    let mutate_res = apply_planned_mutations(req, &plan, &mut staged, &mut journal)
+        .and_then(|()| {
+            wants_changed = reconcile_wants_symlinks(
+                req.home_dir,
+                req.state_dir,
+                prev_enabled.as_ref(),
+                &req.manifest.enabled_user_units,
+                &mut journal,
+            )?;
+            Ok(())
+        })
+        .and_then(|()| {
+            update_home_profile_symlink(req.home_dir, req.state_dir, staged_profile_dir.as_deref(), &mut journal)
+        });
+
+    if let Err(err) = mutate_res {
         let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
-        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+        if let Some(ref dir) = staged_profile_dir {
+            cleanup_profile_dir(dir);
+        }
+        maybe_daemon_reload_user_systemd(req.home_dir, units_changed || wants_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, Vec::new(), detail));
     }
@@ -382,7 +492,10 @@ fn commit_apply_transaction(
             Ok(names) => (names, Vec::new(), Vec::new()),
             Err(err) => {
                 let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
-                maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+                if let Some(ref dir) = staged_profile_dir {
+                    cleanup_profile_dir(dir);
+                }
+                maybe_daemon_reload_user_systemd(req.home_dir, units_changed || wants_changed);
                 let detail = combine_rollback_message(err.message(), rb_err);
                 return Ok(rollback_apply_outcome(plan, is_preflight_ran, Vec::new(), detail));
             }
@@ -394,9 +507,16 @@ fn commit_apply_transaction(
         (Vec::new(), Vec::new(), Vec::new())
     };
 
-    maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+    let skip_hooks = req.hooks_policy == HooksPolicy::Skip;
+    let systemd_sync =
+        sync_user_systemd_units(req.home_dir, &plan.changed_units, &plan.removed_units, wants_changed, skip_hooks);
+    let pending_units = if skip_hooks {
+        plan.changed_units.clone()
+    } else {
+        Vec::new()
+    };
 
-    let (hooks_executed, hooks_skipped, pending_hooks) = if req.hooks_policy == HooksPolicy::Skip {
+    let (hooks_executed, hooks_skipped, pending_hooks) = if skip_hooks {
         let mut pending: Vec<String> = plan.reload_hooks_to_run.iter().map(|h| h.name.clone()).collect();
         pending.sort();
         pending.dedup();
@@ -405,30 +525,49 @@ fn commit_apply_transaction(
         let (executed, hook_failure) = run_scheduled_hooks(req.home_dir, &plan.reload_hooks_to_run);
         if let Some(fail_msg) = hook_failure {
             let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
-            maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+            if let Some(ref dir) = staged_profile_dir {
+                cleanup_profile_dir(dir);
+            }
+            maybe_daemon_reload_user_systemd(req.home_dir, units_changed || wants_changed);
             let detail = combine_rollback_message(&fail_msg, rb_err);
             return Ok(rollback_apply_outcome(plan, is_preflight_ran, executed, detail));
         }
         (executed, Vec::new(), Vec::new())
     };
 
-    let new_gen_id = plan.next_generation;
-    let generation = build_generation_record(req.manifest, &plan, staged, pending_hooks, pending_credentials);
+    let profile_bins_count = profile_bins.len();
+    let profile_dir_str = staged_profile_dir.as_ref().map(|p| p.display().to_string());
+    let generation = build_generation_record(BuildGenerationInputs {
+        manifest: req.manifest,
+        plan: &plan,
+        staged,
+        profile_bins,
+        profile_dir: profile_dir_str.clone(),
+        pending_hooks,
+        pending_credentials,
+        pending_units,
+    });
     let pruned = ledger.prune_oldest_non_active(MAX_GENERATIONS.saturating_sub(1));
     ledger.generations.insert(new_gen_id, generation);
     ledger.active_generation = Some(new_gen_id);
     ledger.next_generation = new_gen_id.saturating_add(1);
     if let Err(err) = write_ledger_atomically(req.state_dir, ledger) {
         let rb_err = rollback_journal(req.home_dir, req.state_dir, &journal);
-        maybe_daemon_reload_user_systemd(req.home_dir, units_changed);
+        if let Some(ref dir) = staged_profile_dir {
+            cleanup_profile_dir(dir);
+        }
+        maybe_daemon_reload_user_systemd(req.home_dir, units_changed || wants_changed);
         let detail = combine_rollback_message(err.message(), rb_err);
         return Ok(rollback_apply_outcome(plan, is_preflight_ran, hooks_executed, detail));
     }
 
-    if !pruned.is_empty()
-        && let Err(err) = gc_unreferenced_blobs(req.state_dir, ledger)
-    {
-        tracing::debug!("post-prune blob GC warning: {}", err.message());
+    if !pruned.is_empty() {
+        if let Err(err) = gc_unreferenced_blobs(req.state_dir, ledger) {
+            tracing::debug!("post-prune blob GC warning: {}", err.message());
+        }
+        if let Err(err) = prune_orphaned_profiles(req.state_dir, ledger) {
+            tracing::debug!("post-prune profile GC warning: {}", err.message());
+        }
     }
 
     Ok(ApplyOutcome {
@@ -442,6 +581,10 @@ fn commit_apply_transaction(
         plan,
         hooks_executed,
         hooks_skipped,
+        units_reloaded: systemd_sync.units_reloaded,
+        units_skipped: systemd_sync.units_skipped,
+        profile_dir: profile_dir_str,
+        profile_bins_count,
         credentials_materialized,
         credentials_skipped,
         error: None,
@@ -736,7 +879,7 @@ fn materialize_file_record(state_dir: &Path, dest: &Path, record: &ManagedFileRe
     }
 }
 
-fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<BackupEntry, RunError> {
+pub(super) fn capture_live_backup(full_path: &Path, state_dir: &Path) -> Result<BackupEntry, RunError> {
     let meta = match fs::symlink_metadata(full_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BackupEntry::Absent),
@@ -802,7 +945,7 @@ fn restore_backup_entry(state_dir: &Path, dest: &Path, entry: &BackupEntry) -> R
     }
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<(), RunError> {
+pub(super) fn remove_file_if_exists(path: &Path) -> Result<(), RunError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1231,26 +1374,35 @@ fn verify_path_is_tmpfs_or_ramfs(_dir: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
-fn build_generation_record(
-    manifest: &HomeManifest,
-    plan: &HomeApplyPlan,
+struct BuildGenerationInputs<'a> {
+    manifest: &'a HomeManifest,
+    plan: &'a HomeApplyPlan,
     staged: StagedGeneration,
+    profile_bins: BTreeMap<String, String>,
+    profile_dir: Option<String>,
     pending_hooks: Vec<String>,
     pending_credentials: Vec<String>,
-) -> HomeGeneration {
+    pending_units: Vec<String>,
+}
+
+fn build_generation_record(inputs: BuildGenerationInputs<'_>) -> HomeGeneration {
     HomeGeneration {
-        generation: plan.next_generation,
-        parent_generation: plan.from_generation,
-        user: manifest.user.clone(),
-        manifest_blake3: plan.manifest_blake3.clone(),
-        packages: manifest.packages.clone(),
-        files: staged.file_records,
-        user_units: staged.unit_records,
-        credentials: manifest.credentials.clone(),
-        reload_hooks: manifest.reload_hooks.clone(),
-        backup_blobs: staged.backup_blobs,
-        pending_hooks,
-        pending_credentials,
+        generation: inputs.plan.next_generation,
+        parent_generation: inputs.plan.from_generation,
+        user: inputs.manifest.user.clone(),
+        manifest_blake3: inputs.plan.manifest_blake3.clone(),
+        packages: inputs.manifest.packages.clone(),
+        profile_bins: inputs.profile_bins,
+        profile_dir: inputs.profile_dir,
+        files: inputs.staged.file_records,
+        user_units: inputs.staged.unit_records,
+        enabled_user_units: inputs.manifest.enabled_user_units.clone(),
+        credentials: inputs.manifest.credentials.clone(),
+        reload_hooks: inputs.manifest.reload_hooks.clone(),
+        backup_blobs: inputs.staged.backup_blobs,
+        pending_hooks: inputs.pending_hooks,
+        pending_credentials: inputs.pending_credentials,
+        pending_units: inputs.pending_units,
     }
 }
 
@@ -1268,6 +1420,10 @@ fn preflight_apply_failure(plan: HomeApplyPlan, is_preflight_ran: bool, error: S
         plan,
         hooks_executed: Vec::new(),
         hooks_skipped: Vec::new(),
+        units_reloaded: Vec::new(),
+        units_skipped: Vec::new(),
+        profile_dir: None,
+        profile_bins_count: 0,
         credentials_materialized: Vec::new(),
         credentials_skipped: Vec::new(),
         error: Some(error),
@@ -1289,6 +1445,10 @@ fn conflict_outcome(plan: HomeApplyPlan) -> ApplyOutcome {
         plan,
         hooks_executed: Vec::new(),
         hooks_skipped: Vec::new(),
+        units_reloaded: Vec::new(),
+        units_skipped: Vec::new(),
+        profile_dir: None,
+        profile_bins_count: 0,
         credentials_materialized: Vec::new(),
         credentials_skipped: Vec::new(),
         error: Some(format!(
@@ -1308,6 +1468,9 @@ fn rollback_conflict_outcome(plan: HomeRollbackPlan) -> RollbackOutcome {
         is_noop: false,
         plan,
         hooks_executed: Vec::new(),
+        units_reloaded: Vec::new(),
+        units_skipped: Vec::new(),
+        profile_dir: None,
         error: Some(format!(
             "refused to roll back: {count} fail-closed conflict(s) detected (pass --adopt to overwrite drifted or unmanaged targets)"
         )),
@@ -1333,6 +1496,10 @@ fn rollback_apply_outcome(
         plan,
         hooks_executed,
         hooks_skipped: Vec::new(),
+        units_reloaded: Vec::new(),
+        units_skipped: Vec::new(),
+        profile_dir: None,
+        profile_bins_count: 0,
         credentials_materialized: Vec::new(),
         credentials_skipped: Vec::new(),
         error: Some(error),
@@ -1384,6 +1551,7 @@ mod tests {
             packages: Vec::new(),
             files,
             user_units: BTreeMap::new(),
+            enabled_user_units: BTreeMap::new(),
             credentials: BTreeMap::new(),
             preflight_workflow: None,
             reload_hooks: BTreeMap::new(),

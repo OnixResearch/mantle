@@ -26,6 +26,9 @@ pub fn render_manifest_nickel(manifest: &HomeManifest) -> String {
     render_packages(&mut out, &manifest.packages);
     render_files(&mut out, &manifest.files);
     render_user_units(&mut out, &manifest.user_units);
+    if !manifest.enabled_user_units.is_empty() {
+        render_enabled_user_units(&mut out, &manifest.enabled_user_units);
+    }
     render_credentials(&mut out, &manifest.credentials);
     if let Some(preflight) = &manifest.preflight_workflow {
         push_str_field(&mut out, "  ", "preflight_workflow", preflight);
@@ -104,6 +107,23 @@ fn render_user_units(out: &mut String, user_units: &BTreeMap<String, String>) {
         out.push_str(" = ");
         push_nickel_string(out, body);
         out.push_str(",\n");
+    }
+    out.push_str("  },\n");
+}
+
+fn render_enabled_user_units(out: &mut String, enabled: &BTreeMap<String, Vec<String>>) {
+    out.push_str("  enabled_user_units = {\n");
+    for (unit_name, targets) in enabled {
+        out.push_str("    ");
+        push_nickel_string(out, unit_name);
+        out.push_str(" = [");
+        for (idx, target) in targets.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            push_nickel_string(out, target);
+        }
+        out.push_str("],\n");
     }
     out.push_str("  },\n");
 }

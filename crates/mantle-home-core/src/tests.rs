@@ -130,6 +130,7 @@ fn sample_manifest() -> HomeManifest {
         ],
         files,
         user_units,
+        enabled_user_units: BTreeMap::new(),
         credentials,
         preflight_workflow: Some(String::from("workflows/home-verify.ncl")),
         reload_hooks,
@@ -169,13 +170,17 @@ fn ledger_from_manifest(manifest: &HomeManifest, generation: u64, parent: Option
         user: manifest.user.clone(),
         manifest_blake3: manifest.canonical_blake3(),
         packages: manifest.packages.clone(),
+        profile_bins: BTreeMap::new(),
+        profile_dir: None,
         files,
         user_units,
+        enabled_user_units: manifest.enabled_user_units.clone(),
         credentials: manifest.credentials.clone(),
         reload_hooks: manifest.reload_hooks.clone(),
         backup_blobs: BTreeMap::new(),
         pending_hooks: Vec::new(),
         pending_credentials: Vec::new(),
+        pending_units: Vec::new(),
     };
     let mut generations = BTreeMap::new();
     generations.insert(generation, record);
@@ -1513,4 +1518,116 @@ fn plan_home_apply_merges_pending_hooks_from_active_generation() {
     assert_eq!(flush_plan.reload_hooks_to_run.len(), 1);
     assert_eq!(flush_plan.reload_hooks_to_run[0].name, "niri-reload");
     assert!(flush_plan.has_changes);
+}
+
+#[test]
+fn enabled_user_units_validation_fails_closed_on_invalid_units_and_targets() {
+    let mut valid = sample_manifest();
+    valid.enabled_user_units.insert(String::from("onix-sync.service"), vec![
+        String::from("default.target"),
+        String::from("graphical-session.target"),
+    ]);
+    valid.validate().expect("valid enabled_user_units");
+
+    // Undeclared unit rejected.
+    let mut unknown = sample_manifest();
+    unknown
+        .enabled_user_units
+        .insert(String::from("missing.service"), vec![String::from("default.target")]);
+    assert!(matches!(unknown.validate(), Err(HomeError::UnknownEnabledUnit { unit }) if unit == "missing.service"));
+
+    // Empty target list rejected.
+    let mut empty_targets = sample_manifest();
+    empty_targets.enabled_user_units.insert(String::from("onix-sync.service"), Vec::new());
+    assert!(matches!(empty_targets.validate(), Err(HomeError::InvalidSystemdTarget { .. })));
+
+    // Duplicate target rejected.
+    let mut dup_target = sample_manifest();
+    dup_target.enabled_user_units.insert(String::from("onix-sync.service"), vec![
+        String::from("default.target"),
+        String::from("default.target"),
+    ]);
+    assert!(matches!(dup_target.validate(), Err(HomeError::DuplicateEnabledTarget { .. })));
+
+    // Too many targets (> 8) rejected.
+    let mut too_many = sample_manifest();
+    too_many
+        .enabled_user_units
+        .insert(String::from("onix-sync.service"), (0..9).map(|idx| alloc::format!("t{idx}.target")).collect());
+    assert!(matches!(too_many.validate(), Err(HomeError::BoundExceeded { .. })));
+
+    // Traversal, slash, colon, non-.target, leading dash/dot rejected.
+    for bad in [
+        "../evil.target",
+        "sub/default.target",
+        "foo:bar.target",
+        "default.service",
+        "-bad.target",
+        ".hidden.target",
+        "a..b.target",
+        "foo..target",
+    ] {
+        let mut m = sample_manifest();
+        m.enabled_user_units.insert(String::from("onix-sync.service"), vec![String::from(bad)]);
+        assert!(
+            matches!(m.validate(), Err(HomeError::InvalidSystemdTarget { .. })),
+            "target '{bad}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn plan_home_apply_computes_changed_removed_and_flushes_pending_units() {
+    let mut manifest = sample_manifest();
+    manifest.user_units.insert(
+        String::from("onix-other.service"),
+        String::from("[Unit]\nDescription=Other\n[Service]\nExecStart=/usr/bin/true\n"),
+    );
+    let mut ledger = ledger_from_manifest(&manifest, 1, None);
+    let snap = snapshot_matching_manifest(&manifest);
+
+    // In sync with no pending_units -> both lists empty.
+    let clean = plan_home_apply(&manifest, Some(&ledger), &snap, ConflictPolicy::FailClosed).expect("clean");
+    assert!(clean.changed_units.is_empty());
+    assert!(clean.removed_units.is_empty());
+    assert!(!clean.has_changes);
+
+    // Pending unit recorded from prior --skip-hooks -> merged into changed_units.
+    ledger.generations.get_mut(&1).expect("gen 1").pending_units.push(String::from("onix-sync.service"));
+    let flushed = plan_home_apply(&manifest, Some(&ledger), &snap, ConflictPolicy::FailClosed).expect("flushed");
+    assert_eq!(flushed.changed_units, vec![String::from("onix-sync.service")]);
+    assert!(flushed.removed_units.is_empty());
+    assert!(flushed.has_changes);
+
+    // Updating one unit + removing another reports exact early-cutoff changed/removed sets.
+    ledger.generations.get_mut(&1).expect("gen 1").pending_units.clear();
+    let mut updated = manifest.clone();
+    updated.user_units.insert(
+        String::from("onix-sync.service"),
+        String::from("[Unit]\nDescription=Updated\n[Service]\nExecStart=/usr/bin/true\n"),
+    );
+    updated.user_units.remove("onix-other.service");
+    let delta = plan_home_apply(&updated, Some(&ledger), &snap, ConflictPolicy::FailClosed).expect("delta");
+    assert_eq!(delta.changed_units, vec![String::from("onix-sync.service")]);
+    assert_eq!(delta.removed_units, vec![String::from("onix-other.service")]);
+    assert!(delta.has_changes);
+}
+
+#[test]
+fn ledger_round_trips_profile_bins_profile_dir_enabled_and_pending_units() {
+    let mut manifest = sample_manifest();
+    manifest
+        .enabled_user_units
+        .insert(String::from("onix-sync.service"), vec![String::from("default.target")]);
+    let mut ledger = ledger_from_manifest(&manifest, 1, None);
+    let gen1 = ledger.generations.get_mut(&1).expect("gen 1");
+    gen1.profile_bins.insert(String::from("rg"), String::from("/mantle/store/abc123-ripgrep/bin/rg"));
+    gen1.profile_dir = Some(String::from("/home/brittonr/.local/state/mantle-home/profiles/gen-1"));
+    gen1.pending_units.push(String::from("onix-sync.service"));
+
+    ledger.validate().expect("valid ledger");
+    let json = serde_json::to_string(&ledger).expect("serialize");
+    let parsed: HomeLedger = serde_json::from_str(&json).expect("deserialize");
+    parsed.validate().expect("re-validate");
+    assert_eq!(parsed, ledger);
 }
