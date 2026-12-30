@@ -9,21 +9,28 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use mantle_application_contract::OutputFormat;
+use mantle_home_core::FileOwnershipMode;
 use mantle_home_core::HM_IMPORT_MAX_FILE_BYTES;
+use mantle_home_core::HM_IMPORT_MAX_STORE_ASSET_BYTES;
 use mantle_home_core::HmEntryDisposition;
 use mantle_home_core::HmImportSummary;
 use mantle_home_core::HmImportedFile;
 use mantle_home_core::HmSkipReason;
 use mantle_home_core::HmSkippedEntry;
 use mantle_home_core::HomeManifest;
+use mantle_home_core::INLINE_STORE_FILE_THRESHOLD_BYTES;
 use mantle_home_core::build_imported_manifest;
 use mantle_home_core::classify_hm_entry;
+use mantle_home_core::content_blake3;
+use mantle_home_core::is_store_backed_path;
+use mantle_home_core::is_systemd_wants_dir;
 use mantle_home_core::render_manifest_nickel;
 use serde::Serialize;
 
 use crate::cli::args::HomeImportFormat;
 use crate::cli::current_dir_or_error;
 use crate::errors::RunError;
+use crate::home_cmd::manifest_io::hash_file_blake3_bounded;
 use crate::home_cmd::manifest_io::metadata_mode;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::validate_cli_path;
@@ -347,45 +354,31 @@ fn visit_symlink_entry(
     accum: &mut WalkAccum,
     child_dirs: &mut Vec<WalkFrame>,
 ) -> Result<(), RunError> {
-    if let HmEntryDisposition::Skip(reason) = classify_hm_entry(&rel_path) {
-        accum.skipped.push(HmSkippedEntry { rel_path, reason });
-        return Ok(());
+    let is_wants_dir = is_systemd_wants_dir(&rel_path);
+    match classify_hm_entry(&rel_path) {
+        HmEntryDisposition::Skip(reason) if !is_wants_dir => {
+            accum.skipped.push(HmSkippedEntry { rel_path, reason });
+            return Ok(());
+        }
+        HmEntryDisposition::UserUnitWants { unit, .. } => {
+            record_wants_symlink(entry_path, rel_path, &unit, allowed_roots, accum);
+            return Ok(());
+        }
+        HmEntryDisposition::Skip(_) | HmEntryDisposition::UserUnit(_) | HmEntryDisposition::File { .. } => {}
     }
-    let Ok(canon) = fs::canonicalize(entry_path) else {
-        accum.skipped.push(HmSkippedEntry {
-            rel_path,
-            reason: HmSkipReason::UnsupportedEntry,
-        });
-        return Ok(());
-    };
-    if !is_within_allowed_roots(&canon, allowed_roots) {
-        accum.skipped.push(HmSkippedEntry {
-            rel_path,
-            reason: HmSkipReason::SymlinkEscape,
-        });
-        return Ok(());
-    }
-    let Ok(target_meta) = fs::metadata(&canon) else {
-        accum.skipped.push(HmSkippedEntry {
-            rel_path,
-            reason: HmSkipReason::UnsupportedEntry,
-        });
+    let Some((canon, target_meta)) = resolve_symlink_target_in_roots(entry_path, &rel_path, allowed_roots, accum)
+    else {
         return Ok(());
     };
     if target_meta.is_dir() {
-        if accum.ancestors.contains(&canon) {
-            accum.skipped.push(HmSkippedEntry {
-                rel_path,
-                reason: HmSkipReason::SymlinkEscape,
-            });
-        } else {
-            child_dirs.push(WalkFrame::EnterDir {
-                dir_path: canon.clone(),
-                canon_path: canon,
-                rel_prefix: rel_path,
-                depth: depth.saturating_add(1),
-            });
-        }
+        push_dir_if_acyclic(canon, rel_path, depth, accum, child_dirs);
+        return Ok(());
+    }
+    if is_wants_dir {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::SystemdSymlinkDir,
+        });
         return Ok(());
     }
     if target_meta.is_file() {
@@ -399,37 +392,150 @@ fn visit_symlink_entry(
     Ok(())
 }
 
-fn ingest_candidate_file(path: &Path, meta: &fs::Metadata, rel_path: String, accum: &mut WalkAccum) {
-    if let HmEntryDisposition::Skip(reason) = classify_hm_entry(&rel_path) {
-        accum.skipped.push(HmSkippedEntry { rel_path, reason });
-        return;
+fn resolve_symlink_target_in_roots(
+    entry_path: &Path,
+    rel_path: &str,
+    allowed_roots: &[PathBuf],
+    accum: &mut WalkAccum,
+) -> Option<(PathBuf, fs::Metadata)> {
+    let Ok(canon) = fs::canonicalize(entry_path) else {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path: rel_path.to_string(),
+            reason: HmSkipReason::UnsupportedEntry,
+        });
+        return None;
+    };
+    if !is_within_allowed_roots(&canon, allowed_roots) {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path: rel_path.to_string(),
+            reason: HmSkipReason::SymlinkEscape,
+        });
+        return None;
     }
-    let max_bytes = u64::from(HM_IMPORT_MAX_FILE_BYTES);
-    if meta.len() > max_bytes {
+    let Ok(target_meta) = fs::metadata(&canon) else {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path: rel_path.to_string(),
+            reason: HmSkipReason::UnsupportedEntry,
+        });
+        return None;
+    };
+    Some((canon, target_meta))
+}
+
+fn push_dir_if_acyclic(
+    canon: PathBuf,
+    rel_path: String,
+    depth: usize,
+    accum: &mut WalkAccum,
+    child_dirs: &mut Vec<WalkFrame>,
+) {
+    if accum.ancestors.contains(&canon) {
         accum.skipped.push(HmSkippedEntry {
             rel_path,
-            reason: HmSkipReason::OversizedFile,
+            reason: HmSkipReason::SymlinkEscape,
+        });
+    } else {
+        child_dirs.push(WalkFrame::EnterDir {
+            dir_path: canon.clone(),
+            canon_path: canon,
+            rel_prefix: rel_path,
+            depth: depth.saturating_add(1),
+        });
+    }
+}
+
+fn record_wants_symlink(
+    entry_path: &Path,
+    rel_path: String,
+    unit: &str,
+    allowed_roots: &[PathBuf],
+    accum: &mut WalkAccum,
+) {
+    let expected_rel = format!("../{unit}");
+    let is_direct_parent_unit_link = fs::read_link(entry_path)
+        .ok()
+        .and_then(|target| target.to_str().map(str::to_string))
+        .is_some_and(|raw| raw == expected_rel);
+    if is_direct_parent_unit_link {
+        accum.files.push(HmImportedFile {
+            rel_path,
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
         });
         return;
     }
-    let bytes = match read_import_file_bytes(path, max_bytes) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            accum.skipped.push(HmSkippedEntry {
-                rel_path,
-                reason: HmSkipReason::OversizedFile,
-            });
-            return;
-        }
-        Err(_) => {
-            accum.skipped.push(HmSkippedEntry {
-                rel_path,
-                reason: HmSkipReason::UnsupportedEntry,
-            });
-            return;
-        }
+    let Ok(canon) = fs::canonicalize(entry_path) else {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::UnsupportedEntry,
+        });
+        return;
     };
-    if bytes.contains(&0) {
+    if !is_within_allowed_roots(&canon, allowed_roots) {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::SymlinkEscape,
+        });
+        return;
+    }
+    let Ok(target_meta) = fs::metadata(&canon) else {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::UnsupportedEntry,
+        });
+        return;
+    };
+    if !target_meta.is_file() {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::SystemdSymlinkDir,
+        });
+        return;
+    }
+    accum.files.push(HmImportedFile {
+        rel_path,
+        content: None,
+        is_executable: false,
+        source_path: None,
+        blake3: None,
+    });
+}
+
+fn ingest_candidate_file(path: &Path, meta: &fs::Metadata, rel_path: String, accum: &mut WalkAccum) {
+    let Some(is_immutable_file) = classify_candidate_is_immutable(&rel_path, accum) else {
+        return;
+    };
+    let is_executable = (metadata_mode(meta) & 0o111) != 0;
+    let canonical_store_path = fs::canonicalize(path)
+        .ok()
+        .and_then(|canon| canon.to_str().map(str::to_string))
+        .filter(|canon| is_store_backed_path(canon));
+
+    let inline_threshold = u64::try_from(INLINE_STORE_FILE_THRESHOLD_BYTES).unwrap_or(4096);
+    if is_immutable_file
+        && let Some(ref store_path) = canonical_store_path
+        && meta.len() > inline_threshold
+    {
+        ingest_streamed_store_asset(path, meta, rel_path, store_path.clone(), is_executable, accum);
+        return;
+    }
+
+    let Some(bytes) = read_inline_candidate_bytes(path, meta, &rel_path, accum) else {
+        return;
+    };
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        if is_immutable_file && let Some(store_path) = canonical_store_path {
+            accum.files.push(HmImportedFile {
+                rel_path,
+                content: None,
+                is_executable,
+                source_path: Some(store_path),
+                blake3: Some(content_blake3(&bytes)),
+            });
+            return;
+        }
         accum.skipped.push(HmSkippedEntry {
             rel_path,
             reason: HmSkipReason::BinaryContent,
@@ -443,14 +549,110 @@ fn ingest_candidate_file(path: &Path, meta: &fs::Metadata, rel_path: String, acc
         });
         return;
     };
-    let is_executable = (metadata_mode(meta) & 0o111) != 0;
-    let source_path = fs::canonicalize(path).ok().and_then(|canon| canon.to_str().map(str::to_string));
     accum.files.push(HmImportedFile {
         rel_path,
-        content,
+        content: Some(content),
         is_executable,
-        source_path,
+        source_path: canonical_store_path,
+        blake3: None,
     });
+}
+
+fn classify_candidate_is_immutable(rel_path: &str, accum: &mut WalkAccum) -> Option<bool> {
+    match classify_hm_entry(rel_path) {
+        HmEntryDisposition::Skip(reason) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path: rel_path.to_string(),
+                reason,
+            });
+            None
+        }
+        HmEntryDisposition::UserUnitWants { .. } => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path: rel_path.to_string(),
+                reason: HmSkipReason::SystemdSymlinkDir,
+            });
+            None
+        }
+        HmEntryDisposition::File {
+            mode: FileOwnershipMode::Immutable,
+            ..
+        } => Some(true),
+        HmEntryDisposition::UserUnit(_) | HmEntryDisposition::File { .. } => Some(false),
+    }
+}
+
+fn read_inline_candidate_bytes(
+    path: &Path,
+    meta: &fs::Metadata,
+    rel_path: &str,
+    accum: &mut WalkAccum,
+) -> Option<Vec<u8>> {
+    let max_bytes = u64::from(HM_IMPORT_MAX_FILE_BYTES);
+    if meta.len() > max_bytes {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path: rel_path.to_string(),
+            reason: HmSkipReason::OversizedFile,
+        });
+        return None;
+    }
+    match read_import_file_bytes(path, max_bytes) {
+        Ok(Some(bytes)) => Some(bytes),
+        Ok(None) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path: rel_path.to_string(),
+                reason: HmSkipReason::OversizedFile,
+            });
+            None
+        }
+        Err(_) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path: rel_path.to_string(),
+                reason: HmSkipReason::UnsupportedEntry,
+            });
+            None
+        }
+    }
+}
+
+fn ingest_streamed_store_asset(
+    path: &Path,
+    meta: &fs::Metadata,
+    rel_path: String,
+    store_path: String,
+    is_executable: bool,
+    accum: &mut WalkAccum,
+) {
+    if meta.len() > HM_IMPORT_MAX_STORE_ASSET_BYTES {
+        accum.skipped.push(HmSkippedEntry {
+            rel_path,
+            reason: HmSkipReason::OversizedFile,
+        });
+        return;
+    }
+    match hash_file_blake3_bounded(path, HM_IMPORT_MAX_STORE_ASSET_BYTES) {
+        Ok(Some((digest, _))) => {
+            accum.files.push(HmImportedFile {
+                rel_path,
+                content: None,
+                is_executable,
+                source_path: Some(store_path),
+                blake3: Some(digest),
+            });
+        }
+        Ok(None) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path,
+                reason: HmSkipReason::OversizedFile,
+            });
+        }
+        Err(_) => {
+            accum.skipped.push(HmSkippedEntry {
+                rel_path,
+                reason: HmSkipReason::UnsupportedEntry,
+            });
+        }
+    }
 }
 
 fn read_import_file_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {

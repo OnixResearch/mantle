@@ -1,6 +1,7 @@
 //! Pure Home Manager off-ramp classifier and `mantle.home-manifest.v1` builder.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
@@ -17,14 +18,22 @@ use crate::schema::HOME_MANIFEST_SCHEMA;
 use crate::schema::HOME_MANIFEST_VERSION;
 use crate::schema::HomeFileSpec;
 use crate::schema::HomeManifest;
+use crate::schema::MAX_ENABLED_UNIT_TARGETS;
+use crate::schema::MAX_SOURCE_ASSET_BYTES;
 use crate::schema::SYSTEMD_USER_UNIT_DIR;
 use crate::schema::content_blake3;
 use crate::schema::unit_relative_path;
+use crate::schema::validate_blake3_hex;
 use crate::schema::validate_relative_home_path;
+use crate::schema::validate_systemd_target_name;
 use crate::schema::validate_unit_name;
 
-/// Maximum per-file payload size accepted when importing from a Home Manager generation (2 MiB).
+/// Maximum per-file inline text payload size accepted when importing from a Home Manager
+/// generation (2 MiB).
 pub const HM_IMPORT_MAX_FILE_BYTES: u32 = 2 * 1024 * 1024;
+/// Maximum per-file payload size accepted for immutable store-backed assets (`/nix/store/` or
+/// `/mantle/store/`) imported via `source_path` + streaming BLAKE3 digest (64 MiB).
+pub const HM_IMPORT_MAX_STORE_ASSET_BYTES: u64 = MAX_SOURCE_ASSET_BYTES;
 /// Byte threshold above which immutable store-backed files emit `source_path` + `blake3` instead
 /// of inlining their full text payload into the generated manifest (4 KiB).
 pub const INLINE_STORE_FILE_THRESHOLD_BYTES: usize = 4096;
@@ -66,6 +75,17 @@ const SECRET_EXACT_BASENAMES: &[&str] = &[
     "tokens",
     ".env",
 ];
+const SECRET_CONTENT_MARKERS: &[&str] = &[
+    "-----BEGIN ",
+    "AGE-SECRET-KEY-1",
+    "sk-live-",
+    "sk_live_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "AKIA",
+];
 
 /// Typed reason why a Home Manager entry was excluded from the generated manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,7 +117,7 @@ impl HmSkipReason {
             Self::InvalidUserUnit => "unsupported or invalid systemd user unit path",
             Self::PlaintextSecret => "plaintext secret path excluded (use aspen-vault-iroh credentials)",
             Self::BinaryContent => "binary or non-UTF-8 file content",
-            Self::OversizedFile => "file exceeds 2 MiB import cap",
+            Self::OversizedFile => "file exceeds import size cap (2 MiB inline / 64 MiB store asset)",
             Self::SymlinkEscape => "symlink target escapes generation root and store",
             Self::UnsupportedEntry => "unsupported filesystem entry type or dangling symlink",
         }
@@ -115,6 +135,10 @@ impl fmt::Display for HmSkipReason {
 #[serde(rename_all = "kebab-case")]
 pub enum HmEntryDisposition {
     UserUnit(String),
+    UserUnitWants {
+        target: String,
+        unit: String,
+    },
     Skip(HmSkipReason),
     File {
         mode: FileOwnershipMode,
@@ -123,14 +147,25 @@ pub enum HmEntryDisposition {
     },
 }
 
-/// One candidate text file collected from a Home Manager `home-files/` tree.
+/// One candidate file, user unit, or `.wants` enablement collected from a Home Manager
+/// `home-files/` tree.
+///
+/// For inline text files and systemd user units, `content` holds the UTF-8 payload.
+/// For binary or large immutable store-backed assets (`/nix/store/` or `/mantle/store/`),
+/// `content` is `None` and `source_path` + `blake3` carry the canonical store path and
+/// streamed BLAKE3 hex digest.
+/// For `.config/systemd/user/<target>.wants/<unit>` symlinks, `content`, `source_path`, and
+/// `blake3` are `None`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HmImportedFile {
     pub rel_path: String,
-    pub content: String,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     pub is_executable: bool,
     #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    #[serde(default = "default_none_string", skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
 }
 
 /// Record of an entry skipped during classification or generation walking.
@@ -184,6 +219,7 @@ pub struct HmImportBuild {
 struct ImportAccum {
     files: BTreeMap<String, HomeFileSpec>,
     units: BTreeMap<String, String>,
+    pending_wants: Vec<(String, String, String)>,
     reload_hooks: BTreeMap<String, Vec<String>>,
     skipped: Vec<HmSkippedEntry>,
     summary: HmImportSummary,
@@ -194,6 +230,7 @@ impl ImportAccum {
         Self {
             files: BTreeMap::new(),
             units: BTreeMap::new(),
+            pending_wants: Vec::new(),
             reload_hooks: BTreeMap::new(),
             skipped: Vec::new(),
             summary: HmImportSummary::empty(),
@@ -204,6 +241,26 @@ impl ImportAccum {
         self.summary.record_skip(reason);
         self.skipped.push(HmSkippedEntry { rel_path, reason });
     }
+}
+
+/// Returns `true` when `content` contains a well-known plaintext secret or credential marker.
+pub fn contains_plaintext_secret_marker(content: &str) -> bool {
+    SECRET_CONTENT_MARKERS.iter().any(|marker| content.contains(marker))
+}
+
+/// Returns `true` when `rel_path` is a valid `.config/systemd/user/<target>.wants` directory
+/// path whose `<target>` is a validated systemd `.target` unit name.
+pub fn is_systemd_wants_dir(rel_path: &str) -> bool {
+    let Some(rest) = rel_path.strip_prefix(SYSTEMD_USER_UNIT_DIR).and_then(|s| s.strip_prefix('/')) else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    let Some(target) = rest.strip_suffix(".wants") else {
+        return false;
+    };
+    validate_systemd_target_name("unit.service", target).is_ok()
 }
 
 /// Deterministically classify a Home Manager `home-files/` relative path into a systemd user
@@ -275,6 +332,7 @@ pub fn build_imported_manifest(
         ingest_hm_file(entry, &mut accum)?;
     }
 
+    let enabled_user_units = resolve_enabled_user_units(&mut accum);
     let manifest = HomeManifest {
         schema: HOME_MANIFEST_SCHEMA.to_string(),
         version: HOME_MANIFEST_VERSION,
@@ -283,7 +341,7 @@ pub fn build_imported_manifest(
         packages: Vec::new(),
         files: accum.files,
         user_units: accum.units,
-        enabled_user_units: BTreeMap::new(),
+        enabled_user_units,
         credentials: BTreeMap::new(),
         preflight_workflow: None,
         reload_hooks: accum.reload_hooks,
@@ -297,10 +355,36 @@ pub fn build_imported_manifest(
     })
 }
 
+fn resolve_enabled_user_units(accum: &mut ImportAccum) -> BTreeMap<String, Vec<String>> {
+    let mut grouped = BTreeMap::<String, BTreeSet<String>>::new();
+    let max_targets = usize::try_from(MAX_ENABLED_UNIT_TARGETS).unwrap_or(8);
+    let pending = core::mem::take(&mut accum.pending_wants);
+    for (rel_path, unit, target) in pending {
+        if !accum.units.contains_key(&unit) {
+            accum.record_skip(rel_path, HmSkipReason::SystemdSymlinkDir);
+            continue;
+        }
+        let targets = grouped.entry(unit).or_default();
+        if targets.contains(&target) {
+            continue;
+        }
+        if targets.len() >= max_targets {
+            accum.record_skip(rel_path, HmSkipReason::SystemdSymlinkDir);
+            continue;
+        }
+        targets.insert(target);
+    }
+    grouped.into_iter().map(|(unit, targets)| (unit, targets.into_iter().collect())).collect()
+}
+
 fn ingest_explicit_unit(unit_name: &str, unit_text: &str, accum: &mut ImportAccum) {
     let rel_path = unit_relative_path(unit_name);
     match classify_hm_entry(&rel_path) {
         HmEntryDisposition::UserUnit(canonical_name) => {
+            if contains_plaintext_secret_marker(unit_text) {
+                accum.record_skip(rel_path, HmSkipReason::PlaintextSecret);
+                return;
+            }
             if unit_text.trim().is_empty() || unit_text.contains('\0') {
                 accum.record_skip(rel_path, HmSkipReason::InvalidUserUnit);
                 return;
@@ -309,6 +393,7 @@ fn ingest_explicit_unit(unit_name: &str, unit_text: &str, accum: &mut ImportAccu
                 accum.summary.user_units_count = accum.summary.user_units_count.saturating_add(1);
             }
         }
+        HmEntryDisposition::UserUnitWants { .. } => accum.record_skip(rel_path, HmSkipReason::SystemdSymlinkDir),
         HmEntryDisposition::Skip(reason) => accum.record_skip(rel_path, reason),
         HmEntryDisposition::File { .. } => accum.record_skip(rel_path, HmSkipReason::InvalidUserUnit),
     }
@@ -317,12 +402,23 @@ fn ingest_explicit_unit(unit_name: &str, unit_text: &str, accum: &mut ImportAccu
 fn ingest_hm_file(entry: &HmImportedFile, accum: &mut ImportAccum) -> Result<(), HomeError> {
     match classify_hm_entry(&entry.rel_path) {
         HmEntryDisposition::Skip(reason) => accum.record_skip(entry.rel_path.clone(), reason),
+        HmEntryDisposition::UserUnitWants { target, unit } => {
+            accum.pending_wants.push((entry.rel_path.clone(), unit, target));
+        }
         HmEntryDisposition::UserUnit(unit_name) => {
-            if entry.content.trim().is_empty() || entry.content.contains('\0') {
+            let Some(text) = entry.content.as_deref() else {
+                accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+                return Ok(());
+            };
+            if contains_plaintext_secret_marker(text) {
+                accum.record_skip(entry.rel_path.clone(), HmSkipReason::PlaintextSecret);
+                return Ok(());
+            }
+            if text.trim().is_empty() || text.contains('\0') {
                 accum.record_skip(entry.rel_path.clone(), HmSkipReason::InvalidUserUnit);
                 return Ok(());
             }
-            if accum.units.insert(unit_name, entry.content.clone()).is_none() {
+            if accum.units.insert(unit_name, text.to_string()).is_none() {
                 accum.summary.user_units_count = accum.summary.user_units_count.saturating_add(1);
             }
         }
@@ -342,8 +438,26 @@ fn ingest_regular_hm_file(
     reload_hook: Option<String>,
     accum: &mut ImportAccum,
 ) -> Result<(), HomeError> {
-    if entry.content.contains('\0') {
+    if let Some(text) = entry.content.as_deref() {
+        return ingest_text_hm_file(entry, text, mode, base_perms, reload_hook, accum);
+    }
+    ingest_store_asset_hm_file(entry, mode, accum)
+}
+
+fn ingest_text_hm_file(
+    entry: &HmImportedFile,
+    text: &str,
+    mode: FileOwnershipMode,
+    base_perms: FilePermissions,
+    reload_hook: Option<String>,
+    accum: &mut ImportAccum,
+) -> Result<(), HomeError> {
+    if text.contains('\0') {
         accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+        return Ok(());
+    }
+    if contains_plaintext_secret_marker(text) {
+        accum.record_skip(entry.rel_path.clone(), HmSkipReason::PlaintextSecret);
         return Ok(());
     }
     if accum.files.contains_key(&entry.rel_path) {
@@ -361,14 +475,14 @@ fn ingest_regular_hm_file(
     {
         accum.reload_hooks.entry(hook_name.clone()).or_insert(argv);
     }
-    let blake3 = Some(content_blake3(entry.content.as_bytes()));
+    let blake3 = Some(content_blake3(text.as_bytes()));
     let is_large_store_immutable = mode == FileOwnershipMode::Immutable
-        && entry.content.len() > INLINE_STORE_FILE_THRESHOLD_BYTES
+        && text.len() > INLINE_STORE_FILE_THRESHOLD_BYTES
         && entry.source_path.as_deref().is_some_and(is_store_backed_path);
     let (source_path, content) = if is_large_store_immutable {
         (entry.source_path.clone(), None)
     } else {
-        (None, Some(entry.content.clone()))
+        (None, Some(text.to_string()))
     };
     accum.files.insert(entry.rel_path.clone(), HomeFileSpec {
         mode,
@@ -386,6 +500,44 @@ fn ingest_regular_hm_file(
     Ok(())
 }
 
+fn ingest_store_asset_hm_file(
+    entry: &HmImportedFile,
+    mode: FileOwnershipMode,
+    accum: &mut ImportAccum,
+) -> Result<(), HomeError> {
+    if mode != FileOwnershipMode::Immutable {
+        accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+        return Ok(());
+    }
+    let Some(src) = entry.source_path.as_deref().filter(|path| is_store_backed_path(path)) else {
+        accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+        return Ok(());
+    };
+    let Some(digest) = entry.blake3.as_deref() else {
+        accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+        return Ok(());
+    };
+    if validate_blake3_hex(&entry.rel_path, digest).is_err() {
+        accum.record_skip(entry.rel_path.clone(), HmSkipReason::BinaryContent);
+        return Ok(());
+    }
+    if accum.files.contains_key(&entry.rel_path) {
+        return Err(HomeError::DuplicateTargetPath {
+            path: entry.rel_path.clone(),
+        });
+    }
+    accum.files.insert(entry.rel_path.clone(), HomeFileSpec {
+        mode: FileOwnershipMode::Immutable,
+        source_path: Some(src.to_string()),
+        content: None,
+        permissions: None,
+        reload_hook: None,
+        blake3: Some(digest.to_string()),
+    });
+    accum.summary.immutable_count = accum.summary.immutable_count.saturating_add(1);
+    Ok(())
+}
+
 fn is_plaintext_secret_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     if let Some(ssh_sub) = strip_ssh_dir_prefix(&lower)
@@ -399,8 +551,20 @@ fn is_plaintext_secret_path(rel_path: &str) -> bool {
     if lower.contains("secret") || SECRET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return true;
     }
+    if is_onix_design_token_path(&lower) {
+        return false;
+    }
     let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
     is_secret_basename(base)
+}
+
+fn is_onix_design_token_path(lower: &str) -> bool {
+    let in_onix_dir = lower.starts_with(".local/share/onix-themes/") || lower.starts_with(".config/onix/");
+    if !in_onix_dir {
+        return false;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    base == "tokens.json" || (base.starts_with("design-tokens") && base.ends_with(".json"))
 }
 
 fn strip_ssh_dir_prefix(lower: &str) -> Option<&str> {
@@ -459,7 +623,17 @@ fn is_secret_basename(base: &str) -> bool {
 
 fn classify_systemd_user_path(rel_path: &str) -> Option<HmEntryDisposition> {
     let rest = rel_path.strip_prefix(SYSTEMD_USER_UNIT_DIR)?.strip_prefix('/')?;
-    if let Some((first_seg, _)) = rest.split_once('/') {
+    if let Some((first_seg, sub)) = rest.split_once('/') {
+        if !sub.contains('/')
+            && let Some(target) = first_seg.strip_suffix(".wants")
+            && validate_unit_name(sub).is_ok()
+            && validate_systemd_target_name(sub, target).is_ok()
+        {
+            return Some(HmEntryDisposition::UserUnitWants {
+                target: target.to_string(),
+                unit: sub.to_string(),
+            });
+        }
         let reason = if first_seg.ends_with(".wants") || first_seg.ends_with(".requires") {
             HmSkipReason::SystemdSymlinkDir
         } else {
@@ -487,7 +661,8 @@ fn reactive_hook_for_path(rel_path: &str) -> Option<&'static str> {
     None
 }
 
-fn is_store_backed_path(path: &str) -> bool {
+/// Returns `true` when `path` is a clean canonical path inside `/nix/store/` or `/mantle/store/`.
+pub fn is_store_backed_path(path: &str) -> bool {
     let has_store_prefix =
         STORE_ROOT_PREFIXES.iter().any(|prefix| path.starts_with(prefix) && path.len() > prefix.len());
     if !has_store_prefix {

@@ -394,18 +394,39 @@ fn rejects_unknown_reload_hooks_and_shell_wrapper_argvs() {
 
 #[test]
 fn rejects_invalid_unit_names_and_file_source_or_digest_errors() {
+    for good in [
+        "yubikey-agent.socket",
+        "tray.target",
+        "onix-sync@1.service",
+        "watch_cfg.path",
+        "gc.timer",
+    ] {
+        let mut m = sample_manifest();
+        m.user_units.insert(good.to_string(), String::from("[Unit]\nDescription=ok\n"));
+        m.validate().unwrap_or_else(|err| panic!("good unit '{good}' must pass: {err}"));
+    }
+
+    let overlong = format!("{}.socket", "a".repeat(122));
     for bad in [
         "",
         ".service",
-        "bad.socket",
+        ".socket",
+        ".target",
+        "bad.mount",
         "../a.service",
         "dir/a.service",
+        "user:a.socket",
         "-a.timer",
         "a b.path",
+        "a\nb.target",
+        overlong.as_str(),
     ] {
         let mut m = sample_manifest();
         m.user_units.insert(bad.to_string(), String::from("[Unit]\n"));
-        assert!(matches!(m.validate(), Err(HomeError::InvalidUnitName { .. })), "bad unit '{bad}' must fail");
+        assert!(
+            matches!(m.validate(), Err(HomeError::InvalidUnitName { .. } | HomeError::BoundExceeded { .. })),
+            "bad unit '{bad}' must fail"
+        );
     }
 
     let mut m = sample_manifest();
@@ -1046,18 +1067,29 @@ fn classify_hm_entry_three_tiers_user_units_and_skips() {
         classify_hm_entry(".config/systemd/user/watch-cfg.path"),
         HmEntryDisposition::UserUnit(String::from("watch-cfg.path"))
     );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/yubikey-agent.socket"),
+        HmEntryDisposition::UserUnit(String::from("yubikey-agent.socket"))
+    );
+    assert_eq!(
+        classify_hm_entry(".config/systemd/user/tray.target"),
+        HmEntryDisposition::UserUnit(String::from("tray.target"))
+    );
 
-    // Skips: systemd symlink dirs, invalid units, .hm-bak, bad paths
+    // Systemd .wants entries map to UserUnitWants; .requires and invalid units still skip.
     assert_eq!(
         classify_hm_entry(".config/systemd/user/default.target.wants/onix-sync.service"),
-        HmEntryDisposition::Skip(HmSkipReason::SystemdSymlinkDir)
+        HmEntryDisposition::UserUnitWants {
+            target: String::from("default.target"),
+            unit: String::from("onix-sync.service"),
+        }
     );
     assert_eq!(
         classify_hm_entry(".config/systemd/user/graphical-session.target.requires/foo.service"),
         HmEntryDisposition::Skip(HmSkipReason::SystemdSymlinkDir)
     );
     assert_eq!(
-        classify_hm_entry(".config/systemd/user/custom.target"),
+        classify_hm_entry(".config/systemd/user/custom.mount"),
         HmEntryDisposition::Skip(HmSkipReason::InvalidUserUnit)
     );
     assert_eq!(
@@ -1170,51 +1202,59 @@ fn build_imported_manifest_populates_only_referenced_hooks_and_summary() {
     let entries = vec![
         HmImportedFile {
             rel_path: String::from(".config/fish/config.fish"),
-            content: String::from("set -gx EDITOR hx\n"),
+            content: Some(String::from("set -gx EDITOR hx\n")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".local/bin/hello"),
-            content: String::from("#!/usr/bin/env nu\nprint 'hi'\n"),
+            content: Some(String::from("#!/usr/bin/env nu\nprint 'hi'\n")),
             is_executable: true,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/niri/config.kdl"),
-            content: String::from("binds { Mod+Return { spawn \"rio\"; } }\n"),
+            content: Some(String::from("binds { Mod+Return { spawn \"rio\"; } }\n")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/onix/local-overrides.kdl"),
-            content: String::from("// user overrides\n"),
+            content: Some(String::from("// user overrides\n")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/systemd/user/onix-sync.service"),
-            content: String::from("[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n"),
+            content: Some(String::from("[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".ssh/id_ed25519"),
-            content: String::from("PRIVATE KEY"),
+            content: Some(String::from("PRIVATE KEY")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/fish/config.fish.hm-bak"),
-            content: String::from("old"),
+            content: Some(String::from("old")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/bin.dat"),
-            content: String::from("has\0nul"),
+            content: Some(String::from("has\0nul")),
             is_executable: false,
             source_path: None,
+            blake3: None,
         },
     ];
 
@@ -1378,39 +1418,45 @@ fn large_immutable_store_files_emit_source_path_and_blake3_while_small_and_mutab
     let entries = vec![
         HmImportedFile {
             rel_path: String::from(".config/bat/themes/large.tmTheme"),
-            content: large_nix_body.clone(),
+            content: Some(large_nix_body.clone()),
             is_executable: false,
             source_path: Some(nix_store_path.clone()),
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/spell/large.dict"),
-            content: large_mantle_body.clone(),
+            content: Some(large_mantle_body.clone()),
             is_executable: true,
             source_path: Some(mantle_store_path.clone()),
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/app/exact-4k.conf"),
-            content: exact_boundary_body.clone(),
+            content: Some(exact_boundary_body.clone()),
             is_executable: false,
             source_path: Some(String::from("/nix/store/cccccccccccccccccccccccccccccccc-exact-4k.conf")),
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/niri/large.kdl"),
-            content: large_reactive_body.clone(),
+            content: Some(large_reactive_body.clone()),
             is_executable: false,
             source_path: Some(String::from("/nix/store/dddddddddddddddddddddddddddddddd-niri.kdl")),
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/wezterm/large.lua"),
-            content: large_seeded_body.clone(),
+            content: Some(large_seeded_body.clone()),
             is_executable: false,
             source_path: Some(String::from("/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-wezterm.lua")),
+            blake3: None,
         },
         HmImportedFile {
             rel_path: String::from(".config/app/local-large.conf"),
-            content: large_local_body.clone(),
+            content: Some(large_local_body.clone()),
             is_executable: false,
             source_path: Some(String::from("/tmp/not-a-store/local-large.conf")),
+            blake3: None,
         },
     ];
 
@@ -1646,4 +1692,299 @@ fn ledger_round_trips_profile_bins_profile_dir_enabled_and_pending_units() {
     let parsed: HomeLedger = serde_json::from_str(&json).expect("deserialize");
     parsed.validate().expect("re-validate");
     assert_eq!(parsed, ledger);
+}
+
+#[test]
+fn import_hm_binary_and_large_streamed_store_assets_emit_source_path_and_blake3() {
+    let png_digest = content_blake3(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+    let font_digest = content_blake3(&[0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    let nix_icon = String::from("/nix/store/11111111111111111111111111111111-icon.png");
+    let mantle_font = String::from("/mantle/store/22222222222222222222222222222222-font.ttf");
+
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".local/share/icons/app.png"),
+            content: None,
+            is_executable: false,
+            source_path: Some(nix_icon.clone()),
+            blake3: Some(png_digest.clone()),
+        },
+        HmImportedFile {
+            rel_path: String::from(".local/share/fonts/onix.ttf"),
+            content: None,
+            is_executable: false,
+            source_path: Some(mantle_font.clone()),
+            blake3: Some(font_digest.clone()),
+        },
+        // Non-store binary asset (missing store prefix) -> MUST skip as BinaryContent.
+        HmImportedFile {
+            rel_path: String::from(".config/app/local.bin"),
+            content: None,
+            is_executable: false,
+            source_path: Some(String::from("/tmp/not-a-store/local.bin")),
+            blake3: Some(png_digest.clone()),
+        },
+        // Reactive binary asset -> MUST skip as BinaryContent (reactive must be writable text).
+        HmImportedFile {
+            rel_path: String::from(".config/niri/binary.kdl"),
+            content: None,
+            is_executable: false,
+            source_path: Some(String::from("/nix/store/33333333333333333333333333333333-niri.bin")),
+            blake3: Some(png_digest.clone()),
+        },
+        // Invalid digest on store asset -> MUST skip as BinaryContent.
+        HmImportedFile {
+            rel_path: String::from(".config/app/bad-digest.bin"),
+            content: None,
+            is_executable: false,
+            source_path: Some(String::from("/nix/store/44444444444444444444444444444444-bad.bin")),
+            blake3: Some(String::from("not-valid-hex")),
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
+    assert_eq!(build.summary.immutable_count, 2);
+    assert_eq!(build.summary.skipped_count, 3);
+    assert!(build.skipped.iter().all(|s| s.reason == HmSkipReason::BinaryContent));
+
+    let icon_spec = &build.manifest.files[".local/share/icons/app.png"];
+    assert_eq!(icon_spec.mode, FileOwnershipMode::Immutable);
+    assert_eq!(icon_spec.source_path.as_deref(), Some(nix_icon.as_str()));
+    assert_eq!(icon_spec.content, None);
+    assert_eq!(icon_spec.permissions, None);
+    assert_eq!(icon_spec.blake3.as_deref(), Some(png_digest.as_str()));
+
+    let font_spec = &build.manifest.files[".local/share/fonts/onix.ttf"];
+    assert_eq!(font_spec.mode, FileOwnershipMode::Immutable);
+    assert_eq!(font_spec.source_path.as_deref(), Some(mantle_font.as_str()));
+    assert_eq!(font_spec.content, None);
+    assert_eq!(font_spec.permissions, None);
+    assert_eq!(font_spec.blake3.as_deref(), Some(font_digest.as_str()));
+
+    // Planner materializes streamed store assets as Symlink after verifying BLAKE3.
+    let mut snap = FsSnapshot::empty();
+    snap.source_digests.insert(nix_icon.clone(), SourceFileInfo {
+        blake3: png_digest,
+        size_bytes: 10,
+    });
+    snap.source_digests.insert(mantle_font.clone(), SourceFileInfo {
+        blake3: font_digest,
+        size_bytes: 8,
+    });
+    let plan = plan_home_apply(&build.manifest, None, &snap, ConflictPolicy::FailClosed).expect("plan");
+    assert!(plan.conflicts.is_empty());
+    assert!(plan.files.iter().all(|f| f.materialization == MaterializationKind::Symlink));
+}
+
+#[test]
+fn import_hm_accepts_socket_and_target_units_and_populates_enabled_user_units_from_wants() {
+    let entries = vec![
+        // Wants entries placed BEFORE unit definitions to prove order-independence!
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/sockets.target.wants/yubikey-agent.socket"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        // Duplicate target must be deduped cleanly.
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/sockets.target.wants/yubikey-agent.socket"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/default.target.wants/yubikey-agent.socket"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/graphical-session.target.wants/tray.target"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        // Wants for an undeclared unit must be skipped as SystemdSymlinkDir (not fail validation!).
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/default.target.wants/undeclared.service"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        // Actual unit definitions (.socket and .target).
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/yubikey-agent.socket"),
+            content: Some(String::from(
+                "[Unit]\nDescription=Yubikey Agent Socket\n[Socket]\nListenStream=%t/yubikey-agent/yubikey-agent.sock\n",
+            )),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/tray.target"),
+            content: Some(String::from("[Unit]\nDescription=Home Manager System Tray\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
+    assert_eq!(build.summary.user_units_count, 2);
+    assert_eq!(build.summary.skipped_count, 1);
+    assert_eq!(build.skipped[0].rel_path, ".config/systemd/user/default.target.wants/undeclared.service");
+    assert_eq!(build.skipped[0].reason, HmSkipReason::SystemdSymlinkDir);
+
+    assert!(build.manifest.user_units.contains_key("yubikey-agent.socket"));
+    assert!(build.manifest.user_units.contains_key("tray.target"));
+    assert_eq!(
+        build.manifest.enabled_user_units.get("yubikey-agent.socket"),
+        Some(&vec![String::from("default.target"), String::from("sockets.target")])
+    );
+    assert_eq!(
+        build.manifest.enabled_user_units.get("tray.target"),
+        Some(&vec![String::from("graphical-session.target")])
+    );
+
+    // Target cap (> 8 targets) overflows to SystemdSymlinkDir skip instead of failing validation.
+    let mut cap_entries = vec![HmImportedFile {
+        rel_path: String::from(".config/systemd/user/many.service"),
+        content: Some(String::from("[Unit]\nDescription=Many\n")),
+        is_executable: false,
+        source_path: None,
+        blake3: None,
+    }];
+    for idx in 0..10 {
+        cap_entries.push(HmImportedFile {
+            rel_path: format!(".config/systemd/user/t{idx}.target.wants/many.service"),
+            content: None,
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        });
+    }
+    let cap_build = build_imported_manifest("brittonr", &cap_entries, &BTreeMap::new()).expect("capped manifest");
+    assert_eq!(cap_build.manifest.enabled_user_units["many.service"].len(), 8);
+    assert_eq!(cap_build.summary.skipped_count, 2);
+}
+
+#[test]
+fn import_hm_allows_onix_design_tokens_while_blocking_real_secrets_and_content_markers() {
+    for allowed_design_token in [
+        ".local/share/onix-themes/tokens.json",
+        ".local/share/onix-themes/catppuccin/tokens.json",
+        ".local/share/onix-themes/design-tokens.json",
+        ".local/share/onix-themes/design-tokens-dark.json",
+        ".config/onix/tokens.json",
+        ".config/onix/palette/tokens.json",
+        ".config/onix/design-tokens.json",
+        ".config/onix/design-tokens-light.json",
+    ] {
+        assert_eq!(
+            classify_hm_entry(allowed_design_token),
+            HmEntryDisposition::File {
+                mode: FileOwnershipMode::Immutable,
+                permissions: FilePermissions::IMMUTABLE_DEFAULT,
+                reload_hook: None,
+            },
+            "Onix design token palette '{allowed_design_token}' must NOT be flagged as plaintext secret"
+        );
+    }
+
+    // Even inside .config/onix/ or .local/share/onix-themes/, real secret paths MUST still be blocked.
+    for blocked in [
+        ".config/onix/secrets/tokens.json",
+        ".config/onix/credentials/tokens.json",
+        ".config/onix/auth.json",
+        ".config/onix/api.token",
+        ".config/onix/token",
+        ".config/onix/token.json",
+        ".config/onix/key.pem",
+        ".config/onix/tls.key",
+        ".local/share/onix-themes/gh/hosts.yml",
+        ".config/app/tokens.json",
+    ] {
+        assert_eq!(
+            classify_hm_entry(blocked),
+            HmEntryDisposition::Skip(HmSkipReason::PlaintextSecret),
+            "secret path '{blocked}' must remain blocked"
+        );
+    }
+
+    // Content-marker scanning MUST reject real secrets even inside an allowed design-token path or
+    // normal config / systemd unit!
+    let entries = vec![
+        HmImportedFile {
+            rel_path: String::from(".local/share/onix-themes/tokens.json"),
+            content: Some(String::from("{\"surface\":\"#1e1e2e\",\"accent\":\"#89b4fa\"}\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/onix/design-tokens-dark.json"),
+            content: Some(String::from("{\"fg\":\"#cdd6f4\"}\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/onix/tokens.json"),
+            content: Some(String::from("{\"oops\":\"ghp_0123456789abcdef0123456789abcdef\"}\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/pem.txt"),
+            content: Some(String::from("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/stripe.txt"),
+            content: Some(String::from("key = \"sk-live-supersecret\"\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/gh.txt"),
+            content: Some(String::from("token = \"github_pat_11ABCDEF\"\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/app/aws.txt"),
+            content: Some(String::from("aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+        HmImportedFile {
+            rel_path: String::from(".config/systemd/user/leaked.service"),
+            content: Some(String::from("[Service]\nEnvironment=GH_TOKEN=ghp_leaked\n")),
+            is_executable: false,
+            source_path: None,
+            blake3: None,
+        },
+    ];
+
+    let build = build_imported_manifest("brittonr", &entries, &BTreeMap::new()).expect("build manifest");
+    assert_eq!(build.summary.immutable_count, 2);
+    assert_eq!(build.summary.user_units_count, 0);
+    assert_eq!(build.summary.skipped_count, 6);
+    assert_eq!(build.summary.skipped_secrets_count, 6);
+    assert!(build.manifest.files.contains_key(".local/share/onix-themes/tokens.json"));
+    assert!(build.manifest.files.contains_key(".config/onix/design-tokens-dark.json"));
+    assert!(!build.manifest.files.contains_key(".config/onix/tokens.json"));
 }

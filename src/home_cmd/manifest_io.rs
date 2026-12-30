@@ -6,6 +6,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Read;
 use std::path::Component;
 use std::path::Path;
@@ -17,6 +19,7 @@ use mantle_home_core::HOME_PROFILE_REL_PATH;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::HomeManifest;
 use mantle_home_core::MAX_CONTENT_BYTES;
+use mantle_home_core::MAX_SOURCE_ASSET_BYTES;
 use mantle_home_core::SourceFileInfo;
 use mantle_home_core::content_blake3;
 use mantle_home_core::resolve_rollback_target_id;
@@ -28,6 +31,7 @@ use crate::errors::RunError;
 
 const MAX_MANIFEST_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVALUATED_JSON_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 #[cfg(not(unix))]
 const DEFAULT_NON_UNIX_MODE: u32 = 0o644;
 
@@ -258,6 +262,34 @@ fn read_file_bounded(file: File, path: &Path, max_bytes: u64) -> Result<Vec<u8>,
         )));
     }
     Ok(bytes)
+}
+
+/// Stream a regular file through a bounded buffered reader to compute its BLAKE3 hex digest
+/// without loading the file into memory. Returns `Ok(None)` when the file exceeds `max_bytes`.
+pub(super) fn hash_file_blake3_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Option<(String, u64)>> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut reader = BufReader::with_capacity(STREAM_HASH_BUF_BYTES, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut total: u64 = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let n = chunk.len();
+        let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+        total = total.saturating_add(chunk_len);
+        if total > max_bytes {
+            return Ok(None);
+        }
+        hasher.update(chunk);
+        reader.consume(n);
+    }
+    Ok(Some((hasher.finalize().to_hex().to_string(), total)))
 }
 
 /// Read bounded UTF-8 text from a file path.
@@ -491,7 +523,7 @@ fn inspect_symlink_entry(full_path: &Path) -> Result<FsEntryState, RunError> {
         .to_string();
     let target_blake3 = match fs::metadata(full_path) {
         Ok(resolved) if resolved.is_file() => {
-            read_bounded_bytes(full_path, u64::from(MAX_CONTENT_BYTES)).ok().map(|bytes| content_blake3(&bytes))
+            hash_file_blake3_bounded(full_path, MAX_SOURCE_ASSET_BYTES).ok().flatten().map(|(digest, _)| digest)
         }
         _ => None,
     };
@@ -512,11 +544,16 @@ fn collect_source_digests(manifest: &HomeManifest) -> Result<BTreeMap<String, So
             Ok(meta) if meta.is_file() => meta,
             Ok(_) | Err(_) => continue,
         };
-        let bytes = read_bounded_bytes(src_path, u64::from(MAX_CONTENT_BYTES))?;
-        digests.insert(src.clone(), SourceFileInfo {
-            blake3: content_blake3(&bytes),
-            size_bytes: meta.len(),
-        });
+        let _ = meta;
+        let hashed = hash_file_blake3_bounded(src_path, MAX_SOURCE_ASSET_BYTES)
+            .map_err(|err| RunError::Internal(format!("hashing {}: {err}", src_path.display())))?;
+        let Some((blake3, size_bytes)) = hashed else {
+            return Err(RunError::Eval(format!(
+                "file {} exceeds maximum bounded source asset size of {MAX_SOURCE_ASSET_BYTES} bytes",
+                src_path.display()
+            )));
+        };
+        digests.insert(src.clone(), SourceFileInfo { blake3, size_bytes });
     }
     Ok(digests)
 }

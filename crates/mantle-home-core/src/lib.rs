@@ -39,6 +39,7 @@ pub use doctor::PermissionViolation;
 pub use doctor::evaluate_doctor;
 pub use error::HomeError;
 pub use import_hm::HM_IMPORT_MAX_FILE_BYTES;
+pub use import_hm::HM_IMPORT_MAX_STORE_ASSET_BYTES;
 pub use import_hm::HmEntryDisposition;
 pub use import_hm::HmImportBuild;
 pub use import_hm::HmImportSummary;
@@ -50,7 +51,10 @@ pub use import_hm::NIRI_RELOAD_HOOK;
 pub use import_hm::ONIX_THEME_SEED_HOOK;
 pub use import_hm::build_imported_manifest;
 pub use import_hm::classify_hm_entry;
+pub use import_hm::contains_plaintext_secret_marker;
 pub use import_hm::default_reload_hook_argv;
+pub use import_hm::is_store_backed_path;
+pub use import_hm::is_systemd_wants_dir;
 pub use nickel_render::render_manifest_nickel;
 
 /// Alias for `HomeError` used by external callers referencing `HomeCoreError`.
@@ -117,6 +121,7 @@ pub use schema::MAX_PATH_BYTES;
 pub use schema::MAX_PATH_DEPTH;
 pub use schema::MAX_PERMISSION_MODE;
 pub use schema::MAX_RELOAD_HOOKS;
+pub use schema::MAX_SOURCE_ASSET_BYTES;
 pub use schema::MAX_UNIT_BYTES;
 pub use schema::MAX_USER_UNITS;
 pub use schema::NamedPackage;

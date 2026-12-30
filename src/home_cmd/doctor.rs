@@ -25,6 +25,7 @@ use mantle_home_core::HomeGeneration;
 use mantle_home_core::HomeLedger;
 use mantle_home_core::LedgerHealth;
 use mantle_home_core::MAX_CONTENT_BYTES;
+use mantle_home_core::MAX_SOURCE_ASSET_BYTES;
 use mantle_home_core::MaterializationKind;
 use mantle_home_core::PermissionViolation;
 use mantle_home_core::content_blake3;
@@ -36,8 +37,8 @@ use serde::Serialize;
 use crate::aspen_vault_iroh::probe_vault_iroh;
 use crate::errors::RunError;
 use crate::home_cmd::manifest_io::collect_active_snapshot;
+use crate::home_cmd::manifest_io::hash_file_blake3_bounded;
 use crate::home_cmd::manifest_io::metadata_full_mode;
-use crate::home_cmd::manifest_io::read_bounded_bytes;
 use crate::home_cmd::manifest_io::read_regular_file_nofollow;
 use crate::home_cmd::manifest_io::resolve_home_dir;
 use crate::home_cmd::manifest_io::resolve_home_state_dir;
@@ -390,8 +391,10 @@ fn restore_immutable_symlink(dest: &Path, rec: &mantle_home_core::ManagedFileRec
     let Some(expected_target) = rec.symlink_target.as_deref() else {
         return;
     };
-    let target_verified = read_bounded_bytes(Path::new(expected_target), u64::from(MAX_CONTENT_BYTES))
-        .is_ok_and(|bytes| content_blake3(&bytes) == rec.blake3);
+    let target_verified = hash_file_blake3_bounded(Path::new(expected_target), MAX_SOURCE_ASSET_BYTES)
+        .ok()
+        .flatten()
+        .is_some_and(|(digest, _)| digest == rec.blake3);
     if !target_verified {
         return;
     }

@@ -34,6 +34,7 @@ pub const MAX_PATH_BYTES: u32 = 1_024;
 pub const MAX_PATH_DEPTH: u32 = 32;
 pub const MAX_IDENTIFIER_BYTES: u32 = 128;
 pub const MAX_CONTENT_BYTES: u32 = 4 * 1024 * 1024;
+pub const MAX_SOURCE_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_UNIT_BYTES: u32 = 256 * 1024;
 
 pub const DEFAULT_IMMUTABLE_MODE: u32 = 0o444;
@@ -47,7 +48,7 @@ const POSIX_SHELL_NAMES: &[&str] = &[
     "sh", "bash", "dash", "zsh", "ash", "ksh", "mksh", "pdksh", "csh", "tcsh", "yash", "posh",
 ];
 const MULTICALL_WRAPPER_NAMES: &[&str] = &["busybox", "toybox"];
-const ALLOWED_UNIT_SUFFIXES: &[&str] = &[".service", ".path", ".timer"];
+const ALLOWED_UNIT_SUFFIXES: &[&str] = &[".service", ".path", ".timer", ".socket", ".target"];
 
 /// Ownership tier for a managed file under `$HOME`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -443,7 +444,8 @@ pub fn validate_relative_home_path(field: &str, path: &str) -> Result<(), HomeEr
     Ok(())
 }
 
-/// Validate a systemd user unit filename (`*.service`, `*.path`, or `*.timer`).
+/// Validate a systemd user unit filename (`*.service`, `*.path`, `*.timer`, `*.socket`, or
+/// `*.target`).
 pub fn validate_unit_name(name: &str) -> Result<(), HomeError> {
     if name.is_empty() {
         return Err(invalid_unit(name, "unit name must not be empty"));
@@ -452,21 +454,20 @@ pub fn validate_unit_name(name: &str) -> Result<(), HomeError> {
     if name.contains('\0') || name.chars().any(char::is_control) {
         return Err(invalid_unit(name, "unit name must not contain NUL or control characters"));
     }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err(invalid_unit(name, "unit name must not contain path separators or '..'"));
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') {
+        return Err(invalid_unit(name, "unit name must not contain path separators, ':', or '..'"));
     }
     let matched_suffix = ALLOWED_UNIT_SUFFIXES.iter().copied().find(|suffix| name.ends_with(suffix));
     let Some(suffix) = matched_suffix else {
-        return Err(invalid_unit(name, "unit name must end with .service, .path, or .timer"));
+        return Err(invalid_unit(name, "unit name must end with .service, .path, .timer, .socket, or .target"));
     };
     let Some(stem) = name.strip_suffix(suffix) else {
-        return Err(invalid_unit(name, "unit name must end with .service, .path, or .timer"));
+        return Err(invalid_unit(name, "unit name must end with .service, .path, .timer, .socket, or .target"));
     };
     if stem.is_empty() || stem.starts_with('.') || stem.starts_with('-') || stem.ends_with('.') {
         return Err(invalid_unit(name, "unit name stem must be non-empty and must not start with '.' or '-'"));
     }
-    let is_valid_chars =
-        stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'));
+    let is_valid_chars = stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
     if !is_valid_chars {
         return Err(invalid_unit(name, "unit name contains disallowed characters"));
     }

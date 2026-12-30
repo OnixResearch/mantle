@@ -1765,12 +1765,18 @@ fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
         "[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n",
     );
 
-    // Entries that MUST be skipped cleanly:
-    // 1. systemd .wants symlink dir entry
+    // Systemd .wants symlink for declared unit -> auto-populated into enabled_user_units!
     let wants_dir = hm_files.join(".config/systemd/user/default.target.wants");
     fs::create_dir_all(&wants_dir).expect("mkdir wants");
     symlink(hm_files.join(".config/systemd/user/onix-sync.service"), wants_dir.join("onix-sync.service"))
         .expect("wants symlink");
+
+    // Entries that MUST be skipped cleanly:
+    // 1. systemd .requires symlink dir entry
+    let requires_dir = hm_files.join(".config/systemd/user/graphical-session.target.requires");
+    fs::create_dir_all(&requires_dir).expect("mkdir requires");
+    symlink(hm_files.join(".config/systemd/user/onix-sync.service"), requires_dir.join("onix-sync.service"))
+        .expect("requires symlink");
     // 2. .hm-bak clutter
     write_file(&hm_files.join(".config/fish/config.fish.hm-bak"), "stale backup\n");
     // 3. Plaintext secrets (4 distinct patterns)
@@ -1830,6 +1836,10 @@ fn import_hm_end_to_end_eval_apply_doctor_and_drift_detection() {
     let eval_manifest = mantle_home_core::HomeManifest::parse_json(&eval_text).expect("parse_json after mantle eval");
     assert_eq!(eval_manifest.canonical_blake3(), import_json["manifest_blake3"]);
     assert_eq!(eval_manifest.files[".config/fish/config.fish"].content.as_deref(), Some(tricky_fish));
+    assert_eq!(
+        eval_manifest.enabled_user_units.get("onix-sync.service"),
+        Some(&vec![String::from("default.target")])
+    );
 
     // Also verify auto-discovery from `$HOME/.local/state/onixos/home-manager/current-generation`
     // and inline `manifest` when `--json` is used without `--out`.
@@ -4008,4 +4018,372 @@ fn doctor_fix_rejects_symlinked_state_dir_and_blobs_without_chmodding_target() {
         0o755,
         "doctor --fix must NEVER chmod symlinked blobs target"
     );
+}
+
+#[cfg(unix)]
+fn find_binary_nix_store_file() -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let store_dir = Path::new("/nix/store");
+    let entries = fs::read_dir(store_dir).ok()?;
+    let max_bytes: u64 = 1024 * 1024;
+    let mut checked_roots: usize = 0;
+
+    for entry in entries.flatten() {
+        checked_roots += 1;
+        if checked_roots > 250 {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes {
+            if let Ok(bytes) = fs::read(&path)
+                && (bytes.contains(&0) || std::str::from_utf8(&bytes).is_err())
+            {
+                let canon = fs::canonicalize(&path).unwrap_or(path);
+                if canon.starts_with("/nix/store/") {
+                    return Some((canon, bytes));
+                }
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten().take(12) {
+                let sub_path = sub.path();
+                let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                    continue;
+                };
+                if sub_meta.is_file() && sub_meta.len() > 0 && sub_meta.len() <= max_bytes {
+                    if let Ok(bytes) = fs::read(&sub_path)
+                        && (bytes.contains(&0) || std::str::from_utf8(&bytes).is_err())
+                    {
+                        let canon = fs::canonicalize(&sub_path).unwrap_or_else(|_| sub_path.clone());
+                        if canon.starts_with("/nix/store/") {
+                            return Some((canon, bytes));
+                        }
+                    }
+                    continue;
+                }
+                if sub_meta.is_dir() {
+                    let Ok(leaf_entries) = fs::read_dir(&sub_path) else {
+                        continue;
+                    };
+                    for leaf in leaf_entries.flatten().take(8) {
+                        let leaf_path = leaf.path();
+                        let Ok(leaf_meta) = fs::symlink_metadata(&leaf_path) else {
+                            continue;
+                        };
+                        if leaf_meta.is_file()
+                            && leaf_meta.len() > 0
+                            && leaf_meta.len() <= max_bytes
+                            && let Ok(bytes) = fs::read(&leaf_path)
+                            && (bytes.contains(&0) || std::str::from_utf8(&bytes).is_err())
+                        {
+                            let canon = fs::canonicalize(&leaf_path).unwrap_or(leaf_path);
+                            if canon.starts_with("/nix/store/") {
+                                return Some((canon, bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn import_hm_binary_store_asset_imports_source_path_and_applies_without_utf8_error() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Always verify `mantle home apply` handles binary source_path files (both >4 MiB symlinked
+    //    binary asset AND regular-file binary with explicit permissions) without requiring UTF-8!
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-direct");
+    let state = tmp.path().join("state-direct");
+    let big_bin_path = tmp.path().join("big-asset.bin");
+    let mut big_bin = vec![0x00_u8, 0xff, 0xfe, 0x89, b'P', b'N', b'G'];
+    big_bin.resize(5 * 1024 * 1024, 0xab);
+    fs::write(&big_bin_path, &big_bin).expect("write 5 MiB binary asset");
+    let big_bin_digest = mantle_home_core::content_blake3(&big_bin);
+
+    let small_bin_path = tmp.path().join("small-asset.bin");
+    let small_bin = vec![0x00_u8, 0xff, 0xfe, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef];
+    fs::write(&small_bin_path, &small_bin).expect("write small binary asset");
+    let small_bin_digest = mantle_home_core::content_blake3(&small_bin);
+
+    let direct_manifest = tmp.path().join("binary-manifest.ncl");
+    write_file(
+        &direct_manifest,
+        &format!(
+            r#"{{
+  schema = "mantle.home-manifest.v1",
+  version = 1,
+  user = "brittonr",
+  files = {{
+    ".local/share/assets/big.bin" = {{
+      mode = "immutable",
+      source_path = "{}",
+      blake3 = "{}",
+    }},
+    ".local/share/assets/small-copy.bin" = {{
+      mode = "immutable",
+      source_path = "{}",
+      permissions = "0444",
+      blake3 = "{}",
+    }},
+  }},
+}}"#,
+            big_bin_path.display(),
+            big_bin_digest,
+            small_bin_path.display(),
+            small_bin_digest,
+        ),
+    );
+    let apply_direct = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&direct_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply_direct["ok"], true);
+    assert_eq!(apply_direct["applied"], true);
+    assert_eq!(fs::read_link(home.join(".local/share/assets/big.bin")).expect("big symlink"), big_bin_path);
+    assert_eq!(fs::read(home.join(".local/share/assets/small-copy.bin")).expect("small copy"), small_bin);
+
+    // Re-applying must be idempotent (streaming symlink BLAKE3 matches 5 MiB binary!).
+    let reapply_direct = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&direct_manifest)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(reapply_direct["ok"], true);
+    assert_eq!(reapply_direct["applied"], false);
+
+    // 2. When /nix/store/ has a real binary file, test full `import-hm` -> `eval` -> `apply`!
+    if let Some((store_bin_path, store_bin_bytes)) = find_binary_nix_store_file() {
+        let gen_dir = tmp.path().join("hm-bin-gen");
+        let hm_files = gen_dir.join("home-files");
+        fs::create_dir_all(hm_files.join(".local/share/assets")).expect("mkdir assets");
+        symlink(&store_bin_path, hm_files.join(".local/share/assets/store-asset.bin")).expect("symlink bin");
+
+        let out_ncl = tmp.path().join("imported-bin.ncl");
+        let import_json = parse_json_stdout(
+            &mantle_cmd()
+                .args(["home", "import-hm"])
+                .arg(&gen_dir)
+                .args(["--user", "brittonr", "--out"])
+                .arg(&out_ncl)
+                .arg("--json")
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        );
+        assert_eq!(import_json["summary"]["immutable_count"], 1);
+        assert_eq!(import_json["summary"]["skipped_count"], 0);
+
+        let expected_digest = mantle_home_core::content_blake3(&store_bin_bytes);
+        let eval_out = mantle_cmd().args(["eval"]).arg(&out_ncl).assert().success().get_output().stdout.clone();
+        let parsed = mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_out).expect("utf8"))
+            .expect("parse evaluated binary manifest");
+        let spec = &parsed.files[".local/share/assets/store-asset.bin"];
+        assert_eq!(spec.source_path.as_deref(), Some(store_bin_path.to_str().expect("utf8 store path")));
+        assert_eq!(spec.content, None);
+        assert_eq!(spec.permissions, None);
+        assert_eq!(spec.blake3.as_deref(), Some(expected_digest.as_str()));
+
+        let bin_home = tmp.path().join("home-imported-bin");
+        let bin_state = tmp.path().join("state-imported-bin");
+        let applied = parse_json_stdout(
+            &mantle_cmd()
+                .args(["home", "apply"])
+                .arg(&out_ncl)
+                .args(["--home"])
+                .arg(&bin_home)
+                .args(["--state-dir"])
+                .arg(&bin_state)
+                .args(["--skip-preflight", "--json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        );
+        assert_eq!(applied["ok"], true);
+        assert_eq!(
+            fs::read_link(bin_home.join(".local/share/assets/store-asset.bin")).expect("applied symlink"),
+            store_bin_path
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn import_hm_socket_and_target_units_with_wants_roundtrip_eval_and_apply() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gen_dir = tmp.path().join("hm-units-gen");
+    let hm_files = gen_dir.join("home-files");
+    let unit_dir = hm_files.join(".config/systemd/user");
+
+    write_file(
+        &unit_dir.join("yubikey-agent.socket"),
+        "[Unit]\nDescription=Yubikey Agent Socket\n[Socket]\nListenStream=%t/yubikey-agent/yubikey-agent.sock\n",
+    );
+    write_file(&unit_dir.join("tray.target"), "[Unit]\nDescription=Home Manager System Tray\n");
+    write_file(
+        &unit_dir.join("onix-sync.service"),
+        "[Unit]\nDescription=Sync\n[Service]\nExecStart=/usr/bin/true\n",
+    );
+
+    let sockets_wants = unit_dir.join("sockets.target.wants");
+    let graphical_wants = unit_dir.join("graphical-session.target.wants");
+    let default_wants = unit_dir.join("default.target.wants");
+    let graphical_requires = unit_dir.join("graphical-session.target.requires");
+    fs::create_dir_all(&sockets_wants).expect("mkdir sockets.wants");
+    fs::create_dir_all(&graphical_wants).expect("mkdir graphical.wants");
+    fs::create_dir_all(&default_wants).expect("mkdir default.wants");
+    fs::create_dir_all(&graphical_requires).expect("mkdir graphical.requires");
+
+    symlink("../yubikey-agent.socket", sockets_wants.join("yubikey-agent.socket")).expect("socket wants");
+    symlink(unit_dir.join("tray.target"), graphical_wants.join("tray.target")).expect("target wants");
+    symlink("../onix-sync.service", default_wants.join("onix-sync.service")).expect("service wants");
+    symlink("../undeclared.service", default_wants.join("undeclared.service")).expect("undeclared wants");
+    symlink("../onix-sync.service", graphical_requires.join("onix-sync.service")).expect("requires");
+
+    let out_ncl = tmp.path().join("units.ncl");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&gen_dir)
+            .args(["--user", "brittonr", "--out"])
+            .arg(&out_ncl)
+            .args(["--format", "nickel", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["summary"]["user_units_count"], 3);
+    assert_eq!(import_json["summary"]["skipped_count"], 2);
+
+    let eval_out = mantle_cmd().args(["eval"]).arg(&out_ncl).assert().success().get_output().stdout.clone();
+    let parsed = mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_out).expect("utf8"))
+        .expect("parse evaluated units manifest");
+    assert!(parsed.user_units.contains_key("yubikey-agent.socket"));
+    assert!(parsed.user_units.contains_key("tray.target"));
+    assert!(parsed.user_units.contains_key("onix-sync.service"));
+    assert_eq!(parsed.enabled_user_units.get("yubikey-agent.socket"), Some(&vec![String::from("sockets.target")]));
+    assert_eq!(parsed.enabled_user_units.get("tray.target"), Some(&vec![String::from("graphical-session.target")]));
+    assert_eq!(parsed.enabled_user_units.get("onix-sync.service"), Some(&vec![String::from("default.target")]));
+
+    let home = tmp.path().join("home-units");
+    let state = tmp.path().join("state-units");
+    let apply_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "apply"])
+            .arg(&out_ncl)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--state-dir"])
+            .arg(&state)
+            .args(["--skip-preflight", "--skip-hooks", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(apply_json["ok"], true);
+    assert!(home.join(".config/systemd/user/yubikey-agent.socket").is_file());
+    assert!(home.join(".config/systemd/user/tray.target").is_file());
+    assert_eq!(
+        fs::read_link(home.join(".config/systemd/user/sockets.target.wants/yubikey-agent.socket")).expect("link"),
+        Path::new("../yubikey-agent.socket")
+    );
+    assert_eq!(
+        fs::read_link(home.join(".config/systemd/user/graphical-session.target.wants/tray.target")).expect("link"),
+        Path::new("../tray.target")
+    );
+    assert_eq!(
+        fs::read_link(home.join(".config/systemd/user/default.target.wants/onix-sync.service")).expect("link"),
+        Path::new("../onix-sync.service")
+    );
+}
+
+#[test]
+fn import_hm_allows_onix_design_tokens_and_rejects_secret_content_markers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gen_dir = tmp.path().join("hm-tokens-gen");
+    let hm_files = gen_dir.join("home-files");
+
+    // Allowed Onix design-token palette files.
+    write_file(
+        &hm_files.join(".local/share/onix-themes/tokens.json"),
+        "{\"surface\":\"#1e1e2e\",\"accent\":\"#89b4fa\"}\n",
+    );
+    write_file(&hm_files.join(".config/onix/design-tokens-dark.json"), "{\"text\":\"#cdd6f4\"}\n");
+
+    // Must be rejected: design-token path containing an actual secret marker, other secret markers,
+    // and non-Onix tokens.json path.
+    write_file(&hm_files.join(".config/onix/tokens.json"), "{\"leaked\":\"ghp_0123456789abcdef\"}\n");
+    write_file(&hm_files.join(".config/app/pem.conf"), "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n");
+    write_file(&hm_files.join(".config/app/stripe.conf"), "stripe = \"sk-live-secret123\"\n");
+    write_file(&hm_files.join(".config/app/aws.conf"), "aws_key = \"AKIAIOSFODNN7EXAMPLE\"\n");
+    write_file(&hm_files.join(".config/app/tokens.json"), "{\"access\":\"nope\"}\n");
+
+    let out_ncl = tmp.path().join("tokens.ncl");
+    let import_json = parse_json_stdout(
+        &mantle_cmd()
+            .args(["home", "import-hm"])
+            .arg(&gen_dir)
+            .args(["--user", "brittonr", "--out"])
+            .arg(&out_ncl)
+            .args(["--format", "nickel", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(import_json["summary"]["immutable_count"], 2);
+    assert_eq!(import_json["summary"]["skipped_count"], 5);
+    assert_eq!(import_json["summary"]["skipped_secrets_count"], 5);
+
+    let ncl_text = fs::read_to_string(&out_ncl).expect("read ncl");
+    for secret in [
+        "ghp_0123456789abcdef",
+        "-----BEGIN ",
+        "sk-live-secret123",
+        "AKIAIOSFODNN7EXAMPLE",
+    ] {
+        assert!(!ncl_text.contains(secret), "rendered Nickel must never contain {secret}");
+    }
+
+    let eval_out = mantle_cmd().args(["eval"]).arg(&out_ncl).assert().success().get_output().stdout.clone();
+    let parsed = mantle_home_core::HomeManifest::parse_json(&String::from_utf8(eval_out).expect("utf8"))
+        .expect("parse evaluated tokens manifest");
+    assert!(parsed.files.contains_key(".local/share/onix-themes/tokens.json"));
+    assert!(parsed.files.contains_key(".config/onix/design-tokens-dark.json"));
+    assert!(!parsed.files.contains_key(".config/onix/tokens.json"));
 }
