@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod binary_delta;
 pub mod early_cutoff;
 pub mod fastcdc;
 mod model;
@@ -21,6 +22,21 @@ mod planner;
 pub mod quic_mesh_sync;
 pub mod unified_cas_chunk;
 
+pub use binary_delta::BINARY_DELTA_HEADER_BYTES;
+pub use binary_delta::BINARY_DELTA_MAGIC;
+pub use binary_delta::BINARY_DELTA_MIN_WIRE_BYTES;
+pub use binary_delta::BINARY_DELTA_TRAILER_BYTES;
+pub use binary_delta::BINARY_DELTA_VERSION_V1;
+pub use binary_delta::BinaryDeltaConfig;
+pub use binary_delta::BinaryDeltaError;
+pub use binary_delta::BinaryDeltaHeader;
+pub use binary_delta::BinaryDeltaStats;
+pub use binary_delta::EncodedBinaryDelta;
+pub use binary_delta::MAX_BINARY_DELTA_PAYLOAD_BYTES;
+pub use binary_delta::VerifiedBinaryDelta;
+pub use binary_delta::decode_and_verify_binary_delta;
+pub use binary_delta::encode_binary_delta;
+pub use binary_delta::inspect_binary_delta_header;
 pub use early_cutoff::EARLY_CUTOFF_DIGEST_HEX_BYTES;
 pub use early_cutoff::EarlyCutoffDecision;
 pub use early_cutoff::EarlyCutoffError;
