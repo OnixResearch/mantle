@@ -56,6 +56,11 @@ const MAX_DEVSHELL_ENV_VALUE_BYTES: usize = 16 * 1024;
 const MAX_DEVSHELL_PATH_ENTRIES: usize = 256;
 const MAX_DEVSHELL_PATH_BYTES: usize = 4_096;
 const MAX_DEVSHELL_UNSET_ENTRIES: usize = 256;
+const MAX_DEVSHELL_IMPORT_DEPTH: usize = 4;
+const MAX_DEVSHELL_IMPORT_FILES: usize = 32;
+
+const DIRENV_HOST_ENV_PASSTHROUGH_KEYS: &[&str] =
+    &["DISPLAY", "HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
 
 const DEVSHELL_FORBIDDEN_ENV_VARS: &[&str] = &[
     "PATH",
@@ -251,10 +256,12 @@ pub fn compute_direnv_input_fingerprint(
 
     let nix_store_bit: u8 = u8::from(Path::new("/nix/store").is_dir());
     update_framed(&mut hasher, b"nix_store_exists", &[nix_store_bit]);
+    hash_ambient_host_env_passthrough(&mut hasher);
 
     for rel in WATCHED_INPUT_FILES {
         hash_watched_file(&mut hasher, b"watched_file", rel, &project_dir.join(rel))?;
     }
+    hash_devshell_transitive_imports(&mut hasher, project_dir, &canonical_dir)?;
 
     hash_devenv_profile(&mut hasher, &project_dir.join(DEVENV_PROFILE_REL_PATH))?;
 
@@ -275,31 +282,51 @@ pub fn compute_direnv_input_fingerprint(
 
     let local_lock_count =
         hash_sorted_lock_dir(&mut hasher, b"local_devshell_lock", &project_dir.join(DEVSHELL_LOCK_REL_DIR))?;
-
-    // Inspect linked git worktree `.git` pointer (`gitdir:` -> `commondir`) so worktrees
-    // automatically pick up and invalidate against inherited main-worktree locks when no
-    // local lock exists.
-    let main_worktree = resolve_git_main_worktree_dir(project_dir);
-    if let Some(main_root) = main_worktree.as_deref()
-        && canonicalize_best_effort(main_root) != canonical_dir
-    {
-        update_framed(&mut hasher, b"git_main_worktree", main_root.as_os_str().as_encoded_bytes());
-        if local_lock_count == 0 {
-            let _ =
-                hash_sorted_lock_dir(&mut hasher, b"inherited_devshell_lock", &main_root.join(DEVSHELL_LOCK_REL_DIR))?;
-        }
-        for rel in INHERITED_LOCK_FILES {
-            if !project_dir.join(rel).exists() {
-                hash_watched_file(&mut hasher, b"inherited_lock_file", rel, &main_root.join(rel))?;
-            }
-        }
-    } else {
-        update_framed(&mut hasher, b"git_main_worktree", b"");
-    }
+    hash_inherited_worktree_locks(&mut hasher, project_dir, &canonical_dir, local_lock_count)?;
 
     let hex = hasher.finalize().to_hex().to_string();
     debug_assert_eq!(hex.len(), FULL_BLAKE3_HEX_LEN);
     Ok(hex)
+}
+
+fn hash_ambient_host_env_passthrough(hasher: &mut blake3::Hasher) {
+    for key in DIRENV_HOST_ENV_PASSTHROUGH_KEYS {
+        update_framed(hasher, b"host_env_key", key.as_bytes());
+        match std::env::var_os(key) {
+            Some(val) => {
+                update_framed(hasher, b"host_env_state", b"set");
+                update_framed(hasher, b"host_env_val", val.as_encoded_bytes());
+            }
+            None => {
+                update_framed(hasher, b"host_env_state", b"unset");
+            }
+        }
+    }
+}
+
+fn hash_inherited_worktree_locks(
+    hasher: &mut blake3::Hasher,
+    project_dir: &Path,
+    canonical_dir: &Path,
+    local_lock_count: usize,
+) -> Result<(), RunError> {
+    let main_worktree = resolve_git_main_worktree_dir(project_dir);
+    if let Some(main_root) = main_worktree.as_deref()
+        && canonicalize_best_effort(main_root) != canonical_dir
+    {
+        update_framed(hasher, b"git_main_worktree", main_root.as_os_str().as_encoded_bytes());
+        if local_lock_count == 0 {
+            let _ = hash_sorted_lock_dir(hasher, b"inherited_devshell_lock", &main_root.join(DEVSHELL_LOCK_REL_DIR))?;
+        }
+        for rel in INHERITED_LOCK_FILES {
+            if !project_dir.join(rel).exists() {
+                hash_watched_file(hasher, b"inherited_lock_file", rel, &main_root.join(rel))?;
+            }
+        }
+    } else {
+        update_framed(hasher, b"git_main_worktree", b"");
+    }
+    Ok(())
 }
 
 /// Fast-path read-only cache probe for `mantle direnv export`.
@@ -758,12 +785,30 @@ fn apply_devshell_unset_and_metadata(
     }
 }
 
-fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, RunError> {
-    let file = fs::File::open(path).map_err(|err| RunError::Eval(format!("opening '{}': {err}", path.display())))?;
-    let meta = file.metadata().map_err(|err| RunError::Eval(format!("stat '{}': {err}", path.display())))?;
-    if !meta.is_file() {
-        return Err(RunError::Eval(format!("'{}' is not a regular file", path.display())));
+fn open_regular_file_safe(path: &Path, nofollow: bool) -> Result<(fs::File, fs::Metadata), std::io::Error> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = if nofollow {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK
+        } else {
+            libc::O_NONBLOCK
+        };
+        opts.custom_flags(flags);
     }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((file, meta))
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, RunError> {
+    let (file, meta) = open_regular_file_safe(path, true)
+        .map_err(|err| RunError::Eval(format!("opening '{}' (O_NOFOLLOW|O_NONBLOCK): {err}", path.display())))?;
     if meta.len() > max_bytes {
         return Err(RunError::Eval(format!(
             "'{}' ({} bytes) exceeds limit of {max_bytes} bytes",
@@ -936,9 +981,10 @@ $env.config.hooks.env_change.PWD = (
           if ($res.exit_code == 0) and (not ($res.stdout | str trim | is-empty)) {
             let payload = ($res.stdout | from json)
             let env_map = ($payload.env? | default {} | reject --optional PATH)
+            let unset_keys = ($payload.unset? | default [])
+            let tracked_keys = (($env_map | columns) | append $unset_keys | uniq)
             let prev_env = (
-              $env_map
-              | columns
+              $tracked_keys
               | reduce -f {} {|k, acc|
                   if ($k in $env) {
                     $acc | insert $k ($env | get $k)
@@ -954,6 +1000,9 @@ $env.config.hooks.env_change.PWD = (
             $env._MANTLE_DIRENV_ACTIVE_DIR = $after
             if not ($env_map | is-empty) {
               load-env $env_map
+            }
+            for k in $unset_keys {
+              if ($k in $env) { hide-env --ignore-errors $k }
             }
             let path_entries = ($payload.path_entries? | default [])
             if not ($path_entries | is-empty) {
@@ -984,7 +1033,7 @@ _mantle_chpwd_hook() {
       export PATH="${_MANTLE_DIRENV_PREV_PATH}"
       unset _MANTLE_DIRENV_PREV_PATH
     fi
-    unset _MANTLE_DIRENV_ACTIVE_DIR IN_MANTLE_SHELL
+    unset _MANTLE_DIRENV_ACTIVE_DIR IN_MANTLE_SHELL MANTLE_DEVSHELL_NAME CRUNCH_SHELL IN_NIX_SHELL
   fi
 
   if _mantle_has_project_marker; then
@@ -1021,6 +1070,9 @@ function _mantle_pwd_hook --on-variable PWD
         end
         set -e _MANTLE_DIRENV_ACTIVE_DIR
         set -e IN_MANTLE_SHELL
+        set -e MANTLE_DEVSHELL_NAME
+        set -e CRUNCH_SHELL
+        set -e IN_NIX_SHELL
     end
 
     if test -f "$PWD/mantle-devshell.ncl" -o -f "$PWD/crunch.ncl" -o -f "$PWD/mantle-project.ncl" -o -d "$PWD/.mantle/devshell-lock" -o -f "$PWD/flake.lock" -o -f "$PWD/devenv.nix" -o -e "$PWD/.devenv/profile"
@@ -1061,7 +1113,7 @@ _mantle_prompt_hook() {
       export PATH="${_MANTLE_DIRENV_PREV_PATH}"
       unset _MANTLE_DIRENV_PREV_PATH
     fi
-    unset _MANTLE_DIRENV_ACTIVE_DIR IN_MANTLE_SHELL
+    unset _MANTLE_DIRENV_ACTIVE_DIR IN_MANTLE_SHELL MANTLE_DEVSHELL_NAME CRUNCH_SHELL IN_NIX_SHELL
   fi
 
   if _mantle_has_project_marker; then
@@ -1159,14 +1211,14 @@ fn hash_watched_file(hasher: &mut blake3::Hasher, tag: &[u8], rel_label: &str, p
         if let Ok(resolved_meta) = fs::metadata(path)
             && resolved_meta.is_file()
         {
-            hash_regular_file_contents(hasher, path, resolved_meta.len())?;
+            hash_regular_file_contents(hasher, path, resolved_meta.len(), false)?;
         }
         return Ok(());
     }
 
     if meta.is_file() {
         update_framed(hasher, b"state", b"file");
-        hash_regular_file_contents(hasher, path, meta.len())?;
+        hash_regular_file_contents(hasher, path, meta.len(), true)?;
     } else if meta.is_dir() {
         update_framed(hasher, b"state", b"dir");
     } else {
@@ -1175,18 +1227,30 @@ fn hash_watched_file(hasher: &mut blake3::Hasher, tag: &[u8], rel_label: &str, p
     Ok(())
 }
 
-fn hash_regular_file_contents(hasher: &mut blake3::Hasher, path: &Path, size_bytes: u64) -> Result<(), RunError> {
+fn hash_regular_file_contents(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    size_bytes: u64,
+    nofollow: bool,
+) -> Result<(), RunError> {
     if size_bytes > MAX_WATCHED_FILE_BYTES {
         return Err(RunError::Internal(format!(
             "watched direnv input '{}' ({size_bytes} bytes) exceeds limit of {MAX_WATCHED_FILE_BYTES} bytes",
             path.display()
         )));
     }
-    let mut file = fs::File::open(path)
+    let (mut file, fd_meta) = open_regular_file_safe(path, nofollow)
         .map_err(|err| RunError::Internal(format!("opening watched direnv input '{}': {err}", path.display())))?;
+    let effective_size = fd_meta.len();
+    if effective_size > MAX_WATCHED_FILE_BYTES {
+        return Err(RunError::Internal(format!(
+            "watched direnv input '{}' ({effective_size} bytes) exceeds limit of {MAX_WATCHED_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     hasher.update(b"content");
     hasher.update(&[HASH_FIELD_SEP]);
-    hasher.update(&size_bytes.to_le_bytes());
+    hasher.update(&effective_size.to_le_bytes());
 
     let mut buf = [0u8; READ_BUF_BYTES];
     let mut total_read: u64 = 0;
@@ -1208,6 +1272,113 @@ fn hash_regular_file_contents(hasher: &mut blake3::Hasher, path: &Path, size_byt
         hasher.update(&buf[..n]);
     }
     Ok(())
+}
+
+/// Hash local relative Nickel `import "..."` targets referenced transitively by
+/// `mantle-devshell.ncl` (bounded depth <= 4, max 32 files, confined inside
+/// `canonical_dir`, opened with `O_NOFOLLOW | O_NONBLOCK`).
+fn hash_devshell_transitive_imports(
+    hasher: &mut blake3::Hasher,
+    project_dir: &Path,
+    canonical_dir: &Path,
+) -> Result<(), RunError> {
+    let root_manifest = project_dir.join(MANTLE_DEVSHELL_FILENAME);
+    let Ok(root_src) = read_bounded_utf8_file(&root_manifest, MAX_WATCHED_FILE_BYTES) else {
+        update_framed(hasher, b"devshell_imports", b"none");
+        return Ok(());
+    };
+
+    let mut visited = BTreeSet::<PathBuf>::new();
+    let mut discovered = BTreeMap::<String, Option<String>>::new();
+    let mut queue = std::collections::VecDeque::<(PathBuf, String, usize)>::new();
+    visited.insert(canonicalize_best_effort(&root_manifest));
+    queue.push_back((root_manifest, root_src, 0));
+
+    while let Some((current_file, source, depth)) = queue.pop_front() {
+        if depth >= MAX_DEVSHELL_IMPORT_DEPTH || discovered.len() >= MAX_DEVSHELL_IMPORT_FILES {
+            continue;
+        }
+        let base_dir = current_file.parent().unwrap_or(project_dir);
+        for raw_import in extract_nickel_relative_imports(&source) {
+            if discovered.len() >= MAX_DEVSHELL_IMPORT_FILES {
+                break;
+            }
+            let Some((rel_label, resolved_path)) = resolve_confined_import_path(base_dir, canonical_dir, &raw_import)
+            else {
+                continue;
+            };
+            if !visited.insert(resolved_path.clone()) {
+                continue;
+            }
+            match read_bounded_utf8_file(&resolved_path, MAX_WATCHED_FILE_BYTES) {
+                Ok(child_src) => {
+                    discovered.insert(rel_label, Some(child_src.clone()));
+                    queue.push_back((resolved_path, child_src, depth.saturating_add(1)));
+                }
+                Err(_) => {
+                    discovered.insert(rel_label, None);
+                }
+            }
+        }
+    }
+
+    let count_u64 = u64::try_from(discovered.len()).unwrap_or(u64::MAX);
+    update_framed(hasher, b"devshell_imports_count", &count_u64.to_le_bytes());
+    for (rel_label, content_opt) in discovered {
+        update_framed(hasher, b"devshell_import_path", rel_label.as_bytes());
+        match content_opt {
+            Some(content) => {
+                update_framed(hasher, b"devshell_import_state", b"file");
+                update_framed(hasher, b"devshell_import_content", content.as_bytes());
+            }
+            None => update_framed(hasher, b"devshell_import_state", b"unavailable"),
+        }
+    }
+    Ok(())
+}
+
+fn extract_nickel_relative_imports(source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let mut rest = code;
+        while let Some(pos) = rest.find("import") {
+            let before_ok =
+                pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric() && rest.as_bytes()[pos - 1] != b'_';
+            let after_kw = &rest[pos + "import".len()..];
+            let after_ok = after_kw.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'"');
+            if before_ok
+                && after_ok
+                && let Some(after_quote) = after_kw.trim_start().strip_prefix('"')
+                && let Some(end_quote) = after_quote.find('"')
+            {
+                let lit = &after_quote[..end_quote];
+                if !lit.is_empty() && !lit.starts_with('/') && !lit.contains('\0') && !lit.chars().any(char::is_control)
+                {
+                    found.push(lit.to_string());
+                }
+                rest = &after_quote[end_quote + 1..];
+                continue;
+            }
+            rest = after_kw;
+        }
+    }
+    found
+}
+
+fn resolve_confined_import_path(base_dir: &Path, canonical_dir: &Path, raw_import: &str) -> Option<(String, PathBuf)> {
+    if raw_import.starts_with('/') || raw_import.contains('\\') || raw_import.contains('\0') {
+        return None;
+    }
+    let candidate = base_dir.join(raw_import);
+    let canon_parent = fs::canonicalize(candidate.parent()?).ok()?;
+    let leaf = candidate.file_name()?;
+    let resolved = canon_parent.join(leaf);
+    if !resolved.starts_with(canonical_dir) {
+        return None;
+    }
+    let rel = resolved.strip_prefix(canonical_dir).ok()?;
+    Some((rel.to_string_lossy().into_owned(), resolved))
 }
 
 fn hash_devenv_profile(hasher: &mut blake3::Hasher, profile_path: &Path) -> Result<(), RunError> {
@@ -1950,5 +2121,75 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["devshell_name"], "mantle-dev");
         assert_eq!(parsed["env"]["CARGO_INCREMENTAL"], "0");
+    }
+
+    #[test]
+    fn native_hook_nu_handles_unset_payload_and_restores_on_exit() {
+        let nu_hook = render_native_shell_hook(DirenvShellFormat::Nu).unwrap();
+        assert!(nu_hook.contains("$payload.unset?"));
+        assert!(nu_hook.contains("hide-env --ignore-errors"));
+        assert!(nu_hook.contains("tracked_keys"));
+    }
+
+    #[test]
+    fn fingerprint_invalidates_on_transitive_devshell_ncl_import_edit() {
+        let project = tempfile::tempdir().unwrap();
+        let sub = project.path().join("nixless");
+        fs::create_dir_all(&sub).unwrap();
+        let leaf = sub.join("leaf.ncl");
+        let mid = project.path().join("shared.ncl");
+        let root = project.path().join(MANTLE_DEVSHELL_FILENAME);
+
+        fs::write(&leaf, r#"{ RUST_LOG = "info" }"#).unwrap();
+        fs::write(&mid, r#"let leaf = import "./nixless/leaf.ncl" in leaf"#).unwrap();
+        fs::write(
+            &root,
+            r#"let shared = import "./shared.ncl" in
+{
+  schema = "mantle.devshell.v1",
+  name = "imported-demo",
+  env = shared,
+}
+"#,
+        )
+        .unwrap();
+
+        let fp1 = compute_direnv_input_fingerprint(project.path(), DirenvShellFormat::Json, None, &[]).unwrap();
+        fs::write(&leaf, r#"{ RUST_LOG = "debug" }"#).unwrap();
+        let fp2 = compute_direnv_input_fingerprint(project.path(), DirenvShellFormat::Json, None, &[]).unwrap();
+        assert_ne!(fp1, fp2, "LOW-1: editing a transitively imported .ncl file must invalidate cache fingerprint");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devshell_manifest_rejects_symlink_and_fifo_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlink rejected fail-closed (`O_NOFOLLOW`).
+        let sym_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.ncl");
+        fs::write(&target, r#"{ schema = "mantle.devshell.v1", name = "escape" }"#).unwrap();
+        symlink(&target, sym_dir.path().join(MANTLE_DEVSHELL_FILENAME)).unwrap();
+        assert!(
+            load_mantle_devshell_from_dir(sym_dir.path()).is_err(),
+            "LOW-1: symlinked mantle-devshell.ncl must fail closed with O_NOFOLLOW"
+        );
+
+        // 2. FIFO rejected immediately without hanging (`O_NONBLOCK` + `!meta.is_file()`).
+        let fifo_dir = tempfile::tempdir().unwrap();
+        let fifo_path = fifo_dir.path().join(MANTLE_DEVSHELL_FILENAME);
+        let mkfifo_status = Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo");
+        assert!(mkfifo_status.success(), "mkfifo failed");
+        let started = Instant::now();
+        assert!(
+            load_mantle_devshell_from_dir(fifo_dir.path()).is_err(),
+            "LOW-1: FIFO at mantle-devshell.ncl must fail closed without blocking"
+        );
+        assert!(
+            compute_direnv_input_fingerprint(fifo_dir.path(), DirenvShellFormat::Json, None, &[]).is_ok(),
+            "LOW-1: fingerprinting a FIFO must never block"
+        );
+        assert!(started.elapsed().as_millis() < 500, "FIFO check took too long");
     }
 }

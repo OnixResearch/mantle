@@ -319,12 +319,9 @@ fn evaluate_single_node(
     input: &CaEarlyCutoffInput<'_>,
     sets: &mut NodeEvalSets<'_>,
 ) -> Result<CaNodeOutcome, CoreFailure> {
-    let own_changed = match before_recipe {
-        None => true,
-        Some(prev) => recipe_input_digest_blake3(prev)? != recipe_input_digest_blake3(after_recipe)?,
-    };
+    let (ia_own_changed, ca_own_changed) = detect_recipe_changes(before_recipe, after_recipe)?;
     let any_dep_ia_rebuilt = after_recipe.dependencies.iter().any(|dep| sets.ia_rebuilt.contains(dep.name.as_str()));
-    let input_addressed_rebuild = own_changed || any_dep_ia_rebuilt;
+    let input_addressed_rebuild = ia_own_changed || any_dep_ia_rebuilt;
     if input_addressed_rebuild {
         sets.ia_rebuilt.insert(after_recipe.name.clone());
     }
@@ -344,30 +341,9 @@ fn evaluate_single_node(
         .map(|dep| dep.name.clone())
         .collect();
 
-    let content_addressed_rebuild = own_changed || !changed_ca_deps.is_empty();
+    let content_addressed_rebuild = ca_own_changed || !changed_ca_deps.is_empty();
     let disposition = if content_addressed_rebuild {
-        sets.ca_rebuilt.insert(after_recipe.name.clone());
-        let before_art = input.before_artifacts.get(after_recipe.name.as_str());
-        let after_art = input.after_artifacts.get(after_recipe.name.as_str()).ok_or_else(|| {
-            CoreFailure::from_diagnostic(Diagnostic::new(
-                "missing-after-artifact-observation",
-                &format!("after_artifacts.{}", after_recipe.name),
-                "rebuilt package is missing observed output/ABI artifact digest",
-            ))
-        })?;
-        let effective_changed = match before_art {
-            None => true,
-            Some(prev) => prev.effective_ca_digest() != after_art.effective_ca_digest(),
-        };
-        if effective_changed {
-            sets.ca_digest_changed.insert(after_recipe.name.clone());
-        }
-        let reason = if own_changed {
-            String::from("own-recipe-input-changed")
-        } else {
-            format!("dependency-abi-changed:{}", changed_ca_deps.join(","))
-        };
-        CaNodeDisposition::Rebuilt { reason }
+        record_rebuilt_node(after_recipe, ca_own_changed, &changed_ca_deps, input, sets)?
     } else if !cutoff_deps.is_empty() {
         CaNodeDisposition::EarlyCutoffSkipped {
             cut_off_dependencies: cutoff_deps,
@@ -382,6 +358,51 @@ fn evaluate_single_node(
         content_addressed_rebuild,
         disposition,
     })
+}
+
+fn detect_recipe_changes(
+    before_recipe: Option<&Tier1CaRecipe>,
+    after_recipe: &Tier1CaRecipe,
+) -> Result<(bool, bool), CoreFailure> {
+    let Some(prev) = before_recipe else {
+        return Ok((true, true));
+    };
+    let ia_changed = recipe_input_digest_blake3(prev)? != recipe_input_digest_blake3(after_recipe)?;
+    let empty_overrides = BTreeMap::new();
+    let ca_changed = recipe_ca_build_key_blake3(prev, &empty_overrides)?
+        != recipe_ca_build_key_blake3(after_recipe, &empty_overrides)?;
+    Ok((ia_changed, ca_changed))
+}
+
+fn record_rebuilt_node(
+    after_recipe: &Tier1CaRecipe,
+    ca_own_changed: bool,
+    changed_ca_deps: &[String],
+    input: &CaEarlyCutoffInput<'_>,
+    sets: &mut NodeEvalSets<'_>,
+) -> Result<CaNodeDisposition, CoreFailure> {
+    sets.ca_rebuilt.insert(after_recipe.name.clone());
+    let before_art = input.before_artifacts.get(after_recipe.name.as_str());
+    let after_art = input.after_artifacts.get(after_recipe.name.as_str()).ok_or_else(|| {
+        CoreFailure::from_diagnostic(Diagnostic::new(
+            "missing-after-artifact-observation",
+            &format!("after_artifacts.{}", after_recipe.name),
+            "rebuilt package is missing observed output/ABI artifact digest",
+        ))
+    })?;
+    let effective_changed = match before_art {
+        None => true,
+        Some(prev) => prev.effective_ca_digest() != after_art.effective_ca_digest(),
+    };
+    if effective_changed {
+        sets.ca_digest_changed.insert(after_recipe.name.clone());
+    }
+    let reason = if ca_own_changed {
+        String::from("own-recipe-ca-key-changed")
+    } else {
+        format!("dependency-abi-changed:{}", changed_ca_deps.join(","))
+    };
+    Ok(CaNodeDisposition::Rebuilt { reason })
 }
 
 fn index_and_validate_graph(
@@ -555,6 +576,22 @@ fn validate_source_spec(source: &RecipeSourceSpec, diagnostics: &mut Vec<Diagnos
             "source url must use https://, git+https://, or file:// with no whitespace or control chars",
         ));
     }
+    if RECIPE_SECRET_MARKERS.iter().any(|marker| source.url.contains(marker)) {
+        diagnostics.push(Diagnostic::new(
+            "secret-marker-in-source-url",
+            "source.url",
+            "source url contains a forbidden secret marker",
+        ));
+    }
+    if let Some(file_path) = source.url.strip_prefix("file://")
+        && (file_path.contains('\\') || file_path.split('/').any(|seg| seg == ".."))
+    {
+        diagnostics.push(Diagnostic::new(
+            "unsafe-file-source-url",
+            "source.url",
+            "file:// source url must not contain '..' traversal or backslashes",
+        ));
+    }
     if parse_blake3_hex(&source.digest_blake3).is_none() {
         diagnostics.push(Diagnostic::new(
             "invalid-blake3-digest",
@@ -604,11 +641,18 @@ fn validate_args(args: &[String], diagnostics: &mut Vec<Diagnostic>) {
         diagnostics.push(Diagnostic::new("arg-limit-exceeded", "args", "recipe arg count exceeds MAX_RECIPE_ARGS"));
     }
     for (idx, arg) in args.iter().enumerate() {
-        if arg.contains('\0') {
+        if arg.chars().any(char::is_control) {
             diagnostics.push(Diagnostic::new(
                 "invalid-recipe-arg",
                 &format!("args[{idx}]"),
-                "recipe arg must not contain NUL bytes",
+                "recipe arg must not contain control characters",
+            ));
+        }
+        if RECIPE_SECRET_MARKERS.iter().any(|marker| arg.contains(marker)) {
+            diagnostics.push(Diagnostic::new(
+                "secret-marker-in-arg",
+                &format!("args[{idx}]"),
+                "recipe arg contains a forbidden secret marker",
             ));
         }
     }
@@ -911,7 +955,13 @@ mod tests {
     #[test]
     fn abi_change_propagates_fail_closed_and_cuts_off_at_second_hop_boundary() {
         let before = build_twelve_package_dag(Some("v1"), None);
-        let after = build_twelve_package_dag(Some("v2-abi-bump"), None);
+        let after = build_twelve_package_dag(
+            Some("v2-abi-bump"),
+            Some(RecipePatch {
+                name: String::from("abi-bump.patch"),
+                digest_blake3: hex('8'),
+            }),
+        );
         let before_artifacts = build_artifacts('a', 'b');
 
         // Case 1: glibc ABI breaks (`'a'` -> `'d'`), openssl absorbs it so openssl ABI stays `'b'`.
@@ -943,6 +993,64 @@ mod tests {
     }
 
     #[test]
+    fn metadata_comment_and_abi_preserving_dep_output_churn_trigger_zero_ca_rebuilds() {
+        // 1. Changing ONLY metadata_comment triggers IA rebuild, NOT CA rebuild.
+        let before = build_twelve_package_dag(Some("maintainer note v1"), None);
+        let after_comment_only = build_twelve_package_dag(Some("maintainer note v2"), None);
+        let artifacts = build_artifacts('a', 'b');
+        let comment_plan = plan_ca_early_cutoff(&CaEarlyCutoffInput {
+            before_recipes: &before,
+            after_recipes: &after_comment_only,
+            before_artifacts: &artifacts,
+            after_artifacts: &artifacts,
+        })
+        .expect("comment-only plan ok");
+        assert_eq!(comment_plan.ia_rebuild_count, 12);
+        assert_eq!(comment_plan.ca_rebuild_count, 0);
+        assert_eq!(comment_plan.early_cutoff_saved_count, 12);
+
+        // 2. Changing a dep's resolved_output_blake3 while abi_digest_blake3 stays identical triggers IA
+        //    rebuild, NOT CA rebuild.
+        let mut after_dep_output_churn = before.clone();
+        after_dep_output_churn[1].dependencies[0].resolved_output_blake3 = hex('f');
+        assert_eq!(after_dep_output_churn[1].dependencies[0].abi_digest_blake3, Some(hex('a')));
+        let churn_plan = plan_ca_early_cutoff(&CaEarlyCutoffInput {
+            before_recipes: &before,
+            after_recipes: &after_dep_output_churn,
+            before_artifacts: &artifacts,
+            after_artifacts: &artifacts,
+        })
+        .expect("dep output churn plan ok");
+        // openssl + 10 leaves = 11 IA rebuilds, 0 CA rebuilds!
+        assert_eq!(churn_plan.ia_rebuild_count, 11);
+        assert_eq!(churn_plan.ca_rebuild_count, 0);
+        assert_eq!(churn_plan.early_cutoff_saved_count, 11);
+    }
+
+    #[test]
+    fn args_control_chars_and_secrets_and_file_url_traversal_fail_closed() {
+        let mut bad_args = make_recipe("args-check", Vec::new(), None);
+        bad_args.args = vec![
+            String::from("--flag\n--injected"),
+            String::from("--token=ghp_0123456789"),
+        ];
+        let err_args = normalize_and_validate_recipe(&bad_args).expect_err("bad args must fail");
+        let arg_codes: BTreeSet<&str> = err_args.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(arg_codes.contains("invalid-recipe-arg"));
+        assert!(arg_codes.contains("secret-marker-in-arg"));
+
+        let mut bad_url_secret = make_recipe("url-secret", Vec::new(), None);
+        bad_url_secret.source.url = String::from("https://ghp_secret123@example.com/src.tar.zst");
+        let err_url_secret = normalize_and_validate_recipe(&bad_url_secret).expect_err("secret in url must fail");
+        assert!(err_url_secret.diagnostics.iter().any(|d| d.code == "secret-marker-in-source-url"));
+
+        let mut bad_file_url = make_recipe("file-traversal", Vec::new(), None);
+        bad_file_url.source.url = String::from("file:///mantle/sources/../../etc/passwd");
+        let err_file_url = normalize_and_validate_recipe(&bad_file_url).expect_err("file:// traversal must fail");
+        assert!(err_file_url.diagnostics.iter().any(|d| d.code == "unsafe-file-source-url"));
+    }
+
+    #[test]
     fn cycle_and_missing_after_artifact_fail_closed() {
         let cyclic = vec![
             make_recipe("alpha", vec![("beta", 'a')], None),
@@ -958,7 +1066,8 @@ mod tests {
         assert_eq!(err.diagnostics[0].code, "recipe-dependency-cycle");
 
         let before = vec![make_recipe("glibc", Vec::new(), Some("v1"))];
-        let after = vec![make_recipe("glibc", Vec::new(), Some("v2"))];
+        let mut after = vec![make_recipe("glibc", Vec::new(), Some("v2"))];
+        after[0].version = String::from("1.0.1");
         let missing = plan_ca_early_cutoff(&CaEarlyCutoffInput {
             before_recipes: &before,
             after_recipes: &after,

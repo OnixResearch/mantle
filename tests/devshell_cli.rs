@@ -332,3 +332,221 @@ fn pure_nickel_tier1_ca_recipes_evaluate_validate_and_prove_early_cutoff() {
     assert_eq!(plan.ca_rebuild_count, 1);
     assert_eq!(plan.early_cutoff_saved_count, 1);
 }
+
+#[test]
+fn direnv_export_cache_isolates_ambient_host_env_across_callers() {
+    let project = TempDir::new().expect("project tempdir");
+    let xdg_cache = TempDir::new().expect("xdg cache tempdir");
+    fs::write(
+        project.path().join("mantle-devshell.ncl"),
+        r#"{
+  schema = "mantle.devshell.v1",
+  name = "caller-isolation",
+  packages = ["/mantle/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool"],
+  env = { PROJECT_TAG = "isolated" },
+  path_prepend = [],
+}
+"#,
+    )
+    .expect("write mantle-devshell.ncl");
+
+    // Caller 1 populates cache with PATH=/caller-one/bin and TERM=dumb.
+    let c1_stdout = String::from_utf8(
+        mantle_cmd()
+            .current_dir(project.path())
+            .env("XDG_CACHE_HOME", xdg_cache.path())
+            .env("PATH", "/caller-one/bin")
+            .env("TERM", "dumb")
+            .env("LANG", "C")
+            .env_remove("MANTLE_DIRENV_NO_CACHE")
+            .args(["direnv", "export", "--format", "sh"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .expect("utf8 stdout");
+    assert!(c1_stdout.contains("/caller-one/bin"), "c1={c1_stdout}");
+    assert!(c1_stdout.contains("export TERM='dumb'"), "c1={c1_stdout}");
+
+    // Caller 2 runs in the SAME project + SAME XDG_CACHE_HOME with different PATH/TERM/LANG.
+    let c2_stdout = String::from_utf8(
+        mantle_cmd()
+            .current_dir(project.path())
+            .env("XDG_CACHE_HOME", xdg_cache.path())
+            .env("PATH", "/caller-two/bin")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .env_remove("MANTLE_DIRENV_NO_CACHE")
+            .args(["direnv", "export", "--format", "sh"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .expect("utf8 stdout");
+    assert!(
+        c2_stdout.contains("/caller-two/bin") && !c2_stdout.contains("/caller-one/bin"),
+        "MEDIUM-1: Caller 2 PATH must never be poisoned by Caller 1 cache; got:\n{c2_stdout}"
+    );
+    assert!(
+        c2_stdout.contains("export TERM='xterm-256color'") && !c2_stdout.contains("export TERM='dumb'"),
+        "MEDIUM-1: Caller 2 TERM must never be poisoned by Caller 1 cache; got:\n{c2_stdout}"
+    );
+    assert!(
+        c2_stdout.contains("export LANG='en_US.UTF-8'"),
+        "MEDIUM-1: Caller 2 LANG must be preserved; got:\n{c2_stdout}"
+    );
+}
+
+#[test]
+fn direnv_export_invalidates_cache_when_local_imported_ncl_changes() {
+    let project = TempDir::new().expect("project tempdir");
+    let xdg_cache = TempDir::new().expect("xdg cache tempdir");
+    let shared_path = project.path().join("shared-env.ncl");
+    fs::write(&shared_path, r#"{ IMPORTED_VER = "v1" }"#).expect("write shared-env.ncl");
+    fs::write(
+        project.path().join("mantle-devshell.ncl"),
+        r#"let shared = import "./shared-env.ncl" in
+{
+  schema = "mantle.devshell.v1",
+  name = "import-invalidation",
+  env = shared,
+  path_prepend = ["/opt/import-test/bin"],
+}
+"#,
+    )
+    .expect("write mantle-devshell.ncl");
+
+    let out1 = parse_json_stdout(
+        &mantle_cmd()
+            .current_dir(project.path())
+            .env("XDG_CACHE_HOME", xdg_cache.path())
+            .env_remove("MANTLE_DIRENV_NO_CACHE")
+            .args(["direnv", "export", "--format", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(out1["env"]["IMPORTED_VER"], "v1");
+
+    // Edit ONLY the imported file (leaving mantle-devshell.ncl untouched) -> cache MUST miss!
+    fs::write(&shared_path, r#"{ IMPORTED_VER = "v2" }"#).expect("update shared-env.ncl");
+    let out2 = parse_json_stdout(
+        &mantle_cmd()
+            .current_dir(project.path())
+            .env("XDG_CACHE_HOME", xdg_cache.path())
+            .env_remove("MANTLE_DIRENV_NO_CACHE")
+            .args(["direnv", "export", "--format", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(
+        out2["env"]["IMPORTED_VER"], "v2",
+        "LOW-1: editing an imported .ncl file must invalidate cached direnv export"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_hook_nu_live_unsets_and_restores_rustc_wrapper_across_cd() {
+    let Ok(nu_check) = std::process::Command::new("nu").arg("--version").output() else {
+        return;
+    };
+    if !nu_check.status.success() {
+        return;
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let project = tmp.path().join("proj");
+    let outside = tmp.path().join("outside");
+    let xdg_cache = tmp.path().join("cache");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&project).expect("create project");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::create_dir_all(&bin_dir).expect("create bin");
+
+    // Put our freshly built `mantle` binary on PATH for the Nushell hook.
+    let mantle_bin = assert_cmd::cargo::cargo_bin("mantle");
+    std::os::unix::fs::symlink(&mantle_bin, bin_dir.join("mantle")).expect("symlink mantle");
+
+    fs::write(
+        project.join("mantle-devshell.ncl"),
+        r#"{
+  schema = "mantle.devshell.v1",
+  name = "nu-unset-live",
+  env = { DEVSHELL_ACTIVE = "yes" },
+  path_prepend = ["/opt/nu-hook-test/bin"],
+  unset = ["RUSTC_WRAPPER"],
+}
+"#,
+    )
+    .expect("write mantle-devshell.ncl");
+
+    let hook_nu =
+        String::from_utf8(mantle_cmd().args(["direnv", "hook", "nu"]).assert().success().get_output().stdout.clone())
+            .expect("utf8 nu hook");
+    let hook_file = tmp.path().join("hook.nu");
+    fs::write(&hook_file, &hook_nu).expect("write hook.nu");
+
+    // Extract the exact `{|before, after| ... }` body from `mantle direnv hook nu` and invoke it
+    // via `def --env` (which mirrors Nushell REPL's env-preserving `env_change.PWD` hook execution).
+    let start_marker = "code: {|before, after|";
+    let body_start = hook_nu.find(start_marker).expect("hook must contain env_change.PWD closure") + start_marker.len();
+    let end_marker = "\n      }\n    }\n)";
+    let body_end = hook_nu[body_start..].find(end_marker).expect("hook closure closing brace") + body_start;
+    let hook_body = &hook_nu[body_start..body_end];
+
+    let script = format!(
+        r#"source "{}"
+def --env _run_mantle_pwd_hook [before: string, after: string] {{
+{}
+}}
+cd "{}"
+_run_mantle_pwd_hook "{}" "{}"
+let inside_wrapper = ($env.RUSTC_WRAPPER? | default "UNSET")
+let inside_active = ($env.DEVSHELL_ACTIVE? | default "UNSET")
+cd "{}"
+_run_mantle_pwd_hook "{}" "{}"
+let outside_wrapper = ($env.RUSTC_WRAPPER? | default "UNSET")
+let outside_active = ($env.DEVSHELL_ACTIVE? | default "UNSET")
+print ({{ inside_wrapper: $inside_wrapper, inside_active: $inside_active, outside_wrapper: $outside_wrapper, outside_active: $outside_active }} | to json -r)
+"#,
+        hook_file.display(),
+        hook_body,
+        project.display(),
+        outside.display(),
+        project.display(),
+        outside.display(),
+        project.display(),
+        outside.display()
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", bin_dir.display());
+    let output = std::process::Command::new("nu")
+        .current_dir(&outside)
+        .env("PATH", test_path)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("RUSTC_WRAPPER", "sccache")
+        .args(["-c", &script])
+        .output()
+        .expect("run nu hook test");
+    assert!(output.status.success(), "nu hook execution failed: {}", String::from_utf8_lossy(&output.stderr));
+    let result = parse_json_stdout(&output.stdout);
+    assert_eq!(result["inside_active"], "yes");
+    assert_eq!(
+        result["inside_wrapper"], "UNSET",
+        "MEDIUM-2: NATIVE_HOOK_NU must hide keys listed in payload.unset (RUSTC_WRAPPER)"
+    );
+    assert_eq!(
+        result["outside_wrapper"], "sccache",
+        "MEDIUM-2: leaving project directory must restore prior RUSTC_WRAPPER value"
+    );
+    assert_eq!(result["outside_active"], "UNSET");
+}
