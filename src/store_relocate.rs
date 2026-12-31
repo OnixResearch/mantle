@@ -744,16 +744,7 @@ fn validate_source_path(source_path: &Path) -> Result<fs::Metadata, StoreRelocat
         StoreRelocateError::InvalidSourcePath(format!("cannot stat '{}': {err}", source_path.display()))
     })?;
     if meta.file_type().is_symlink() {
-        let source_store_str = source_path
-            .parent()
-            .and_then(|p| p.to_str())
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty() && *s != "/");
-        let is_valid_store_symlink = fs::read_link(source_path)
-            .ok()
-            .and_then(|t| t.to_str().map(str::to_string))
-            .is_some_and(|t| validate_canonical_sibling_store_target(&t, NIX_STORE_PREFIX, source_store_str).is_some());
-        if !is_valid_store_symlink {
+        if !is_valid_store_to_store_symlink(source_path) {
             return Err(StoreRelocateError::InvalidSourcePath(format!(
                 "source path '{}' must not be a raw symlink; pass the concrete store entry path",
                 source_path.display()
@@ -1530,14 +1521,42 @@ pub(crate) fn file_contains_nix_store_bytes(path: &Path) -> Result<bool, StoreRe
     }
 }
 
-fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
-    if !rel_posix.starts_with("lib/systemd/") {
-        return false;
+/// Returns `true` when `path` is a top-level symlink NAR store entry whose target is a valid
+/// canonical sibling store path (e.g. `gcc-wrapper-16.2.0-man -> /nix/store/...-gcc-16.2.0-man`).
+pub(crate) fn is_valid_store_to_store_symlink(path: &Path) -> bool {
+    let source_store_str = path
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != "/");
+    fs::read_link(path)
+        .ok()
+        .and_then(|t| t.to_str().map(str::to_string))
+        .is_some_and(|t| validate_canonical_sibling_store_target(&t, NIX_STORE_PREFIX, source_store_str).is_some())
+}
+
+/// Returns `true` for systemd unit/drop-in files (`lib/systemd/`, `example/systemd/`,
+/// `etc/systemd/`, `share/systemd/`) and D-Bus activation `.service` files (`share/dbus-1/`)
+/// whose `/nix/store/` references must be rewritten during store relocation and scanned during
+/// transitive closure discovery.
+pub(crate) fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
+    let ext = Path::new(rel_posix).extension().and_then(|e| e.to_str());
+    if rel_posix.starts_with("lib/systemd/")
+        || rel_posix.starts_with("example/systemd/")
+        || rel_posix.starts_with("etc/systemd/")
+        || rel_posix.starts_with("share/systemd/")
+    {
+        return matches!(
+            ext,
+            Some(
+                "service" | "socket" | "timer" | "target" | "path" | "mount" | "automount" | "swap" | "slice" | "conf"
+            )
+        );
     }
-    matches!(
-        Path::new(rel_posix).extension().and_then(|ext| ext.to_str()),
-        Some("service" | "socket" | "timer" | "target" | "path")
-    )
+    if rel_posix.starts_with("share/dbus-1/") {
+        return matches!(ext, Some("service"));
+    }
+    false
 }
 
 /// Inspects a source file BEFORE copying and returns rewritten UTF-8 text ONLY if the file is
@@ -3093,5 +3112,52 @@ mod tests {
             fs::read_link(&sym_receipt.dest_path).expect("read relocated link"),
             sym_dest.join("vvsb7b3ra3z82ayay5wlp7wn10ggj98w-gcc-16.2.0-man")
         );
+
+        // Systemd units under `example/systemd/`, `etc/systemd/`, and D-Bus `share/dbus-1/`
+        // must have `/nix/store/` references rewritten to `<dest_store>/`.
+        let unit_entry = fake_nix.join("6qqq5prql4952z0wfm5ymjfr7cx4ab7z-systemd-units-262");
+        let unit_dest = temp.path().join("unit-dest");
+        fs::create_dir_all(unit_entry.join("example/systemd/system")).expect("mkdir example systemd");
+        fs::create_dir_all(unit_entry.join("etc/systemd/user")).expect("mkdir etc systemd");
+        fs::create_dir_all(unit_entry.join("share/dbus-1/system-services")).expect("mkdir dbus");
+        fs::write(
+            unit_entry.join("example/systemd/system/systemd-journald.service"),
+            "[Service]\nExecStart=/nix/store/6qqq5prql4952z0wfm5ymjfr7cx4ab7z-systemd-262/lib/systemd/systemd-journald\n",
+        )
+        .expect("write journald unit");
+        fs::write(
+            unit_entry.join("etc/systemd/user/demo.timer"),
+            "[Timer]\nUnit=/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-demo/bin/demo\n",
+        )
+        .expect("write user timer");
+        fs::write(
+            unit_entry.join("share/dbus-1/system-services/org.freedesktop.PolicyKit1.service"),
+            "[D-BUS Service]\nExec=/nix/store/4wlkigblynk0szrhxyvqbr8w2fiyk1ii-polkit-127/lib/polkit-1/polkitd\n",
+        )
+        .expect("write dbus service");
+
+        let unit_receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &unit_entry,
+            dest_store: &unit_dest,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("systemd/dbus unit entry must relocate cleanly");
+        assert_eq!(unit_receipt.systemd_units_rewritten, 3);
+        let dest_prefix = unit_dest.to_string_lossy();
+        let journald_txt =
+            fs::read_to_string(unit_receipt.dest_path.join("example/systemd/system/systemd-journald.service"))
+                .expect("read journald unit");
+        assert!(
+            journald_txt.contains(&format!("ExecStart={dest_prefix}/6qqq5prql4952z0wfm5ymjfr7cx4ab7z-systemd-262"))
+        );
+        assert!(!journald_txt.contains("/nix/store/"));
+        let dbus_txt = fs::read_to_string(
+            unit_receipt.dest_path.join("share/dbus-1/system-services/org.freedesktop.PolicyKit1.service"),
+        )
+        .expect("read dbus service");
+        assert!(dbus_txt.contains(&format!("Exec={dest_prefix}/4wlkigblynk0szrhxyvqbr8w2fiyk1ii-polkit-127")));
+        assert!(!dbus_txt.contains("/nix/store/"));
+        cleanup_readonly_dir(&unit_receipt.dest_path);
     }
 }

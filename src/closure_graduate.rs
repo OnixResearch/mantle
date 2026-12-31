@@ -71,6 +71,8 @@ use crate::store_relocate::RelocateStoreEntryRequest;
 pub use crate::store_relocate::SigningKey;
 pub use crate::store_relocate::StoreRelocateError;
 use crate::store_relocate::is_clean_passthrough_elf;
+use crate::store_relocate::is_systemd_unit_rel_path;
+use crate::store_relocate::is_valid_store_to_store_symlink;
 use crate::store_relocate::relocate_store_entry_immutable;
 use crate::store_relocate::resolve_safe_store_symlink;
 
@@ -961,12 +963,13 @@ fn validate_concrete_store_entry_path(path: &Path) -> Result<fs::Metadata, Closu
     let meta = fs::symlink_metadata(path)
         .map_err(|err| ClosureGraduateError::InvalidRootPath(format!("cannot stat '{}': {err}", path.display())))?;
     if meta.file_type().is_symlink() {
-        return Err(ClosureGraduateError::InvalidRootPath(format!(
-            "root store path '{}' must not be a raw symlink; pass the concrete store entry path",
-            path.display()
-        )));
-    }
-    if !meta.is_dir() && !meta.is_file() {
+        if !is_valid_store_to_store_symlink(path) {
+            return Err(ClosureGraduateError::InvalidRootPath(format!(
+                "root store path '{}' must not be a raw symlink; pass the concrete store entry path",
+                path.display()
+            )));
+        }
+    } else if !meta.is_dir() && !meta.is_file() {
         return Err(ClosureGraduateError::InvalidRootPath(format!(
             "root store path '{}' must be a directory or regular file",
             path.display()
@@ -2031,16 +2034,6 @@ fn strip_trailing_slashes(path: &Path) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     }
-}
-
-fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
-    if !rel_posix.starts_with("lib/systemd/") {
-        return false;
-    }
-    matches!(
-        Path::new(rel_posix).extension().and_then(|ext| ext.to_str()),
-        Some("service" | "socket" | "timer" | "target" | "path")
-    )
 }
 
 fn has_elf_magic(path: &Path) -> Result<bool, ClosureGraduateError> {
