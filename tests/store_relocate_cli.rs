@@ -418,7 +418,9 @@ fn cli_store_relocate_leaves_source_untouched_rewrites_expected_targets_and_fail
         PathBuf::from("../share/notes.txt")
     );
     assert_eq!(fs::read(dest_path.join("share/asset.bin")).expect("read asset.bin"), raw_bin);
-    assert_eq!(fs::read_to_string(dest_path.join("share/notes.txt")).expect("read notes.txt"), plain_txt);
+    let rewritten_notes = fs::read_to_string(dest_path.join("share/notes.txt")).expect("read notes.txt");
+    assert_eq!(rewritten_notes, plain_txt.replace("/nix/store/", &format!("{dest_prefix}/")));
+    assert!(!rewritten_notes.contains("/nix/store/"));
 
     assert_eq!(file_mode(&fs::symlink_metadata(&dest_path).expect("lstat root")), 0o555);
     assert_eq!(file_mode(&fs::symlink_metadata(dest_path.join("bin/demo-bin")).expect("lstat bin")), 0o555);

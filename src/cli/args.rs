@@ -5667,6 +5667,11 @@ pub enum StoreAction {
         /// state directory (also enabled automatically whenever `--state-dir` is passed)
         #[arg(long)]
         adopt: bool,
+
+        /// Run post-graduation zero-source-ref audit over every graduated ELF, symlink, and UTF-8
+        /// text file, failing closed if any `/nix/store/` reference survives
+        #[arg(long = "verify-zero-source-refs")]
+        verify_zero_source_refs: bool,
     },
     /// Verify a Mantle CA-store Fleet Security TCB directory (`fleet-tcb-pins.json` + all 4 fat
     /// `.npkg` v3 bundles) fail-closed

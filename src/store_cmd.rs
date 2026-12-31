@@ -884,6 +884,7 @@ async fn dispatch_store_graduate_closure_action(
         max_entries,
         max_allowlist_digests,
         adopt,
+        verify_zero_source_refs,
     } = action
     else {
         return Err(RunError::Internal("expected store graduate-closure action".to_string()));
@@ -900,6 +901,7 @@ async fn dispatch_store_graduate_closure_action(
         max_entries,
         max_allowlist_digests,
         adopt_state_dir: adopt.then_some(context.state_dir),
+        verify_zero_source_refs,
         backend: context.backend,
         base_state_dirs: context.base_state_dirs,
         source_admission: context.source_admission,
@@ -5996,6 +5998,7 @@ pub(crate) struct StoreGraduateClosureCliRequest<'a> {
     pub(crate) max_entries: usize,
     pub(crate) max_allowlist_digests: usize,
     pub(crate) adopt_state_dir: Option<&'a Path>,
+    pub(crate) verify_zero_source_refs: bool,
     pub(crate) backend: crunch_store::StoreBackend,
     pub(crate) base_state_dirs: &'a [PathBuf],
     pub(crate) source_admission: Option<&'a std::sync::Arc<dyn crunch_store::StoreSourceAdmission>>,
@@ -6077,9 +6080,17 @@ async fn adopt_graduated_closure_entries(
     };
     let guard = store_mutation_guard(adopt_ctx, "store-graduate-closure-adopt")?;
     let store = open_store_under_guard(adopt_ctx, &guard).await?;
-    let report = crunch_store::adopt_store_paths(&store, &adopt_paths, None)
-        .await
-        .map_err(|error| RunError::Build(format!("store graduate-closure auto-adopt failed: {error}")))?;
+    let blob_mode = if matches!(request.backend, crunch_store::StoreBackend::Snix) {
+        crunch_store::AdoptBlobMode::ZeroCopy
+    } else {
+        crunch_store::AdoptBlobMode::CopyBlobs
+    };
+    let report = crunch_store::adopt_store_paths_with_options(&store, &adopt_paths, None, crunch_store::AdoptOptions {
+        blob_mode,
+        closure: false,
+    })
+    .await
+    .map_err(|error| RunError::Build(format!("store graduate-closure auto-adopt failed: {error}")))?;
     Ok(report.paths)
 }
 
@@ -6117,16 +6128,21 @@ async fn cmd_store_graduate_closure_async(request: StoreGraduateClosureCliReques
         }),
         _ => None,
     };
-    let witness = crate::closure_graduate::graduate_closure(&crate::closure_graduate::GraduateClosureRequest {
-        root_paths: request.root_paths,
-        dest_store: request.dest_store,
-        extra_source_stores: request.source_stores,
-        provenance,
-        allowlist_out: request.allowlist_out,
-        max_entries: request.max_entries,
-        max_jobs: request.max_jobs,
-        max_allowlist_digests: request.max_allowlist_digests,
-    })?;
+    let witness = crate::closure_graduate::graduate_closure_with_options(
+        &crate::closure_graduate::GraduateClosureRequest {
+            root_paths: request.root_paths,
+            dest_store: request.dest_store,
+            extra_source_stores: request.source_stores,
+            provenance,
+            allowlist_out: request.allowlist_out,
+            max_entries: request.max_entries,
+            max_jobs: request.max_jobs,
+            max_allowlist_digests: request.max_allowlist_digests,
+        },
+        crate::closure_graduate::GraduateClosureOptions {
+            verify_zero_source_refs: request.verify_zero_source_refs,
+        },
+    )?;
     let adopted = adopt_graduated_closure_entries(&request, &witness).await?;
     print_graduate_closure_output(&witness, adopted, request.is_json_output)
 }

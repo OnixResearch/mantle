@@ -1171,6 +1171,7 @@ fn store_add_path_and_adopt_parse_flags() {
         "/tmp/trusted-digests.txt",
         "--jobs",
         "4",
+        "--verify-zero-source-refs",
         "--state-dir",
         "/tmp/mantle-state",
         "--json",
@@ -1187,6 +1188,7 @@ fn store_add_path_and_adopt_parse_flags() {
                     stamp_hw_kind,
                     allowlist_out,
                     jobs,
+                    verify_zero_source_refs,
                     ..
                 },
         } => {
@@ -1195,6 +1197,7 @@ fn store_add_path_and_adopt_parse_flags() {
             assert_eq!(stamp_hw_kind.as_deref(), Some("tpm2"));
             assert_eq!(allowlist_out, Some(PathBuf::from("/tmp/trusted-digests.txt")));
             assert_eq!(jobs, Some(4));
+            assert!(verify_zero_source_refs);
         }
         other => panic!("expected StoreAction::GraduateClosure, got {other:?}"),
     }

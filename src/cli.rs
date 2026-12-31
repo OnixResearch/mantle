@@ -2008,6 +2008,7 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
                 max_entries,
                 max_allowlist_digests,
                 adopt,
+                verify_zero_source_refs,
             } => store_cmd::cmd_store_graduate_closure(store_cmd::StoreGraduateClosureCliRequest {
                 root_paths,
                 dest_store,
@@ -2028,6 +2029,7 @@ fn dispatch_execution_or_store_command(args: &Args, ctx: &RunContext) -> Result<
                 base_state_dirs: &ctx.base_state_dirs,
                 source_admission: ctx.store_source_admission().as_ref(),
                 is_json_output: ctx.json,
+                verify_zero_source_refs: *verify_zero_source_refs,
             }),
             _ => store_cmd::cmd_store(
                 action.clone(),
