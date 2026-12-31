@@ -294,6 +294,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_entropy_gate_disabled(policy: &crate::canonical_remap::ArtifactEntropyGatePolicy) -> bool {
     policy.is_disabled()
 }
@@ -342,7 +350,12 @@ pub struct WrapperDaemonPolicy {
     pub replace_existing_outputs: bool,
     /// Permit manifestless Cargo `rustc` wrapper invocations to synthesize
     /// bounded `output_contracts` and an ephemeral daemon-verified manifest.
-    #[serde(default, skip_serializing_if = "is_false")]
+    ///
+    /// Defaults to `true` so standard Cargo `RUSTC_WRAPPER` policy JSON files
+    /// synthesize deterministic multi-output contracts instead of rejecting
+    /// manifestless invocations with `rustc-wrapper-output-count-invalid`.
+    /// Set explicitly to `false` to enforce strict manifest-only mode.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub synthesize_cargo_contracts: bool,
     /// Explicitly opt in to accepting client-pushed `cc::Operation::Publish`
     /// frames even when `allowed_peer_uids` admits multiple UIDs or a UID other
@@ -799,16 +812,22 @@ pub fn classify_wrapper_request(
 
 pub fn classify_argument_bypass(arguments: &[String]) -> Option<WrapperBypassClass> {
     if arguments.iter().any(|argument| {
-        matches!(argument.as_str(), "-vV" | "-V" | "--version" | "--help")
+        matches!(argument.as_str(), "-vV" | "-V" | "-h" | "--version" | "--help")
             || argument == "--print"
             || argument.starts_with("--print=")
     }) {
         return Some(WrapperBypassClass::CompilerQuery);
     }
-    if arguments
-        .iter()
-        .any(|argument| argument == "-Cincremental" || argument.starts_with("-Cincremental="))
-    {
+    let has_incremental = arguments.iter().any(|argument| {
+        argument == "-Cincremental"
+            || argument.starts_with("-Cincremental=")
+            || argument == "--codegen=incremental"
+            || argument.starts_with("--codegen=incremental=")
+    }) || arguments.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "-C" | "--codegen")
+            && (pair[1] == "incremental" || pair[1].starts_with("incremental="))
+    });
+    if has_incremental {
         return Some(WrapperBypassClass::IncrementalCompilation);
     }
     if arguments.iter().any(|argument| argument.starts_with('@')) {
@@ -1494,7 +1513,14 @@ mod tests {
         let facts = valid_facts();
         let cases = [
             (vec!["--version".to_string()], WrapperBypassClass::CompilerQuery),
+            (vec!["-h".to_string()], WrapperBypassClass::CompilerQuery),
             (vec!["-Cincremental=/tmp/i".to_string()], WrapperBypassClass::IncrementalCompilation),
+            (vec!["-C".to_string(), "incremental=/tmp/i".to_string()], WrapperBypassClass::IncrementalCompilation),
+            (
+                vec!["--codegen".to_string(), "incremental=/tmp/i".to_string()],
+                WrapperBypassClass::IncrementalCompilation,
+            ),
+            (vec!["--codegen=incremental=/tmp/i".to_string()], WrapperBypassClass::IncrementalCompilation),
             (vec!["@args".to_string()], WrapperBypassClass::ResponseFile),
         ];
         for (arguments, expected) in cases {
@@ -1835,7 +1861,7 @@ mod tests {
             canonicalize_archive_outputs: false,
             canonicalize_elf_outputs: false,
             replace_existing_outputs: false,
-            synthesize_cargo_contracts: false,
+            synthesize_cargo_contracts: true,
             allow_cc_client_publish_multi_uid: false,
         };
         validate_wrapper_policy(&policy).unwrap();
@@ -1863,10 +1889,47 @@ mod tests {
         assert!(!decoded.canonicalize_archive_outputs);
         assert!(!decoded.canonicalize_elf_outputs);
         assert!(!decoded.replace_existing_outputs);
-        assert!(!decoded.synthesize_cargo_contracts);
+        assert!(decoded.synthesize_cargo_contracts);
         assert!(!decoded.allow_cc_client_publish_multi_uid);
         assert!(!decoded.auto_archive_canonicalization_enabled());
         assert!(!decoded.auto_artifact_canonicalization_enabled());
+
+        // Explicit `"synthesize_cargo_contracts": false` MUST be preserved for strict manifest-only
+        // policies.
+        let mut strict = baseline;
+        strict.synthesize_cargo_contracts = false;
+        let strict_value = serde_json::to_value(&strict).unwrap();
+        assert_eq!(
+            strict_value.as_object().unwrap().get("synthesize_cargo_contracts"),
+            Some(&serde_json::json!(false))
+        );
+        let strict_decoded: WrapperDaemonPolicy = serde_json::from_value(strict_value).unwrap();
+        assert!(!strict_decoded.synthesize_cargo_contracts);
+    }
+
+    #[test]
+    fn empty_or_oversized_output_contracts_still_fail_closed_with_output_count_invalid() {
+        assert_eq!(
+            output_contracts_identity_blake3(&[]),
+            Err(RustCacheError::new("rustc-wrapper-output-count-invalid"))
+        );
+        let mut req_input = request(&manifest()).input;
+        req_input.output_contracts.clear();
+        assert_eq!(seal_wrapper_request(req_input), Err(RustCacheError::new("rustc-wrapper-output-count-invalid")));
+        let mut oversized = Vec::with_capacity(MAX_WRAPPER_OUTPUTS + 1);
+        for idx in 0..=MAX_WRAPPER_OUTPUTS {
+            oversized.push(WrapperOutputContract {
+                staged_relative_path: format!("out-{idx:03}.rlib"),
+                destination_path: format!("/work/target/out-{idx:03}.rlib"),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_024,
+                executable: false,
+            });
+        }
+        assert_eq!(
+            output_contracts_identity_blake3(&oversized),
+            Err(RustCacheError::new("rustc-wrapper-output-count-invalid"))
+        );
     }
 
     fn valid_facts() -> CurrentManifestFacts {

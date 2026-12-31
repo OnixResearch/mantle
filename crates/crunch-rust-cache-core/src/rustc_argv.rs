@@ -128,6 +128,8 @@ pub struct ParsedRustcInvocation {
     pub extern_files: Vec<ParsedExternArg>,
     pub search_paths: Vec<String>,
     pub sysroot: Option<String>,
+    #[serde(default)]
+    pub is_test: bool,
 }
 
 /// Parse `rustc` CLI arguments into structured invocation metadata.
@@ -180,6 +182,7 @@ struct ParseState {
     extern_files: Vec<ParsedExternArg>,
     search_paths: Vec<String>,
     sysroot: Option<String>,
+    is_test: bool,
 }
 
 impl ParseState {
@@ -271,6 +274,7 @@ impl ParseState {
             extern_files: self.extern_files,
             search_paths: self.search_paths,
             sysroot: self.sysroot,
+            is_test: self.is_test,
         }
     }
 }
@@ -326,6 +330,10 @@ fn parse_flag_token(
             state.sysroot = Some(require_next_arg(arguments, index, "rustc-argv-sysroot-missing")?.to_string());
             return Ok(Some(2));
         }
+        "--test" => {
+            state.is_test = true;
+            return Ok(Some(1));
+        }
         "--edition"
         | "--cfg"
         | "--check-cfg"
@@ -335,9 +343,15 @@ fn parse_flag_token(
         | "--diagnostic-width"
         | "--color"
         | "--remap-path-prefix"
+        | "--remap-path-scope"
         | "--print"
         | "--explain"
         | "--extern-html-root-url"
+        | "--allow"
+        | "--warn"
+        | "--force-warn"
+        | "--deny"
+        | "--forbid"
         | "-A"
         | "-W"
         | "-D"
@@ -478,9 +492,12 @@ pub fn synthesize_rustc_output_contracts(
     if max_bytes_per_output == 0 || max_bytes_per_output > MAX_WRAPPER_ARTIFACT_BYTES {
         return Err(RustCacheError::new("rustc-argv-output-limit-invalid"));
     }
+    if parsed.source_file.is_none() {
+        return Err(RustCacheError::new("rustc-argv-source-missing"));
+    }
     let work_dir = normalize_absolute_path(working_directory)?;
     let crate_name = resolve_crate_name(parsed)?;
-    let crate_types = if parsed.crate_types.is_empty() {
+    let crate_types = if parsed.is_test || parsed.crate_types.is_empty() {
         vec![RustcCrateType::Bin]
     } else {
         parsed.crate_types.clone()
@@ -1042,9 +1059,183 @@ mod tests {
     }
 
     #[test]
+    fn synthesizes_real_cargo_lib_bin_proc_macro_build_script_and_test_harness_contracts() {
+        // 1. Real Cargo library (`--emit=dep-info,metadata,link`) with realistic workspace flags.
+        let lib_args = strs(&[
+            "--crate-name",
+            "vein_core",
+            "--edition=2024",
+            "crates/vein-core/src/lib.rs",
+            "--error-format=json",
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+            "--diagnostic-width=120",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "debuginfo=2",
+            "--cfg",
+            "feature=\"default\"",
+            "--check-cfg",
+            "cfg(docsrs,test)",
+            "--force-warn",
+            "clippy::all",
+            "--allow",
+            "dead_code",
+            "--remap-path-scope",
+            "diagnostics,debuginfo",
+            "-C",
+            "metadata=11223344",
+            "-C",
+            "extra-filename=-a1b2c3d4",
+            "--out-dir",
+            "/work/target/debug/deps",
+            "-L",
+            "dependency=/work/target/debug/deps",
+            "--extern",
+            "serde=/work/target/debug/deps/libserde-9988.rmeta",
+            "--cap-lints",
+            "allow",
+        ]);
+        let lib_contracts = synthesize_cargo_output_contracts(&lib_args, "/work", 16_777_216).unwrap();
+        let lib_names: Vec<(&str, bool)> =
+            lib_contracts.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(lib_names, vec![
+            ("libvein_core-a1b2c3d4.rlib", false),
+            ("libvein_core-a1b2c3d4.rmeta", false),
+            ("vein_core-a1b2c3d4.d", false),
+        ]);
+
+        // 2. Real Cargo binary (`--emit=dep-info,link`).
+        let bin_args = strs(&[
+            "--crate-name",
+            "vein_cli",
+            "--edition=2024",
+            "crates/vein-cli/src/main.rs",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "-C",
+            "extra-filename=-beef01",
+            "--out-dir",
+            "/work/target/debug/deps",
+        ]);
+        let bin_contracts = synthesize_cargo_output_contracts(&bin_args, "/work", 16_777_216).unwrap();
+        let bin_names: Vec<(&str, bool)> =
+            bin_contracts.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(bin_names, vec![("vein_cli-beef01", true), ("vein_cli-beef01.d", false)]);
+
+        // 3. Real Cargo proc-macro (`.so` on Linux, `--extern proc_macro` without `=`).
+        let pm_args = strs(&[
+            "--crate-name",
+            "serde_derive",
+            "--edition=2021",
+            "/cargo/registry/serde_derive/src/lib.rs",
+            "--crate-type",
+            "proc-macro",
+            "--emit=dep-info,link",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "metadata=778899",
+            "-C",
+            "extra-filename=-778899",
+            "--out-dir",
+            "/work/target/debug/deps",
+            "-L",
+            "dependency=/work/target/debug/deps",
+            "--extern",
+            "proc_macro",
+            "--extern",
+            "syn=/work/target/debug/deps/libsyn-1234.rlib",
+        ]);
+        let pm_contracts = synthesize_cargo_output_contracts(&pm_args, "/work", 16_777_216).unwrap();
+        let pm_names: Vec<(&str, bool)> =
+            pm_contracts.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(pm_names, vec![("libserde_derive-778899.so", true), ("serde_derive-778899.d", false),]);
+
+        // 4. Real Cargo build script (`build.rs`, `--emit=dep-info,link`).
+        let build_script_args = strs(&[
+            "--crate-name",
+            "build_script_build",
+            "--edition=2021",
+            "/cargo/registry/serde/build.rs",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "metadata=556677",
+            "-C",
+            "extra-filename=-556677",
+            "--out-dir",
+            "/work/target/debug/build/serde-556677",
+            "-C",
+            "strip=debuginfo",
+            "-L",
+            "dependency=/work/target/debug/deps",
+        ]);
+        let bs_contracts = synthesize_cargo_output_contracts(&build_script_args, "/work", 16_777_216).unwrap();
+        let bs_names: Vec<(&str, bool)> =
+            bs_contracts.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(bs_names, vec![
+            ("build_script_build-556677", true),
+            ("build_script_build-556677.d", false),
+        ]);
+
+        // 5. Real Cargo `--test` harness (even when `--crate-type lib` is also passed, rustc emits a bin
+        //    executable).
+        let test_args = strs(&[
+            "--crate-name",
+            "vein_core",
+            "--edition=2024",
+            "crates/vein-core/src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,link",
+            "--test",
+            "-C",
+            "extra-filename=-99aabb",
+            "--out-dir",
+            "/work/target/debug/deps",
+        ]);
+        let test_contracts = synthesize_cargo_output_contracts(&test_args, "/work", 16_777_216).unwrap();
+        let test_names: Vec<(&str, bool)> =
+            test_contracts.iter().map(|c| (c.staged_relative_path.as_str(), c.executable)).collect();
+        assert_eq!(test_names, vec![("vein_core-99aabb", true), ("vein_core-99aabb.d", false)]);
+    }
+
+    #[test]
     fn rejects_unsupported_crate_types_emits_and_traversal_paths() {
         assert!(parse_rustc_invocation(&strs(&["--crate-type=unknown", "lib.rs"])).is_err());
         assert!(parse_rustc_invocation(&strs(&["--emit=bogus", "lib.rs"])).is_err());
+        assert_eq!(
+            synthesize_cargo_output_contracts(&strs(&["--crate-name=x", "--out-dir=/out"]), "/work", 1024),
+            Err(RustCacheError::new("rustc-argv-source-missing"))
+        );
+        assert_eq!(
+            synthesize_cargo_output_contracts(&strs(&["--crate-name=x", "--out-dir=/out", "-"]), "/work", 1024),
+            Err(RustCacheError::new("rustc-argv-source-missing"))
+        );
+        assert!(
+            synthesize_cargo_output_contracts(
+                &strs(&[
+                    "--crate-name=x",
+                    "-C",
+                    "extra-filename=/escape",
+                    "--out-dir=/out",
+                    "lib.rs"
+                ]),
+                "/work",
+                1024
+            )
+            .is_err()
+        );
         assert!(
             synthesize_cargo_output_contracts(&strs(&["--crate-name=x", "--out-dir=/a/../b", "lib.rs"]), "/work", 1024)
                 .is_err()

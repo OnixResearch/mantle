@@ -1026,7 +1026,8 @@ fn admit_synthesized_cargo_request(
     if expected_outputs != request.input.output_contracts {
         return fail(WrapperBypassClass::OutputContractUnsupported);
     }
-    if !outputs_are_admissible(&context.policy, &expected_outputs) {
+    let replace_existing = should_replace_existing_outputs(&context.policy, request);
+    if !outputs_are_admissible_with_replace(&context.policy, &expected_outputs, replace_existing) {
         return fail(WrapperBypassClass::OutputContractUnsupported);
     }
     if !enforcement_is_available(&context.policy) {
@@ -1166,7 +1167,12 @@ fn admit_synthesized_cargo_request(
         return fail(WrapperBypassClass::ManifestInvalid);
     };
     let crate_name = parsed.crate_name.clone().unwrap_or_else(|| "crate".to_string());
-    let target_kind = parsed.crate_types.first().map_or("bin", |ct| ct.as_str()).to_string();
+    let target_kind = if parsed.is_test {
+        "test"
+    } else {
+        parsed.crate_types.first().map_or("bin", |ct| ct.as_str())
+    }
+    .to_string();
     let host_triple = early_cutoff::default_host_target_triple().to_string();
     let target_triple = parsed.target_triple.clone().unwrap_or_else(|| host_triple.clone());
     let Ok(action) = canonical_wrapper_action(
@@ -1335,7 +1341,7 @@ fn try_abi_cutoff_local_cache(
     if commit_staged_outputs_with_policy(
         stage_root,
         &manifest.input.output_contracts,
-        context.policy.replace_existing_outputs,
+        should_replace_existing_outputs(&context.policy, request),
     )
     .is_err()
     {
@@ -1489,7 +1495,7 @@ fn finish_cache_hit(
     if commit_staged_outputs_with_policy(
         stage_root,
         &manifest.input.output_contracts,
-        context.policy.replace_existing_outputs,
+        should_replace_existing_outputs(&context.policy, request),
     )
     .is_err()
     {
@@ -1771,7 +1777,7 @@ fn publish_verified_compile(
     if commit_staged_outputs_with_policy(
         stage_root,
         &manifest.input.output_contracts,
-        context.policy.replace_existing_outputs,
+        should_replace_existing_outputs(&context.policy, request),
     )
     .is_err()
     {
@@ -3006,7 +3012,19 @@ fn verify_declared_input(input: &DeclaredInput, limit: u64) -> Result<bool, Erro
     Ok(digest == input.digest_blake3)
 }
 
+fn should_replace_existing_outputs(policy: &WrapperDaemonPolicy, request: &WrapperRequest) -> bool {
+    policy.replace_existing_outputs || (policy.synthesize_cargo_contracts && request.input.manifest_path.is_none())
+}
+
 fn outputs_are_admissible(policy: &WrapperDaemonPolicy, contracts: &[WrapperOutputContract]) -> bool {
+    outputs_are_admissible_with_replace(policy, contracts, policy.replace_existing_outputs)
+}
+
+fn outputs_are_admissible_with_replace(
+    policy: &WrapperDaemonPolicy,
+    contracts: &[WrapperOutputContract],
+    replace_existing: bool,
+) -> bool {
     if contracts.is_empty() || contracts.len() > crunch_rust_cache_core::wrapper::MAX_WRAPPER_OUTPUTS {
         return false;
     }
@@ -3020,7 +3038,7 @@ fn outputs_are_admissible(policy: &WrapperDaemonPolicy, contracts: &[WrapperOutp
         let destination = Path::new(&contract.destination_path);
         match fs::symlink_metadata(destination) {
             Ok(metadata) => {
-                if !policy.replace_existing_outputs {
+                if !replace_existing {
                     return false;
                 }
                 if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
@@ -3555,7 +3573,7 @@ fn build_client_request(
             synthesize_cargo_output_contracts(&arguments, &working_directory, policy.limits.artifact_bytes)
                 .map_err(|error| Error::Core(String::from(error.code())))?
         }
-        None => Vec::new(),
+        None => return Err(Error::Policy("rustc-wrapper-manifest-missing".to_string())),
     };
     let admitted_environment = admitted_environment(policy)?;
     let manifest_path = manifest_path
@@ -8284,13 +8302,23 @@ mod tests {
         let open_args = make_args(&out_open);
         let open_strings = os_strings_to_strings(&open_args).unwrap();
 
-        // Confirm this Cargo-style invocation without a manifest triggers
-        // `rustc-wrapper-output-count-invalid` inside `build_client_request`.
-        let req_err = build_client_request(&base_policy, &compiler_os, open_strings)
-            .expect_err("manifestless cargo invocation must trigger rustc-wrapper-output-count-invalid");
-        assert_eq!(req_err.to_string(), "rustc-wrapper-output-count-invalid");
+        // Confirm explicit strict manifest-only mode (`synthesize_cargo_contracts: false`) rejects
+        // manifestless invocations with `rustc-wrapper-manifest-missing` (not a bogus
+        // `rustc-wrapper-output-count-invalid`).
+        let req_err = build_client_request(&base_policy, &compiler_os, open_strings.clone())
+            .expect_err("strict manifest-only policy must reject manifestless invocation");
+        assert_eq!(req_err.to_string(), "rustc-wrapper-manifest-missing");
 
-        // Under FailOpen, wrapper MUST fall open cleanly to direct rustc (exit 0) and emit outputs.
+        // With `synthesize_cargo_contracts: true` (the default for standard policy JSON), the
+        // exact same Cargo `--emit=dep-info,metadata,link` invocation succeeds cleanly with 3 contracts.
+        let mut synth_policy = base_policy.clone();
+        synth_policy.synthesize_cargo_contracts = true;
+        let synth_req = build_client_request(&synth_policy, &compiler_os, open_strings)
+            .expect("Cargo multi-emit invocation must synthesize deterministic output contracts");
+        assert_eq!(synth_req.input.output_contracts.len(), 3);
+
+        // Under FailOpen, strict manifest-only wrapper MUST fall open cleanly to direct rustc (exit 0) and
+        // emit outputs.
         let open_status = run_wrapper_with_loaded_policy(&base_policy, &compiler_os, &open_args)
             .expect("FailOpen must not abort with protocol error");
         assert_eq!(open_status, 0, "FailOpen must execute direct rustc and exit 0");
@@ -9392,5 +9420,427 @@ mod tests {
             assert_eq!(resp.bypass_class, Some(WrapperBypassClass::InputOutOfRoot), "args={args:?}, resp={resp:?}");
             assert!(!resp.artifact_commit_complete);
         }
+    }
+
+    #[test]
+    fn build_client_request_with_legacy_policy_json_synthesizes_real_cargo_multi_output_contracts_and_rejects_malformed_invocations()
+     {
+        let root = Builder::new().prefix("mantle-cargo-client-req-").tempdir().unwrap();
+        let out_dir = root.path().join("target/debug/deps");
+        let build_out_dir = root.path().join("target/debug/build/demo-1234");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&build_out_dir).unwrap();
+        let lib_src = root.path().join("lib.rs");
+        let pm_src = root.path().join("pm.rs");
+        let bs_src = root.path().join("build.rs");
+        fs::write(&lib_src, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        fs::write(&pm_src, "").unwrap();
+        fs::write(&bs_src, "fn main() {}\n").unwrap();
+
+        let rustc_path = find_test_executable("rustc");
+        let bwrap_path = root.path().join("fake-bwrap");
+        fs::write(&bwrap_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bwrap_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let bwrap_b3 = hash_file_bounded(&bwrap_path, MAX_POLICY_BYTES).unwrap();
+
+        // Production-shaped legacy policy JSON omitting both `synthesize_cargo_contracts` and
+        // `replace_existing_outputs` (matching `/etc/kiln/mantle-rust-cache-policy.json`).
+        let legacy_policy_json = serde_json::json!({
+            "schema": crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA,
+            "policy_id": "legacy-cargo-default-v1",
+            "cache_mode": "local-read-write",
+            "failure_mode": "fail-closed",
+            "socket_path": root.path().join("daemon.sock").display().to_string(),
+            "allowed_peer_uids": [unsafe { libc::geteuid() }],
+            "readable_roots": [root.path().display().to_string()],
+            "writable_roots": [root.path().display().to_string()],
+            "allowed_environment": ["PATH"],
+            "effects": {
+                "filesystem": "declared-roots",
+                "network": "deny",
+                "clock": "allow",
+                "randomness": "allow"
+            },
+            "limits": {
+                "elapsed_millis": 30000,
+                "stdout_bytes": 65536,
+                "stderr_bytes": 65536,
+                "artifact_bytes": 16777216
+            },
+            "max_request_bytes": 1048576,
+            "max_response_bytes": 1048576,
+            "max_concurrency": 1,
+            "sandbox_program": bwrap_path.display().to_string(),
+            "sandbox_program_blake3": bwrap_b3,
+            "result_sources": [],
+            "shared_trust_policy": null,
+            "publication": {
+                "enabled": false,
+                "source_id": null,
+                "signer_name": null,
+                "signing_key_path": null
+            },
+            "local_reads_enabled": true,
+            "local_writes_enabled": true,
+            "shared_reads_enabled": false,
+            "shared_writes_enabled": false,
+            "redact_environment_values": true
+        });
+        let policy: WrapperDaemonPolicy = serde_json::from_value(legacy_policy_json).unwrap();
+        validate_wrapper_policy(&policy).unwrap();
+        assert!(policy.synthesize_cargo_contracts, "legacy policy JSON MUST default synthesize_cargo_contracts=true");
+
+        let compiler_os = rustc_path.into_os_string();
+        let out_str = out_dir.display().to_string();
+        let build_out_str = build_out_dir.display().to_string();
+
+        // 1. Real Cargo library (`--emit=dep-info,metadata,link` + `extra-filename`).
+        let lib_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "vein_core".to_string(),
+            "--edition=2024".to_string(),
+            lib_src.display().to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-abc123".to_string(),
+            "--out-dir".to_string(),
+            out_str.clone(),
+        ])
+        .expect("Cargo lib --emit=dep-info,metadata,link must NOT trip rustc-wrapper-output-count-invalid");
+        let lib_rels: Vec<(&str, bool)> = lib_req
+            .input
+            .output_contracts
+            .iter()
+            .map(|c| (c.staged_relative_path.as_str(), c.executable))
+            .collect();
+        assert_eq!(lib_rels, vec![
+            ("libvein_core-abc123.rlib", false),
+            ("libvein_core-abc123.rmeta", false),
+            ("vein_core-abc123.d", false),
+        ]);
+
+        // 2. Real Cargo `--emit=dep-info,link` test harness (`--test`).
+        let test_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "vein_core".to_string(),
+            lib_src.display().to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--test".to_string(),
+            "-C".to_string(),
+            "extra-filename=-dead01".to_string(),
+            "--out-dir".to_string(),
+            out_str.clone(),
+        ])
+        .expect("Cargo --test --emit=dep-info,link must NOT trip rustc-wrapper-output-count-invalid");
+        let test_rels: Vec<(&str, bool)> = test_req
+            .input
+            .output_contracts
+            .iter()
+            .map(|c| (c.staged_relative_path.as_str(), c.executable))
+            .collect();
+        assert_eq!(test_rels, vec![("vein_core-dead01", true), ("vein_core-dead01.d", false)]);
+
+        // 3. Real Cargo proc-macro `.so` (`--crate-type proc-macro --emit=dep-info,link`).
+        let pm_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "vein_macros".to_string(),
+            pm_src.display().to_string(),
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "-C".to_string(),
+            "prefer-dynamic".to_string(),
+            "-C".to_string(),
+            "extra-filename=-pm01".to_string(),
+            "--out-dir".to_string(),
+            out_str.clone(),
+            "--extern".to_string(),
+            "proc_macro".to_string(),
+        ])
+        .expect("Cargo proc-macro must NOT trip rustc-wrapper-output-count-invalid");
+        let pm_rels: Vec<(&str, bool)> = pm_req
+            .input
+            .output_contracts
+            .iter()
+            .map(|c| (c.staged_relative_path.as_str(), c.executable))
+            .collect();
+        assert_eq!(pm_rels, vec![("libvein_macros-pm01.so", true), ("vein_macros-pm01.d", false),]);
+
+        // 4. Real Cargo build script (`build_script_build`, `--emit=dep-info,link`).
+        let bs_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "build_script_build".to_string(),
+            bs_src.display().to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-bs01".to_string(),
+            "--out-dir".to_string(),
+            build_out_str,
+        ])
+        .expect("Cargo build script must NOT trip rustc-wrapper-output-count-invalid");
+        let bs_rels: Vec<(&str, bool)> = bs_req
+            .input
+            .output_contracts
+            .iter()
+            .map(|c| (c.staged_relative_path.as_str(), c.executable))
+            .collect();
+        assert_eq!(bs_rels, vec![("build_script_build-bs01", true), ("build_script_build-bs01.d", false),]);
+
+        // 5. Negative fail-closed tests: malformed invocations MUST still be rejected.
+        let malformed_cases: [(&str, Vec<String>); 6] = [
+            ("rustc-argv-source-missing", vec![
+                "--crate-name".to_string(),
+                "nosrc".to_string(),
+                "--out-dir".to_string(),
+                out_str.clone(),
+            ]),
+            ("rustc-argv-source-missing", vec![
+                "--crate-name".to_string(),
+                "stdin_src".to_string(),
+                "--out-dir".to_string(),
+                out_str.clone(),
+                "-".to_string(),
+            ]),
+            ("rustc-argv-emit-kind-unsupported", vec![
+                "--crate-name".to_string(),
+                "bad_emit".to_string(),
+                "--emit=bogus".to_string(),
+                "--out-dir".to_string(),
+                out_str.clone(),
+                lib_src.display().to_string(),
+            ]),
+            ("rustc-argv-crate-type-unsupported", vec![
+                "--crate-name".to_string(),
+                "bad_ct".to_string(),
+                "--crate-type=unknown".to_string(),
+                "--out-dir".to_string(),
+                out_str.clone(),
+                lib_src.display().to_string(),
+            ]),
+            ("rustc-argv-path-traversal-rejected", vec![
+                "--crate-name".to_string(),
+                "trav".to_string(),
+                "--out-dir".to_string(),
+                format!("{out_str}/../../escape"),
+                lib_src.display().to_string(),
+            ]),
+            ("rustc-argv-output-file-multiple-crate-types-unsupported", vec![
+                "--crate-name".to_string(),
+                "multi_o".to_string(),
+                "--crate-type=bin,lib".to_string(),
+                "-o".to_string(),
+                format!("{out_str}/multi"),
+                lib_src.display().to_string(),
+            ]),
+        ];
+        for (expected_code, bad_args) in malformed_cases {
+            let err = build_client_request(&policy, &compiler_os, bad_args.clone())
+                .expect_err("malformed invocation must fail closed");
+            assert_eq!(err.to_string(), expected_code, "args={bad_args:?}");
+            let bad_os: Vec<OsString> = bad_args.iter().map(OsString::from).collect();
+            let status = run_wrapper_with_loaded_policy(&policy, &compiler_os, &bad_os).unwrap();
+            assert_eq!(status, EXIT_PROTOCOL_FAILURE, "FailClosed must exit 70 for args={bad_args:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_policy_json_caches_and_restores_real_cargo_lib_proc_macro_and_build_script_in_bwrap() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = root.path().join("workspace");
+        let deps_dir = work_dir.join("target/debug/deps");
+        let build_dir = work_dir.join("target/debug/build/demo-bs01");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
+
+        let lib_src = work_dir.join("lib.rs");
+        let pm_src = work_dir.join("pm.rs");
+        let bs_src = work_dir.join("build.rs");
+        fs::write(&lib_src, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(&pm_src, "").unwrap();
+        fs::write(&bs_src, "fn main() { println!(\"cargo:rustc-cfg=mantle_cached\"); }\n").unwrap();
+
+        let bwrap_path = find_test_executable(BWRAP_BASENAME);
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let rustc_path = fs::canonicalize(find_test_executable("rustc")).unwrap();
+        let cc_path = fs::canonicalize(find_test_executable("cc")).unwrap();
+        let compiler_os = rustc_path.clone().into_os_string();
+
+        let root_text = root.path().to_str().unwrap().to_string();
+        let cwd_text = std::env::current_dir().unwrap().to_str().unwrap().to_string();
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone(), cwd_text];
+        readable_roots.sort();
+        readable_roots.dedup();
+
+        // Write a legacy policy JSON file omitting `synthesize_cargo_contracts` and
+        // `replace_existing_outputs`, matching `/etc/kiln/mantle-rust-cache-policy.json`.
+        let legacy_json = serde_json::json!({
+            "schema": crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA,
+            "policy_id": "legacy-bwrap-cargo-e2e-v1",
+            "cache_mode": "local-read-write",
+            "failure_mode": "fail-closed",
+            "socket_path": root.path().join("daemon.sock").display().to_string(),
+            "allowed_peer_uids": [unsafe { libc::geteuid() }],
+            "readable_roots": readable_roots,
+            "writable_roots": [root_text],
+            "allowed_environment": [],
+            "effects": {
+                "filesystem": "declared-roots",
+                "network": "deny",
+                "clock": "allow",
+                "randomness": "allow"
+            },
+            "limits": {
+                "elapsed_millis": 30000,
+                "stdout_bytes": 65536,
+                "stderr_bytes": 65536,
+                "artifact_bytes": ARTIFACT_LIMIT_BYTES
+            },
+            "max_request_bytes": crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            "max_response_bytes": crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            "max_concurrency": 1,
+            "sandbox_program": bwrap_path.display().to_string(),
+            "sandbox_program_blake3": bwrap_digest,
+            "result_sources": [],
+            "shared_trust_policy": null,
+            "publication": {
+                "enabled": false,
+                "source_id": null,
+                "signer_name": null,
+                "signing_key_path": null
+            },
+            "local_reads_enabled": true,
+            "local_writes_enabled": true,
+            "shared_reads_enabled": false,
+            "shared_writes_enabled": false,
+            "redact_environment_values": true
+        });
+        let policy_path = root.path().join("legacy-policy.json");
+        fs::write(&policy_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        let policy: WrapperDaemonPolicy = serde_json::from_value(legacy_json).unwrap();
+        assert!(policy.synthesize_cargo_contracts);
+        assert!(!policy.replace_existing_outputs);
+
+        let options = DaemonOptions {
+            policy_path,
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+
+        // 1. Library crate: `--emit=dep-info,metadata,link` -> miss -> overwrite -> LocalHit!
+        let lib_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "legacy_lib".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-11aa".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            lib_src.display().to_string(),
+        ])
+        .unwrap();
+        let lib_miss = handle_request(&context, &lib_req).unwrap();
+        assert_eq!(
+            lib_miss.disposition,
+            WrapperDisposition::Compiled,
+            "stderr={}",
+            String::from_utf8_lossy(&lib_miss.stderr)
+        );
+        assert_eq!(lib_miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&lib_miss.stderr));
+        let lib_rlib = deps_dir.join("liblegacy_lib-11aa.rlib");
+        let lib_rmeta = deps_dir.join("liblegacy_lib-11aa.rmeta");
+        let lib_d = deps_dir.join("legacy_lib-11aa.d");
+        let orig_rlib = fs::read(&lib_rlib).unwrap();
+        let orig_rmeta = fs::read(&lib_rmeta).unwrap();
+        let orig_d = fs::read_to_string(&lib_d).unwrap();
+        fs::write(&lib_rlib, b"stale").unwrap();
+        fs::write(&lib_rmeta, b"stale").unwrap();
+        fs::write(&lib_d, b"stale").unwrap();
+        let lib_hit = handle_request(&context, &lib_req).unwrap();
+        assert_eq!(lib_hit.disposition, WrapperDisposition::LocalHit, "{lib_hit:?}");
+        assert_eq!(fs::read(&lib_rlib).unwrap(), orig_rlib);
+        assert_eq!(fs::read(&lib_rmeta).unwrap(), orig_rmeta);
+        assert_eq!(fs::read_to_string(&lib_d).unwrap(), orig_d);
+
+        // 2. Proc-macro crate: `--crate-type proc-macro --emit=dep-info,link` -> miss -> LocalHit!
+        let pm_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "legacy_pm".to_string(),
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "-C".to_string(),
+            format!("linker={}", cc_path.display()),
+            "-C".to_string(),
+            "extra-filename=-22bb".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            pm_src.display().to_string(),
+        ])
+        .unwrap();
+        let pm_miss = handle_request(&context, &pm_req).unwrap();
+        assert_eq!(
+            pm_miss.disposition,
+            WrapperDisposition::Compiled,
+            "stderr={}",
+            String::from_utf8_lossy(&pm_miss.stderr)
+        );
+        assert_eq!(pm_miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&pm_miss.stderr));
+        let pm_so = deps_dir.join("liblegacy_pm-22bb.so");
+        let pm_d = deps_dir.join("legacy_pm-22bb.d");
+        let orig_pm_so = fs::read(&pm_so).unwrap();
+        assert!(fs::metadata(&pm_so).unwrap().permissions().mode() & 0o111 != 0);
+        fs::remove_file(&pm_so).unwrap();
+        fs::remove_file(&pm_d).unwrap();
+        let pm_hit = handle_request(&context, &pm_req).unwrap();
+        assert_eq!(pm_hit.disposition, WrapperDisposition::LocalHit, "{pm_hit:?}");
+        assert_eq!(fs::read(&pm_so).unwrap(), orig_pm_so);
+        assert!(fs::metadata(&pm_so).unwrap().permissions().mode() & 0o111 != 0);
+        assert!(pm_d.is_file());
+
+        // 3. Build script: `--crate-name build_script_build --crate-type bin --emit=dep-info,link` -> miss
+        //    -> LocalHit!
+        let bs_req = build_client_request(&policy, &compiler_os, vec![
+            "--crate-name".to_string(),
+            "build_script_build".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "-C".to_string(),
+            format!("linker={}", cc_path.display()),
+            "-C".to_string(),
+            "extra-filename=-33cc".to_string(),
+            "--out-dir".to_string(),
+            build_dir.display().to_string(),
+            bs_src.display().to_string(),
+        ])
+        .unwrap();
+        let bs_miss = handle_request(&context, &bs_req).unwrap();
+        assert_eq!(
+            bs_miss.disposition,
+            WrapperDisposition::Compiled,
+            "stderr={}",
+            String::from_utf8_lossy(&bs_miss.stderr)
+        );
+        assert_eq!(bs_miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&bs_miss.stderr));
+        let bs_bin = build_dir.join("build_script_build-33cc");
+        let bs_d = build_dir.join("build_script_build-33cc.d");
+        fs::remove_file(&bs_bin).unwrap();
+        fs::remove_file(&bs_d).unwrap();
+        let bs_hit = handle_request(&context, &bs_req).unwrap();
+        assert_eq!(bs_hit.disposition, WrapperDisposition::LocalHit, "{bs_hit:?}");
+        let exec_out = Command::new(&bs_bin).output().expect("execute restored build script binary");
+        assert!(exec_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "cargo:rustc-cfg=mantle_cached");
     }
 }
