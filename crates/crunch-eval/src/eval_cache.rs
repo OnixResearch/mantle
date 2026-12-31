@@ -21,8 +21,11 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::UNIX_EPOCH;
 
 use nickel_lang_core::cache::normalize_path;
 use serde::Deserialize;
@@ -40,9 +43,14 @@ use crate::evaluate;
 use crate::import_paths_for_file;
 use crate::stdlib;
 use crate::watch_imports;
+use crate::watch_imports::SharedImportCache;
+use crate::watch_imports::SharedImportCacheStats;
 
 /// Domain separator and on-disk schema version for [`IncrementalEvalCache`].
 pub const EVAL_CACHE_SCHEMA_VERSION: &str = "mantle-eval-cache-v1";
+
+/// On-disk schema version for persistent dependency-graph index snapshots.
+pub const DEP_GRAPH_INDEX_SCHEMA_VERSION: &str = "mantle-eval-depgraph-v1";
 
 /// Embedded `nickel-lang-core` version folded into every cache key.
 pub const EMBEDDED_NICKEL_VERSION: &str = "0.18.0";
@@ -50,15 +58,28 @@ pub const EMBEDDED_NICKEL_VERSION: &str = "0.18.0";
 /// Default maximum number of entries retained in the in-memory tier.
 pub const DEFAULT_MAX_MEMORY_ENTRIES: u32 = 256;
 
-/// Maximum bytes read from any single tracked source file while computing a key.
-pub const MAX_CACHE_FILE_BYTES: u64 = 2_097_152;
+/// Default maximum number of cache files retained in the on-disk tier.
+pub const DEFAULT_MAX_DISK_ENTRIES: usize = 2_048;
 
-/// Maximum cumulative bytes read across all tracked source files for one key.
-pub const MAX_CACHE_TOTAL_SOURCE_BYTES: u64 = 16_777_216;
+/// Default maximum cumulative bytes retained in the on-disk tier (256 MiB).
+pub const DEFAULT_MAX_DISK_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Maximum bytes accepted from a single on-disk cache entry file.
+/// Maximum parallel worker threads used by [`IncrementalEvalCache::eval_batch_parallel`].
+pub const MAX_PARALLEL_BATCH_WORKERS: usize = 16;
+
+/// Maximum bytes read from any single tracked source file while computing a key (16 MiB).
+pub const MAX_CACHE_FILE_BYTES: u64 = 16_777_216;
+
+/// Maximum cumulative bytes read across all tracked source files for one key (128 MiB).
+pub const MAX_CACHE_TOTAL_SOURCE_BYTES: u64 = 134_217_728;
+
+/// Maximum bytes accepted from a single on-disk cache entry file (32 MiB).
 pub const MAX_CACHE_ENTRY_BYTES: u64 = 33_554_432;
 
+const MAX_DEP_GRAPH_INDEX_BYTES: u64 = 4_194_304;
+const MAX_DEP_GRAPH_TRACKED_FILES: usize = 2_048;
+const DEP_GRAPH_PREFIX: &str = "depgraph-";
+const DEP_GRAPH_SUFFIX: &str = ".json";
 const MAX_JSON_EXPORT_DEPTH: usize = 128;
 const MAX_JSON_EXPORT_NODES: usize = 65_536;
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +179,50 @@ pub struct EvalCacheStats {
     pub disk_write_errors: u64,
 }
 
+/// A single entry file + projection target submitted to
+/// [`IncrementalEvalCache::eval_batch_parallel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchEvalTarget {
+    /// Entry `.ncl` file path.
+    pub entry: PathBuf,
+    /// Projection mode (full JSON, selected roots, or dotted attr path).
+    pub target: EvalTarget,
+}
+
+impl BatchEvalTarget {
+    /// Create a full-document JSON evaluation target for `entry`.
+    pub fn full_json(entry: impl Into<PathBuf>) -> Self {
+        Self {
+            entry: entry.into(),
+            target: EvalTarget::FullJson,
+        }
+    }
+
+    /// Create a lazy attribute-path projection target for `entry`.
+    pub fn attr_path<I, S>(entry: impl Into<PathBuf>, segments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            entry: entry.into(),
+            target: EvalTarget::attr_path(segments),
+        }
+    }
+
+    /// Create a canonical selected-roots target for `entry`.
+    pub fn selected_roots<I, S>(entry: impl Into<PathBuf>, roots: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            entry: entry.into(),
+            target: EvalTarget::selected_roots(roots),
+        }
+    }
+}
+
 #[derive(Debug)]
 #[derive(Serialize)]
 #[derive(Deserialize)]
@@ -170,15 +235,45 @@ struct DiskCacheEntry {
     json: String,
 }
 
+#[derive(Debug)]
+#[derive(Serialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskDepGraphIndex {
+    schema_version: String,
+    nickel_version: String,
+    target_index_key: String,
+    cache_key: String,
+    entry_file: PathBuf,
+    tracked_files: BTreeMap<PathBuf, String>,
+    deps_blake3: String,
+}
+
 struct InputSnapshot {
     cache_key: String,
+    target_index_key: String,
+    canonical_entry: PathBuf,
     tracked_files: Vec<PathBuf>,
+    file_digests: BTreeMap<PathBuf, [u8; 32]>,
 }
 
 enum DiskReadOutcome {
     Hit(String),
     NotFound,
     Corrupt,
+}
+
+enum DepGraphLookupOutcome {
+    Hit {
+        json: String,
+        status: EvalCacheStatus,
+        cache_key: String,
+        tracked_files: Vec<PathBuf>,
+    },
+    Miss,
+    Corrupt {
+        failed_entry_key: Option<String>,
+    },
 }
 
 enum JsonFrame {
@@ -201,13 +296,17 @@ enum StepOutcome {
     Descend(Expr),
 }
 
-/// Content-addressed two-tier incremental Nickel evaluation cache.
+/// Content-addressed two-tier incremental Nickel evaluation cache with a
+/// persistent disk-backed BLAKE3 dependency-graph index and bounded parallel
+/// batch evaluation.
 #[derive(Debug)]
 pub struct IncrementalEvalCache {
     memory: BTreeMap<String, String>,
     insertion_order: VecDeque<String>,
     max_memory_entries: u32,
     disk_dir: Option<PathBuf>,
+    max_disk_entries: usize,
+    max_disk_bytes: u64,
     stats: EvalCacheStats,
 }
 
@@ -225,6 +324,8 @@ impl IncrementalEvalCache {
             insertion_order: VecDeque::new(),
             max_memory_entries: DEFAULT_MAX_MEMORY_ENTRIES,
             disk_dir: None,
+            max_disk_entries: DEFAULT_MAX_DISK_ENTRIES,
+            max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
             stats: EvalCacheStats::default(),
         }
     }
@@ -241,6 +342,20 @@ impl IncrementalEvalCache {
     pub fn with_max_memory_entries(mut self, max_entries: u32) -> Self {
         assert!(max_entries >= 1, "max_memory_entries must be at least 1");
         self.max_memory_entries = max_entries;
+        self
+    }
+
+    /// Override the maximum number of `.json` cache files retained in `disk_dir`.
+    pub fn with_max_disk_entries(mut self, max_entries: usize) -> Self {
+        assert!(max_entries >= 1, "max_disk_entries must be at least 1");
+        self.max_disk_entries = max_entries;
+        self
+    }
+
+    /// Override the maximum cumulative bytes retained in `disk_dir`.
+    pub fn with_max_disk_bytes(mut self, max_bytes: u64) -> Self {
+        assert!(max_bytes >= 1, "max_disk_bytes must be at least 1");
+        self.max_disk_bytes = max_bytes;
         self
     }
 
@@ -274,13 +389,26 @@ impl IncrementalEvalCache {
         Some(dir.join(format!("{cache_key}.json")))
     }
 
+    /// Return the on-disk dependency-graph index file path for `(entry, import_paths, target)`.
+    pub fn dep_graph_index_path(
+        &self,
+        entry: &Path,
+        import_paths: &[OsString],
+        target: &EvalTarget,
+    ) -> Option<PathBuf> {
+        let dir = self.disk_dir.as_deref()?;
+        let canonical_entry = std::fs::canonicalize(entry).ok()?;
+        let target_index_key = compute_target_index_key(&canonical_entry, import_paths, target).ok()?;
+        Some(dir.join(format!("{DEP_GRAPH_PREFIX}{target_index_key}{DEP_GRAPH_SUFFIX}")))
+    }
+
     /// Compute the canonical BLAKE3 cache key and sorted tracked file list without evaluating.
     pub fn compute_cache_key(
         entry: &Path,
         import_paths: &[OsString],
         target: &EvalTarget,
     ) -> Result<(String, Vec<PathBuf>), Error> {
-        let snapshot = capture_input_snapshot(entry, import_paths, target)?;
+        let snapshot = capture_input_snapshot(entry, import_paths, target, None)?;
         Ok((snapshot.cache_key, snapshot.tracked_files))
     }
 
@@ -311,10 +439,298 @@ impl IncrementalEvalCache {
         self.eval_file_with_target(entry, import_paths, &target)
     }
 
+    /// Evaluate a batch of independent `(entry, target)` requests concurrently using a
+    /// bounded worker pool sharing one [`SharedImportCache`] so shared `.ncl` imports
+    /// are parsed and BLAKE3-hashed at most once per batch.
+    ///
+    /// Returned results preserve exact caller input order and produce byte-identical
+    /// JSON outputs to sequential evaluation.
+    pub fn eval_batch_parallel(
+        &mut self,
+        targets: &[BatchEvalTarget],
+        import_paths: &[OsString],
+        max_workers: Option<usize>,
+    ) -> Result<Vec<CachedEvalResult>, Error> {
+        let (results, _stats) = self.eval_batch_parallel_with_stats(targets, import_paths, max_workers)?;
+        Ok(results)
+    }
+
+    /// Same as [`Self::eval_batch_parallel`], also returning [`SharedImportCacheStats`]
+    /// proving shared-import deduplication across the batch.
+    pub fn eval_batch_parallel_with_stats(
+        &mut self,
+        targets: &[BatchEvalTarget],
+        import_paths: &[OsString],
+        max_workers: Option<usize>,
+    ) -> Result<(Vec<CachedEvalResult>, SharedImportCacheStats), Error> {
+        if targets.is_empty() {
+            return Ok((Vec::new(), SharedImportCacheStats::default()));
+        }
+
+        let shared_imports = SharedImportCache::new();
+        let default_workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, MAX_PARALLEL_BATCH_WORKERS);
+        let worker_count =
+            max_workers.unwrap_or(default_workers).clamp(1, MAX_PARALLEL_BATCH_WORKERS).min(targets.len());
+
+        struct BatchSlotOutcome {
+            result: CachedEvalResult,
+            snapshot_for_persist: Option<InputSnapshot>,
+            corrupt_delta: u64,
+        }
+
+        enum BatchWorkerError {
+            Io(std::io::Error),
+            Boundary(String),
+            Serde(String),
+            Eval(String),
+        }
+
+        impl BatchWorkerError {
+            fn from_error(err: Error) -> Self {
+                match err {
+                    Error::Io(io_err) => Self::Io(io_err),
+                    Error::Boundary(msg) => Self::Boundary(msg),
+                    Error::Serde(msg) => Self::Serde(msg),
+                    other => Self::Eval(other.to_string()),
+                }
+            }
+
+            fn into_error(self) -> Error {
+                match self {
+                    Self::Io(io_err) => Error::Io(io_err),
+                    Self::Boundary(msg) | Self::Eval(msg) => Error::Boundary(msg),
+                    Self::Serde(msg) => Error::Serde(msg),
+                }
+            }
+        }
+
+        // Snapshot read-only view of current memory map + disk_dir for concurrent workers.
+        let memory_ref = &self.memory;
+        let disk_dir_ref = self.disk_dir.as_deref();
+        let shared_ref = &shared_imports;
+
+        let eval_one = |item: &BatchEvalTarget| -> Result<BatchSlotOutcome, BatchWorkerError> {
+            let mut corrupt_delta = 0_u64;
+            let mut skip_corrupt_key: Option<String> = None;
+
+            // Fast L2 dependency-graph lookup (ZERO Nickel TermParser calls!).
+            if let Some(dir) = disk_dir_ref {
+                match lookup_fast_depgraph_readonly(
+                    dir,
+                    memory_ref,
+                    &item.entry,
+                    import_paths,
+                    &item.target,
+                    Some(shared_ref),
+                ) {
+                    DepGraphLookupOutcome::Hit {
+                        json,
+                        status,
+                        cache_key,
+                        tracked_files,
+                    } => {
+                        return Ok(BatchSlotOutcome {
+                            result: CachedEvalResult {
+                                json,
+                                status,
+                                cache_key,
+                                tracked_files,
+                            },
+                            snapshot_for_persist: None,
+                            corrupt_delta,
+                        });
+                    }
+                    DepGraphLookupOutcome::Corrupt { failed_entry_key } => {
+                        corrupt_delta = corrupt_delta.saturating_add(1);
+                        skip_corrupt_key = failed_entry_key;
+                    }
+                    DepGraphLookupOutcome::Miss => {}
+                }
+            }
+
+            let Ok(snapshot) = capture_input_snapshot(&item.entry, import_paths, &item.target, Some(shared_ref)) else {
+                let json =
+                    eval_uncached(&item.entry, import_paths, &item.target).map_err(BatchWorkerError::from_error)?;
+                let uncached_key = blake3::hash(json.as_bytes()).to_hex().to_string();
+                return Ok(BatchSlotOutcome {
+                    result: CachedEvalResult {
+                        json,
+                        status: EvalCacheStatus::Miss,
+                        cache_key: uncached_key,
+                        tracked_files: Vec::new(),
+                    },
+                    snapshot_for_persist: None,
+                    corrupt_delta,
+                });
+            };
+
+            if let Some(json) = memory_ref.get(&snapshot.cache_key).cloned() {
+                return Ok(BatchSlotOutcome {
+                    result: CachedEvalResult {
+                        json,
+                        status: EvalCacheStatus::HitMemory,
+                        cache_key: snapshot.cache_key,
+                        tracked_files: snapshot.tracked_files,
+                    },
+                    snapshot_for_persist: None,
+                    corrupt_delta,
+                });
+            }
+
+            if let Some(dir) = disk_dir_ref
+                && skip_corrupt_key.as_deref() != Some(snapshot.cache_key.as_str())
+                && dir_is_plain_or_missing(dir)
+            {
+                let entry_path = dir.join(format!("{}.json", snapshot.cache_key));
+                match read_and_verify_disk_entry(&entry_path, &snapshot.cache_key) {
+                    DiskReadOutcome::Hit(json) => {
+                        return Ok(BatchSlotOutcome {
+                            result: CachedEvalResult {
+                                json,
+                                status: EvalCacheStatus::HitDisk,
+                                cache_key: snapshot.cache_key.clone(),
+                                tracked_files: snapshot.tracked_files.clone(),
+                            },
+                            snapshot_for_persist: Some(snapshot),
+                            corrupt_delta,
+                        });
+                    }
+                    DiskReadOutcome::Corrupt => {
+                        corrupt_delta = corrupt_delta.saturating_add(1);
+                    }
+                    DiskReadOutcome::NotFound => {}
+                }
+            }
+
+            let json = eval_uncached(&item.entry, import_paths, &item.target).map_err(BatchWorkerError::from_error)?;
+            let stable = capture_input_snapshot(&item.entry, import_paths, &item.target, None)
+                .is_ok_and(|post| post.cache_key == snapshot.cache_key);
+            let cache_key = snapshot.cache_key.clone();
+            let tracked_files = snapshot.tracked_files.clone();
+
+            Ok(BatchSlotOutcome {
+                result: CachedEvalResult {
+                    json,
+                    status: EvalCacheStatus::Miss,
+                    cache_key,
+                    tracked_files,
+                },
+                snapshot_for_persist: stable.then_some(snapshot),
+                corrupt_delta,
+            })
+        };
+
+        let outcomes: Vec<BatchSlotOutcome> = if worker_count <= 1 {
+            let mut seq = Vec::with_capacity(targets.len());
+            for item in targets {
+                seq.push(eval_one(item).map_err(BatchWorkerError::into_error)?);
+            }
+            seq
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let per_worker: Vec<Vec<(usize, Result<BatchSlotOutcome, BatchWorkerError>)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let next_ref = &next_idx;
+                        let failed_ref = &failed;
+                        let eval_ref = &eval_one;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                if failed_ref.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= targets.len() {
+                                    break;
+                                }
+                                let res = eval_ref(&targets[idx]);
+                                if res.is_err() {
+                                    failed_ref.store(true, Ordering::Release);
+                                }
+                                local.push((idx, res));
+                            }
+                            local
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                vec![(0, Err(BatchWorkerError::Boundary("parallel batch eval worker panicked".into())))]
+                            })
+                        })
+                        .collect()
+                });
+
+            let mut slots: Vec<Option<Result<BatchSlotOutcome, BatchWorkerError>>> =
+                (0..targets.len()).map(|_| None).collect();
+            for chunk in per_worker {
+                for (idx, res) in chunk {
+                    if let Some(slot) = slots.get_mut(idx)
+                        && (slot.is_none() || res.is_err())
+                    {
+                        *slot = Some(res);
+                    }
+                }
+            }
+            let mut ordered = Vec::with_capacity(targets.len());
+            for slot in slots {
+                match slot {
+                    Some(Ok(outcome)) => ordered.push(outcome),
+                    Some(Err(err)) => return Err(err.into_error()),
+                    None => return Err(boundary("parallel batch eval dropped a target")),
+                }
+            }
+            ordered
+        };
+
+        // Deterministically update stats, memory tier, and disk persistence in caller order.
+        let mut results = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            self.stats.corrupt_disk_entries = self.stats.corrupt_disk_entries.saturating_add(outcome.corrupt_delta);
+            match outcome.result.status {
+                EvalCacheStatus::HitMemory => {
+                    self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
+                }
+                EvalCacheStatus::HitDisk => {
+                    self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
+                    self.insert_memory(outcome.result.cache_key.clone(), outcome.result.json.clone());
+                    if let Some(snap) = outcome.snapshot_for_persist {
+                        let _ = self.write_dep_graph_index(&snap);
+                    }
+                }
+                EvalCacheStatus::Miss => {
+                    self.stats.misses = self.stats.misses.saturating_add(1);
+                    if let Some(snap) = outcome.snapshot_for_persist {
+                        self.insert_memory(snap.cache_key.clone(), outcome.result.json.clone());
+                        if self.write_disk_entry(&snap.cache_key, &outcome.result.json).is_err()
+                            || self.write_dep_graph_index(&snap).is_err()
+                        {
+                            self.stats.disk_write_errors = self.stats.disk_write_errors.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            results.push(outcome.result);
+        }
+
+        Ok((results, shared_imports.stats()))
+    }
+
     /// Lock-free read-only lookup across in-memory and disk tiers for a precomputed cache key.
     pub(crate) fn lookup_readonly(&self, cache_key: &str) -> Option<(String, EvalCacheStatus)> {
         if let Some(json) = self.memory.get(cache_key) {
             return Some((json.clone(), EvalCacheStatus::HitMemory));
+        }
+        let dir = self.disk_dir.as_deref()?;
+        if !dir_is_plain_or_missing(dir) {
+            return None;
         }
         let path = self.cache_entry_path(cache_key)?;
         match read_and_verify_disk_entry(&path, cache_key) {
@@ -323,9 +739,47 @@ impl IncrementalEvalCache {
         }
     }
 
+    /// Fast read-only L2 dependency-graph lookup without parsing Nickel ASTs.
+    pub(crate) fn try_fast_depgraph_disk_hit(
+        &self,
+        entry: &Path,
+        import_paths: &[OsString],
+        target: &EvalTarget,
+        shared: Option<&SharedImportCache>,
+    ) -> Option<(String, String, Vec<PathBuf>)> {
+        let dir = self.disk_dir.as_deref()?;
+        match lookup_fast_depgraph_readonly(dir, &self.memory, entry, import_paths, target, shared) {
+            DepGraphLookupOutcome::Hit {
+                json,
+                cache_key,
+                tracked_files,
+                ..
+            } => Some((json, cache_key, tracked_files)),
+            DepGraphLookupOutcome::Miss | DepGraphLookupOutcome::Corrupt { .. } => None,
+        }
+    }
+
     /// Best-effort atomic disk persistence safe for concurrent callers sharing `&self`.
     pub(crate) fn persist_disk_if_configured(&self, cache_key: &str, json: &str) {
         let _ = self.write_disk_entry(cache_key, json);
+    }
+
+    /// Best-effort atomic persistence of both content-addressed entry and L2 dep-graph index.
+    pub(crate) fn persist_depgraph_snapshot(
+        &self,
+        entry: &Path,
+        import_paths: &[OsString],
+        target: &EvalTarget,
+        json: &str,
+        shared: Option<&SharedImportCache>,
+    ) {
+        if self.disk_dir.is_none() {
+            return;
+        }
+        if let Ok(snap) = capture_input_snapshot(entry, import_paths, target, shared) {
+            let _ = self.write_disk_entry(&snap.cache_key, json);
+            let _ = self.write_dep_graph_index(&snap);
+        }
     }
 
     /// Evaluate `entry` to JSON and deserialize into `T`, returning both value and cache metadata.
@@ -340,13 +794,53 @@ impl IncrementalEvalCache {
     }
 
     /// Evaluate `entry` under `target`, returning a memory hit, disk hit, or fresh evaluation.
+    ///
+    /// When `disk_dir` is configured, probes the persistent BLAKE3 dependency-graph index
+    /// first so unchanged warm runs hit L2 cache in milliseconds with zero Nickel parsing.
     pub fn eval_file_with_target(
         &mut self,
         entry: &Path,
         import_paths: &[OsString],
         target: &EvalTarget,
     ) -> Result<CachedEvalResult, Error> {
-        let Ok(snapshot) = capture_input_snapshot(entry, import_paths, target) else {
+        let mut skip_corrupt_entry_key: Option<String> = None;
+
+        // Fast L2 dependency-graph index lookup: verifies recorded transitive file BLAKE3
+        // digests directly without running Nickel's TermParser!
+        if let Some(dir) = self.disk_dir.as_deref() {
+            match lookup_fast_depgraph_readonly(dir, &self.memory, entry, import_paths, target, None) {
+                DepGraphLookupOutcome::Hit {
+                    json,
+                    status,
+                    cache_key,
+                    tracked_files,
+                } => {
+                    match status {
+                        EvalCacheStatus::HitMemory => {
+                            self.stats.memory_hits = self.stats.memory_hits.saturating_add(1);
+                        }
+                        EvalCacheStatus::HitDisk => {
+                            self.insert_memory(cache_key.clone(), json.clone());
+                            self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
+                        }
+                        EvalCacheStatus::Miss => {}
+                    }
+                    return Ok(CachedEvalResult {
+                        json,
+                        status,
+                        cache_key,
+                        tracked_files,
+                    });
+                }
+                DepGraphLookupOutcome::Corrupt { failed_entry_key } => {
+                    self.stats.corrupt_disk_entries = self.stats.corrupt_disk_entries.saturating_add(1);
+                    skip_corrupt_entry_key = failed_entry_key;
+                }
+                DepGraphLookupOutcome::Miss => {}
+            }
+        }
+
+        let Ok(snapshot) = capture_input_snapshot(entry, import_paths, target, None) else {
             // Fail closed on any dependency discovery or file-read error: bypass both
             // cache tiers and let Nickel produce the genuine eval or IO error (or
             // evaluate uncached if the dependency closure is outside watch bounds).
@@ -371,9 +865,12 @@ impl IncrementalEvalCache {
             });
         }
 
-        if let Some(disk_hit) = self.try_read_disk(&snapshot.cache_key) {
+        if skip_corrupt_entry_key.as_deref() != Some(snapshot.cache_key.as_str())
+            && let Some(disk_hit) = self.try_read_disk(&snapshot.cache_key)
+        {
             self.insert_memory(snapshot.cache_key.clone(), disk_hit.clone());
             self.stats.disk_hits = self.stats.disk_hits.saturating_add(1);
+            let _ = self.write_dep_graph_index(&snapshot);
             return Ok(CachedEvalResult {
                 json: disk_hit,
                 status: EvalCacheStatus::HitDisk,
@@ -387,11 +884,13 @@ impl IncrementalEvalCache {
 
         // Guard against concurrent edits during evaluation: only admit the result
         // into memory and disk if the input snapshot still matches pre-eval.
-        if let Ok(post_snapshot) = capture_input_snapshot(entry, import_paths, target)
+        if let Ok(post_snapshot) = capture_input_snapshot(entry, import_paths, target, None)
             && post_snapshot.cache_key == snapshot.cache_key
         {
             self.insert_memory(snapshot.cache_key.clone(), json.clone());
-            if self.write_disk_entry(&snapshot.cache_key, &json).is_err() {
+            if self.write_disk_entry(&snapshot.cache_key, &json).is_err()
+                || self.write_dep_graph_index(&snapshot).is_err()
+            {
                 self.stats.disk_write_errors = self.stats.disk_write_errors.saturating_add(1);
             }
         }
@@ -424,6 +923,11 @@ impl IncrementalEvalCache {
     }
 
     fn try_read_disk(&mut self, cache_key: &str) -> Option<String> {
+        let dir = self.disk_dir.as_deref()?;
+        if !dir_is_plain_or_missing(dir) {
+            self.stats.corrupt_disk_entries = self.stats.corrupt_disk_entries.saturating_add(1);
+            return None;
+        }
         let path = self.cache_entry_path(cache_key)?;
         match read_and_verify_disk_entry(&path, cache_key) {
             DiskReadOutcome::Hit(json) => Some(json),
@@ -443,7 +947,8 @@ impl IncrementalEvalCache {
         let Some(final_path) = self.cache_entry_path(cache_key) else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
+        ensure_safe_disk_dir(dir)?;
+        reject_symlink_target(&final_path)?;
 
         let payload = DiskCacheEntry {
             schema_version: EVAL_CACHE_SCHEMA_VERSION.to_string(),
@@ -460,31 +965,369 @@ impl IncrementalEvalCache {
             return Ok(());
         }
 
-        let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let prefix = &cache_key[..16];
-        let tmp_name = format!(".tmp-{prefix}-{}-{nonce}.json", std::process::id());
-        let tmp_path = dir.join(tmp_name);
-        debug_assert!(tmp_path.parent() == final_path.parent(), "temp file must share target dir");
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
-            file.write_all(&serialized)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &final_path)?;
-            Ok(())
-        })();
-
-        if let Err(write_err) = write_result {
-            if let Err(cleanup_err) = std::fs::remove_file(&tmp_path)
-                && cleanup_err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(write_err);
-            }
-            return Err(write_err);
-        }
+        atomic_write_json(dir, &final_path, &cache_key[..16], &serialized)?;
+        let _ = prune_disk_cache(dir, self.max_disk_entries, self.max_disk_bytes, &final_path);
         Ok(())
     }
+
+    fn write_dep_graph_index(&self, snapshot: &InputSnapshot) -> std::io::Result<()> {
+        let Some(dir) = self.disk_dir.as_deref() else {
+            return Ok(());
+        };
+        if snapshot.file_digests.is_empty() || snapshot.file_digests.len() > MAX_DEP_GRAPH_TRACKED_FILES {
+            return Ok(());
+        }
+        ensure_safe_disk_dir(dir)?;
+        let final_path = dir.join(format!("{DEP_GRAPH_PREFIX}{}{DEP_GRAPH_SUFFIX}", snapshot.target_index_key));
+        reject_symlink_target(&final_path)?;
+
+        let tracked_files: BTreeMap<PathBuf, String> = snapshot
+            .file_digests
+            .iter()
+            .map(|(path, digest)| (path.clone(), blake3::Hash::from_bytes(*digest).to_hex().to_string()))
+            .collect();
+        let deps_blake3 = compute_dep_graph_deps_blake3(&snapshot.canonical_entry, &tracked_files);
+
+        let index = DiskDepGraphIndex {
+            schema_version: DEP_GRAPH_INDEX_SCHEMA_VERSION.to_string(),
+            nickel_version: EMBEDDED_NICKEL_VERSION.to_string(),
+            target_index_key: snapshot.target_index_key.clone(),
+            cache_key: snapshot.cache_key.clone(),
+            entry_file: snapshot.canonical_entry.clone(),
+            tracked_files,
+            deps_blake3,
+        };
+        let serialized = serde_json::to_vec(&index).map_err(std::io::Error::other)?;
+        let Ok(serialized_bytes) = u64::try_from(serialized.len()) else {
+            return Ok(());
+        };
+        if serialized_bytes > MAX_DEP_GRAPH_INDEX_BYTES {
+            return Ok(());
+        }
+
+        atomic_write_json(dir, &final_path, &snapshot.target_index_key[..16], &serialized)?;
+        let _ = prune_disk_cache(dir, self.max_disk_entries, self.max_disk_bytes, &final_path);
+        Ok(())
+    }
+}
+
+fn dir_is_plain_or_missing(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn ensure_safe_disk_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlink eval cache dir '{}'", dir.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("eval cache dir '{}' is not a directory", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("eval cache dir '{}' failed post-create validation", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn reject_symlink_target(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink cache file '{}'", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn atomic_write_json(dir: &Path, final_path: &Path, prefix: &str, serialized: &[u8]) -> std::io::Result<()> {
+    let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp-{prefix}-{}-{nonce}.json", std::process::id());
+    let tmp_path = dir.join(tmp_name);
+    debug_assert!(tmp_path.parent() == final_path.parent(), "temp file must share target dir");
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        file.write_all(serialized)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, final_path)?;
+        Ok(())
+    })();
+
+    if let Err(write_err) = write_result {
+        if let Err(cleanup_err) = std::fs::remove_file(&tmp_path)
+            && cleanup_err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(write_err);
+        }
+        return Err(write_err);
+    }
+    Ok(())
+}
+
+fn prune_disk_cache(dir: &Path, max_entries: usize, max_bytes: u64, keep_path: &Path) -> std::io::Result<()> {
+    let mut files: Vec<(u128, String, PathBuf, u64)> = Vec::new();
+    let mut total_bytes = 0_u64;
+
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name.starts_with(".tmp-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((mtime, name.to_string(), path, len));
+    }
+
+    if files.len() <= max_entries && total_bytes <= max_bytes {
+        return Ok(());
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining = files.len();
+    for (_, _, path, len) in files {
+        if remaining <= max_entries && total_bytes <= max_bytes {
+            break;
+        }
+        if path == keep_path {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+    Ok(())
+}
+
+fn lookup_fast_depgraph_readonly(
+    dir: &Path,
+    memory: &BTreeMap<String, String>,
+    entry: &Path,
+    import_paths: &[OsString],
+    target: &EvalTarget,
+    shared: Option<&SharedImportCache>,
+) -> DepGraphLookupOutcome {
+    if !dir_is_plain_or_missing(dir) {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+    let Ok(canonical_entry) = std::fs::canonicalize(entry) else {
+        return DepGraphLookupOutcome::Miss;
+    };
+    let Ok(target_index_key) = compute_target_index_key(&canonical_entry, import_paths, target) else {
+        return DepGraphLookupOutcome::Miss;
+    };
+    let index_path = dir.join(format!("{DEP_GRAPH_PREFIX}{target_index_key}{DEP_GRAPH_SUFFIX}"));
+
+    let meta = match std::fs::symlink_metadata(&index_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DepGraphLookupOutcome::Miss,
+        Err(_) => return DepGraphLookupOutcome::Corrupt { failed_entry_key: None },
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+
+    let file = match File::open(&index_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DepGraphLookupOutcome::Miss,
+        Err(_) => return DepGraphLookupOutcome::Corrupt { failed_entry_key: None },
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_DEP_GRAPH_INDEX_BYTES.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+    let Ok(read_len) = u64::try_from(bytes.len()) else {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    };
+    if read_len == 0 || read_len > MAX_DEP_GRAPH_INDEX_BYTES {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+
+    let index: DiskDepGraphIndex = match serde_json::from_slice(&bytes) {
+        Ok(idx) => idx,
+        Err(_) => return DepGraphLookupOutcome::Corrupt { failed_entry_key: None },
+    };
+
+    if index.schema_version != DEP_GRAPH_INDEX_SCHEMA_VERSION
+        || index.nickel_version != EMBEDDED_NICKEL_VERSION
+        || index.target_index_key != target_index_key
+        || index.entry_file != canonical_entry
+        || crate::parse_blake3_hex(&index.cache_key).is_err()
+        || crate::parse_blake3_hex(&index.deps_blake3).is_err()
+        || index.tracked_files.is_empty()
+        || index.tracked_files.len() > MAX_DEP_GRAPH_TRACKED_FILES
+    {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+
+    if compute_dep_graph_deps_blake3(&index.entry_file, &index.tracked_files) != index.deps_blake3 {
+        return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+    }
+
+    // Fail closed if a new local file could shadow an imported file from import_paths.
+    if has_shadowed_import(&canonical_entry, &index.tracked_files) {
+        return DepGraphLookupOutcome::Miss;
+    }
+
+    // Re-verify EVERY tracked dependency file's BLAKE3 digest in O(files) with ZERO Nickel parsing.
+    let mut remaining_bytes = MAX_CACHE_TOTAL_SOURCE_BYTES;
+    for (dep_path, expected_hex) in &index.tracked_files {
+        if crate::parse_blake3_hex(expected_hex).is_err() {
+            return DepGraphLookupOutcome::Corrupt { failed_entry_key: None };
+        }
+        let limit = remaining_bytes.min(MAX_CACHE_FILE_BYTES);
+        let current_hash = if let Some(shared_cache) = shared {
+            let Ok(limit_usize) = usize::try_from(limit) else {
+                return DepGraphLookupOutcome::Miss;
+            };
+            match shared_cache.hash_file_only(dep_path, limit_usize) {
+                Ok((digest, len)) => {
+                    let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+                    if len_u64 > remaining_bytes {
+                        return DepGraphLookupOutcome::Miss;
+                    }
+                    remaining_bytes = remaining_bytes.saturating_sub(len_u64);
+                    blake3::Hash::from_bytes(digest).to_hex().to_string()
+                }
+                Err(_) => return DepGraphLookupOutcome::Miss,
+            }
+        } else {
+            let Ok(f) = File::open(dep_path) else {
+                return DepGraphLookupOutcome::Miss;
+            };
+            let Ok(fmeta) = f.metadata() else {
+                return DepGraphLookupOutcome::Miss;
+            };
+            if !fmeta.is_file() || fmeta.len() > limit {
+                return DepGraphLookupOutcome::Miss;
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+            if f.take(limit.saturating_add(1)).read_to_end(&mut buf).is_err() {
+                return DepGraphLookupOutcome::Miss;
+            }
+            let Ok(len_u64) = u64::try_from(buf.len()) else {
+                return DepGraphLookupOutcome::Miss;
+            };
+            if len_u64 > limit {
+                return DepGraphLookupOutcome::Miss;
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(len_u64);
+            blake3::hash(&buf).to_hex().to_string()
+        };
+
+        if current_hash != *expected_hex {
+            return DepGraphLookupOutcome::Miss;
+        }
+    }
+
+    let tracked_files: Vec<PathBuf> = index.tracked_files.into_keys().collect();
+    if let Some(json) = memory.get(&index.cache_key).cloned() {
+        return DepGraphLookupOutcome::Hit {
+            json,
+            status: EvalCacheStatus::HitMemory,
+            cache_key: index.cache_key,
+            tracked_files,
+        };
+    }
+
+    let entry_path = dir.join(format!("{}.json", index.cache_key));
+    match read_and_verify_disk_entry(&entry_path, &index.cache_key) {
+        DiskReadOutcome::Hit(json) => DepGraphLookupOutcome::Hit {
+            json,
+            status: EvalCacheStatus::HitDisk,
+            cache_key: index.cache_key,
+            tracked_files,
+        },
+        DiskReadOutcome::NotFound => DepGraphLookupOutcome::Miss,
+        DiskReadOutcome::Corrupt => DepGraphLookupOutcome::Corrupt {
+            failed_entry_key: Some(index.cache_key),
+        },
+    }
+}
+
+fn has_shadowed_import(canonical_entry: &Path, tracked_files: &BTreeMap<PathBuf, String>) -> bool {
+    let Some(entry_dir) = canonical_entry.parent() else {
+        return false;
+    };
+    for tracked in tracked_files.keys() {
+        if tracked == canonical_entry || tracked.parent() == Some(entry_dir) {
+            continue;
+        }
+        if let Some(file_name) = tracked.file_name() {
+            let shadow_candidate = entry_dir.join(file_name);
+            if shadow_candidate.exists() && !tracked_files.contains_key(&shadow_candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_dep_graph_deps_blake3(canonical_entry: &Path, tracked_files: &BTreeMap<PathBuf, String>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DEP_GRAPH_INDEX_SCHEMA_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(canonical_entry.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    let count = u64::try_from(tracked_files.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for (path, digest) in tracked_files {
+        let plen = u64::try_from(path.as_os_str().as_encoded_bytes().len()).unwrap_or(u64::MAX);
+        hasher.update(&plen.to_le_bytes());
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(b"\0");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn compute_target_index_key(
+    canonical_entry: &Path,
+    import_paths: &[OsString],
+    target: &EvalTarget,
+) -> Result<String, Error> {
+    let mut hasher = blake3::Hasher::new();
+    hash_part(&mut hasher, DEP_GRAPH_INDEX_SCHEMA_VERSION.as_bytes())?;
+    hash_domain_and_stdlib(&mut hasher)?;
+    hash_paths(&mut hasher, canonical_entry, import_paths)?;
+    hash_target(&mut hasher, target)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn disk_entry_header_matches(entry: &DiskCacheEntry, expected_cache_key: &str) -> bool {
@@ -502,6 +1345,15 @@ fn disk_entry_header_matches(entry: &DiskCacheEntry, expected_cache_key: &str) -
 
 fn read_and_verify_disk_entry(path: &Path, expected_cache_key: &str) -> DiskReadOutcome {
     assert!(crate::parse_blake3_hex(expected_cache_key).is_ok(), "expected cache key must be valid BLAKE3 hex");
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DiskReadOutcome::NotFound,
+        Err(_) => return DiskReadOutcome::Corrupt,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return DiskReadOutcome::Corrupt;
+    }
 
     let file = match File::open(path) {
         Ok(file) => file,
@@ -817,9 +1669,32 @@ pub(crate) fn capture_base_key_hasher(
     entry: &Path,
     import_paths: &[OsString],
 ) -> Result<(blake3::Hasher, Vec<PathBuf>), Error> {
+    let (hasher, _canonical_entry, file_digests) = capture_base_key_hasher_with_digests(entry, import_paths, None)?;
+    let tracked_files = file_digests.into_keys().collect();
+    Ok((hasher, tracked_files))
+}
+
+fn capture_base_key_hasher_with_digests(
+    entry: &Path,
+    import_paths: &[OsString],
+    shared: Option<&SharedImportCache>,
+) -> Result<(blake3::Hasher, PathBuf, BTreeMap<PathBuf, [u8; 32]>), Error> {
     let canonical_entry = std::fs::canonicalize(entry)?;
-    let discovered = watch_imports::source_dependencies(entry, import_paths)?;
-    let file_digests = hash_discovered_files(&discovered)?;
+    let discovered = watch_imports::source_dependencies_with_digests(entry, import_paths, shared)?;
+    let mut file_digests: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
+    let mut total_bytes = 0_u64;
+    for (path, (digest, len_bytes)) in discovered {
+        let len_u64 = u64::try_from(len_bytes).map_err(|_| boundary("tracked source length overflow"))?;
+        if len_u64 > MAX_CACHE_FILE_BYTES {
+            return Err(boundary("tracked Nickel sources exceed incremental cache byte limit"));
+        }
+        total_bytes = total_bytes
+            .checked_add(len_u64)
+            .filter(|t| *t <= MAX_CACHE_TOTAL_SOURCE_BYTES)
+            .ok_or_else(|| boundary("tracked Nickel sources exceed incremental cache byte limit"))?;
+        let canonical_path = std::fs::canonicalize(&path)?;
+        file_digests.insert(canonical_path, digest);
+    }
     debug_assert!(!file_digests.is_empty(), "tracked file set must include entry file");
 
     let mut hasher = blake3::Hasher::new();
@@ -827,8 +1702,7 @@ pub(crate) fn capture_base_key_hasher(
     hash_paths(&mut hasher, &canonical_entry, import_paths)?;
     hash_file_digests(&mut hasher, &file_digests)?;
 
-    let tracked_files = file_digests.into_keys().collect();
-    Ok((hasher, tracked_files))
+    Ok((hasher, canonical_entry, file_digests))
 }
 
 pub(crate) fn finalize_key_for_target(mut hasher: blake3::Hasher, target: &EvalTarget) -> Result<String, Error> {
@@ -840,37 +1714,19 @@ fn capture_input_snapshot(
     entry: &Path,
     import_paths: &[OsString],
     target: &EvalTarget,
+    shared: Option<&SharedImportCache>,
 ) -> Result<InputSnapshot, Error> {
-    let (hasher, tracked_files) = capture_base_key_hasher(entry, import_paths)?;
+    let (hasher, canonical_entry, file_digests) = capture_base_key_hasher_with_digests(entry, import_paths, shared)?;
     let cache_key = finalize_key_for_target(hasher, target)?;
+    let target_index_key = compute_target_index_key(&canonical_entry, import_paths, target)?;
+    let tracked_files = file_digests.keys().cloned().collect();
     Ok(InputSnapshot {
         cache_key,
+        target_index_key,
+        canonical_entry,
         tracked_files,
+        file_digests,
     })
-}
-
-fn hash_discovered_files(paths: &[PathBuf]) -> Result<BTreeMap<PathBuf, [u8; 32]>, Error> {
-    assert!(!paths.is_empty(), "discovered dependency set must include the entry file");
-    let mut entries = Vec::with_capacity(paths.len());
-    let mut remaining_bytes = MAX_CACHE_TOTAL_SOURCE_BYTES;
-
-    for path in paths {
-        let file_read_limit_bytes = remaining_bytes.min(MAX_CACHE_FILE_BYTES);
-        let mut bytes = Vec::new();
-        File::open(path)?.take(file_read_limit_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-        let read_bytes = u64::try_from(bytes.len()).map_err(|_| boundary("tracked source length overflow"))?;
-        if read_bytes > file_read_limit_bytes {
-            return Err(boundary("tracked Nickel sources exceed incremental cache byte limit"));
-        }
-        remaining_bytes = remaining_bytes.saturating_sub(read_bytes);
-
-        let canonical_path = std::fs::canonicalize(path)?;
-        let digest = *blake3::hash(&bytes).as_bytes();
-        entries.push((canonical_path, digest));
-    }
-
-    debug_assert_eq!(entries.len(), paths.len(), "each discovered dependency produces one digest");
-    Ok(entries.into_iter().collect())
 }
 
 fn hash_domain_and_stdlib(hasher: &mut blake3::Hasher) -> Result<(), Error> {
@@ -1298,5 +2154,157 @@ mod tests {
 
         assert!(evaluate_attr_to_canonical_json(&main, &[], &[]).is_err());
         assert!(evaluate_attr_to_canonical_json(&main, &[], &[String::new()]).is_err());
+    }
+
+    #[test]
+    fn dep_graph_index_persists_hits_fast_across_fresh_instances_and_invalidates_leaf() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let disk_dir = tempfile::tempdir().unwrap();
+        let leaf = src_dir.path().join("leaf.ncl");
+        let mid = src_dir.path().join("mid.ncl");
+        let main = src_dir.path().join("main.ncl");
+
+        std::fs::write(&leaf, "{ factor = 7, items = std.array.generate (fun i => i * i) 64 }\n").unwrap();
+        std::fs::write(
+            &mid,
+            "let l = import \"leaf.ncl\" in { sum = std.array.fold_left (+) 0 l.items, factor = l.factor }\n",
+        )
+        .unwrap();
+        std::fs::write(&main, "let m = import \"mid.ncl\" in { total = m.sum * m.factor }\n").unwrap();
+
+        // 1. Cold eval populates BOTH content entry and depgraph index.
+        let mut writer = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let cold_start = std::time::Instant::now();
+        let cold = writer.eval_file_to_json(&main, &[]).unwrap();
+        let cold_elapsed = cold_start.elapsed();
+        assert_eq!(cold.status, EvalCacheStatus::Miss);
+        let idx_path = writer.dep_graph_index_path(&main, &[], &EvalTarget::FullJson).unwrap();
+        assert!(idx_path.exists(), "depgraph index must persist at {}", idx_path.display());
+
+        // 2. Fresh instance hits L2 dep-graph index directly (zero TermParser, zero Nickel eval).
+        let mut reader = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let warm_start = std::time::Instant::now();
+        let warm = reader.eval_file_to_json(&main, &[]).unwrap();
+        let warm_elapsed = warm_start.elapsed();
+        assert_eq!(warm.status, EvalCacheStatus::HitDisk);
+        assert_eq!(warm.json, cold.json);
+        assert_eq!(warm.cache_key, cold.cache_key);
+        assert_eq!(warm.tracked_files, cold.tracked_files);
+        eprintln!(
+            "eval_cache depgraph benchmark: cold={}us warm_disk={}us",
+            cold_elapsed.as_micros(),
+            warm_elapsed.as_micros()
+        );
+
+        // 3. Corrupt depgraph index file -> fails closed and heals cleanly.
+        std::fs::write(&idx_path, b"{corrupt-depgraph").unwrap();
+        let mut healer = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let healed = healer.eval_file_to_json(&main, &[]).unwrap();
+        assert_eq!(healed.json, cold.json);
+        assert_eq!(healer.stats().corrupt_disk_entries, 1);
+
+        // 4. Single-byte edit to leaf.ncl invalidates immediately on a fresh instance.
+        std::fs::write(&leaf, "{ factor = 8, items = std.array.generate (fun i => i * i) 64 }\n").unwrap();
+        let mut after_edit = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let miss = after_edit.eval_file_to_json(&main, &[]).unwrap();
+        assert_eq!(miss.status, EvalCacheStatus::Miss);
+        assert_ne!(miss.json, cold.json);
+        assert_ne!(miss.cache_key, cold.cache_key);
+    }
+
+    #[test]
+    fn parallel_batch_eval_matches_sequential_and_deduplicates_shared_imports() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let disk_dir = tempfile::tempdir().unwrap();
+        let shared = src_dir.path().join("shared_catalog.ncl");
+        std::fs::write(&shared, "{ base = 100, scale = 3, table = std.array.generate (fun i => i + 1) 16 }\n").unwrap();
+
+        let mut targets = Vec::new();
+        for idx in 0..8_usize {
+            let p = src_dir.path().join(format!("suite_{idx:02}.ncl"));
+            std::fs::write(
+                &p,
+                format!(
+                    "let c = import \"shared_catalog.ncl\" in {{ id = {idx}, score = c.base + {idx} * c.scale, nested = {{ v = {idx} * 10 }} }}\n"
+                ),
+            )
+            .unwrap();
+            if idx % 2 == 0 {
+                targets.push(BatchEvalTarget::full_json(&p));
+            } else {
+                targets.push(BatchEvalTarget::attr_path(&p, ["nested", "v"]));
+            }
+        }
+
+        // Sequential baseline.
+        let mut seq_cache = IncrementalEvalCache::new();
+        let seq_results: Vec<CachedEvalResult> =
+            targets.iter().map(|t| seq_cache.eval_file_with_target(&t.entry, &[], &t.target).unwrap()).collect();
+
+        // Parallel batch cold eval.
+        let mut par_cache = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let (par_cold, cold_import_stats) = par_cache.eval_batch_parallel_with_stats(&targets, &[], Some(4)).unwrap();
+        assert_eq!(par_cold.len(), seq_results.len());
+        for (idx, (par, seq)) in par_cold.iter().zip(&seq_results).enumerate() {
+            assert_eq!(par.status, EvalCacheStatus::Miss);
+            assert_eq!(par.json, seq.json, "parallel batch JSON mismatch at index {idx}");
+            assert_eq!(par.cache_key, seq.cache_key, "parallel batch cache_key mismatch at index {idx}");
+        }
+        assert!(
+            cold_import_stats.cache_hits >= 1,
+            "shared_catalog.ncl must be reused across parallel batch workers, got {cold_import_stats:?}"
+        );
+
+        // Fresh instance parallel batch hits L2 disk dep-graph cache for every target!
+        let mut fresh_cache = IncrementalEvalCache::with_disk_dir(disk_dir.path());
+        let (par_warm, _warm_stats) = fresh_cache.eval_batch_parallel_with_stats(&targets, &[], Some(4)).unwrap();
+        for (idx, (warm, seq)) in par_warm.iter().zip(&seq_results).enumerate() {
+            assert_eq!(warm.status, EvalCacheStatus::HitDisk, "expected L2 disk hit at index {idx}");
+            assert_eq!(warm.json, seq.json);
+            assert_eq!(warm.cache_key, seq.cache_key);
+        }
+        assert_eq!(fresh_cache.stats().disk_hits, targets.len() as u64);
+        assert_eq!(fresh_cache.stats().misses, 0);
+    }
+
+    #[test]
+    fn disk_cache_enforces_max_disk_entries_bound() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let disk_dir = tempfile::tempdir().unwrap();
+        let mut cache = IncrementalEvalCache::with_disk_dir(disk_dir.path()).with_max_disk_entries(4);
+
+        for idx in 0..6_usize {
+            let p = src_dir.path().join(format!("m_{idx}.ncl"));
+            std::fs::write(&p, format!("{{ idx = {idx} }}\n")).unwrap();
+            let res = cache.eval_file_to_json(&p, &[]).unwrap();
+            assert_eq!(res.status, EvalCacheStatus::Miss);
+        }
+        let json_files = std::fs::read_dir(disk_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+            .count();
+        assert!(json_files <= 4, "disk cache must prune excess entries, found {json_files}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_disk_cache_dir_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let entry = dir.path().join("entry.ncl");
+        std::fs::write(&entry, "{ ok = true }\n").unwrap();
+
+        let mut cache = IncrementalEvalCache::with_disk_dir(&link_dir);
+        let res = cache.eval_file_to_json(&entry, &[]).unwrap();
+        assert_eq!(res.status, EvalCacheStatus::Miss);
+        assert_eq!(res.json, r#"{"ok":true}"#);
+        assert!(cache.stats().disk_write_errors >= 1, "symlink cache dir must refuse disk writes");
     }
 }

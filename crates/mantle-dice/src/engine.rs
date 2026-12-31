@@ -1,25 +1,42 @@
 //! DICE engine: versioned epochs, Buck2 early cutoff, cycle detection, singleflight.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
+
+use crate::file_tracker::SharedFileDigestCache;
+use crate::persistent_cache::DepGraphLookup;
+use crate::persistent_cache::PersistentDepGraphCache;
 
 /// Schema tag of a fleet DICE node receipt.
 pub const DICE_NODE_SCHEMA: &str = "mantle.dice-node.v1";
+
+/// Hard upper bound on concurrent tasks in [`DiceEngine::eval_batch_parallel`].
+pub const MAX_PARALLEL_BATCH_CONCURRENCY: usize = 64;
 
 /// BLAKE3 digest of `bytes` rendered as `blake3:<64-hex>`.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("blake3:{}", blake3::hash(bytes).to_hex())
 }
 
-fn is_valid_hash(s: &str) -> bool {
+pub(crate) fn is_valid_hash(s: &str) -> bool {
     s.strip_prefix("blake3:")
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
@@ -381,17 +398,14 @@ async fn resolve(inner: &Arc<Inner>, key: &str, epoch: u64) -> Outcome {
     }
     let mut st = lock(inner);
     let verified_at = st.nodes.get(key).map_or(epoch, |n| n.verified_at.max(epoch));
-    st.nodes.insert(
-        key.to_string(),
-        NodeRec {
-            value_hash,
-            verified_at,
-            changed_at,
-            deps,
-            payload: payload.clone(),
-            is_input: false,
-        },
-    );
+    st.nodes.insert(key.to_string(), NodeRec {
+        value_hash,
+        verified_at,
+        changed_at,
+        deps,
+        payload: payload.clone(),
+        is_input: false,
+    });
     Ok(EvalOut { payload, changed_at })
 }
 
@@ -433,17 +447,14 @@ impl DiceEngine {
             st.epoch += 1;
             let epoch = st.epoch;
             for (id, value_hash, bytes) in pending {
-                st.nodes.insert(
-                    id,
-                    NodeRec {
-                        value_hash,
-                        verified_at: epoch,
-                        changed_at: epoch,
-                        deps: Vec::new(),
-                        payload: Arc::new(bytes),
-                        is_input: true,
-                    },
-                );
+                st.nodes.insert(id, NodeRec {
+                    value_hash,
+                    verified_at: epoch,
+                    changed_at: epoch,
+                    deps: Vec::new(),
+                    payload: Arc::new(bytes),
+                    is_input: true,
+                });
             }
         }
         CommitReport {
@@ -456,6 +467,123 @@ impl DiceEngine {
     pub async fn eval(&self, key: &DiceKey) -> Result<Arc<Vec<u8>>, DiceError> {
         let epoch = self.epoch();
         eval_inner(self.inner.clone(), key.id(), epoch, None).await.map(|o| o.payload)
+    }
+
+    /// Evaluate a batch of independent `keys` concurrently using a bounded worker pool
+    /// (`1..=MAX_PARALLEL_BATCH_CONCURRENCY`), preserving exact caller input order.
+    ///
+    /// Shared sub-dependencies across keys automatically coalesce via DICE singleflight
+    /// and epoch caching without redundant computation.
+    pub async fn eval_batch_parallel(
+        &self,
+        keys: &[DiceKey],
+        max_concurrency: usize,
+    ) -> Result<Vec<Arc<Vec<u8>>>, DiceError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concurrency = max_concurrency.clamp(1, MAX_PARALLEL_BATCH_CONCURRENCY).min(keys.len());
+        let epoch = self.epoch();
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut handles = Vec::with_capacity(keys.len());
+
+        for key in keys {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| DiceError::EvalFailed("parallel batch semaphore closed".into()))?;
+            let inner = self.inner.clone();
+            let id = key.id();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                eval_inner(inner, id, epoch, None).await.map(|o| o.payload)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(keys.len());
+        for handle in handles {
+            let outcome =
+                handle.await.map_err(|e| DiceError::EvalFailed(format!("parallel batch task failed: {e}")))?;
+            results.push(outcome?);
+        }
+        Ok(results)
+    }
+
+    /// Walk recorded dependency edges from `key` and return every transitively
+    /// reachable `file:<path>` input node mapped to its canonical `blake3:<64-hex>` digest.
+    pub fn transitive_file_deps(&self, key: &DiceKey) -> BTreeMap<PathBuf, String> {
+        let st = lock(&self.inner);
+        let mut file_deps = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![key.id()];
+
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let Some(rec) = st.nodes.get(&id) else {
+                continue;
+            };
+            if let Some(raw_path) = id.strip_prefix("file:") {
+                file_deps.insert(PathBuf::from(raw_path), rec.value_hash.clone());
+            }
+            for dep in &rec.deps {
+                if !visited.contains(dep) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+        file_deps
+    }
+
+    /// Evaluate `key` backed by a persistent L2 [`PersistentDepGraphCache`].
+    ///
+    /// Returns `(payload, true)` on a verified L2 disk cache hit (without running
+    /// the compute function), or `(payload, false)` after running `self.eval(key)`
+    /// and atomically persisting the transitive file dependency graph.
+    pub async fn eval_with_persistent_cache(
+        &self,
+        key: &DiceKey,
+        entry_file: &Path,
+        attr: Option<&str>,
+        target_key: &str,
+        cache: &PersistentDepGraphCache,
+        shared_digests: Option<&SharedFileDigestCache>,
+    ) -> Result<(Arc<Vec<u8>>, bool), DiceError> {
+        if let DepGraphLookup::Hit(hit) = cache.lookup_verified(target_key, shared_digests) {
+            return Ok((Arc::new(hit.payload), true));
+        }
+
+        let payload = self.eval(key).await?;
+        let file_deps = self.transitive_file_deps(key);
+        if !file_deps.is_empty() {
+            // Canonicalize recorded paths and verify no mid-eval race mutated disk state.
+            let mut canonical_deps = BTreeMap::new();
+            let mut stable = true;
+            let max_dep_bytes = cache.config().max_dep_file_bytes;
+            let reject_symlinks = cache.config().reject_symlink_sources;
+            for (path, expected_hash) in file_deps {
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    stable = false;
+                    break;
+                };
+                let Ok(current) = crate::file_tracker::read_bounded(&canonical, max_dep_bytes, reject_symlinks) else {
+                    stable = false;
+                    break;
+                };
+                if hash_bytes(&current) != expected_hash {
+                    stable = false;
+                    break;
+                }
+                canonical_deps.insert(canonical, expected_hash);
+            }
+            if stable && !canonical_deps.is_empty() {
+                let canonical_entry = std::fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+                let _ = cache.store(&canonical_entry, attr, target_key, canonical_deps, payload.as_ref().clone());
+            }
+        }
+        Ok((payload, false))
     }
 
     /// Snapshot of a node, if present.
@@ -496,7 +624,10 @@ impl DiceEngine {
 }
 
 mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de::Error;
 
     pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
         let mut out = String::with_capacity(b.len() * 2);
@@ -564,8 +695,9 @@ impl DiceMeshReceipt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Duration;
+
+    use super::*;
 
     fn file(n: &str) -> DiceKey {
         DiceKey::FileContent(PathBuf::from(n))
@@ -775,5 +907,132 @@ mod tests {
         engine.eval(&k).await.unwrap();
         let r = engine.receipt(&k, &hash_bytes(b"sb")).unwrap();
         assert!(DiceMeshReceipt::verify_from_eval_cache_mesh(&r.encode_for_eval_cache_mesh()).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eval_batch_parallel_matches_sequential_and_shares_common_dep() {
+        let engine = DiceEngine::new();
+        let shared = DiceKey::EvalNode("shared-import".into());
+        let shared_runs = counter();
+        let sr = shared_runs.clone();
+        engine.register_compute(&shared, move |_| {
+            let sr = sr.clone();
+            async move {
+                sr.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(b"common-v1".to_vec())
+            }
+        });
+
+        let mut keys = Vec::new();
+        for idx in 0..12_usize {
+            let k = DiceKey::EvalNode(format!("target-{idx:02}"));
+            let s = shared.clone();
+            engine.register_compute(&k, move |ctx| {
+                let s = s.clone();
+                async move {
+                    let base = ctx.eval(&s).await?;
+                    Ok(format!("{}:{idx}", std::str::from_utf8(&base).unwrap()).into_bytes())
+                }
+            });
+            keys.push(k);
+        }
+
+        // Parallel batch in non-sorted order preserves exact caller order.
+        let reversed: Vec<DiceKey> = keys.iter().rev().cloned().collect();
+        let par_out = engine.eval_batch_parallel(&reversed, 4).await.unwrap();
+        assert_eq!(par_out.len(), reversed.len());
+        assert_eq!(shared_runs.load(Ordering::SeqCst), 1, "shared import must compute once");
+
+        // Compare byte-for-byte with fresh sequential evaluation.
+        let seq_engine = DiceEngine::new();
+        seq_engine.register_compute(&shared, |_| async { Ok(b"common-v1".to_vec()) });
+        for idx in 0..12_usize {
+            let k = DiceKey::EvalNode(format!("target-{idx:02}"));
+            let s = shared.clone();
+            seq_engine.register_compute(&k, move |ctx| {
+                let s = s.clone();
+                async move {
+                    let base = ctx.eval(&s).await?;
+                    Ok(format!("{}:{idx}", std::str::from_utf8(&base).unwrap()).into_bytes())
+                }
+            });
+        }
+        for (i, k) in reversed.iter().enumerate() {
+            let seq = seq_engine.eval(k).await.unwrap();
+            assert_eq!(par_out[i], seq, "mismatch at batch index {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eval_with_persistent_cache_hits_across_fresh_engines_and_invalidates_on_leaf_edit() {
+        use crate::file_tracker::FileTracker;
+        use crate::persistent_cache::DepGraphCacheConfig;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let leaf = src_dir.path().join("leaf.ncl");
+        let entry = src_dir.path().join("entry.ncl");
+        std::fs::write(&leaf, "v1").unwrap();
+        std::fs::write(&entry, "entry").unwrap();
+
+        let register_graph = |engine: &DiceEngine, runs: Arc<AtomicU64>| -> DiceKey {
+            let mut tracker = FileTracker::new(engine.clone());
+            let k_leaf = tracker.track(&leaf).unwrap();
+            let k_entry = tracker.track(&entry).unwrap();
+            let k_mid = DiceKey::EvalNode("mid".into());
+            let k_top = DiceKey::EvalNode("top".into());
+
+            let kl = k_leaf.clone();
+            engine.register_compute(&k_mid, move |ctx| {
+                let kl = kl.clone();
+                async move {
+                    let b = ctx.eval(&kl).await?;
+                    Ok(format!("mid:{}", std::str::from_utf8(&b).unwrap()).into_bytes())
+                }
+            });
+            let (km, ke, r) = (k_mid.clone(), k_entry.clone(), runs);
+            engine.register_compute(&k_top, move |ctx| {
+                let (km, ke, r) = (km.clone(), ke.clone(), r.clone());
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    let m = ctx.eval(&km).await?;
+                    let e = ctx.eval(&ke).await?;
+                    Ok(format!("{}|{}", std::str::from_utf8(&e).unwrap(), std::str::from_utf8(&m).unwrap())
+                        .into_bytes())
+                }
+            });
+            k_top
+        };
+
+        let cache = PersistentDepGraphCache::open(cache_dir.path(), DepGraphCacheConfig::default()).unwrap();
+
+        // 1. Cold engine runs compute once and persists dep graph.
+        let runs1 = counter();
+        let e1 = DiceEngine::new();
+        let top1 = register_graph(&e1, runs1.clone());
+        let (v1, hit1) = e1.eval_with_persistent_cache(&top1, &entry, None, "top:entry", &cache, None).await.unwrap();
+        assert!(!hit1);
+        assert_eq!(v1.as_slice(), b"entry|mid:v1");
+        assert_eq!(runs1.load(Ordering::SeqCst), 1);
+
+        // 2. Fresh engine instance hits L2 disk cache with 0 compute runs!
+        let runs2 = counter();
+        let e2 = DiceEngine::new();
+        let top2 = register_graph(&e2, runs2.clone());
+        let (v2, hit2) = e2.eval_with_persistent_cache(&top2, &entry, None, "top:entry", &cache, None).await.unwrap();
+        assert!(hit2, "fresh engine must hit persistent L2 cache");
+        assert_eq!(v2.as_slice(), b"entry|mid:v1");
+        assert_eq!(runs2.load(Ordering::SeqCst), 0);
+
+        // 3. Edit leaf file -> fresh engine immediately invalidates and recomputes!
+        std::fs::write(&leaf, "v2").unwrap();
+        let runs3 = counter();
+        let e3 = DiceEngine::new();
+        let top3 = register_graph(&e3, runs3.clone());
+        let (v3, hit3) = e3.eval_with_persistent_cache(&top3, &entry, None, "top:entry", &cache, None).await.unwrap();
+        assert!(!hit3, "leaf edit must invalidate persistent L2 cache");
+        assert_eq!(v3.as_slice(), b"entry|mid:v2");
+        assert_eq!(runs3.load(Ordering::SeqCst), 1);
     }
 }

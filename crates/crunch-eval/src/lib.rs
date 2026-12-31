@@ -15,6 +15,7 @@ use backend::EvalRequest;
 #[cfg(feature = "cranelift-proto")]
 use backend::cranelift_prototype_backend;
 use backend::default_backend;
+pub use eval_cache::BatchEvalTarget;
 pub use eval_cache::CachedEvalResult;
 pub use eval_cache::EvalCacheStats;
 pub use eval_cache::EvalCacheStatus;
@@ -32,6 +33,8 @@ pub use nickel_lang::Context;
 pub use nickel_lang::Error as NickelError;
 pub use nickel_lang::Expr;
 use serde::de::DeserializeOwned;
+pub use watch_imports::SharedImportCache;
+pub use watch_imports::SharedImportCacheStats;
 
 mod backend;
 #[cfg(feature = "cranelift-proto")]

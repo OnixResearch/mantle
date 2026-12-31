@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -31,6 +33,10 @@ use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
 use crunch_eval::session::incremental::PersistentRootCache;
+use mantle_dice::DepGraphCacheConfig;
+use mantle_dice::DepGraphLookup;
+use mantle_dice::PersistentDepGraphCache;
+use mantle_dice::SharedFileDigestCache;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::io::AsyncBufRead;
@@ -72,8 +78,9 @@ const BASIS_POINTS_MAX: u64 = 10_000;
 const MAX_ATTR_SEGMENTS: usize = 64;
 const MAX_ATTR_LEN_BYTES: usize = 1_024;
 const MAX_IMPORT_PATHS_PER_QUERY: usize = 64;
-const MAX_TRACKED_FILE_BYTES: u64 = 2_097_152;
-const MAX_TRACKED_TOTAL_BYTES: u64 = 16_777_216;
+const MAX_TRACKED_FILE_BYTES: u64 = 16_777_216;
+const MAX_TRACKED_TOTAL_BYTES: u64 = 134_217_728;
+const MAX_PARALLEL_BATCH_WORKERS: usize = 16;
 const DAEMON_IO_TIMEOUT_SECS: u64 = 60;
 const MAX_RECORDED_WARM_LATENCIES: usize = 4_096;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -131,6 +138,11 @@ pub struct EvalDaemonServeArgs {
     /// Optional dotted attribute path applied to `--prewarm` entries (e.g. `foo` or `foo.bar`).
     #[arg(long = "prewarm-attr")]
     pub prewarm_attr: Option<String>,
+
+    /// Optional persistent L2 disk-backed BLAKE3 dependency-graph cache directory.
+    /// When set, restarted daemons hit verified cached evaluations in milliseconds.
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// Output format for `mantle eval-daemon query`.
@@ -204,6 +216,10 @@ pub struct EvalDaemonSummary {
     pub prewarm_duration_us: u64,
     #[serde(default)]
     pub warm_hit_rate_bps: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub corrupt_disk_entries: u64,
 }
 
 /// Operation selector carried on newline-delimited wire requests.
@@ -254,6 +270,10 @@ pub struct EvalDaemonPingResponse {
     pub prewarm_duration_us: u64,
     #[serde(default)]
     pub warm_hit_rate_bps: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub corrupt_disk_entries: u64,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +377,8 @@ impl SessionTable {
 struct DaemonMetrics {
     total_queries: AtomicU64,
     warm_hits: AtomicU64,
+    disk_cache_hits: AtomicU64,
+    corrupt_disk_entries: AtomicU64,
     cold_evals: AtomicU64,
     incremental_re_evals: AtomicU64,
     failed_queries: AtomicU64,
@@ -443,6 +465,19 @@ pub fn validate_serve_args(args: &EvalDaemonServeArgs) -> Result<(), RunError> {
         parse_attr_segments(attr)
             .map_err(|message| RunError::Internal(format!("invalid --prewarm-attr '{attr}': {message}")))?;
     }
+    if let Some(cache_dir) = &args.cache_dir {
+        if cache_dir.as_os_str().is_empty() {
+            return Err(RunError::Internal("--cache-dir must not be empty".to_string()));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(cache_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(RunError::Internal(format!("--cache-dir '{}' must not be a symlink", cache_dir.display())));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(RunError::Internal(format!("--cache-dir '{}' is not a directory", cache_dir.display())));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -461,8 +496,9 @@ pub async fn prepare_eval_daemon_engine(args: &EvalDaemonServeArgs) -> Result<Ev
     let import_paths = args.import_paths.clone();
     let prewarm = args.prewarm.clone();
     let prewarm_attr = args.prewarm_attr.clone();
+    let cache_dir = args.cache_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let mut engine = EvalDaemonEngine::new(max_sessions, import_paths)?;
+        let mut engine = EvalDaemonEngine::new_with_cache_dir(max_sessions, import_paths, cache_dir)?;
         engine.prewarm_entries(&prewarm, prewarm_attr.as_deref())?;
         Ok(engine)
     })
@@ -990,6 +1026,7 @@ pub struct EvalDaemonEngine {
     max_sessions: usize,
     default_import_paths: Vec<PathBuf>,
     table: Mutex<SessionTable>,
+    disk_cache: Option<PersistentDepGraphCache>,
     started_at: Instant,
     metrics: DaemonMetrics,
 }
@@ -1002,23 +1039,51 @@ struct ColdEvalContext<'a> {
     invalidated_files: Vec<String>,
     was_previously_cached: bool,
     started: Instant,
+    shared_digests: Option<&'a SharedFileDigestCache>,
 }
 
 impl EvalDaemonEngine {
-    /// Create a new bounded incremental evaluation engine.
+    /// Create a new bounded incremental evaluation engine (in-memory L1 only).
     pub fn new(max_sessions: usize, default_import_paths: Vec<PathBuf>) -> Result<Self, RunError> {
+        Self::new_with_cache_dir(max_sessions, default_import_paths, None)
+    }
+
+    /// Create a new bounded incremental evaluation engine optionally backed by a
+    /// persistent L2 disk-backed [`PersistentDepGraphCache`].
+    pub fn new_with_cache_dir(
+        max_sessions: usize,
+        default_import_paths: Vec<PathBuf>,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self, RunError> {
         if !(MIN_MAX_SESSIONS..=MAX_MAX_SESSIONS).contains(&max_sessions) {
             return Err(RunError::Internal(format!(
                 "max_sessions must be within {MIN_MAX_SESSIONS}..={MAX_MAX_SESSIONS}, got {max_sessions}"
             )));
         }
+        let disk_cache = match cache_dir {
+            Some(dir) => {
+                let mut cfg = DepGraphCacheConfig::default();
+                cfg.max_dep_file_bytes = MAX_TRACKED_FILE_BYTES;
+                cfg.max_dep_total_bytes = MAX_TRACKED_TOTAL_BYTES;
+                let opened = PersistentDepGraphCache::open(dir, cfg)
+                    .map_err(|err| RunError::Internal(format!("opening eval-daemon L2 disk cache: {err}")))?;
+                Some(opened)
+            }
+            None => None,
+        };
         Ok(Self {
             max_sessions,
             default_import_paths,
             table: Mutex::new(SessionTable::default()),
+            disk_cache,
             started_at: Instant::now(),
             metrics: DaemonMetrics::default(),
         })
+    }
+
+    /// Return the persistent L2 dependency-graph cache if configured.
+    pub fn disk_cache(&self) -> Option<&PersistentDepGraphCache> {
+        self.disk_cache.as_ref()
     }
 
     fn record_failed_frame(&self) {
@@ -1117,30 +1182,71 @@ impl EvalDaemonEngine {
         let combined_imports = merge_import_paths(&self.default_import_paths, &[]);
         let search_dirs = crate::build_cmd::build_import_paths(&combined_imports)?;
         let current_stdlib_fp = stdlib_fingerprint();
-        let mut warmed_count = 0_u64;
 
-        for entry in entries {
-            let canonical_entry = std::fs::canonicalize(entry)
-                .map_err(|error| RunError::Eval(format!("prewarm '{}' failed: {error}", entry.display())))?;
-            let key = SessionKey {
-                canonical_entry,
-                canonical_import_paths: combined_imports.clone(),
-                attr: prewarm_attr.map(ToString::to_string),
-            };
-            {
-                let table = self
-                    .table
-                    .lock()
-                    .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
-                if table.slots.contains_key(&key) {
+        // Deduplicate & canonicalize prewarm entries in deterministic input order first.
+        let mut unique_jobs: Vec<(PathBuf, SessionKey)> = Vec::new();
+        {
+            let table = self
+                .table
+                .lock()
+                .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
+            for entry in entries {
+                let canonical_entry = std::fs::canonicalize(entry)
+                    .map_err(|error| RunError::Eval(format!("prewarm '{}' failed: {error}", entry.display())))?;
+                let key = SessionKey {
+                    canonical_entry,
+                    canonical_import_paths: combined_imports.clone(),
+                    attr: prewarm_attr.map(ToString::to_string),
+                };
+                if table.slots.contains_key(&key) || unique_jobs.iter().any(|(_, existing)| existing == &key) {
                     continue;
+                }
+                unique_jobs.push((entry.clone(), key));
+            }
+        }
+
+        if unique_jobs.is_empty() {
+            return Ok(());
+        }
+
+        struct PrewarmOutcome {
+            key: SessionKey,
+            root_cache: PersistentRootCache<serde_json::Value>,
+            snapshot: CachedEvalSnapshot,
+        }
+
+        let shared_digests = SharedFileDigestCache::new();
+        let disk_cache_ref = self.disk_cache.as_ref();
+        let eval_prewarm_job = |(entry, key): &(PathBuf, SessionKey)| -> Result<PrewarmOutcome, RunError> {
+            // Fast L2 persistent dep-graph hydration on daemon restart!
+            if let Some(disk_cache) = disk_cache_ref {
+                let target_key = build_disk_target_key(key, &current_stdlib_fp);
+                if let DepGraphLookup::Hit(hit) = disk_cache.lookup_verified(&target_key, Some(&shared_digests))
+                    && let Ok(output_json) = String::from_utf8(hit.payload)
+                    && crate::evaluation_cmd::verify_json(&output_json).is_ok()
+                    && let Ok(fingerprints) = fingerprints_from_disk_deps(&hit.deps)
+                    && !has_shadowed_import(&key.canonical_entry, &fingerprints)
+                {
+                    let output_blake3 = blake3::hash(output_json.as_bytes()).to_hex().to_string();
+                    return Ok(PrewarmOutcome {
+                        key: key.clone(),
+                        root_cache: PersistentRootCache::default(),
+                        snapshot: CachedEvalSnapshot {
+                            output_json,
+                            output_blake3,
+                            stdlib_fingerprint: current_stdlib_fp.clone(),
+                            fingerprints,
+                            last_roots: Vec::new(),
+                        },
+                    });
                 }
             }
 
             let pre_fingerprints =
-                capture_transitive_fingerprints(&key.canonical_entry, &search_dirs).map_err(|error| {
-                    RunError::Eval(format!("prewarm '{}' dependency scan failed: {error}", entry.display()))
-                })?;
+                capture_transitive_fingerprints_with_shared(&key.canonical_entry, &search_dirs, Some(&shared_digests))
+                    .map_err(|error| {
+                        RunError::Eval(format!("prewarm '{}' dependency scan failed: {error}", entry.display()))
+                    })?;
 
             let (eval_result, updated_root_cache) = run_nickel_evaluation(
                 &key.canonical_entry,
@@ -1172,34 +1278,126 @@ impl EvalDaemonEngine {
             all_roots.sort();
             all_roots.dedup();
 
-            let cached_snapshot = CachedEvalSnapshot {
-                output_json: fresh.output_json,
-                output_blake3,
-                stdlib_fingerprint: current_stdlib_fp.clone(),
-                fingerprints: post_fingerprints,
-                last_roots: all_roots,
-            };
+            if let Some(disk_cache) = disk_cache_ref {
+                let target_key = build_disk_target_key(key, &current_stdlib_fp);
+                let deps = disk_deps_from_fingerprints(&post_fingerprints);
+                let _ = disk_cache.store(
+                    &key.canonical_entry,
+                    key.attr.as_deref(),
+                    &target_key,
+                    deps,
+                    fresh.output_json.as_bytes().to_vec(),
+                );
+            }
 
-            let mut table = self
-                .table
-                .lock()
-                .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
+            Ok(PrewarmOutcome {
+                key: key.clone(),
+                root_cache: updated_root_cache,
+                snapshot: CachedEvalSnapshot {
+                    output_json: fresh.output_json,
+                    output_blake3,
+                    stdlib_fingerprint: current_stdlib_fp.clone(),
+                    fingerprints: post_fingerprints,
+                    last_roots: all_roots,
+                },
+            })
+        };
+
+        let worker_count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, MAX_PARALLEL_BATCH_WORKERS)
+            .min(unique_jobs.len());
+
+        let outcomes: Vec<PrewarmOutcome> = if worker_count <= 1 {
+            let mut seq = Vec::with_capacity(unique_jobs.len());
+            for job in &unique_jobs {
+                seq.push(eval_prewarm_job(job)?);
+            }
+            seq
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let per_worker: Vec<Vec<(usize, Result<PrewarmOutcome, RunError>)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let next_ref = &next_idx;
+                    let failed_ref = &failed;
+                    let jobs_ref = &unique_jobs;
+                    let eval_ref = &eval_prewarm_job;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            if failed_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs_ref.len() {
+                                break;
+                            }
+                            let res = eval_ref(&jobs_ref[idx]);
+                            if res.is_err() {
+                                failed_ref.store(true, Ordering::Release);
+                            }
+                            local.push((idx, res));
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| vec![(0, Err(RunError::Internal("prewarm worker panicked".into())))])
+                    })
+                    .collect()
+            });
+
+            let mut slots: Vec<Option<Result<PrewarmOutcome, RunError>>> =
+                (0..unique_jobs.len()).map(|_| None).collect();
+            for chunk in per_worker {
+                for (idx, res) in chunk {
+                    if let Some(slot) = slots.get_mut(idx)
+                        && (slot.is_none() || res.is_err())
+                    {
+                        *slot = Some(res);
+                    }
+                }
+            }
+            let mut ordered = Vec::with_capacity(unique_jobs.len());
+            for slot in slots {
+                match slot {
+                    Some(Ok(outcome)) => ordered.push(outcome),
+                    Some(Err(err)) => return Err(err),
+                    None => return Err(RunError::Internal("prewarm worker dropped a job".into())),
+                }
+            }
+            ordered
+        };
+
+        let mut warmed_count = 0_u64;
+        let mut table = self
+            .table
+            .lock()
+            .map_err(|_| RunError::Internal("eval-daemon session table lock poisoned".to_string()))?;
+        for outcome in outcomes {
             let evicted = evict_lru_if_full(&mut table, self.max_sessions);
             if evicted > 0 {
                 self.metrics.sessions_evicted.fetch_add(evicted, Ordering::AcqRel);
             }
             let next_seq = table.next_seq();
-            table.slots.insert(key, SessionTableEntry {
+            table.slots.insert(outcome.key, SessionTableEntry {
                 last_used_seq: next_seq,
                 slot: Arc::new(Mutex::new(SessionSlot {
                     has_completed_eval: true,
-                    root_cache: updated_root_cache,
-                    cached: Some(cached_snapshot),
+                    root_cache: outcome.root_cache,
+                    cached: Some(outcome.snapshot),
                 })),
             });
             debug_assert!(table.slots.len() <= self.max_sessions);
             warmed_count = warmed_count.saturating_add(1);
         }
+        drop(table);
 
         self.metrics.prewarmed_sessions.fetch_add(warmed_count, Ordering::AcqRel);
         self.metrics.prewarm_duration_us.fetch_add(elapsed_us(started), Ordering::AcqRel);
@@ -1242,6 +1440,8 @@ impl EvalDaemonEngine {
             prewarmed_sessions: self.metrics.prewarmed_sessions.load(Ordering::Acquire),
             prewarm_duration_us: self.metrics.prewarm_duration_us.load(Ordering::Acquire),
             warm_hit_rate_bps,
+            disk_cache_hits: self.metrics.disk_cache_hits.load(Ordering::Acquire),
+            corrupt_disk_entries: self.metrics.corrupt_disk_entries.load(Ordering::Acquire),
         }
     }
 
@@ -1267,7 +1467,85 @@ impl EvalDaemonEngine {
             prewarmed_sessions: self.metrics.prewarmed_sessions.load(Ordering::Acquire),
             prewarm_duration_us: self.metrics.prewarm_duration_us.load(Ordering::Acquire),
             warm_hit_rate_bps,
+            disk_cache_hits: self.metrics.disk_cache_hits.load(Ordering::Acquire),
+            corrupt_disk_entries: self.metrics.corrupt_disk_entries.load(Ordering::Acquire),
         }
+    }
+
+    /// Evaluate a batch of independent requests concurrently across a bounded worker pool
+    /// sharing one [`SharedFileDigestCache`], preserving exact caller order.
+    pub fn evaluate_batch_parallel(
+        &self,
+        requests: &[EvalDaemonRequest],
+        max_workers: Option<usize>,
+    ) -> Vec<EvalDaemonResponse> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let shared_digests = SharedFileDigestCache::new();
+        let default_workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, MAX_PARALLEL_BATCH_WORKERS);
+        let worker_count =
+            max_workers.unwrap_or(default_workers).clamp(1, MAX_PARALLEL_BATCH_WORKERS).min(requests.len());
+
+        if worker_count <= 1 {
+            return requests.iter().map(|req| self.evaluate_request_internal(req, Some(&shared_digests))).collect();
+        }
+
+        let next_idx = AtomicUsize::new(0);
+        let per_worker: Vec<Vec<(usize, EvalDaemonResponse)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let next_ref = &next_idx;
+                let shared_ref = &shared_digests;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= requests.len() {
+                            break;
+                        }
+                        let resp = self.evaluate_request_internal(&requests[idx], Some(shared_ref));
+                        local.push((idx, resp));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        vec![(
+                            0,
+                            EvalDaemonResponse::error_response(
+                                "parallel eval batch worker panicked".into(),
+                                0,
+                                Vec::new(),
+                            ),
+                        )]
+                    })
+                })
+                .collect()
+        });
+
+        let mut slots: Vec<Option<EvalDaemonResponse>> = (0..requests.len()).map(|_| None).collect();
+        for chunk in per_worker {
+            for (idx, resp) in chunk {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(resp);
+                }
+            }
+        }
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    EvalDaemonResponse::error_response("missing parallel eval batch response".into(), 0, Vec::new())
+                })
+            })
+            .collect()
     }
 
     /// Evaluate a single request against warm sessions, invalidating only affected state.
@@ -1276,6 +1554,14 @@ impl EvalDaemonEngine {
     /// concurrent requests for the same key serialize on that key's slot and
     /// coalesce onto the cached warm result.
     pub fn evaluate_request(&self, request: &EvalDaemonRequest) -> EvalDaemonResponse {
+        self.evaluate_request_internal(request, None)
+    }
+
+    fn evaluate_request_internal(
+        &self,
+        request: &EvalDaemonRequest,
+        shared_digests: Option<&SharedFileDigestCache>,
+    ) -> EvalDaemonResponse {
         let started = Instant::now();
         self.metrics.total_queries.fetch_add(1, Ordering::AcqRel);
 
@@ -1350,7 +1636,7 @@ impl EvalDaemonEngine {
             }
         };
 
-        let (invalidated_files, was_previously_cached) =
+        let (mut invalidated_files, was_previously_cached) =
             match try_warm_hit_in_slot(&slot_guard, &key, &current_stdlib_fp, started) {
                 WarmCheckOutcome::Hit(response) => {
                     drop(slot_guard);
@@ -1362,6 +1648,61 @@ impl EvalDaemonEngine {
                     had_previous_eval,
                 } => (invalidated_files, had_previous_eval),
             };
+
+        // L2 persistent disk-backed BLAKE3 dependency-graph lookup (hits across daemon
+        // restarts and after LRU eviction in milliseconds without invoking Nickel!).
+        if let Some(disk_cache) = &self.disk_cache {
+            let target_key = build_disk_target_key(&key, &current_stdlib_fp);
+            match disk_cache.lookup_verified(&target_key, shared_digests) {
+                DepGraphLookup::Hit(hit) => {
+                    if let Ok(output_json) = String::from_utf8(hit.payload)
+                        && crate::evaluation_cmd::verify_json(&output_json).is_ok()
+                        && let Ok(fingerprints) = fingerprints_from_disk_deps(&hit.deps)
+                        && !has_shadowed_import(&key.canonical_entry, &fingerprints)
+                    {
+                        let output_blake3 = blake3::hash(output_json.as_bytes()).to_hex().to_string();
+                        let tracked_files = fingerprints.len();
+                        slot_guard.has_completed_eval = true;
+                        slot_guard.cached = Some(CachedEvalSnapshot {
+                            output_json: output_json.clone(),
+                            output_blake3: output_blake3.clone(),
+                            stdlib_fingerprint: current_stdlib_fp,
+                            fingerprints,
+                            last_roots: Vec::new(),
+                        });
+                        drop(slot_guard);
+                        let eval_us = elapsed_us(started);
+                        self.record_warm_hit(eval_us);
+                        self.metrics.disk_cache_hits.fetch_add(1, Ordering::AcqRel);
+                        return EvalDaemonResponse {
+                            schema: EVAL_DAEMON_RESPONSE_SCHEMA.to_string(),
+                            ok: true,
+                            cache_hit: true,
+                            re_evaluated: false,
+                            output_json: Some(output_json),
+                            output_blake3: Some(output_blake3),
+                            eval_us,
+                            eval_ms: eval_us / 1_000,
+                            tracked_files,
+                            invalidated_files: Vec::new(),
+                            reused_roots: Vec::new(),
+                            executed_roots: Vec::new(),
+                            error: None,
+                        };
+                    }
+                    self.metrics.corrupt_disk_entries.fetch_add(1, Ordering::AcqRel);
+                }
+                DepGraphLookup::Invalidated { changed_files } => {
+                    if invalidated_files.is_empty() {
+                        invalidated_files = changed_files.into_iter().map(|p| p.display().to_string()).collect();
+                    }
+                }
+                DepGraphLookup::Corrupt { .. } => {
+                    self.metrics.corrupt_disk_entries.fetch_add(1, Ordering::AcqRel);
+                }
+                DepGraphLookup::Miss => {}
+            }
+        }
 
         let search_dirs = match crate::build_cmd::build_import_paths(&key.canonical_import_paths) {
             Ok(dirs) => dirs,
@@ -1383,6 +1724,7 @@ impl EvalDaemonEngine {
             invalidated_files,
             was_previously_cached,
             started,
+            shared_digests,
         };
         self.evaluate_slot_cold_or_incremental(&slot, &mut slot_guard, ctx)
     }
@@ -1393,7 +1735,9 @@ impl EvalDaemonEngine {
         slot_guard: &mut SessionSlot,
         ctx: ColdEvalContext<'_>,
     ) -> EvalDaemonResponse {
-        let pre_fingerprints = capture_transitive_fingerprints(&ctx.key.canonical_entry, ctx.search_dirs).ok();
+        let pre_fingerprints =
+            capture_transitive_fingerprints_with_shared(&ctx.key.canonical_entry, ctx.search_dirs, ctx.shared_digests)
+                .ok();
         let existing_root_cache = std::mem::take(&mut slot_guard.root_cache);
 
         let (eval_result, updated_root_cache) = run_nickel_evaluation(
@@ -1440,12 +1784,25 @@ impl EvalDaemonEngine {
 
         let output_blake3 = blake3::hash(fresh.output_json.as_bytes()).to_hex().to_string();
 
-        // Admit into warm session cache only if post-eval fingerprints still match pre-eval.
+        // Admit into warm session cache and persistent L2 disk cache only if post-eval
+        // fingerprints still match pre-eval (guards against mid-eval edits).
         let stable_fingerprints = pre_fingerprints.and_then(|pre| {
             let post = capture_transitive_fingerprints(&ctx.key.canonical_entry, ctx.search_dirs).ok()?;
             (post == pre).then_some(post)
         });
         let tracked_files = stable_fingerprints.as_ref().map_or(0, BTreeMap::len);
+
+        if let (Some(disk_cache), Some(fingerprints)) = (&self.disk_cache, &stable_fingerprints) {
+            let target_key = build_disk_target_key(ctx.key, &ctx.current_stdlib_fp);
+            let deps = disk_deps_from_fingerprints(fingerprints);
+            let _ = disk_cache.store(
+                &ctx.key.canonical_entry,
+                ctx.key.attr.as_deref(),
+                &target_key,
+                deps,
+                fresh.output_json.as_bytes().to_vec(),
+            );
+        }
 
         let mut all_roots = fresh.reused_roots.clone();
         all_roots.extend(fresh.executed_roots.iter().cloned());
@@ -1673,9 +2030,69 @@ fn stdlib_fingerprint() -> String {
     format!("{mode}:{source_dir}:{embedded_digest}")
 }
 
+fn build_disk_target_key(key: &SessionKey, stdlib_fp: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle.eval-daemon.l2-target.v1\0");
+    hasher.update(crunch_eval::EVALUATOR_ID.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crunch_eval::EVALUATOR_VERSION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(stdlib_fp.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key.canonical_entry.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    if let Some(attr) = &key.attr {
+        hasher.update(b"attr:");
+        hasher.update(attr.as_bytes());
+    } else {
+        hasher.update(b"full");
+    }
+    hasher.update(b"\0");
+    for imp in &key.canonical_import_paths {
+        hasher.update(imp.as_os_str().as_encoded_bytes());
+        hasher.update(b"\0");
+    }
+    format!("evald:{}", hasher.finalize().to_hex())
+}
+
+fn disk_deps_from_fingerprints(fingerprints: &BTreeMap<PathBuf, FileFingerprint>) -> BTreeMap<PathBuf, String> {
+    fingerprints
+        .iter()
+        .map(|(path, fp)| (path.clone(), format!("blake3:{}", blake3::Hash::from_bytes(fp.blake3).to_hex())))
+        .collect()
+}
+
+fn fingerprints_from_disk_deps(deps: &BTreeMap<PathBuf, String>) -> Result<BTreeMap<PathBuf, FileFingerprint>, String> {
+    let mut fingerprints = BTreeMap::new();
+    for (path, tagged_hash) in deps {
+        let hex = tagged_hash.strip_prefix("blake3:").ok_or_else(|| "missing blake3 prefix".to_string())?;
+        let parsed = blake3::Hash::from_hex(hex.as_bytes()).map_err(|_| "invalid blake3 hex".to_string())?;
+        let metadata = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let mtime_unix_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        fingerprints.insert(path.clone(), FileFingerprint {
+            len_bytes: metadata.len(),
+            mtime_unix_nanos,
+            blake3: *parsed.as_bytes(),
+        });
+    }
+    Ok(fingerprints)
+}
+
 fn capture_transitive_fingerprints(
     canonical_entry: &Path,
     search_dirs: &[OsString],
+) -> Result<BTreeMap<PathBuf, FileFingerprint>, String> {
+    capture_transitive_fingerprints_with_shared(canonical_entry, search_dirs, None)
+}
+
+fn capture_transitive_fingerprints_with_shared(
+    canonical_entry: &Path,
+    search_dirs: &[OsString],
+    shared_digests: Option<&SharedFileDigestCache>,
 ) -> Result<BTreeMap<PathBuf, FileFingerprint>, String> {
     let discovered = crunch_eval::watch_imports::source_dependencies(canonical_entry, search_dirs)
         .map_err(|error| error.to_string())?;
@@ -1683,10 +2100,25 @@ fn capture_transitive_fingerprints(
     let mut fingerprints = BTreeMap::new();
 
     for path in discovered {
-        let canonical = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
-        let fp = fingerprint_file(&canonical, remaining_bytes)?;
-        remaining_bytes = remaining_bytes.saturating_sub(fp.len_bytes);
-        fingerprints.insert(canonical, fp);
+        if let Some(shared) = shared_digests {
+            let rec = shared.digest_file(&path).map_err(|err| err.to_string())?;
+            if rec.len_bytes > remaining_bytes {
+                return Err(format!("tracked file {} exceeds incremental byte limit", rec.canonical_path.display()));
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(rec.len_bytes);
+            let hex = rec.blake3.strip_prefix("blake3:").ok_or_else(|| "invalid shared digest format".to_string())?;
+            let parsed = blake3::Hash::from_hex(hex.as_bytes()).map_err(|_| "invalid shared digest hex".to_string())?;
+            fingerprints.insert(rec.canonical_path, FileFingerprint {
+                len_bytes: rec.len_bytes,
+                mtime_unix_nanos: Some(u128::from(rec.mtime_ns)),
+                blake3: *parsed.as_bytes(),
+            });
+        } else {
+            let canonical = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
+            let fp = fingerprint_file(&canonical, remaining_bytes)?;
+            remaining_bytes = remaining_bytes.saturating_sub(fp.len_bytes);
+            fingerprints.insert(canonical, fp);
+        }
     }
     Ok(fingerprints)
 }
@@ -1794,6 +2226,7 @@ mod tests {
             import_paths: Vec::new(),
             prewarm: Vec::new(),
             prewarm_attr: None,
+            cache_dir: None,
         }
     }
 
@@ -1816,6 +2249,7 @@ mod tests {
             import_paths: Vec::new(),
             prewarm: Vec::new(),
             prewarm_attr: None,
+            cache_dir: None,
         };
         let err = validate_serve_args(&public_v4).expect_err("non-loopback listen must be rejected by default");
         assert!(err.to_string().contains("non-loopback"));
@@ -1832,6 +2266,7 @@ mod tests {
             import_paths: Vec::new(),
             prewarm: Vec::new(),
             prewarm_attr: None,
+            cache_dir: None,
         };
         assert!(validate_serve_args(&loopback_v6).is_ok());
 
@@ -2636,5 +3071,155 @@ mod tests {
         assert_eq!(summary.failed_queries, 0);
         assert_eq!(summary.sessions_evicted, 0);
         assert!(summary.median_warm_hit_us.is_some());
+    }
+
+    #[tokio::test]
+    async fn e2e_persistent_l2_disk_cache_survives_daemon_restart_invalidates_leaf_and_heals_corruption() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let cache_dir = dir.path().join("l2-cache");
+        let leaf = dir.path().join("leaf.ncl");
+        let mid = dir.path().join("mid.ncl");
+        let entry = dir.path().join("entry.ncl");
+
+        std::fs::write(&leaf, "{ base = 20, items = std.array.generate (fun i => i * 2) 32 }\n").expect("write leaf");
+        std::fs::write(
+            &mid,
+            "let l = import \"leaf.ncl\" in { sum = std.array.fold_left (+) 0 l.items, b = l.base }\n",
+        )
+        .expect("write mid");
+        std::fs::write(&entry, "let m = import \"mid.ncl\" in { total = m.sum + m.b }\n").expect("write entry");
+
+        // Daemon 1: cold eval populates L2 persistent disk cache.
+        let mut args1 = serve_args_loopback(8, Some(1));
+        args1.cache_dir = Some(cache_dir.clone());
+        let listener1 = bind_eval_daemon_listener(&args1).await.expect("bind d1");
+        let addr1 = listener1.local_addr().expect("addr1");
+        let task1 = tokio::spawn(serve_on_listener(listener1, args1, None));
+
+        let cold = send_query_request(addr1, &make_query(&entry, None)).await.expect("cold query");
+        assert!(cold.ok, "cold error: {:?}", cold.error);
+        assert!(!cold.cache_hit);
+        assert!(cold.re_evaluated);
+        let summary1 = task1.await.expect("join d1").expect("summary1");
+        assert_eq!(summary1.cold_evals, 1);
+        assert_eq!(summary1.disk_cache_hits, 0);
+
+        // Daemon 2 (brand new instance after restart!): hits persistent L2 disk cache immediately!
+        let mut args2 = serve_args_loopback(8, Some(2));
+        args2.cache_dir = Some(cache_dir.clone());
+        let listener2 = bind_eval_daemon_listener(&args2).await.expect("bind d2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let task2 = tokio::spawn(serve_on_listener(listener2, args2, None));
+
+        let warm_after_restart = send_query_request(addr2, &make_query(&entry, None)).await.expect("warm restart");
+        assert!(warm_after_restart.ok);
+        assert!(warm_after_restart.cache_hit, "restarted daemon must hit persistent L2 disk cache");
+        assert!(!warm_after_restart.re_evaluated);
+        assert_eq!(warm_after_restart.output_json, cold.output_json);
+        assert_eq!(warm_after_restart.output_blake3, cold.output_blake3);
+
+        // Mutate leaf.ncl -> immediate invalidation and fresh output!
+        std::fs::write(&leaf, "{ base = 99, items = std.array.generate (fun i => i * 2) 32 }\n").expect("mutate leaf");
+        let after_leaf_edit = send_query_request(addr2, &make_query(&entry, None)).await.expect("after leaf edit");
+        assert!(after_leaf_edit.ok);
+        assert!(!after_leaf_edit.cache_hit);
+        assert!(after_leaf_edit.re_evaluated);
+        assert_ne!(after_leaf_edit.output_json, cold.output_json);
+        assert!(
+            after_leaf_edit.invalidated_files.iter().any(|p| p.ends_with("leaf.ncl")),
+            "expected leaf.ncl in invalidated_files, got {:?}",
+            after_leaf_edit.invalidated_files
+        );
+
+        let summary2 = task2.await.expect("join d2").expect("summary2");
+        assert_eq!(summary2.warm_hits, 1);
+        assert_eq!(summary2.disk_cache_hits, 1);
+        assert_eq!(summary2.cold_evals, 0);
+        assert_eq!(summary2.incremental_re_evals, 1);
+
+        // Corrupt every .depgraph.json file in cache_dir -> Daemon 3 fails closed, recomputes, and
+        // self-heals!
+        for entry_res in std::fs::read_dir(&cache_dir).expect("read cache_dir") {
+            let p = entry_res.expect("dir entry").path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                std::fs::write(&p, b"{corrupt-snapshot").expect("corrupt snapshot");
+            }
+        }
+        let mut args3 = serve_args_loopback(8, Some(1));
+        args3.cache_dir = Some(cache_dir.clone());
+        let listener3 = bind_eval_daemon_listener(&args3).await.expect("bind d3");
+        let addr3 = listener3.local_addr().expect("addr3");
+        let task3 = tokio::spawn(serve_on_listener(listener3, args3, None));
+
+        let healed = send_query_request(addr3, &make_query(&entry, None)).await.expect("healed query");
+        assert!(healed.ok);
+        assert!(!healed.cache_hit, "corrupt disk snapshot must fail closed into fresh eval");
+        assert_eq!(healed.output_json, after_leaf_edit.output_json);
+        let summary3 = task3.await.expect("join d3").expect("summary3");
+        assert_eq!(summary3.corrupt_disk_entries, 1);
+        assert_eq!(summary3.cold_evals, 1);
+    }
+
+    #[test]
+    fn parallel_batch_and_parallel_prewarm_match_sequential_identically() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let cache_dir = dir.path().join("batch-cache");
+        let shared = dir.path().join("shared.ncl");
+        std::fs::write(&shared, "{ multiplier = 5 }\n").expect("write shared");
+
+        let mut requests = Vec::new();
+        let mut entries = Vec::new();
+        for idx in 0..6_usize {
+            let p = dir.path().join(format!("host_{idx}.ncl"));
+            std::fs::write(
+                &p,
+                format!("let s = import \"shared.ncl\" in {{ host = {idx}, val = {idx} * s.multiplier }}\n"),
+            )
+            .expect("write host");
+            entries.push(p.clone());
+            requests.push(make_query(&p, None));
+        }
+
+        let seq_engine = EvalDaemonEngine::new(16, Vec::new()).expect("seq engine");
+        let seq_results: Vec<EvalDaemonResponse> =
+            requests.iter().map(|req| seq_engine.evaluate_request(req)).collect();
+
+        let par_engine =
+            EvalDaemonEngine::new_with_cache_dir(16, Vec::new(), Some(cache_dir.clone())).expect("par engine");
+        let par_results = par_engine.evaluate_batch_parallel(&requests, Some(4));
+        assert_eq!(par_results.len(), seq_results.len());
+        for (idx, (par, seq)) in par_results.iter().zip(&seq_results).enumerate() {
+            assert!(par.ok, "parallel error at {idx}: {:?}", par.error);
+            assert_eq!(par.output_json, seq.output_json, "mismatch at {idx}");
+            assert_eq!(par.output_blake3, seq.output_blake3, "digest mismatch at {idx}");
+        }
+
+        // Parallel prewarm on a brand-new engine backed by the same L2 cache_dir hydrates all 6 entries
+        // cleanly.
+        let mut prewarm_engine =
+            EvalDaemonEngine::new_with_cache_dir(16, Vec::new(), Some(cache_dir)).expect("prewarm engine");
+        prewarm_engine.prewarm_entries(&entries, None).expect("parallel prewarm");
+        for (idx, req) in requests.iter().enumerate() {
+            let hit = prewarm_engine.evaluate_request(req);
+            assert!(hit.ok && hit.cache_hit, "prewarmed entry {idx} must hit warm");
+            assert_eq!(hit.output_json, seq_results[idx].output_json);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_serve_args_rejects_symlink_cache_dir_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&real_dir).expect("create real dir");
+        symlink(&real_dir, &link_dir).expect("create symlink");
+
+        let mut args = serve_args_loopback(8, None);
+        args.cache_dir = Some(link_dir);
+        let err = validate_serve_args(&args).expect_err("symlink --cache-dir must fail closed");
+        assert!(err.to_string().contains("symlink"), "unexpected error: {err}");
     }
 }

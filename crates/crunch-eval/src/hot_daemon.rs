@@ -52,11 +52,14 @@ use thiserror::Error;
 
 use crate::EVALUATOR_ID;
 use crate::EVALUATOR_VERSION;
+use crate::EvalTarget;
+use crate::IncrementalEvalCache;
 use crate::eval_cache::EMBEDDED_NICKEL_VERSION;
 use crate::evaluate_attr_to_canonical_json;
 use crate::evaluate_to_canonical_json;
 use crate::stdlib;
 use crate::watch_imports;
+use crate::watch_imports::SharedImportCache;
 
 /// Canonical schema version stamped into every [`VerifiedHotEvalReceipt`].
 pub const HOT_EVAL_SCHEMA_V1: &str = "mantle.hot-eval-receipt.v1";
@@ -79,11 +82,11 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Default per-connection socket read/write timeout in milliseconds.
 pub const DEFAULT_IO_TIMEOUT_MS: u64 = 5_000;
 
-/// Maximum bytes read from a single tracked source file while fingerprinting (2 MiB).
-pub const MAX_TRACKED_FILE_BYTES: u64 = 2_097_152;
+/// Maximum bytes read from a single tracked source file while fingerprinting (16 MiB).
+pub const MAX_TRACKED_FILE_BYTES: u64 = 16_777_216;
 
-/// Maximum cumulative bytes read across all tracked source files in one closure (16 MiB).
-pub const MAX_TRACKED_TOTAL_BYTES: u64 = 16_777_216;
+/// Maximum cumulative bytes read across all tracked source files in one closure (128 MiB).
+pub const MAX_TRACKED_TOTAL_BYTES: u64 = 134_217_728;
 
 /// Maximum simultaneous client worker connections accepted by a daemon.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -488,6 +491,7 @@ pub struct IncrementalEvalGraph {
     cached_bytes: usize,
     access_clock: u64,
     stats: EvalGraphStats,
+    disk_cache: Option<IncrementalEvalCache>,
 }
 
 impl Default for IncrementalEvalGraph {
@@ -508,7 +512,31 @@ impl IncrementalEvalGraph {
             cached_bytes: 0,
             access_clock: 0,
             stats: EvalGraphStats::default(),
+            disk_cache: None,
         })
+    }
+
+    /// Create an [`IncrementalEvalGraph`] backed by a persistent L2 disk dependency-graph
+    /// cache directory so daemon restarts hit verified cache entries with 0 Nickel evals.
+    pub fn with_config_and_disk_cache(
+        config: HotDaemonConfig,
+        disk_cache_dir: impl Into<PathBuf>,
+    ) -> Result<Self, HotDaemonError> {
+        let dir = disk_cache_dir.into();
+        if dir.as_os_str().is_empty() {
+            return Err(HotDaemonError::InvalidConfig("disk_cache_dir must not be empty".to_string()));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(HotDaemonError::InvalidConfig(format!(
+                "disk_cache_dir '{}' must not be a symlink",
+                dir.display()
+            )));
+        }
+        let mut graph = Self::with_config(config)?;
+        graph.disk_cache = Some(IncrementalEvalCache::with_disk_dir(dir));
+        Ok(graph)
     }
 
     /// Return current cache occupancy and evaluation counters.
@@ -630,11 +658,22 @@ impl IncrementalEvalGraph {
             }
         }
 
-        // Cold / invalidated path: discover exact transitive imports, fingerprint them,
-        // evaluate Nickel, verify snapshot stability, and admit into bounded LRU cache.
+        // Cold / invalidated path: first consult optional persistent L2 disk dependency-graph
+        // cache so restarted daemons hit verified entries with 0 Nickel parses/evaluations.
         let os_imports: Vec<OsString> = normalized_imports.iter().map(|p| p.as_os_str().to_owned()).collect();
-        let evaluated = evaluate_cold_query(&logical_query, &os_imports)?;
-        self.admit_cold_entry(logical_query, &evaluated);
+        if let Some(hydrated) = self.try_hydrate_from_disk(&logical_query, &os_imports, None) {
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            let receipt = receipt_from_entry(&hydrated, CacheOutcome::Hit, elapsed_micros(start));
+            if hydrated.approx_bytes <= self.config.max_cached_bytes {
+                self.insert_entry(logical_query, hydrated);
+            }
+            return Ok(receipt);
+        }
+
+        // True cold miss: discover exact transitive imports, fingerprint them,
+        // evaluate Nickel, verify snapshot stability, and admit into L1 LRU + L2 disk cache.
+        let evaluated = evaluate_cold_query(&logical_query, &os_imports, None)?;
+        self.admit_cold_entry(logical_query, &evaluated, &os_imports, None);
         Ok(receipt_from_entry(&evaluated.entry, CacheOutcome::Miss, elapsed_micros(start)))
     }
 
@@ -656,6 +695,7 @@ impl IncrementalEvalGraph {
 
         let normalized_imports = normalize_import_paths(import_paths)?;
         let os_imports: Vec<OsString> = normalized_imports.iter().map(|p| p.as_os_str().to_owned()).collect();
+        let shared_imports = SharedImportCache::new();
 
         // Phase 1: Validate & canonicalize every requested path, preserving caller order while
         // deduplicating unique targets in deterministic lexical (BTreeSet) order.
@@ -674,16 +714,16 @@ impl IncrementalEvalGraph {
             requested_queries.push(logical_query);
         }
 
-        // Phase 2: Partition unique queries (in lexical order) into verified warm hits vs
-        // cold/invalidated misses without mutating hit stats until parallel eval succeeds.
-        let mut warm_snapshots: BTreeMap<LogicalQuery, (MemoEntry, u64)> = BTreeMap::new();
+        // Phase 2: Partition unique queries (in lexical order) into verified warm hits (L1 memory
+        // or L2 persistent disk dep-graph cache) vs cold/invalidated misses.
+        let mut warm_snapshots: BTreeMap<LogicalQuery, (MemoEntry, u64, bool)> = BTreeMap::new();
         let mut cold_queries: Vec<LogicalQuery> = Vec::new();
         for query in &unique_queries {
             if let Some(existing) = self.entries.get(query) {
                 let verify_start = Instant::now();
                 let changed_files = verify_tracked_inputs(&existing.tracked_inputs);
                 if changed_files.is_empty() {
-                    warm_snapshots.insert(query.clone(), (existing.clone(), elapsed_micros(verify_start)));
+                    warm_snapshots.insert(query.clone(), (existing.clone(), elapsed_micros(verify_start), false));
                     continue;
                 }
                 for changed in changed_files {
@@ -693,12 +733,18 @@ impl IncrementalEvalGraph {
                     self.stats.invalidations = self.stats.invalidations.saturating_add(1);
                 }
             }
+            let disk_start = Instant::now();
+            if let Some(hydrated) = self.try_hydrate_from_disk(query, &os_imports, Some(&shared_imports)) {
+                warm_snapshots.insert(query.clone(), (hydrated, elapsed_micros(disk_start), true));
+                continue;
+            }
             cold_queries.push(query.clone());
         }
 
-        // Phase 3: Evaluate cold misses concurrently across bounded std::thread::scope workers.
+        // Phase 3: Evaluate cold misses concurrently across bounded std::thread::scope workers
+        // sharing ONE SharedImportCache so shared imports are parsed and hashed only once.
         let worker_count = parallel_worker_count(cold_queries.len());
-        let cold_outcomes = evaluate_cold_queries_parallel(&cold_queries, &os_imports, worker_count)?;
+        let cold_outcomes = evaluate_cold_queries_parallel(&cold_queries, &os_imports, worker_count, &shared_imports)?;
         let fresh_by_query: BTreeMap<LogicalQuery, EvaluatedColdEntry> =
             cold_queries.into_iter().zip(cold_outcomes).collect();
 
@@ -706,9 +752,13 @@ impl IncrementalEvalGraph {
         // lexical order, guaranteeing identical LRU/eviction state vs sequential lexical eval.
         for query in &unique_queries {
             if let Some(evaluated) = fresh_by_query.get(query) {
-                self.admit_cold_entry(query.clone(), evaluated);
-            } else if warm_snapshots.contains_key(query) {
-                self.touch_entry(query);
+                self.admit_cold_entry(query.clone(), evaluated, &os_imports, Some(&shared_imports));
+            } else if let Some((entry, _, from_disk)) = warm_snapshots.get(query) {
+                if *from_disk && entry.approx_bytes <= self.config.max_cached_bytes {
+                    self.insert_entry(query.clone(), entry.clone());
+                } else {
+                    self.touch_entry(query);
+                }
                 self.stats.hits = self.stats.hits.saturating_add(1);
             }
         }
@@ -728,7 +778,7 @@ impl IncrementalEvalGraph {
                     self.stats.hits = self.stats.hits.saturating_add(1);
                     receipts.push(receipt_from_entry(&evaluated.entry, CacheOutcome::Hit, elapsed_micros(dup_start)));
                 }
-            } else if let Some((entry, verify_us)) = warm_snapshots.get(&query) {
+            } else if let Some((entry, verify_us, _)) = warm_snapshots.get(&query) {
                 if first_occurrence {
                     receipts.push(receipt_from_entry(entry, CacheOutcome::Hit, *verify_us));
                 } else {
@@ -745,12 +795,71 @@ impl IncrementalEvalGraph {
         Ok((receipts, worker_count))
     }
 
-    fn admit_cold_entry(&mut self, logical_query: LogicalQuery, evaluated: &EvaluatedColdEntry) {
+    fn try_hydrate_from_disk(
+        &self,
+        logical_query: &LogicalQuery,
+        os_imports: &[OsString],
+        shared: Option<&SharedImportCache>,
+    ) -> Option<MemoEntry> {
+        let disk = self.disk_cache.as_ref()?;
+        let eval_target = eval_target_for_query(logical_query);
+        let (canonical_json, _cache_key, tracked_paths) =
+            disk.try_fast_depgraph_disk_hit(&logical_query.root_canonical_path, os_imports, &eval_target, shared)?;
+        let tracked_inputs = fingerprint_closure(&tracked_paths).ok()?;
+        let input_closure_blake3 = compute_input_closure_blake3(
+            &logical_query.root_canonical_path,
+            logical_query.target_attr.as_deref(),
+            &logical_query.import_paths,
+            logical_query.kind,
+            &tracked_inputs,
+        )
+        .ok()?;
+        let shell_export = match logical_query.kind {
+            QueryKind::EvalFile => None,
+            QueryKind::ShellExport => Some(extract_shell_export(&canonical_json).ok()?),
+        };
+        let output_blake3 = blake3::hash(canonical_json.as_bytes()).to_hex().to_string();
+        let key = EvalGraphKey {
+            root_canonical_path: logical_query.root_canonical_path.clone(),
+            target_attr: logical_query.target_attr.clone(),
+            input_closure_blake3,
+        };
+        let approx_bytes = estimate_entry_bytes(&key, &canonical_json, &tracked_inputs, shell_export.as_ref());
+        Some(MemoEntry {
+            key,
+            canonical_json,
+            output_blake3,
+            shell_export,
+            tracked_inputs,
+            approx_bytes,
+            last_used_seq: 0,
+        })
+    }
+
+    fn admit_cold_entry(
+        &mut self,
+        logical_query: LogicalQuery,
+        evaluated: &EvaluatedColdEntry,
+        os_imports: &[OsString],
+        shared: Option<&SharedImportCache>,
+    ) {
         self.stats.misses = self.stats.misses.saturating_add(1);
         self.stats.nickel_evals = self.stats.nickel_evals.saturating_add(1);
 
-        if evaluated.snapshot_stable && evaluated.entry.approx_bytes <= self.config.max_cached_bytes {
-            self.insert_entry(logical_query, evaluated.entry.clone());
+        if evaluated.snapshot_stable {
+            if let Some(disk) = &self.disk_cache {
+                let eval_target = eval_target_for_query(&logical_query);
+                disk.persist_depgraph_snapshot(
+                    &logical_query.root_canonical_path,
+                    os_imports,
+                    &eval_target,
+                    &evaluated.entry.canonical_json,
+                    shared,
+                );
+            }
+            if evaluated.entry.approx_bytes <= self.config.max_cached_bytes {
+                self.insert_entry(logical_query, evaluated.entry.clone());
+            }
         }
     }
 
@@ -862,11 +971,31 @@ impl HotEvalDaemon {
     /// Validate socket parent safety, bind `socket_path` with `0600` permissions,
     /// and start serving 1-RTT framed requests in a background accept loop.
     pub fn bind(socket_path: impl AsRef<Path>, config: HotDaemonConfig) -> Result<Self, HotDaemonError> {
+        let graph = IncrementalEvalGraph::with_config(config.clone())?;
+        Self::bind_with_graph(socket_path, config, graph)
+    }
+
+    /// Like [`Self::bind`], backed by a persistent L2 disk dependency-graph cache
+    /// directory so daemon restarts immediately serve verified hits with 0 Nickel evals.
+    pub fn bind_with_disk_cache(
+        socket_path: impl AsRef<Path>,
+        config: HotDaemonConfig,
+        disk_cache_dir: impl Into<PathBuf>,
+    ) -> Result<Self, HotDaemonError> {
+        let graph = IncrementalEvalGraph::with_config_and_disk_cache(config.clone(), disk_cache_dir)?;
+        Self::bind_with_graph(socket_path, config, graph)
+    }
+
+    fn bind_with_graph(
+        socket_path: impl AsRef<Path>,
+        config: HotDaemonConfig,
+        graph: IncrementalEvalGraph,
+    ) -> Result<Self, HotDaemonError> {
         config.validate()?;
         let socket_path = socket_path.as_ref().to_path_buf();
         let bound = bind_safe_unix_socket(&socket_path)?;
 
-        let graph = Arc::new(Mutex::new(IncrementalEvalGraph::with_config(config.clone())?));
+        let graph = Arc::new(Mutex::new(graph));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let active_conns = Arc::new(AtomicUsize::new(0));
 
@@ -1524,14 +1653,23 @@ fn parallel_worker_count(task_count: usize) -> usize {
     available.clamp(1, MAX_PARALLEL_EVAL_WORKERS).min(task_count)
 }
 
+fn eval_target_for_query(logical_query: &LogicalQuery) -> EvalTarget {
+    match logical_query.target_attr.as_deref() {
+        None => EvalTarget::FullJson,
+        Some(attr) => EvalTarget::attr_path(attr.split('.')),
+    }
+}
+
 fn evaluate_cold_query(
     logical_query: &LogicalQuery,
     os_imports: &[OsString],
+    shared_imports: Option<&SharedImportCache>,
 ) -> Result<EvaluatedColdEntry, HotDaemonError> {
     let start = Instant::now();
-    let discovered = watch_imports::source_dependencies(&logical_query.root_canonical_path, os_imports)
-        .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
-    let tracked_inputs = fingerprint_closure(&discovered)?;
+    let discovered_map =
+        watch_imports::source_dependencies_with_digests(&logical_query.root_canonical_path, os_imports, shared_imports)
+            .map_err(|err| HotDaemonError::Eval(err.to_string()))?;
+    let tracked_inputs = fingerprint_closure_from_digests(&discovered_map)?;
     let input_closure_blake3 = compute_input_closure_blake3(
         &logical_query.root_canonical_path,
         logical_query.target_attr.as_deref(),
@@ -1585,6 +1723,7 @@ fn evaluate_cold_queries_parallel(
     cold_queries: &[LogicalQuery],
     os_imports: &[OsString],
     worker_count: usize,
+    shared_imports: &SharedImportCache,
 ) -> Result<Vec<EvaluatedColdEntry>, HotDaemonError> {
     if cold_queries.is_empty() {
         return Ok(Vec::new());
@@ -1592,7 +1731,7 @@ fn evaluate_cold_queries_parallel(
     if worker_count <= 1 {
         let mut outcomes = Vec::with_capacity(cold_queries.len());
         for query in cold_queries {
-            outcomes.push(evaluate_cold_query(query, os_imports)?);
+            outcomes.push(evaluate_cold_query(query, os_imports, Some(shared_imports))?);
         }
         return Ok(outcomes);
     }
@@ -1615,7 +1754,7 @@ fn evaluate_cold_queries_parallel(
                     if idx >= cold_queries.len() {
                         break;
                     }
-                    let res = evaluate_cold_query(&cold_queries[idx], os_imports);
+                    let res = evaluate_cold_query(&cold_queries[idx], os_imports, Some(shared_imports));
                     if res.is_err() {
                         failed_ref.store(true, Ordering::Release);
                     }
@@ -1748,6 +1887,58 @@ fn fingerprint_closure(discovered: &[PathBuf]) -> Result<Vec<TrackedFileFingerpr
         }
         let fp = fingerprint_file(&canonical, &mut remaining_bytes)?;
         by_canonical.insert(canonical, fp);
+    }
+
+    Ok(by_canonical.into_values().collect())
+}
+
+fn fingerprint_closure_from_digests(
+    discovered: &BTreeMap<PathBuf, ([u8; 32], usize)>,
+) -> Result<Vec<TrackedFileFingerprint>, HotDaemonError> {
+    if discovered.is_empty() {
+        return Err(HotDaemonError::Eval("discovered import closure must not be empty".to_string()));
+    }
+    let mut by_canonical: BTreeMap<PathBuf, TrackedFileFingerprint> = BTreeMap::new();
+    let mut total_bytes = 0_u64;
+
+    for (raw_path, (digest, len_usize)) in discovered {
+        let canonical = fs::canonicalize(raw_path)?;
+        if by_canonical.contains_key(&canonical) {
+            continue;
+        }
+        let len =
+            u64::try_from(*len_usize).map_err(|_| HotDaemonError::Eval("tracked file byte count overflow".into()))?;
+        if len > MAX_TRACKED_FILE_BYTES {
+            return Err(HotDaemonError::Eval(format!(
+                "tracked dependency '{}' ({len} bytes) exceeds budget ({MAX_TRACKED_FILE_BYTES} bytes)",
+                canonical.display()
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        if total_bytes > MAX_TRACKED_TOTAL_BYTES {
+            return Err(HotDaemonError::Eval(format!(
+                "tracked dependency closure exceeds budget ({MAX_TRACKED_TOTAL_BYTES} bytes)"
+            )));
+        }
+        let meta = fs::metadata(&canonical)?;
+        if !meta.is_file() {
+            return Err(HotDaemonError::Eval(format!(
+                "tracked dependency '{}' is not a regular file",
+                canonical.display()
+            )));
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let content_blake3 = blake3::Hash::from_bytes(*digest).to_hex().to_string();
+        by_canonical.insert(canonical.clone(), TrackedFileFingerprint {
+            canonical_path: canonical,
+            mtime_ns,
+            len,
+            content_blake3,
+        });
     }
 
     Ok(by_canonical.into_values().collect())
@@ -2414,5 +2605,56 @@ mod tests {
 
         client.shutdown().unwrap();
         daemon.shutdown().unwrap();
+    }
+
+    #[test]
+    fn persistent_disk_cache_survives_hot_daemon_restart_and_invalidates_leaf_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir = dir.path().join("l2-disk-cache");
+        let leaf = dir.path().join("leaf.ncl");
+        let entry = dir.path().join("entry.ncl");
+        fs::write(&leaf, "{ version = \"v1\", count = 41 }").unwrap();
+        fs::write(&entry, "let l = import \"leaf.ncl\" in { ver = l.version, total = l.count + 1 }").unwrap();
+
+        let sock = dir.path().join("restart.sock");
+
+        // Daemon 1: cold eval persists to L2 disk cache.
+        let cold_json;
+        let cold_blake3;
+        {
+            let mut d1 = HotEvalDaemon::bind_with_disk_cache(&sock, HotDaemonConfig::default(), &disk_dir).unwrap();
+            let mut c1 = HotEvalClient::connect(&sock).unwrap();
+            let r1 = c1.eval_file(&entry, None, &[]).unwrap();
+            assert_eq!(r1.outcome(), CacheOutcome::Miss);
+            assert_eq!(r1.tracked_inputs().len(), 2);
+            cold_json = r1.canonical_json().to_string();
+            cold_blake3 = r1.output_blake3().to_string();
+            assert_eq!(c1.stats().unwrap().nickel_evals, 1);
+            c1.shutdown().unwrap();
+            d1.shutdown().unwrap();
+        }
+
+        // Daemon 2 (brand new process state, same L2 disk dir): hits immediately with 0 Nickel evals!
+        {
+            let mut d2 = HotEvalDaemon::bind_with_disk_cache(&sock, HotDaemonConfig::default(), &disk_dir).unwrap();
+            let mut c2 = HotEvalClient::connect(&sock).unwrap();
+            let r2 = c2.eval_file(&entry, None, &[]).unwrap();
+            assert_eq!(r2.outcome(), CacheOutcome::Hit, "restarted daemon must hit persistent L2 disk cache");
+            assert_eq!(r2.canonical_json(), cold_json);
+            assert_eq!(r2.output_blake3(), cold_blake3);
+            assert_eq!(c2.stats().unwrap().nickel_evals, 0);
+            assert_eq!(c2.stats().unwrap().hits, 1);
+
+            // Edit leaf.ncl -> immediate invalidation and fresh eval!
+            fs::write(&leaf, "{ version = \"v2\", count = 99 }").unwrap();
+            let r3 = c2.eval_file(&entry, None, &[]).unwrap();
+            assert_eq!(r3.outcome(), CacheOutcome::Miss);
+            assert!(r3.canonical_json().contains("\"v2\""));
+            assert!(r3.canonical_json().contains("100"));
+            assert_eq!(c2.stats().unwrap().nickel_evals, 1);
+
+            c2.shutdown().unwrap();
+            d2.shutdown().unwrap();
+        }
     }
 }
