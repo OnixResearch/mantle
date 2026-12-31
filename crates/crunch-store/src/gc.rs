@@ -1727,11 +1727,12 @@ fn scan_blob_dir(
     let dead_count_before = dead_paths.len();
 
     const MAX_SCAN_DEPTH: usize = 8;
-    let mut worklist = Vec::with_capacity(MAX_SCAN_DEPTH);
-    worklist.push(root.to_path_buf());
+    let mut worklist = vec![(root.to_path_buf(), 0_usize)];
 
-    while let Some(current_dir) = worklist.pop() {
-        assert!(worklist.len() < MAX_SCAN_DEPTH, "blob scan directory nesting exceeded {MAX_SCAN_DEPTH}");
+    while let Some((current_dir, depth)) = worklist.pop() {
+        if depth > MAX_SCAN_DEPTH {
+            return Err(Error::Gc(format!("blob scan directory nesting exceeded {MAX_SCAN_DEPTH}")));
+        }
         for entry in std::fs::read_dir(&current_dir)
             .map_err(|err| Error::Gc(format!("reading {}: {err}", current_dir.display())))?
         {
@@ -1744,7 +1745,11 @@ fn scan_blob_dir(
             let file_type =
                 entry.file_type().map_err(|err| Error::Gc(format!("reading {} file type: {err}", path.display())))?;
             if file_type.is_dir() {
-                worklist.push(path);
+                let next_depth = depth.saturating_add(1);
+                if next_depth > MAX_SCAN_DEPTH {
+                    return Err(Error::Gc(format!("blob scan directory nesting exceeded {MAX_SCAN_DEPTH}")));
+                }
+                worklist.push((path, next_depth));
                 continue;
             }
             if !file_type.is_file() {
@@ -4909,5 +4914,40 @@ mod tests {
         assert!(!casita_gc_fence_pending(state.path()).unwrap());
         primary.pathinfo_service().put(dead.clone()).await.unwrap();
         assert_eq!(primary.pathinfo_service().get(*dead.store_path.digest()).await.unwrap(), Some(dead));
+    }
+
+    #[test]
+    fn scan_blob_dir_handles_wide_hex_shard_breadth_and_rejects_excessive_nesting() {
+        let root = tempfile::tempdir().unwrap();
+        let shard_root = root.path().join("blobs/b3");
+        std::fs::create_dir_all(&shard_root).unwrap();
+
+        let mut live = HashSet::new();
+        for idx in 0_u16..32 {
+            let shard = shard_root.join(format!("{idx:04x}"));
+            std::fs::create_dir_all(&shard).unwrap();
+            let digest = B3Digest::from(blake3::hash(&idx.to_le_bytes()));
+            let blob_path = shard.join(HEXLOWER.encode(digest.as_slice()));
+            std::fs::write(&blob_path, b"x").unwrap();
+            if idx % 2 == 0 {
+                live.insert(digest);
+            }
+        }
+
+        let mut scanned = 0_u32;
+        let mut dead = Vec::new();
+        scan_blob_dir(root.path(), &mut scanned, &live, &mut dead).unwrap();
+        assert_eq!(dead.len(), 16, "wide 32-shard blob tree must scan cleanly without panicking");
+
+        // Nesting beyond MAX_SCAN_DEPTH (8) must fail closed with Error::Gc rather than panicking.
+        let mut deep = root.path().to_path_buf();
+        for level in 0..10 {
+            deep = deep.join(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut scanned_deep = 0_u32;
+        let mut dead_deep = Vec::new();
+        let err = scan_blob_dir(root.path(), &mut scanned_deep, &live, &mut dead_deep).unwrap_err();
+        assert!(err.to_string().contains("directory nesting exceeded"), "unexpected error: {err}");
     }
 }
