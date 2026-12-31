@@ -127,6 +127,7 @@ const MAX_ADD_MULTIPLE_ENTRIES: u64 = 65_536;
 const DEFAULT_MAX_QUERY_REFERRERS_SCAN: usize = 50_000;
 const MAX_PERM_ROOT_PATH_BYTES: usize = 240;
 const PERM_ROOT_REASON_PREFIX: &str = "perm-root:";
+const INDIRECT_ROOT_REASON_PREFIX: &str = "indirect-root:";
 const BUILD_MODE_REPAIR: u64 = 1;
 const NIX_HASH_PART_LEN: usize = 32;
 const PLACEHOLDER_DRV_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -982,7 +983,8 @@ impl DaemonContext {
                 put_u64(&mut out, 1);
             }
             opcode::ADD_INDIRECT_ROOT => {
-                let _path = read_string(r).await?;
+                let path = read_string(r).await?;
+                self.add_indirect_root(&path).await?;
                 put_u64(&mut out, STDERR_LAST);
                 put_u64(&mut out, 1);
             }
@@ -1513,6 +1515,100 @@ impl DaemonContext {
         Ok(gc_root_raw.to_string())
     }
 
+    async fn add_indirect_root(&self, gc_root_raw: &str) -> OpResult {
+        if gc_root_raw.is_empty() || gc_root_raw.contains('\0') || gc_root_raw.chars().any(char::is_control) {
+            return Err(DaemonError::Op(format!("invalid indirect GC root path '{gc_root_raw}'")));
+        }
+        let gc_root_path = Path::new(gc_root_raw);
+        if !gc_root_path.is_absolute() {
+            return Err(DaemonError::Op(format!("indirect GC root path must be absolute: '{gc_root_raw}'")));
+        }
+        for component in gc_root_path.components() {
+            if matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir) {
+                return Err(DaemonError::Op(format!(
+                    "indirect GC root path must not contain '.' or '..': '{gc_root_raw}'"
+                )));
+            }
+        }
+        let store_dir = self.store_dir();
+        if gc_root_raw == store_dir || gc_root_raw.starts_with(&format!("{store_dir}/")) {
+            return Err(DaemonError::Op(format!(
+                "indirect GC root path '{gc_root_raw}' must not point inside store directory '{store_dir}'"
+            )));
+        }
+        if gc_root_raw.len() > MAX_PERM_ROOT_PATH_BYTES {
+            return Ok(());
+        }
+
+        let probe_path = gc_root_path.to_path_buf();
+        let target_raw = tokio::task::spawn_blocking(move || match std::fs::read_link(&probe_path) {
+            Ok(target) => target.into_os_string().into_string().ok(),
+            Err(_) => None,
+        })
+        .await
+        .map_err(|err| DaemonError::Op(format!("indirect GC root read_link task panicked: {err}")))?;
+
+        let Some(target_raw) = target_raw else {
+            return Ok(());
+        };
+        let Ok(sp) = self.parse_store_path(&target_raw) else {
+            return Ok(());
+        };
+        let Some(existing) = self.store.pathinfo_service().get(*sp.digest()).await.map_err(|err| {
+            DaemonError::Op(format!("pathinfo lookup failed for indirect root '{target_raw}': {err}"))
+        })?
+        else {
+            return Ok(());
+        };
+        if existing.store_path != sp {
+            return Ok(());
+        }
+
+        let full_store_path = self.full_path(&sp.to_string());
+        let reason = format!("{INDIRECT_ROOT_REASON_PREFIX}{gc_root_raw}");
+        let state_dir = self.store.state_dir().to_path_buf();
+        let check_target = full_store_path.clone();
+        let check_reason = reason.clone();
+        let stale_pinned_paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>, DaemonError> {
+            let owner = crate::roots::operator_owner("nix-daemon")
+                .map_err(|err| DaemonError::Op(format!("resolving daemon GC root owner: {err}")))?;
+            let reports = crate::roots::list_interest_reports(&state_dir)
+                .map_err(|err| DaemonError::Op(format!("inspecting existing GC roots: {err}")))?;
+            let mut stale = Vec::new();
+            for entry in reports {
+                let matches_reason =
+                    entry.interests.iter().any(|fact| fact.owner == owner && fact.reason == check_reason);
+                if matches_reason && entry.logical_path != check_target {
+                    stale.push(entry.logical_path);
+                }
+            }
+            Ok(stale)
+        })
+        .await
+        .map_err(|err| DaemonError::Op(format!("indirect GC root pre-check task panicked: {err}")))??;
+
+        self.store
+            .pin_retained_root(&full_store_path, "nix-daemon", &reason)
+            .await
+            .map_err(|err| DaemonError::Op(format!("registering indirect GC root for '{full_store_path}': {err}")))?;
+
+        if !stale_pinned_paths.is_empty() {
+            let store = Arc::clone(&self.store);
+            let cleanup_reason = reason;
+            let _ = tokio::task::spawn_blocking(move || {
+                for old_path in stale_pinned_paths {
+                    if let Err(err) = store.unpin_retained_root(&old_path, "nix-daemon", Some(&cleanup_reason)) {
+                        tracing::warn!(
+                            "nix_daemon_server: failed to unpin superseded indirect root '{old_path}' ({cleanup_reason}): {err}"
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+        Ok(())
+    }
+
     async fn find_roots(&self) -> Result<Vec<(String, String)>, DaemonError> {
         let state_dir = self.store.state_dir().to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -1521,7 +1617,11 @@ impl DaemonContext {
             let mut roots = BTreeMap::new();
             for entry in reports {
                 for fact in entry.interests {
-                    if let Some(link) = fact.reason.strip_prefix(PERM_ROOT_REASON_PREFIX) {
+                    if let Some(link) = fact
+                        .reason
+                        .strip_prefix(PERM_ROOT_REASON_PREFIX)
+                        .or_else(|| fact.reason.strip_prefix(INDIRECT_ROOT_REASON_PREFIX))
+                    {
                         if std::fs::read_link(link).ok().as_deref() == Some(Path::new(&entry.logical_path)) {
                             roots.insert(link.to_string(), entry.logical_path.clone());
                         }
