@@ -36,6 +36,7 @@ pub mod live_cpu;
 pub mod local_execution_policy;
 mod network_policy;
 mod orchestrate;
+pub mod pasta_netns;
 pub mod plan_output_binding;
 #[cfg(test)]
 mod reference_oracle;

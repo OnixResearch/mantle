@@ -1,10 +1,93 @@
-//! Fixed-output derivation hash verification.
+//! Fixed-output derivation hash verification and per-FOD network isolation planning.
 
+use std::net::IpAddr;
+
+use nix_compat::derivation::Derivation;
 use nix_compat::nixhash::CAHash;
 use nix_compat::nixhash::NixHash;
 use snix_castore::Node;
 
 use crate::Error;
+pub(crate) use crate::pasta_netns::FodNetworkIsolationMode;
+pub(crate) use crate::pasta_netns::PastaFodPlan;
+use crate::pasta_netns::PastaIsolationReport;
+use crate::pasta_netns::PastaNetnsError;
+use crate::pasta_netns::STANDARD_PROXY_ENV_FAMILIES;
+use crate::pasta_netns::plan_pasta_fod_launch;
+
+const UNKNOWN_FOD_DRV_NAME: &str = "<unnamed>";
+
+/// Returns `true` when `derivation` is a fixed-output derivation (every declared
+/// output carries a content-addressed fixed hash).
+pub(crate) fn is_fixed_output_derivation(derivation: &Derivation) -> bool {
+    !derivation.outputs.is_empty() && derivation.outputs.values().all(nix_compat::derivation::Output::is_fixed)
+}
+
+/// Extract any UTF-8 standard proxy environment variables declared on `derivation`.
+pub(crate) fn extract_derivation_proxy_env(derivation: &Derivation) -> Result<Vec<(String, String)>, PastaNetnsError> {
+    let mut env_vars = Vec::new();
+    for (lower, upper) in STANDARD_PROXY_ENV_FAMILIES {
+        for key in [lower, upper] {
+            if let Some(raw) = derivation.environment.get(key) {
+                let bytes: &[u8] = raw.as_ref();
+                let value = std::str::from_utf8(bytes).map_err(|_| PastaNetnsError::InvalidProxyUrl {
+                    env_var: key.to_string(),
+                    detail: "proxy environment variable is not valid UTF-8".to_string(),
+                })?;
+                if !value.trim().is_empty() {
+                    env_vars.push((key.to_string(), value.to_string()));
+                }
+            }
+        }
+    }
+    Ok(env_vars)
+}
+
+/// Compute the default fail-closed `PastaIsolationReport` for a fixed-output derivation.
+pub(crate) fn default_fod_isolation_report(derivation: &Derivation) -> Result<PastaIsolationReport, PastaNetnsError> {
+    let drv_name = fod_derivation_name(derivation);
+    if !is_fixed_output_derivation(derivation) {
+        return Err(PastaNetnsError::NotFixedOutputDerivation { drv_name });
+    }
+    let proxy_env = extract_derivation_proxy_env(derivation)?;
+    PastaIsolationReport::from_mode_and_env(&FodNetworkIsolationMode::default(), &proxy_env, &[])
+}
+
+/// Build a `PastaFodPlan` for executing a fixed-output derivation inside a per-FOD
+/// `pasta` network namespace (or explicitly unisolated host mode).
+///
+/// Rejects non-FOD derivations fail-closed with `PastaNetnsError::NotFixedOutputDerivation`.
+/// Merges `host_proxy_env` with any proxy environment variables declared directly on the
+/// derivation (derivation values override host values for the same key).
+pub(crate) fn plan_fod_pasta_isolation(
+    derivation: &Derivation,
+    mode: &FodNetworkIsolationMode,
+    host_proxy_env: &[(String, String)],
+    dns_servers: &[IpAddr],
+    command_and_args: &[String],
+) -> Result<PastaFodPlan, PastaNetnsError> {
+    let drv_name = fod_derivation_name(derivation);
+    if !is_fixed_output_derivation(derivation) {
+        return Err(PastaNetnsError::NotFixedOutputDerivation { drv_name });
+    }
+
+    let mut merged_env = host_proxy_env.to_vec();
+    merged_env.extend(extract_derivation_proxy_env(derivation)?);
+
+    let launch_spec = plan_pasta_fod_launch(mode, &merged_env, dns_servers, command_and_args)?;
+    Ok(PastaFodPlan::from_launch_spec(drv_name, launch_spec))
+}
+
+fn fod_derivation_name(derivation: &Derivation) -> String {
+    derivation
+        .environment
+        .get("name")
+        .and_then(|value| std::str::from_utf8(value.as_ref()).ok())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| UNKNOWN_FOD_DRV_NAME.to_string())
+}
 
 /// Inputs required to verify a fixed-output derivation hash.
 pub(crate) struct FodHashVerification<'a> {
@@ -539,5 +622,56 @@ mod tests {
         verify_fod_hash("test-drv", "out", &ca, 0, &[0; 32], &dir_node, &bs, &ds)
             .await
             .expect("matching NAR sha1 on directory should pass");
+    }
+
+    fn sample_fod_derivation() -> Derivation {
+        use std::collections::BTreeMap;
+        use std::collections::BTreeSet;
+
+        use nix_compat::derivation::Output;
+
+        let mut outputs = BTreeMap::new();
+        outputs.insert("out".to_string(), Output {
+            path: None,
+            ca_hash: Some(CAHash::Flat(NixHash::Sha256([0x11; 32]))),
+        });
+        let mut environment = BTreeMap::new();
+        environment.insert("name".to_string(), "source-tarball".into());
+        Derivation {
+            arguments: Vec::new(),
+            builder: "builtin:fetchurl".to_string(),
+            environment,
+            input_derivations: BTreeMap::new(),
+            input_sources: BTreeSet::new(),
+            outputs,
+            system: "builtin".to_string(),
+        }
+    }
+
+    #[test]
+    fn fod_pasta_plan_isolates_fixed_output_and_rejects_ordinary_derivation() {
+        let fod_drv = sample_fod_derivation();
+        let host_env = vec![("HTTPS_PROXY".to_string(), "http://127.0.0.1:8118".to_string())];
+        let plan = plan_fod_pasta_isolation(&fod_drv, &FodNetworkIsolationMode::default(), &host_env, &[], &[
+            "builtin:fetchurl".to_string(),
+        ])
+        .expect("FOD derivation should produce a PastaFodPlan");
+
+        assert_eq!(plan.action_name, "source-tarball");
+        assert!(plan.report.isolated_netns);
+        assert_eq!(plan.report.forwarded_loopback_ports, vec![8118]);
+        assert!(plan.report.abstract_socket_mitigation.isolated_netns);
+
+        let err = plan.resolve(Some(std::ffi::OsStr::new("/nonexistent/pasta-bin-dir"))).unwrap_err();
+        assert!(matches!(err, PastaNetnsError::PastaBinaryNotFound { .. }));
+
+        let mut non_fod = sample_fod_derivation();
+        non_fod.outputs.get_mut("out").unwrap().ca_hash = None;
+        let err =
+            plan_fod_pasta_isolation(&non_fod, &FodNetworkIsolationMode::default(), &[], &[], &["/bin/sh".to_string()])
+                .unwrap_err();
+        assert_eq!(err, PastaNetnsError::NotFixedOutputDerivation {
+            drv_name: "source-tarball".to_string(),
+        });
     }
 }

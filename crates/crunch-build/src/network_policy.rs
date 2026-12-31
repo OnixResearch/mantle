@@ -6,6 +6,15 @@ use nix_compat::nixhash::CAHash;
 use nix_compat::nixhash::CAHashMode;
 use snix_build::buildservice::SandboxDnsConfig;
 
+use crate::fod::FodNetworkIsolationMode;
+use crate::fod::PastaFodPlan;
+use crate::fod::default_fod_isolation_report;
+use crate::fod::is_fixed_output_derivation;
+use crate::fod::plan_fod_pasta_isolation;
+use crate::pasta_netns::PastaIsolationReport;
+use crate::pasta_netns::PastaNetnsError;
+use crate::pasta_netns::plan_pasta_fod_launch;
+
 const FETCH_BUILDER_SELECTOR: &str = "builtin:fetchurl";
 const OUTPUT_NAME_OUT: &str = "out";
 const ENV_NAME: &str = "name";
@@ -71,6 +80,74 @@ pub struct BuildNetworkPolicyPlan {
     pub allow_network: bool,
     pub dns_config: Option<SandboxDnsConfig>,
     pub report: BuildNetworkPolicyReport,
+    pub fod_isolation: Option<PastaIsolationReport>,
+}
+
+impl BuildNetworkPolicyPlan {
+    /// Return the planned per-FOD `pasta` network namespace isolation report, if any.
+    pub fn fod_isolation_report(&self) -> Option<&PastaIsolationReport> {
+        self.fod_isolation.as_ref()
+    }
+
+    /// Recompute the per-FOD network isolation audit report for an explicit isolation mode
+    /// and environment variable snapshot.
+    ///
+    /// Offline plans (`allow_network == false`) remain without a `pasta` report because they
+    /// run completely unshared from networking.
+    pub fn with_fod_isolation_mode(
+        mut self,
+        mode: &FodNetworkIsolationMode,
+        env_vars: &[(String, String)],
+    ) -> Result<Self, PastaNetnsError> {
+        if !self.allow_network {
+            self.fod_isolation = None;
+            return Ok(self);
+        }
+        let dns_servers = self.dns_nameservers();
+        let report = PastaIsolationReport::from_mode_and_env(mode, env_vars, &dns_servers)?;
+        self.fod_isolation = Some(report);
+        Ok(self)
+    }
+
+    /// Build a concrete `PastaFodPlan` for executing a network-enabled action inside an
+    /// isolated `pasta` network namespace (or explicitly unisolated host mode).
+    pub fn plan_fod_network_isolation(
+        &self,
+        mode: &FodNetworkIsolationMode,
+        env_vars: &[(String, String)],
+        command_and_args: &[String],
+    ) -> Result<PastaFodPlan, PastaNetnsError> {
+        if !self.allow_network {
+            return Err(PastaNetnsError::NetworkDisabledForAction {
+                action_name: self.report.action_name.clone(),
+            });
+        }
+        let dns_servers = self.dns_nameservers();
+        let launch_spec = plan_pasta_fod_launch(mode, env_vars, &dns_servers, command_and_args)?;
+        Ok(PastaFodPlan::from_launch_spec(self.report.action_name.clone(), launch_spec))
+    }
+
+    /// Build a concrete `PastaFodPlan` for executing a fixed-output derivation inside an
+    /// isolated `pasta` network namespace, merging host and derivation proxy env vars.
+    pub fn plan_fod_derivation_isolation(
+        &self,
+        derivation: &Derivation,
+        mode: &FodNetworkIsolationMode,
+        host_proxy_env: &[(String, String)],
+        command_and_args: &[String],
+    ) -> Result<PastaFodPlan, PastaNetnsError> {
+        if !self.allow_network {
+            return Err(PastaNetnsError::NetworkDisabledForAction {
+                action_name: self.report.action_name.clone(),
+            });
+        }
+        let dns_servers = self.dns_nameservers();
+        plan_fod_pasta_isolation(derivation, mode, host_proxy_env, &dns_servers, command_and_args)
+    }
+
+    fn dns_nameservers(&self) -> Vec<IpAddr> {
+        self.dns_config.as_ref().map(|config| config.nameservers.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +180,7 @@ fn plan_network_policy_with_host_resolv_conf(
     let action_name = action_name(derivation);
     let capability = env_string(derivation, ENV_NETWORK_CAPABILITY)?;
     if is_fixed_output_fetcher(derivation) {
-        return Ok(fixed_output_fetcher_plan(derivation, action_name, capability));
+        return fixed_output_fetcher_plan(derivation, action_name, capability);
     }
     match capability {
         None => Ok(offline_plan(action_name)),
@@ -117,15 +194,20 @@ pub fn is_fixed_output_fetcher(derivation: &Derivation) -> bool {
     let Some(output) = derivation.outputs.get(OUTPUT_NAME_OUT) else {
         return false;
     };
-    derivation.builder == FETCH_BUILDER_SELECTOR && derivation.outputs.len() == 1 && output.is_fixed()
+    derivation.builder == FETCH_BUILDER_SELECTOR
+        && derivation.outputs.len() == 1
+        && output.is_fixed()
+        && is_fixed_output_derivation(derivation)
 }
 
 fn fixed_output_fetcher_plan(
     derivation: &Derivation,
     action_name: String,
     capability: Option<String>,
-) -> BuildNetworkPolicyPlan {
-    BuildNetworkPolicyPlan {
+) -> Result<BuildNetworkPolicyPlan, NetworkPolicyDenied> {
+    let fod_isolation = default_fod_isolation_report(derivation)
+        .map_err(|error| denied(action_name.clone(), capability.clone(), &error.to_string()))?;
+    Ok(BuildNetworkPolicyPlan {
         allow_network: true,
         dns_config: None,
         report: BuildNetworkPolicyReport {
@@ -140,7 +222,8 @@ fn fixed_output_fetcher_plan(
             fixed_output: Some(fixed_output_declaration(derivation)),
             diagnostic: None,
         },
-    }
+        fod_isolation: Some(fod_isolation),
+    })
 }
 
 fn offline_plan(action_name: String) -> BuildNetworkPolicyPlan {
@@ -159,6 +242,7 @@ fn offline_plan(action_name: String) -> BuildNetworkPolicyPlan {
             fixed_output: None,
             diagnostic: None,
         },
+        fod_isolation: None,
     }
 }
 
@@ -219,6 +303,7 @@ fn compatibility_plan(
             fixed_output: None,
             diagnostic: None,
         },
+        fod_isolation: None,
     })
 }
 
@@ -592,5 +677,53 @@ mod tests {
         assert_eq!(error.action_name, "ordinary");
         assert_eq!(error.capability.as_deref(), Some(ENV_NETWORK_CAPABILITY));
         assert_eq!(error.diagnostic, "network policy field is not UTF-8");
+    }
+
+    #[test]
+    fn fixed_output_fetcher_defaults_to_fail_closed_pasta_isolation() {
+        let derivation = fetcher_derivation();
+        let plan = plan_network_policy(&derivation, CompatibilityNetworkPolicy::DenyAll).unwrap();
+        let isolation = plan.fod_isolation_report().expect("FOD plan should attach pasta isolation report");
+
+        assert_eq!(isolation.mode, FodNetworkIsolationMode::default());
+        assert!(isolation.isolated_netns);
+        assert!(isolation.host_loopback_blocked);
+        assert!(isolation.forwarded_loopback_ports.is_empty());
+        assert!(isolation.abstract_socket_mitigation.isolated_netns);
+    }
+
+    #[test]
+    fn network_policy_plan_wires_fod_isolation_and_rejects_offline_planning() {
+        let fetcher = fetcher_derivation();
+        let plan = plan_network_policy(&fetcher, CompatibilityNetworkPolicy::DenyAll)
+            .unwrap()
+            .with_fod_isolation_mode(&FodNetworkIsolationMode::default(), &[(
+                "HTTPS_PROXY".to_string(),
+                "http://127.0.0.1:8118".to_string(),
+            )])
+            .unwrap();
+        let isolation = plan.fod_isolation_report().unwrap();
+        assert_eq!(isolation.forwarded_loopback_ports, vec![8118]);
+        assert!(!isolation.host_loopback_blocked);
+
+        let fod_plan = plan
+            .plan_fod_network_isolation(
+                &FodNetworkIsolationMode::default(),
+                &[("HTTPS_PROXY".to_string(), "http://127.0.0.1:8118".to_string())],
+                &["builtin:fetchurl".to_string()],
+            )
+            .unwrap();
+        assert_eq!(fod_plan.action_name, "fetch");
+        assert_eq!(fod_plan.launch_spec.forwarded_ports, vec![8118]);
+        assert!(fod_plan.launch_spec.pasta_args.windows(2).any(|w| w == ["-T", "8118"]));
+
+        let offline = plan_network_policy(&ordinary_derivation(), CompatibilityNetworkPolicy::DenyAll).unwrap();
+        assert!(offline.fod_isolation_report().is_none());
+        let err = offline
+            .plan_fod_network_isolation(&FodNetworkIsolationMode::default(), &[], &["/bin/sh".to_string()])
+            .unwrap_err();
+        assert_eq!(err, PastaNetnsError::NetworkDisabledForAction {
+            action_name: "ordinary".to_string(),
+        });
     }
 }
