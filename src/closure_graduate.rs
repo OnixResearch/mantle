@@ -103,7 +103,7 @@ const PT_INTERP: u32 = 3;
 const STORE_HASH_CHARS: usize = 32;
 const MAX_STORE_PREFIX_BYTES: usize = 512;
 const MAX_WALK_DEPTH: usize = 64;
-const MAX_ENTRY_NODES: usize = 100_000;
+const MAX_ENTRY_NODES: usize = 250_000;
 const MAX_TEXT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const ALLOWLIST_FILE_MODE: u32 = 0o644;
 
@@ -1757,7 +1757,7 @@ fn parse_verifying_key_hex(pubkey_hex: &str, elf_path: &Path) -> Result<Verifyin
 }
 
 fn is_executable_elf64_candidate(elf_bytes: &[u8], rel_posix: Option<&str>) -> bool {
-    if elf_bytes.len() < ELF64_HEADER_SIZE_BYTES {
+    if elf_bytes.get(4).copied() != Some(2) || elf_bytes.len() < ELF64_HEADER_SIZE_BYTES {
         return false;
     }
     if read_u16_le(elf_bytes, 16) == Some(ET_EXEC) {

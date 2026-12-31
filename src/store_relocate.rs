@@ -87,7 +87,7 @@ const PT_INTERP: u32 = 3;
 const STORE_HASH_CHARS: usize = 32;
 const MAX_STORE_PREFIX_BYTES: usize = 512;
 const MAX_WALK_DEPTH: usize = 64;
-const MAX_ENTRY_NODES: usize = 100_000;
+const MAX_ENTRY_NODES: usize = 250_000;
 const MAX_TEXT_REWRITE_BYTES: u64 = 16 * 1024 * 1024;
 const MODE_STAGING_DIR: u32 = 0o700;
 const MODE_STAGING_EXEC_FILE: u32 = 0o755;
@@ -1526,6 +1526,11 @@ fn stamp_single_elf_in_place(
 }
 
 fn is_executable_elf64(elf_bytes: &[u8], rel_posix: &str) -> Result<bool, StoreRelocateError> {
+    // MANTLEPROV01 provenance trailers and BPF LSM origin attestation apply to ELF64 executables;
+    // ELF32 compat binaries (e.g. 32-bit multilib Mesa) are relocated without ELF64 stamping.
+    if elf_bytes.get(4).copied() != Some(2) {
+        return Ok(false);
+    }
     if elf_bytes.len() < ELF64_MIN_HEADER_BYTES {
         return Err(StoreRelocateError::ProvenanceFailed {
             path: rel_posix.to_string(),
