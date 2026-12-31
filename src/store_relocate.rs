@@ -1145,9 +1145,12 @@ pub(crate) fn resolve_safe_store_symlink(
             // forbidden.
             return Ok((PathBuf::from("/dev/null"), false));
         }
-        if matches!(target_utf8, "/usr/bin" | "/usr/sbin" | "/usr/lib" | "/usr/lib32" | "/usr/lib64" | "/usr/libexec") {
-            // Standard Nixpkgs `buildFHSEnv` usr-merge rootfs symlinks (e.g. `bin -> /usr/bin`,
-            // `lib64 -> /usr/lib64`). Strictly limited to those 6 canonical FHS usr-merge roots.
+        if matches!(
+            target_utf8,
+            "/usr/bin" | "/usr/sbin" | "/usr/lib" | "/usr/lib32" | "/usr/lib64" | "/usr/libexec" | "/proc/mounts"
+        ) {
+            // Standard Nixpkgs `buildFHSEnv` usr-merge and `etc/mtab -> /proc/mounts` rootfs
+            // symlinks. Strictly limited to those 7 canonical Linux FHS targets.
             return Ok((PathBuf::from(target_utf8), false));
         }
         if let Some(canonical_etc) =
@@ -3032,6 +3035,16 @@ mod tests {
         .expect("canonical /usr/bin FHS symlink must be preserved");
         assert_eq!(fhs_target, PathBuf::from("/usr/bin"));
         assert!(!fhs_changed);
+
+        let (mtab_target, mtab_changed) = resolve_safe_store_symlink(
+            Path::new("/nix/store/6iwas20829bbhaglhnqr7mk9i98q8wv0-cables-0.10.6-fhsenv-rootfs"),
+            Path::new("etc/mtab"),
+            Path::new("/proc/mounts"),
+            "/mantle/store",
+        )
+        .expect("canonical /proc/mounts mtab symlink must be preserved");
+        assert_eq!(mtab_target, PathBuf::from("/proc/mounts"));
+        assert!(!mtab_changed);
 
         let bad_usr = resolve_safe_store_symlink(
             Path::new("/nix/store/6iwas20829bbhaglhnqr7mk9i98q8wv0-cables-0.10.6-fhsenv-rootfs"),
