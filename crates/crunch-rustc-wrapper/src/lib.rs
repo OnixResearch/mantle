@@ -311,7 +311,7 @@ pub fn declared_input_digest_blake3(path: &Path, kind: DeclaredInputKind, limit_
     assert!(!path.as_os_str().is_empty());
     assert!(limit_bytes > 0);
     match kind {
-        DeclaredInputKind::File => hash_file_bounded(path, limit_bytes),
+        DeclaredInputKind::File => hash_procmacro_or_file_bounded(path, limit_bytes),
         DeclaredInputKind::Directory => hash_directory_bounded(path, limit_bytes),
     }
 }
@@ -1096,7 +1096,7 @@ fn admit_synthesized_cargo_request(
         if !seen_extra_paths.insert(ext_text.clone()) {
             continue;
         }
-        let Ok(digest) = hash_file_bounded(&resolved, context.policy.limits.artifact_bytes) else {
+        let Ok(digest) = hash_procmacro_or_file_bounded(&resolved, context.policy.limits.artifact_bytes) else {
             return fail(WrapperBypassClass::InputMissing);
         };
         dependency_artifacts.push(crunch_rust_cache_core::RustArtifactIdentity {
@@ -1147,7 +1147,7 @@ fn admit_synthesized_cargo_request(
             if !meta.file_type().is_file() {
                 continue;
             }
-            let Ok(digest) = hash_file_bounded(&entry_path, context.policy.limits.artifact_bytes) else {
+            let Ok(digest) = hash_procmacro_or_file_bounded(&entry_path, context.policy.limits.artifact_bytes) else {
                 return fail(WrapperBypassClass::InputUnclassified);
             };
             declared_inputs.push(DeclaredInput {
@@ -2207,41 +2207,79 @@ fn execute_compiler(
     stage_root: &Path,
     rewritten_arguments: &[String],
 ) -> Result<CompilerOutput, Error> {
+    let mut stdout_sink = std::io::sink();
+    let mut stderr_sink = std::io::sink();
+    execute_compiler_with_sinks(
+        context,
+        request,
+        declared_inputs,
+        stage_root,
+        rewritten_arguments,
+        &mut stdout_sink,
+        &mut stderr_sink,
+    )
+}
+
+fn execute_compiler_with_sinks(
+    context: &DaemonContext,
+    request: &WrapperRequest,
+    declared_inputs: &[DeclaredInput],
+    stage_root: &Path,
+    rewritten_arguments: &[String],
+    stdout_sink: &mut (dyn Write + Send),
+    stderr_sink: &mut (dyn Write + Send),
+) -> Result<CompilerOutput, Error> {
     if !enforcement_is_available(&context.policy) {
         return Err(Error::Policy("rustc-wrapper-sandbox-changed-before-execution".to_string()));
     }
+    assert!(context.policy.limits.elapsed_millis > 0);
+    let stdout_limit_bytes = usize::try_from(context.policy.limits.stdout_bytes)
+        .map_err(|_| Error::Bound("compiler-stdout-capacity-unrepresentable".to_string()))?;
+    let stderr_limit_bytes = usize::try_from(context.policy.limits.stderr_bytes)
+        .map_err(|_| Error::Bound("compiler-stderr-capacity-unrepresentable".to_string()))?;
     let mut command = sandbox_command(&context.policy, request, declared_inputs, stage_root, rewritten_arguments)?;
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|source| Error::Io {
         context: "spawn-sandboxed-compiler".to_string(),
         source,
     })?;
-    let stdout = child.stdout.take().ok_or_else(|| Error::Process("rustc-wrapper-stdout-pipe-missing".to_string()))?;
-    let stderr = child.stderr.take().ok_or_else(|| Error::Process("rustc-wrapper-stderr-pipe-missing".to_string()))?;
-    let stdout_limit_bytes = context.policy.limits.stdout_bytes;
-    let stderr_limit_bytes = context.policy.limits.stderr_bytes;
-    let stdout_reader = thread::spawn(move || read_stream_bounded(stdout, stdout_limit_bytes, "compiler-stdout"));
-    let stderr_reader = thread::spawn(move || read_stream_bounded(stderr, stderr_limit_bytes, "compiler-stderr"));
-    let (status, is_timeout) = wait_for_compiler(&mut child, context.policy.limits.elapsed_millis)?;
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| Error::Process("rustc-wrapper-stdout-reader-panicked".to_string()))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| Error::Process("rustc-wrapper-stderr-reader-panicked".to_string()))??;
-    let status = if is_timeout { EXIT_TIMEOUT } else { exit_code(status) };
-    if is_timeout {
+    let streamed = procmacro_stream::stream_pipes_with_tee(
+        &mut child,
+        stdout_sink,
+        stderr_sink,
+        procmacro_stream::StreamTeeConfig {
+            max_stdout_capture_bytes: stdout_limit_bytes,
+            max_stderr_capture_bytes: stderr_limit_bytes,
+            timeout: Some(Duration::from_millis(context.policy.limits.elapsed_millis)),
+            preserve_complete_lines: true,
+            post_exit_drain_timeout: procmacro_stream::DEFAULT_POST_EXIT_DRAIN_TIMEOUT,
+            poll_interval: Duration::from_millis(CHILD_POLL_MILLIS),
+        },
+    )
+    .map_err(|error| match error {
+        procmacro_stream::ProcMacroStreamError::Io { context, source } => Error::Io {
+            context: context.to_string(),
+            source,
+        },
+        other => Error::Process(format!("rustc-wrapper-stream:{other}")),
+    })?;
+    let status = if streamed.did_timeout {
+        EXIT_TIMEOUT
+    } else {
+        exit_code(streamed.status)
+    };
+    if streamed.did_timeout {
         assert_eq!(status, EXIT_TIMEOUT);
     }
-    assert!(context.policy.limits.elapsed_millis > 0);
     Ok(CompilerOutput {
         status,
-        stdout,
-        stderr,
-        did_timeout: is_timeout,
+        stdout: streamed.stdout_captured,
+        stderr: streamed.stderr_captured,
+        did_timeout: streamed.did_timeout,
     })
 }
 
+#[cfg(test)]
 fn wait_for_compiler(child: &mut std::process::Child, timeout_millis: u64) -> Result<(ExitStatus, bool), Error> {
     let poll_count_max = timeout_millis
         .checked_div(CHILD_POLL_MILLIS)
@@ -4173,39 +4211,6 @@ fn read_opened_file_bounded(mut file: fs::File, limit: u64, context: &str) -> Re
     Ok(bytes)
 }
 
-fn read_stream_bounded(mut stream: impl Read, limit: u64, context: &str) -> Result<Vec<u8>, Error> {
-    let output_capacity_bytes =
-        usize::try_from(limit).map_err(|_| Error::Bound(format!("{context}-capacity-unrepresentable")))?;
-    let mut output = Vec::with_capacity(output_capacity_bytes);
-    let mut buffer = [0_u8; READ_BUFFER_BYTES];
-    let read_buffer_bytes =
-        u64::try_from(READ_BUFFER_BYTES).map_err(|_| Error::Bound(format!("{context}-buffer-size-unrepresentable")))?;
-    let iteration_count_max = limit
-        .checked_div(read_buffer_bytes)
-        .and_then(|count| count.checked_add(EXTRA_EOF_READ_ITERATIONS))
-        .ok_or_else(|| Error::Bound(format!("{context}-iteration-count-overflow")))?;
-    for _ in 0..iteration_count_max {
-        let count = stream.read(&mut buffer).map_err(|source| Error::Io {
-            context: format!("read-{context}"),
-            source,
-        })?;
-        if count == 0 {
-            break;
-        }
-        let next = u64::try_from(output.len())
-            .ok()
-            .and_then(|current| current.checked_add(u64::try_from(count).ok()?))
-            .ok_or_else(|| Error::Bound(format!("{context}-size-overflow")))?;
-        if next > limit {
-            return Err(Error::Bound(format!("{context}-too-large")));
-        }
-        output.extend_from_slice(&buffer[..count]);
-    }
-    assert!(u64::try_from(output.len()).is_ok_and(|size| size <= limit));
-    assert!(output.len() <= output_capacity_bytes);
-    Ok(output)
-}
-
 fn hash_directory_bounded(root: &Path, limit_bytes: u64) -> Result<String, Error> {
     let max_entries = usize::try_from(crunch_rust_cache_core::MAX_TREE_ENTRIES)
         .map_err(|_| Error::Bound("rustc-wrapper-directory-entry-limit-unrepresentable".to_string()))?;
@@ -4473,6 +4478,27 @@ fn hash_file_bounded(path: &Path, limit: u64) -> Result<String, Error> {
     assert!(total_bytes <= limit);
     assert!(iteration_count_max >= EXTRA_EOF_READ_ITERATIONS);
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_procmacro_or_file_bounded(path: &Path, limit: u64) -> Result<String, Error> {
+    if path.extension().and_then(OsStr::to_str) == Some("so") {
+        let identity = procmacro_stream::compute_procmacro_file_id(
+            path,
+            &crunch_rust_cache_core::procmacro_id::ElfDylibIdPolicy::default(),
+            limit,
+        )
+        .map_err(|error| match error {
+            procmacro_stream::ProcMacroStreamError::FileTooLarge { .. }
+            | procmacro_stream::ProcMacroStreamError::ZeroMaxBytes => Error::Bound(error.to_string()),
+            procmacro_stream::ProcMacroStreamError::Io { context, source } => Error::Io {
+                context: context.to_string(),
+                source,
+            },
+            other => Error::Policy(other.to_string()),
+        })?;
+        return Ok(identity.digest_hex);
+    }
+    hash_file_bounded(path, limit)
 }
 
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T, limit: u64) -> Result<(), Error> {
