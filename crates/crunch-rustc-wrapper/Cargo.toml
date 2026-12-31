@@ -43,3 +43,7 @@ path = "src/bin/mantle-rust-wait-wrapper.rs"
 [[bin]]
 name = "mantle-rust-cache-quorum"
 path = "src/bin/mantle-rust-cache-quorum.rs"
+
+[[bin]]
+name = "mantle-gocache-prog"
+path = "src/bin/mantle-gocache-prog.rs"
