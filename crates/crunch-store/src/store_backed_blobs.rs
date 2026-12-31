@@ -341,7 +341,7 @@ pub fn validate_store_backed_relative_path(relative_path: &str) -> Result<(), Er
     if relative_path.starts_with('/')
         || relative_path.ends_with('/')
         || relative_path.contains('\0')
-        || relative_path.contains('\\')
+        || (cfg!(windows) && relative_path.contains('\\'))
         || relative_path.contains("//")
     {
         return Err(Error::BlobService(format!("invalid store-backed blob relative path '{relative_path}'")));
@@ -592,7 +592,6 @@ mod tests {
             "a/../b",
             "a/./b",
             "a//b",
-            "a\\b",
             "a\0b",
             "a/",
         ] {
@@ -601,6 +600,14 @@ mod tests {
                 "expected invalid relative path to be rejected: {bad:?}"
             );
         }
+        #[cfg(not(windows))]
+        assert!(
+            validate_store_backed_relative_path(
+                "6qqq5prql4952z0wfm5ymjfr7cx4ab7z-systemd-262/example/systemd/system/system-systemd\\x2dcryptsetup.slice"
+            )
+            .is_ok(),
+            "POSIX systemd escaped unit filenames containing literal backslashes must be accepted"
+        );
 
         let temp = tempfile::tempdir().expect("tempdir");
         let state_dir = temp.path().join("state");
