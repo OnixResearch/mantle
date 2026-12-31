@@ -70,8 +70,7 @@ pub use crate::store_relocate::RelocateStoreEntryReceipt;
 use crate::store_relocate::RelocateStoreEntryRequest;
 pub use crate::store_relocate::SigningKey;
 pub use crate::store_relocate::StoreRelocateError;
-use crate::store_relocate::file_contains_nix_store_bytes;
-use crate::store_relocate::is_non_host_firmware_elf_path;
+use crate::store_relocate::is_clean_passthrough_elf;
 use crate::store_relocate::relocate_store_entry_immutable;
 use crate::store_relocate::resolve_safe_store_symlink;
 
@@ -657,12 +656,32 @@ pub fn graduate_closure(
         relocate_entries_in_parallel(&work_items, &dest_store_path, request.provenance.as_ref(), request.max_jobs)?;
     let newly_graduated_set: BTreeSet<String> = graduated_entries.iter().map(|rec| rec.entry_name.clone()).collect();
 
+    let mut source_store_roots: Vec<PathBuf> = Vec::new();
+    for root_str in &normalized_roots {
+        if let Some(parent) = Path::new(root_str).parent()
+            && parent != dest_store_path
+            && !source_store_roots.iter().any(|p| p == parent)
+        {
+            source_store_roots.push(parent.to_path_buf());
+        }
+    }
+    for extra in request.extra_source_stores {
+        if *extra != dest_store_path && !source_store_roots.iter().any(|p| p == extra) {
+            source_store_roots.push(extra.clone());
+        }
+    }
+    let nix_store = PathBuf::from(NIX_STORE_PREFIX);
+    if dest_store_path != nix_store && !source_store_roots.iter().any(|p| p == &nix_store) {
+        source_store_roots.push(nix_store);
+    }
+
     let expected_signer_vk = request.provenance.as_ref().map(|prov| prov.signing_key.verifying_key());
     let verification = verify_closure_post_graduation(
         &graph.topological_entries,
         &newly_graduated_set,
         &dest_store_path,
         &normalized_dest,
+        &source_store_roots,
         expected_signer_vk.as_ref(),
         request.provenance.is_some(),
     )?;
@@ -993,7 +1012,7 @@ fn resolve_dependency_on_disk(
             path: dest_candidate.display().to_string(),
             detail: err.to_string(),
         })?;
-        if meta.is_dir() || meta.is_file() {
+        if meta.is_dir() || meta.is_file() || meta.file_type().is_symlink() {
             return Ok(Some((dest_candidate, true)));
         }
     }
@@ -1005,7 +1024,7 @@ fn resolve_dependency_on_disk(
                 path: candidate.display().to_string(),
                 detail: err.to_string(),
             })?;
-            if meta.is_dir() || meta.is_file() {
+            if meta.is_dir() || meta.is_file() || meta.file_type().is_symlink() {
                 return Ok(Some((candidate, false)));
             }
         }
@@ -1025,6 +1044,16 @@ fn scan_entry_for_store_references(
     })?;
     let mut refs: BTreeSet<String> = BTreeSet::new();
 
+    if meta.file_type().is_symlink() {
+        let raw_target = fs::read_link(entry_path).map_err(|err| ClosureGraduateError::Io {
+            path: entry_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if let Some(target_str) = raw_target.to_str() {
+            extract_store_entries_from_text(target_str, scan_prefixes, &mut refs);
+        }
+        return Ok(refs);
+    }
     if meta.is_file() {
         scan_regular_file_for_references(entry_path, None, scan_prefixes, &mut refs)?;
         return Ok(refs);
@@ -1107,18 +1136,13 @@ fn scan_regular_file_for_references(
     refs: &mut BTreeSet<String>,
 ) -> Result<(), ClosureGraduateError> {
     if has_elf_magic(file_path)? {
-        if rel_posix.is_some_and(is_non_host_firmware_elf_path) {
-            let has_nix = file_contains_nix_store_bytes(file_path).map_err(|err| ClosureGraduateError::Io {
+        let passthrough = is_clean_passthrough_elf(file_path, rel_posix).map_err(|err| {
+            ClosureGraduateError::ElfInspectionFailed {
                 path: file_path.display().to_string(),
                 detail: err.to_string(),
-            })?;
-            if has_nix {
-                return Err(ClosureGraduateError::ElfInspectionFailed {
-                    path: file_path.display().to_string(),
-                    detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
-                        .to_string(),
-                });
             }
+        })?;
+        if passthrough {
             return Ok(());
         }
         scan_elf64_references(file_path, scan_prefixes, refs)?;
@@ -1443,6 +1467,7 @@ fn verify_closure_post_graduation(
     newly_graduated: &BTreeSet<String>,
     dest_store_path: &Path,
     normalized_dest: &str,
+    source_store_roots: &[PathBuf],
     expected_signer_vk: Option<&VerifyingKey>,
     stamping_enabled: bool,
 ) -> Result<PostGraduationVerification, ClosureGraduateError> {
@@ -1465,18 +1490,13 @@ fn verify_closure_post_graduation(
             if !has_elf_magic(&abs_file)? {
                 continue;
             }
-            if rel_posix.as_deref().is_some_and(is_non_host_firmware_elf_path) {
-                let has_nix = file_contains_nix_store_bytes(&abs_file).map_err(|err| ClosureGraduateError::Io {
+            let passthrough = is_clean_passthrough_elf(&abs_file, rel_posix.as_deref()).map_err(|err| {
+                ClosureGraduateError::ElfInspectionFailed {
                     path: abs_file.display().to_string(),
                     detail: err.to_string(),
-                })?;
-                if has_nix {
-                    return Err(ClosureGraduateError::ElfInspectionFailed {
-                        path: abs_file.display().to_string(),
-                        detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
-                            .to_string(),
-                    });
                 }
+            })?;
+            if passthrough {
                 continue;
             }
             let witness =
@@ -1494,11 +1514,13 @@ fn verify_closure_post_graduation(
             }
 
             if let Some(runpath) = witness.runpath() {
-                let checked = verify_runpath_list_present(&abs_file, runpath, dest_store_path, &dest_slash)?;
+                let checked =
+                    verify_runpath_list_present(&abs_file, runpath, dest_store_path, &dest_slash, source_store_roots)?;
                 runpath_dirs_verified = runpath_dirs_verified.saturating_add(checked);
             }
             if let Some(rpath) = witness.rpath() {
-                let checked = verify_runpath_list_present(&abs_file, rpath, dest_store_path, &dest_slash)?;
+                let checked =
+                    verify_runpath_list_present(&abs_file, rpath, dest_store_path, &dest_slash, source_store_roots)?;
                 runpath_dirs_verified = runpath_dirs_verified.saturating_add(checked);
             }
 
@@ -1588,12 +1610,14 @@ fn verify_runpath_list_present(
     colon_list: &str,
     dest_store_path: &Path,
     dest_slash: &str,
+    source_store_roots: &[PathBuf],
 ) -> Result<usize, ClosureGraduateError> {
     let mut verified_count: usize = 0;
     for raw_dir in colon_list.split(':') {
         if raw_dir.is_empty() {
             continue;
         }
+        let is_origin = raw_dir.starts_with("$ORIGIN");
         let candidate: Option<PathBuf> = if raw_dir.starts_with(dest_slash) {
             let path = PathBuf::from(raw_dir);
             if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -1603,7 +1627,7 @@ fn verify_runpath_list_present(
                 });
             }
             Some(path)
-        } else if raw_dir.starts_with("$ORIGIN") {
+        } else if is_origin {
             resolve_origin_path(elf_path, raw_dir, dest_store_path)
         } else {
             None
@@ -1613,6 +1637,15 @@ fn verify_runpath_list_present(
             let is_valid_dir =
                 dir_path.starts_with(dest_store_path) && fs::metadata(&dir_path).map(|m| m.is_dir()).unwrap_or(false);
             if !is_valid_dir {
+                if is_preexisting_absent_runpath_dir(
+                    elf_path,
+                    &dir_path,
+                    is_origin,
+                    dest_store_path,
+                    source_store_roots,
+                ) {
+                    continue;
+                }
                 return Err(ClosureGraduateError::MissingRunpathDependency {
                     elf_path: elf_path.to_path_buf(),
                     runpath_dir: raw_dir.to_string(),
@@ -1622,6 +1655,67 @@ fn verify_runpath_list_present(
         }
     }
     Ok(verified_count)
+}
+
+/// Returns `true` ONLY when a missing RUNPATH directory inside `dest_store_path` is a
+/// pre-existing absent subdirectory from upstream Nixpkgs (for example `fontconfig-bin/lib`,
+/// `$ORIGIN/libixion`, `$ORIGIN/../shiboken6/`, or `$ORIGIN/../../lib`), verified against the
+/// original source store:
+/// - For absolute `<dest_store>/<target_entry>/<subpath>` paths, `<dest_store>/<target_entry>` MUST
+///   exist in `dest_store_path`, `<source_store>/<target_entry>` MUST exist in a source store, AND
+///   `<source_store>/<target_entry>/<subpath>` MUST NOT exist as a directory there.
+/// - For `$ORIGIN/...` paths, the ELF's own `<source_store>/<elf_entry>` MUST exist in a source
+///   store AND the equivalent resolved directory MUST NOT exist as a directory in that source store
+///   either.
+fn is_preexisting_absent_runpath_dir(
+    elf_path: &Path,
+    dest_dir_path: &Path,
+    is_origin: bool,
+    dest_store_path: &Path,
+    source_store_roots: &[PathBuf],
+) -> bool {
+    let Ok(rel_from_dest) = dest_dir_path.strip_prefix(dest_store_path) else {
+        return false;
+    };
+    let mut comps = rel_from_dest.components();
+    let Some(Component::Normal(first_comp)) = comps.next() else {
+        return false;
+    };
+    if !is_origin {
+        // For absolute `<dest_store>/<entry>/<subpath>` paths, ONLY exempt the well-known Nixpkgs
+        // split-output artifact where a `-bin` output (e.g. `fontconfig-2.18.3-bin`) is listed as
+        // `<entry>/lib` in `DT_RUNPATH` even though `<entry>` has no `lib/` directory in the
+        // source store either. Never exempt 32-`e` CA placeholders or arbitrary missing subdirs.
+        let Some(entry_str) = first_comp.to_str() else {
+            return false;
+        };
+        if is_nixpkgs_ca_placeholder_entry(entry_str) || !entry_str.ends_with("-bin") {
+            return false;
+        }
+        let rest: PathBuf = comps.collect();
+        if rest != Path::new("lib") {
+            return false;
+        }
+        if !dest_store_path.join(first_comp).exists() {
+            return false;
+        }
+        return source_store_roots.iter().any(|src_store| {
+            src_store.join(first_comp).exists()
+                && !fs::metadata(src_store.join(rel_from_dest)).map(|m| m.is_dir()).unwrap_or(false)
+        });
+    }
+
+    // For `$ORIGIN/...`, check relative to the ELF's own entry in the source store.
+    let Ok(elf_rel) = elf_path.strip_prefix(dest_store_path) else {
+        return false;
+    };
+    let Some(Component::Normal(elf_entry)) = elf_rel.components().next() else {
+        return false;
+    };
+    source_store_roots.iter().any(|src_store| {
+        src_store.join(elf_entry).exists()
+            && !fs::metadata(src_store.join(rel_from_dest)).map(|m| m.is_dir()).unwrap_or(false)
+    })
 }
 
 fn resolve_origin_path(elf_path: &Path, value: &str, dest_store_path: &Path) -> Option<PathBuf> {
@@ -1842,6 +1936,9 @@ fn collect_sorted_entry_files(entry_root: &Path) -> Result<Vec<(PathBuf, Option<
         path: entry_root.display().to_string(),
         detail: err.to_string(),
     })?;
+    if meta.file_type().is_symlink() {
+        return Ok(Vec::new());
+    }
     if meta.is_file() {
         return Ok(vec![(entry_root.to_path_buf(), None)]);
     }

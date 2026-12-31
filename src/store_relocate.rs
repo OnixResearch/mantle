@@ -292,10 +292,19 @@ pub fn relocate_store_entry_immutable(
     }
 
     let mut stage = StageDirGuard::create(&dest_store_path)?;
-    let is_source_dir = source_meta.is_dir();
 
-    if is_source_dir {
+    if source_meta.is_dir() {
         relocate_directory_entry(
+            &cleaned_source,
+            &source_basename,
+            &package_name,
+            &normalized_dest,
+            &dest_store_path,
+            &mut stage,
+            request,
+        )
+    } else if source_meta.file_type().is_symlink() {
+        relocate_symlink_entry(
             &cleaned_source,
             &source_basename,
             &package_name,
@@ -506,6 +515,80 @@ fn relocate_single_file_entry(
     })
 }
 
+fn relocate_symlink_entry(
+    cleaned_source: &Path,
+    source_basename: &str,
+    package_name: &str,
+    normalized_dest: &str,
+    dest_store_path: &Path,
+    stage: &mut StageDirGuard,
+    request: &RelocateStoreEntryRequest<'_>,
+) -> Result<RelocateStoreEntryReceipt, StoreRelocateError> {
+    let raw_target = fs::read_link(cleaned_source).map_err(|err| StoreRelocateError::Io {
+        path: cleaned_source.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let source_store_str = cleaned_source
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != "/");
+    let raw_target_str = raw_target.to_str().ok_or_else(|| {
+        StoreRelocateError::InvalidSourcePath(format!(
+            "top-level symlink store entry '{}' has non-UTF-8 target",
+            cleaned_source.display()
+        ))
+    })?;
+    let canonical_target = validate_canonical_sibling_store_target(raw_target_str, normalized_dest, source_store_str)
+        .ok_or_else(|| StoreRelocateError::UnsafeSymlink {
+        path: source_basename.to_string(),
+        target: raw_target_str.to_string(),
+    })?;
+    let was_retargeted = canonical_target != raw_target_str;
+
+    let staged_link = stage.path().join("entry");
+    create_symlink(Path::new(&canonical_target), &staged_link)?;
+
+    let final_nar = observe_nar_sha256_and_blake3(&staged_link)?;
+    let final_entry_name = resolve_final_entry_name(
+        request.preserve_basename,
+        source_basename,
+        package_name,
+        &final_nar.sha256,
+        normalized_dest,
+    )?;
+    let final_dest_path = dest_store_path.join(&final_entry_name);
+    ensure_destination_absent(&final_dest_path)?;
+    publish_no_replace(&staged_link, &final_dest_path)?;
+    fsync_directory(dest_store_path)?;
+
+    Ok(RelocateStoreEntryReceipt {
+        schema: STORE_RELOCATE_RECEIPT_SCHEMA_V1.to_string(),
+        source_path: cleaned_source.to_path_buf(),
+        dest_store: dest_store_path.to_path_buf(),
+        dest_path: final_dest_path,
+        package_name: package_name.to_string(),
+        preserved_basename: request.preserve_basename,
+        nar_size: final_nar.nar_size,
+        nar_sha256: NixHash::Sha256(final_nar.sha256).to_sri_string(),
+        nar_blake3: HEXLOWER.encode(&final_nar.blake3),
+        elf_files_processed: 0,
+        elf_files_relocated: 0,
+        elf_executables_stamped: 0,
+        scripts_rewritten: 0,
+        systemd_units_rewritten: 0,
+        symlinks_retargeted: usize::from(was_retargeted),
+        symlinks_preserved: usize::from(!was_retargeted),
+        non_elf_files_copied: 0,
+        reflinked_files: 0,
+        hardlinked_files: 0,
+        copied_files: 0,
+        cow_bytes_saved: 0,
+        read_only_enforced: true,
+        adopted: None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Staging guard, validation, copying, symlink retargeting, text rewriting
 // ---------------------------------------------------------------------------
@@ -661,12 +744,22 @@ fn validate_source_path(source_path: &Path) -> Result<fs::Metadata, StoreRelocat
         StoreRelocateError::InvalidSourcePath(format!("cannot stat '{}': {err}", source_path.display()))
     })?;
     if meta.file_type().is_symlink() {
-        return Err(StoreRelocateError::InvalidSourcePath(format!(
-            "source path '{}' must not be a raw symlink; pass the concrete store entry path",
-            source_path.display()
-        )));
-    }
-    if !meta.is_dir() && !meta.is_file() {
+        let source_store_str = source_path
+            .parent()
+            .and_then(|p| p.to_str())
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty() && *s != "/");
+        let is_valid_store_symlink = fs::read_link(source_path)
+            .ok()
+            .and_then(|t| t.to_str().map(str::to_string))
+            .is_some_and(|t| validate_canonical_sibling_store_target(&t, NIX_STORE_PREFIX, source_store_str).is_some());
+        if !is_valid_store_symlink {
+            return Err(StoreRelocateError::InvalidSourcePath(format!(
+                "source path '{}' must not be a raw symlink; pass the concrete store entry path",
+                source_path.display()
+            )));
+        }
+    } else if !meta.is_dir() && !meta.is_file() {
         return Err(StoreRelocateError::InvalidSourcePath(format!(
             "source path '{}' must be a directory or regular file",
             source_path.display()
@@ -843,14 +936,7 @@ fn stage_regular_file_with_cow(
 
     match sniff_file_header(src)? {
         FileHeaderKind::Elf => {
-            if rel_posix.is_some_and(is_non_host_firmware_elf_path) {
-                if file_contains_nix_store_bytes(src)? {
-                    return Err(StoreRelocateError::ElfRelocationFailed {
-                        path: src.display().to_string(),
-                        detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
-                            .to_string(),
-                    });
-                }
+            if is_clean_passthrough_elf(src, rel_posix)? {
                 stats.non_elf_files_copied = stats.non_elf_files_copied.saturating_add(1);
                 stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
                 return Ok(());
@@ -1058,6 +1144,11 @@ pub(crate) fn resolve_safe_store_symlink(
             // /dev/null`). Strictly exact `/dev/null` only; every other `/dev/*` path remains
             // forbidden.
             return Ok((PathBuf::from("/dev/null"), false));
+        }
+        if matches!(target_utf8, "/usr/bin" | "/usr/sbin" | "/usr/lib" | "/usr/lib32" | "/usr/lib64" | "/usr/libexec") {
+            // Standard Nixpkgs `buildFHSEnv` usr-merge rootfs symlinks (e.g. `bin -> /usr/bin`,
+            // `lib64 -> /usr/lib64`). Strictly limited to those 6 canonical FHS usr-merge roots.
+            return Ok((PathBuf::from(target_utf8), false));
         }
         if let Some(canonical_etc) =
             validate_canonical_readonly_etc_target(target_utf8, normalized_dest, source_store_str)
@@ -1367,6 +1458,46 @@ fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -
 
 pub(crate) fn is_non_host_firmware_elf_path(rel_posix: &str) -> bool {
     rel_posix.starts_with("lib/firmware/")
+}
+
+/// Returns `Ok(true)` when `path` is a hardware firmware ELF under `lib/firmware/` or a
+/// genuine foreign-architecture prebuilt ELF (e.g. `EM_ARM`, `EM_RISCV`, `EM_LOONGARCH`
+/// inside multi-arch npm/wheel packages) that contains zero `/nix/store/` references and can
+/// therefore be preserved verbatim without host relocation.
+///
+/// Fails closed with [`StoreRelocateError::ElfRelocationFailed`] if any `/nix/store/` byte
+/// sequence is present in the blob.
+pub(crate) fn is_clean_passthrough_elf(path: &Path, rel_posix: Option<&str>) -> Result<bool, StoreRelocateError> {
+    let is_firmware = rel_posix.is_some_and(is_non_host_firmware_elf_path);
+    let is_foreign = if is_firmware {
+        false
+    } else {
+        let mut file = fs::File::open(path).map_err(|err| StoreRelocateError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        let mut header = [0u8; crate::elf_relocate::ELF_ARCH_SNIFF_BYTES];
+        let n = file.read(&mut header).map_err(|err| StoreRelocateError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        crate::elf_relocate::is_foreign_arch_elf_header(&header[..n])
+    };
+    if !is_firmware && !is_foreign {
+        return Ok(false);
+    }
+    if file_contains_nix_store_bytes(path)? {
+        let kind = if is_firmware {
+            "firmware ELF blob under lib/firmware/"
+        } else {
+            "foreign-architecture ELF binary"
+        };
+        return Err(StoreRelocateError::ElfRelocationFailed {
+            path: path.display().to_string(),
+            detail: format!("{kind} unexpectedly contains /nix/store/ reference"),
+        });
+    }
+    Ok(true)
 }
 
 pub(crate) fn file_contains_nix_store_bytes(path: &Path) -> Result<bool, StoreRelocateError> {
@@ -2890,5 +3021,64 @@ mod tests {
         })
         .expect_err("firmware blob containing /nix/store/ must fail closed");
         assert!(matches!(err, StoreRelocateError::ElfRelocationFailed { .. }));
+
+        // FHS usr-merge symlinks (`buildFHSEnv`) allowed strictly for canonical `/usr/*` roots.
+        let (fhs_target, fhs_changed) = resolve_safe_store_symlink(
+            Path::new("/nix/store/6iwas20829bbhaglhnqr7mk9i98q8wv0-cables-0.10.6-fhsenv-rootfs"),
+            Path::new("bin"),
+            Path::new("/usr/bin"),
+            "/mantle/store",
+        )
+        .expect("canonical /usr/bin FHS symlink must be preserved");
+        assert_eq!(fhs_target, PathBuf::from("/usr/bin"));
+        assert!(!fhs_changed);
+
+        let bad_usr = resolve_safe_store_symlink(
+            Path::new("/nix/store/6iwas20829bbhaglhnqr7mk9i98q8wv0-cables-0.10.6-fhsenv-rootfs"),
+            Path::new("bin"),
+            Path::new("/usr/bin/sh"),
+            "/mantle/store",
+        )
+        .expect_err("non-root /usr/* symlink must still fail closed");
+        assert!(matches!(bad_usr, StoreRelocateError::UnsafeSymlink { .. }));
+
+        // Foreign-architecture clean ELF (EM_ARM=40) passes through; with `/nix/store/` fails closed.
+        let foreign_entry = fake_nix.join("lgg9i25h4cc7cyqrcmy7131w6jfkxk9h-koffi-arm-0.7.0");
+        let foreign_dest = temp.path().join("foreign-dest");
+        fs::create_dir_all(foreign_entry.join("lib")).expect("mkdir foreign");
+        let mut arm_elf = vec![0u8; 64];
+        arm_elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        arm_elf[4] = 1; // ELFCLASS32
+        arm_elf[5] = 1; // ELFDATA2LSB
+        arm_elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        arm_elf[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        fs::write(foreign_entry.join("lib/koffi.node"), &arm_elf).expect("write arm elf");
+        let f_receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &foreign_entry,
+            dest_store: &foreign_dest,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("clean foreign-arch EM_ARM ELF must pass through");
+        assert!(f_receipt.dest_path.join("lib/koffi.node").is_file());
+        cleanup_readonly_dir(&f_receipt.dest_path);
+
+        // Top-level store-to-store symlink entry (e.g. `gcc-wrapper-16.2.0-man -> gcc-16.2.0-man`).
+        let sym_entry = fake_nix.join("6j71j4f4knh1kl65y1y0gq8378addngh-gcc-wrapper-16.2.0-man");
+        let sym_dest = temp.path().join("sym-dest");
+        std::os::unix::fs::symlink("/nix/store/vvsb7b3ra3z82ayay5wlp7wn10ggj98w-gcc-16.2.0-man", &sym_entry)
+            .expect("symlink top-level store entry");
+        let sym_receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &sym_entry,
+            dest_store: &sym_dest,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("store-to-store top-level symlink entry must relocate cleanly");
+        assert_eq!(sym_receipt.symlinks_retargeted, 1);
+        assert_eq!(
+            fs::read_link(&sym_receipt.dest_path).expect("read relocated link"),
+            sym_dest.join("vvsb7b3ra3z82ayay5wlp7wn10ggj98w-gcc-16.2.0-man")
+        );
     }
 }

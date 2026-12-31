@@ -143,6 +143,38 @@ impl ElfClass {
 /// and `e_type` (`offset 16..18`).
 pub(crate) const ELF_SNIFF_HEADER_BYTES: usize = 18;
 
+/// Number of leading ELF header bytes required to inspect `EI_CLASS`, `EI_DATA`,
+/// `e_type`, and `e_machine` (`offset 18..20`).
+pub(crate) const ELF_ARCH_SNIFF_BYTES: usize = 20;
+
+/// Returns `true` when `header` is a valid ELF executable/shared object (`ET_EXEC`/`ET_DYN`)
+/// targeting a foreign architecture (e.g. `EM_ARM`, `EM_RISCV`, `EM_LOONGARCH`, or big-endian
+/// ELF) rather than a host-relocatable little-endian `x86_64`/`aarch64`/`i386` binary.
+///
+/// Truncated headers or invalid `EI_CLASS`/`EI_DATA` return `false` so corrupt images still
+/// fail closed in downstream relocation/verification.
+pub(crate) fn is_foreign_arch_elf_header(header: &[u8]) -> bool {
+    if header.len() < ELF_ARCH_SNIFF_BYTES || header[..ELF_MAGIC.len()] != ELF_MAGIC {
+        return false;
+    }
+    let class = header[4];
+    if class != ELFCLASS32 && class != ELFCLASS64 {
+        return false;
+    }
+    let data = header[5];
+    let (e_type, e_machine) = match data {
+        ELFDATA2LSB => (u16::from_le_bytes([header[16], header[17]]), u16::from_le_bytes([header[18], header[19]])),
+        ELFDATA2MSB => (u16::from_be_bytes([header[16], header[17]]), u16::from_be_bytes([header[18], header[19]])),
+        _ => return false,
+    };
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return false;
+    }
+    let is_host_supported = data == ELFDATA2LSB
+        && matches!((class, e_machine), (ELFCLASS64, EM_X86_64 | EM_AARCH64) | (ELFCLASS32, EM_386));
+    !is_host_supported
+}
+
 /// Returns `true` when `header` starts with `\x7fELF` and is NOT a relocatable
 /// object file (`ET_REL`, such as `crt1.o`, `Mcrt1.o`, or `libasan_preinit.o`).
 ///

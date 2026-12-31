@@ -722,9 +722,9 @@ fn validate_store_path(store_path: &str) -> Result<(), ProvenanceError> {
     {
         return Err(ProvenanceError::InvalidStorePath(store_path.to_string()));
     }
-    let all_safe = store_path
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'@' | b'+' | b':'));
+    let all_safe = store_path.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'@' | b'+' | b':' | b'=')
+    });
     if !all_safe {
         return Err(ProvenanceError::InvalidStorePath(store_path.to_string()));
     }
