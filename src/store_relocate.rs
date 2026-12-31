@@ -15,12 +15,14 @@
 //!      or scheduled for `--stamp-hw-kind` provenance stamping are staged into freshly allocated
 //!      inodes (never hardlinked!), verifying zero `/nix/store/` references remain in `PT_INTERP`,
 //!      `DT_RUNPATH`, `DT_RPATH`, or `DT_NEEDED`.
-//!    - `#!` UTF-8 text scripts (zero NUL bytes) and
-//!      `lib/systemd/**/*.{service,socket,timer,target,path}` UTF-8 unit files containing
-//!      `/nix/store/` are staged as freshly rewritten bytes (never hardlinked!).
-//!    - Every untouched file (data files, headers, locales, unmodified unstamped ELFs, static
-//!      assets) is materialized zero-copy via `FICLONE` reflink -> canonical read-only hardlink
-//!      fallback -> byte copy, never writing or `chmod`ing through a hardlink.
+//!    - Any clean UTF-8 text file (zero NUL bytes, `<= MAX_TEXT_REWRITE_BYTES`, including `#!`
+//!      scripts, systemd units, D-Bus `.service`/`.conf`, `.pc`, `.cmake`, `.desktop`, gschemas,
+//!      and Python `_sysconfigdata`) containing `/nix/store/<32-char>-<name>` is staged as freshly
+//!      rewritten bytes (never hardlinked!).
+//!    - Every untouched file (binary blobs, files with NUL/invalid UTF-8, prose without concrete
+//!      store paths, unmodified unstamped ELFs, static assets) is materialized zero-copy via
+//!      `FICLONE` reflink -> canonical read-only hardlink fallback -> byte copy, never writing or
+//!      `chmod`ing through a hardlink.
 //! 4. Computes the deterministic 32-char nixbase32 fixed-output NAR store path via
 //!    [`crunch_nar::observe_path`] and [`crunch_store::derive_nix_fixed_nar_store_path`] (or
 //!    preserves the source basename when `--preserve-basename` is requested).
@@ -88,7 +90,9 @@ const STORE_HASH_CHARS: usize = 32;
 const MAX_STORE_PREFIX_BYTES: usize = 512;
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_ENTRY_NODES: usize = 250_000;
-const MAX_TEXT_REWRITE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TEXT_REWRITE_BYTES: u64 = 16 * 1024 * 1024;
+const BINARY_SNIFF_PREFIX_BYTES: usize = 4096;
+const MIN_CONCRETE_NIX_STORE_REF_BYTES: u64 = (NIX_STORE_SLASH.len() + STORE_HASH_CHARS + 2) as u64;
 const MODE_STAGING_DIR: u32 = 0o700;
 const MODE_STAGING_EXEC_FILE: u32 = 0o755;
 const MODE_STAGING_PLAIN_FILE: u32 = 0o644;
@@ -141,6 +145,7 @@ pub struct RelocateStoreEntryReceipt {
     pub elf_executables_stamped: usize,
     pub scripts_rewritten: usize,
     pub systemd_units_rewritten: usize,
+    pub text_files_rewritten: usize,
     pub symlinks_retargeted: usize,
     pub symlinks_preserved: usize,
     pub non_elf_files_copied: usize,
@@ -401,6 +406,7 @@ fn relocate_directory_entry(
         elf_executables_stamped,
         scripts_rewritten: stats.scripts_rewritten,
         systemd_units_rewritten: stats.systemd_units_rewritten,
+        text_files_rewritten: stats.text_files_rewritten,
         symlinks_retargeted: stats.symlinks_retargeted,
         symlinks_preserved: stats.symlinks_preserved,
         non_elf_files_copied: stats.non_elf_files_copied,
@@ -503,6 +509,7 @@ fn relocate_single_file_entry(
         elf_executables_stamped,
         scripts_rewritten: stats.scripts_rewritten,
         systemd_units_rewritten: 0,
+        text_files_rewritten: stats.text_files_rewritten,
         symlinks_retargeted: 0,
         symlinks_preserved: 0,
         non_elf_files_copied: stats.non_elf_files_copied,
@@ -577,6 +584,7 @@ fn relocate_symlink_entry(
         elf_executables_stamped: 0,
         scripts_rewritten: 0,
         systemd_units_rewritten: 0,
+        text_files_rewritten: 0,
         symlinks_retargeted: usize::from(was_retargeted),
         symlinks_preserved: usize::from(!was_retargeted),
         non_elf_files_copied: 0,
@@ -645,6 +653,7 @@ struct StageStats {
     elf_files_relocated: usize,
     scripts_rewritten: usize,
     systemd_units_rewritten: usize,
+    text_files_rewritten: usize,
     symlinks_retargeted: usize,
     symlinks_preserved: usize,
     non_elf_files_copied: usize,
@@ -976,23 +985,16 @@ fn stage_regular_file_with_cow(
         }
         header_kind => {
             stats.non_elf_files_copied = stats.non_elf_files_copied.saturating_add(1);
-            let is_systemd = rel_posix.is_some_and(is_systemd_unit_rel_path);
-            if is_systemd {
-                if let Some(rewritten) = prepare_utf8_text_rewrite(src, file_size, ctx.replacement_prefix, false)? {
-                    write_new_file_with_mode(dst, rewritten.as_bytes(), final_mode)?;
+            if let Some(rewritten) = prepare_utf8_text_rewrite(src, file_size, ctx.replacement_prefix)? {
+                write_new_file_with_mode(dst, rewritten.as_bytes(), final_mode)?;
+                if rel_posix.is_some_and(is_systemd_unit_rel_path) {
                     stats.systemd_units_rewritten = stats.systemd_units_rewritten.saturating_add(1);
-                    stats.copied_files = stats.copied_files.saturating_add(1);
-                } else {
-                    stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
-                }
-            } else if header_kind == FileHeaderKind::Shebang {
-                if let Some(rewritten) = prepare_utf8_text_rewrite(src, file_size, ctx.replacement_prefix, true)? {
-                    write_new_file_with_mode(dst, rewritten.as_bytes(), final_mode)?;
+                } else if header_kind == FileHeaderKind::Shebang {
                     stats.scripts_rewritten = stats.scripts_rewritten.saturating_add(1);
-                    stats.copied_files = stats.copied_files.saturating_add(1);
                 } else {
-                    stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+                    stats.text_files_rewritten = stats.text_files_rewritten.saturating_add(1);
                 }
+                stats.copied_files = stats.copied_files.saturating_add(1);
             } else {
                 stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
             }
@@ -1559,36 +1561,135 @@ pub(crate) fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
     false
 }
 
-/// Inspects a source file BEFORE copying and returns rewritten UTF-8 text ONLY if the file is
-/// clean UTF-8 text (zero NUL bytes, `<= MAX_TEXT_REWRITE_BYTES`) containing `/nix/store/`
-/// (and starting with `#!` when `require_shebang` is true). Returns `Ok(None)` when the file
-/// needs zero modification so the caller can zero-copy clone it.
+/// Returns `true` when `after_slash` begins with `<32-char-lowercase-alnum>-<valid-nix-name-char>`,
+/// matching concrete Nix store references (`/nix/store/<32-char>-<name>`) while leaving prose
+/// mentions of bare `/nix/store/` untouched.
+pub(crate) fn starts_with_concrete_store_entry(after_slash: &str) -> bool {
+    let bytes = after_slash.as_bytes();
+    if bytes.len() <= STORE_HASH_CHARS + 1 {
+        return false;
+    }
+    if !bytes[..STORE_HASH_CHARS].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return false;
+    }
+    if bytes[STORE_HASH_CHARS] != b'-' {
+        return false;
+    }
+    let first_name_byte = bytes[STORE_HASH_CHARS + 1];
+    first_name_byte.is_ascii_alphanumeric() || matches!(first_name_byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+}
+
+/// Returns `true` when `text` contains at least one concrete `/nix/store/<32-char>-<name>` path.
+pub(crate) fn contains_concrete_nix_store_ref(text: &str) -> bool {
+    let mut cursor = text;
+    while let Some(pos) = cursor.find(NIX_STORE_SLASH) {
+        let after_idx = pos.saturating_add(NIX_STORE_SLASH.len());
+        let Some(after) = cursor.get(after_idx..) else {
+            break;
+        };
+        if starts_with_concrete_store_entry(after) {
+            return true;
+        }
+        cursor = after;
+    }
+    false
+}
+
+/// Rewrites every concrete `/nix/store/<32-char>-<name>` prefix in `text` to
+/// `<replacement_prefix><32-char>-<name>`. Returns `None` without allocating if no concrete
+/// store path is present.
+fn rewrite_concrete_nix_store_refs(text: &str, replacement_prefix: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    let mut copy_from: usize = 0;
+    let mut search_from: usize = 0;
+
+    while let Some(rel_pos) = text[search_from..].find(NIX_STORE_SLASH) {
+        let match_start = search_from + rel_pos;
+        let after_slash = match_start + NIX_STORE_SLASH.len();
+        if starts_with_concrete_store_entry(&text[after_slash..]) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 64));
+            buf.push_str(&text[copy_from..match_start]);
+            buf.push_str(replacement_prefix);
+            copy_from = after_slash;
+        }
+        search_from = after_slash;
+    }
+
+    if let Some(mut buf) = out {
+        buf.push_str(&text[copy_from..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Reads a bounded clean UTF-8 text file (`<= max_bytes`, zero NUL bytes, valid UTF-8).
+/// Sniffs the first 4 KiB prefix first so binary files fail fast without multi-MiB allocations.
+pub(crate) fn read_clean_utf8_text_file(
+    src: &Path,
+    file_size: u64,
+    max_bytes: u64,
+) -> Result<Option<String>, StoreRelocateError> {
+    if file_size == 0 || file_size > max_bytes {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(src).map_err(|err| StoreRelocateError::Io {
+        path: src.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let mut prefix = [0u8; BINARY_SNIFF_PREFIX_BYTES];
+    let prefix_n = file.read(&mut prefix).map_err(|err| StoreRelocateError::Io {
+        path: src.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if prefix_n == 0 {
+        return Ok(None);
+    }
+    let head = &prefix[..prefix_n];
+    if head.contains(&0u8) {
+        return Ok(None);
+    }
+    if let Err(err) = std::str::from_utf8(head)
+        && err.error_len().is_some()
+    {
+        return Ok(None);
+    }
+
+    let capacity = usize::try_from(file_size).unwrap_or(prefix_n).min(max_bytes as usize);
+    let mut bytes = Vec::with_capacity(capacity.max(prefix_n));
+    bytes.extend_from_slice(head);
+
+    let remaining_cap = max_bytes.saturating_sub(prefix_n as u64).saturating_add(1);
+    file.take(remaining_cap).read_to_end(&mut bytes).map_err(|err| StoreRelocateError::Io {
+        path: src.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if bytes.len() as u64 > max_bytes || bytes.contains(&0u8) {
+        return Ok(None);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Inspects a regular non-ELF source file BEFORE copying and returns rewritten UTF-8 text ONLY if
+/// the file is clean UTF-8 text (zero NUL bytes, `<= MAX_TEXT_REWRITE_BYTES`) containing at least
+/// one concrete `/nix/store/<32-char>-<name>` store path. Returns `Ok(None)` when the file needs
+/// zero modification (binary, NUL, invalid UTF-8, oversized, or absent store paths) so the caller
+/// can zero-copy clone it.
 fn prepare_utf8_text_rewrite(
     src: &Path,
     file_size: u64,
     replacement_prefix: &str,
-    require_shebang: bool,
 ) -> Result<Option<String>, StoreRelocateError> {
-    if file_size > MAX_TEXT_REWRITE_BYTES {
+    if file_size < MIN_CONCRETE_NIX_STORE_REF_BYTES || file_size > MAX_TEXT_REWRITE_BYTES {
         return Ok(None);
     }
-    let bytes = fs::read(src).map_err(|err| StoreRelocateError::Io {
-        path: src.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    if bytes.contains(&0u8) {
-        return Ok(None);
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+    let Some(text) = read_clean_utf8_text_file(src, file_size, MAX_TEXT_REWRITE_BYTES)? else {
         return Ok(None);
     };
-    if require_shebang && !text.starts_with("#!") {
-        return Ok(None);
-    }
-    if !text.contains(NIX_STORE_SLASH) {
-        return Ok(None);
-    }
-    Ok(Some(text.replace(NIX_STORE_SLASH, replacement_prefix)))
+    Ok(rewrite_concrete_nix_store_refs(&text, replacement_prefix))
 }
 
 fn observe_nar_sha256_and_blake3(path: &Path) -> Result<ObservedNarDigests, StoreRelocateError> {
@@ -2329,9 +2430,14 @@ mod tests {
         let binary_blob = b"\x00\x01\x02/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/bin/raw\x00\xff";
         fs::write(src_entry.join("share/data.bin"), binary_blob).expect("write binary blob");
 
-        // 5. Plain text file (no #!, not systemd unit) containing /nix/store/ (MUST NOT be rewritten!)
+        // 5. Plain UTF-8 text file containing a concrete /nix/store/<32>-<name> ref (MUST be rewritten!)
         let plain_note = "recorded build input: /nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40\n";
         fs::write(src_entry.join("share/README.txt"), plain_note).expect("write readme");
+
+        // 5b. Plain UTF-8 prose mentioning bare /nix/store/ without a concrete store entry (MUST stay
+        // untouched!)
+        let prose_note = "Nix installs store paths under /nix/store/ by default.\n";
+        fs::write(src_entry.join("share/PROSE.txt"), prose_note).expect("write prose");
 
         // 6. Symlinks: one pointing to /nix/store/<x> and one safe relative symlink
         create_symlink(
@@ -2366,6 +2472,7 @@ mod tests {
         assert_eq!(receipt.elf_executables_stamped, 0);
         assert_eq!(receipt.scripts_rewritten, 1);
         assert_eq!(receipt.systemd_units_rewritten, 2);
+        assert_eq!(receipt.text_files_rewritten, 1);
         assert_eq!(receipt.symlinks_retargeted, 1);
         assert_eq!(receipt.symlinks_preserved, 1);
         assert!(receipt.read_only_enforced);
@@ -2423,9 +2530,13 @@ mod tests {
             PathBuf::from("../share/README.txt")
         );
 
-        // Verify binary blob and plain README.txt untouched (never corrupted!)
+        // Verify binary blob & bare prose untouched, while concrete UTF-8 text ref is rewritten!
         assert_eq!(fs::read(dest_entry.join("share/data.bin")).expect("read bin"), binary_blob);
-        assert_eq!(fs::read_to_string(dest_entry.join("share/README.txt")).expect("read txt"), plain_note);
+        assert_eq!(fs::read_to_string(dest_entry.join("share/PROSE.txt")).expect("read prose"), prose_note);
+        assert_eq!(
+            fs::read_to_string(dest_entry.join("share/README.txt")).expect("read txt"),
+            format!("recorded build input: {dest_prefix}/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40\n")
+        );
 
         // Verify read-only 0555/0444 permissions on destination
         #[cfg(unix)]
@@ -3170,5 +3281,114 @@ mod tests {
         )));
         assert!(!dbus_conf_txt.contains("/nix/store/"));
         cleanup_readonly_dir(&unit_receipt.dest_path);
+    }
+
+    #[test]
+    fn universal_utf8_text_rewriting_covers_pc_cmake_desktop_gschemas_sysconfigdata_and_skips_binary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let entry_name = "7m4k9p2q8r5s1v3w6x0y2z4b8c1d5f7g-multi-text-1.0";
+        let src_entry = fake_nix.join(entry_name);
+
+        for sub in [
+            "lib/pkgconfig",
+            "lib/cmake/Demo",
+            "share/applications",
+            "share/glib-2.0/schemas",
+            "lib/python3.12",
+            "share/docs",
+            "share/blobs",
+        ] {
+            fs::create_dir_all(src_entry.join(sub)).expect("mkdir");
+        }
+
+        let dep_hash = "aaaa1111aaaa1111aaaa1111aaaa1111-dep-2.0";
+        let py_hash = "bbbb2222bbbb2222bbbb2222bbbb2222-python3-3.12.9";
+
+        // 1. pkg-config .pc file
+        fs::write(
+            src_entry.join("lib/pkgconfig/demo.pc"),
+            format!("prefix=/nix/store/{entry_name}\nLibs: -L/nix/store/{dep_hash}/lib -ldep\n"),
+        )
+        .expect("write .pc");
+        // 2. CMake config file
+        fs::write(
+            src_entry.join("lib/cmake/Demo/DemoConfig.cmake"),
+            format!("set(DEMO_DEP_DIR \"/nix/store/{dep_hash}\")\n"),
+        )
+        .expect("write .cmake");
+        // 3. Freedesktop .desktop file
+        fs::write(
+            src_entry.join("share/applications/demo.desktop"),
+            format!(
+                "[Desktop Entry]\nExec=/nix/store/{entry_name}/bin/demo %U\nIcon=/nix/store/{dep_hash}/share/icon.svg\n"
+            ),
+        )
+        .expect("write .desktop");
+        // 4. GSettings XML schema
+        fs::write(
+            src_entry.join("share/glib-2.0/schemas/org.demo.gschema.xml"),
+            format!("<schemalist><schema><key name=\"helper\" type=\"s\"><default>'/nix/store/{dep_hash}/bin/helper'</default></key></schema></schemalist>\n"),
+        )
+        .expect("write gschema");
+        // 5. Python _sysconfigdata
+        fs::write(
+            src_entry.join("lib/python3.12/_sysconfigdata__linux_x86_64-linux-gnu.py"),
+            format!("build_time_vars = {{'BINDIR': '/nix/store/{py_hash}/bin', 'INCLUDEDIR': '/nix/store/{dep_hash}/include'}}\n"),
+        )
+        .expect("write _sysconfigdata");
+        // 6. Prose file mentioning bare /nix/store/ without 32-char hash -> zero-copy untouched!
+        let prose = "Documentation: Nix builds into /nix/store/ and links dependencies.\n";
+        fs::write(src_entry.join("share/docs/README.md"), prose).expect("write prose");
+        // 7. Binary file with NUL bytes containing a concrete /nix/store/<32>- path -> untouched!
+        let nul_bin = format!("\x00ELF_NOT\x00/nix/store/{dep_hash}/lib/libfoo.so\x00").into_bytes();
+        fs::write(src_entry.join("share/blobs/nul.dat"), &nul_bin).expect("write nul bin");
+        // 8. Invalid UTF-8 file (zero NUL bytes, bad 0xff byte) containing concrete store path ->
+        //    untouched!
+        let mut bad_utf8 = format!("/nix/store/{dep_hash}/bin/tool").into_bytes();
+        bad_utf8.push(0xff);
+        bad_utf8.push(0xfe);
+        fs::write(src_entry.join("share/blobs/latin1.dat"), &bad_utf8).expect("write invalid utf8");
+
+        enforce_read_only_tree_bottom_up(&src_entry).expect("lock source readonly");
+        let receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &src_entry,
+            dest_store: &dest_store,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("universal text relocate must succeed");
+
+        assert_eq!(receipt.text_files_rewritten, 5);
+        assert_eq!(receipt.scripts_rewritten, 0);
+        assert_eq!(receipt.systemd_units_rewritten, 0);
+        assert_eq!(
+            receipt.reflinked_files + receipt.hardlinked_files,
+            3,
+            "prose-only README.md + nul.dat + latin1.dat must take zero-copy CoW fast path"
+        );
+        assert_eq!(receipt.copied_files, 5);
+
+        let dest_prefix = dest_store.to_string_lossy();
+        for rel in [
+            "lib/pkgconfig/demo.pc",
+            "lib/cmake/Demo/DemoConfig.cmake",
+            "share/applications/demo.desktop",
+            "share/glib-2.0/schemas/org.demo.gschema.xml",
+            "lib/python3.12/_sysconfigdata__linux_x86_64-linux-gnu.py",
+        ] {
+            let content = fs::read_to_string(receipt.dest_path.join(rel)).expect("read rewritten text");
+            assert!(!content.contains("/nix/store/"), "{rel} must contain zero /nix/store/ refs: {content}");
+            assert!(content.contains(dest_prefix.as_ref()), "{rel} must reference dest_store: {content}");
+        }
+
+        // Untouched files must match byte-for-byte!
+        assert_eq!(fs::read_to_string(receipt.dest_path.join("share/docs/README.md")).expect("read prose"), prose);
+        assert_eq!(fs::read(receipt.dest_path.join("share/blobs/nul.dat")).expect("read nul.dat"), nul_bin);
+        assert_eq!(fs::read(receipt.dest_path.join("share/blobs/latin1.dat")).expect("read latin1.dat"), bad_utf8);
+
+        cleanup_readonly_dir(&src_entry);
+        cleanup_readonly_dir(&receipt.dest_path);
     }
 }

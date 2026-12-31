@@ -82,6 +82,20 @@ impl ElfClass {
         }
     }
 
+    const fn sym_size(self) -> usize {
+        match self {
+            Self::Elf32 => ELF32_SYM_SIZE,
+            Self::Elf64 => ELF64_SYM_SIZE,
+        }
+    }
+
+    const fn addr_size(self) -> usize {
+        match self {
+            Self::Elf32 => 4,
+            Self::Elf64 => 8,
+        }
+    }
+
     const fn phdr_align(self) -> u64 {
         match self {
             Self::Elf32 => 4,
@@ -202,15 +216,19 @@ const ELF32_EHDR_SIZE: usize = 52;
 const ELF32_PHDR_SIZE: usize = 32;
 const ELF32_SHDR_SIZE: usize = 40;
 const ELF32_DYN_SIZE: usize = 8;
+const ELF32_SYM_SIZE: usize = 16;
 
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_SHDR_SIZE: usize = 64;
 const ELF64_DYN_SIZE: usize = 16;
+const ELF64_SYM_SIZE: usize = 24;
 
 const MAX_PROGRAMS: usize = 4_096;
 const MAX_SECTIONS: usize = 65_535;
 const MAX_DYNAMIC_ENTRIES: usize = 8_192;
+const MAX_DYNSYM_ENTRIES: usize = 1_000_000;
+const MAX_VERSION_ENTRIES: usize = 65_536;
 const MAX_DYNSTR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INTERP_BYTES: usize = 4_096;
 /// Bounded `.bss` zero-materialization ceiling when an appended `PT_LOAD` segment
@@ -226,16 +244,34 @@ const PT_PHDR: u32 = 6;
 const PF_R: u32 = 4;
 
 const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
+const SHT_DYNSYM: u32 = 11;
+const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
+const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
+const DT_HASH: u64 = 4;
 const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
 const DT_STRSZ: u64 = 10;
+const DT_SYMENT: u64 = 11;
+const DT_SONAME: u64 = 14;
 const DT_RPATH: u64 = 15;
 const DT_RUNPATH: u64 = 29;
+const DT_GNU_HASH: u64 = 0x6fff_fef5;
+const DT_CONFIG: u64 = 0x6fff_fefa;
+const DT_DEPAUDIT: u64 = 0x6fff_fefb;
+const DT_AUDIT: u64 = 0x6fff_fefc;
+const DT_VERDEF: u64 = 0x6fff_fffc;
+const DT_VERDEFNUM: u64 = 0x6fff_fffd;
+const DT_VERNEED: u64 = 0x6fff_fffe;
+const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+const DT_AUXILIARY: u64 = 0x7fff_fffd;
+const DT_FILTER: u64 = 0x7fff_ffff;
 
 const NIX_STORE_PREFIX: &str = "/nix/store";
 const STORE_HASH_CHARS: usize = 32;
@@ -536,22 +572,22 @@ pub fn relocate_elf64_bytes_with_context(
         .as_ref()
         .map(|(_, _, old)| rewrite_single_path(old, mode, origin_up, normalized_dest.as_deref()));
 
-    let orig_runpath = dyn_info.as_ref().and_then(|d| d.runpath.as_ref().map(|(_, s)| s.clone()));
+    let orig_runpath = dyn_info.as_ref().and_then(|d| d.runpath.as_ref().map(|e| e.value.clone()));
     let new_runpath = orig_runpath
         .as_ref()
         .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref(), placeholder_ctx));
 
-    let orig_rpath = dyn_info.as_ref().and_then(|d| d.rpath.as_ref().map(|(_, s)| s.clone()));
+    let orig_rpath = dyn_info.as_ref().and_then(|d| d.rpath.as_ref().map(|e| e.value.clone()));
     let new_rpath = orig_rpath
         .as_ref()
         .map(|old| rewrite_colon_list(old, mode, origin_up, normalized_dest.as_deref(), placeholder_ctx));
 
     let mut needed_updates: Vec<(usize, String)> = Vec::new();
     if let Some(ref d) = dyn_info {
-        for (entry_idx, old_needed) in &d.needed {
-            let rewritten = rewrite_single_path(old_needed, mode, origin_up, normalized_dest.as_deref());
-            if rewritten != *old_needed {
-                needed_updates.push((*entry_idx, rewritten));
+        for entry in &d.needed {
+            let rewritten = rewrite_single_path(&entry.value, mode, origin_up, normalized_dest.as_deref());
+            if rewritten != entry.value {
+                needed_updates.push((entry.entry_idx, rewritten));
             }
         }
     }
@@ -861,6 +897,12 @@ struct DynamicStrings {
     rpath: Option<String>,
 }
 
+struct DynStrEntry {
+    entry_idx: usize,
+    str_off: usize,
+    value: String,
+}
+
 struct DynamicLayout {
     dyn_off: usize,
     dyn_size: usize,
@@ -868,9 +910,18 @@ struct DynamicLayout {
     strtab_size: usize,
     strtab_entry_idx: usize,
     strsz_entry_idx: usize,
-    runpath: Option<(usize, String)>,
-    rpath: Option<(usize, String)>,
-    needed: Vec<(usize, String)>,
+    runpath: Option<DynStrEntry>,
+    rpath: Option<DynStrEntry>,
+    needed: Vec<DynStrEntry>,
+    other_str_offsets: Vec<usize>,
+    symtab_vaddr: Option<u64>,
+    syment_size: Option<usize>,
+    hash_vaddr: Option<u64>,
+    gnu_hash_vaddr: Option<u64>,
+    verneed_vaddr: Option<u64>,
+    verneed_num: Option<usize>,
+    verdef_vaddr: Option<u64>,
+    verdef_num: Option<usize>,
 }
 
 struct AppendedRelocationPlan<'a> {
@@ -987,6 +1038,7 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
     let mut new_runpath_off: Option<u64> = None;
     let mut new_rpath_off: Option<u64> = None;
     let mut new_needed_offs: Vec<(usize, u64)> = Vec::with_capacity(needed_updates.len());
+    let mut dynstr_scrub_ranges: Vec<(usize, usize)> = Vec::new();
 
     let dynstr_placement = if new_runpath.is_some() || new_rpath.is_some() || !needed_updates.is_empty() {
         let d =
@@ -998,7 +1050,19 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         if orig_end > out.len() {
             return Err(RunError::Internal("DT_STRTAB out of file bounds".to_string()));
         }
+        dynstr_scrub_ranges = compute_safe_dynstr_scrub_ranges(
+            out,
+            elf_class,
+            orig_phdrs,
+            d,
+            new_runpath.is_some(),
+            new_rpath.is_some(),
+            needed_updates,
+        );
         let mut new_dynstr = out[d.strtab_off..orig_end].to_vec();
+        for &(s, e) in &dynstr_scrub_ranges {
+            new_dynstr[s..e].fill(0);
+        }
         if let Some(rp) = new_runpath {
             let off = new_dynstr.len() as u64;
             new_dynstr.extend_from_slice(rp.as_bytes());
@@ -1077,6 +1141,18 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         ph.p_memsz = interp_len;
         ph.p_align = 1;
         patch_interp_section_header(out, elf_class, orig_interp_ph.p_offset, interp_vaddr, interp_off, interp_len)?;
+    }
+
+    // Scrub replaced dead string bytes in-place BEFORE `.bss` zero-materialization copies any
+    // segment bytes to the tail, so zero stale `/nix/store/...` strings survive anywhere in
+    // either the old slots or relocated copies.
+    if let (Some((_, orig_interp_ph)), Some(_)) = (orig_interp, &interp_placement) {
+        scrub_dead_interp_in_place(out, elf_class, orig_phdrs, dyn_info, &orig_interp_ph);
+    }
+    if let Some(d) = dyn_info
+        && !dynstr_scrub_ranges.is_empty()
+    {
+        scrub_dead_dynstr_in_place(out, elf_class, orig_phdrs, d, &dynstr_scrub_ranges);
     }
 
     out.resize(total_len, 0);
@@ -1175,11 +1251,11 @@ fn apply_appended_load_relocation(out: &mut Vec<u8>, plan: &AppendedRelocationPl
         let target_dyn_off = effective_dyn_off.unwrap_or(d.dyn_off);
         write_dyn_val(out, elf_class, target_dyn_off, d.strtab_entry_idx, dynstr_vaddr)?;
         write_dyn_val(out, elf_class, target_dyn_off, d.strsz_entry_idx, new_dynstr.len() as u64)?;
-        if let (Some((idx, _)), Some(off)) = (&d.runpath, new_runpath_off) {
-            write_dyn_val(out, elf_class, target_dyn_off, *idx, off)?;
+        if let (Some(entry), Some(off)) = (&d.runpath, new_runpath_off) {
+            write_dyn_val(out, elf_class, target_dyn_off, entry.entry_idx, off)?;
         }
-        if let (Some((idx, _)), Some(off)) = (&d.rpath, new_rpath_off) {
-            write_dyn_val(out, elf_class, target_dyn_off, *idx, off)?;
+        if let (Some(entry), Some(off)) = (&d.rpath, new_rpath_off) {
+            write_dyn_val(out, elf_class, target_dyn_off, entry.entry_idx, off)?;
         }
         for (entry_idx, off) in &new_needed_offs {
             write_dyn_val(out, elf_class, target_dyn_off, *entry_idx, *off)?;
@@ -1945,6 +2021,15 @@ struct RawDynamicEntries {
     runpath: Option<(usize, usize)>,
     rpath: Option<(usize, usize)>,
     needed: Vec<(usize, usize)>,
+    other_str_offsets: Vec<usize>,
+    symtab_vaddr: Option<u64>,
+    syment_size: Option<usize>,
+    hash_vaddr: Option<u64>,
+    gnu_hash_vaddr: Option<u64>,
+    verneed_vaddr: Option<u64>,
+    verneed_num: Option<usize>,
+    verdef_vaddr: Option<u64>,
+    verdef_num: Option<usize>,
     non_null_entries: usize,
 }
 
@@ -1958,6 +2043,15 @@ fn scan_dynamic_table(
     let mut runpath: Option<(usize, usize)> = None;
     let mut rpath: Option<(usize, usize)> = None;
     let mut needed: Vec<(usize, usize)> = Vec::new();
+    let mut other_str_offsets: Vec<usize> = Vec::new();
+    let mut symtab_vaddr: Option<u64> = None;
+    let mut syment_size: Option<usize> = None;
+    let mut hash_vaddr: Option<u64> = None;
+    let mut gnu_hash_vaddr: Option<u64> = None;
+    let mut verneed_vaddr: Option<u64> = None;
+    let mut verneed_num: Option<usize> = None;
+    let mut verdef_vaddr: Option<u64> = None;
+    let mut verdef_num: Option<usize> = None;
     let mut non_null_entries: usize = 0;
     let mut saw_dt_null = false;
 
@@ -2012,6 +2106,19 @@ fn scan_dynamic_table(
                     .map_err(|_| RunError::Internal(format!("{source_table} DT_NEEDED offset overflow")))?;
                 needed.push((idx, off));
             }
+            DT_SONAME | DT_AUXILIARY | DT_FILTER | DT_CONFIG | DT_DEPAUDIT | DT_AUDIT => {
+                if let Ok(off) = usize::try_from(val) {
+                    other_str_offsets.push(off);
+                }
+            }
+            DT_SYMTAB => symtab_vaddr = Some(val),
+            DT_SYMENT => syment_size = usize::try_from(val).ok(),
+            DT_HASH => hash_vaddr = Some(val),
+            DT_GNU_HASH => gnu_hash_vaddr = Some(val),
+            DT_VERNEED => verneed_vaddr = Some(val),
+            DT_VERNEEDNUM => verneed_num = usize::try_from(val).ok(),
+            DT_VERDEF => verdef_vaddr = Some(val),
+            DT_VERDEFNUM => verdef_num = usize::try_from(val).ok(),
             _ => {}
         }
     }
@@ -2026,6 +2133,15 @@ fn scan_dynamic_table(
         runpath,
         rpath,
         needed,
+        other_str_offsets,
+        symtab_vaddr,
+        syment_size,
+        hash_vaddr,
+        gnu_hash_vaddr,
+        verneed_vaddr,
+        verneed_num,
+        verdef_vaddr,
+        verdef_num,
         non_null_entries,
     })
 }
@@ -2117,16 +2233,28 @@ fn parse_dynamic_layout(
     let strtab = &bytes[strtab_off..strtab_end];
 
     let runpath = match raw.runpath {
-        Some((idx, off)) => Some((idx, read_c_string(strtab, off)?)),
+        Some((entry_idx, str_off)) => Some(DynStrEntry {
+            entry_idx,
+            str_off,
+            value: read_c_string(strtab, str_off)?,
+        }),
         None => None,
     };
     let rpath = match raw.rpath {
-        Some((idx, off)) => Some((idx, read_c_string(strtab, off)?)),
+        Some((entry_idx, str_off)) => Some(DynStrEntry {
+            entry_idx,
+            str_off,
+            value: read_c_string(strtab, str_off)?,
+        }),
         None => None,
     };
     let mut needed = Vec::with_capacity(raw.needed.len());
-    for (idx, off) in raw.needed {
-        needed.push((idx, read_c_string(strtab, off)?));
+    for (entry_idx, str_off) in raw.needed {
+        needed.push(DynStrEntry {
+            entry_idx,
+            str_off,
+            value: read_c_string(strtab, str_off)?,
+        });
     }
 
     Ok(Some(DynamicLayout {
@@ -2139,6 +2267,15 @@ fn parse_dynamic_layout(
         runpath,
         rpath,
         needed,
+        other_str_offsets: raw.other_str_offsets,
+        symtab_vaddr: raw.symtab_vaddr,
+        syment_size: raw.syment_size,
+        hash_vaddr: raw.hash_vaddr,
+        gnu_hash_vaddr: raw.gnu_hash_vaddr,
+        verneed_vaddr: raw.verneed_vaddr,
+        verneed_num: raw.verneed_num,
+        verdef_vaddr: raw.verdef_vaddr,
+        verdef_num: raw.verdef_num,
     }))
 }
 
@@ -2158,10 +2295,494 @@ fn extract_dynamic_from_phdrs(
     let _ = layout.dyn_size;
     Ok(DynamicStrings {
         source_table: "PT_DYNAMIC",
-        needed: layout.needed.into_iter().map(|(_, s)| s).collect(),
-        runpath: layout.runpath.map(|(_, s)| s),
-        rpath: layout.rpath.map(|(_, s)| s),
+        needed: layout.needed.into_iter().map(|e| e.value).collect(),
+        runpath: layout.runpath.map(|e| e.value),
+        rpath: layout.rpath.map(|e| e.value),
     })
+}
+
+fn read_shdr_entsize(bytes: &[u8], elf_class: ElfClass, base: usize) -> u64 {
+    match elf_class {
+        ElfClass::Elf32 => u64::from(read_u32_le(bytes, base + 36)),
+        ElfClass::Elf64 => read_u64_le(bytes, base + 56),
+    }
+}
+
+fn spans_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn is_safe_in_place_scrub_span(
+    bytes: &[u8],
+    elf_class: ElfClass,
+    orig_phdrs: &[Elf64Phdr],
+    dyn_info: Option<&DynamicLayout>,
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end || end > bytes.len() {
+        return false;
+    }
+    if start < elf_class.ehdr_size() {
+        return false;
+    }
+    let (phoff_u64, phentsize, phnum) = elf_class.read_ehdr_ph_fields(bytes);
+    if phoff_u64 != 0 && phnum != 0 {
+        let Ok(phoff) = usize::try_from(phoff_u64) else {
+            return false;
+        };
+        let Some(ph_end) = phoff.checked_add(phnum.saturating_mul(phentsize.max(elf_class.phdr_size()))) else {
+            return false;
+        };
+        if spans_overlap(start, end, phoff, ph_end) {
+            return false;
+        }
+    }
+    let _ = orig_phdrs;
+    let (shoff_u64, shentsize, shnum) = elf_class.read_ehdr_sh_fields(bytes);
+    if shoff_u64 != 0 && shnum != 0 {
+        let Ok(shoff) = usize::try_from(shoff_u64) else {
+            return false;
+        };
+        let Some(sh_end) = shoff.checked_add(shnum.saturating_mul(shentsize.max(elf_class.shdr_size()))) else {
+            return false;
+        };
+        if spans_overlap(start, end, shoff, sh_end) {
+            return false;
+        }
+    }
+    if let Some(d) = dyn_info {
+        let Some(dyn_end) = d.dyn_off.checked_add(d.dyn_size) else {
+            return false;
+        };
+        if spans_overlap(start, end, d.dyn_off, dyn_end) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scrub_dead_interp_in_place(
+    out: &mut [u8],
+    elf_class: ElfClass,
+    orig_phdrs: &[Elf64Phdr],
+    dyn_info: Option<&DynamicLayout>,
+    orig_interp_ph: &Elf64Phdr,
+) {
+    let Ok(off) = usize::try_from(orig_interp_ph.p_offset) else {
+        return;
+    };
+    let Ok(sz) = usize::try_from(orig_interp_ph.p_filesz) else {
+        return;
+    };
+    let Some(end) = off.checked_add(sz) else {
+        return;
+    };
+    if end > out.len() {
+        return;
+    }
+    let raw = &out[off..end];
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let scrub_end = off + nul_pos;
+    if scrub_end <= off {
+        return;
+    }
+    if let Some(d) = dyn_info
+        && let Some(strtab_end) = d.strtab_off.checked_add(d.strtab_size)
+        && spans_overlap(off, scrub_end, d.strtab_off, strtab_end)
+    {
+        return;
+    }
+    if is_safe_in_place_scrub_span(out, elf_class, orig_phdrs, dyn_info, off, scrub_end) {
+        out[off..scrub_end].fill(0);
+    }
+}
+
+fn scrub_dead_dynstr_in_place(
+    out: &mut [u8],
+    elf_class: ElfClass,
+    orig_phdrs: &[Elf64Phdr],
+    d: &DynamicLayout,
+    scrub_ranges: &[(usize, usize)],
+) {
+    for &(rel_start, rel_end) in scrub_ranges {
+        let Some(file_start) = d.strtab_off.checked_add(rel_start) else {
+            continue;
+        };
+        let Some(file_end) = d.strtab_off.checked_add(rel_end) else {
+            continue;
+        };
+        if is_safe_in_place_scrub_span(out, elf_class, orig_phdrs, Some(d), file_start, file_end) {
+            out[file_start..file_end].fill(0);
+        }
+    }
+}
+
+fn compute_safe_dynstr_scrub_ranges(
+    bytes: &[u8],
+    elf_class: ElfClass,
+    phdrs: &[Elf64Phdr],
+    d: &DynamicLayout,
+    runpath_replaced: bool,
+    rpath_replaced: bool,
+    needed_updates: &[(usize, String)],
+) -> Vec<(usize, usize)> {
+    let Some(orig_end) = d.strtab_off.checked_add(d.strtab_size) else {
+        return Vec::new();
+    };
+    let Some(orig_dynstr) = bytes.get(d.strtab_off..orig_end) else {
+        return Vec::new();
+    };
+    let Some(live) =
+        collect_live_dynstr_offsets(bytes, elf_class, phdrs, d, runpath_replaced, rpath_replaced, needed_updates)
+    else {
+        return Vec::new();
+    };
+
+    let mut dead_entries: Vec<(usize, usize)> = Vec::new();
+    if runpath_replaced && let Some(ref entry) = d.runpath {
+        dead_entries.push((entry.str_off, entry.value.len()));
+    }
+    if rpath_replaced && let Some(ref entry) = d.rpath {
+        dead_entries.push((entry.str_off, entry.value.len()));
+    }
+    let rewritten_needed: BTreeSet<usize> = needed_updates.iter().map(|(idx, _)| *idx).collect();
+    for entry in &d.needed {
+        if rewritten_needed.contains(&entry.entry_idx) {
+            dead_entries.push((entry.str_off, entry.value.len()));
+        }
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (str_off, str_len) in dead_entries {
+        if str_len == 0 || str_off == 0 {
+            continue;
+        }
+        let Some(str_end) = str_off.checked_add(str_len) else {
+            continue;
+        };
+        if str_end >= orig_dynstr.len() {
+            continue;
+        }
+        // Only scrub strings bounded immediately before and after by NUL bytes so we never
+        // truncate an earlier string that tail-merges this slice as a suffix.
+        if orig_dynstr[str_off - 1] != 0 || orig_dynstr[str_end] != 0 {
+            continue;
+        }
+        // If any live `.dynsym` / `DT_*` / `.gnu.version_*` entry points to a tail-merged suffix
+        // inside `[str_off..str_end)`, stop scrubbing right before that earliest live offset.
+        let scrub_end = live.range(str_off..str_end).next().copied().unwrap_or(str_end);
+        if scrub_end > str_off {
+            ranges.push((str_off, scrub_end));
+        }
+    }
+    ranges
+}
+
+fn collect_live_dynstr_offsets(
+    bytes: &[u8],
+    elf_class: ElfClass,
+    phdrs: &[Elf64Phdr],
+    d: &DynamicLayout,
+    runpath_replaced: bool,
+    rpath_replaced: bool,
+    needed_updates: &[(usize, String)],
+) -> Option<BTreeSet<usize>> {
+    let mut live: BTreeSet<usize> = BTreeSet::new();
+    live.insert(0);
+    for &off in &d.other_str_offsets {
+        live.insert(off);
+    }
+    if !runpath_replaced && let Some(ref entry) = d.runpath {
+        live.insert(entry.str_off);
+    }
+    if !rpath_replaced && let Some(ref entry) = d.rpath {
+        live.insert(entry.str_off);
+    }
+    let rewritten_needed: BTreeSet<usize> = needed_updates.iter().map(|(idx, _)| *idx).collect();
+    for entry in &d.needed {
+        if !rewritten_needed.contains(&entry.entry_idx) {
+            live.insert(entry.str_off);
+        }
+    }
+
+    let ehdr_size = elf_class.ehdr_size();
+    let shdr_size = elf_class.shdr_size();
+    let (shoff_u64, shentsize, shnum) = elf_class.read_ehdr_sh_fields(bytes);
+    if shnum > 0 {
+        let shoff = usize::try_from(shoff_u64).ok()?;
+        if shoff < ehdr_size || shentsize != shdr_size || shnum > MAX_SECTIONS {
+            return None;
+        }
+        let sh_end = shoff.checked_add(shnum.checked_mul(shdr_size)?)?;
+        if sh_end > bytes.len() {
+            return None;
+        }
+
+        let mut dynstr_sh_idx: Option<usize> = None;
+        for idx in 0..shnum {
+            let base = shoff + idx * shdr_size;
+            let (sh_type, _, _, _, sh_link) = read_shdr_fields(bytes, elf_class, base);
+            if sh_type == SHT_DYNAMIC {
+                dynstr_sh_idx = Some(usize::try_from(sh_link).ok()?);
+                break;
+            }
+        }
+        let dynstr_idx = dynstr_sh_idx?;
+        if dynstr_idx >= shnum {
+            return None;
+        }
+        let str_base = shoff + dynstr_idx * shdr_size;
+        let (str_type, _, str_off, str_size, _) = read_shdr_fields(bytes, elf_class, str_base);
+        if str_type != SHT_STRTAB || str_off != d.strtab_off as u64 || str_size != d.strtab_size as u64 {
+            return None;
+        }
+
+        for idx in 0..shnum {
+            let base = shoff + idx * shdr_size;
+            let (sh_type, _, sh_offset_u64, sh_size_u64, sh_link) = read_shdr_fields(bytes, elf_class, base);
+            if usize::try_from(sh_link).ok() != Some(dynstr_idx) {
+                continue;
+            }
+            match sh_type {
+                SHT_DYNAMIC => {}
+                SHT_DYNSYM | SHT_SYMTAB => {
+                    let sh_off = usize::try_from(sh_offset_u64).ok()?;
+                    let sh_size = usize::try_from(sh_size_u64).ok()?;
+                    let entsize = usize::try_from(read_shdr_entsize(bytes, elf_class, base)).ok()?;
+                    if entsize < elf_class.sym_size() {
+                        return None;
+                    }
+                    let end = sh_off.checked_add(sh_size)?;
+                    if end > bytes.len() {
+                        return None;
+                    }
+                    let count = sh_size / entsize;
+                    if count > MAX_DYNSYM_ENTRIES {
+                        return None;
+                    }
+                    for i in 0..count {
+                        let sym_off = sh_off + i * entsize;
+                        live.insert(usize::try_from(read_u32_le(bytes, sym_off)).ok()?);
+                    }
+                }
+                SHT_GNU_VERNEED => {
+                    let sh_off = usize::try_from(sh_offset_u64).ok()?;
+                    let sh_size = usize::try_from(sh_size_u64).ok()?;
+                    let end = sh_off.checked_add(sh_size)?;
+                    let slice = bytes.get(sh_off..end)?;
+                    collect_verneed_str_offsets(slice, None, &mut live)?;
+                }
+                SHT_GNU_VERDEF => {
+                    let sh_off = usize::try_from(sh_offset_u64).ok()?;
+                    let sh_size = usize::try_from(sh_size_u64).ok()?;
+                    let end = sh_off.checked_add(sh_size)?;
+                    let slice = bytes.get(sh_off..end)?;
+                    collect_verdef_str_offsets(slice, None, &mut live)?;
+                }
+                _ => {
+                    // Unknown section type referencing `.dynstr`: fail safe by skipping scrub.
+                    return None;
+                }
+            }
+        }
+        return Some(live);
+    }
+
+    // Section headers stripped (`e_shnum == 0`): derive `.dynsym` / version table references
+    // from `PT_DYNAMIC` + `PT_LOAD` mappings.
+    if let Some(symtab_vaddr) = d.symtab_vaddr {
+        let syment = d.syment_size.unwrap_or_else(|| elf_class.sym_size());
+        if syment < elf_class.sym_size() {
+            return None;
+        }
+        let sym_count = determine_dynsym_count_from_hashes(bytes, elf_class, phdrs, d)?;
+        if sym_count > MAX_DYNSYM_ENTRIES {
+            return None;
+        }
+        let total_sym_bytes = sym_count.checked_mul(syment)?;
+        let sym_off = map_vaddr_range_to_offset(phdrs, symtab_vaddr, total_sym_bytes as u64)?;
+        let sym_end = sym_off.checked_add(total_sym_bytes)?;
+        if sym_end > bytes.len() {
+            return None;
+        }
+        for i in 0..sym_count {
+            live.insert(usize::try_from(read_u32_le(bytes, sym_off + i * syment)).ok()?);
+        }
+    }
+    if let Some(verneed_vaddr) = d.verneed_vaddr {
+        let count = d.verneed_num?;
+        let slice = slice_vaddr_to_load_end(bytes, phdrs, verneed_vaddr)?;
+        collect_verneed_str_offsets(slice, Some(count), &mut live)?;
+    }
+    if let Some(verdef_vaddr) = d.verdef_vaddr {
+        let count = d.verdef_num?;
+        let slice = slice_vaddr_to_load_end(bytes, phdrs, verdef_vaddr)?;
+        collect_verdef_str_offsets(slice, Some(count), &mut live)?;
+    }
+    Some(live)
+}
+
+fn slice_vaddr_to_load_end<'a>(bytes: &'a [u8], phdrs: &[Elf64Phdr], vaddr: u64) -> Option<&'a [u8]> {
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        let seg_vaddr_end = ph.p_vaddr.checked_add(ph.p_filesz)?;
+        if vaddr >= ph.p_vaddr && vaddr < seg_vaddr_end {
+            let delta = vaddr - ph.p_vaddr;
+            let file_start = usize::try_from(ph.p_offset.checked_add(delta)?).ok()?;
+            let file_end = usize::try_from(ph.p_offset.checked_add(ph.p_filesz)?).ok()?;
+            return bytes.get(file_start..file_end);
+        }
+    }
+    None
+}
+
+fn determine_dynsym_count_from_hashes(
+    bytes: &[u8],
+    elf_class: ElfClass,
+    phdrs: &[Elf64Phdr],
+    d: &DynamicLayout,
+) -> Option<usize> {
+    if let Some(hash_vaddr) = d.hash_vaddr
+        && let Some(off) = map_vaddr_range_to_offset(phdrs, hash_vaddr, 8)
+        && off.checked_add(8).is_some_and(|e| e <= bytes.len())
+    {
+        return usize::try_from(read_u32_le(bytes, off + 4)).ok();
+    }
+    if let Some(gnu_vaddr) = d.gnu_hash_vaddr {
+        let slice = slice_vaddr_to_load_end(bytes, phdrs, gnu_vaddr)?;
+        if slice.len() < 16 {
+            return None;
+        }
+        let nbuckets = usize::try_from(read_u32_le(slice, 0)).ok()?;
+        let symoffset = usize::try_from(read_u32_le(slice, 4)).ok()?;
+        let bloom_size = usize::try_from(read_u32_le(slice, 8)).ok()?;
+        let bloom_bytes = bloom_size.checked_mul(elf_class.addr_size())?;
+        let buckets_off = 16usize.checked_add(bloom_bytes)?;
+        let buckets_bytes = nbuckets.checked_mul(4)?;
+        let chains_off = buckets_off.checked_add(buckets_bytes)?;
+        if chains_off > slice.len() {
+            return None;
+        }
+        let mut max_sym = 0usize;
+        for i in 0..nbuckets {
+            let bucket = usize::try_from(read_u32_le(slice, buckets_off + i * 4)).ok()?;
+            if bucket > max_sym {
+                max_sym = bucket;
+            }
+        }
+        if max_sym < symoffset {
+            return Some(symoffset);
+        }
+        let mut chain_idx = max_sym - symoffset;
+        for _ in 0..MAX_DYNSYM_ENTRIES {
+            let off = chains_off.checked_add(chain_idx.checked_mul(4)?)?;
+            if off.checked_add(4)? > slice.len() {
+                return None;
+            }
+            let entry = read_u32_le(slice, off);
+            if (entry & 1) != 0 {
+                return symoffset.checked_add(chain_idx)?.checked_add(1);
+            }
+            chain_idx = chain_idx.checked_add(1)?;
+        }
+        return None;
+    }
+    None
+}
+
+fn collect_verneed_str_offsets(slice: &[u8], expected_count: Option<usize>, live: &mut BTreeSet<usize>) -> Option<()> {
+    if slice.is_empty() {
+        return Some(());
+    }
+    let limit = expected_count.unwrap_or(MAX_VERSION_ENTRIES).min(MAX_VERSION_ENTRIES);
+    let mut off = 0usize;
+    for seen in 0..limit {
+        if off.checked_add(16)? > slice.len() {
+            return None;
+        }
+        let vn_cnt = usize::from(read_u16_le(slice, off + 2));
+        let vn_file = usize::try_from(read_u32_le(slice, off + 4)).ok()?;
+        let vn_aux = usize::try_from(read_u32_le(slice, off + 8)).ok()?;
+        let vn_next = usize::try_from(read_u32_le(slice, off + 12)).ok()?;
+        live.insert(vn_file);
+
+        if vn_cnt > 0 {
+            let mut aux_off = off.checked_add(vn_aux)?;
+            for aux_idx in 0..vn_cnt.min(MAX_VERSION_ENTRIES) {
+                if aux_off.checked_add(16)? > slice.len() {
+                    return None;
+                }
+                let vna_name = usize::try_from(read_u32_le(slice, aux_off + 8)).ok()?;
+                let vna_next = usize::try_from(read_u32_le(slice, aux_off + 12)).ok()?;
+                live.insert(vna_name);
+                if aux_idx + 1 == vn_cnt {
+                    break;
+                }
+                if vna_next == 0 {
+                    return None;
+                }
+                aux_off = aux_off.checked_add(vna_next)?;
+            }
+        }
+        if vn_next == 0 {
+            if let Some(exp) = expected_count
+                && seen + 1 < exp
+            {
+                return None;
+            }
+            return Some(());
+        }
+        off = off.checked_add(vn_next)?;
+    }
+    if expected_count.is_some() { Some(()) } else { None }
+}
+
+fn collect_verdef_str_offsets(slice: &[u8], expected_count: Option<usize>, live: &mut BTreeSet<usize>) -> Option<()> {
+    if slice.is_empty() {
+        return Some(());
+    }
+    let limit = expected_count.unwrap_or(MAX_VERSION_ENTRIES).min(MAX_VERSION_ENTRIES);
+    let mut off = 0usize;
+    for seen in 0..limit {
+        if off.checked_add(20)? > slice.len() {
+            return None;
+        }
+        let vd_cnt = usize::from(read_u16_le(slice, off + 6));
+        let vd_aux = usize::try_from(read_u32_le(slice, off + 12)).ok()?;
+        let vd_next = usize::try_from(read_u32_le(slice, off + 16)).ok()?;
+
+        if vd_cnt > 0 {
+            let mut aux_off = off.checked_add(vd_aux)?;
+            for aux_idx in 0..vd_cnt.min(MAX_VERSION_ENTRIES) {
+                if aux_off.checked_add(8)? > slice.len() {
+                    return None;
+                }
+                let vda_name = usize::try_from(read_u32_le(slice, aux_off)).ok()?;
+                let vda_next = usize::try_from(read_u32_le(slice, aux_off + 4)).ok()?;
+                live.insert(vda_name);
+                if aux_idx + 1 == vd_cnt {
+                    break;
+                }
+                if vda_next == 0 {
+                    return None;
+                }
+                aux_off = aux_off.checked_add(vda_next)?;
+            }
+        }
+        if vd_next == 0 {
+            if let Some(exp) = expected_count
+                && seen + 1 < exp
+            {
+                return None;
+            }
+            return Some(());
+        }
+        off = off.checked_add(vd_next)?;
+    }
+    if expected_count.is_some() { Some(()) } else { None }
 }
 
 fn read_shdr_fields(bytes: &[u8], elf_class: ElfClass, base: usize) -> (u32, u64, u64, u64, u32) {
@@ -3348,5 +3969,236 @@ mod tests {
         let err = relocate_elf64_bytes(&arm32, Path::new("/nix/store/x/lib/libfoo.so"), &prefix_mode)
             .expect_err("unsupported ELF32 machine must fail closed");
         assert!(err.to_string().contains("unsupported ELF32 machine"), "unexpected error: {err}");
+    }
+
+    fn contains_raw_nix_store(bytes: &[u8]) -> bool {
+        bytes.windows(b"/nix/store/".len()).any(|w| w == b"/nix/store/")
+    }
+
+    #[test]
+    fn appended_relocation_scrubs_dead_interp_runpath_rpath_needed_in_elf64_and_elf32() {
+        let interp64 = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib/ld-linux-x86-64.so.2";
+        let runpath64 = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib:/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib";
+        let rpath64 = "/nix/store/cccc3333cccc3333cccc3333cccc3333-extra-1.0/lib";
+        let abs_needed = "/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-zlib-1.3/lib/libz.so.1";
+
+        for machine in [EM_X86_64, EM_AARCH64] {
+            let img = build_synthetic_elf64(machine, Some(interp64), Some(runpath64), Some(rpath64), &[
+                "libc.so.6",
+                abs_needed,
+                "libm.so.6",
+            ]);
+            assert!(contains_raw_nix_store(&img));
+
+            for mode in [
+                RelocateMode::Prefix {
+                    dest_store: "/mantle/store".to_string(),
+                },
+                RelocateMode::Origin {
+                    origin_up_depth: Some(2),
+                },
+            ] {
+                let (relocated, report, witness) = relocate_elf64_bytes(
+                    &img,
+                    Path::new("/nix/store/dddd4444dddd4444dddd4444dddd4444-app-1.0/bin/app"),
+                    &mode,
+                )
+                .expect("relocation must succeed");
+                assert!(report.changed);
+                assert!(report.segment_appended);
+                assert!(
+                    !contains_raw_nix_store(&relocated),
+                    "relocated ELF64 ({machine}, {mode:?}) must contain ZERO raw /nix/store/ byte occurrences"
+                );
+                assert_eq!(witness.needed()[0], "libc.so.6");
+                assert_eq!(witness.needed()[2], "libm.so.6");
+                let re_verified = verify_relocatable_elf64(&relocated).expect("re-verify ELF64");
+                assert_eq!(re_verified.interp(), witness.interp());
+                assert_eq!(re_verified.runpath(), witness.runpath());
+                assert_eq!(re_verified.rpath(), witness.rpath());
+            }
+        }
+
+        // ELF32 (i386) with both PT_INTERP and DT_RUNPATH.
+        let interp32 = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.44/lib/ld-linux.so.2";
+        let runpath32 = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.44/lib:/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-mesa-26.2.6/lib";
+        let img32 = build_synthetic_elf32(EM_386, Some(interp32), Some(runpath32), &["libc.so.6"]);
+        assert!(contains_raw_nix_store(&img32));
+
+        let (relocated32, report32, witness32) = relocate_elf64_bytes(
+            &img32,
+            Path::new("/nix/store/bbbb2222bbbb2222bbbb2222bbbb2222-mesa-26.2.6/bin/glxinfo32"),
+            &RelocateMode::Prefix {
+                dest_store: "/mantle/store".to_string(),
+            },
+        )
+        .expect("ELF32 relocation must succeed");
+        assert!(report32.changed);
+        assert!(report32.segment_appended);
+        assert!(
+            !contains_raw_nix_store(&relocated32),
+            "relocated ELF32 must contain ZERO raw /nix/store/ byte occurrences"
+        );
+        assert_eq!(
+            witness32.interp(),
+            Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.44/lib/ld-linux.so.2")
+        );
+        assert_eq!(witness32.needed(), &["libc.so.6".to_string()]);
+    }
+
+    #[test]
+    fn dynstr_scrubbing_preserves_tail_merged_dynsym_suffix_and_neighboring_strings() {
+        // Construct an ELF64 with `.dynsym` where a live symbol `"lib"` is tail-merged onto the
+        // tail of `DT_RUNPATH = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"`,
+        // surrounded by neighboring live strings `"libc.so.6"` and `"libm.so.6"`.
+        let mut dynstr: Vec<u8> = vec![0];
+        let libc_off = dynstr.len() as u64;
+        dynstr.extend_from_slice(b"libc.so.6\0");
+        let runpath_str = "/nix/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib";
+        let runpath_off = dynstr.len() as u64;
+        dynstr.extend_from_slice(runpath_str.as_bytes());
+        dynstr.push(0);
+        // Tail-merged `"lib\0"` at the end of `runpath_str`!
+        let tail_sym_off = (runpath_off as usize + runpath_str.len() - 3) as u32;
+        let libm_off = dynstr.len() as u64;
+        dynstr.extend_from_slice(b"libm.so.6\0");
+
+        let ph_count: u16 = 3;
+        let phoff: u64 = 64;
+        let ph_size: u64 = u64::from(ph_count) * ELF64_PHDR_SIZE as u64;
+        let mut cursor = align_up_u64(phoff + ph_size, 16).expect("align");
+
+        let dynstr_off = cursor;
+        let dynstr_len = dynstr.len() as u64;
+        cursor = align_up_u64(dynstr_off + dynstr_len, 16).expect("align");
+
+        // `.dynsym` with 2 Elf64_Sym entries: null sym + live symbol `"lib"` at `tail_sym_off`.
+        let dynsym_off = cursor;
+        let dynsym_len = (2 * ELF64_SYM_SIZE) as u64;
+        cursor = align_up_u64(dynsym_off + dynsym_len, 16).expect("align");
+
+        let dyn_entries: Vec<(u64, u64)> = vec![
+            (DT_NEEDED, libc_off),
+            (DT_NEEDED, libm_off),
+            (DT_RUNPATH, runpath_off),
+            (DT_STRTAB, dynstr_off),
+            (DT_STRSZ, dynstr_len),
+            (DT_SYMTAB, dynsym_off),
+            (DT_SYMENT, ELF64_SYM_SIZE as u64),
+            (DT_NULL, 0),
+        ];
+        let dyn_off = cursor;
+        let dyn_len = (dyn_entries.len() * ELF64_DYN_SIZE) as u64;
+        cursor = align_up_u64(dyn_off + dyn_len, 16).expect("align");
+
+        let load_size = cursor;
+        let shoff = align_up_u64(load_size, 8).expect("align");
+        let shnum: u16 = 5; // NULL, .dynsym, .dynstr, .dynamic, unused
+        let total_size = (shoff as usize) + usize::from(shnum) * ELF64_SHDR_SIZE;
+        let mut img = vec![0u8; total_size];
+
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[5] = ELFDATA2LSB;
+        img[6] = 1;
+        write_u16_le(&mut img, 16, ET_DYN);
+        write_u16_le(&mut img, 18, EM_X86_64);
+        write_u32_le(&mut img, 20, 1);
+        write_u64_le(&mut img, 32, phoff);
+        write_u64_le(&mut img, 40, shoff);
+        write_u16_le(&mut img, 52, ELF64_EHDR_SIZE as u16);
+        write_u16_le(&mut img, 54, ELF64_PHDR_SIZE as u16);
+        write_u16_le(&mut img, 56, ph_count);
+        write_u16_le(&mut img, 58, ELF64_SHDR_SIZE as u16);
+        write_u16_le(&mut img, 60, shnum);
+
+        write_phdr(&mut img, ElfClass::Elf64, phoff as usize, &Elf64Phdr {
+            p_type: PT_PHDR,
+            p_flags: PF_R,
+            p_offset: phoff,
+            p_vaddr: phoff,
+            p_paddr: phoff,
+            p_filesz: ph_size,
+            p_memsz: ph_size,
+            p_align: 8,
+        })
+        .expect("PT_PHDR");
+        write_phdr(&mut img, ElfClass::Elf64, (phoff as usize) + ELF64_PHDR_SIZE, &Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_paddr: 0,
+            p_filesz: load_size,
+            p_memsz: load_size,
+            p_align: 0x1000,
+        })
+        .expect("PT_LOAD");
+        write_phdr(&mut img, ElfClass::Elf64, (phoff as usize) + 2 * ELF64_PHDR_SIZE, &Elf64Phdr {
+            p_type: PT_DYNAMIC,
+            p_flags: PF_R,
+            p_offset: dyn_off,
+            p_vaddr: dyn_off,
+            p_paddr: dyn_off,
+            p_filesz: dyn_len,
+            p_memsz: dyn_len,
+            p_align: 8,
+        })
+        .expect("PT_DYNAMIC");
+
+        img[dynstr_off as usize..(dynstr_off + dynstr_len) as usize].copy_from_slice(&dynstr);
+        // Write symbol #1 `st_name = tail_sym_off`.
+        write_u32_le(&mut img, (dynsym_off as usize) + ELF64_SYM_SIZE, tail_sym_off);
+        for (idx, (tag, val)) in dyn_entries.iter().enumerate() {
+            let base = (dyn_off as usize) + idx * ELF64_DYN_SIZE;
+            write_u64_le(&mut img, base, *tag);
+            write_u64_le(&mut img, base + 8, *val);
+        }
+
+        // Section 1: .dynsym (sh_link = 2 -> .dynstr)
+        let s1 = (shoff as usize) + ELF64_SHDR_SIZE;
+        write_u32_le(&mut img, s1 + 4, SHT_DYNSYM);
+        write_u64_le(&mut img, s1 + 16, dynsym_off);
+        write_u64_le(&mut img, s1 + 24, dynsym_off);
+        write_u64_le(&mut img, s1 + 32, dynsym_len);
+        write_u32_le(&mut img, s1 + 40, 2);
+        write_u64_le(&mut img, s1 + 56, ELF64_SYM_SIZE as u64);
+
+        // Section 2: .dynstr
+        let s2 = (shoff as usize) + 2 * ELF64_SHDR_SIZE;
+        write_u32_le(&mut img, s2 + 4, SHT_STRTAB);
+        write_u64_le(&mut img, s2 + 16, dynstr_off);
+        write_u64_le(&mut img, s2 + 24, dynstr_off);
+        write_u64_le(&mut img, s2 + 32, dynstr_len);
+
+        // Section 3: .dynamic (sh_link = 2 -> .dynstr)
+        let s3 = (shoff as usize) + 3 * ELF64_SHDR_SIZE;
+        write_u32_le(&mut img, s3 + 4, SHT_DYNAMIC);
+        write_u64_le(&mut img, s3 + 16, dyn_off);
+        write_u64_le(&mut img, s3 + 24, dyn_off);
+        write_u64_le(&mut img, s3 + 32, dyn_len);
+        write_u32_le(&mut img, s3 + 40, 2);
+        write_u64_le(&mut img, s3 + 56, ELF64_DYN_SIZE as u64);
+
+        let (relocated, report, witness) =
+            relocate_elf64_bytes(&img, Path::new("/tmp/libtail.so"), &RelocateMode::Prefix {
+                dest_store: "/mantle/store".to_string(),
+            })
+            .expect("tail-merged dynsym ELF64 must relocate cleanly");
+        assert!(report.changed);
+        assert!(report.segment_appended);
+        assert!(!contains_raw_nix_store(&relocated), "dead /nix/store/ prefix must be zeroed");
+        assert_eq!(witness.needed(), &["libc.so.6".to_string(), "libm.so.6".to_string()]);
+        assert_eq!(witness.runpath(), Some("/mantle/store/aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40/lib"));
+
+        // Verify the tail-merged `.dynsym` symbol `"lib"` is STILL 100% intact in the new `.dynstr`!
+        let phdrs = parse_program_headers(&relocated, ElfClass::Elf64).expect("parse relocated phdrs");
+        let layout = parse_dynamic_layout(&relocated, &phdrs, ElfClass::Elf64)
+            .expect("parse relocated dyn")
+            .expect("dyn layout");
+        let new_dynstr = &relocated[layout.strtab_off..layout.strtab_off + layout.strtab_size];
+        assert_eq!(read_c_string(new_dynstr, tail_sym_off as usize).expect("read tail symbol"), "lib");
+        assert_eq!(read_c_string(new_dynstr, libc_off as usize).expect("read libc"), "libc.so.6");
+        assert_eq!(read_c_string(new_dynstr, libm_off as usize).expect("read libm"), "libm.so.6");
     }
 }

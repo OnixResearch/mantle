@@ -65,14 +65,17 @@ use crate::elf_relocate::relocate_elf64_bytes;
 use crate::elf_relocate::verify_relocatable_elf64_file;
 use crate::errors::RunError;
 pub use crate::store_relocate::DEFAULT_DEST_STORE;
+use crate::store_relocate::MAX_TEXT_REWRITE_BYTES;
 pub use crate::store_relocate::RelocateProvenanceOptions;
 pub use crate::store_relocate::RelocateStoreEntryReceipt;
 use crate::store_relocate::RelocateStoreEntryRequest;
 pub use crate::store_relocate::SigningKey;
 pub use crate::store_relocate::StoreRelocateError;
+use crate::store_relocate::contains_concrete_nix_store_ref;
+use crate::store_relocate::file_contains_nix_store_bytes;
 use crate::store_relocate::is_clean_passthrough_elf;
-use crate::store_relocate::is_systemd_unit_rel_path;
 use crate::store_relocate::is_valid_store_to_store_symlink;
+use crate::store_relocate::read_clean_utf8_text_file;
 use crate::store_relocate::relocate_store_entry_immutable;
 use crate::store_relocate::resolve_safe_store_symlink;
 
@@ -105,7 +108,7 @@ const STORE_HASH_CHARS: usize = 32;
 const MAX_STORE_PREFIX_BYTES: usize = 512;
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_ENTRY_NODES: usize = 250_000;
-const MAX_TEXT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TEXT_SCAN_BYTES: u64 = MAX_TEXT_REWRITE_BYTES;
 const ALLOWLIST_FILE_MODE: u32 = 0o644;
 
 static ALLOWLIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -140,6 +143,40 @@ pub struct GraduateClosureRequest<'a> {
     /// Maximum unique `MANTLEPROV01` digests permitted in the BPF-LSM allowlist
     /// (`1..=MAX_BPF_LSM_ALLOWLIST_DIGESTS`).
     pub max_allowlist_digests: usize,
+}
+
+/// Additional post-graduation verification options for [`graduate_closure_with_options`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraduateClosureOptions {
+    /// When `true`, audits every graduated output entry after relocation (ELF headers,
+    /// ELF raw `/nix/store/` bytes, symlinks, and clean UTF-8 text files) and fails closed
+    /// with [`ClosureGraduateError::ResidualSourceRefs`] listing every offending path if any
+    /// `/nix/store/` reference survives.
+    pub verify_zero_source_refs: bool,
+}
+
+/// Classification of a surviving `/nix/store/` reference detected by the post-graduation
+/// zero-source-ref verification gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceRefViolationKind {
+    /// Active ELF `PT_INTERP`, `DT_RUNPATH`, `DT_RPATH`, or `DT_NEEDED` header reference.
+    ElfHeader,
+    /// Raw `/nix/store/` byte sequence remaining inside an ELF binary image.
+    ElfRawBytes,
+    /// Symlink whose target still references `/nix/store`.
+    SymlinkTarget,
+    /// Clean UTF-8 text file containing a surviving `/nix/store/<32-char>-<name>` reference.
+    Utf8TextFile,
+}
+
+/// Structured record for a single offending path detected by the post-graduation
+/// zero-source-ref verification gate.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+pub struct SourceRefViolation {
+    pub path: PathBuf,
+    pub kind: SourceRefViolationKind,
+    pub detail: String,
 }
 
 /// One discovered store entry in [`DiscoveredClosureGraph`].
@@ -226,6 +263,8 @@ pub enum ClosureGraduateError {
     AllowlistLimitExceeded { count: usize, limit: usize },
     /// A digest submitted for BPF-LSM allowlist output was not 64 lowercase hex chars.
     InvalidAllowlistDigest(String),
+    /// Post-graduation zero-source-ref audit found surviving `/nix/store/` references.
+    ResidualSourceRefs { violations: Vec<SourceRefViolation> },
     /// Filesystem I/O failure.
     Io { path: String, detail: String },
 }
@@ -277,6 +316,17 @@ impl fmt::Display for ClosureGraduateError {
             }
             Self::InvalidAllowlistDigest(digest) => {
                 write!(f, "invalid BPF-LSM allowlist digest '{digest}': expected 64 lowercase hexadecimal chars")
+            }
+            Self::ResidualSourceRefs { violations } => {
+                write!(
+                    f,
+                    "post-graduation zero-source-ref verification failed: {} surviving /nix/store/ reference(s):",
+                    violations.len()
+                )?;
+                for violation in violations {
+                    write!(f, " [{} ({:?}): {}]", violation.path.display(), violation.kind, violation.detail)?;
+                }
+                Ok(())
             }
             Self::Io { path, detail } => write!(f, "filesystem error at {path}: {detail}"),
         }
@@ -379,6 +429,8 @@ pub struct VerifiedClosureGraduation {
     #[serde(skip_serializing_if = "Option::is_none")]
     signer_pubkey_hex: Option<String>,
     closure_blake3_hex: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    zero_source_refs_verified: bool,
     #[serde(skip)]
     _sealed: (),
 }
@@ -501,6 +553,11 @@ impl VerifiedClosureGraduation {
     pub fn closure_blake3_hex(&self) -> &str {
         &self.closure_blake3_hex
     }
+
+    /// Whether the strict post-graduation zero-source-ref verification gate ran and passed.
+    pub const fn zero_source_refs_verified(&self) -> bool {
+        self.zero_source_refs_verified
+    }
 }
 
 /// Discovers the bounded deterministic transitive closure reachable from
@@ -620,6 +677,15 @@ pub fn discover_transitive_closure(
 pub fn graduate_closure(
     request: &GraduateClosureRequest<'_>,
 ) -> Result<VerifiedClosureGraduation, ClosureGraduateError> {
+    graduate_closure_with_options(request, GraduateClosureOptions::default())
+}
+
+/// Runs the complete parallel recursive transitive closure graduation pipeline
+/// with explicit [`GraduateClosureOptions`] (such as `verify_zero_source_refs`).
+pub fn graduate_closure_with_options(
+    request: &GraduateClosureRequest<'_>,
+    options: GraduateClosureOptions,
+) -> Result<VerifiedClosureGraduation, ClosureGraduateError> {
     validate_request_bounds(request)?;
     let normalized_dest = validate_dest_store(request.dest_store)?;
     let dest_store_path = PathBuf::from(&normalized_dest);
@@ -688,6 +754,10 @@ pub fn graduate_closure(
         request.provenance.is_some(),
     )?;
 
+    if options.verify_zero_source_refs {
+        verify_closure_zero_source_refs(&graph.topological_entries, &dest_store_path)?;
+    }
+
     if verification.stamped_digests.len() > request.max_allowlist_digests {
         return Err(ClosureGraduateError::AllowlistLimitExceeded {
             count: verification.stamped_digests.len(),
@@ -744,8 +814,34 @@ pub fn graduate_closure(
         hw_attestation_kind: request.provenance.as_ref().map(|p| p.hw_attestation_kind),
         signer_pubkey_hex: expected_signer_vk.map(|vk| HEXLOWER.encode(vk.as_bytes())),
         closure_blake3_hex,
+        zero_source_refs_verified: options.verify_zero_source_refs,
         _sealed: (),
     })
+}
+
+/// Audits every graduated output entry under `dest_store_path` for surviving `/nix/store/`
+/// references across ELF headers, raw ELF image bytes, symlink targets, and clean UTF-8 text
+/// files. Fails closed with [`ClosureGraduateError::ResidualSourceRefs`] listing every offending
+/// path deterministically if any reference survives.
+pub fn verify_closure_zero_source_refs(
+    entry_names: &[String],
+    dest_store_path: &Path,
+) -> Result<(), ClosureGraduateError> {
+    let mut sorted_entries: Vec<&String> = entry_names.iter().collect();
+    sorted_entries.sort();
+    sorted_entries.dedup();
+
+    let mut violations: Vec<SourceRefViolation> = Vec::new();
+    for entry_name in sorted_entries {
+        let entry_root = dest_store_path.join(entry_name);
+        audit_entry_zero_source_refs(&entry_root, &mut violations)?;
+    }
+
+    violations.sort();
+    if !violations.is_empty() {
+        return Err(ClosureGraduateError::ResidualSourceRefs { violations });
+    }
+    Ok(())
 }
 
 /// Validates and atomically writes sorted unique lowercase 64-hex `MANTLEPROV01`
@@ -1152,12 +1248,7 @@ fn scan_regular_file_for_references(
         return Ok(());
     }
 
-    let is_systemd = rel_posix.is_some_and(is_systemd_unit_rel_path);
-    if is_systemd {
-        scan_utf8_text_file_for_references(file_path, false, scan_prefixes, refs)?;
-    } else if starts_with_shebang(file_path)? {
-        scan_utf8_text_file_for_references(file_path, true, scan_prefixes, refs)?;
-    }
+    scan_utf8_text_file_for_references(file_path, scan_prefixes, refs)?;
     Ok(())
 }
 
@@ -1214,31 +1305,22 @@ fn extract_store_entries_from_elf_value(value: &str, scan_prefixes: &[String], r
 
 fn scan_utf8_text_file_for_references(
     path: &Path,
-    require_shebang: bool,
     scan_prefixes: &[String],
     refs: &mut BTreeSet<String>,
 ) -> Result<(), ClosureGraduateError> {
-    let meta = fs::metadata(path).map_err(|err| ClosureGraduateError::Io {
+    let meta = fs::symlink_metadata(path).map_err(|err| ClosureGraduateError::Io {
         path: path.display().to_string(),
         detail: err.to_string(),
     })?;
-    if meta.len() > MAX_TEXT_SCAN_BYTES {
-        return Ok(());
-    }
-    let bytes = fs::read(path).map_err(|err| ClosureGraduateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    if bytes.contains(&0u8) {
-        return Ok(());
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+    let Some(text) =
+        read_clean_utf8_text_file(path, meta.len(), MAX_TEXT_SCAN_BYTES).map_err(|err| ClosureGraduateError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?
+    else {
         return Ok(());
     };
-    if require_shebang && !text.starts_with("#!") {
-        return Ok(());
-    }
-    extract_store_entries_from_text(text, scan_prefixes, refs);
+    extract_store_entries_from_text(&text, scan_prefixes, refs);
     Ok(())
 }
 
@@ -1931,6 +2013,174 @@ fn compute_closure_digest(
 }
 
 // ---------------------------------------------------------------------------
+// Post-graduation zero-source-ref verification gate
+// ---------------------------------------------------------------------------
+
+fn audit_entry_zero_source_refs(
+    entry_root: &Path,
+    violations: &mut Vec<SourceRefViolation>,
+) -> Result<(), ClosureGraduateError> {
+    let meta = fs::symlink_metadata(entry_root).map_err(|err| ClosureGraduateError::Io {
+        path: entry_root.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return audit_symlink_zero_source_refs(entry_root, violations);
+    }
+    if meta.is_file() {
+        return audit_regular_file_zero_source_refs(entry_root, None, violations);
+    }
+    if !meta.is_dir() {
+        return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+            "graduated entry '{}' is neither directory, symlink, nor regular file",
+            entry_root.display()
+        )));
+    }
+
+    let mut node_count: usize = 0;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(entry_root.to_path_buf(), PathBuf::new(), 0)];
+
+    while let Some((abs_dir, rel_dir, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                "directory nesting exceeded maximum depth ({MAX_WALK_DEPTH}) during zero-source-ref audit at '{}'",
+                abs_dir.display()
+            )));
+        }
+        let child_names = read_sorted_dir_names(&abs_dir)?;
+        let mut subdirs: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+        for name in child_names {
+            node_count = node_count.saturating_add(1);
+            if node_count > MAX_ENTRY_NODES {
+                return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                    "graduated entry '{}' exceeded maximum node limit ({MAX_ENTRY_NODES}) during zero-source-ref audit",
+                    entry_root.display()
+                )));
+            }
+            let abs_child = abs_dir.join(&name);
+            let rel_child = rel_dir.join(&name);
+            let child_meta = fs::symlink_metadata(&abs_child).map_err(|err| ClosureGraduateError::Io {
+                path: abs_child.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            let ft = child_meta.file_type();
+            if ft.is_symlink() {
+                audit_symlink_zero_source_refs(&abs_child, violations)?;
+            } else if ft.is_dir() {
+                subdirs.push((abs_child, rel_child, depth.saturating_add(1)));
+            } else if ft.is_file() {
+                let rel_posix = path_to_posix_string(&rel_child)?;
+                audit_regular_file_zero_source_refs(&abs_child, Some(&rel_posix), violations)?;
+            } else {
+                return Err(ClosureGraduateError::InvalidTreeStructure(format!(
+                    "unsupported special file during zero-source-ref audit at '{}'",
+                    abs_child.display()
+                )));
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    Ok(())
+}
+
+fn audit_symlink_zero_source_refs(
+    link_path: &Path,
+    violations: &mut Vec<SourceRefViolation>,
+) -> Result<(), ClosureGraduateError> {
+    let target = fs::read_link(link_path).map_err(|err| ClosureGraduateError::Io {
+        path: link_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str());
+    #[cfg(not(unix))]
+    let lossy = target.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
+
+    if bytes == NIX_STORE_PREFIX.as_bytes()
+        || bytes.ends_with(NIX_STORE_PREFIX.as_bytes())
+        || bytes.windows(NIX_STORE_SLASH.len()).any(|w| w == NIX_STORE_SLASH.as_bytes())
+    {
+        violations.push(SourceRefViolation {
+            path: link_path.to_path_buf(),
+            kind: SourceRefViolationKind::SymlinkTarget,
+            detail: format!("symlink target '{}' references /nix/store", target.display()),
+        });
+    }
+    Ok(())
+}
+
+fn audit_regular_file_zero_source_refs(
+    file_path: &Path,
+    rel_posix: Option<&str>,
+    violations: &mut Vec<SourceRefViolation>,
+) -> Result<(), ClosureGraduateError> {
+    if has_elf_magic(file_path)? {
+        match is_clean_passthrough_elf(file_path, rel_posix) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(StoreRelocateError::ElfRelocationFailed { detail, .. }) => {
+                violations.push(SourceRefViolation {
+                    path: file_path.to_path_buf(),
+                    kind: SourceRefViolationKind::ElfRawBytes,
+                    detail,
+                });
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(ClosureGraduateError::Io {
+                    path: file_path.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+
+        if let Err(err) = verify_relocatable_elf64_file(file_path) {
+            violations.push(SourceRefViolation {
+                path: file_path.to_path_buf(),
+                kind: SourceRefViolationKind::ElfHeader,
+                detail: err.to_string(),
+            });
+        }
+        let has_raw_nix_store = file_contains_nix_store_bytes(file_path).map_err(|err| ClosureGraduateError::Io {
+            path: file_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if has_raw_nix_store {
+            violations.push(SourceRefViolation {
+                path: file_path.to_path_buf(),
+                kind: SourceRefViolationKind::ElfRawBytes,
+                detail: "raw /nix/store/ byte sequence remains in ELF binary".to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    let meta = fs::symlink_metadata(file_path).map_err(|err| ClosureGraduateError::Io {
+        path: file_path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    if let Some(text) = read_clean_utf8_text_file(file_path, meta.len(), MAX_TEXT_SCAN_BYTES).map_err(|err| {
+        ClosureGraduateError::Io {
+            path: file_path.display().to_string(),
+            detail: err.to_string(),
+        }
+    })? && contains_concrete_nix_store_ref(&text)
+    {
+        violations.push(SourceRefViolation {
+            path: file_path.to_path_buf(),
+            kind: SourceRefViolationKind::Utf8TextFile,
+            detail: "UTF-8 text file contains surviving /nix/store/<32-char>- reference".to_string(),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Low-level filesystem & byte helpers
 // ---------------------------------------------------------------------------
 
@@ -2047,19 +2297,6 @@ fn has_elf_magic(path: &Path) -> Result<bool, ClosureGraduateError> {
         detail: err.to_string(),
     })?;
     Ok(crate::elf_relocate::is_elf_relocatable_target_header(&header[..n]))
-}
-
-fn starts_with_shebang(path: &Path) -> Result<bool, ClosureGraduateError> {
-    let mut file = fs::File::open(path).map_err(|err| ClosureGraduateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    let mut header = [0u8; 2];
-    let n = file.read(&mut header).map_err(|err| ClosureGraduateError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    Ok(n == 2 && header == *b"#!")
 }
 
 fn path_to_posix_string(rel_path: &Path) -> Result<String, ClosureGraduateError> {
@@ -2898,5 +3135,190 @@ mod tests {
         .expect_err("missing external RUNPATH dependency must still fail closed");
         assert!(matches!(err, ClosureGraduateError::MissingRunpathDependency { .. }));
         unlock_writable_recursive(&dest_store_fail);
+    }
+
+    #[test]
+    fn graduate_closure_verify_zero_source_refs_passes_on_clean_graduated_closure() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+        let helper = "bbbb2222bbbb2222bbbb2222bbbb2222-pc-dep-1.0";
+        let app = "cccc3333cccc3333cccc3333cccc3333-zero-leak-app-1.0";
+
+        fs::create_dir_all(fake_nix.join(glibc).join("lib")).expect("mkdir glibc");
+        let ld_elf = build_synthetic_elf64(EM_X86_64, None, None, &[]);
+        fs::write(fake_nix.join(glibc).join("lib/ld-linux-x86-64.so.2"), &ld_elf).expect("write ld");
+
+        // Helper dependency discovered ONLY via app's `.pc` file!
+        fs::create_dir_all(fake_nix.join(helper).join("lib")).expect("mkdir helper");
+        fs::write(fake_nix.join(helper).join("lib/libhelper.a"), b"!<arch>\n\x00binary").expect("write libhelper.a");
+
+        fs::create_dir_all(fake_nix.join(app).join("bin")).expect("mkdir app bin");
+        fs::create_dir_all(fake_nix.join(app).join("lib/pkgconfig")).expect("mkdir pc");
+        fs::create_dir_all(fake_nix.join(app).join("share/applications")).expect("mkdir desktop");
+        fs::create_dir_all(fake_nix.join(app).join("share/docs")).expect("mkdir docs");
+
+        let app_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+        );
+        fs::write(fake_nix.join(app).join("bin/app"), &app_elf).expect("write app");
+        let _ = set_path_mode(&fake_nix.join(app).join("bin/app"), 0o755);
+
+        fs::write(
+            fake_nix.join(app).join("lib/pkgconfig/app.pc"),
+            format!("prefix=/nix/store/{app}\nLibs: -L/nix/store/{helper}/lib -lhelper\n"),
+        )
+        .expect("write pc");
+        fs::write(
+            fake_nix.join(app).join("share/applications/app.desktop"),
+            format!("[Desktop Entry]\nExec=/nix/store/{app}/bin/app\n"),
+        )
+        .expect("write desktop");
+        // Prose-only /nix/store/ mention without 32-char hash + binary blob with NUL bytes must pass.
+        fs::write(fake_nix.join(app).join("share/docs/README.txt"), "Built from /nix/store/ sources.\n")
+            .expect("write readme");
+        let mut blob_bytes = format!("\x00\x01/nix/store/{glibc}/lib/raw\x00").into_bytes();
+        blob_bytes.push(0xff);
+        fs::write(fake_nix.join(app).join("share/docs/blob.bin"), &blob_bytes).expect("write blob");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2"),
+            fake_nix.join(app).join("bin/ld-link"),
+        )
+        .expect("symlink");
+
+        let roots = vec![fake_nix.join(app)];
+        let witness = graduate_closure_with_options(
+            &GraduateClosureRequest {
+                root_paths: &roots,
+                dest_store: &dest_store,
+                extra_source_stores: &[],
+                provenance: None,
+                allowlist_out: None,
+                max_entries: 128,
+                max_jobs: 2,
+                max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+            },
+            GraduateClosureOptions {
+                verify_zero_source_refs: true,
+            },
+        )
+        .expect("clean closure must pass verify_zero_source_refs gate");
+
+        assert!(witness.zero_source_refs_verified());
+        assert_eq!(witness.total_entries(), 3, "app + glibc + pc-dep must all be discovered and graduated");
+        assert_eq!(witness.graduated_count(), 3);
+        unlock_writable_recursive(&dest_store);
+    }
+
+    #[test]
+    fn graduate_closure_verify_zero_source_refs_fails_closed_on_every_leak_class() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let allowlist_out = temp.path().join("allowlist.txt");
+
+        let leaked_entry = "dddd4444dddd4444dddd4444dddd4444-leaked-pkg-1.0";
+        let glibc = "aaaa1111aaaa1111aaaa1111aaaa1111-glibc-2.40";
+
+        // Pre-populate a "previously graduated" entry inside dest_store with 3 surviving leaks:
+        // 1) ELF binary with clean headers (no /nix/store/ in PT_INTERP/RUNPATH) but raw `/nix/store/`
+        //    trailing/dead bytes inside the ELF image (`ElfRawBytes`).
+        // 2) UTF-8 `.pc` text file containing `/nix/store/<32-char>-...` (`Utf8TextFile`).
+        // 3) Symlink pointing directly into `/nix/store/...` (`SymlinkTarget`).
+        let dest_pkg = dest_store.join(leaked_entry);
+        fs::create_dir_all(dest_pkg.join("bin")).expect("mkdir bin");
+        fs::create_dir_all(dest_pkg.join("lib/pkgconfig")).expect("mkdir pc");
+        fs::create_dir_all(fake_nix.join(leaked_entry)).expect("mkdir fake_nix placeholder");
+
+        let mut raw_leaked_elf = build_synthetic_elf64(EM_X86_64, None, None, &["libc.so.6"]);
+        raw_leaked_elf.extend_from_slice(format!("\0/nix/store/{glibc}/lib/ld-linux-x86-64.so.2\0").as_bytes());
+        let elf_path = dest_pkg.join("bin/leaky-elf");
+        fs::write(&elf_path, &raw_leaked_elf).expect("write leaky elf");
+
+        let pc_path = dest_pkg.join("lib/pkgconfig/leaky.pc");
+        fs::write(&pc_path, format!("prefix=/nix/store/{glibc}\n")).expect("write leaky pc");
+
+        let sym_path = dest_pkg.join("bin/leaky-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(format!("/nix/store/{glibc}/lib/libc.so.6"), &sym_path).expect("symlink leaky");
+
+        // Running `graduate_closure_with_options(..., verify_zero_source_refs: true)` skips the
+        // pre-existing dest_store entry during relocation, then MUST fail closed at the zero-ref gate
+        // BEFORE writing allowlist_out!
+        let err = graduate_closure_with_options(
+            &GraduateClosureRequest {
+                root_paths: &[dest_pkg.clone()],
+                dest_store: &dest_store,
+                extra_source_stores: &[],
+                provenance: None,
+                allowlist_out: Some(&allowlist_out),
+                max_entries: 128,
+                max_jobs: 1,
+                max_allowlist_digests: MAX_BPF_LSM_ALLOWLIST_DIGESTS,
+            },
+            GraduateClosureOptions {
+                verify_zero_source_refs: true,
+            },
+        )
+        .expect_err("surviving /nix/store/ references must fail closed");
+
+        assert!(!allowlist_out.exists(), "allowlist must NOT be emitted when zero-source-ref gate fails");
+        match err {
+            ClosureGraduateError::ResidualSourceRefs { violations } => {
+                assert!(
+                    violations.iter().any(|v| v.path == elf_path && v.kind == SourceRefViolationKind::ElfRawBytes),
+                    "expected ElfRawBytes violation for {}, got {violations:?}",
+                    elf_path.display()
+                );
+                assert!(
+                    violations.iter().any(|v| v.path == pc_path && v.kind == SourceRefViolationKind::Utf8TextFile),
+                    "expected Utf8TextFile violation for {}, got {violations:?}",
+                    pc_path.display()
+                );
+                #[cfg(unix)]
+                assert!(
+                    violations.iter().any(|v| v.path == sym_path && v.kind == SourceRefViolationKind::SymlinkTarget),
+                    "expected SymlinkTarget violation for {}, got {violations:?}",
+                    sym_path.display()
+                );
+            }
+            other => panic!("expected ResidualSourceRefs, got: {other:?}"),
+        }
+
+        // Also test direct `verify_closure_zero_source_refs` catches `ElfHeader` violations!
+        let header_entry = "eeee5555eeee5555eeee5555eeee5555-hdr-leak-1.0";
+        let hdr_dir = dest_store.join(header_entry);
+        fs::create_dir_all(hdr_dir.join("bin")).expect("mkdir hdr bin");
+        let hdr_elf_path = hdr_dir.join("bin/hdr-leak");
+        let hdr_elf = build_synthetic_elf64(
+            EM_X86_64,
+            Some(&format!("/nix/store/{glibc}/lib/ld-linux-x86-64.so.2")),
+            Some(&format!("/nix/store/{glibc}/lib")),
+            &["libc.so.6"],
+        );
+        fs::write(&hdr_elf_path, &hdr_elf).expect("write hdr-leak elf");
+
+        let hdr_err = verify_closure_zero_source_refs(&[header_entry.to_string()], &dest_store)
+            .expect_err("unrelocated ELF headers must fail verify_closure_zero_source_refs");
+        match hdr_err {
+            ClosureGraduateError::ResidualSourceRefs { violations } => {
+                assert!(
+                    violations.iter().any(|v| v.path == hdr_elf_path && v.kind == SourceRefViolationKind::ElfHeader),
+                    "expected ElfHeader violation, got {violations:?}"
+                );
+                assert!(
+                    violations.iter().any(|v| v.path == hdr_elf_path && v.kind == SourceRefViolationKind::ElfRawBytes),
+                    "expected ElfRawBytes violation, got {violations:?}"
+                );
+            }
+            other => panic!("expected ResidualSourceRefs, got: {other:?}"),
+        }
     }
 }
