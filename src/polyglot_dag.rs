@@ -6,48 +6,56 @@
 //! Protobuf/codegen, SQL/Nickel/config, etc.) with:
 //!
 //! 1. **Pluggable, zero-dependency, pure-Rust interface surface extractors**:
-//!    - [`InterfaceCutoffMode::NativeBinaryAbi`]: ELF64 / Mach-O 64 / PE32+
-//!      exported ABI surface via [`crate::macho_pe_abi_cutoff::extract_native_abi_surface`].
-//!    - [`InterfaceCutoffMode::GoExportSurface`]: `mantle.go-api.v1` over
-//!      `package` + exported (ASCII uppercase initial) `func`, `type`, `const`,
-//!      and `var` signatures, skipping unexported declarations and function bodies.
-//!    - [`InterfaceCutoffMode::TypeScriptExportSurface`]: `mantle.ts-api.v1` over
-//!      `export` signatures/types/interfaces/enums/public class members, skipping
-//!      private helpers and function/method bodies.
-//!    - [`InterfaceCutoffMode::PythonStubSurface`]: `mantle.py-api.v1` over
-//!      top-level public `def`/`async def` signatures, public `class` headers &
-//!      public method signatures, and top-level `ALL_CAPS` constants, skipping
-//!      comments, docstrings, `_private` helpers, and indented bodies.
-//!    - [`InterfaceCutoffMode::ZigPubSurface`]: `mantle.zig-api.v1` over `pub fn`
-//!      / `export fn` signatures (conservatively hashing full bodies when
-//!      `comptime`, `anytype`, or `inline` appears) plus `pub const`, `pub var`,
-//!      and `pub extern` declarations, skipping private functions and bodies.
-//!    - [`InterfaceCutoffMode::OutputBytes`]: raw BLAKE3 of outputs (universal
-//!      Shake / Build-Systems-a-la-Carte early cutoff for codegen & formatters).
-//!    - [`InterfaceCutoffMode::NormalizedText`]: comment- and whitespace-normalized
-//!      BLAKE3 for configs, SQL, Nickel, and schemas.
+//!    - [`InterfaceCutoffMode::NativeBinaryAbi`]: ELF64 / Mach-O 64 / PE32+ exported ABI surface
+//!      via [`crate::macho_pe_abi_cutoff::extract_native_abi_surface`].
+//!    - [`InterfaceCutoffMode::GoExportSurface`]: `mantle.go-api.v1` over `package` + exported
+//!      (ASCII uppercase initial) `func`, `type`, `const`, and `var` signatures, skipping
+//!      unexported declarations and function bodies.
+//!    - [`InterfaceCutoffMode::TypeScriptExportSurface`]: `mantle.ts-api.v1` over `export`
+//!      signatures/types/interfaces/enums/public class members, skipping private helpers and
+//!      function/method bodies.
+//!    - [`InterfaceCutoffMode::PythonStubSurface`]: `mantle.py-api.v1` over top-level public
+//!      `def`/`async def` signatures, public `class` headers & public method signatures, and
+//!      top-level `ALL_CAPS` constants, skipping comments, docstrings, `_private` helpers, and
+//!      indented bodies.
+//!    - [`InterfaceCutoffMode::ZigPubSurface`]: `mantle.zig-api.v1` over `pub fn` / `export fn`
+//!      signatures (conservatively hashing full bodies when `comptime`, `anytype`, or `inline`
+//!      appears) plus `pub const`, `pub var`, and `pub extern` declarations, skipping private
+//!      functions and bodies.
+//!    - [`InterfaceCutoffMode::OutputBytes`]: raw BLAKE3 of outputs (universal Shake /
+//!      Build-Systems-a-la-Carte early cutoff for codegen & formatters).
+//!    - [`InterfaceCutoffMode::NormalizedText`]: comment- and whitespace-normalized BLAKE3 for
+//!      configs, SQL, Nickel, and schemas.
 //!
 //! 2. **Critical-Path Parallel Executor + Hardlink `.cas/polyglot/` Cache**:
-//!    - Schedules ready actions by descending critical-path height in a
-//!      `BinaryHeap` across a scoped worker pool (`std::thread::scope`).
-//!    - Keys each action on `(id, language, argv, cwd, env, own inputs BLAKE3,
-//!      upstream dep interface_digests)`.
-//!    - Restores outputs in `<5 ms` via hardlink (with cross-device copy fallback)
-//!      from `<out_dir>/.cas/polyglot/<input_key>/` for instant branch-switch
-//!      ping-pong across any language.
+//!    - Schedules ready actions by descending critical-path height in a `BinaryHeap` across a
+//!      scoped worker pool (`std::thread::scope`).
+//!    - Keys each action on `(id, language, argv, cwd, env, own inputs BLAKE3, upstream dep
+//!      interface_digests)`.
+//!    - Restores outputs in `<5 ms` via hardlink (with cross-device copy fallback) from
+//!      `<out_dir>/.cas/polyglot/<input_key>/` for instant branch-switch ping-pong across any
+//!      language.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::BinaryHeap;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::errors::RunError;
 use crate::macho_pe_abi_cutoff::extract_native_abi_surface;
@@ -79,11 +87,69 @@ pub const POLYGLOT_INPUT_KEY_DOMAIN: &str = "mantle.polyglot-input-key.v1";
 /// Filename for persisted interface digests inside `out_dir`.
 pub const POLYGLOT_INTERFACES_FILE: &str = "polyglot_interfaces.json";
 
+/// Binary name of Mantle's Go 1.24+ `GOCACHEPROG` helper.
+pub const MANTLE_GOCACHE_PROG_BIN: &str = "mantle-gocache-prog";
+
+/// Locate `mantle-gocache-prog` alongside the current executable first, then on `PATH`.
+pub fn find_mantle_gocache_prog() -> Option<PathBuf> {
+    find_mantle_gocache_prog_in(std::env::current_exe().ok().as_deref(), std::env::var_os("PATH").as_deref())
+}
+
+fn find_mantle_gocache_prog_in(current_exe: Option<&Path>, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(exe) = current_exe
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(MANTLE_GOCACHE_PROG_BIN);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(MANTLE_GOCACHE_PROG_BIN);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Configure Go cache environment variables for a Go polyglot action.
+///
+/// Always sets `GOCACHE` to `cache_dir`, and automatically wires
+/// `GOCACHEPROG=<path-to-mantle-gocache-prog>` plus
+/// `MANTLE_GOCACHE_DIR=<cache_dir>` whenever `mantle-gocache-prog` is found
+/// alongside the current executable or on `PATH`. Falls back cleanly to
+/// standard `GOCACHE` if the binary is not installed.
+pub fn configure_go_cache_env(env: &mut BTreeMap<String, String>, cache_dir: &Path) {
+    configure_go_cache_env_with_prog(env, cache_dir, find_mantle_gocache_prog().as_deref());
+}
+
+fn configure_go_cache_env_with_prog(env: &mut BTreeMap<String, String>, cache_dir: &Path, gocache_prog: Option<&Path>) {
+    let cache_dir_str = cache_dir.to_string_lossy().into_owned();
+    env.insert("GOCACHE".to_string(), cache_dir_str.clone());
+    if let Some(prog) = gocache_prog {
+        env.insert("GOCACHEPROG".to_string(), prog.to_string_lossy().into_owned());
+        env.insert("MANTLE_GOCACHE_DIR".to_string(), cache_dir_str);
+    }
+}
+
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pluggable early-cutoff interface extraction strategy for a polyglot action.
 #[derive(
-    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    Serialize,
+    Deserialize
 )]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceCutoffMode {
@@ -127,10 +193,7 @@ impl InterfaceCutoffMode {
     fn defaults_to_inputs(self) -> bool {
         matches!(
             self,
-            Self::GoExportSurface
-                | Self::TypeScriptExportSurface
-                | Self::PythonStubSurface
-                | Self::ZigPubSurface
+            Self::GoExportSurface | Self::TypeScriptExportSurface | Self::PythonStubSurface | Self::ZigPubSurface
         )
     }
 }
@@ -210,8 +273,7 @@ fn blake3_tag(hasher: &blake3::Hasher) -> String {
 }
 
 fn raw_file_blake3(path: &Path) -> Result<String, RunError> {
-    let bytes = fs::read(path)
-        .map_err(|err| internal(format!("failed to read {}: {err}", path.display())))?;
+    let bytes = fs::read(path).map_err(|err| internal(format!("failed to read {}: {err}", path.display())))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&bytes);
     Ok(blake3_tag(&hasher))
@@ -219,70 +281,38 @@ fn raw_file_blake3(path: &Path) -> Result<String, RunError> {
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), RunError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            internal(format!(
-                "failed to create parent dir {}: {err}",
-                parent.display()
-            ))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| internal(format!("failed to create parent dir {}: {err}", parent.display())))?;
     }
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_name = format!(
-        ".{}.tmp.{pid}.{seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mantle")
-    );
+    let tmp_name = format!(".{}.tmp.{pid}.{seq}", path.file_name().and_then(|n| n.to_str()).unwrap_or("mantle"));
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)
-        .map_err(|err| internal(format!("failed to write {}: {err}", tmp_path.display())))?;
+    fs::write(&tmp_path, bytes).map_err(|err| internal(format!("failed to write {}: {err}", tmp_path.display())))?;
     fs::rename(&tmp_path, path).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
-        internal(format!(
-            "failed to rename {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ))
+        internal(format!("failed to rename {} -> {}: {err}", tmp_path.display(), path.display()))
     })
 }
 
 fn link_or_copy_atomic(src: &Path, dst: &Path) -> Result<(), RunError> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            internal(format!(
-                "failed to create parent dir {}: {err}",
-                parent.display()
-            ))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| internal(format!("failed to create parent dir {}: {err}", parent.display())))?;
     }
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_name = format!(
-        ".{}.link.{pid}.{seq}",
-        dst.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("artifact")
-    );
+    let tmp_name = format!(".{}.link.{pid}.{seq}", dst.file_name().and_then(|n| n.to_str()).unwrap_or("artifact"));
     let tmp_path = dst.with_file_name(tmp_name);
     let _ = fs::remove_file(&tmp_path);
 
     if fs::hard_link(src, &tmp_path).is_err() {
-        fs::copy(src, &tmp_path).map_err(|err| {
-            internal(format!(
-                "failed to copy {} -> {}: {err}",
-                src.display(),
-                tmp_path.display()
-            ))
-        })?;
+        fs::copy(src, &tmp_path)
+            .map_err(|err| internal(format!("failed to copy {} -> {}: {err}", src.display(), tmp_path.display())))?;
     }
     fs::rename(&tmp_path, dst).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
-        internal(format!(
-            "failed to move {} -> {}: {err}",
-            tmp_path.display(),
-            dst.display()
-        ))
+        internal(format!("failed to move {} -> {}: {err}", tmp_path.display(), dst.display()))
     })
 }
 
@@ -461,9 +491,7 @@ fn tokenize_code(src: &str) -> Vec<String> {
         if b.is_ascii_digit() {
             let start = i;
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-            {
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
                 i += 1;
             }
             tokens.push(src[start..i].to_string());
@@ -483,19 +511,7 @@ fn tokenize_code(src: &str) -> Vec<String> {
             let s2 = &src[i..i + 2];
             if matches!(
                 s2,
-                "=>" | "->"
-                    | ":="
-                    | "=="
-                    | "!="
-                    | "<="
-                    | ">="
-                    | "&&"
-                    | "||"
-                    | "<-"
-                    | "<<"
-                    | ">>"
-                    | "?."
-                    | "??"
+                "=>" | "->" | ":=" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "<-" | "<<" | ">>" | "?." | "??"
             ) {
                 tokens.push(s2.to_string());
                 i += 2;
@@ -542,9 +558,7 @@ fn is_ascii_exported_ident(tok: &str) -> bool {
 }
 
 fn is_ident_token(tok: &str) -> bool {
-    tok.bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+    tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
 }
 
 // ============================================================================
@@ -581,8 +595,7 @@ pub fn extract_go_export_surface(bytes: &[u8]) -> String {
                     i = skip_balanced(&tokens, i, "(", ")");
                 } else {
                     // optional alias + string literal
-                    if i < n && (tokens[i] == "." || tokens[i] == "_" || is_ident_token(&tokens[i]))
-                    {
+                    if i < n && (tokens[i] == "." || tokens[i] == "_" || is_ident_token(&tokens[i])) {
                         i += 1;
                     }
                     if i < n {
@@ -598,10 +611,7 @@ pub fn extract_go_export_surface(bytes: &[u8]) -> String {
                 if i < n && tokens[i] == "(" {
                     let recv_end = skip_balanced(&tokens, i, "(", ")");
                     // Check if receiver type is exported (last ident before `)`).
-                    let recv_type = tokens[i..recv_end]
-                        .iter()
-                        .rev()
-                        .find(|t| is_ident_token(t));
+                    let recv_type = tokens[i..recv_end].iter().rev().find(|t| is_ident_token(t));
                     if let Some(rt) = recv_type {
                         receiver_exported = is_ascii_exported_ident(rt);
                     }
@@ -719,9 +729,7 @@ fn find_go_type_spec_end(tokens: &[String], start: usize) -> usize {
                 return skip_balanced(tokens, i, "{", "}");
             }
             ";" if paren == 0 && bracket == 0 => return i + 1,
-            "func" | "type" | "const" | "var" | "package" | "import"
-                if paren == 0 && bracket == 0 && i > start =>
-            {
+            "func" | "type" | "const" | "var" | "package" | "import" if paren == 0 && bracket == 0 && i > start => {
                 return i;
             }
             _ => {}
@@ -786,12 +794,7 @@ fn hash_go_type_block(block: &[String], hasher: &mut blake3::Hasher) {
     }
 }
 
-fn hash_go_single_value_spec(
-    kind: &str,
-    spec: &[String],
-    include_initializer: bool,
-    hasher: &mut blake3::Hasher,
-) {
+fn hash_go_single_value_spec(kind: &str, spec: &[String], include_initializer: bool, hasher: &mut blake3::Hasher) {
     let Some(name) = spec.first() else {
         return;
     };
@@ -1000,10 +1003,7 @@ pub fn extract_typescript_export_surface(bytes: &[u8]) -> String {
                 }
                 if j < n && tokens[j] == "{" {
                     let body_end = skip_balanced(&tokens, j, "{", "}");
-                    hash_ts_class_public_members(
-                        &tokens[j + 1..body_end.saturating_sub(1)],
-                        &mut hasher,
-                    );
+                    hash_ts_class_public_members(&tokens[j + 1..body_end.saturating_sub(1)], &mut hasher);
                     i = body_end;
                 } else {
                     i = j;
@@ -1118,11 +1118,7 @@ fn find_ts_stmt_end(tokens: &[String], start: usize) -> usize {
     n
 }
 
-fn hash_ts_export_binding(
-    tokens: &[String],
-    start: usize,
-    hasher: &mut blake3::Hasher,
-) -> usize {
+fn hash_ts_export_binding(tokens: &[String], start: usize, hasher: &mut blake3::Hasher) -> usize {
     let n = tokens.len();
     let mut j = start;
     let mut paren = 0usize;
@@ -1200,8 +1196,7 @@ fn hash_ts_class_public_members(body: &[String], hasher: &mut blake3::Hasher) {
                     is_private = true;
                     i += 1;
                 }
-                "public" | "protected" | "readonly" | "static" | "async" | "abstract"
-                | "override" | "get" | "set" => {
+                "public" | "protected" | "readonly" | "static" | "async" | "abstract" | "override" | "get" | "set" => {
                     i += 1;
                 }
                 _ => break,
@@ -1309,11 +1304,7 @@ pub fn extract_python_stub_surface(bytes: &[u8]) -> String {
                                 feed_str(&mut hasher, "method");
                                 hash_normalized_tokens(&msig, &mut hasher);
                             }
-                            cidx = skip_python_indented_block(
-                                &logical_lines,
-                                cidx + 1,
-                                *class_body_indent,
-                            );
+                            cidx = skip_python_indented_block(&logical_lines, cidx + 1, *class_body_indent);
                             continue;
                         }
                         if is_python_public_class_attr(cline) {
@@ -1475,11 +1466,7 @@ fn update_python_bracket_depth(mut depth: usize, line: &str) -> usize {
     depth
 }
 
-fn skip_python_indented_block(
-    lines: &[(usize, String)],
-    mut idx: usize,
-    parent_indent: usize,
-) -> usize {
+fn skip_python_indented_block(lines: &[(usize, String)], mut idx: usize, parent_indent: usize) -> usize {
     while idx < lines.len() && lines[idx].0 > parent_indent {
         idx += 1;
     }
@@ -1521,13 +1508,8 @@ fn find_header_colon(line: &str) -> Option<usize> {
 }
 
 fn parse_python_def_signature(line: &str) -> Option<(String, String)> {
-    let rest = line
-        .strip_prefix("async def ")
-        .or_else(|| line.strip_prefix("def "))?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let rest = line.strip_prefix("async def ").or_else(|| line.strip_prefix("def "))?;
+    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     if name.is_empty() {
         return None;
     }
@@ -1537,10 +1519,7 @@ fn parse_python_def_signature(line: &str) -> Option<(String, String)> {
 
 fn parse_python_class_header(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("class ")?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     if name.is_empty() {
         return None;
     }
@@ -1565,17 +1544,12 @@ fn is_python_public_method_name(name: &str) -> bool {
 }
 
 fn is_python_all_caps_constant(line: &str) -> bool {
-    let ident: String = line
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let ident: String = line.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     if ident.is_empty() || ident.starts_with('_') {
         return false;
     }
     let has_upper = ident.bytes().any(|b| b.is_ascii_uppercase());
-    let all_caps_chars = ident
-        .bytes()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let all_caps_chars = ident.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
     if !has_upper || !all_caps_chars {
         return false;
     }
@@ -1584,10 +1558,7 @@ fn is_python_all_caps_constant(line: &str) -> bool {
 }
 
 fn is_python_public_class_attr(line: &str) -> bool {
-    let ident: String = line
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let ident: String = line.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     if !is_python_public_name(&ident) {
         return false;
     }
@@ -1837,10 +1808,7 @@ fn compute_action_interface_digest(spec: &PolyglotActionSpec) -> Result<String, 
     hasher.update(&count.to_le_bytes());
 
     for path in sorted_files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_else(|| path.to_str().unwrap_or(""));
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_else(|| path.to_str().unwrap_or(""));
         feed_str(&mut hasher, name);
 
         let digest = match spec.interface_mode {
@@ -1850,11 +1818,7 @@ fn compute_action_interface_digest(spec: &PolyglotActionSpec) -> Result<String, 
             }
             InterfaceCutoffMode::OutputBytes => {
                 let bytes = fs::read(path).map_err(|err| {
-                    internal(format!(
-                        "action '{}': failed to read interface file {}: {err}",
-                        spec.id,
-                        path.display()
-                    ))
+                    internal(format!("action '{}': failed to read interface file {}: {err}", spec.id, path.display()))
                 })?;
                 extract_output_bytes_surface(&bytes)
             }
@@ -1933,16 +1897,10 @@ fn validate_dag(manifest: &PolyglotDagManifest) -> Result<ValidatedDag<'_>, RunE
             return Err(internal("polyglot DAG action id must not be empty"));
         }
         if action.argv.is_empty() {
-            return Err(internal(format!(
-                "polyglot DAG action '{}' must have a non-empty argv",
-                action.id
-            )));
+            return Err(internal(format!("polyglot DAG action '{}' must have a non-empty argv", action.id)));
         }
         if by_id.insert(action.id.clone(), action).is_some() {
-            return Err(internal(format!(
-                "duplicate polyglot DAG action id '{}'",
-                action.id
-            )));
+            return Err(internal(format!("duplicate polyglot DAG action id '{}'", action.id)));
         }
     }
 
@@ -1959,10 +1917,7 @@ fn validate_dag(manifest: &PolyglotDagManifest) -> Result<ValidatedDag<'_>, RunE
                 )));
             }
             if dep == &action.id {
-                return Err(internal(format!(
-                    "polyglot DAG action '{}' cannot depend on itself",
-                    action.id
-                )));
+                return Err(internal(format!("polyglot DAG action '{}' cannot depend on itself", action.id)));
             }
             unique_deps.insert(dep.clone());
         }
@@ -1974,11 +1929,7 @@ fn validate_dag(manifest: &PolyglotDagManifest) -> Result<ValidatedDag<'_>, RunE
 
     // Kahn's algorithm to detect cycles and compute topological order.
     let mut work_in_deg = in_degree.clone();
-    let mut queue: Vec<String> = work_in_deg
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(id, _)| id.clone())
-        .collect();
+    let mut queue: Vec<String> = work_in_deg.iter().filter(|&(_, &deg)| deg == 0).map(|(id, _)| id.clone()).collect();
     queue.sort();
 
     let mut topo = Vec::with_capacity(manifest.actions.len());
@@ -2000,9 +1951,7 @@ fn validate_dag(manifest: &PolyglotDagManifest) -> Result<ValidatedDag<'_>, RunE
     }
 
     if topo.len() != manifest.actions.len() {
-        return Err(internal(
-            "polyglot DAG contains a dependency cycle; cannot execute",
-        ));
+        return Err(internal("polyglot DAG contains a dependency cycle; cannot execute"));
     }
 
     // Compute critical-path height bottom-up (reverse topological order).
@@ -2010,13 +1959,7 @@ fn validate_dag(manifest: &PolyglotDagManifest) -> Result<ValidatedDag<'_>, RunE
     for id in topo.iter().rev() {
         let max_child = dependents
             .get(id)
-            .map(|children| {
-                children
-                    .iter()
-                    .filter_map(|c| cp_height.get(c).copied())
-                    .max()
-                    .unwrap_or(0)
-            })
+            .map(|children| children.iter().filter_map(|c| cp_height.get(c).copied()).max().unwrap_or(0))
             .unwrap_or(0);
         cp_height.insert(id.clone(), max_child + 1);
     }
@@ -2076,10 +2019,7 @@ fn compute_action_input_key(
     for dep in sorted_deps {
         feed_str(&mut hasher, dep);
         let dep_digest = dep_interfaces.get(dep).ok_or_else(|| {
-            internal(format!(
-                "missing interface digest for completed dependency '{dep}' of '{}'",
-                spec.id
-            ))
+            internal(format!("missing interface digest for completed dependency '{dep}' of '{}'", spec.id))
         })?;
         feed_str(&mut hasher, dep_digest);
     }
@@ -2088,9 +2028,7 @@ fn compute_action_input_key(
 }
 
 fn sidecar_path(out_dir: &Path, action_id: &str) -> PathBuf {
-    out_dir
-        .join(".state")
-        .join(format!("{}.json", sanitize_id(action_id)))
+    out_dir.join(".state").join(format!("{}.json", sanitize_id(action_id)))
 }
 
 fn cas_entry_dir(out_dir: &Path, input_key: &str) -> PathBuf {
@@ -2185,12 +2123,8 @@ fn store_in_cas(
     }
 
     let files_dir = dir.join("files");
-    fs::create_dir_all(&files_dir).map_err(|err| {
-        internal(format!(
-            "failed to create CAS files dir {}: {err}",
-            files_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(&files_dir)
+        .map_err(|err| internal(format!("failed to create CAS files dir {}: {err}", files_dir.display())))?;
 
     let mut output_paths = Vec::with_capacity(spec.outputs.len());
     for (idx, out_path) in spec.outputs.iter().enumerate() {
@@ -2205,24 +2139,16 @@ fn store_in_cas(
         output_digests: output_digests.clone(),
         output_paths,
     };
-    let meta_bytes = serde_json::to_vec_pretty(&meta)
-        .map_err(|err| internal(format!("failed to serialize CAS metadata: {err}")))?;
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).map_err(|err| internal(format!("failed to serialize CAS metadata: {err}")))?;
     write_atomic_bytes(&dir.join("meta.json"), &meta_bytes)
 }
 
 enum ActionOutcome {
-    Executed {
-        interface_digest: String,
-    },
-    CasHit {
-        interface_digest: String,
-    },
-    SkippedEarlyCutoff {
-        interface_digest: String,
-    },
-    SkippedUnchanged {
-        interface_digest: String,
-    },
+    Executed { interface_digest: String },
+    CasHit { interface_digest: String },
+    SkippedEarlyCutoff { interface_digest: String },
+    SkippedUnchanged { interface_digest: String },
 }
 
 fn run_single_action(
@@ -2249,17 +2175,12 @@ fn run_single_action(
     }
 
     // 2. Check local hardlink `.cas/polyglot/<input_key>/` cache!
-    if let Some((interface_digest, output_digests)) = try_restore_from_cas(out_dir, spec, &input_key)?
-    {
-        save_sidecar(
-            out_dir,
-            &spec.id,
-            &ActionSidecar {
-                input_key,
-                interface_digest: interface_digest.clone(),
-                output_digests,
-            },
-        )?;
+    if let Some((interface_digest, output_digests)) = try_restore_from_cas(out_dir, spec, &input_key)? {
+        save_sidecar(out_dir, &spec.id, &ActionSidecar {
+            input_key,
+            interface_digest: interface_digest.clone(),
+            output_digests,
+        })?;
         return Ok(ActionOutcome::CasHit { interface_digest });
     }
 
@@ -2267,11 +2188,7 @@ fn run_single_action(
     for out_path in &spec.outputs {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                internal(format!(
-                    "action '{}': failed to create output dir {}: {err}",
-                    spec.id,
-                    parent.display()
-                ))
+                internal(format!("action '{}': failed to create output dir {}: {err}", spec.id, parent.display()))
             })?;
         }
     }
@@ -2281,7 +2198,12 @@ fn run_single_action(
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    for (k, v) in &spec.env {
+    let mut action_env = spec.env.clone();
+    if spec.language.eq_ignore_ascii_case("go") && !action_env.contains_key("GOCACHEPROG") {
+        let go_cache_dir = action_env.get("GOCACHE").map(PathBuf::from).unwrap_or_else(|| out_dir.join(".gocache"));
+        configure_go_cache_env(&mut action_env, &go_cache_dir);
+    }
+    for (k, v) in &action_env {
         cmd.env(k, v);
     }
 
@@ -2321,15 +2243,11 @@ fn run_single_action(
 
     let interface_digest = compute_action_interface_digest(spec)?;
     store_in_cas(out_dir, spec, &input_key, &interface_digest, &output_digests)?;
-    save_sidecar(
-        out_dir,
-        &spec.id,
-        &ActionSidecar {
-            input_key,
-            interface_digest: interface_digest.clone(),
-            output_digests,
-        },
-    )?;
+    save_sidecar(out_dir, &spec.id, &ActionSidecar {
+        input_key,
+        interface_digest: interface_digest.clone(),
+        output_digests,
+    })?;
 
     Ok(ActionOutcome::Executed { interface_digest })
 }
@@ -2357,12 +2275,8 @@ pub fn execute_polyglot_dag(
     prev_interfaces: &BTreeMap<String, String>,
 ) -> Result<PolyglotDagReport, RunError> {
     let t0 = Instant::now();
-    fs::create_dir_all(out_dir).map_err(|err| {
-        internal(format!(
-            "failed to create polyglot out_dir {}: {err}",
-            out_dir.display()
-        ))
-    })?;
+    fs::create_dir_all(out_dir)
+        .map_err(|err| internal(format!("failed to create polyglot out_dir {}: {err}", out_dir.display())))?;
 
     if manifest.actions.is_empty() {
         return Ok(PolyglotDagReport {
@@ -2386,9 +2300,7 @@ pub fn execute_polyglot_dag(
         }
     }
 
-    let max_parallel = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
+    let max_parallel = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4);
     let worker_count = max_parallel.min(manifest.actions.len()).max(1);
 
     let shared = Mutex::new(SchedulerState {
@@ -2409,106 +2321,105 @@ pub fn execute_polyglot_dag(
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let next_task = {
+            scope.spawn(|| {
+                loop {
+                    let next_task = {
+                        let mut state = match shared.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                        loop {
+                            if state.failed.is_some() || state.completed_count >= state.total_actions {
+                                return;
+                            }
+                            if let Some((_, Reverse(id))) = state.ready.pop() {
+                                let spec = dag.by_id[&id];
+                                let mut dep_ifaces = BTreeMap::new();
+                                let mut upstream_mutated = false;
+                                for dep in &spec.deps {
+                                    if let Some(d) = state.completed_interfaces.get(dep) {
+                                        dep_ifaces.insert(dep.clone(), d.clone());
+                                    }
+                                    if state.mutated_ancestors.contains(dep) {
+                                        upstream_mutated = true;
+                                    }
+                                }
+                                break (id, spec, dep_ifaces, upstream_mutated);
+                            }
+                            state = match cv.wait(state) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
+                    let (id, spec, dep_ifaces, upstream_mutated) = next_task;
+                    let res = run_single_action(spec, out_dir, &dep_ifaces, upstream_mutated);
+
                     let mut state = match shared.lock() {
                         Ok(guard) => guard,
                         Err(_) => return,
                     };
-                    loop {
-                        if state.failed.is_some() || state.completed_count >= state.total_actions {
-                            return;
-                        }
-                        if let Some((_, Reverse(id))) = state.ready.pop() {
-                            let spec = dag.by_id[&id];
-                            let mut dep_ifaces = BTreeMap::new();
-                            let mut upstream_mutated = false;
-                            for dep in &spec.deps {
-                                if let Some(d) = state.completed_interfaces.get(dep) {
-                                    dep_ifaces.insert(dep.clone(), d.clone());
+
+                    match res {
+                        Ok(outcome) => {
+                            let (iface_digest, propagate_mutated) = match outcome {
+                                ActionOutcome::Executed { interface_digest } => {
+                                    state.executed_actions += 1;
+                                    state.executed_ids.push(id.clone());
+                                    // Upstream executed; if its interface matched prev_interfaces,
+                                    // downstream actions will experience early cutoff!
+                                    let _same_as_prev =
+                                        prev_interfaces.get(&id).is_some_and(|prev| prev == &interface_digest);
+                                    (interface_digest, true)
                                 }
-                                if state.mutated_ancestors.contains(dep) {
-                                    upstream_mutated = true;
+                                ActionOutcome::CasHit { interface_digest } => {
+                                    state.cas_hits += 1;
+                                    (interface_digest, upstream_mutated)
                                 }
-                            }
-                            break (id, spec, dep_ifaces, upstream_mutated);
-                        }
-                        state = match cv.wait(state) {
-                            Ok(guard) => guard,
-                            Err(_) => return,
-                        };
-                    }
-                };
+                                ActionOutcome::SkippedEarlyCutoff { interface_digest } => {
+                                    state.skipped_via_early_cutoff += 1;
+                                    (interface_digest, true)
+                                }
+                                ActionOutcome::SkippedUnchanged { interface_digest } => {
+                                    state.skipped_unchanged += 1;
+                                    (interface_digest, false)
+                                }
+                            };
 
-                let (id, spec, dep_ifaces, upstream_mutated) = next_task;
-                let res = run_single_action(spec, out_dir, &dep_ifaces, upstream_mutated);
-
-                let mut state = match shared.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-
-                match res {
-                    Ok(outcome) => {
-                        let (iface_digest, propagate_mutated) = match outcome {
-                            ActionOutcome::Executed { interface_digest } => {
-                                state.executed_actions += 1;
-                                state.executed_ids.push(id.clone());
-                                // Upstream executed; if its interface matched prev_interfaces,
-                                // downstream actions will experience early cutoff!
-                                let _same_as_prev = prev_interfaces
-                                    .get(&id)
-                                    .is_some_and(|prev| prev == &interface_digest);
-                                (interface_digest, true)
+                            if propagate_mutated {
+                                state.mutated_ancestors.insert(id.clone());
                             }
-                            ActionOutcome::CasHit { interface_digest } => {
-                                state.cas_hits += 1;
-                                (interface_digest, upstream_mutated)
-                            }
-                            ActionOutcome::SkippedEarlyCutoff { interface_digest } => {
-                                state.skipped_via_early_cutoff += 1;
-                                (interface_digest, true)
-                            }
-                            ActionOutcome::SkippedUnchanged { interface_digest } => {
-                                state.skipped_unchanged += 1;
-                                (interface_digest, false)
-                            }
-                        };
+                            state.completed_interfaces.insert(id.clone(), iface_digest);
+                            state.completed_count += 1;
 
-                        if propagate_mutated {
-                            state.mutated_ancestors.insert(id.clone());
-                        }
-                        state.completed_interfaces.insert(id.clone(), iface_digest);
-                        state.completed_count += 1;
-
-                        if let Some(children) = dag.dependents.get(&id) {
-                            for child in children {
-                                if let Some(deg) = state.in_degree.get_mut(child) {
-                                    *deg = deg.saturating_sub(1);
-                                    if *deg == 0 {
-                                        let h = dag.cp_height.get(child).copied().unwrap_or(1);
-                                        state.ready.push((h, Reverse(child.clone())));
+                            if let Some(children) = dag.dependents.get(&id) {
+                                for child in children {
+                                    if let Some(deg) = state.in_degree.get_mut(child) {
+                                        *deg = deg.saturating_sub(1);
+                                        if *deg == 0 {
+                                            let h = dag.cp_height.get(child).copied().unwrap_or(1);
+                                            state.ready.push((h, Reverse(child.clone())));
+                                        }
                                     }
                                 }
                             }
+                            cv.notify_all();
                         }
-                        cv.notify_all();
-                    }
-                    Err(err) => {
-                        if state.failed.is_none() {
-                            state.failed = Some(err);
+                        Err(err) => {
+                            if state.failed.is_none() {
+                                state.failed = Some(err);
+                            }
+                            cv.notify_all();
+                            return;
                         }
-                        cv.notify_all();
-                        return;
                     }
                 }
             });
         }
     });
 
-    let mut state = shared
-        .into_inner()
-        .map_err(|_| internal("polyglot scheduler mutex poisoned"))?;
+    let mut state = shared.into_inner().map_err(|_| internal("polyglot scheduler mutex poisoned"))?;
     if let Some(err) = state.failed.take() {
         return Err(err);
     }
@@ -2527,36 +2438,20 @@ pub fn execute_polyglot_dag(
 
 /// Load a [`PolyglotDagManifest`] JSON file, auto-load/persist
 /// `<out_dir>/polyglot_interfaces.json`, and execute the polyglot DAG.
-pub fn execute_polyglot_dag_manifest_file(
-    manifest_path: &Path,
-    out_dir: &Path,
-) -> Result<PolyglotDagReport, RunError> {
-    let manifest_bytes = fs::read(manifest_path).map_err(|err| {
-        internal(format!(
-            "failed to read polyglot DAG manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
-    let manifest: PolyglotDagManifest = serde_json::from_slice(&manifest_bytes).map_err(|err| {
-        internal(format!(
-            "failed to parse polyglot DAG manifest {}: {err}",
-            manifest_path.display()
-        ))
-    })?;
+pub fn execute_polyglot_dag_manifest_file(manifest_path: &Path, out_dir: &Path) -> Result<PolyglotDagReport, RunError> {
+    let manifest_bytes = fs::read(manifest_path)
+        .map_err(|err| internal(format!("failed to read polyglot DAG manifest {}: {err}", manifest_path.display())))?;
+    let manifest: PolyglotDagManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|err| internal(format!("failed to parse polyglot DAG manifest {}: {err}", manifest_path.display())))?;
 
     let ifaces_path = out_dir.join(POLYGLOT_INTERFACES_FILE);
-    let prev_interfaces: BTreeMap<String, String> = fs::read(&ifaces_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let prev_interfaces: BTreeMap<String, String> =
+        fs::read(&ifaces_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
 
     let report = execute_polyglot_dag(&manifest, out_dir, &prev_interfaces)?;
 
-    let out_bytes = serde_json::to_vec_pretty(&report.interface_digests).map_err(|err| {
-        internal(format!(
-            "failed to serialize polyglot interface digests: {err}"
-        ))
-    })?;
+    let out_bytes = serde_json::to_vec_pretty(&report.interface_digests)
+        .map_err(|err| internal(format!("failed to serialize polyglot interface digests: {err}")))?;
     write_atomic_bytes(&ifaces_path, &out_bytes)?;
 
     Ok(report)
@@ -2666,14 +2561,8 @@ func Compute(x uint64) uint64 {
         let d2 = extract_go_export_surface(v2_private_and_comment_edit);
         let d3 = extract_go_export_surface(v3_api_change);
 
-        assert_eq!(
-            d1, d2,
-            "Go private helper, comment, and function body edits must preserve export surface"
-        );
-        assert_ne!(
-            d1, d3,
-            "Go exported interface signature change must invalidate export surface"
-        );
+        assert_eq!(d1, d2, "Go private helper, comment, and function body edits must preserve export surface");
+        assert_ne!(d1, d3, "Go exported interface signature change must invalidate export surface");
     }
 
     // ---- TypeScript Extractor Tests ----
@@ -2789,10 +2678,7 @@ export class Engine {
             d1, d2,
             "TypeScript private helpers, comments, private class fields, and bodies must preserve digest"
         );
-        assert_ne!(
-            d1, d3,
-            "TypeScript exported interface change must invalidate digest"
-        );
+        assert_ne!(d1, d3, "TypeScript exported interface change must invalidate digest");
     }
 
     // ---- Python Extractor Tests ----
@@ -2871,14 +2757,8 @@ class Processor:
         let d2 = extract_python_stub_surface(v2_private_edit);
         let d3 = extract_python_stub_surface(v3_api_change);
 
-        assert_eq!(
-            d1, d2,
-            "Python comments, docstrings, _private helpers, and bodies must preserve stub digest"
-        );
-        assert_ne!(
-            d1, d3,
-            "Python public signature change must invalidate stub digest"
-        );
+        assert_eq!(d1, d2, "Python comments, docstrings, _private helpers, and bodies must preserve stub digest");
+        assert_ne!(d1, d3, "Python public signature change must invalidate stub digest");
     }
 
     // ---- Zig Extractor Tests ----
@@ -2951,18 +2831,9 @@ pub fn apply(x: anytype) u64 {
         let d4 = extract_zig_pub_surface(v4_anytype_body_edit);
         let d5 = extract_zig_pub_surface(v5_anytype_body_edit_2);
 
-        assert_eq!(
-            d1, d2,
-            "Zig private helpers, comments, and non-comptime pub fn bodies must preserve digest"
-        );
-        assert_ne!(
-            d1, d3,
-            "Zig comptime fn body edit must conservatively invalidate digest"
-        );
-        assert_ne!(
-            d4, d5,
-            "Zig anytype fn body edit must conservatively invalidate digest"
-        );
+        assert_eq!(d1, d2, "Zig private helpers, comments, and non-comptime pub fn bodies must preserve digest");
+        assert_ne!(d1, d3, "Zig comptime fn body edit must conservatively invalidate digest");
+        assert_ne!(d4, d5, "Zig anytype fn body edit must conservatively invalidate digest");
     }
 
     // ---- Live Multi-Language End-to-End DAG Execution Test ----
@@ -3057,11 +2928,8 @@ pub fn apply(x: anytype) u64 {
         if let Some(node_bin) = &node {
             let ts_src = src_dir.join("ts_lib.mjs");
             let ts_out = out_dir.join("ts_lib.stamp");
-            fs::write(
-                &ts_src,
-                "function priv(x) { return x * 2; }\nexport function compute(x) { return priv(x); }\n",
-            )
-            .expect("write ts_lib.mjs");
+            fs::write(&ts_src, "function priv(x) { return x * 2; }\nexport function compute(x) { return priv(x); }\n")
+                .expect("write ts_lib.mjs");
 
             actions.push(PolyglotActionSpec {
                 id: "ts_lib".into(),
@@ -3069,10 +2937,7 @@ pub fn apply(x: anytype) u64 {
                 argv: vec![
                     node_bin.to_string_lossy().into_owned(),
                     "-e".into(),
-                    format!(
-                        "const fs = require('fs'); fs.writeFileSync('{}', 'ok');",
-                        ts_out.display()
-                    ),
+                    format!("const fs = require('fs'); fs.writeFileSync('{}', 'ok');", ts_out.display()),
                 ],
                 cwd: Some(ws.to_path_buf()),
                 env: BTreeMap::new(),
@@ -3097,14 +2962,8 @@ pub fn apply(x: anytype) u64 {
             .expect("write zig_core.zig");
 
             let mut env = BTreeMap::new();
-            env.insert(
-                "ZIG_LOCAL_CACHE_DIR".into(),
-                zig_cache.to_string_lossy().into_owned(),
-            );
-            env.insert(
-                "ZIG_GLOBAL_CACHE_DIR".into(),
-                zig_cache.to_string_lossy().into_owned(),
-            );
+            env.insert("ZIG_LOCAL_CACHE_DIR".into(), zig_cache.to_string_lossy().into_owned());
+            env.insert("ZIG_GLOBAL_CACHE_DIR".into(), zig_cache.to_string_lossy().into_owned());
 
             actions.push(PolyglotActionSpec {
                 id: "zig_core".into(),
@@ -3144,7 +3003,7 @@ pub fn apply(x: anytype) u64 {
             .expect("write main.go");
 
             let mut env = BTreeMap::new();
-            env.insert("GOCACHE".into(), go_cache.to_string_lossy().into_owned());
+            configure_go_cache_env(&mut env, &go_cache);
             env.insert("GOPATH".into(), ws.join(".gopath").to_string_lossy().into_owned());
             env.insert("HOME".into(), ws.to_string_lossy().into_owned());
 
@@ -3203,11 +3062,8 @@ pub fn apply(x: anytype) u64 {
 
         let total = actions.len();
         let manifest = PolyglotDagManifest { actions };
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
-        )
-        .expect("write manifest");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).expect("serialize manifest"))
+            .expect("write manifest");
 
         // Stage 1: Cold build
         let r1 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir).expect("cold build");
@@ -3231,14 +3087,10 @@ pub fn apply(x: anytype) u64 {
             )
             .expect("write private edit");
 
-            let r3 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir)
-                .expect("private edit");
+            let r3 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir).expect("private edit");
             assert_eq!(r3.executed_actions, 1);
             assert_eq!(r3.executed_ids, vec!["py_lib".to_string()]);
-            assert_eq!(
-                r3.skipped_via_early_cutoff, 1,
-                "aggregator must be skipped via PythonStubSurface early cutoff"
-            );
+            assert_eq!(r3.skipped_via_early_cutoff, 1, "aggregator must be skipped via PythonStubSurface early cutoff");
 
             // Stage 4: Public-API cascade (Branch B adds a new parameter to `compute`)
             fs::write(
@@ -3247,27 +3099,75 @@ pub fn apply(x: anytype) u64 {
             )
             .expect("write public API change");
 
-            let r4 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir)
-                .expect("public API cascade");
+            let r4 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir).expect("public API cascade");
             assert_eq!(r4.executed_actions, 2);
-            assert_eq!(
-                r4.executed_ids,
-                vec!["aggregator".to_string(), "py_lib".to_string()]
-            );
+            assert_eq!(r4.executed_ids, vec!["aggregator".to_string(), "py_lib".to_string()]);
 
             // Stage 5: Branch-switch restoration back to Branch A -> 0 executions, CAS hits!
             fs::write(py_src, branch_a_code).expect("restore branch A");
-            let r5 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir)
-                .expect("branch switch restore");
-            assert_eq!(
-                r5.executed_actions, 0,
-                "branch-switch restoration must execute 0 actions via .cas/polyglot/"
-            );
-            assert!(
-                r5.cas_hits >= 2,
-                "expected >= 2 CAS hits on branch-switch restore, got {}",
-                r5.cas_hits
-            );
+            let r5 = execute_polyglot_dag_manifest_file(&manifest_path, &out_dir).expect("branch switch restore");
+            assert_eq!(r5.executed_actions, 0, "branch-switch restoration must execute 0 actions via .cas/polyglot/");
+            assert!(r5.cas_hits >= 2, "expected >= 2 CAS hits on branch-switch restore, got {}", r5.cas_hits);
         }
+    }
+
+    #[test]
+    fn configure_go_cache_env_wires_gocacheprog_and_mantle_gocache_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("go-cache");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let fake_prog = bin_dir.join(MANTLE_GOCACHE_PROG_BIN);
+        fs::write(&fake_prog, b"#!/bin/sh\nexit 0\n").expect("write fake gocache prog");
+
+        let mut env = BTreeMap::new();
+        configure_go_cache_env_with_prog(&mut env, &cache_dir, Some(&fake_prog));
+
+        assert_eq!(env.get("GOCACHE").map(String::as_str), Some(cache_dir.to_string_lossy().as_ref()));
+        assert_eq!(env.get("GOCACHEPROG").map(String::as_str), Some(fake_prog.to_string_lossy().as_ref()));
+        assert_eq!(env.get("MANTLE_GOCACHE_DIR").map(String::as_str), Some(cache_dir.to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn configure_go_cache_env_falls_back_when_prog_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("go-cache");
+
+        let mut env = BTreeMap::new();
+        configure_go_cache_env_with_prog(&mut env, &cache_dir, None);
+
+        assert_eq!(env.get("GOCACHE").map(String::as_str), Some(cache_dir.to_string_lossy().as_ref()));
+        assert!(!env.contains_key("GOCACHEPROG"));
+        assert!(!env.contains_key("MANTLE_GOCACHE_DIR"));
+    }
+
+    #[test]
+    fn configure_go_cache_env_discovers_sibling_and_path_binary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sibling_dir = tmp.path().join("sibling");
+        let path_dir = tmp.path().join("path-bin");
+        fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+        fs::create_dir_all(&path_dir).expect("mkdir path-bin");
+
+        let fake_exe = sibling_dir.join("mantle");
+        fs::write(&fake_exe, b"").expect("write fake exe");
+        let sibling_prog = sibling_dir.join(MANTLE_GOCACHE_PROG_BIN);
+        let path_prog = path_dir.join(MANTLE_GOCACHE_PROG_BIN);
+        fs::write(&path_prog, b"").expect("write path prog");
+
+        let path_os = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        // When not next to exe, discovers on PATH.
+        assert_eq!(find_mantle_gocache_prog_in(Some(&fake_exe), Some(path_os.as_os_str())), Some(path_prog.clone()));
+
+        // When installed alongside current exe, prefers sibling over PATH.
+        fs::write(&sibling_prog, b"").expect("write sibling prog");
+        assert_eq!(find_mantle_gocache_prog_in(Some(&fake_exe), Some(path_os.as_os_str())), Some(sibling_prog.clone()));
+
+        // Public helper always populates GOCACHE even in environments without the binary.
+        let cache_dir = tmp.path().join("cache");
+        let mut env = BTreeMap::new();
+        configure_go_cache_env(&mut env, &cache_dir);
+        assert_eq!(env.get("GOCACHE").map(String::as_str), Some(cache_dir.to_string_lossy().as_ref()));
     }
 }

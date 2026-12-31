@@ -51,6 +51,13 @@ use std::time::Duration;
 
 use crunch_rust_cache::PublishRequest;
 use crunch_rust_cache::RustCache;
+use crunch_rust_cache::async_put_queue::AsyncPutQueue;
+use crunch_rust_cache::async_put_queue::AsyncPutQueueConfig;
+use crunch_rust_cache::async_put_queue::Mutability;
+use crunch_rust_cache::async_put_queue::PutBackpressurePolicy;
+use crunch_rust_cache::async_put_queue::RemoteMirrorHook;
+use crunch_rust_cache::async_put_queue::TieredPackConfig;
+use crunch_rust_cache::async_put_queue::TieredPackStore;
 use crunch_rust_cache::shared::DirectoryRustResultSource;
 use crunch_rust_cache::shared::HttpRustResultSource;
 use crunch_rust_cache::shared::RustResultSource;
@@ -77,6 +84,9 @@ use crunch_rust_cache_core::canonical_remap::evaluate_artifact_entropy_gate;
 use crunch_rust_cache_core::canonical_remap::format_entropy_gate_dwarf_diagnostics;
 use crunch_rust_cache_core::canonical_remap::plan_canonical_rustc_remap_args;
 use crunch_rust_cache_core::shared::RustResultProducerIdentity;
+use crunch_rust_cache_core::slots::SLOT_POLICY_SCHEMA;
+use crunch_rust_cache_core::slots::SlotFairness;
+use crunch_rust_cache_core::slots::SlotPolicy;
 use crunch_rust_cache_core::wrapper::CANONICAL_SANDBOX_STAGE_ROOT;
 use crunch_rust_cache_core::wrapper::CurrentManifestFacts;
 use crunch_rust_cache_core::wrapper::DeclaredInput;
@@ -142,6 +152,22 @@ const WRAPPER_POLICY_ENV: &str = "MANTLE_RUST_CACHE_POLICY";
 const WRAPPER_MANIFEST_ENV: &str = "MANTLE_RUSTC_MANIFEST";
 const WRAPPER_MANIFEST_DIR_ENV: &str = "MANTLE_RUSTC_MANIFEST_DIR";
 const WRAPPER_MANIFEST_REF_ENV: &str = "MANTLE_RUSTC_MANIFEST_REF";
+
+/// Environment toggle (`1`/`true`/`yes`/`on`) enabling non-blocking write-behind
+/// shared-CAS publication via [`AsyncPutQueue`].
+pub const ASYNC_SHARED_PUBLISH_ENV: &str = "MANTLE_RUST_CACHE_ASYNC_SHARED_PUBLISH";
+
+/// Optional environment override (`fewest-held` | `round-robin`) for compile-slot
+/// scheduling fairness.
+pub const SLOT_FAIRNESS_ENV: &str = "MANTLE_COMPILE_SLOT_FAIRNESS";
+
+const ASYNC_SHARED_MIRROR_DIR: &str = "async-shared-mirror";
+const ASYNC_SHARED_HOT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const ASYNC_SHARED_COLD_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+const ASYNC_SHARED_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const ASYNC_SHARED_MAX_QUEUED_ENTRIES: usize = 256;
+const ASYNC_SHARED_MAX_QUEUED_BYTES: u64 = 32 * 1024 * 1024;
+const ASYNC_SHARED_WORKER_THREADS: usize = 2;
 const BWRAP_BASENAME: &str = "bwrap";
 const CANONICAL_SANDBOX_UID: &str = "1000";
 const CANONICAL_SANDBOX_GID: &str = "1000";
@@ -211,6 +237,75 @@ pub struct DaemonOptions {
     pub run_once: bool,
 }
 
+/// Optional runtime configuration layered over [`DaemonOptions`] for daemon
+/// startup (CLI flags and environment toggles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonRuntimeConfig {
+    /// When `true`, `publish_verified_compile` commits local staged outputs
+    /// immediately and mirrors to shared CAS asynchronously via [`AsyncPutQueue`].
+    /// When `false` (default), shared-CAS publication runs synchronously and fails
+    /// closed before output commit on error.
+    pub async_shared_publication: bool,
+    /// Optional fairness override applied to `compile-slot-policy.json` when
+    /// opening the daemon's [`slots::SlotAuthority`].
+    pub slot_fairness_override: Option<SlotFairness>,
+}
+
+impl DaemonRuntimeConfig {
+    /// Parse daemon runtime overrides from environment variables
+    /// (`MANTLE_RUST_CACHE_ASYNC_SHARED_PUBLISH` and `MANTLE_COMPILE_SLOT_FAIRNESS`).
+    pub fn from_env() -> Result<Self, Error> {
+        let async_shared_publication =
+            parse_async_shared_publish_flag(std::env::var(ASYNC_SHARED_PUBLISH_ENV).ok().as_deref());
+        let slot_fairness_override = match std::env::var(SLOT_FAIRNESS_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Some(parse_slot_fairness(&raw)?),
+            _ => None,
+        };
+        Ok(Self {
+            async_shared_publication,
+            slot_fairness_override,
+        })
+    }
+}
+
+/// Parse an environment boolean toggle value for `MANTLE_RUST_CACHE_ASYNC_SHARED_PUBLISH`.
+pub fn parse_async_shared_publish_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
+}
+
+/// Parse a CLI or environment slot-fairness selector (`fewest-held` | `round-robin`).
+pub fn parse_slot_fairness(raw: &str) -> Result<SlotFairness, Error> {
+    match raw.trim() {
+        "fewest-held" | "fewest_held" | "fewest-held-first" | "fewest_held_first" => Ok(SlotFairness::FewestHeldFirst),
+        "round-robin" | "round_robin" => Ok(SlotFairness::RoundRobin),
+        _ => Err(Error::Policy(format!("compile-slot-fairness-unknown:{raw}"))),
+    }
+}
+
+/// Construct a default [`SlotPolicy`] using [`SlotFairness::FewestHeldFirst`].
+pub fn default_slot_policy(total_slots: u32) -> SlotPolicy {
+    let slots = total_slots.max(1);
+    SlotPolicy {
+        schema: SLOT_POLICY_SCHEMA.to_string(),
+        total_slots: slots,
+        per_build_max: slots,
+        total_queue: slots.saturating_mul(16).max(32),
+        per_build_queue: slots.saturating_mul(8).max(16),
+        wait_timeout_ms: 60_000,
+        fairness: SlotFairness::FewestHeldFirst,
+    }
+}
+
+#[derive(Clone)]
+struct SharedPublishTarget {
+    cache: RustCache,
+    policy_id: String,
+    publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy,
+    shared_policy: SharedRustCachePolicy,
+    quorum_policy: Option<crunch_rust_cache::quorum::QuorumPromotionPolicy>,
+    sources: Vec<Arc<dyn RustResultSource>>,
+}
+
 struct DaemonContext {
     policy: WrapperDaemonPolicy,
     cache: RustCache,
@@ -222,6 +317,8 @@ struct DaemonContext {
     response_flushed: Option<Arc<dyn Fn() + Send + Sync>>,
     slots: Option<Arc<slots::SlotAuthority>>,
     rust_active: Mutex<u32>,
+    async_shared_publication: bool,
+    async_shared_queue: Option<Arc<AsyncPutQueue>>,
 }
 
 #[derive(Debug)]
@@ -359,7 +456,13 @@ fn run_wrapper_with_loaded_policy(
 }
 
 pub fn run_daemon(options: DaemonOptions) -> Result<(), Error> {
-    run_daemon_observed(options, None, None)
+    let runtime = DaemonRuntimeConfig::from_env()?;
+    run_daemon_observed(options, runtime, None, None)
+}
+
+/// Run the cache daemon with an explicit [`DaemonRuntimeConfig`].
+pub fn run_daemon_with_config(options: DaemonOptions, runtime: DaemonRuntimeConfig) -> Result<(), Error> {
+    run_daemon_observed(options, runtime, None, None)
 }
 
 /// Observe listener admission and only a validated Rust response successfully
@@ -369,11 +472,13 @@ pub fn run_daemon_with_response_observer(
     listener_started: Arc<dyn Fn() + Send + Sync>,
     response_flushed: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), Error> {
-    run_daemon_observed(options, Some(listener_started), Some(response_flushed))
+    let runtime = DaemonRuntimeConfig::from_env()?;
+    run_daemon_observed(options, runtime, Some(listener_started), Some(response_flushed))
 }
 
 fn run_daemon_observed(
     options: DaemonOptions,
+    runtime: DaemonRuntimeConfig,
     listener_started: Option<Arc<dyn Fn() + Send + Sync>>,
     response_flushed: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), Error> {
@@ -381,7 +486,7 @@ fn run_daemon_observed(
     assert!(!options.state_dir.as_os_str().is_empty());
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     install_shutdown_handlers()?;
-    let mut context = open_daemon_context(&options)?;
+    let mut context = open_daemon_context_with_config(&options, runtime)?;
     context.response_flushed = response_flushed;
     let context = Arc::new(context);
     let socket_path = context.policy.socket_path.clone();
@@ -401,13 +506,24 @@ fn run_daemon_observed(
     if let Some(listener_started) = listener_started {
         listener_started();
     }
-    let result = serve_listener(&listener, context, options.run_once);
+    let result = serve_listener(&listener, Arc::clone(&context), options.run_once);
     drop(listener);
     remove_socket(&socket_path);
+    if let Some(queue) = &context.async_shared_queue {
+        queue.shutdown();
+    }
     result
 }
 
+#[cfg(test)]
 fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> {
+    open_daemon_context_with_config(options, DaemonRuntimeConfig::default())
+}
+
+fn open_daemon_context_with_config(
+    options: &DaemonOptions,
+    runtime: DaemonRuntimeConfig,
+) -> Result<DaemonContext, Error> {
     let policy = load_policy_json_file::<WrapperDaemonPolicy>(&options.policy_path, MAX_POLICY_BYTES, "daemon-policy")?;
     validate_wrapper_policy(&policy).map_err(|error| Error::Policy(String::from(error.code())))?;
     assert!(!policy.policy_id.is_empty());
@@ -428,7 +544,20 @@ fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> 
     let (local_policy, shared_policy) = cache_policies(&policy)?;
     let quorum_policy = quorum_cli::load_optional_daemon_quorum_policy(&options.policy_path)?;
     let sources = open_result_sources(&policy)?;
-    let slots = open_slot_authority(options)?;
+    let slots = open_slot_authority(options, runtime.slot_fairness_override)?;
+    let async_shared_queue = if runtime.async_shared_publication {
+        let target = SharedPublishTarget {
+            cache: cache.clone(),
+            policy_id: policy.policy_id.clone(),
+            publication: policy.publication.clone(),
+            shared_policy: shared_policy.clone(),
+            quorum_policy: quorum_policy.clone(),
+            sources: sources.clone(),
+        };
+        Some(open_async_shared_queue(&options.state_dir, target)?)
+    } else {
+        None
+    };
     assert_eq!(sources.len(), policy.result_sources.len());
     Ok(DaemonContext {
         policy,
@@ -441,7 +570,39 @@ fn open_daemon_context(options: &DaemonOptions) -> Result<DaemonContext, Error> 
         response_flushed: None,
         slots,
         rust_active: Mutex::new(0),
+        async_shared_publication: runtime.async_shared_publication,
+        async_shared_queue,
     })
+}
+
+fn open_async_shared_queue(state_dir: &Path, target: SharedPublishTarget) -> Result<Arc<AsyncPutQueue>, Error> {
+    let mirror_root = state_dir.join(ASYNC_SHARED_MIRROR_DIR);
+    create_private_directory(&mirror_root)?;
+    let pack_store = TieredPackStore::open(TieredPackConfig {
+        hot_dir: mirror_root.join("hot"),
+        hot_budget_bytes: ASYNC_SHARED_HOT_BUDGET_BYTES,
+        cold_dir: Some(mirror_root.join("cold")),
+        cold_budget_bytes: ASYNC_SHARED_COLD_BUDGET_BYTES,
+        max_entry_bytes: ASYNC_SHARED_MAX_ENTRY_BYTES,
+    })
+    .map_err(|error| Error::Process(format!("open-async-shared-pack-store:{error}")))?;
+    let mirror_hook: RemoteMirrorHook = Arc::new(move |_key: &str, payload: &[u8]| {
+        let result: crunch_rust_cache_core::RustUnitResult =
+            serde_json::from_slice(payload).map_err(|error| format!("decode-async-shared-result:{error}"))?;
+        publish_shared_result_with_target(&target, &result).map_err(|error| error.to_string())
+    });
+    let queue = AsyncPutQueue::with_remote_mirror(
+        Arc::new(pack_store),
+        AsyncPutQueueConfig {
+            max_queued_entries: ASYNC_SHARED_MAX_QUEUED_ENTRIES,
+            max_queued_bytes: ASYNC_SHARED_MAX_QUEUED_BYTES,
+            worker_threads: ASYNC_SHARED_WORKER_THREADS,
+            backpressure: PutBackpressurePolicy::SyncFallback,
+        },
+        mirror_hook,
+    )
+    .map_err(|error| Error::Process(format!("open-async-shared-queue:{error}")))?;
+    Ok(Arc::new(queue))
 }
 
 /// Derives the local and shared cache policies from the daemon policy.
@@ -482,7 +643,10 @@ fn cache_policies(policy: &WrapperDaemonPolicy) -> Result<(LocalCachePolicy, Sha
 
 /// Opens the compile-slot authority when a slot policy is published beside the
 /// daemon policy. A missing slot policy keeps slot admission disabled.
-fn open_slot_authority(options: &DaemonOptions) -> Result<Option<Arc<slots::SlotAuthority>>, Error> {
+fn open_slot_authority(
+    options: &DaemonOptions,
+    fairness_override: Option<SlotFairness>,
+) -> Result<Option<Arc<slots::SlotAuthority>>, Error> {
     let slot_policy_path = options.policy_path.with_file_name("compile-slot-policy.json");
     match fs::symlink_metadata(&slot_policy_path) {
         Ok(_) => {}
@@ -494,11 +658,10 @@ fn open_slot_authority(options: &DaemonOptions) -> Result<Option<Arc<slots::Slot
             });
         }
     }
-    let policy = load_policy_json_file::<crunch_rust_cache_core::slots::SlotPolicy>(
-        &slot_policy_path,
-        MAX_POLICY_BYTES,
-        "compile-slot-policy",
-    )?;
+    let mut policy = load_policy_json_file::<SlotPolicy>(&slot_policy_path, MAX_POLICY_BYTES, "compile-slot-policy")?;
+    if let Some(fairness) = fairness_override {
+        policy.fairness = fairness;
+    }
     Ok(Some(Arc::new(slots::SlotAuthority::new(policy)?)))
 }
 
@@ -1762,7 +1925,7 @@ fn publish_verified_compile(
         ShellStep::Continue(publication) => publication,
         ShellStep::Respond(response) => return Ok(response),
     };
-    if context.shared_policy.publishes_enabled {
+    if context.shared_policy.publishes_enabled && !context.async_shared_publication {
         let result = publication
             .result
             .as_ref()
@@ -1789,6 +1952,15 @@ fn publish_verified_compile(
             compiler_executed: true,
             reason: "output-publication-failed",
         });
+    }
+    if context.shared_policy.publishes_enabled && context.async_shared_publication {
+        let result = publication
+            .result
+            .as_ref()
+            .ok_or_else(|| Error::Policy("rustc-wrapper-shared-publication-needs-local-result".to_string()))?;
+        if let Err(error) = enqueue_async_shared_result(context, result) {
+            eprintln!("mantle-rust-cache-daemon:async-shared-enqueue-failed:{error}");
+        }
     }
     let verified = publication.verified.unwrap_or(input.verified);
     assert_eq!(input.output.status, 0);
@@ -4630,23 +4802,56 @@ fn persist_receipt(directory: &Path, receipt: WrapperReceipt) -> Result<WrapperR
     Ok(receipt)
 }
 
+fn enqueue_async_shared_result(
+    context: &DaemonContext,
+    result: &crunch_rust_cache_core::RustUnitResult,
+) -> Result<(), Error> {
+    let queue = context
+        .async_shared_queue
+        .as_ref()
+        .ok_or_else(|| Error::Policy("rustc-wrapper-async-shared-queue-missing".to_string()))?;
+    let payload = serde_json::to_vec(result).map_err(|source| Error::Json {
+        context: "encode-async-shared-result".to_string(),
+        source,
+    })?;
+    let key = format!("o/shared-result/{}", result.result_ref);
+    queue
+        .enqueue_put(key, payload, Mutability::Immutable)
+        .map_err(|error| Error::Process(format!("async-shared-enqueue:{error}")))?;
+    Ok(())
+}
+
 fn publish_shared_result(
     context: &DaemonContext,
     result: &crunch_rust_cache_core::RustUnitResult,
 ) -> Result<(), Error> {
-    if let Some(quorum_policy) = &context.quorum_policy {
-        let decision =
-            quorum_cli::check_quorum_promotion_gate(&context.cache, &result.input.action_ref, quorum_policy)?;
+    let target = SharedPublishTarget {
+        cache: context.cache.clone(),
+        policy_id: context.policy.policy_id.clone(),
+        publication: context.policy.publication.clone(),
+        shared_policy: context.shared_policy.clone(),
+        quorum_policy: context.quorum_policy.clone(),
+        sources: context.sources.clone(),
+    };
+    publish_shared_result_with_target(&target, result)
+}
+
+fn publish_shared_result_with_target(
+    target: &SharedPublishTarget,
+    result: &crunch_rust_cache_core::RustUnitResult,
+) -> Result<(), Error> {
+    if let Some(quorum_policy) = &target.quorum_policy {
+        let decision = quorum_cli::check_quorum_promotion_gate(&target.cache, &result.input.action_ref, quorum_policy)?;
         if !decision.promoted || decision.receipt.is_none() {
             return Err(Error::Policy("rustc-wrapper-quorum-promotion-required".to_string()));
         }
     }
-    let publication = &context.policy.publication;
+    let publication = &target.publication;
     let source_id = publication
         .source_id
         .as_ref()
         .ok_or_else(|| Error::Policy("rustc-wrapper-publication-source-missing".to_string()))?;
-    let source = context
+    let source = target
         .sources
         .iter()
         .find(|source| source.source_id() == source_id)
@@ -4660,20 +4865,20 @@ fn publish_shared_result(
         .as_ref()
         .ok_or_else(|| Error::Policy("rustc-wrapper-publication-key-missing".to_string()))?;
     let signing_key = load_signing_key(Path::new(key_path))?;
-    let publication_outcome = context
+    let publication_outcome = target
         .cache
         .publish_shared_blocking(source.as_ref(), SharedPublishRequest {
             result,
             producer: RustResultProducerIdentity {
                 producer_id: "mantle-rust-cache-daemon".to_string(),
-                producer_policy_id: context.policy.policy_id.clone(),
+                producer_policy_id: target.policy_id.clone(),
             },
             signer_name: signer_name.clone(),
             signing_key: &signing_key,
-            policy: &context.shared_policy,
+            policy: &target.shared_policy,
         })
         .map_err(|error| Error::Process(format!("shared-cache-publish:{error}")))?;
-    assert!(context.shared_policy.publishes_enabled);
+    assert!(target.shared_policy.publishes_enabled);
     assert_eq!(publication_outcome.result_ref, result.result_ref);
     Ok(())
 }
@@ -9918,5 +10123,444 @@ mod tests {
         let exec_out = Command::new(&bs_bin).output().expect("execute restored build script binary");
         assert!(exec_out.status.success());
         assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "cargo:rustc-cfg=mantle_cached");
+    }
+
+    #[test]
+    fn async_shared_publish_flag_and_slot_fairness_parsers() {
+        assert!(parse_async_shared_publish_flag(Some("1")));
+        assert!(parse_async_shared_publish_flag(Some("true")));
+        assert!(parse_async_shared_publish_flag(Some("YES")));
+        assert!(!parse_async_shared_publish_flag(Some("0")));
+        assert!(!parse_async_shared_publish_flag(Some("false")));
+        assert!(!parse_async_shared_publish_flag(None));
+
+        assert_eq!(parse_slot_fairness("fewest-held").unwrap(), SlotFairness::FewestHeldFirst);
+        assert_eq!(parse_slot_fairness("fewest_held_first").unwrap(), SlotFairness::FewestHeldFirst);
+        assert_eq!(parse_slot_fairness("round-robin").unwrap(), SlotFairness::RoundRobin);
+        assert_eq!(parse_slot_fairness("round_robin").unwrap(), SlotFairness::RoundRobin);
+        assert!(parse_slot_fairness("fifo").is_err());
+
+        let default_slots = default_slot_policy(8);
+        assert_eq!(default_slots.fairness, SlotFairness::FewestHeldFirst);
+        assert_eq!(default_slots.total_slots, 8);
+        assert!(default_slots.validate().is_ok());
+    }
+
+    #[test]
+    fn open_slot_authority_applies_fewest_held_fairness_override() {
+        let root = Builder::new().prefix("slot-fairness-override-").tempdir().unwrap();
+        let policy_path = root.path().join("daemon-policy.json");
+        let slot_policy_path = root.path().join("compile-slot-policy.json");
+        let slot_policy = SlotPolicy {
+            schema: SLOT_POLICY_SCHEMA.to_string(),
+            total_slots: 4,
+            per_build_max: 4,
+            total_queue: 16,
+            per_build_queue: 8,
+            wait_timeout_ms: 5_000,
+            fairness: SlotFairness::RoundRobin,
+        };
+        fs::write(&slot_policy_path, serde_json::to_vec_pretty(&slot_policy).unwrap()).unwrap();
+
+        let options = DaemonOptions {
+            policy_path,
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+
+        let authority = open_slot_authority(&options, Some(SlotFairness::FewestHeldFirst))
+            .unwrap()
+            .expect("slot authority must open");
+        let socket_path = root.path().join("slot-override.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server_authority = Arc::clone(&authority);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req: slots::SlotAcquireRequest = read_frame(&mut stream, slots::SLOT_FRAME_BYTES).unwrap();
+            server_authority.handle_connection(&mut stream, req).unwrap();
+        });
+        let outcome = slots::acquire_slot(&socket_path, "probe-build", Duration::from_secs(5));
+        let lease = match outcome {
+            slots::SlotClientOutcome::Granted(lease) => lease,
+            slots::SlotClientOutcome::Degraded(degraded) => panic!("unexpected degraded slot: {degraded:?}"),
+        };
+        assert_eq!(lease.grant_receipt.fairness, SlotFairness::FewestHeldFirst);
+        lease.release().unwrap();
+        server.join().unwrap();
+    }
+
+    struct GateRustResultSource {
+        inner: Arc<DirectoryRustResultSource>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        entered: Arc<AtomicBool>,
+        fail_publish: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RustResultSource for GateRustResultSource {
+        fn source_id(&self) -> &str {
+            self.inner.source_id()
+        }
+
+        fn is_remote(&self) -> bool {
+            self.inner.is_remote()
+        }
+
+        async fn lookup(
+            &self,
+            action_ref: &str,
+            max_candidates: u32,
+            max_metadata_bytes: u64,
+        ) -> Result<crunch_rust_cache::shared::SharedSourceLookup, crunch_rust_cache::shared::SourceError> {
+            self.inner.lookup(action_ref, max_candidates, max_metadata_bytes).await
+        }
+
+        async fn fetch_envelope(
+            &self,
+            envelope_ref: &str,
+            max_metadata_bytes: u64,
+        ) -> Result<Vec<u8>, crunch_rust_cache::shared::SourceError> {
+            self.inner.fetch_envelope(envelope_ref, max_metadata_bytes).await
+        }
+
+        async fn fetch_object(
+            &self,
+            object_ref: &str,
+            destination: &Path,
+            max_transfer_bytes: u64,
+        ) -> Result<u64, crunch_rust_cache::shared::SourceError> {
+            self.inner.fetch_object(object_ref, destination, max_transfer_bytes).await
+        }
+
+        async fn publish_object(
+            &self,
+            object_ref: &str,
+            source: &Path,
+            size_bytes: u64,
+        ) -> Result<(), crunch_rust_cache::shared::SourceError> {
+            if self.fail_publish {
+                return Err(crunch_rust_cache::shared::SourceError::new("injected-shared-failure"));
+            }
+            self.entered.store(true, Ordering::SeqCst);
+            {
+                let (lock, cv) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            self.inner.publish_object(object_ref, source, size_bytes).await
+        }
+
+        async fn publish_envelope(
+            &self,
+            envelope_ref: &str,
+            bytes: &[u8],
+        ) -> Result<(), crunch_rust_cache::shared::SourceError> {
+            if self.fail_publish {
+                return Err(crunch_rust_cache::shared::SourceError::new("injected-shared-failure"));
+            }
+            self.inner.publish_envelope(envelope_ref, bytes).await
+        }
+
+        async fn publish_candidate(
+            &self,
+            candidate: &crunch_rust_cache::shared::SharedRustCandidateClaim,
+        ) -> Result<(), crunch_rust_cache::shared::SourceError> {
+            if self.fail_publish {
+                return Err(crunch_rust_cache::shared::SourceError::new("injected-shared-failure"));
+            }
+            self.inner.publish_candidate(candidate).await
+        }
+    }
+
+    #[test]
+    fn publish_verified_compile_async_shared_queue_nonblocking_and_sync_strict_failure() {
+        let root = Builder::new().prefix("async-shared-publish-").tempdir().unwrap();
+        let input_path = root.path().join("input.bin");
+        let output_async = root.path().join("output-async.bin");
+        let output_sync = root.path().join("output-sync.bin");
+        let sandbox_path = root.path().join("sandbox-adapter");
+        fs::write(&input_path, b"async-shared-mirror-payload").unwrap();
+        fs::write(&sandbox_path, b"#!/bin/sh\ntest \"$1\" = \"--\" || exit 64\nshift\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&sandbox_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let compiler_path = root.path().join("cp");
+        fs::copy(find_test_executable("cp"), &compiler_path).unwrap();
+        fs::set_permissions(&compiler_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let compiler_digest =
+            hash_file_bounded(&compiler_path, crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES).unwrap();
+        let source_digest = hash_file_bounded(&input_path, 1_048_576).unwrap();
+        let sandbox_digest = hash_file_bounded(&sandbox_path, 1_048_576).unwrap();
+
+        let shared_dir = root.path().join("shared-cas");
+        let real_shared = Arc::new(DirectoryRustResultSource::open(shared_dir.clone(), false).unwrap());
+        let signing_key_bytes = [0x42_u8; SIGNING_KEY_BYTES];
+        let signing_key = SigningKey::from_bytes(&signing_key_bytes);
+        let signing_key_path = root.path().join("signing.key");
+        fs::write(&signing_key_path, signing_key_bytes).unwrap();
+
+        let make_policy_and_request = |label: &str, out_path: &Path| {
+            let root_text = root.path().to_str().unwrap().to_string();
+            let compiler_text = compiler_path.display().to_string();
+            let input_text = input_path.display().to_string();
+            let output_text = out_path.display().to_string();
+            let policy_id = format!("async-test-policy-{label}");
+            let base_action =
+                crunch_rust_cache_core::canonical_rust_action(crunch_rust_cache_core::RustUnitActionInput {
+                    unit_id: format!("unit-{label}"),
+                    package_id: "pkg-0.1.0".to_string(),
+                    crate_name: "demo_async".to_string(),
+                    target_kind: "lib".to_string(),
+                    execution_kind: "target".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    profile: "test".to_string(),
+                    mode: "build".to_string(),
+                    features: Vec::new(),
+                    source_digest_blake3: source_digest.clone(),
+                    compiler_digest_blake3: compiler_digest.clone(),
+                    compiler_version_digest_blake3: compiler_digest.clone(),
+                    toolchain_closure_digest_blake3: compiler_digest.clone(),
+                    execution_platform_digest_blake3: compiler_digest.clone(),
+                    semantic_arguments: vec![crunch_rust_cache_core::RustSemanticArgument {
+                        value: format!("copy-{label}"),
+                        contains_absolute_path: false,
+                        absolute_paths_classified: false,
+                    }],
+                    admitted_environment: BTreeMap::new(),
+                    dependency_artifacts: Vec::new(),
+                    host_artifacts: Vec::new(),
+                    build_script_facts: Vec::new(),
+                    native_link_facts: Vec::new(),
+                    compiler_policy_digest_blake3: sandbox_digest.clone(),
+                })
+                .unwrap();
+            let limits = crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 5_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_ARTIFACT_BYTES,
+            };
+            let effects = crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            };
+            let policy = WrapperDaemonPolicy {
+                schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+                policy_id: policy_id.clone(),
+                cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::SharedReadWrite,
+                failure_mode: WrapperFailureMode::FailClosed,
+                socket_path: root.path().join(format!("daemon-{label}.sock")).display().to_string(),
+                allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+                readable_roots: vec![root_text.clone()],
+                writable_roots: vec![root_text.clone()],
+                allowed_environment: Vec::new(),
+                effects: effects.clone(),
+                limits: limits.clone(),
+                max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+                max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+                max_concurrency: 1,
+                sandbox_program: sandbox_path.display().to_string(),
+                sandbox_program_blake3: sandbox_digest.clone(),
+                result_sources: vec![crunch_rust_cache_core::wrapper::WrapperResultSourcePolicy {
+                    priority: 0,
+                    source_id: real_shared.source_id().to_string(),
+                    kind: crunch_rust_cache_core::wrapper::WrapperResultSourceKind::Directory,
+                    endpoint: shared_dir.display().to_string(),
+                }],
+                shared_trust_policy: Some(crunch_rust_cache_core::shared::RustResultTrustPolicy {
+                    schema: crunch_rust_cache_core::shared::SHARED_RUST_TRUST_POLICY_SCHEMA.to_string(),
+                    policy_id: format!("async-test-trust-{label}"),
+                    accepted_producer_policy_ids: vec![policy_id.clone()],
+                    trusted_keys: vec![crunch_rust_cache_core::shared::TrustedRustResultKey {
+                        signer_name: "async-test-signer".to_string(),
+                        verifier_key_hex: data_encoding::HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+                    }],
+                }),
+                publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                    enabled: true,
+                    source_id: Some(real_shared.source_id().to_string()),
+                    signer_name: Some("async-test-signer".to_string()),
+                    signing_key_path: Some(signing_key_path.display().to_string()),
+                },
+                local_reads_enabled: true,
+                local_writes_enabled: true,
+                shared_reads_enabled: true,
+                shared_writes_enabled: true,
+                redact_environment_values: true,
+                canonical_remap_enabled: false,
+                entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+                canonicalize_ar_outputs: false,
+                canonicalize_archive_outputs: false,
+                canonicalize_elf_outputs: false,
+                replace_existing_outputs: false,
+                synthesize_cargo_contracts: false,
+                allow_cc_client_publish_multi_uid: false,
+            };
+            validate_wrapper_policy(&policy).unwrap();
+            let policy_path = root.path().join(format!("policy-{label}.json"));
+            fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+
+            let arguments = vec![input_text.clone(), output_text.clone()];
+            let output_contracts = vec![WrapperOutputContract {
+                kind: WrapperArtifactKind::File,
+                destination_path: output_text,
+                staged_relative_path: out_path.file_name().unwrap().to_str().unwrap().to_string(),
+                max_bytes: 1_048_576,
+                executable: false,
+            }];
+            let declared_inputs = vec![
+                DeclaredInput {
+                    role: "compiler".to_string(),
+                    path: compiler_text.clone(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: compiler_digest.clone(),
+                },
+                DeclaredInput {
+                    role: "source".to_string(),
+                    path: input_text,
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: source_digest.clone(),
+                },
+                DeclaredInput {
+                    role: "sysroot".to_string(),
+                    path: compiler_text.clone(),
+                    kind: DeclaredInputKind::File,
+                    digest_blake3: compiler_digest.clone(),
+                },
+            ];
+            let arguments_blake3 = arguments_identity_blake3(&arguments).unwrap();
+            let action =
+                canonical_wrapper_action(base_action.input, &arguments_blake3, &declared_inputs, &output_contracts)
+                    .unwrap();
+            let manifest_path = root.path().join(format!("manifest-{label}.json"));
+            let manifest = seal_wrapper_manifest(WrapperInvocationManifestInput {
+                policy_id: policy.policy_id.clone(),
+                action: action.clone(),
+                real_compiler_path: compiler_text.clone(),
+                arguments_blake3,
+                environment_blake3: environment_identity_blake3(&BTreeMap::new()).unwrap(),
+                working_directory: root_text.clone(),
+                readable_roots: policy.readable_roots.clone(),
+                writable_roots: policy.writable_roots.clone(),
+                declared_inputs,
+                output_contracts: output_contracts.clone(),
+                effects,
+                limits,
+            })
+            .unwrap();
+            fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+            let request = seal_wrapper_request(WrapperRequestInput {
+                manifest_path: Some(manifest_path.display().to_string()),
+                expected_manifest_ref: Some(manifest.manifest_ref.clone()),
+                real_compiler_path: compiler_text,
+                arguments,
+                admitted_environment: BTreeMap::new(),
+                working_directory: root_text,
+                output_contracts,
+            })
+            .unwrap();
+
+            (policy_path, request, action.action_ref)
+        };
+
+        // Case 1: `async_shared_publication == true` -> commits local output IMMEDIATELY while
+        // shared mirror is blocked on a gate, then mirrors cleanly in the background once released.
+        let (policy_async_path, req_async, action_ref_async) = make_policy_and_request("async", &output_async);
+        let options_async = DaemonOptions {
+            policy_path: policy_async_path,
+            state_dir: root.path().join("state-async"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store-async"),
+            receipt_dir: root.path().join("receipts-async"),
+            run_once: true,
+        };
+        let mut ctx_async = open_daemon_context_with_config(&options_async, DaemonRuntimeConfig {
+            async_shared_publication: true,
+            slot_fairness_override: None,
+        })
+        .unwrap();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let gated_source: Arc<dyn RustResultSource> = Arc::new(GateRustResultSource {
+            inner: Arc::clone(&real_shared),
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+            fail_publish: false,
+        });
+        ctx_async.sources = vec![Arc::clone(&gated_source)];
+        let target = SharedPublishTarget {
+            cache: ctx_async.cache.clone(),
+            policy_id: ctx_async.policy.policy_id.clone(),
+            publication: ctx_async.policy.publication.clone(),
+            shared_policy: ctx_async.shared_policy.clone(),
+            quorum_policy: ctx_async.quorum_policy.clone(),
+            sources: ctx_async.sources.clone(),
+        };
+        ctx_async.async_shared_queue =
+            Some(open_async_shared_queue(&root.path().join("state-async-gated"), target).unwrap());
+
+        let resp_async = handle_request(&ctx_async, &req_async).unwrap();
+        assert_eq!(resp_async.disposition, WrapperDisposition::Compiled);
+        assert_eq!(resp_async.compiler_status, 0);
+        assert!(resp_async.artifact_commit_complete);
+        // Output is already committed on disk while the shared mirror gate is STILL closed!
+        assert_eq!(fs::read(&output_async).unwrap(), b"async-shared-mirror-payload");
+
+        // Release the mirror gate and flush the background queue.
+        {
+            let (lock, cv) = &*gate;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            cv.notify_all();
+        }
+        let queue = ctx_async.async_shared_queue.as_ref().unwrap();
+        queue.flush();
+        let stats = queue.stats();
+        assert!(entered.load(Ordering::SeqCst), "background worker must invoke shared mirror hook");
+        assert_eq!(stats.remote_mirror_ok, 1);
+        assert_eq!(stats.remote_mirror_errors, 0);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let lookup = rt.block_on(real_shared.lookup(&action_ref_async, 4, 65_536)).unwrap();
+        assert_eq!(lookup.candidates.len(), 1, "shared CAS must receive mirrored candidate");
+
+        // Case 2: `async_shared_publication == false` -> preserves strict synchronous failure!
+        let (policy_sync_path, req_sync, _action_ref_sync) = make_policy_and_request("sync", &output_sync);
+        let options_sync = DaemonOptions {
+            policy_path: policy_sync_path,
+            state_dir: root.path().join("state-sync"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store-sync"),
+            receipt_dir: root.path().join("receipts-sync"),
+            run_once: true,
+        };
+        let mut ctx_sync = open_daemon_context_with_config(&options_sync, DaemonRuntimeConfig {
+            async_shared_publication: false,
+            slot_fairness_override: None,
+        })
+        .unwrap();
+        assert!(ctx_sync.async_shared_queue.is_none());
+        let failing_source: Arc<dyn RustResultSource> = Arc::new(GateRustResultSource {
+            inner: Arc::clone(&real_shared),
+            gate: Arc::clone(&gate),
+            entered: Arc::new(AtomicBool::new(false)),
+            fail_publish: true,
+        });
+        ctx_sync.sources = vec![failing_source];
+
+        let resp_sync = handle_request(&ctx_sync, &req_sync).unwrap();
+        assert_eq!(resp_sync.disposition, WrapperDisposition::Rejected);
+        assert!(!resp_sync.artifact_commit_complete);
+        assert_eq!(resp_sync.reason_codes, vec!["shared-cache-publication-failed".to_string()]);
+        assert!(!output_sync.exists(), "strict sync failure must not commit staged outputs");
     }
 }

@@ -75,10 +75,20 @@ pub const MAX_ELF_NOTES_PER_SECTION: usize = 64;
 /// Maximum version definition/requirement records inspected per version section.
 pub const MAX_ELF_VERSION_RECORDS: usize = 16_384;
 
+/// Maximum relocation entries inspected per `SHT_RELA` / `SHT_REL` section.
+pub const MAX_ELF_RELOCS_PER_SECTION: usize = 1_048_576;
+
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const ELF_VERSION_CURRENT: u8 = 1;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+const R_X86_64_RELATIVE: u32 = 8;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const ELF64_RELA_BYTES: usize = 24;
+const ELF64_REL_BYTES: usize = 16;
 
+const SHF_ALLOC: u64 = 0x2;
 const SHN_UNDEF: u16 = 0;
 const SHN_LORESERVE: u16 = 0xff00;
 const SHN_ABS: u16 = 0xfff1;
@@ -92,9 +102,11 @@ const PT_DYNAMIC: u32 = 2;
 const SHT_NULL: u32 = 0;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
+const SHT_REL: u32 = 9;
 const SHT_DYNSYM: u32 = 11;
 const SHT_GNU_VERDEF: u32 = 0x6fff_fffc;
 const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
@@ -107,6 +119,8 @@ const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_STRSZ: i64 = 10;
+const DT_INIT: i64 = 12;
+const DT_FINI: i64 = 13;
 const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
 const DT_REL: i64 = 17;
@@ -131,12 +145,16 @@ const COMMENT_SECTION_NAME: &[u8] = b".comment";
 const DYNSTR_SECTION_NAME: &[u8] = b".dynstr";
 const STRTAB_SECTION_NAME: &[u8] = b".strtab";
 const SHSTRTAB_SECTION_NAME: &[u8] = b".shstrtab";
+const RELRO_PADDING_SECTION_NAME: &[u8] = b".relro_padding";
+const GOT_PLT_SECTION_NAME: &[u8] = b".got.plt";
+const DEBUG_SECTION_PREFIX: &[u8] = b".debug_";
 
-const ELF_DYLIB_CANONICAL_DOMAIN: &[u8] = b"mantle.procmacro.elf64-le.semantic.v2\0";
+const ELF_DYLIB_CANONICAL_DOMAIN: &[u8] = b"mantle.procmacro.elf64-le.semantic.v3\0";
 const TAG_EHDR: u8 = 0x10;
 const TAG_DYNAMIC_SECTION: u8 = 0x20;
 const TAG_DYNAMIC_STR: u8 = 0x21;
 const TAG_DYNAMIC_VAL: u8 = 0x22;
+const TAG_DYNAMIC_SEC_REL: u8 = 0x23;
 const TAG_SYMTAB_SECTION: u8 = 0x30;
 const TAG_SYMBOL: u8 = 0x31;
 const TAG_RAW_SECTION: u8 = 0x40;
@@ -144,6 +162,8 @@ const TAG_NOTE_SECTION: u8 = 0x41;
 const TAG_NOTE_RECORD: u8 = 0x42;
 const TAG_VERNEED_SECTION: u8 = 0x43;
 const TAG_VERDEF_SECTION: u8 = 0x44;
+const TAG_RELOC_SECTION: u8 = 0x45;
+const TAG_GOT_PLT_SECTION: u8 = 0x46;
 
 /// Policy controlling which non-semantic metadata spans are stripped while
 /// computing a canonical ELF64-LE dynamic-object identity.
@@ -207,6 +227,7 @@ struct SectionHeader {
     sh_name: u32,
     sh_type: u32,
     sh_flags: u64,
+    sh_addr: u64,
     sh_size: u64,
     file_start: usize,
     file_end: usize,
@@ -220,6 +241,27 @@ struct SectionHeader {
 enum CanonicalDynEntry<'a> {
     String(i64, &'a [u8]),
     Value(i64, u64),
+    SectionRelative(i64, &'a [u8], u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CanonicalAddr<'a> {
+    SectionRelative(&'a [u8], u64),
+    Raw(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CanonicalAddend<'a> {
+    SectionRelative(&'a [u8], u64),
+    Raw(i64),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CanonicalReloc<'a> {
+    target: CanonicalAddr<'a>,
+    r_type: u32,
+    sym_name: Option<&'a [u8]>,
+    addend: CanonicalAddend<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +277,8 @@ enum CanonicalSectionPayload<'a> {
     Notes(Vec<NoteRecord<'a>>),
     Verneed(Vec<CanonicalVerneed<'a>>),
     Verdef(Vec<CanonicalVerdef<'a>>),
+    Relocs(Vec<CanonicalReloc<'a>>),
+    GotPlt(Vec<CanonicalAddr<'a>>),
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +453,7 @@ fn try_compute_elf64_le_canonical(bytes: &[u8], policy: &ElfDylibIdPolicy) -> Op
         bytes,
         &phdrs,
         &sections,
+        &section_names,
         policy,
         &mut masked_runpath_bytes,
         &mut masked_rpath_bytes,
@@ -500,9 +545,42 @@ fn try_compute_elf64_le_canonical(bytes: &[u8], policy: &ElfDylibIdPolicy) -> Op
                     payload: CanonicalSectionPayload::Verdef(verdef),
                 });
             }
+            SHT_RELA | SHT_REL => {
+                let relocs = parse_reloc_section(bytes, &sections, &section_names, *sec, e_machine)?;
+                canonical_sections.push(CanonicalSection {
+                    name,
+                    sh_type: sec.sh_type,
+                    sh_flags: sec.sh_flags,
+                    sh_size: relocs.len() as u64,
+                    payload: CanonicalSectionPayload::Relocs(relocs),
+                });
+            }
+            SHT_NOBITS if name == RELRO_PADDING_SECTION_NAME => {
+                // Linker page-alignment padding shrinks/grows whenever earlier
+                // sections (such as `.dynstr` `DT_RUNPATH`) change size.
+                continue;
+            }
             _ => {
                 if policy.strip_comment && name == COMMENT_SECTION_NAME {
                     continue;
+                }
+                if (sec.sh_flags & SHF_ALLOC) == 0 && name.starts_with(DEBUG_SECTION_PREFIX) {
+                    // Non-loadable DWARF debug sections embed raw link-time code
+                    // vaddrs that shift whenever `.dynstr` changes size.
+                    continue;
+                }
+                if name == GOT_PLT_SECTION_NAME && sec.sh_type != SHT_NOBITS {
+                    let data = bytes.get(sec.file_start..sec.file_end)?;
+                    if let Some(entries) = parse_got_plt_section(data, &sections, &section_names) {
+                        canonical_sections.push(CanonicalSection {
+                            name,
+                            sh_type: sec.sh_type,
+                            sh_flags: sec.sh_flags,
+                            sh_size: entries.len() as u64,
+                            payload: CanonicalSectionPayload::GotPlt(entries),
+                        });
+                        continue;
+                    }
                 }
                 let raw_data = if sec.sh_type == SHT_NOBITS {
                     &[][..]
@@ -533,8 +611,14 @@ fn try_compute_elf64_le_canonical(bytes: &[u8], policy: &ElfDylibIdPolicy) -> Op
     hasher.update(&e_version.to_le_bytes());
     hasher.update(&e_flags.to_le_bytes());
     if e_entry != 0 {
-        hasher.update(&[1u8]);
-        hasher.update(&e_entry.to_le_bytes());
+        if let Some((sec_name, rel_off)) = resolve_vaddr_to_section_offset(e_entry, &sections, &section_names) {
+            hasher.update(&[2u8]);
+            hash_len_prefixed(&mut hasher, sec_name);
+            hasher.update(&rel_off.to_le_bytes());
+        } else {
+            hasher.update(&[1u8]);
+            hasher.update(&e_entry.to_le_bytes());
+        }
     } else {
         hasher.update(&[0u8]);
     }
@@ -553,6 +637,12 @@ fn try_compute_elf64_le_canonical(bytes: &[u8], policy: &ElfDylibIdPolicy) -> Op
                 hasher.update(&[TAG_DYNAMIC_VAL]);
                 hasher.update(&tag.to_le_bytes());
                 hasher.update(&value.to_le_bytes());
+            }
+            CanonicalDynEntry::SectionRelative(tag, sec_name, rel_off) => {
+                hasher.update(&[TAG_DYNAMIC_SEC_REL]);
+                hasher.update(&tag.to_le_bytes());
+                hash_len_prefixed(&mut hasher, sec_name);
+                hasher.update(&rel_off.to_le_bytes());
             }
         }
     }
@@ -621,6 +711,37 @@ fn try_compute_elf64_le_canonical(bytes: &[u8], policy: &ElfDylibIdPolicy) -> Op
                     for name in &vd.names {
                         hash_len_prefixed(&mut hasher, name);
                     }
+                }
+            }
+            CanonicalSectionPayload::Relocs(relocs) => {
+                hasher.update(&[TAG_RELOC_SECTION]);
+                hash_len_prefixed(&mut hasher, sec.name);
+                hasher.update(&sec.sh_type.to_le_bytes());
+                hasher.update(&sec.sh_flags.to_le_bytes());
+                hasher.update(&(relocs.len() as u64).to_le_bytes());
+                for reloc in relocs {
+                    hash_canonical_addr(&mut hasher, reloc.target);
+                    hasher.update(&reloc.r_type.to_le_bytes());
+                    match reloc.sym_name {
+                        Some(name) => {
+                            hasher.update(&[1u8]);
+                            hash_len_prefixed(&mut hasher, name);
+                        }
+                        None => {
+                            hasher.update(&[0u8]);
+                        }
+                    }
+                    hash_canonical_addend(&mut hasher, reloc.addend);
+                }
+            }
+            CanonicalSectionPayload::GotPlt(entries) => {
+                hasher.update(&[TAG_GOT_PLT_SECTION]);
+                hash_len_prefixed(&mut hasher, sec.name);
+                hasher.update(&sec.sh_type.to_le_bytes());
+                hasher.update(&sec.sh_flags.to_le_bytes());
+                hasher.update(&(entries.len() as u64).to_le_bytes());
+                for entry in entries {
+                    hash_canonical_addr(&mut hasher, *entry);
                 }
             }
         }
@@ -695,6 +816,7 @@ fn parse_section_header(bytes: &[u8], shoff: usize, index: usize) -> Option<Sect
     let sh_name = read_u32_le(bytes, hdr_offset)?;
     let sh_type = read_u32_le(bytes, hdr_offset.checked_add(4)?)?;
     let sh_flags = read_u64_le(bytes, hdr_offset.checked_add(8)?)?;
+    let sh_addr = read_u64_le(bytes, hdr_offset.checked_add(16)?)?;
     let sh_offset = read_u64_le(bytes, hdr_offset.checked_add(24)?)?;
     let sh_size = read_u64_le(bytes, hdr_offset.checked_add(32)?)?;
     let sh_link = read_u32_le(bytes, hdr_offset.checked_add(40)?)?;
@@ -718,6 +840,7 @@ fn parse_section_header(bytes: &[u8], shoff: usize, index: usize) -> Option<Sect
         sh_name,
         sh_type,
         sh_flags,
+        sh_addr,
         sh_size,
         file_start,
         file_end,
@@ -738,10 +861,18 @@ fn resolve_section_name(shstrtab: Option<&[u8]>, sh_name: u32) -> Option<&[u8]> 
     read_c_string(strtab, usize::try_from(sh_name).ok()?)
 }
 
+struct DynamicParseContext<'a, 'b> {
+    dynstr: Option<&'a [u8]>,
+    sections: &'b [SectionHeader],
+    section_names: &'b [&'a [u8]],
+    policy: &'b ElfDylibIdPolicy,
+}
+
 fn collect_canonical_dynamic_entries<'a>(
     bytes: &'a [u8],
     phdrs: &[ProgramHeader],
     sections: &[SectionHeader],
+    section_names: &[&'a [u8]],
     policy: &ElfDylibIdPolicy,
     masked_runpath_bytes: &mut usize,
     masked_rpath_bytes: &mut usize,
@@ -754,7 +885,13 @@ fn collect_canonical_dynamic_entries<'a>(
         let dyn_end = dyn_start.checked_add(dyn_len)?;
         let dyn_slice = bytes.get(dyn_start..dyn_end)?;
         let dynstr = resolve_dynstr_for_pt_dynamic(bytes, phdrs, sections, dyn_slice, dyn_start)?;
-        parse_dynamic_table(dyn_slice, dynstr, policy, masked_runpath_bytes, masked_rpath_bytes, &mut entries)?;
+        let ctx = DynamicParseContext {
+            dynstr,
+            sections,
+            section_names,
+            policy,
+        };
+        parse_dynamic_table(dyn_slice, &ctx, masked_runpath_bytes, masked_rpath_bytes, &mut entries)?;
         return Some(entries);
     }
 
@@ -771,7 +908,13 @@ fn collect_canonical_dynamic_entries<'a>(
             return None;
         }
         let dynstr = bytes.get(dynstr_sec.file_start..dynstr_sec.file_end)?;
-        parse_dynamic_table(dyn_slice, Some(dynstr), policy, masked_runpath_bytes, masked_rpath_bytes, &mut entries)?;
+        let ctx = DynamicParseContext {
+            dynstr: Some(dynstr),
+            sections,
+            section_names,
+            policy,
+        };
+        parse_dynamic_table(dyn_slice, &ctx, masked_runpath_bytes, masked_rpath_bytes, &mut entries)?;
     }
 
     Some(entries)
@@ -853,8 +996,7 @@ fn map_vaddr_slice<'a>(bytes: &'a [u8], phdrs: &[ProgramHeader], vaddr: u64, siz
 
 fn parse_dynamic_table<'a>(
     dyn_slice: &[u8],
-    dynstr: Option<&'a [u8]>,
-    policy: &ElfDylibIdPolicy,
+    ctx: &DynamicParseContext<'a, '_>,
     masked_runpath_bytes: &mut usize,
     masked_rpath_bytes: &mut usize,
     out: &mut Vec<CanonicalDynEntry<'a>>,
@@ -878,27 +1020,36 @@ fn parse_dynamic_table<'a>(
 
         match d_tag {
             DT_RUNPATH => {
-                let strtab = dynstr?;
+                let strtab = ctx.dynstr?;
                 let val_str = resolve_dyn_c_string(strtab, d_val)?;
-                if policy.strip_runpath {
+                if ctx.policy.strip_runpath {
                     *masked_runpath_bytes = masked_runpath_bytes.checked_add(val_str.len())?;
                 } else {
                     out.push(CanonicalDynEntry::String(d_tag, val_str));
                 }
             }
             DT_RPATH => {
-                let strtab = dynstr?;
+                let strtab = ctx.dynstr?;
                 let val_str = resolve_dyn_c_string(strtab, d_val)?;
-                if policy.strip_rpath {
+                if ctx.policy.strip_rpath {
                     *masked_rpath_bytes = masked_rpath_bytes.checked_add(val_str.len())?;
                 } else {
                     out.push(CanonicalDynEntry::String(d_tag, val_str));
                 }
             }
             DT_NEEDED | DT_SONAME | DT_AUXILIARY | DT_FILTER => {
-                let strtab = dynstr?;
+                let strtab = ctx.dynstr?;
                 let val_str = resolve_dyn_c_string(strtab, d_val)?;
                 out.push(CanonicalDynEntry::String(d_tag, val_str));
+            }
+            DT_INIT | DT_FINI => {
+                if let Some((sec_name, rel_off)) =
+                    resolve_vaddr_to_section_offset(d_val, ctx.sections, ctx.section_names)
+                {
+                    out.push(CanonicalDynEntry::SectionRelative(d_tag, sec_name, rel_off));
+                } else {
+                    out.push(CanonicalDynEntry::Value(d_tag, d_val));
+                }
             }
             // Skip raw layout addresses and `.dynstr` size that vary whenever
             // `DT_RUNPATH` length shifts section offsets/sizes.
@@ -1189,6 +1340,188 @@ fn parse_verdef_section<'a>(
     }
 
     Some(out)
+}
+
+fn resolve_vaddr_to_section_offset<'a>(
+    vaddr: u64,
+    sections: &[SectionHeader],
+    section_names: &[&'a [u8]],
+) -> Option<(&'a [u8], u64)> {
+    // Primary pass: strict half-open `[sh_addr, sh_addr + sh_size)` match on
+    // allocated non-empty sections.
+    for (idx, sec) in sections.iter().enumerate() {
+        if sec.sh_type == SHT_NULL || (sec.sh_flags & SHF_ALLOC) == 0 || sec.sh_size == 0 {
+            continue;
+        }
+        if let Some(end) = sec.sh_addr.checked_add(sec.sh_size)
+            && vaddr >= sec.sh_addr
+            && vaddr < end
+        {
+            return Some((section_names[idx], vaddr - sec.sh_addr));
+        }
+    }
+    // Secondary pass: exact end-of-section pointer (`vaddr == sh_addr + sh_size`),
+    // used by e.g. end-sentinel relative addends.
+    for (idx, sec) in sections.iter().enumerate() {
+        if sec.sh_type == SHT_NULL || (sec.sh_flags & SHF_ALLOC) == 0 || sec.sh_size == 0 {
+            continue;
+        }
+        if let Some(end) = sec.sh_addr.checked_add(sec.sh_size)
+            && vaddr == end
+        {
+            return Some((section_names[idx], sec.sh_size));
+        }
+    }
+    None
+}
+
+fn resolve_reloc_symbol_name<'a>(
+    bytes: &'a [u8],
+    sections: &[SectionHeader],
+    symtab_idx: u32,
+    sym_idx: u32,
+) -> Option<Option<&'a [u8]>> {
+    if sym_idx == 0 {
+        return Some(None);
+    }
+    let symtab_sec = sections.get(usize::try_from(symtab_idx).ok()?)?;
+    if !matches!(symtab_sec.sh_type, SHT_DYNSYM | SHT_SYMTAB) {
+        return None;
+    }
+    let symtab_bytes = bytes.get(symtab_sec.file_start..symtab_sec.file_end)?;
+    let sym_off = usize::try_from(sym_idx).ok()?.checked_mul(ELF64_SYM_BYTES)?;
+    if sym_off.checked_add(ELF64_SYM_BYTES)? > symtab_bytes.len() {
+        return None;
+    }
+    let st_name = read_u32_le(symtab_bytes, sym_off)?;
+    if st_name == 0 {
+        return Some(Some(b""));
+    }
+    let strtab_sec = sections.get(usize::try_from(symtab_sec.sh_link).ok()?)?;
+    if strtab_sec.sh_type != SHT_STRTAB {
+        return None;
+    }
+    let strtab = bytes.get(strtab_sec.file_start..strtab_sec.file_end)?;
+    let name = read_c_string(strtab, usize::try_from(st_name).ok()?)?;
+    Some(Some(name))
+}
+
+fn is_relative_reloc_type(e_machine: u16, r_type: u32) -> bool {
+    (e_machine == EM_X86_64 && r_type == R_X86_64_RELATIVE) || (e_machine == EM_AARCH64 && r_type == R_AARCH64_RELATIVE)
+}
+
+fn parse_reloc_section<'a>(
+    bytes: &'a [u8],
+    sections: &[SectionHeader],
+    section_names: &[&'a [u8]],
+    sec: SectionHeader,
+    e_machine: u16,
+) -> Option<Vec<CanonicalReloc<'a>>> {
+    let data = bytes.get(sec.file_start..sec.file_end)?;
+    let entry_size = match sec.sh_type {
+        SHT_RELA => ELF64_RELA_BYTES,
+        SHT_REL => ELF64_REL_BYTES,
+        _ => return None,
+    };
+    if !data.len().is_multiple_of(entry_size) {
+        return None;
+    }
+    if sec.sh_entsize != 0 && sec.sh_entsize != entry_size as u64 {
+        return None;
+    }
+    let count = data.len() / entry_size;
+    if count > MAX_ELF_RELOCS_PER_SECTION {
+        return None;
+    }
+
+    let mut relocs = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = idx.checked_mul(entry_size)?;
+        let r_offset = read_u64_le(data, off)?;
+        let r_info = read_u64_le(data, off.checked_add(8)?)?;
+        let r_sym = u32::try_from(r_info >> 32).ok()?;
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        let sym_name = resolve_reloc_symbol_name(bytes, sections, sec.sh_link, r_sym)?;
+
+        let target = match resolve_vaddr_to_section_offset(r_offset, sections, section_names) {
+            Some((sec_name, rel_off)) => CanonicalAddr::SectionRelative(sec_name, rel_off),
+            None => CanonicalAddr::Raw(r_offset),
+        };
+
+        let addend = if sec.sh_type == SHT_RELA {
+            let r_addend = read_i64_le(data, off.checked_add(16)?)?;
+            if r_sym == 0
+                && is_relative_reloc_type(e_machine, r_type)
+                && let Ok(addend_u64) = u64::try_from(r_addend)
+                && let Some((sec_name, rel_off)) = resolve_vaddr_to_section_offset(addend_u64, sections, section_names)
+            {
+                CanonicalAddend::SectionRelative(sec_name, rel_off)
+            } else {
+                CanonicalAddend::Raw(r_addend)
+            }
+        } else {
+            CanonicalAddend::Raw(0)
+        };
+
+        relocs.push(CanonicalReloc {
+            target,
+            r_type,
+            sym_name,
+            addend,
+        });
+    }
+    Some(relocs)
+}
+
+fn parse_got_plt_section<'a>(
+    data: &[u8],
+    sections: &[SectionHeader],
+    section_names: &[&'a [u8]],
+) -> Option<Vec<CanonicalAddr<'a>>> {
+    if !data.len().is_multiple_of(8) {
+        return None;
+    }
+    let count = data.len() / 8;
+    let mut entries = Vec::with_capacity(count);
+    for idx in 0..count {
+        let word = read_u64_le(data, idx.checked_mul(8)?)?;
+        if word != 0
+            && let Some((sec_name, rel_off)) = resolve_vaddr_to_section_offset(word, sections, section_names)
+        {
+            entries.push(CanonicalAddr::SectionRelative(sec_name, rel_off));
+        } else {
+            entries.push(CanonicalAddr::Raw(word));
+        }
+    }
+    Some(entries)
+}
+
+fn hash_canonical_addr(hasher: &mut blake3::Hasher, addr: CanonicalAddr<'_>) {
+    match addr {
+        CanonicalAddr::SectionRelative(sec_name, rel_off) => {
+            hasher.update(&[1u8]);
+            hash_len_prefixed(hasher, sec_name);
+            hasher.update(&rel_off.to_le_bytes());
+        }
+        CanonicalAddr::Raw(raw) => {
+            hasher.update(&[0u8]);
+            hasher.update(&raw.to_le_bytes());
+        }
+    }
+}
+
+fn hash_canonical_addend(hasher: &mut blake3::Hasher, addend: CanonicalAddend<'_>) {
+    match addend {
+        CanonicalAddend::SectionRelative(sec_name, rel_off) => {
+            hasher.update(&[1u8]);
+            hash_len_prefixed(hasher, sec_name);
+            hasher.update(&rel_off.to_le_bytes());
+        }
+        CanonicalAddend::Raw(raw) => {
+            hasher.update(&[0u8]);
+            hasher.update(&raw.to_le_bytes());
+        }
+    }
 }
 
 fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
