@@ -1554,7 +1554,7 @@ pub(crate) fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
         );
     }
     if rel_posix.starts_with("share/dbus-1/") {
-        return matches!(ext, Some("service"));
+        return matches!(ext, Some("service" | "conf"));
     }
     false
 }
@@ -3135,6 +3135,11 @@ mod tests {
             "[D-BUS Service]\nExec=/nix/store/4wlkigblynk0szrhxyvqbr8w2fiyk1ii-polkit-127/lib/polkit-1/polkitd\n",
         )
         .expect("write dbus service");
+        fs::write(
+            unit_entry.join("share/dbus-1/system.conf"),
+            "<busconfig>\n  <servicehelper>/nix/store/f88s1f2rgbz6nnkdry1hy25q0kaidiz1-dbus-1.16.2/libexec/dbus-daemon-launch-helper</servicehelper>\n</busconfig>\n",
+        )
+        .expect("write dbus system.conf");
 
         let unit_receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
             source_path: &unit_entry,
@@ -3143,7 +3148,7 @@ mod tests {
             provenance: None,
         })
         .expect("systemd/dbus unit entry must relocate cleanly");
-        assert_eq!(unit_receipt.systemd_units_rewritten, 3);
+        assert_eq!(unit_receipt.systemd_units_rewritten, 4);
         let dest_prefix = unit_dest.to_string_lossy();
         let journald_txt =
             fs::read_to_string(unit_receipt.dest_path.join("example/systemd/system/systemd-journald.service"))
@@ -3158,6 +3163,12 @@ mod tests {
         .expect("read dbus service");
         assert!(dbus_txt.contains(&format!("Exec={dest_prefix}/4wlkigblynk0szrhxyvqbr8w2fiyk1ii-polkit-127")));
         assert!(!dbus_txt.contains("/nix/store/"));
+        let dbus_conf_txt =
+            fs::read_to_string(unit_receipt.dest_path.join("share/dbus-1/system.conf")).expect("read dbus system.conf");
+        assert!(dbus_conf_txt.contains(&format!(
+            "<servicehelper>{dest_prefix}/f88s1f2rgbz6nnkdry1hy25q0kaidiz1-dbus-1.16.2/libexec/dbus-daemon-launch-helper</servicehelper>"
+        )));
+        assert!(!dbus_conf_txt.contains("/nix/store/"));
         cleanup_readonly_dir(&unit_receipt.dest_path);
     }
 }
