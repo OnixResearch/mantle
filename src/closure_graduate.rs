@@ -70,6 +70,8 @@ pub use crate::store_relocate::RelocateStoreEntryReceipt;
 use crate::store_relocate::RelocateStoreEntryRequest;
 pub use crate::store_relocate::SigningKey;
 pub use crate::store_relocate::StoreRelocateError;
+use crate::store_relocate::file_contains_nix_store_bytes;
+use crate::store_relocate::is_non_host_firmware_elf_path;
 use crate::store_relocate::relocate_store_entry_immutable;
 use crate::store_relocate::resolve_safe_store_symlink;
 
@@ -1067,9 +1069,14 @@ fn scan_entry_for_store_references(
                     path: abs_child.display().to_string(),
                     detail: err.to_string(),
                 })?;
-                validate_symlink_safety(entry_path, &rel_child, &raw_target, normalized_dest)?;
+                let resolved_target = validate_symlink_safety(entry_path, &rel_child, &raw_target, normalized_dest)?;
                 if let Some(target_str) = raw_target.to_str() {
                     extract_store_entries_from_text(target_str, scan_prefixes, &mut refs);
+                }
+                if let Some(resolved_str) = resolved_target.to_str() {
+                    extract_store_entries_from_text(resolved_str, scan_prefixes, &mut refs);
+                    let dest_prefix = [normalized_dest.to_string()];
+                    extract_store_entries_from_text(resolved_str, &dest_prefix, &mut refs);
                 }
             } else if ft.is_dir() {
                 subdirs.push((abs_child, rel_child, depth.saturating_add(1)));
@@ -1100,6 +1107,20 @@ fn scan_regular_file_for_references(
     refs: &mut BTreeSet<String>,
 ) -> Result<(), ClosureGraduateError> {
     if has_elf_magic(file_path)? {
+        if rel_posix.is_some_and(is_non_host_firmware_elf_path) {
+            let has_nix = file_contains_nix_store_bytes(file_path).map_err(|err| ClosureGraduateError::Io {
+                path: file_path.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            if has_nix {
+                return Err(ClosureGraduateError::ElfInspectionFailed {
+                    path: file_path.display().to_string(),
+                    detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
+                        .to_string(),
+                });
+            }
+            return Ok(());
+        }
         scan_elf64_references(file_path, scan_prefixes, refs)?;
         return Ok(());
     }
@@ -1247,9 +1268,9 @@ fn validate_symlink_safety(
     rel_link_path: &Path,
     raw_target: &Path,
     normalized_dest: &str,
-) -> Result<(), ClosureGraduateError> {
+) -> Result<PathBuf, ClosureGraduateError> {
     resolve_safe_store_symlink(entry_path, rel_link_path, raw_target, normalized_dest)
-        .map(|_| ())
+        .map(|(resolved, _)| resolved)
         .map_err(|err| match err {
             StoreRelocateError::UnsafeSymlink { path, target } => ClosureGraduateError::UnsafeSymlink { path, target },
             other => ClosureGraduateError::UnsafeSymlink {
@@ -1442,6 +1463,20 @@ fn verify_closure_post_graduation(
 
         for (abs_file, rel_posix) in regular_files {
             if !has_elf_magic(&abs_file)? {
+                continue;
+            }
+            if rel_posix.as_deref().is_some_and(is_non_host_firmware_elf_path) {
+                let has_nix = file_contains_nix_store_bytes(&abs_file).map_err(|err| ClosureGraduateError::Io {
+                    path: abs_file.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+                if has_nix {
+                    return Err(ClosureGraduateError::ElfInspectionFailed {
+                        path: abs_file.display().to_string(),
+                        detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
+                            .to_string(),
+                    });
+                }
                 continue;
             }
             let witness =

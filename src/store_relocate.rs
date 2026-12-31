@@ -843,6 +843,18 @@ fn stage_regular_file_with_cow(
 
     match sniff_file_header(src)? {
         FileHeaderKind::Elf => {
+            if rel_posix.is_some_and(is_non_host_firmware_elf_path) {
+                if file_contains_nix_store_bytes(src)? {
+                    return Err(StoreRelocateError::ElfRelocationFailed {
+                        path: src.display().to_string(),
+                        detail: "firmware ELF blob under lib/firmware/ unexpectedly contains /nix/store/ reference"
+                            .to_string(),
+                    });
+                }
+                stats.non_elf_files_copied = stats.non_elf_files_copied.saturating_add(1);
+                stage_untouched_file_cow(src, dst, file_size, final_mode, stats)?;
+                return Ok(());
+            }
             stats.elf_files_processed = stats.elf_files_processed.saturating_add(1);
             let src_bytes = fs::read(src).map_err(|err| StoreRelocateError::Io {
                 path: src.display().to_string(),
@@ -1064,12 +1076,26 @@ pub(crate) fn resolve_safe_store_symlink(
     }
 
     // Relative symlink escapes the store entry: admit ONLY if lexical normalization lands
-    // cleanly inside strict `/etc/<clean-subpath>` and materialize as canonical absolute `/etc/...`.
+    // cleanly inside either:
+    //   1. A valid sibling store entry `<store>/<32-char-hash>-<pkg>[/<clean-subpath>]` (e.g.
+    //      `lib/libdevmapper.so -> ../../3pdar6fk...-lvm2-2.03.41-lib/lib/libdevmapper.so.1.02` or
+    //      `bin/ld.so -> ../../pqyiidz5...-glibc-2.44-57/lib/ld-linux-x86-64.so.2`), materialized as
+    //      canonical `<normalized_dest>/<entry>[/<clean-subpath>]`; OR
+    //   2. Strict `/etc/<clean-subpath>`, materialized as canonical absolute `/etc/...`.
     let Some(target_utf8) = raw_target.to_str() else {
         return Err(reject());
     };
     if target_utf8.contains('\\') {
         return Err(reject());
+    }
+    if let Some(canonical_store) = resolve_escaping_relative_to_canonical_store_entry(
+        source_entry_path,
+        rel_link_path,
+        target_utf8,
+        normalized_dest,
+        source_store_str,
+    ) {
+        return Ok((PathBuf::from(canonical_store), true));
     }
     if let Some(canonical_etc) = resolve_escaping_relative_to_canonical_etc(
         source_entry_path,
@@ -1081,6 +1107,107 @@ pub(crate) fn resolve_safe_store_symlink(
         return Ok((PathBuf::from(canonical_etc), true));
     }
     Err(reject())
+}
+
+fn resolve_escaping_relative_to_canonical_store_entry(
+    source_entry_path: &Path,
+    rel_link_path: &Path,
+    rel_target: &str,
+    normalized_dest: &str,
+    source_store_str: Option<&str>,
+) -> Option<String> {
+    let mut rel_parent_components: Vec<&str> = Vec::new();
+    if let Some(parent) = rel_link_path.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(seg) => rel_parent_components.push(seg.to_str()?),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+    }
+
+    if source_entry_path.is_absolute() {
+        let mut actual_base: Vec<&str> = Vec::new();
+        let mut valid_base = true;
+        for comp in source_entry_path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(seg) => {
+                    if let Some(s) = seg.to_str() {
+                        actual_base.push(s);
+                    } else {
+                        valid_base = false;
+                        break;
+                    }
+                }
+                Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                    valid_base = false;
+                    break;
+                }
+            }
+        }
+        if valid_base {
+            actual_base.extend_from_slice(&rel_parent_components);
+            if let Some(norm) = lexically_normalize_relative_escape(&actual_base, rel_target)
+                && let Some(canonical) =
+                    validate_canonical_sibling_store_target(&norm, normalized_dest, source_store_str)
+            {
+                return Some(canonical);
+            }
+        }
+    }
+
+    if !matches!(source_store_str, Some("/nix/store" | "/mantle/store"))
+        && let Some(entry_basename) = source_entry_path.file_name().and_then(|n| n.to_str())
+    {
+        let mut canonical_nix_base: Vec<&str> = vec!["nix", "store", entry_basename];
+        canonical_nix_base.extend_from_slice(&rel_parent_components);
+        if let Some(norm) = lexically_normalize_relative_escape(&canonical_nix_base, rel_target)
+            && let Some(canonical) = validate_canonical_sibling_store_target(&norm, normalized_dest, source_store_str)
+        {
+            return Some(canonical);
+        }
+    }
+
+    None
+}
+
+fn validate_canonical_sibling_store_target(
+    candidate: &str,
+    normalized_dest: &str,
+    source_store: Option<&str>,
+) -> Option<String> {
+    if candidate.is_empty() || candidate.contains('\\') || candidate.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let prefixes = [
+        Some(NIX_STORE_PREFIX),
+        Some("/mantle/store"),
+        source_store,
+        Some(normalized_dest),
+    ];
+    for prefix in prefixes.into_iter().flatten() {
+        let Some(rest) = candidate.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
+            continue;
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let mut parts = rest.split('/');
+        let entry_name = parts.next()?;
+        parse_source_store_basename(Path::new(entry_name)).ok()?;
+        let sub_parts: Vec<&str> = parts.collect();
+        if !sub_parts.iter().all(|seg| !seg.is_empty() && *seg != "." && *seg != "..") {
+            return None;
+        }
+        return if sub_parts.is_empty() {
+            Some(format!("{normalized_dest}/{entry_name}"))
+        } else {
+            Some(format!("{normalized_dest}/{entry_name}/{}", sub_parts.join("/")))
+        };
+    }
+    None
 }
 
 fn resolve_escaping_relative_to_canonical_etc(
@@ -1236,6 +1363,37 @@ fn validate_relative_symlink_no_escape(rel_parent_depth: usize, target: &Path) -
         }
     }
     true
+}
+
+pub(crate) fn is_non_host_firmware_elf_path(rel_posix: &str) -> bool {
+    rel_posix.starts_with("lib/firmware/")
+}
+
+pub(crate) fn file_contains_nix_store_bytes(path: &Path) -> Result<bool, StoreRelocateError> {
+    const NEEDLE: &[u8] = b"/nix/store/";
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut file = fs::File::open(path).map_err(|err| StoreRelocateError::Io {
+        path: path.display().to_string(),
+        detail: err.to_string(),
+    })?;
+    let mut buf = vec![0u8; CHUNK_BYTES + NEEDLE.len()];
+    let mut carry: usize = 0;
+    loop {
+        let read_n = file.read(&mut buf[carry..carry + CHUNK_BYTES]).map_err(|err| StoreRelocateError::Io {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        if read_n == 0 {
+            return Ok(false);
+        }
+        let total = carry + read_n;
+        if buf[..total].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+            return Ok(true);
+        }
+        let overlap = (NEEDLE.len() - 1).min(total);
+        buf.copy_within(total - overlap..total, 0);
+        carry = overlap;
+    }
 }
 
 fn is_systemd_unit_rel_path(rel_posix: &str) -> bool {
@@ -2642,5 +2800,90 @@ mod tests {
         )
         .expect_err("control characters in symlink target must fail closed");
         assert!(matches!(ctrl_err, StoreRelocateError::UnsafeSymlink { .. }));
+    }
+
+    #[test]
+    fn sibling_store_relative_symlinks_and_firmware_elf_blobs_are_handled_fail_closed() {
+        let nix_entry = Path::new("/nix/store/6qqq5prql4952z0wfm5ymjfr7cx4ab7z-systemd-262");
+
+        // Positive: sibling store entry relative symlinks canonicalize to
+        // `<dest_store>/<sibling>/<subpath>`.
+        let ok_lvm = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("lib/libdevmapper.so"),
+            Path::new("../../3pdar6fkzj8gx57g9x7xq41nsad8ab8p-lvm2-2.03.41-lib/lib/libdevmapper.so.1.02"),
+            "/mantle/store",
+        )
+        .expect("valid sibling store relative symlink must canonicalize");
+        assert_eq!(
+            ok_lvm,
+            (
+                PathBuf::from(
+                    "/mantle/store/3pdar6fkzj8gx57g9x7xq41nsad8ab8p-lvm2-2.03.41-lib/lib/libdevmapper.so.1.02"
+                ),
+                true
+            )
+        );
+
+        let ok_glibc = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("bin/ld.so"),
+            Path::new("../../pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57/lib/ld-linux-x86-64.so.2"),
+            "/mantle/store",
+        )
+        .expect("valid glibc sibling relative symlink must canonicalize");
+        assert_eq!(
+            ok_glibc,
+            (
+                PathBuf::from("/mantle/store/pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57/lib/ld-linux-x86-64.so.2"),
+                true
+            )
+        );
+
+        // Negative: invalid sibling store name (non-32-char hash) must fail closed.
+        let bad_sibling = resolve_safe_store_symlink(
+            nix_entry,
+            Path::new("lib/bad.so"),
+            Path::new("../../not-a-store-hash/lib/bad.so"),
+            "/mantle/store",
+        )
+        .expect_err("non-store sibling path must fail closed");
+        assert!(matches!(bad_sibling, StoreRelocateError::UnsafeSymlink { .. }));
+
+        // Firmware ELF32 blob under `lib/firmware/`: clean passes untouched, `/nix/store/` fails closed.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_nix = temp.path().join("nix-store");
+        let dest_store = temp.path().join("mantle-store");
+        let fw_entry = fake_nix.join("gazv1aykmk2ailmryxggzd4zf8bin3ly-linux-firmware-20261019");
+        fs::create_dir_all(fw_entry.join("lib/firmware/ath10k")).expect("mkdir firmware");
+        let mut clean_fw = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+        clean_fw.extend_from_slice(&[0u8; 64]);
+        fs::write(fw_entry.join("lib/firmware/ath10k/wlanmdsp.mbn"), &clean_fw).expect("write clean fw");
+
+        let receipt = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &fw_entry,
+            dest_store: &dest_store,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect("clean non-host firmware ELF32 blob must relocate cleanly");
+        assert!(receipt.dest_path.join("lib/firmware/ath10k/wlanmdsp.mbn").is_file());
+        cleanup_readonly_dir(&receipt.dest_path);
+
+        let bad_fw_entry = fake_nix.join("gazv1aykmk2ailmryxggzd4zf8bin3lz-bad-firmware-1.0");
+        let bad_dest = temp.path().join("bad-fw-dest");
+        fs::create_dir_all(bad_fw_entry.join("lib/firmware/ath10k")).expect("mkdir bad fw");
+        let mut dirty_fw = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
+        dirty_fw.extend_from_slice(b"/nix/store/00000000000000000000000000000000-leak");
+        fs::write(bad_fw_entry.join("lib/firmware/ath10k/dirty.mbn"), &dirty_fw).expect("write dirty fw");
+
+        let err = relocate_store_entry_immutable(&RelocateStoreEntryRequest {
+            source_path: &bad_fw_entry,
+            dest_store: &bad_dest,
+            preserve_basename: true,
+            provenance: None,
+        })
+        .expect_err("firmware blob containing /nix/store/ must fail closed");
+        assert!(matches!(err, StoreRelocateError::ElfRelocationFailed { .. }));
     }
 }
