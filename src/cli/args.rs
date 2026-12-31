@@ -5559,9 +5559,26 @@ pub enum StoreAction {
     },
     /// Adopt one or more materialized `<store-prefix>/<hash>-<name>` paths from disk into Mantle's
     /// local store
+    #[command(name = "adopt", visible_alias = "adopt-local")]
     Adopt {
+        /// Zero-copy store-backed mode: hash on-disk store entries and record `PathInfo` +
+        /// directory metadata without duplicating file payloads into `<state-dir>/blobs`,
+        /// serving blob reads directly from `<store-prefix>`
+        #[arg(long = "zero-copy")]
+        zero_copy: bool,
+
+        /// Recursively discover and adopt all transitive store references under `<store-prefix>`
+        /// in parallel and commit in one atomic redb transaction
+        #[arg(long)]
+        closure: bool,
+
+        /// Read additional newline-delimited store paths from a file (or `-` for stdin) for large
+        /// batch adoption without hitting OS argv limits
+        #[arg(long = "paths-file", value_name = "FILE")]
+        paths_file: Option<PathBuf>,
+
         /// One or more materialized store paths strictly under `<store-prefix>`
-        #[arg(required = true, num_args = 1..)]
+        #[arg(num_args = 0..)]
         paths: Vec<String>,
     },
     /// Immutably relocate an existing `/nix/store/<32>-<name>` (or un-relocated store entry) into a

@@ -1061,12 +1061,52 @@ fn store_add_path_and_adopt_parse_flags() {
     assert!(adopt.json);
     match adopt.command {
         Command::Store {
-            action: StoreAction::Adopt { paths },
+            action:
+                StoreAction::Adopt {
+                    zero_copy,
+                    closure,
+                    paths_file,
+                    paths,
+                },
         } => {
+            assert!(!zero_copy);
+            assert!(!closure);
+            assert!(paths_file.is_none());
             assert_eq!(paths, vec![
                 "/nix/store/00000000000000000000000000000000-a".to_string(),
                 "/nix/store/11111111111111111111111111111111-b".to_string(),
             ]);
+        }
+        other => panic!("expected StoreAction::Adopt, got {other:?}"),
+    }
+
+    let adopt_zero_copy = parse_eval_args(&[
+        "mantle",
+        "store",
+        "adopt-local",
+        "--zero-copy",
+        "--closure",
+        "--paths-file",
+        "/tmp/adopt-paths.txt",
+        "/mantle/store/00000000000000000000000000000000-root",
+        "--json",
+    ])
+    .expect("store adopt-local --zero-copy --closure must parse");
+    assert!(adopt_zero_copy.json);
+    match adopt_zero_copy.command {
+        Command::Store {
+            action:
+                StoreAction::Adopt {
+                    zero_copy,
+                    closure,
+                    paths_file,
+                    paths,
+                },
+        } => {
+            assert!(zero_copy);
+            assert!(closure);
+            assert_eq!(paths_file, Some(PathBuf::from("/tmp/adopt-paths.txt")));
+            assert_eq!(paths, vec!["/mantle/store/00000000000000000000000000000000-root".to_string()]);
         }
         other => panic!("expected StoreAction::Adopt, got {other:?}"),
     }

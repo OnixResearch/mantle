@@ -231,6 +231,8 @@ pub struct StoreHandle {
     pub(crate) pathinfo_service: Arc<dyn PathInfoService>,
     /// Raw writable-overlay services retained for mutation and GC isolation.
     overlay_blob_service: Arc<dyn BlobService>,
+    /// Optional zero-copy store-backed blob adapter for Snix writable stores.
+    store_backed_blobs: Option<Arc<crate::store_backed_blobs::StoreBackedBlobService>>,
     overlay_directory_service: Arc<dyn DirectoryService>,
     overlay_pathinfo: Arc<dyn PathInfoService>,
     base_pathinfo_inspection_services: Vec<Arc<dyn PathInfoService>>,
@@ -321,30 +323,42 @@ impl StoreHandle {
         crate::overlay::ensure_store_identity(state_dir, &config.store_dir, config.backend)?;
         type OpenedStoreServices = (
             Option<Arc<crate::casita::CasitaStore>>,
+            Option<Arc<crate::store_backed_blobs::StoreBackedBlobService>>,
             Arc<dyn BlobService>,
             Arc<dyn DirectoryService>,
             Arc<dyn PathInfoService>,
             Vec<StoreAuditEvent>,
         );
 
-        let (casita_store, blob_service, directory_service, pathinfo_service, mut startup_audit_events):
-            OpenedStoreServices =
-            match config.backend {
-                StoreBackend::Snix => {
-                    let blob_service = open_blob_service(state_dir)?;
-                    let directory_service = open_directory_service(state_dir).await?;
-                    let (pathinfo_service, audit_events) =
-                        open_pathinfo_service(state_dir, config.fallback_mode).await?;
-                    (None, blob_service, directory_service, pathinfo_service, audit_events)
-                }
-                StoreBackend::Casita => {
-                    let store = crate::casita::CasitaStore::open(state_dir, &config.store_dir).await?;
-                    let blob_service = store.blob_service.clone();
-                    let directory_service = store.directory_service.clone();
-                    let pathinfo_service: Arc<dyn PathInfoService> = store.clone();
-                    (Some(store), blob_service, directory_service, pathinfo_service, Vec::new())
-                }
-            };
+        let (
+            casita_store,
+            store_backed_blobs,
+            blob_service,
+            directory_service,
+            pathinfo_service,
+            mut startup_audit_events,
+        ): OpenedStoreServices = match config.backend {
+            StoreBackend::Snix => {
+                let raw_blob_service = open_blob_service(state_dir)?;
+                let store_backed = Arc::new(crate::store_backed_blobs::StoreBackedBlobService::new(
+                    raw_blob_service,
+                    state_dir.to_path_buf(),
+                    PathBuf::from(&config.store_dir),
+                    false,
+                ));
+                let blob_service: Arc<dyn BlobService> = store_backed.clone();
+                let directory_service = open_directory_service(state_dir).await?;
+                let (pathinfo_service, audit_events) = open_pathinfo_service(state_dir, config.fallback_mode).await?;
+                (None, Some(store_backed), blob_service, directory_service, pathinfo_service, audit_events)
+            }
+            StoreBackend::Casita => {
+                let store = crate::casita::CasitaStore::open(state_dir, &config.store_dir).await?;
+                let blob_service = store.blob_service.clone();
+                let directory_service = store.directory_service.clone();
+                let pathinfo_service: Arc<dyn PathInfoService> = store.clone();
+                (Some(store), None, blob_service, directory_service, pathinfo_service, Vec::new())
+            }
+        };
 
         let (remote_pathinfo, remote_trusted_public_keys) =
             configured_remote_pathinfo(&config, &sources, blob_service.clone(), directory_service.clone())?;
@@ -376,6 +390,7 @@ impl StoreHandle {
             directory_service: directory_service.clone(),
             pathinfo_service: pathinfo_service.clone(),
             overlay_blob_service: blob_service,
+            store_backed_blobs,
             overlay_directory_service: directory_service,
             overlay_pathinfo: pathinfo_service,
             base_pathinfo_inspection_services: Vec::new(),
@@ -439,7 +454,14 @@ impl StoreHandle {
             .map_err(|e| Error::Store(format!("creating state dir {}: {e}", state_dir.display())))?;
         crate::overlay::ensure_store_identity(state_dir, &config.store_dir, config.backend)?;
 
-        let overlay_blob = open_blob_service(state_dir)?;
+        let raw_overlay_blob = open_blob_service(state_dir)?;
+        let store_backed_blobs = Arc::new(crate::store_backed_blobs::StoreBackedBlobService::new(
+            raw_overlay_blob,
+            state_dir.to_path_buf(),
+            PathBuf::from(&config.store_dir),
+            false,
+        ));
+        let overlay_blob: Arc<dyn BlobService> = store_backed_blobs.clone();
         let overlay_directory = open_directory_service(state_dir).await?;
         let (overlay_pathinfo, mut startup_audit_events) =
             open_pathinfo_service(state_dir, config.fallback_mode).await?;
@@ -467,6 +489,12 @@ impl StoreHandle {
             }
             let base_blob = ObjectStoreBlobService::new_local(&blob_dir)
                 .map_err(|e| Error::Store(format!("opening base blob service {}: {e}", blob_dir.display())))?;
+            let base_blob = crate::store_backed_blobs::StoreBackedBlobService::new(
+                Arc::new(base_blob),
+                base_dir.to_path_buf(),
+                PathBuf::from(&config.store_dir),
+                true,
+            );
             base_blob_services.push(Arc::new(Leased::new(base_blob, sources.base_leases[declaration_index].clone())));
 
             // Open base directory service (read-only).
@@ -538,6 +566,7 @@ impl StoreHandle {
             directory_service: combined_directory,
             pathinfo_service: combined_pathinfo,
             overlay_blob_service: overlay_blob,
+            store_backed_blobs: Some(store_backed_blobs),
             overlay_directory_service: overlay_directory,
             overlay_pathinfo,
             base_pathinfo_inspection_services,
@@ -598,6 +627,7 @@ impl StoreHandle {
             directory_service: services.directory_service.clone(),
             pathinfo_service: services.pathinfo_service.clone(),
             overlay_blob_service: services.blob_service,
+            store_backed_blobs: None,
             overlay_directory_service: services.directory_service,
             overlay_pathinfo: services.pathinfo_service.clone(),
             base_pathinfo_inspection_services: Vec::new(),
@@ -728,6 +758,25 @@ impl StoreHandle {
 
     pub fn blob_service(&self) -> Arc<dyn BlobService> {
         self.blob_service.clone()
+    }
+
+    /// Whether this handle supports zero-copy store-backed blob registration.
+    pub(crate) fn supports_store_backed_blobs(&self) -> bool {
+        self.store_backed_blobs.is_some()
+    }
+
+    /// Atomically register zero-copy store-backed file blob mappings without
+    /// duplicating payload bytes into `<state_dir>/blobs`.
+    pub(crate) fn register_store_backed_blobs(
+        &self,
+        entries: &[(snix_castore::B3Digest, crate::store_backed_blobs::StoreBackedBlobRecord)],
+    ) -> Result<usize, Error> {
+        let Some(store_backed) = self.store_backed_blobs.as_ref() else {
+            return Err(Error::Store(
+                "zero-copy store adoption requires a Snix store handle with store-backed blob support".to_string(),
+            ));
+        };
+        store_backed.register_batch(entries)
     }
 
     /// Startup-time degraded store facts captured while opening services.

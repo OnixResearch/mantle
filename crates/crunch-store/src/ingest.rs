@@ -73,13 +73,19 @@ use crate::nix_grpc_server::dir_is_writable;
 use crate::static_elf_gate::Elf64TargetArch;
 use crate::static_elf_gate::verify_elf_arch_staged_path;
 use crate::static_elf_gate::verify_static_elf64_staged_path;
+use crate::store_backed_blobs::StoreBackedBlobRecord;
+use crate::store_backed_blobs::store_backed_relative_path;
 
 /// Maximum byte length of a Nix store path name (`<hash>-<name>`).
 pub const MAX_NIX_STORE_NAME_BYTES: usize = 211;
 /// Maximum serialized NAR size admitted during ingestion or adoption (16 GiB).
 pub const MAX_INGEST_NAR_BYTES: u64 = 17_179_869_184;
-/// Maximum number of paths accepted by one `store adopt` call.
-pub const MAX_ADOPT_PATHS: usize = 4_096;
+/// Maximum number of explicit paths accepted by one `store adopt` call.
+pub const MAX_ADOPT_PATHS: usize = 16_384;
+/// Maximum total store paths admitted during one `store adopt --closure` traversal.
+pub const MAX_ADOPT_CLOSURE_PATHS: usize = 65_536;
+/// Maximum transitive closure wavefront iterations during `store adopt --closure`.
+const MAX_ADOPT_CLOSURE_WAVES: usize = 4_096;
 /// Maximum castore nodes visited during adoption reference scanning.
 pub const MAX_ADOPT_SCAN_NODES: u32 = 200_000;
 /// Maximum directory depth visited during adoption reference scanning.
@@ -156,6 +162,37 @@ pub struct AddPathResult {
     pub already_present: bool,
 }
 
+/// Mode controlling how `adopt_store_paths_with_options` handles file payloads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdoptBlobMode {
+    /// Default mode: upload deduplicated file blobs into `<state-dir>/blobs`.
+    #[default]
+    CopyBlobs,
+    /// Zero-copy store-backed mode: write 0 blob copies into `<state-dir>/blobs`,
+    /// recording exact `PathInfo`, castore directory metadata, and a compact
+    /// store-backed blob index pointing directly at the immutable on-disk files
+    /// under `<store-prefix>`.
+    ZeroCopy,
+}
+
+/// Options controlling `adopt_store_paths_with_options`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AdoptOptions {
+    pub blob_mode: AdoptBlobMode,
+    /// Recursively discover and adopt all transitive store references under
+    /// `<store-prefix>` in parallel and commit in one atomic redb transaction.
+    pub closure: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Disposition of one path processed by `adopt_store_paths`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -182,6 +219,12 @@ pub struct AdoptReport {
     pub store_prefix: String,
     pub adopted: u64,
     pub skipped: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub zero_copy: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub closure: bool,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub store_backed_blobs_registered: u64,
     pub paths: Vec<AdoptPathEntry>,
 }
 
@@ -561,6 +604,19 @@ pub async fn adopt_store_paths(
     raw_paths: &[String],
     signing_key: Option<&SigningKey<ed25519_dalek::SigningKey>>,
 ) -> Result<AdoptReport, Error> {
+    adopt_store_paths_with_options(handle, raw_paths, signing_key, AdoptOptions::default()).await
+}
+
+/// Adopt one or more already-materialized `<store-prefix>/<32-char-nixbase32>-<name>` paths
+/// from disk into Mantle's local `pathinfo.redb` + `directories.redb`, with optional
+/// zero-copy store-backed blob indexing (`AdoptBlobMode::ZeroCopy`) and parallel
+/// transitive closure discovery (`options.closure = true`).
+pub async fn adopt_store_paths_with_options(
+    handle: &StoreHandle,
+    raw_paths: &[String],
+    signing_key: Option<&SigningKey<ed25519_dalek::SigningKey>>,
+    options: AdoptOptions,
+) -> Result<AdoptReport, Error> {
     if raw_paths.is_empty() {
         return Err(Error::Store("store adopt requires at least one store path".to_string()));
     }
@@ -570,42 +626,57 @@ pub async fn adopt_store_paths(
             raw_paths.len()
         )));
     }
+    if options.blob_mode == AdoptBlobMode::ZeroCopy && !handle.supports_store_backed_blobs() {
+        return Err(Error::Store(
+            "zero-copy store adoption requires a Snix store handle with store-backed blob support".to_string(),
+        ));
+    }
+
     let store_dir = handle.store_dir();
     validate_store_prefix(store_dir)?;
     let canonical_store_root = fs::canonicalize(store_dir)
         .map_err(|error| Error::Store(format!("canonicalizing store prefix '{store_dir}': {error}")))?;
+    let canonical_store_root_arc = Arc::new(canonical_store_root.clone());
 
-    // Stage 1: Fail-closed pre-validation and deduplication of all inputs before any I/O writes.
+    // Stage 1: Fail-closed pre-validation and deduplication of all explicit inputs before any writes.
     let (unique_targets, input_slots) = prevalidate_and_dedup_adopt_paths(raw_paths, store_dir, &canonical_store_root)?;
-    let read_concurrency = adopt_worker_count(unique_targets.len());
+    let explicit_unique_count = unique_targets.len();
 
-    // Stage 2: One bounded concurrent read pass to skip already-adopted paths in O(1).
-    let (mut resolved_entries, to_adopt) =
-        probe_existing_adopt_targets(handle, unique_targets, store_dir, read_concurrency).await?;
+    let (mut resolved_entries, all_completed) = if options.closure {
+        discover_and_observe_adopt_closure(
+            handle,
+            unique_targets,
+            store_dir,
+            &canonical_store_root_arc,
+            options.blob_mode,
+        )
+        .await?
+    } else {
+        observe_explicit_adopt_batch(handle, unique_targets, store_dir, &canonical_store_root_arc, options.blob_mode)
+            .await?
+    };
 
-    if !to_adopt.is_empty() {
-        let worker_count = adopt_worker_count(to_adopt.len());
+    let mut store_backed_blobs_registered: u64 = 0;
+    if !all_completed.is_empty() {
+        // Stage 5: Commit atomically:
+        //   1) Register zero-copy store-backed blob index entries (0 bytes written to <state_dir>/blobs)
+        //   2) Commit all newly observed directories in one batched DirectoryPutter transaction
+        //   3) Commit all PathInfo rows in one atomic redb write transaction
+        if options.blob_mode == AdoptBlobMode::ZeroCopy {
+            let mut blob_records: Vec<(B3Digest, StoreBackedBlobRecord)> = Vec::new();
+            for item in &all_completed {
+                blob_records.extend(item.store_backed_blobs.iter().cloned());
+            }
+            let registered = handle.register_store_backed_blobs(&blob_records)?;
+            store_backed_blobs_registered = u64::try_from(registered).unwrap_or(u64::MAX);
+        }
 
-        // Stage 3: Build the store hash reference index once for the whole batch.
-        let index_root = canonical_store_root.clone();
-        let store_index = tokio::task::spawn_blocking(move || index_store_entries(&index_root))
-            .await
-            .map_err(|error| Error::Store(format!("adopt store index worker join error: {error}")))??;
-        let store_index = Arc::new(StoreRefIndex::from_hash_index(store_index));
-
-        // Stage 4: Parallel single-pass observation (NAR SHA-256 + BLAKE3 + refscan + seal gate)
-        // and deduplicated blob uploads across bounded workers.
-        let blob_service = handle.blob_service();
-        let completed = observe_and_upload_adopt_batch(to_adopt, store_index, blob_service, worker_count).await?;
-
-        // Stage 5: Commit all newly observed directories in one batched DirectoryPutter write
-        // transaction, then commit all PathInfo rows in one atomic redb write transaction.
         let directory_service = handle.directory_service();
-        commit_directories_batch(&directory_service, &completed).await?;
+        commit_directories_batch(&directory_service, &all_completed).await?;
 
-        let mut path_infos = Vec::with_capacity(completed.len());
-        let mut pending_entries = Vec::with_capacity(completed.len());
-        for item in completed {
+        let mut path_infos = Vec::with_capacity(all_completed.len());
+        let mut pending_entries = Vec::with_capacity(all_completed.len());
+        for item in all_completed {
             let reference_strings = item
                 .references
                 .iter()
@@ -640,10 +711,290 @@ pub async fn adopt_store_paths(
         }
     }
 
-    let report = assemble_adopt_report(store_dir, &input_slots, &resolved_entries)?;
-    assert_eq!(report.paths.len(), raw_paths.len());
+    let report = assemble_adopt_report(
+        store_dir,
+        &input_slots,
+        explicit_unique_count,
+        &resolved_entries,
+        options,
+        store_backed_blobs_registered,
+    )?;
+    if !options.closure {
+        assert_eq!(report.paths.len(), raw_paths.len());
+    } else {
+        assert!(report.paths.len() >= raw_paths.len());
+    }
     assert_eq!(report.adopted.saturating_add(report.skipped), u64::try_from(report.paths.len()).unwrap_or(u64::MAX));
     Ok(report)
+}
+
+async fn observe_explicit_adopt_batch(
+    handle: &StoreHandle,
+    unique_targets: Vec<ValidatedAdoptTarget>,
+    store_dir: &str,
+    canonical_store_root: &Arc<PathBuf>,
+    blob_mode: AdoptBlobMode,
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>), Error> {
+    let read_concurrency = adopt_worker_count(unique_targets.len());
+    let (resolved_entries, to_adopt) =
+        probe_existing_adopt_targets(handle, unique_targets, store_dir, read_concurrency).await?;
+    if to_adopt.is_empty() {
+        return Ok((resolved_entries, Vec::new()));
+    }
+
+    let worker_count = adopt_worker_count(to_adopt.len());
+    let store_index = build_store_ref_index_async(canonical_store_root).await?;
+    let blob_service = handle.blob_service();
+    let dedup_blobs: Arc<Mutex<HashSet<B3Digest>>> = Arc::new(Mutex::new(HashSet::new()));
+    let completed = observe_and_upload_adopt_batch(
+        to_adopt,
+        store_index,
+        blob_service,
+        canonical_store_root.clone(),
+        blob_mode,
+        dedup_blobs,
+        worker_count,
+    )
+    .await?;
+    Ok((resolved_entries, completed))
+}
+
+enum ClosureFrontierItem {
+    ValidatedDisk {
+        unique_idx: usize,
+        target: ValidatedAdoptTarget,
+    },
+    ReferenceFromExisting {
+        unique_idx: usize,
+        store_path: StorePath<String>,
+        logical_path: String,
+    },
+}
+
+impl ClosureFrontierItem {
+    fn unique_idx(&self) -> usize {
+        match self {
+            Self::ValidatedDisk { unique_idx, .. } | Self::ReferenceFromExisting { unique_idx, .. } => *unique_idx,
+        }
+    }
+
+    fn store_path(&self) -> &StorePath<String> {
+        match self {
+            Self::ValidatedDisk { target, .. } => &target.store_path,
+            Self::ReferenceFromExisting { store_path, .. } => store_path,
+        }
+    }
+
+    fn logical_path(&self) -> &str {
+        match self {
+            Self::ValidatedDisk { target, .. } => &target.logical_path,
+            Self::ReferenceFromExisting { logical_path, .. } => logical_path,
+        }
+    }
+}
+
+async fn discover_and_observe_adopt_closure(
+    handle: &StoreHandle,
+    unique_targets: Vec<ValidatedAdoptTarget>,
+    store_dir: &str,
+    canonical_store_root: &Arc<PathBuf>,
+    blob_mode: AdoptBlobMode,
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>), Error> {
+    let mut seen_digests: HashMap<[u8; DIGEST_SIZE], StorePath<String>> = HashMap::with_capacity(unique_targets.len());
+    let mut resolved_entries: Vec<Option<AdoptPathEntry>> = vec![None; unique_targets.len()];
+    let mut frontier: Vec<ClosureFrontierItem> = Vec::with_capacity(unique_targets.len());
+
+    for (unique_idx, target) in unique_targets.into_iter().enumerate() {
+        seen_digests.insert(*target.store_path.digest(), target.store_path.clone());
+        frontier.push(ClosureFrontierItem::ValidatedDisk { unique_idx, target });
+    }
+
+    let pathinfo_service = handle.pathinfo_service();
+    let blob_service = handle.blob_service();
+    let dedup_blobs: Arc<Mutex<HashSet<B3Digest>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut store_index: Option<Arc<StoreRefIndex>> = None;
+    let mut all_completed: Vec<CompletedAdoptPath> = Vec::new();
+
+    for _wave in 0..MAX_ADOPT_CLOSURE_WAVES {
+        if frontier.is_empty() {
+            break;
+        }
+        let read_concurrency = adopt_worker_count(frontier.len());
+        let mut probe_stream = futures::stream::iter(frontier.into_iter())
+            .map(|item| {
+                let pathinfo_service = pathinfo_service.clone();
+                async move {
+                    let digest = *item.store_path().digest();
+                    let existing = pathinfo_service.get(digest).await.map_err(|error| {
+                        Error::PathInfoService(format!(
+                            "checking existing PathInfo for '{}': {error}",
+                            item.logical_path()
+                        ))
+                    })?;
+                    Ok::<_, Error>((item, existing))
+                }
+            })
+            .buffer_unordered(read_concurrency.max(1));
+
+        let mut wave_to_adopt: Vec<PendingAdoptTarget> = Vec::new();
+        let mut wave_existing_refs: Vec<StorePath<String>> = Vec::new();
+        while let Some(result) = probe_stream.next().await {
+            let (item, existing) = result?;
+            let unique_idx = item.unique_idx();
+            if let Some(existing) = existing {
+                if existing.store_path != *item.store_path() {
+                    return Err(Error::Store(format!(
+                        "store adopt digest collision for '{}': store holds '{}'",
+                        item.logical_path(),
+                        existing.store_path.to_absolute_path_with_prefix(store_dir)
+                    )));
+                }
+                let reference_strings = existing
+                    .references
+                    .iter()
+                    .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
+                    .collect();
+                wave_existing_refs.extend(existing.references);
+                resolved_entries[unique_idx] = Some(AdoptPathEntry {
+                    store_path: item.logical_path().to_string(),
+                    status: AdoptPathStatus::Skipped,
+                    nar_hash: NixHash::Sha256(existing.nar_sha256).to_sri_string(),
+                    nar_size: existing.nar_size,
+                    blake3: None,
+                    references: reference_strings,
+                });
+            } else {
+                let pending = match item {
+                    ClosureFrontierItem::ValidatedDisk { unique_idx, target } => PendingAdoptTarget {
+                        unique_idx,
+                        store_path: target.store_path,
+                        canonical_path: target.canonical_path,
+                        logical_path: target.logical_path,
+                    },
+                    ClosureFrontierItem::ReferenceFromExisting {
+                        unique_idx,
+                        logical_path,
+                        ..
+                    } => {
+                        let (store_path, canonical_path) =
+                            validate_adopt_path(&logical_path, store_dir, canonical_store_root)?;
+                        PendingAdoptTarget {
+                            unique_idx,
+                            store_path,
+                            canonical_path,
+                            logical_path,
+                        }
+                    }
+                };
+                wave_to_adopt.push(pending);
+            }
+        }
+        wave_to_adopt.sort_by_key(|target| target.unique_idx);
+
+        let mut wave_observed_refs: Vec<StorePath<String>> = Vec::new();
+        if !wave_to_adopt.is_empty() {
+            let active_index = match store_index.as_ref() {
+                Some(index) => index.clone(),
+                None => {
+                    let built = build_store_ref_index_async(canonical_store_root).await?;
+                    store_index = Some(built.clone());
+                    built
+                }
+            };
+            let worker_count = adopt_worker_count(wave_to_adopt.len());
+            let wave_completed = observe_and_upload_adopt_batch(
+                wave_to_adopt,
+                active_index,
+                blob_service.clone(),
+                canonical_store_root.clone(),
+                blob_mode,
+                dedup_blobs.clone(),
+                worker_count,
+            )
+            .await?;
+            for item in wave_completed {
+                wave_observed_refs.extend(item.references.iter().cloned());
+                all_completed.push(item);
+            }
+        }
+
+        let mut next_frontier: Vec<ClosureFrontierItem> = Vec::new();
+        for ref_sp in wave_observed_refs {
+            let digest = *ref_sp.digest();
+            if let Some(existing_sp) = seen_digests.get(&digest) {
+                if *existing_sp != ref_sp {
+                    return Err(Error::Store(format!(
+                        "store adopt closure digest collision between '{}' and '{}'",
+                        existing_sp.to_absolute_path_with_prefix(store_dir),
+                        ref_sp.to_absolute_path_with_prefix(store_dir),
+                    )));
+                }
+                continue;
+            }
+            if seen_digests.len() >= MAX_ADOPT_CLOSURE_PATHS {
+                return Err(Error::Store(format!(
+                    "store adopt --closure exceeded limit {MAX_ADOPT_CLOSURE_PATHS} paths"
+                )));
+            }
+            let logical_path = ref_sp.to_absolute_path_with_prefix(store_dir);
+            let (validated_sp, canonical_path) = validate_adopt_path(&logical_path, store_dir, canonical_store_root)?;
+            let unique_idx = resolved_entries.len();
+            resolved_entries.push(None);
+            seen_digests.insert(digest, validated_sp.clone());
+            next_frontier.push(ClosureFrontierItem::ValidatedDisk {
+                unique_idx,
+                target: ValidatedAdoptTarget {
+                    store_path: validated_sp,
+                    canonical_path,
+                    logical_path,
+                },
+            });
+        }
+        for ref_sp in wave_existing_refs {
+            let digest = *ref_sp.digest();
+            if let Some(existing_sp) = seen_digests.get(&digest) {
+                if *existing_sp != ref_sp {
+                    return Err(Error::Store(format!(
+                        "store adopt closure digest collision between '{}' and '{}'",
+                        existing_sp.to_absolute_path_with_prefix(store_dir),
+                        ref_sp.to_absolute_path_with_prefix(store_dir),
+                    )));
+                }
+                continue;
+            }
+            if seen_digests.len() >= MAX_ADOPT_CLOSURE_PATHS {
+                return Err(Error::Store(format!(
+                    "store adopt --closure exceeded limit {MAX_ADOPT_CLOSURE_PATHS} paths"
+                )));
+            }
+            let logical_path = ref_sp.to_absolute_path_with_prefix(store_dir);
+            let unique_idx = resolved_entries.len();
+            resolved_entries.push(None);
+            seen_digests.insert(digest, ref_sp.clone());
+            next_frontier.push(ClosureFrontierItem::ReferenceFromExisting {
+                unique_idx,
+                store_path: ref_sp,
+                logical_path,
+            });
+        }
+
+        frontier = next_frontier;
+    }
+
+    if !frontier.is_empty() {
+        return Err(Error::Store(format!("store adopt --closure exceeded wave depth limit {MAX_ADOPT_CLOSURE_WAVES}")));
+    }
+
+    all_completed.sort_by_key(|item| item.unique_idx);
+    Ok((resolved_entries, all_completed))
+}
+
+async fn build_store_ref_index_async(canonical_store_root: &Arc<PathBuf>) -> Result<Arc<StoreRefIndex>, Error> {
+    let index_root = canonical_store_root.as_ref().clone();
+    let store_index = tokio::task::spawn_blocking(move || index_store_entries(&index_root))
+        .await
+        .map_err(|error| Error::Store(format!("adopt store index worker join error: {error}")))??;
+    Ok(Arc::new(StoreRefIndex::from_hash_index(store_index)))
 }
 
 struct ValidatedAdoptTarget {
@@ -685,6 +1036,7 @@ struct ObservedAdoptPath {
     summary: NarDigestSummary,
     references: Vec<StorePath<String>>,
     blobs_to_upload: Vec<PendingBlobUpload>,
+    store_backed_blobs: Vec<(B3Digest, StoreBackedBlobRecord)>,
 }
 
 struct CompletedAdoptPath {
@@ -695,17 +1047,21 @@ struct CompletedAdoptPath {
     directories_ltr: Vec<Directory>,
     summary: NarDigestSummary,
     references: Vec<StorePath<String>>,
+    store_backed_blobs: Vec<(B3Digest, StoreBackedBlobRecord)>,
 }
 
 struct AdoptObserveState<'a> {
     store_index: &'a StoreRefIndex,
     dedup_blobs: &'a Mutex<HashSet<B3Digest>>,
+    canonical_store_root: &'a Path,
+    blob_mode: AdoptBlobMode,
     visited_nodes: u32,
     ref_state: RefScanState,
     fleet_scan: FleetSealTreeScan,
     directories_ltr: Vec<Directory>,
     seen_dir_digests: HashSet<B3Digest>,
     blobs_to_upload: Vec<PendingBlobUpload>,
+    store_backed_blobs: Vec<(B3Digest, StoreBackedBlobRecord)>,
     inline_bytes_used: u64,
     read_buf: Vec<u8>,
     scan_window: Vec<u8>,
@@ -823,16 +1179,26 @@ async fn observe_and_upload_adopt_batch(
     to_adopt: Vec<PendingAdoptTarget>,
     store_index: Arc<StoreRefIndex>,
     blob_service: Arc<dyn BlobService>,
+    canonical_store_root: Arc<PathBuf>,
+    blob_mode: AdoptBlobMode,
+    dedup_blobs: Arc<Mutex<HashSet<B3Digest>>>,
     worker_count: usize,
 ) -> Result<Vec<CompletedAdoptPath>, Error> {
     let expected_count = to_adopt.len();
     let max_in_flight = worker_count.max(1);
-    let dedup_blobs: Arc<Mutex<HashSet<B3Digest>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut pending_iter = to_adopt.into_iter();
     let mut join_set: tokio::task::JoinSet<Result<CompletedAdoptPath, Error>> = tokio::task::JoinSet::new();
 
     for target in pending_iter.by_ref().take(max_in_flight) {
-        spawn_adopt_worker(&mut join_set, target, &store_index, &blob_service, &dedup_blobs);
+        spawn_adopt_worker(
+            &mut join_set,
+            target,
+            &store_index,
+            &blob_service,
+            &canonical_store_root,
+            blob_mode,
+            &dedup_blobs,
+        );
     }
 
     let mut completed = Vec::with_capacity(expected_count);
@@ -850,7 +1216,15 @@ async fn observe_and_upload_adopt_batch(
         };
         completed.push(item);
         if let Some(next_target) = pending_iter.next() {
-            spawn_adopt_worker(&mut join_set, next_target, &store_index, &blob_service, &dedup_blobs);
+            spawn_adopt_worker(
+                &mut join_set,
+                next_target,
+                &store_index,
+                &blob_service,
+                &canonical_store_root,
+                blob_mode,
+                &dedup_blobs,
+            );
         }
     }
 
@@ -864,17 +1238,26 @@ fn spawn_adopt_worker(
     target: PendingAdoptTarget,
     store_index: &Arc<StoreRefIndex>,
     blob_service: &Arc<dyn BlobService>,
+    canonical_store_root: &Arc<PathBuf>,
+    blob_mode: AdoptBlobMode,
     dedup_blobs: &Arc<Mutex<HashSet<B3Digest>>>,
 ) {
     let store_index = store_index.clone();
     let blob_service = blob_service.clone();
+    let canonical_store_root = canonical_store_root.clone();
     let dedup_blobs = dedup_blobs.clone();
     join_set.spawn(async move {
-        let observed = tokio::task::spawn_blocking(move || observe_adopt_path_sync(target, &store_index, &dedup_blobs))
-            .await
-            .map_err(|error| Error::Store(format!("adopt observation worker join error: {error}")))??;
+        let observed = tokio::task::spawn_blocking(move || {
+            observe_adopt_path_sync(target, &store_index, &dedup_blobs, &canonical_store_root, blob_mode)
+        })
+        .await
+        .map_err(|error| Error::Store(format!("adopt observation worker join error: {error}")))??;
 
-        upload_observed_blobs(&blob_service, observed.blobs_to_upload).await?;
+        if blob_mode == AdoptBlobMode::CopyBlobs {
+            upload_observed_blobs(&blob_service, observed.blobs_to_upload).await?;
+        } else {
+            assert!(observed.blobs_to_upload.is_empty(), "zero-copy adopt must never enqueue payload blob uploads");
+        }
         Ok(CompletedAdoptPath {
             unique_idx: observed.unique_idx,
             store_path: observed.store_path,
@@ -883,6 +1266,7 @@ fn spawn_adopt_worker(
             directories_ltr: observed.directories_ltr,
             summary: observed.summary,
             references: observed.references,
+            store_backed_blobs: observed.store_backed_blobs,
         })
     });
 }
@@ -891,6 +1275,8 @@ fn observe_adopt_path_sync(
     target: PendingAdoptTarget,
     store_index: &StoreRefIndex,
     dedup_blobs: &Mutex<HashSet<B3Digest>>,
+    canonical_store_root: &Path,
+    blob_mode: AdoptBlobMode,
 ) -> Result<ObservedAdoptPath, Error> {
     let root_meta = fs::symlink_metadata(&target.canonical_path).map_err(|error| {
         Error::Store(format!("store adopt cannot inspect '{}': {error}", target.canonical_path.display()))
@@ -907,6 +1293,8 @@ fn observe_adopt_path_sync(
     let mut state = AdoptObserveState {
         store_index,
         dedup_blobs,
+        canonical_store_root,
+        blob_mode,
         visited_nodes: 0,
         ref_state: RefScanState {
             found: BTreeSet::new(),
@@ -916,6 +1304,7 @@ fn observe_adopt_path_sync(
         directories_ltr: Vec::new(),
         seen_dir_digests: HashSet::new(),
         blobs_to_upload: Vec::new(),
+        store_backed_blobs: Vec::new(),
         inline_bytes_used: 0,
         read_buf: vec![0u8; SCAN_READ_BUFFER_BYTES],
         scan_window: Vec::with_capacity(SCAN_READ_BUFFER_BYTES.saturating_add(overlap_bytes)),
@@ -961,6 +1350,7 @@ fn observe_adopt_path_sync(
         summary,
         references,
         blobs_to_upload: state.blobs_to_upload,
+        store_backed_blobs: state.store_backed_blobs,
     })
 }
 
@@ -1085,7 +1475,8 @@ fn observe_regular_file(
         .map_err(|error| Error::Store(format!("opening adopted file '{}': {error}", file_path.display())))?;
     let expected_size = metadata.len();
     let executable = file_is_executable(metadata);
-    let should_inline = expected_size <= ADOPT_INLINE_BLOB_MAX_BYTES
+    let should_inline = state.blob_mode == AdoptBlobMode::CopyBlobs
+        && expected_size <= ADOPT_INLINE_BLOB_MAX_BYTES
         && state.inline_bytes_used.saturating_add(expected_size) <= ADOPT_INLINE_BUDGET_PER_PATH_BYTES;
     let mut inline_bytes = if should_inline {
         Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0))
@@ -1186,17 +1577,28 @@ fn observe_regular_file(
         guard.insert(blob_digest)
     };
     if is_new_blob {
-        let payload = if should_inline {
-            state.inline_bytes_used = state.inline_bytes_used.saturating_add(expected_size);
-            PendingBlobPayload::Inline(inline_bytes)
-        } else {
-            PendingBlobPayload::FilePath(file_path.to_path_buf())
-        };
-        state.blobs_to_upload.push(PendingBlobUpload {
-            digest: blob_digest,
-            expected_size,
-            payload,
-        });
+        match state.blob_mode {
+            AdoptBlobMode::CopyBlobs => {
+                let payload = if should_inline {
+                    state.inline_bytes_used = state.inline_bytes_used.saturating_add(expected_size);
+                    PendingBlobPayload::Inline(inline_bytes)
+                } else {
+                    PendingBlobPayload::FilePath(file_path.to_path_buf())
+                };
+                state.blobs_to_upload.push(PendingBlobUpload {
+                    digest: blob_digest,
+                    expected_size,
+                    payload,
+                });
+            }
+            AdoptBlobMode::ZeroCopy => {
+                let relative_path = store_backed_relative_path(state.canonical_store_root, file_path)?;
+                state.store_backed_blobs.push((blob_digest, StoreBackedBlobRecord {
+                    relative_path,
+                    size: expected_size,
+                }));
+            }
+        }
     }
 
     Ok((
@@ -1337,9 +1739,13 @@ async fn commit_directories_batch(
 fn assemble_adopt_report(
     store_dir: &str,
     input_slots: &[InputAdoptSlot],
+    explicit_unique_count: usize,
     resolved_entries: &[Option<AdoptPathEntry>],
+    options: AdoptOptions,
+    store_backed_blobs_registered: u64,
 ) -> Result<AdoptReport, Error> {
-    let mut entries = Vec::with_capacity(input_slots.len());
+    let transitive_count = resolved_entries.len().saturating_sub(explicit_unique_count);
+    let mut entries = Vec::with_capacity(input_slots.len().saturating_add(transitive_count));
     let mut adopted: u64 = 0;
     let mut skipped: u64 = 0;
 
@@ -1367,10 +1773,31 @@ fn assemble_adopt_report(
         entries.push(entry);
     }
 
+    if options.closure && transitive_count > 0 {
+        let mut discovered = Vec::with_capacity(transitive_count);
+        for slot_entry in &resolved_entries[explicit_unique_count..] {
+            let entry = slot_entry
+                .as_ref()
+                .ok_or_else(|| Error::Store("internal error: missing resolved closure adopt entry".to_string()))?;
+            discovered.push(entry.clone());
+        }
+        discovered.sort_by(|lhs, rhs| lhs.store_path.cmp(&rhs.store_path));
+        for entry in discovered {
+            match entry.status {
+                AdoptPathStatus::Adopted => adopted = adopted.saturating_add(1),
+                AdoptPathStatus::Skipped => skipped = skipped.saturating_add(1),
+            }
+            entries.push(entry);
+        }
+    }
+
     Ok(AdoptReport {
         store_prefix: store_dir.to_string(),
         adopted,
         skipped,
+        zero_copy: options.blob_mode == AdoptBlobMode::ZeroCopy,
+        closure: options.closure,
+        store_backed_blobs_registered,
         paths: entries,
     })
 }

@@ -449,7 +449,20 @@ async fn cmd_store_mutation_or_transfer(
         } => cmd_store_elf_stamp_provenance_action(context, &elf_path, payload.as_deref(), payload_file.as_deref()),
         crate::StoreAction::ElfReadProvenance { elf_path } => cmd_store_elf_read_provenance_action(context, &elf_path),
         crate::StoreAction::AddPath { .. } => dispatch_store_add_path_action(action, context).await,
-        crate::StoreAction::Adopt { paths } => cmd_store_adopt_action(context, &paths).await,
+        crate::StoreAction::Adopt {
+            zero_copy,
+            closure,
+            paths_file,
+            paths,
+        } => {
+            cmd_store_adopt_action(context, StoreAdoptCliRequest {
+                paths: &paths,
+                paths_file: paths_file.as_deref(),
+                zero_copy,
+                closure,
+            })
+            .await
+        }
         crate::StoreAction::Relocate { .. } => dispatch_store_relocate_action(action, context).await,
         crate::StoreAction::GraduateClosure { .. } => dispatch_store_graduate_closure_action(action, context).await,
         crate::StoreAction::VerifyTcb { .. } => dispatch_store_verify_tcb_action(action, context),
@@ -5791,13 +5804,74 @@ fn resolve_add_path_name(explicit_name: Option<&str>, source_path: &Path) -> Res
     Ok(derived.to_string())
 }
 
-async fn cmd_store_adopt_action(context: StoreCommandContext<'_>, paths: &[String]) -> Result<(), RunError> {
-    if paths.is_empty() {
-        return Err(RunError::Build("store adopt requires at least one store path".to_string()));
+const MAX_ADOPT_PATHS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const ADOPT_PATHS_FILE_READ_LIMIT: u64 = MAX_ADOPT_PATHS_FILE_BYTES + 1;
+
+struct StoreAdoptCliRequest<'a> {
+    paths: &'a [String],
+    paths_file: Option<&'a Path>,
+    zero_copy: bool,
+    closure: bool,
+}
+
+fn collect_adopt_paths_from_cli(positional: &[String], paths_file: Option<&Path>) -> Result<Vec<String>, RunError> {
+    let mut combined = Vec::with_capacity(positional.len());
+    combined.extend(positional.iter().cloned());
+
+    if let Some(file_path) = paths_file {
+        let mut raw = String::new();
+        if file_path == Path::new("-") {
+            std::io::stdin()
+                .take(ADOPT_PATHS_FILE_READ_LIMIT)
+                .read_to_string(&mut raw)
+                .map_err(|error| RunError::Build(format!("reading store adopt paths from stdin: {error}")))?;
+        } else {
+            let file = fs::File::open(file_path).map_err(|error| {
+                RunError::Build(format!("opening store adopt --paths-file '{}': {error}", file_path.display()))
+            })?;
+            file.take(ADOPT_PATHS_FILE_READ_LIMIT).read_to_string(&mut raw).map_err(|error| {
+                RunError::Build(format!("reading store adopt --paths-file '{}': {error}", file_path.display()))
+            })?;
+        }
+        let observed_bytes =
+            u64::try_from(raw.len()).map_err(|_| RunError::Build("store adopt --paths-file size overflow".into()))?;
+        if observed_bytes > MAX_ADOPT_PATHS_FILE_BYTES {
+            return Err(RunError::Build(format!(
+                "store adopt --paths-file exceeds {MAX_ADOPT_PATHS_FILE_BYTES}-byte limit"
+            )));
+        }
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                combined.push(trimmed.to_string());
+            }
+        }
     }
+
+    if combined.is_empty() {
+        return Err(RunError::Build(
+            "store adopt requires at least one store path (positional or via --paths-file)".to_string(),
+        ));
+    }
+    Ok(combined)
+}
+
+async fn cmd_store_adopt_action(
+    context: StoreCommandContext<'_>,
+    request: StoreAdoptCliRequest<'_>,
+) -> Result<(), RunError> {
+    let resolved_paths = collect_adopt_paths_from_cli(request.paths, request.paths_file)?;
+    let options = crunch_store::AdoptOptions {
+        blob_mode: if request.zero_copy {
+            crunch_store::AdoptBlobMode::ZeroCopy
+        } else {
+            crunch_store::AdoptBlobMode::CopyBlobs
+        },
+        closure: request.closure,
+    };
     let guard = store_mutation_guard(context, "store-adopt")?;
     let store = open_store_under_guard(context, &guard).await?;
-    let report = crunch_store::adopt_store_paths(&store, paths, None)
+    let report = crunch_store::adopt_store_paths_with_options(&store, &resolved_paths, None, options)
         .await
         .map_err(|error| RunError::Build(format!("store adopt failed: {error}")))?;
 
@@ -7379,5 +7453,113 @@ mod tests {
             resolve_guest_image_store_root(None, Path::new("/opt/custom-store")),
             Some(Path::new("/opt/custom-store"))
         );
+    }
+
+    #[test]
+    fn collect_adopt_paths_from_cli_merges_positional_and_file_and_rejects_empty() {
+        let err = collect_adopt_paths_from_cli(&[], None).expect_err("empty adopt inputs must fail closed");
+        assert!(err.to_string().contains("at least one store path"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let list_file = temp.path().join("paths.txt");
+        fs::write(
+            &list_file,
+            "\n/mantle/store/00000000000000000000000000000002-b\n  /mantle/store/00000000000000000000000000000003-c  \n\n",
+        )
+        .expect("write paths file");
+        let combined = collect_adopt_paths_from_cli(
+            &["/mantle/store/00000000000000000000000000000001-a".to_string()],
+            Some(&list_file),
+        )
+        .expect("collect merged paths");
+        assert_eq!(combined, vec![
+            "/mantle/store/00000000000000000000000000000001-a".to_string(),
+            "/mantle/store/00000000000000000000000000000002-b".to_string(),
+            "/mantle/store/00000000000000000000000000000003-c".to_string(),
+        ]);
+
+        let missing = temp.path().join("does-not-exist.txt");
+        assert!(collect_adopt_paths_from_cli(&[], Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn cmd_store_zero_copy_closure_adopt_passes_store_list_and_store_info_with_zero_blobs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_root = temp.path().join("mantle-store");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&store_root).expect("mkdir store");
+        let store_dir = store_root.to_str().expect("utf8 store dir");
+
+        let dep_base = "00000000000000000000000000000001-dep";
+        let app_base = "00000000000000000000000000000002-app";
+        fs::write(store_root.join(dep_base), b"dep-payload-bytes").expect("write dep");
+        fs::create_dir_all(store_root.join(app_base).join("bin")).expect("mkdir app/bin");
+        fs::write(
+            store_root.join(app_base).join("bin/run"),
+            format!("#!/bin/sh\necho {store_dir}/{dep_base}\n").as_bytes(),
+        )
+        .expect("write app/bin/run");
+
+        let paths_file = temp.path().join("roots.txt");
+        fs::write(&paths_file, format!("{store_dir}/{app_base}\n")).expect("write roots.txt");
+
+        cmd_store(
+            crate::StoreAction::Adopt {
+                zero_copy: true,
+                closure: true,
+                paths_file: Some(paths_file),
+                paths: Vec::new(),
+            },
+            (&store_root, &state_dir, &[]),
+            (crunch_store::StoreBackend::Snix, store_dir),
+            None,
+            true,
+        )
+        .expect("cmd_store zero-copy closure adopt must succeed");
+
+        // Verify 0 regular blob files exist under <state_dir>/blobs.
+        let blobs_root = state_dir.join("blobs");
+        let mut blob_file_count = 0usize;
+        let mut stack = vec![blobs_root];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.file_type().is_dir() {
+                            stack.push(path);
+                        } else if meta.file_type().is_file() {
+                            blob_file_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(blob_file_count, 0, "zero-copy adopt must not duplicate file payloads into <state_dir>/blobs");
+        assert!(state_dir.join(crunch_store::STORE_BACKED_BLOBS_INDEX_FILENAME).is_file());
+
+        // Verify `store list` succeeds.
+        cmd_store(
+            crate::StoreAction::List,
+            (&store_root, &state_dir, &[]),
+            (crunch_store::StoreBackend::Snix, store_dir),
+            None,
+            true,
+        )
+        .expect("cmd_store list must succeed after zero-copy adopt");
+
+        // Verify `store info` succeeds for both the explicit root and the discovered transitive dep.
+        cmd_store(
+            crate::StoreAction::Info {
+                paths: vec![format!("{store_dir}/{app_base}"), format!("{store_dir}/{dep_base}")],
+                batch: true,
+                closure_members_only: true,
+            },
+            (&store_root, &state_dir, &[]),
+            (crunch_store::StoreBackend::Snix, store_dir),
+            None,
+            true,
+        )
+        .expect("cmd_store info batch closure-members-only must succeed after zero-copy adopt");
     }
 }
