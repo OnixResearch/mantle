@@ -460,6 +460,10 @@ pub struct Worker {
     /// Membership index mirroring `pending_preflight_roots` for duplicate
     /// suppression and O(log N) retraction while the root stays in `Pending`.
     deferred_root_keys: BTreeSet<String>,
+    /// Optional per-FOD `pasta` network namespace isolation mode.
+    fod_network_isolation_mode: Option<crate::pasta_netns::FodNetworkIsolationMode>,
+    /// Structured per-FOD `pasta` isolation reports (including any host fallback reports).
+    fod_pasta_isolation_reports: Vec<crate::pasta_netns::PastaIsolationReport>,
 }
 
 fn format_available_outputs(derivation: &Derivation) -> String {
@@ -564,7 +568,24 @@ impl Worker {
             satisfied_outputs: HashMap::new(),
             pending_preflight_roots: VecDeque::new(),
             deferred_root_keys: BTreeSet::new(),
+            fod_network_isolation_mode: None,
+            fod_pasta_isolation_reports: Vec::new(),
         })
+    }
+
+    /// Configure per-FOD `pasta` network namespace isolation for fixed-output derivations.
+    pub fn set_fod_network_isolation_mode(&mut self, mode: Option<crate::pasta_netns::FodNetworkIsolationMode>) {
+        self.fod_network_isolation_mode = mode;
+    }
+
+    /// Returns the configured per-FOD `pasta` network namespace isolation mode, if any.
+    pub fn fod_network_isolation_mode(&self) -> Option<&crate::pasta_netns::FodNetworkIsolationMode> {
+        self.fod_network_isolation_mode.as_ref()
+    }
+
+    /// Drain recorded per-FOD `pasta` isolation reports (including any `PastaFallbackReport`s).
+    pub fn take_fod_pasta_isolation_reports(&mut self) -> Vec<crate::pasta_netns::PastaIsolationReport> {
+        std::mem::take(&mut self.fod_pasta_isolation_reports)
     }
 
     /// Treat these derivations as complete: create their goal, but never expand
@@ -2596,13 +2617,47 @@ impl Worker {
         &mut self,
         drv_key: &str,
         prepared: PreparedBuild,
-        build_request: snix_build::buildservice::BuildRequest,
+        mut build_request: snix_build::buildservice::BuildRequest,
         builder: &Builder<BServ>,
         state: &mut WorkerLoopState<'_>,
     ) -> Result<(), Error>
     where
         BServ: BuildService + 'static,
     {
+        if let Some(mode) = self.fod_network_isolation_mode.clone()
+            && crate::fod::is_fixed_output_derivation(prepared.derivation.as_ref())
+        {
+            let env_pairs: Vec<(String, String)> = build_request
+                .environment_vars
+                .iter()
+                .filter_map(|var| {
+                    std::str::from_utf8(&var.value).ok().map(|value| (var.key.clone(), value.to_string()))
+                })
+                .collect();
+            let dns_servers: Vec<std::net::IpAddr> =
+                build_request.dns_config.as_ref().map(|cfg| cfg.nameservers.clone()).unwrap_or_default();
+            let wrapped = wrap_fod_command_with_pasta_if_configured(
+                prepared.derivation.as_ref(),
+                &mode,
+                &env_pairs,
+                &dns_servers,
+                &build_request.command_args,
+            )
+            .map_err(|err| Error::Store(format!("fod pasta isolation failed for {drv_key}: {err}")))?;
+            build_request.command_args = wrapped.command_args;
+            if let Some(report) = wrapped.isolation_report {
+                if let Some(fallback) = &report.fallback_report {
+                    tracing::warn!(
+                        drv = %drv_key,
+                        warning = %fallback.warning,
+                        reason = %fallback.reason,
+                        "FOD executing without pasta isolation (allow_host_fallback=true)"
+                    );
+                }
+                self.fod_pasta_isolation_reports.push(report);
+            }
+        }
+
         let goal = self
             .registry
             .get_mut(drv_key)
@@ -2657,6 +2712,8 @@ impl Worker {
         debug_assert!(replaced.is_none(), "pending_meta already had entry for {drv_key}");
 
         let bs = builder.build_service();
+        let build_context = builder.build_context().clone();
+        let build_cores = builder.build_cores();
         let sem = state.sem.clone();
         let key = drv_key.to_string();
         let live_cpu_ctx = self.prepare_live_cpu_attempt(&key);
@@ -2668,8 +2725,12 @@ impl Worker {
         state.join_set.spawn(async move {
             let run_future = async move {
                 let _permit = sem.acquire_owned().await.map_err(|e| Error::Store(format!("semaphore: {e}")));
-                let build_result = match _permit {
-                    Ok(_p) if pool.is_some() => match (pool, pool_goal) {
+                let _global_lease = match &_permit {
+                    Ok(_) => build_context.acquire_build_slot(key.clone(), build_cores).await,
+                    Err(_) => Ok(None),
+                };
+                let build_result = match (_permit, _global_lease) {
+                    (Ok(_p), Ok(_lease)) if pool.is_some() => match (pool, pool_goal) {
                         (Some(dispatch), Some(goal)) => {
                             let is_fallback_allowed = dispatch.allows_local_fallback();
                             let fallback_cancellation = cancellation.clone();
@@ -2723,7 +2784,7 @@ impl Worker {
                         }
                         _ => Err(Error::Store("remote-pool:prepared-goal-missing".to_string())),
                     },
-                    Ok(_p) => match cancellation {
+                    (Ok(_p), Ok(_lease)) => match cancellation {
                         Some(receiver) => {
                             match std::panic::AssertUnwindSafe(bs.do_build_cancellable(build_request, receiver))
                                 .catch_unwind()
@@ -2756,7 +2817,7 @@ impl Worker {
                             Ok(Err(error)) => Err(classify_build_service_error("build", error)),
                         },
                     },
-                    Err(e) => Err(e),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
                 };
                 (key, build_result)
             };
@@ -3150,5 +3211,237 @@ fn classify_build_service_error(prefix: &str, error: std::io::Error) -> Error {
     match error.downcast::<crate::fetcher::FetchError>() {
         Ok(fetch_error) => Error::Fetcher(fetch_error),
         Err(other) => Error::Store(format!("{prefix}: {other}")),
+    }
+}
+
+/// Result of applying optional per-FOD `pasta` network namespace wrapping to a sandbox command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedFodCommand {
+    /// Final argv (`[program, arg1, ...]`) ready to execute.
+    pub command_args: Vec<String>,
+    /// `true` when `command_args` was wrapped in an executable `pasta` invocation.
+    pub wrapped_with_pasta: bool,
+    /// Structured per-FOD `pasta` isolation audit report when `drv` is a fixed-output derivation.
+    pub isolation_report: Option<crate::pasta_netns::PastaIsolationReport>,
+    /// Explicit host fallback warning report when `pasta` was missing and
+    /// `allow_host_fallback: true` was configured.
+    pub fallback_report: Option<crate::pasta_netns::PastaFallbackReport>,
+}
+
+/// Wraps a fixed-output derivation's sandbox command in `pasta` when
+/// [`crate::pasta_netns::FodNetworkIsolationMode::Pasta`] is configured and `pasta` resolves.
+///
+/// Non-FOD derivations are returned unchanged without consulting `pasta`.
+/// For FOD derivations:
+/// - Merges `env` with any proxy variables declared on `drv` (derivation values override caller
+///   values for the same key).
+/// - Plans deterministic `pasta` flags via [`crate::pasta_netns::plan_pasta_fod_launch`].
+/// - Resolves the `pasta` binary from an explicit override or `PATH`, failing closed with
+///   [`crate::pasta_netns::PastaNetnsError::PastaBinaryNotFound`] unless `allow_host_fallback` is
+///   `true` (in which case [`crate::pasta_netns::PastaFallbackReport`] is recorded).
+pub fn wrap_fod_command_with_pasta_if_configured(
+    drv: &Derivation,
+    mode: &crate::pasta_netns::FodNetworkIsolationMode,
+    env: &[(String, String)],
+    dns: &[std::net::IpAddr],
+    cmd: &[String],
+) -> Result<WrappedFodCommand, crate::pasta_netns::PastaNetnsError> {
+    let path_env = std::env::var_os("PATH");
+    wrap_fod_command_with_pasta_with_search_path(drv, mode, env, dns, cmd, path_env.as_deref())
+}
+
+fn wrap_fod_command_with_pasta_with_search_path(
+    drv: &Derivation,
+    mode: &crate::pasta_netns::FodNetworkIsolationMode,
+    env: &[(String, String)],
+    dns: &[std::net::IpAddr],
+    cmd: &[String],
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<WrappedFodCommand, crate::pasta_netns::PastaNetnsError> {
+    if !crate::fod::is_fixed_output_derivation(drv) {
+        return Ok(WrappedFodCommand {
+            command_args: cmd.to_vec(),
+            wrapped_with_pasta: false,
+            isolation_report: None,
+            fallback_report: None,
+        });
+    }
+
+    let mut merged_env = env.to_vec();
+    merged_env.extend(crate::fod::extract_derivation_proxy_env(drv)?);
+
+    let launch_spec = crate::pasta_netns::plan_pasta_fod_launch(mode, &merged_env, dns, cmd)?;
+    let (invocation, report) = launch_spec.resolve_with_report(search_path)?;
+
+    match invocation {
+        crate::pasta_netns::ResolvedPastaInvocation::PastaWrapped { pasta_binary, args, .. } => {
+            let mut command_args = Vec::with_capacity(args.len().saturating_add(1));
+            command_args.push(pasta_binary.to_string_lossy().into_owned());
+            command_args.extend(args);
+            Ok(WrappedFodCommand {
+                command_args,
+                wrapped_with_pasta: true,
+                isolation_report: Some(report),
+                fallback_report: None,
+            })
+        }
+        crate::pasta_netns::ResolvedPastaInvocation::HostDirect {
+            program,
+            args,
+            fallback_report,
+            ..
+        } => {
+            let mut command_args = Vec::with_capacity(args.len().saturating_add(1));
+            command_args.push(program);
+            command_args.extend(args);
+            Ok(WrappedFodCommand {
+                command_args,
+                wrapped_with_pasta: false,
+                isolation_report: Some(report),
+                fallback_report,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod pasta_fod_tests {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
+
+    use nix_compat::derivation::Derivation;
+    use nix_compat::derivation::Output;
+    use nix_compat::nixhash::CAHash;
+    use nix_compat::nixhash::NixHash;
+
+    use super::*;
+    use crate::pasta_netns::FodNetworkIsolationMode;
+    use crate::pasta_netns::PastaNetnsError;
+
+    fn sample_fod_drv() -> Derivation {
+        let mut outputs = BTreeMap::new();
+        outputs.insert("out".to_string(), Output {
+            path: None,
+            ca_hash: Some(CAHash::Flat(NixHash::Sha256([0x5a; 32]))),
+        });
+        let mut environment = BTreeMap::new();
+        environment.insert("name".to_string(), "fod-fetch".into());
+        environment.insert("out".to_string(), "".into());
+        Derivation {
+            arguments: Vec::new(),
+            builder: "/bin/sh".to_string(),
+            environment,
+            input_derivations: BTreeMap::new(),
+            input_sources: BTreeSet::new(),
+            outputs,
+            system: "x86_64-linux".to_string(),
+        }
+    }
+
+    fn sample_non_fod_drv() -> Derivation {
+        let mut outputs = BTreeMap::new();
+        outputs.insert("out".to_string(), Output {
+            path: None,
+            ca_hash: None,
+        });
+        let mut environment = BTreeMap::new();
+        environment.insert("name".to_string(), "ordinary-build".into());
+        environment.insert("out".to_string(), "".into());
+        Derivation {
+            arguments: Vec::new(),
+            builder: "/bin/sh".to_string(),
+            environment,
+            input_derivations: BTreeMap::new(),
+            input_sources: BTreeSet::new(),
+            outputs,
+            system: "x86_64-linux".to_string(),
+        }
+    }
+
+    fn create_fake_executable(path: &std::path::Path) {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn wrap_fod_command_with_pasta_wraps_fod_and_fails_closed_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_pasta = tmp.path().join("pasta");
+        create_fake_executable(&fake_pasta);
+
+        let fod_drv = sample_fod_drv();
+        let non_fod_drv = sample_non_fod_drv();
+        let cmd = vec![
+            "/usr/bin/bwrap".to_string(),
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "fetch".to_string(),
+        ];
+        let env = vec![("HTTPS_PROXY".to_string(), "http://127.0.0.1:8118".to_string())];
+        let dns = vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))];
+
+        // 1) Resolved pasta wraps the FOD command with loopback proxy forwarding and DNS forward.
+        let mode_resolved = FodNetworkIsolationMode::Pasta {
+            pasta_binary: Some(fake_pasta.clone()),
+            allow_host_fallback: false,
+        };
+        let wrapped = wrap_fod_command_with_pasta_if_configured(&fod_drv, &mode_resolved, &env, &dns, &cmd).unwrap();
+        assert!(wrapped.wrapped_with_pasta);
+        assert!(wrapped.fallback_report.is_none());
+        assert_eq!(wrapped.command_args[0], fake_pasta.to_string_lossy());
+        assert!(wrapped.command_args.iter().any(|arg| arg == "--config-net"));
+        assert!(wrapped.command_args.iter().any(|arg| arg == "--no-map-gw"));
+        assert!(wrapped.command_args.windows(2).any(|w| w == ["-T", "8118"]));
+        assert!(wrapped.command_args.windows(2).any(|w| w == ["--dns-forward", "9.9.9.9"]));
+        assert!(wrapped.command_args.ends_with(&cmd));
+        let report = wrapped.isolation_report.expect("FOD must produce isolation report");
+        assert!(report.isolated_netns);
+        assert_eq!(report.forwarded_loopback_ports, vec![8118]);
+
+        // 2) Missing pasta with allow_host_fallback=false fails closed.
+        let missing_pasta = tmp.path().join("no-such-pasta");
+        let mode_fail_closed = FodNetworkIsolationMode::Pasta {
+            pasta_binary: Some(missing_pasta.clone()),
+            allow_host_fallback: false,
+        };
+        let err = wrap_fod_command_with_pasta_if_configured(&fod_drv, &mode_fail_closed, &env, &dns, &cmd).unwrap_err();
+        assert!(matches!(
+            err,
+            PastaNetnsError::PastaBinaryNotFound {
+                searched_override: Some(ref p),
+                ..
+            } if p == &missing_pasta
+        ));
+
+        // 3) Missing pasta with allow_host_fallback=true records PastaFallbackReport and preserves cmd.
+        let mode_fallback = FodNetworkIsolationMode::Pasta {
+            pasta_binary: Some(missing_pasta),
+            allow_host_fallback: true,
+        };
+        let fallback = wrap_fod_command_with_pasta_if_configured(&fod_drv, &mode_fallback, &env, &dns, &cmd).unwrap();
+        assert!(!fallback.wrapped_with_pasta);
+        assert_eq!(fallback.command_args, cmd);
+        let fb_report = fallback.fallback_report.expect("fallback must record PastaFallbackReport");
+        assert!(!fb_report.abstract_socket_mitigation.isolated_netns);
+        let iso_report = fallback.isolation_report.expect("fallback must record isolation report");
+        assert!(!iso_report.isolated_netns);
+        assert!(iso_report.fallback_report.is_some());
+
+        // 4) Non-FOD derivations pass through untouched even when fail-closed Pasta mode is active.
+        let passthrough =
+            wrap_fod_command_with_pasta_if_configured(&non_fod_drv, &mode_fail_closed, &env, &dns, &cmd).unwrap();
+        assert!(!passthrough.wrapped_with_pasta);
+        assert_eq!(passthrough.command_args, cmd);
+        assert!(passthrough.isolation_report.is_none());
+        assert!(passthrough.fallback_report.is_none());
     }
 }

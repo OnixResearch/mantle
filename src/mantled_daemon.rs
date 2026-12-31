@@ -16,6 +16,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crunch_build::jobserver::JobserverError;
+use crunch_build::jobserver::JobserverPool;
+use crunch_build::jobserver::MAX_JOBSERVER_SLOTS;
+use crunch_build::scheduling::GlobalAdmissionRequest;
+use crunch_build::scheduling::GlobalBuildScheduler;
+use crunch_build::scheduling::GlobalSchedulerLimits;
+use crunch_build::scheduling::GlobalSchedulerSnapshot;
+use crunch_build::scheduling::OperatorPolicyClass;
+use crunch_build::scheduling::ScheduledSlotLease;
+use crunch_build::scheduling::WorkKind;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
 use mantle_dice::CommitReport;
@@ -69,6 +79,11 @@ const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 128;
 const RPC_LINE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SOCKET_MODE: u32 = 0o600;
+const DEFAULT_SCHEDULER_MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn default_enable_jobserver() -> bool {
+    true
+}
 
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -835,6 +850,22 @@ pub struct MantledConfig {
     /// Optional explicit UID allowlist checked via `SO_PEERCRED` (default: owner UID + root `0`).
     #[serde(default)]
     pub allowed_uids: Option<Vec<u32>>,
+    /// Optional daemon-wide concurrent build job cap for [`GlobalBuildScheduler`].
+    #[serde(default)]
+    pub max_jobs: Option<u32>,
+    /// Optional daemon-wide CPU core budget for [`GlobalBuildScheduler`] and [`JobserverPool`].
+    #[serde(default)]
+    pub cores: Option<u32>,
+    /// Optional daemon-wide concurrent substitution job cap for [`GlobalBuildScheduler`].
+    #[serde(default)]
+    pub max_substitution_jobs: Option<u32>,
+    /// Optional daemon-wide reserved memory budget in bytes for [`GlobalBuildScheduler`].
+    #[serde(default)]
+    pub max_memory_bytes: Option<u64>,
+    /// Whether to create a daemon-wide `0o600` POSIX FIFO GNU Make / Cargo / Ninja jobserver pool
+    /// in the daemon's runtime/state directory (default: `true`).
+    #[serde(default = "default_enable_jobserver")]
+    pub enable_jobserver: bool,
 }
 
 impl MantledConfig {
@@ -856,8 +887,73 @@ impl MantledConfig {
             snapshot_path,
             socket_mode: None,
             allowed_uids: None,
+            max_jobs: None,
+            cores: None,
+            max_substitution_jobs: None,
+            max_memory_bytes: None,
+            enable_jobserver: true,
         }
     }
+
+    /// Resolves effective daemon-wide [`GlobalSchedulerLimits`] from explicit config overrides
+    /// or detected host parallelism.
+    pub fn resolve_scheduler_limits(&self) -> GlobalSchedulerLimits {
+        let detected_cores = std::thread::available_parallelism()
+            .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+            .unwrap_or(4)
+            .max(1);
+        let max_cores = self.cores.unwrap_or(detected_cores).max(1);
+        let max_jobs = self.max_jobs.unwrap_or(max_cores).max(1);
+        let max_substitution_jobs =
+            self.max_substitution_jobs.unwrap_or_else(|| max_jobs.saturating_mul(2).max(4)).max(1);
+        let max_memory_bytes = self.max_memory_bytes.unwrap_or(DEFAULT_SCHEDULER_MAX_MEMORY_BYTES);
+        GlobalSchedulerLimits {
+            max_jobs,
+            max_cores,
+            max_substitution_jobs,
+            max_memory_bytes,
+        }
+    }
+
+    fn runtime_state_dir(&self) -> PathBuf {
+        self.snapshot_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| self.socket_path.parent().filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+}
+
+/// Injects `MAKEFLAGS` and `CARGO_MAKEFLAGS` into `env` when a daemon-wide [`JobserverPool`]
+/// is active so concurrent child Make / Cargo / Ninja builds share one unified token pool.
+pub fn inject_jobserver_env(env: &mut BTreeMap<String, String>, jobserver: Option<&JobserverPool>) {
+    let Some(pool) = jobserver else {
+        return;
+    };
+    inject_jobserver_makeflags(env, &pool.makeflags_value());
+}
+
+/// Injects a formatted `--jobserver-auth=fifo:<path>` token into `MAKEFLAGS` and
+/// `CARGO_MAKEFLAGS` in `env`, preserving any existing non-jobserver flags.
+pub fn inject_jobserver_makeflags(env: &mut BTreeMap<String, String>, makeflags: &str) {
+    let trimmed = makeflags.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let merged = match env.get("MAKEFLAGS").map(|value| value.trim()) {
+        Some(existing) if !existing.is_empty() => {
+            if existing.contains("--jobserver-auth=") {
+                existing.to_string()
+            } else {
+                format!("{existing} {trimmed}")
+            }
+        }
+        _ => trimmed.to_string(),
+    };
+    env.insert("MAKEFLAGS".to_string(), merged.clone());
+    env.insert("CARGO_MAKEFLAGS".to_string(), merged);
 }
 
 /// Persistent cross-restart snapshot of `mantled` DICE epoch and `.rmeta` hashes.
@@ -899,6 +995,7 @@ impl From<CriticalPathReport> for MantledCriticalPathReport {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MantledRequest {
     Ping,
+    Status,
     WatchDir {
         path: PathBuf,
     },
@@ -940,6 +1037,22 @@ pub enum MantledResponse {
         sandbox_hash: String,
         #[serde(default)]
         signing_pubkey_hex: String,
+    },
+    Status {
+        version: String,
+        pid: u32,
+        dice_epoch: u64,
+        watched_dirs: Vec<PathBuf>,
+        fleet_peers: Vec<String>,
+        sandbox_hash: String,
+        #[serde(default)]
+        signing_pubkey_hex: String,
+        scheduler_limits: GlobalSchedulerLimits,
+        scheduler_snapshot: GlobalSchedulerSnapshot,
+        #[serde(default)]
+        jobserver_makeflags: Option<String>,
+        #[serde(default)]
+        jobserver_fifo_path: Option<PathBuf>,
     },
     Watched {
         path: PathBuf,
@@ -1071,6 +1184,11 @@ struct MantledState {
     /// distinct `out_dir`s continue building in parallel.
     out_dir_locks: BTreeMap<PathBuf, Arc<Mutex<()>>>,
     last_trace: Option<MantledCriticalPathReport>,
+    /// Single daemon-wide resource admission scheduler preventing host oversubscription across
+    /// concurrent client sessions.
+    global_scheduler: Arc<GlobalBuildScheduler>,
+    /// Optional daemon-wide `0o600` POSIX FIFO jobserver pool shared by concurrent builds.
+    jobserver: Option<Arc<JobserverPool>>,
 }
 
 fn normalize_out_dir_key(path: &Path) -> PathBuf {
@@ -1106,6 +1224,20 @@ fn normalize_out_dir_key(path: &Path) -> PathBuf {
 impl MantledState {
     fn effective_dice_epoch(&self) -> u64 {
         self.base_dice_epoch.saturating_add(self.dice.epoch())
+    }
+
+    fn scheduler_snapshot(&self) -> GlobalSchedulerSnapshot {
+        self.global_scheduler.snapshot()
+    }
+
+    fn jobserver_makeflags(&self) -> Option<String> {
+        self.jobserver.as_deref().map(JobserverPool::makeflags_value)
+    }
+
+    fn build_environment_map(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        inject_jobserver_env(&mut env, self.jobserver.as_deref());
+        env
     }
 
     fn persist_snapshot(&self) {
@@ -1382,6 +1514,8 @@ fn build_cargo_workspace_full_pipelined_with_trace(
 /// Handle to a running live `mantled` daemon instance.
 pub struct MantledServerHandle {
     socket_path: PathBuf,
+    global_scheduler: Arc<GlobalBuildScheduler>,
+    jobserver: Option<Arc<JobserverPool>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1392,6 +1526,34 @@ impl MantledServerHandle {
         &self.socket_path
     }
 
+    /// Returns the daemon-wide [`GlobalBuildScheduler`] shared across all client sessions.
+    pub fn scheduler(&self) -> Arc<GlobalBuildScheduler> {
+        Arc::clone(&self.global_scheduler)
+    }
+
+    /// Returns a consistent point-in-time [`GlobalSchedulerSnapshot`] for daemon status/health.
+    pub fn scheduler_snapshot(&self) -> GlobalSchedulerSnapshot {
+        self.global_scheduler.snapshot()
+    }
+
+    /// Returns the optional daemon-wide [`JobserverPool`], if active.
+    pub fn jobserver(&self) -> Option<Arc<JobserverPool>> {
+        self.jobserver.as_ref().map(Arc::clone)
+    }
+
+    /// Returns `--jobserver-auth=fifo:<path>` when the daemon-wide jobserver pool is active.
+    pub fn jobserver_makeflags(&self) -> Option<String> {
+        self.jobserver.as_deref().map(JobserverPool::makeflags_value)
+    }
+
+    /// Constructs a build environment map with `MAKEFLAGS` and `CARGO_MAKEFLAGS` injected when
+    /// the daemon-wide jobserver pool is active.
+    pub fn build_environment_map(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        inject_jobserver_env(&mut env, self.jobserver.as_deref());
+        env
+    }
+
     /// Gracefully stops the daemon listener and removes its Unix socket file.
     pub async fn shutdown(mut self) -> Result<(), RunError> {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -1400,6 +1562,7 @@ impl MantledServerHandle {
         if let Some(handle) = self.join_handle.take() {
             handle.await.map_err(|e| internal(format!("mantled task join failed: {e}")))?;
         }
+        let _ = self.jobserver.take();
         let _ = fs::remove_file(&self.socket_path);
         Ok(())
     }
@@ -1424,6 +1587,7 @@ impl MantledServerHandle {
                 }
             }
         }
+        let _ = self.jobserver.take();
         let _ = fs::remove_file(&self.socket_path);
         Ok(())
     }
@@ -1437,6 +1601,7 @@ impl Drop for MantledServerHandle {
         if let Some(handle) = self.join_handle.take() {
             handle.abort();
         }
+        let _ = self.jobserver.take();
         let _ = fs::remove_file(&self.socket_path);
     }
 }
@@ -1480,6 +1645,22 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
     let watcher = InotifyDiceWatcher::new()?;
     let socket_path = config.socket_path.clone();
 
+    let scheduler_limits = config.resolve_scheduler_limits();
+    let global_scheduler = Arc::new(GlobalBuildScheduler::new(scheduler_limits));
+    let jobserver = if config.enable_jobserver {
+        let runtime_dir = config.runtime_state_dir();
+        fs::create_dir_all(&runtime_dir)
+            .map_err(|e| internal(format!("create jobserver runtime dir {}: {e}", runtime_dir.display())))?;
+        let total_slots = usize::try_from(scheduler_limits.max_cores).unwrap_or(1).clamp(1, MAX_JOBSERVER_SLOTS);
+        match JobserverPool::create(&runtime_dir, total_slots) {
+            Ok(pool) => Some(Arc::new(pool)),
+            Err(JobserverError::UnsupportedPlatform) => None,
+            Err(err) => return Err(internal(format!("create daemon jobserver pool: {err}"))),
+        }
+    } else {
+        None
+    };
+
     let state = Arc::new(Mutex::new(MantledState {
         config,
         sandbox_hash,
@@ -1495,6 +1676,8 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
         last_clean_cargo_full_builds: BTreeMap::new(),
         out_dir_locks: BTreeMap::new(),
         last_trace: None,
+        global_scheduler: Arc::clone(&global_scheduler),
+        jobserver: jobserver.clone(),
     }));
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1539,6 +1722,8 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
 
     Ok(MantledServerHandle {
         socket_path,
+        global_scheduler,
+        jobserver,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -1638,6 +1823,25 @@ async fn write_response(
     Ok(())
 }
 
+async fn acquire_daemon_build_lease(
+    scheduler: &GlobalBuildScheduler,
+    client_id: String,
+    requested_cores: u32,
+) -> Result<ScheduledSlotLease, MantledResponse> {
+    scheduler
+        .acquire(GlobalAdmissionRequest {
+            client_id,
+            priority_class: OperatorPolicyClass::Ordinary,
+            requested_cores,
+            requested_memory_bytes: 0,
+            work_kind: WorkKind::Build,
+        })
+        .await
+        .map_err(|err| MantledResponse::Error {
+            message: format!("global build scheduler admission failed: {err}"),
+        })
+}
+
 async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState>>) -> MantledResponse {
     match request {
         MantledRequest::Ping => {
@@ -1652,6 +1856,24 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 fleet_peers: guard.config.fleet_peers.clone(),
                 sandbox_hash: guard.sandbox_hash.clone(),
                 signing_pubkey_hex: guard.signing_pubkey_hex.clone(),
+            }
+        }
+        MantledRequest::Status => {
+            let mut guard = state.lock().await;
+            let dice = guard.dice.clone();
+            let _ = guard.watcher.drain_events_digest_only(&dice);
+            MantledResponse::Status {
+                version: MANTLED_VERSION.to_string(),
+                pid: std::process::id(),
+                dice_epoch: guard.effective_dice_epoch(),
+                watched_dirs: guard.watcher.watched_dirs(),
+                fleet_peers: guard.config.fleet_peers.clone(),
+                sandbox_hash: guard.sandbox_hash.clone(),
+                signing_pubkey_hex: guard.signing_pubkey_hex.clone(),
+                scheduler_limits: guard.global_scheduler.limits(),
+                scheduler_snapshot: guard.scheduler_snapshot(),
+                jobserver_makeflags: guard.jobserver_makeflags(),
+                jobserver_fifo_path: guard.jobserver.as_deref().map(|pool| pool.fifo_path().to_path_buf()),
             }
         }
         MantledRequest::WatchDir { path } => {
@@ -1710,6 +1932,8 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 sandbox_hash,
                 signing_key,
                 signing_pubkey_hex,
+                global_scheduler,
+                _build_env,
             ) = {
                 let mut guard = state.lock().await;
                 let dice = guard.dice.clone();
@@ -1771,6 +1995,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                     }
                 }
                 let prev = guard.prev_rmeta_hashes.get(&canonical).cloned().unwrap_or_default();
+                let build_env = guard.build_environment_map();
                 (
                     canonical,
                     is_watched,
@@ -1779,7 +2004,20 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                     guard.sandbox_hash.clone(),
                     guard.signing_key.clone(),
                     guard.signing_pubkey_hex.clone(),
+                    Arc::clone(&guard.global_scheduler),
+                    build_env,
                 )
+            };
+
+            let _slot_lease = match acquire_daemon_build_lease(
+                &global_scheduler,
+                format!("mantled:workspace:{}", canonical_ws.display()),
+                1,
+            )
+            .await
+            {
+                Ok(lease) => lease,
+                Err(resp) => return resp,
             };
 
             let out_dir_for_cache = out_dir.clone();
@@ -1952,7 +2190,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             };
             let _out_dir_guard = out_lock.lock().await;
 
-            let (canonical_manifest, watch_root, was_auto_watched, dice_epoch) = {
+            let (canonical_manifest, watch_root, was_auto_watched, dice_epoch, global_scheduler, _build_env) = {
                 let mut guard = state.lock().await;
                 let dice = guard.dice.clone();
                 if let Err(e) = guard.watcher.drain_events_digest_only(&dice) {
@@ -1992,7 +2230,19 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                         elapsed_ms: 0,
                     };
                 }
-                (canonical, watch_root, is_watched, current_epoch)
+                let build_env = guard.build_environment_map();
+                (canonical, watch_root, is_watched, current_epoch, Arc::clone(&guard.global_scheduler), build_env)
+            };
+
+            let _slot_lease = match acquire_daemon_build_lease(
+                &global_scheduler,
+                format!("mantled:cpp-abi:{}", canonical_manifest.display()),
+                1,
+            )
+            .await
+            {
+                Ok(lease) => lease,
+                Err(resp) => return resp,
             };
 
             let manifest_for_build = canonical_manifest.clone();
@@ -2059,7 +2309,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
             };
             let _out_dir_guard = out_lock.lock().await;
 
-            let (canonical_ws, was_auto_watched, dice_epoch) = {
+            let (canonical_ws, was_auto_watched, dice_epoch, global_scheduler, _build_env) = {
                 let mut guard = state.lock().await;
                 let dice = guard.dice.clone();
                 if let Err(e) = guard.watcher.drain_events_digest_only(&dice) {
@@ -2095,7 +2345,19 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                         elapsed_ms: 0,
                     };
                 }
-                (canonical, is_watched, current_epoch)
+                let build_env = guard.build_environment_map();
+                (canonical, is_watched, current_epoch, Arc::clone(&guard.global_scheduler), build_env)
+            };
+
+            let _slot_lease = match acquire_daemon_build_lease(
+                &global_scheduler,
+                format!("mantled:cargo-full:{}", canonical_ws.display()),
+                1,
+            )
+            .await
+            {
+                Ok(lease) => lease,
+                Err(resp) => return resp,
             };
 
             let ws_for_build = canonical_ws.clone();
@@ -3210,5 +3472,127 @@ dependencies = [
         let err = mantled_rpc_call(&denied_sock, &MantledRequest::Ping).await;
         assert!(err.is_err(), "peer UID outside allowlist must be rejected via SO_PEERCRED");
         denied_handle.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mantled_global_scheduler_slot_lease_status_and_jobserver_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out");
+        let socket_path = tmp.path().join("state/mantled.sock");
+        create_two_crate_workspace(&ws_root);
+
+        let mut cfg = MantledConfig::new(socket_path.clone());
+        cfg.max_jobs = Some(1);
+        cfg.cores = Some(3);
+        cfg.max_substitution_jobs = Some(4);
+        cfg.max_memory_bytes = Some(2 * 1024 * 1024 * 1024);
+
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+
+        // 1) Status RPC exposes scheduler limits, live snapshot, and active 0o600 jobserver FIFO.
+        let status = mantled_rpc_call(&socket_path, &MantledRequest::Status).await.unwrap();
+        let (makeflags, fifo_path) = match status {
+            MantledResponse::Status {
+                scheduler_limits,
+                scheduler_snapshot,
+                jobserver_makeflags,
+                jobserver_fifo_path,
+                ..
+            } => {
+                assert_eq!(scheduler_limits.max_jobs, 1);
+                assert_eq!(scheduler_limits.max_cores, 3);
+                assert_eq!(scheduler_limits.max_substitution_jobs, 4);
+                assert_eq!(scheduler_limits.max_memory_bytes, 2 * 1024 * 1024 * 1024);
+                assert_eq!(scheduler_snapshot.active_jobs, 0);
+                assert_eq!(scheduler_snapshot.queued_waiters, 0);
+                assert_eq!(scheduler_snapshot.total_admitted, 0);
+                let mf = jobserver_makeflags.expect("jobserver MAKEFLAGS must be active");
+                let fp = jobserver_fifo_path.expect("jobserver FIFO path must be active");
+                assert_eq!(mf, format!("--jobserver-auth=fifo:{}", fp.display()));
+                assert!(fp.exists());
+                assert_eq!(fp.parent(), socket_path.parent());
+                let mode = fs::metadata(&fp).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "jobserver FIFO must be 0o600, got {:o}", mode);
+                (mf, fp)
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        };
+
+        // 2) Build environment map and inject_jobserver_env populate MAKEFLAGS and CARGO_MAKEFLAGS.
+        let env = handle.build_environment_map();
+        assert_eq!(env.get("MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
+        assert_eq!(env.get("CARGO_MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
+
+        let mut custom_env = BTreeMap::from([("MAKEFLAGS".to_string(), "-s".to_string())]);
+        inject_jobserver_env(&mut custom_env, handle.jobserver().as_deref());
+        let expected_merged = format!("-s {makeflags}");
+        assert_eq!(custom_env.get("MAKEFLAGS").map(String::as_str), Some(expected_merged.as_str()));
+        assert_eq!(custom_env.get("CARGO_MAKEFLAGS").map(String::as_str), Some(expected_merged.as_str()));
+
+        // 3) Saturate the daemon's single global build slot and verify a build RPC queues cleanly instead
+        //    of oversubscribing the host, then finishes once the held lease drops.
+        let held_lease = handle
+            .scheduler()
+            .acquire(GlobalAdmissionRequest {
+                client_id: "test:holder".to_string(),
+                priority_class: OperatorPolicyClass::Ordinary,
+                requested_cores: 1,
+                requested_memory_bytes: 0,
+                work_kind: WorkKind::Build,
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle.scheduler_snapshot().active_jobs, 1);
+
+        let sock_for_build = socket_path.clone();
+        let build_task = tokio::spawn(async move {
+            mantled_rpc_call(&sock_for_build, &MantledRequest::BuildWorkspace {
+                workspace: ws_root,
+                out_dir,
+                trace_out: None,
+                full_link: false,
+                stamp_provenance: false,
+            })
+            .await
+        });
+
+        // Wait until the build RPC registers as a queued waiter on GlobalBuildScheduler.
+        let mut saw_queued = false;
+        for _ in 0..100 {
+            let snap = handle.scheduler_snapshot();
+            if snap.queued_waiters == 1 {
+                assert_eq!(snap.active_jobs, 1, "active_jobs must not exceed max_jobs=1");
+                saw_queued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_queued, "build RPC must queue on GlobalBuildScheduler when max_jobs is saturated");
+
+        // Status RPC remains responsive while the build is queued and reports live counts.
+        let mid_status = mantled_rpc_call(&socket_path, &MantledRequest::Status).await.unwrap();
+        match mid_status {
+            MantledResponse::Status { scheduler_snapshot, .. } => {
+                assert_eq!(scheduler_snapshot.active_jobs, 1);
+                assert_eq!(scheduler_snapshot.queued_waiters, 1);
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        // Release the held lease -> queued build is admitted and succeeds.
+        drop(held_lease);
+        let build_resp = build_task.await.unwrap().unwrap();
+        assert!(matches!(build_resp, MantledResponse::BuildWorkspace { .. }));
+
+        let final_snap = handle.scheduler_snapshot();
+        assert_eq!(final_snap.active_jobs, 0);
+        assert_eq!(final_snap.queued_waiters, 0);
+        assert_eq!(final_snap.total_admitted, 2);
+
+        // 4) Shutdown cleanly unlinks the jobserver FIFO.
+        handle.shutdown().await.unwrap();
+        assert!(!fifo_path.exists(), "jobserver FIFO must be unlinked on daemon shutdown");
     }
 }

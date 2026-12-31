@@ -802,6 +802,88 @@ pub(crate) enum PrepareResult {
     },
 }
 
+/// Optional daemon-wide scheduling and GNU Make / Cargo jobserver context attached to
+/// orchestrated builds.
+#[derive(Debug, Clone, Default)]
+pub struct BuildContext {
+    pub global_scheduler: Option<Arc<crate::scheduling::GlobalBuildScheduler>>,
+    pub jobserver_makeflags: Option<String>,
+}
+
+impl BuildContext {
+    /// Acquires a [`crate::scheduling::ScheduledSlotLease`] from `global_scheduler` when
+    /// configured, returning `Ok(None)` when no daemon-wide scheduler is attached.
+    pub async fn acquire_build_slot(
+        &self,
+        client_id: impl Into<String>,
+        requested_cores: u32,
+    ) -> Result<Option<crate::scheduling::ScheduledSlotLease>, Error> {
+        let Some(scheduler) = &self.global_scheduler else {
+            return Ok(None);
+        };
+        let lease = scheduler
+            .acquire(crate::scheduling::GlobalAdmissionRequest {
+                client_id: client_id.into(),
+                priority_class: crate::scheduling::OperatorPolicyClass::Ordinary,
+                requested_cores,
+                requested_memory_bytes: 0,
+                work_kind: crate::scheduling::WorkKind::Build,
+            })
+            .await
+            .map_err(|err| Error::Store(format!("global scheduler admission failed: {err}")))?;
+        Ok(Some(lease))
+    }
+
+    /// Forwards `MAKEFLAGS` and `CARGO_MAKEFLAGS` into a child `BuildRequest` when
+    /// `jobserver_makeflags` is configured.
+    pub fn apply_jobserver_makeflags(&self, request: &mut snix_build::buildservice::BuildRequest) {
+        let Some(makeflags) = self.jobserver_makeflags.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        forward_makeflags_into_build_request(request, makeflags);
+    }
+}
+
+fn upsert_build_request_env_var(request: &mut snix_build::buildservice::BuildRequest, key: &str, value: &str) {
+    let encoded = bytes::Bytes::from(value.as_bytes().to_vec());
+    if let Some(existing) = request.environment_vars.iter_mut().find(|var| var.key == key) {
+        existing.value = encoded;
+    } else {
+        request.environment_vars.push(snix_build::buildservice::EnvVar {
+            key: key.to_string(),
+            value: encoded,
+        });
+    }
+}
+
+/// Forwards a GNU Make / Cargo jobserver `MAKEFLAGS` token into `request.environment_vars`,
+/// preserving any non-jobserver flags already present in `MAKEFLAGS`.
+pub(crate) fn forward_makeflags_into_build_request(
+    request: &mut snix_build::buildservice::BuildRequest,
+    makeflags: &str,
+) {
+    let trimmed = makeflags.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let existing = request
+        .environment_vars
+        .iter()
+        .find(|var| var.key == "MAKEFLAGS")
+        .and_then(|var| std::str::from_utf8(&var.value).ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let merged = match existing {
+        Some(prev) if prev.contains("--jobserver-auth=") => prev.to_string(),
+        Some(prev) => format!("{prev} {trimmed}"),
+        None => trimmed.to_string(),
+    };
+    upsert_build_request_env_var(request, "MAKEFLAGS", &merged);
+    upsert_build_request_env_var(request, "CARGO_MAKEFLAGS", &merged);
+    request.environment_vars.sort_by(|left, right| left.key.cmp(&right.key));
+}
+
 /// Orchestrates the build pipeline: evaluating dependencies, checking
 /// cache, running builds, persisting results.
 ///
@@ -842,6 +924,8 @@ pub struct Builder<BServ> {
     /// Explicit pool executor. When present, ready goals are routed through the
     /// pool instead of the ordinary single build service.
     pool_dispatch: Option<Arc<crate::distributed::PoolDispatch>>,
+    /// Optional daemon-wide global build scheduler and jobserver `MAKEFLAGS` context.
+    build_context: BuildContext,
     pub(crate) rust_wait_units: Option<
         Arc<std::sync::Mutex<BTreeMap<crunch_rustc_wrapper::waits::Digest, crunch_rustc_wrapper::waits::UnitIdentity>>>,
     >,
@@ -967,6 +1051,7 @@ where BServ: BuildService + 'static
             base_store_dirs: Vec::new(),
             satisfied_derivations: BTreeSet::new(),
             pool_dispatch: None,
+            build_context: BuildContext::default(),
             rust_wait_units: None,
         }
     }
@@ -988,6 +1073,56 @@ where BServ: BuildService + 'static
 
     pub fn pool_dispatch(&self) -> Option<&Arc<crate::distributed::PoolDispatch>> {
         self.pool_dispatch.as_ref()
+    }
+
+    /// Attach an additive [`BuildContext`] carrying a daemon-wide
+    /// [`crate::scheduling::GlobalBuildScheduler`] and/or GNU Make / Cargo jobserver
+    /// `MAKEFLAGS`.
+    pub fn with_build_context(mut self, build_context: BuildContext) -> Self {
+        self.build_context = build_context;
+        self
+    }
+
+    pub fn set_build_context(&mut self, build_context: BuildContext) {
+        self.build_context = build_context;
+    }
+
+    pub fn build_context(&self) -> &BuildContext {
+        &self.build_context
+    }
+
+    /// Attach a daemon-wide [`crate::scheduling::GlobalBuildScheduler`] so every orchestrated
+    /// sandbox build acquires a [`crate::scheduling::ScheduledSlotLease`].
+    pub fn with_global_scheduler(mut self, scheduler: Arc<crate::scheduling::GlobalBuildScheduler>) -> Self {
+        self.build_context.global_scheduler = Some(scheduler);
+        self
+    }
+
+    pub fn set_global_scheduler(&mut self, scheduler: Option<Arc<crate::scheduling::GlobalBuildScheduler>>) {
+        self.build_context.global_scheduler = scheduler;
+    }
+
+    pub fn global_scheduler(&self) -> Option<&Arc<crate::scheduling::GlobalBuildScheduler>> {
+        self.build_context.global_scheduler.as_ref()
+    }
+
+    /// Attach a GNU Make / Cargo jobserver `MAKEFLAGS` value (e.g. from
+    /// [`crate::jobserver::JobserverPool::makeflags_value`]) to forward into child build requests.
+    pub fn with_jobserver_makeflags(mut self, makeflags: impl Into<String>) -> Self {
+        self.build_context.jobserver_makeflags = Some(makeflags.into());
+        self
+    }
+
+    pub fn set_jobserver_makeflags(&mut self, makeflags: Option<String>) {
+        self.build_context.jobserver_makeflags = makeflags;
+    }
+
+    pub fn jobserver_makeflags(&self) -> Option<&str> {
+        self.build_context.jobserver_makeflags.as_deref()
+    }
+
+    pub(crate) fn build_cores(&self) -> u32 {
+        self.build_cores
     }
 
     pub(crate) fn hermeticity_mode(&self) -> HermeticityMode {
@@ -1584,7 +1719,8 @@ where BServ: BuildService + 'static
         self.hermeticity_audit_events.extend(request_envelope.audit_events.iter().cloned());
         self.build_environment_reports.push(request_envelope.build_environment_report.clone());
         self.network_policy_reports.push(request_envelope.network_policy_report.clone());
-        let build_request = request_envelope.build_request;
+        let mut build_request = request_envelope.build_request;
+        self.build_context.apply_jobserver_makeflags(&mut build_request);
         let refscan_needles = build_request.refscan_needles.clone();
 
         info!(drv = %drv_name, "building");
@@ -9036,5 +9172,124 @@ mod tests {
         assert!(dangling_err.contains("canonicalizing"), "expected dangling rejection, got: {dangling_err}");
 
         assert_eq!(builder.resolve_host_path(&valid_path, false).unwrap(), valid_candidate);
+    }
+
+    #[tokio::test]
+    async fn build_context_acquires_global_scheduler_lease_and_forwards_jobserver_makeflags() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        struct RecordingEnvBuildService {
+            blob_service: MemoryBlobService,
+            observed_envs: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+            in_flight: Arc<AtomicUsize>,
+            peak_in_flight: Arc<AtomicUsize>,
+            delay: std::time::Duration,
+        }
+
+        #[async_trait]
+        impl BuildService for RecordingEnvBuildService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                let env_map: BTreeMap<String, String> = request
+                    .environment_vars
+                    .iter()
+                    .filter_map(|var| {
+                        std::str::from_utf8(&var.value).ok().map(|value| (var.key.clone(), value.to_string()))
+                    })
+                    .collect();
+                self.observed_envs.lock().unwrap().push(env_map);
+
+                tokio::time::sleep(self.delay).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let mut writer = BlobService::open_write(&self.blob_service).await;
+                writer.write_all(b"sched-out").await.unwrap();
+                let digest = writer.close().await.unwrap();
+
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: Node::File {
+                            digest,
+                            size: 9,
+                            executable: false,
+                        },
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let makeflags = format!("--jobserver-auth=fifo:{}/test.fifo", tmp.path().display());
+        let scheduler =
+            Arc::new(crate::scheduling::GlobalBuildScheduler::new(crate::scheduling::GlobalSchedulerLimits {
+                max_jobs: 1,
+                max_cores: 2,
+                max_substitution_jobs: 2,
+                max_memory_bytes: 1024 * 1024 * 1024,
+            }));
+        let observed_envs = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let bs = MemoryBlobService::default();
+        let service = RecordingEnvBuildService {
+            blob_service: bs.clone(),
+            observed_envs: Arc::clone(&observed_envs),
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak_in_flight),
+            delay: std::time::Duration::from_millis(25),
+        };
+
+        let mut builder = Builder::new(
+            bs,
+            tmp_ds(),
+            service,
+            test_pis(),
+            tmp.path().join("store"),
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_build_context(BuildContext {
+            global_scheduler: Some(Arc::clone(&scheduler)),
+            jobserver_makeflags: Some(makeflags.clone()),
+        });
+
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+        let (drv_a, _) = build_and_register("sched-job-a", &[], &mut kp);
+        let (drv_b, _) = build_and_register("sched-job-b", &[], &mut kp);
+
+        // Worker max_jobs = 2, but GlobalBuildScheduler caps max_jobs = 1.
+        let outcomes = builder.build_all(&[drv_a, drv_b], &mut kp, 2).await.unwrap();
+        assert_eq!(outcomes.len(), 2);
+
+        // Peak concurrent in-flight builds must respect GlobalBuildScheduler max_jobs = 1.
+        assert_eq!(peak_in_flight.load(Ordering::SeqCst), 1);
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.active_jobs, 0);
+        assert_eq!(snap.active_cores, 0);
+        assert_eq!(snap.total_admitted, 2);
+
+        // Every child BuildRequest must receive MAKEFLAGS and CARGO_MAKEFLAGS.
+        let envs = observed_envs.lock().unwrap();
+        assert_eq!(envs.len(), 2);
+        for env in envs.iter() {
+            assert_eq!(env.get("MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
+            assert_eq!(env.get("CARGO_MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
+        }
     }
 }

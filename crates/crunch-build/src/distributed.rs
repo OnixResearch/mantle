@@ -1224,6 +1224,9 @@ pub struct PoolDispatch {
     resource_requirements: Option<RemoteResourceRequirements>,
     /// Bounded per-goal placement/attempt/trust observations.
     observations: std::sync::Arc<std::sync::Mutex<Vec<PoolGoalObservation>>>,
+    /// Optional chunk-presence telemetry profiles for admitted remote builders used to rank
+    /// dispatch candidates by chunk-byte affinity when present.
+    chunk_affinity_profiles: Option<std::sync::Arc<Vec<crate::chunk_affinity::RemoteBuilderProfile>>>,
 }
 
 impl std::fmt::Debug for PoolDispatch {
@@ -1259,7 +1262,21 @@ impl PoolDispatch {
             local_fallback: false,
             resource_requirements: None,
             observations: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            chunk_affinity_profiles: None,
         })
+    }
+
+    /// Attach remote builder chunk-presence telemetry profiles used to rank dispatch
+    /// candidates by chunk-byte affinity via [`select_remote_builder_by_chunk_affinity`].
+    #[must_use]
+    pub fn with_chunk_affinity_profiles(mut self, profiles: Vec<crate::chunk_affinity::RemoteBuilderProfile>) -> Self {
+        self.chunk_affinity_profiles = Some(std::sync::Arc::new(profiles));
+        self
+    }
+
+    /// Returns the attached chunk-affinity builder profiles, if any.
+    pub fn chunk_affinity_profiles(&self) -> Option<&[crate::chunk_affinity::RemoteBuilderProfile]> {
+        self.chunk_affinity_profiles.as_deref().map(Vec::as_slice)
     }
 
     /// Allow local execution when placement fails before dispatch.
@@ -1333,7 +1350,18 @@ impl PoolDispatch {
     /// build retry: try the next endpoint once each, keeping the selector's
     /// first choice when it has capacity.
     pub async fn dispatch(&self, goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
-        self.dispatch_with(goal, None).await
+        self.dispatch_with(goal, None, None).await
+    }
+
+    /// Dispatch a prepared goal with explicit chunk-byte affinity placement demand when
+    /// chunk-presence telemetry profiles are attached; falls back cleanly to the configured
+    /// deterministic selector order when no chunk profiles are supplied.
+    pub async fn dispatch_with_chunk_affinity(
+        &self,
+        goal: PreparedPoolGoal,
+        demand: Option<&crate::chunk_affinity::BuildPlacementDemand>,
+    ) -> std::io::Result<snix_build::buildservice::BuildResult> {
+        self.dispatch_with(goal, demand, None).await
     }
 
     /// Dispatch with an operator cancellation signal. Cancellation is not a
@@ -1343,12 +1371,61 @@ impl PoolDispatch {
         goal: PreparedPoolGoal,
         cancellation: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<snix_build::buildservice::BuildResult> {
-        self.dispatch_with(goal, Some(cancellation)).await
+        self.dispatch_with(goal, None, Some(cancellation)).await
+    }
+
+    fn rank_dispatch_candidates(
+        &self,
+        goal: &PreparedPoolGoal,
+        explicit_demand: Option<&crate::chunk_affinity::BuildPlacementDemand>,
+    ) -> std::io::Result<Vec<usize>> {
+        if let Some(profiles) = self.chunk_affinity_profiles.as_deref()
+            && !profiles.is_empty()
+        {
+            let derived_demand;
+            let demand = match explicit_demand {
+                Some(demand) => demand,
+                None => {
+                    derived_demand = placement_demand_from_prepared_goal(goal);
+                    &derived_demand
+                }
+            };
+            if let Ok((ranked_indices, _decision)) =
+                select_remote_builder_by_chunk_affinity(&self.endpoint_ids, demand, profiles)
+                && !ranked_indices.is_empty()
+            {
+                return Ok(ranked_indices);
+            }
+        }
+
+        let first = self.selector.select(goal, &self.endpoint_ids).map_err(|error| {
+            if self.local_fallback {
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, "remote-pool:placement-unavailable")
+            } else {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("remote-pool:{error}"))
+            }
+        })?;
+        let mut ordered = Vec::with_capacity(self.endpoints.len());
+        let mut index = first;
+        for _ in 0..self.endpoints.len() {
+            if ordered.contains(&index) {
+                break;
+            }
+            ordered.push(index);
+            let next_index = index.saturating_add(1);
+            index = if next_index >= self.endpoints.len() {
+                0
+            } else {
+                next_index
+            };
+        }
+        Ok(ordered)
     }
 
     async fn dispatch_with(
         &self,
         goal: PreparedPoolGoal,
+        explicit_demand: Option<&crate::chunk_affinity::BuildPlacementDemand>,
         cancellation: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> std::io::Result<snix_build::buildservice::BuildResult> {
         assert!(!self.endpoints.is_empty(), "remote pool must contain at least one endpoint");
@@ -1375,18 +1452,11 @@ impl PoolDispatch {
         };
         let mut wait_attempts = 0_u32;
         loop {
-            let first = self.selector.select(&goal, &self.endpoint_ids).map_err(|error| {
-                if self.local_fallback {
-                    std::io::Error::new(std::io::ErrorKind::WouldBlock, "remote-pool:placement-unavailable")
-                } else {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("remote-pool:{error}"))
-                }
-            })?;
+            let candidate_order = self.rank_dispatch_candidates(&goal, explicit_demand)?;
             let mut tried = std::collections::BTreeSet::new();
-            let mut index = first;
-            for _ in 0..self.endpoints.len() {
+            for index in candidate_order {
                 if !tried.insert(index) {
-                    break;
+                    continue;
                 }
                 let endpoint = self.endpoints.get(index).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "remote-pool:selector-out-of-range")
@@ -1397,14 +1467,7 @@ impl PoolDispatch {
                 };
                 match attempt {
                     Ok(result) => return Ok(result),
-                    Err(error) if pool_endpoint_busy(&error) => {
-                        let next_index = index.saturating_add(1);
-                        index = if next_index >= self.endpoints.len() {
-                            0
-                        } else {
-                            next_index
-                        };
-                    }
+                    Err(error) if pool_endpoint_busy(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -1443,6 +1506,72 @@ const POOL_BUSY_WAIT_ATTEMPTS_MAX: u32 = 12_000;
 /// fully reserved. The pool may re-place that goal on another endpoint.
 fn pool_endpoint_busy(error: &std::io::Error) -> bool {
     error.to_string().contains("worker-concurrency-limit")
+}
+
+/// Derives a deterministic [`crate::chunk_affinity::BuildPlacementDemand`] from a
+/// [`PreparedPoolGoal`]'s content-addressed castore inputs and required features.
+pub fn placement_demand_from_prepared_goal(goal: &PreparedPoolGoal) -> crate::chunk_affinity::BuildPlacementDemand {
+    const DEFAULT_BASE_RUN_MS: u64 = 1_000;
+    let mut chunks_by_digest: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for node in goal.request.inputs.values() {
+        let (digest_slice, bytes) = match node {
+            snix_castore::Node::File { digest, size, .. } => (digest.as_slice(), *size),
+            snix_castore::Node::Directory { digest, size } => (digest.as_slice(), *size),
+            snix_castore::Node::Symlink { .. } => continue,
+        };
+        if let Ok(digest) = <[u8; 32]>::try_from(digest_slice) {
+            chunks_by_digest
+                .entry(digest)
+                .and_modify(|existing| *existing = (*existing).max(bytes))
+                .or_insert(bytes);
+        }
+    }
+    let input_chunks = chunks_by_digest
+        .into_iter()
+        .map(|(digest, compressed_bytes)| crate::chunk_affinity::ChunkTransferWeight {
+            digest,
+            compressed_bytes,
+        })
+        .collect();
+    crate::chunk_affinity::BuildPlacementDemand {
+        goal_key: goal.action_ref.clone(),
+        required_features: goal.required_features.iter().cloned().collect(),
+        input_chunks,
+        estimated_base_run_ms: DEFAULT_BASE_RUN_MS,
+        estimated_output_compressed_bytes: 0,
+    }
+}
+
+/// Ranks eligible remote builder endpoints in `endpoint_ids` by chunk-byte affinity using
+/// [`crate::chunk_affinity::score_builder_placement`].
+///
+/// Only profiles whose `builder_id` matches an admitted endpoint in `endpoint_ids` are scored.
+/// Returns `(ranked_endpoint_indices, decision)` where `ranked_endpoint_indices[0]` is the
+/// index in `endpoint_ids` of `decision.selected_builder_id`.
+pub fn select_remote_builder_by_chunk_affinity(
+    endpoint_ids: &[String],
+    demand: &crate::chunk_affinity::BuildPlacementDemand,
+    builder_profiles: &[crate::chunk_affinity::RemoteBuilderProfile],
+) -> Result<(Vec<usize>, crate::chunk_affinity::PlacementDecision), crate::chunk_affinity::PlacementError> {
+    if endpoint_ids.is_empty() {
+        return Err(crate::chunk_affinity::PlacementError::NoBuildersAvailable);
+    }
+    let index_by_id: BTreeMap<&str, usize> =
+        endpoint_ids.iter().enumerate().map(|(idx, id)| (id.as_str(), idx)).collect();
+    let admitted_profiles: Vec<crate::chunk_affinity::RemoteBuilderProfile> = builder_profiles
+        .iter()
+        .filter(|profile| index_by_id.contains_key(profile.builder_id.as_str()))
+        .cloned()
+        .collect();
+    let decision = crate::chunk_affinity::score_builder_placement(demand, &admitted_profiles)?;
+    let mut ranked_indices = Vec::with_capacity(decision.ranked.len());
+    for score in &decision.ranked {
+        if let Some(&idx) = index_by_id.get(score.builder_id.as_str()) {
+            ranked_indices.push(idx);
+        }
+    }
+    debug_assert!(!ranked_indices.is_empty());
+    Ok((ranked_indices, decision))
 }
 
 /// One derivation in the resolved closure: exact path, derivation-modulo hash,
@@ -3156,5 +3285,189 @@ mod tests {
             .and_then(|e| e.downcast_ref::<ClassifiedBuildServiceError>())
             .expect("LocalBuildServiceRealizer timeout must carry ClassifiedBuildServiceError");
         assert_eq!(realizer_classified.class, SandboxFailureClass::WallDeadlineExceeded);
+    }
+
+    #[test]
+    fn select_remote_builder_by_chunk_affinity_prefers_warm_builder_during_dispatch() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use crate::chunk_affinity::BuildPlacementDemand;
+        use crate::chunk_affinity::ChunkTransferWeight;
+        use crate::chunk_affinity::RemoteBuilderProfile;
+
+        struct RecordingExecutor {
+            builder_id: String,
+            executed_by: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PoolGoalExecutor for RecordingExecutor {
+            async fn execute(&self, _goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+                self.executed_by.lock().unwrap().push(self.builder_id.clone());
+                Ok(build_result(&self.builder_id))
+            }
+        }
+
+        struct AlwaysFirstSelector;
+
+        impl PoolGoalSelector for AlwaysFirstSelector {
+            fn select(&self, _goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+                if endpoint_ids.is_empty() {
+                    Err(PoolSelectionError::NoEndpoints)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let chunk_a = [0x11_u8; 32];
+        let chunk_b = [0x22_u8; 32];
+        let endpoint_ids = vec!["cold-builder-a".to_string(), "warm-builder-b".to_string()];
+
+        let cold_profile = RemoteBuilderProfile {
+            builder_id: "cold-builder-a".to_string(),
+            max_jobs: 8,
+            active_jobs: 0,
+            queued_jobs: 0,
+            estimated_queue_wait_ms: 0,
+            upload_bps: 10_000_000,
+            download_bps: 10_000_000,
+            speed_factor_milli: 1_000,
+            supported_features: BTreeSet::from(["native-compile".to_string()]),
+            have_chunk_digests: BTreeSet::new(),
+        };
+        let warm_profile = RemoteBuilderProfile {
+            builder_id: "warm-builder-b".to_string(),
+            max_jobs: 8,
+            active_jobs: 0,
+            queued_jobs: 0,
+            estimated_queue_wait_ms: 0,
+            upload_bps: 10_000_000,
+            download_bps: 10_000_000,
+            speed_factor_milli: 1_000,
+            supported_features: BTreeSet::from(["native-compile".to_string()]),
+            have_chunk_digests: BTreeSet::from([chunk_a, chunk_b]),
+        };
+
+        let demand = BuildPlacementDemand {
+            goal_key: "action:fixture".to_string(),
+            required_features: BTreeSet::from(["native-compile".to_string()]),
+            input_chunks: vec![
+                ChunkTransferWeight {
+                    digest: chunk_a,
+                    compressed_bytes: 50_000_000,
+                },
+                ChunkTransferWeight {
+                    digest: chunk_b,
+                    compressed_bytes: 50_000_000,
+                },
+            ],
+            estimated_base_run_ms: 1_000,
+            estimated_output_compressed_bytes: 0,
+        };
+
+        // Direct helper check: warm-builder-b (index 1) beats cold-builder-a (index 0).
+        let (ranked, decision) = select_remote_builder_by_chunk_affinity(&endpoint_ids, &demand, &[
+            cold_profile.clone(),
+            warm_profile.clone(),
+        ])
+        .unwrap();
+        assert_eq!(decision.selected_builder_id, "warm-builder-b");
+        assert_eq!(ranked, vec![1, 0]);
+        assert_eq!(decision.ranked[0].missing_input_bytes, 0);
+        assert_eq!(decision.ranked[1].missing_input_bytes, 100_000_000);
+
+        // End-to-end PoolDispatch check: even though fallback selector always picks index 0,
+        // attaching chunk-affinity profiles dispatches to warm-builder-b!
+        let executed_by = Arc::new(Mutex::new(Vec::new()));
+        let endpoints: Vec<PoolEndpointService<Arc<dyn PoolGoalExecutor>>> = endpoint_ids
+            .iter()
+            .map(|id| {
+                PoolEndpointService::new(
+                    id.clone(),
+                    Arc::new(RecordingExecutor {
+                        builder_id: id.clone(),
+                        executed_by: Arc::clone(&executed_by),
+                    }) as Arc<dyn PoolGoalExecutor>,
+                )
+            })
+            .collect();
+
+        let dispatch = PoolDispatch::new(endpoints, Arc::new(AlwaysFirstSelector))
+            .unwrap()
+            .with_chunk_affinity_profiles(vec![cold_profile, warm_profile]);
+
+        let mut facts = prepared_pool_goal_facts();
+        facts.request.inputs.insert("input-a".try_into().unwrap(), snix_castore::Node::File {
+            digest: snix_castore::B3Digest::from(&chunk_a),
+            size: 50_000_000,
+            executable: false,
+        });
+        facts.request.inputs.insert("input-b".try_into().unwrap(), snix_castore::Node::File {
+            digest: snix_castore::B3Digest::from(&chunk_b),
+            size: 50_000_000,
+            executable: false,
+        });
+        let goal = PreparedPoolGoal::new(facts).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let res = rt.block_on(dispatch.dispatch(goal.clone())).unwrap();
+        assert_eq!(res.log.as_deref(), Some("warm-builder-b"));
+
+        let res_explicit = rt.block_on(dispatch.dispatch_with_chunk_affinity(goal, Some(&demand))).unwrap();
+        assert_eq!(res_explicit.log.as_deref(), Some("warm-builder-b"));
+        assert_eq!(executed_by.lock().unwrap().as_slice(), &["warm-builder-b", "warm-builder-b"]);
+    }
+
+    #[test]
+    fn select_remote_builder_falls_back_to_deterministic_order_without_chunk_profiles() {
+        use std::sync::Arc;
+
+        struct RecordingExecutor {
+            builder_id: String,
+        }
+
+        #[async_trait::async_trait]
+        impl PoolGoalExecutor for RecordingExecutor {
+            async fn execute(&self, _goal: PreparedPoolGoal) -> std::io::Result<snix_build::buildservice::BuildResult> {
+                Ok(build_result(&self.builder_id))
+            }
+        }
+
+        struct AlwaysFirstSelector;
+
+        impl PoolGoalSelector for AlwaysFirstSelector {
+            fn select(&self, _goal: &PreparedPoolGoal, endpoint_ids: &[String]) -> Result<usize, PoolSelectionError> {
+                if endpoint_ids.is_empty() {
+                    Err(PoolSelectionError::NoEndpoints)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let endpoints: Vec<PoolEndpointService<Arc<dyn PoolGoalExecutor>>> = vec![
+            PoolEndpointService::new(
+                "builder-a",
+                Arc::new(RecordingExecutor {
+                    builder_id: "builder-a".to_string(),
+                }) as Arc<dyn PoolGoalExecutor>,
+            ),
+            PoolEndpointService::new(
+                "builder-b",
+                Arc::new(RecordingExecutor {
+                    builder_id: "builder-b".to_string(),
+                }) as Arc<dyn PoolGoalExecutor>,
+            ),
+        ];
+
+        // No chunk profiles supplied -> preserves exact deterministic selector choice (builder-a).
+        let dispatch = PoolDispatch::new(endpoints, Arc::new(AlwaysFirstSelector)).unwrap();
+        let goal = PreparedPoolGoal::new(prepared_pool_goal_facts()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let res = rt.block_on(dispatch.dispatch(goal)).unwrap();
+        assert_eq!(res.log.as_deref(), Some("builder-a"));
     }
 }
