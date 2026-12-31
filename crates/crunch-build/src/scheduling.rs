@@ -13,11 +13,15 @@
 //! r[impl build_scheduling.priority_decision_evidence]
 
 use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use crate::goal::MAX_GOALS;
 
@@ -1702,6 +1706,519 @@ pub enum SchedulingError {
     InvalidRankedSnapshot { reason: String },
     #[error("invalid priority history evidence: {reason}")]
     InvalidHistoryEvidence { reason: &'static str },
+}
+
+/// Daemon-wide resource ceilings enforced by [`GlobalBuildScheduler`] across all concurrent client
+/// sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSchedulerLimits {
+    pub max_jobs: u32,
+    pub max_cores: u32,
+    pub max_substitution_jobs: u32,
+    pub max_memory_bytes: u64,
+}
+
+/// Class of daemon work admitted through [`GlobalBuildScheduler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkKind {
+    Build,
+    Substitution,
+}
+
+/// Admission request submitted by a client session to [`GlobalBuildScheduler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalAdmissionRequest {
+    pub client_id: String,
+    pub priority_class: OperatorPolicyClass,
+    pub requested_cores: u32,
+    pub requested_memory_bytes: u64,
+    pub work_kind: WorkKind,
+}
+
+/// Point-in-time accounting snapshot of [`GlobalBuildScheduler`] utilization and waiter state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSchedulerSnapshot {
+    pub active_jobs: u32,
+    pub active_cores: u32,
+    pub active_substitutions: u32,
+    pub reserved_memory_bytes: u64,
+    pub queued_waiters: u32,
+    pub total_admitted: u64,
+    pub total_rejected_oversized: u64,
+}
+
+/// Errors returned by [`GlobalBuildScheduler`] admission operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SchedulerError {
+    #[error("invalid global admission request: {reason}")]
+    InvalidRequest { reason: &'static str },
+    #[error(
+        "admission request exceeds global scheduler pool capacity ({resource}: requested {requested}, capacity {capacity})"
+    )]
+    ExceedsPoolCapacity {
+        resource: &'static str,
+        requested: u64,
+        capacity: u64,
+    },
+}
+
+type WaiterKey = (Reverse<OperatorPolicyClass>, u64);
+
+struct WaiterEntry {
+    request: GlobalAdmissionRequest,
+    notify: Arc<Notify>,
+    granted: bool,
+    lease_id: u64,
+}
+
+#[derive(Default)]
+struct GlobalSchedulerState {
+    active_jobs: u32,
+    active_cores: u32,
+    active_substitutions: u32,
+    reserved_memory_bytes: u64,
+    total_admitted: u64,
+    total_rejected_oversized: u64,
+    next_waiter_seq: u64,
+    next_lease_id: u64,
+    waiters: BTreeMap<WaiterKey, WaiterEntry>,
+}
+
+struct GlobalSchedulerInner {
+    limits: GlobalSchedulerLimits,
+    state: Mutex<GlobalSchedulerState>,
+}
+
+/// Single daemon-wide resource admission scheduler shared across concurrent client sessions.
+///
+/// Prevents oversubscription of jobs, CPU cores, substitution downloads, and memory across
+/// concurrent `mantle build` clients. Waiting sessions are woken deterministically in
+/// `(priority_class DESC, arrival_seq ASC)` order when leases drop, and oversized requests
+/// fail immediately with [`SchedulerError::ExceedsPoolCapacity`] instead of deadlocking.
+#[derive(Clone)]
+pub struct GlobalBuildScheduler {
+    inner: Arc<GlobalSchedulerInner>,
+}
+
+impl std::fmt::Debug for GlobalBuildScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalBuildScheduler")
+            .field("limits", &self.inner.limits)
+            .field("snapshot", &self.snapshot())
+            .finish()
+    }
+}
+
+impl GlobalBuildScheduler {
+    /// Creates a new daemon-wide resource scheduler enforcing `limits`.
+    pub fn new(limits: GlobalSchedulerLimits) -> Self {
+        Self {
+            inner: Arc::new(GlobalSchedulerInner {
+                limits,
+                state: Mutex::new(GlobalSchedulerState::default()),
+            }),
+        }
+    }
+
+    /// Returns the configured daemon-wide resource limits.
+    pub fn limits(&self) -> GlobalSchedulerLimits {
+        self.inner.limits
+    }
+
+    /// Returns a consistent point-in-time snapshot of active reservations, queued waiters, and
+    /// counters.
+    pub fn snapshot(&self) -> GlobalSchedulerSnapshot {
+        let state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued_waiters = state.waiters.values().filter(|entry| !entry.granted).count();
+        GlobalSchedulerSnapshot {
+            active_jobs: state.active_jobs,
+            active_cores: state.active_cores,
+            active_substitutions: state.active_substitutions,
+            reserved_memory_bytes: state.reserved_memory_bytes,
+            queued_waiters: u32::try_from(queued_waiters).unwrap_or(u32::MAX),
+            total_admitted: state.total_admitted,
+            total_rejected_oversized: state.total_rejected_oversized,
+        }
+    }
+
+    /// Attempts to acquire a resource lease immediately without waiting.
+    ///
+    /// Returns `Err(SchedulerError::ExceedsPoolCapacity)` immediately if `request` can never
+    /// fit within the scheduler's total capacity. Returns `Ok(None)` if resources are currently
+    /// busy or reserved ahead of `request` by higher/earlier queued waiters.
+    pub fn try_acquire(&self, request: &GlobalAdmissionRequest) -> Result<Option<ScheduledSlotLease>, SchedulerError> {
+        validate_admission_request(request)?;
+        let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_pool_capacity(self.inner.limits, &mut state, request)?;
+
+        if is_blocked_by_queued_waiters(self.inner.limits, &state, request)
+            || !can_admit_now(self.inner.limits, &state, request)
+        {
+            return Ok(None);
+        }
+
+        let lease_id = reserve_resources(&mut state, request);
+        Ok(Some(ScheduledSlotLease::new(Arc::clone(&self.inner), lease_id, request.clone())))
+    }
+
+    /// Acquires a resource lease asynchronously, waiting in deterministic `(priority_class, FIFO)`
+    /// order until capacity is available.
+    ///
+    /// Fails immediately with [`SchedulerError::ExceedsPoolCapacity`] if `request` exceeds total
+    /// pool capacity (preventing deadlock). Dropping the returned future before completion cleans
+    /// up any queued waiter entry and redistributes any already-granted reservation cleanly.
+    pub async fn acquire(&self, request: GlobalAdmissionRequest) -> Result<ScheduledSlotLease, SchedulerError> {
+        validate_admission_request(&request)?;
+
+        let (key, notify, to_wake) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            check_pool_capacity(self.inner.limits, &mut state, &request)?;
+
+            if !is_blocked_by_queued_waiters(self.inner.limits, &state, &request)
+                && can_admit_now(self.inner.limits, &state, &request)
+            {
+                let lease_id = reserve_resources(&mut state, &request);
+                return Ok(ScheduledSlotLease::new(Arc::clone(&self.inner), lease_id, request));
+            }
+
+            let seq = state.next_waiter_seq;
+            state.next_waiter_seq = state.next_waiter_seq.saturating_add(1);
+            let key = (Reverse(request.priority_class), seq);
+            let notify = Arc::new(Notify::new());
+            state.waiters.insert(key, WaiterEntry {
+                request,
+                notify: Arc::clone(&notify),
+                granted: false,
+                lease_id: 0,
+            });
+            let to_wake = dispatch_waiters(self.inner.limits, &mut state);
+            (key, notify, to_wake)
+        };
+
+        for waiter_notify in to_wake {
+            waiter_notify.notify_one();
+        }
+
+        let mut cancel_guard = WaiterCancelGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+            disarmed: false,
+        };
+
+        loop {
+            {
+                let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = state.waiters.get(&key)
+                    && entry.granted
+                {
+                    let entry = state.waiters.remove(&key).expect("waiter verified present");
+                    cancel_guard.disarmed = true;
+                    return Ok(ScheduledSlotLease::new(Arc::clone(&self.inner), entry.lease_id, entry.request));
+                }
+            }
+            notify.notified().await;
+        }
+    }
+}
+
+/// RAII resource lease issued by [`GlobalBuildScheduler`].
+///
+/// Dropping this lease atomically releases its job/substitution slot, cores, and reserved
+/// memory back to the scheduler and wakes eligible waiting sessions in priority + FIFO order.
+pub struct ScheduledSlotLease {
+    inner: Arc<GlobalSchedulerInner>,
+    lease_id: u64,
+    request: GlobalAdmissionRequest,
+}
+
+impl std::fmt::Debug for ScheduledSlotLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScheduledSlotLease")
+            .field("lease_id", &self.lease_id)
+            .field("client_id", &self.request.client_id)
+            .field("priority_class", &self.request.priority_class)
+            .field("requested_cores", &self.request.requested_cores)
+            .field("requested_memory_bytes", &self.request.requested_memory_bytes)
+            .field("work_kind", &self.request.work_kind)
+            .finish()
+    }
+}
+
+impl ScheduledSlotLease {
+    fn new(inner: Arc<GlobalSchedulerInner>, lease_id: u64, request: GlobalAdmissionRequest) -> Self {
+        Self {
+            inner,
+            lease_id,
+            request,
+        }
+    }
+
+    pub fn lease_id(&self) -> u64 {
+        self.lease_id
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.request.client_id
+    }
+
+    pub fn priority_class(&self) -> OperatorPolicyClass {
+        self.request.priority_class
+    }
+
+    pub fn requested_cores(&self) -> u32 {
+        self.request.requested_cores
+    }
+
+    pub fn requested_memory_bytes(&self) -> u64 {
+        self.request.requested_memory_bytes
+    }
+
+    pub fn work_kind(&self) -> WorkKind {
+        self.request.work_kind
+    }
+}
+
+impl Drop for ScheduledSlotLease {
+    fn drop(&mut self) {
+        let to_wake = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            release_resources(&mut state, &self.request);
+            dispatch_waiters(self.inner.limits, &mut state)
+        };
+        for waiter_notify in to_wake {
+            waiter_notify.notify_one();
+        }
+    }
+}
+
+struct WaiterCancelGuard {
+    inner: Arc<GlobalSchedulerInner>,
+    key: WaiterKey,
+    disarmed: bool,
+}
+
+impl Drop for WaiterCancelGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let to_wake = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = state.waiters.remove(&self.key) {
+                if entry.granted {
+                    release_resources(&mut state, &entry.request);
+                }
+                dispatch_waiters(self.inner.limits, &mut state)
+            } else {
+                Vec::new()
+            }
+        };
+        for waiter_notify in to_wake {
+            waiter_notify.notify_one();
+        }
+    }
+}
+
+fn validate_admission_request(request: &GlobalAdmissionRequest) -> Result<(), SchedulerError> {
+    if request.client_id.is_empty() {
+        return Err(SchedulerError::InvalidRequest {
+            reason: "client_id must not be empty",
+        });
+    }
+    if request.client_id.len() > MAX_GOAL_KEY_BYTES as usize {
+        return Err(SchedulerError::InvalidRequest {
+            reason: "client_id exceeds maximum length",
+        });
+    }
+    if request.client_id.chars().any(char::is_control) {
+        return Err(SchedulerError::InvalidRequest {
+            reason: "client_id contains a control character",
+        });
+    }
+    Ok(())
+}
+
+fn check_pool_capacity(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    request: &GlobalAdmissionRequest,
+) -> Result<(), SchedulerError> {
+    match request.work_kind {
+        WorkKind::Build if limits.max_jobs == 0 => {
+            state.total_rejected_oversized = state.total_rejected_oversized.saturating_add(1);
+            return Err(SchedulerError::ExceedsPoolCapacity {
+                resource: "max_jobs",
+                requested: 1,
+                capacity: 0,
+            });
+        }
+        WorkKind::Substitution if limits.max_substitution_jobs == 0 => {
+            state.total_rejected_oversized = state.total_rejected_oversized.saturating_add(1);
+            return Err(SchedulerError::ExceedsPoolCapacity {
+                resource: "max_substitution_jobs",
+                requested: 1,
+                capacity: 0,
+            });
+        }
+        _ => {}
+    }
+    if request.requested_cores > limits.max_cores {
+        state.total_rejected_oversized = state.total_rejected_oversized.saturating_add(1);
+        return Err(SchedulerError::ExceedsPoolCapacity {
+            resource: "max_cores",
+            requested: u64::from(request.requested_cores),
+            capacity: u64::from(limits.max_cores),
+        });
+    }
+    if request.requested_memory_bytes > limits.max_memory_bytes {
+        state.total_rejected_oversized = state.total_rejected_oversized.saturating_add(1);
+        return Err(SchedulerError::ExceedsPoolCapacity {
+            resource: "max_memory_bytes",
+            requested: request.requested_memory_bytes,
+            capacity: limits.max_memory_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn can_admit_now(
+    limits: GlobalSchedulerLimits,
+    state: &GlobalSchedulerState,
+    request: &GlobalAdmissionRequest,
+) -> bool {
+    let slot_fits = match request.work_kind {
+        WorkKind::Build => state.active_jobs < limits.max_jobs,
+        WorkKind::Substitution => state.active_substitutions < limits.max_substitution_jobs,
+    };
+    let cores_fit = state
+        .active_cores
+        .checked_add(request.requested_cores)
+        .is_some_and(|total| total <= limits.max_cores);
+    let memory_fits = state
+        .reserved_memory_bytes
+        .checked_add(request.requested_memory_bytes)
+        .is_some_and(|total| total <= limits.max_memory_bytes);
+    slot_fits && cores_fit && memory_fits
+}
+
+fn reserve_resources(state: &mut GlobalSchedulerState, request: &GlobalAdmissionRequest) -> u64 {
+    match request.work_kind {
+        WorkKind::Build => state.active_jobs = state.active_jobs.saturating_add(1),
+        WorkKind::Substitution => state.active_substitutions = state.active_substitutions.saturating_add(1),
+    }
+    state.active_cores = state.active_cores.saturating_add(request.requested_cores);
+    state.reserved_memory_bytes = state.reserved_memory_bytes.saturating_add(request.requested_memory_bytes);
+    state.total_admitted = state.total_admitted.saturating_add(1);
+    state.next_lease_id = state.next_lease_id.saturating_add(1);
+    state.next_lease_id
+}
+
+fn release_resources(state: &mut GlobalSchedulerState, request: &GlobalAdmissionRequest) {
+    match request.work_kind {
+        WorkKind::Build => state.active_jobs = state.active_jobs.saturating_sub(1),
+        WorkKind::Substitution => state.active_substitutions = state.active_substitutions.saturating_sub(1),
+    }
+    state.active_cores = state.active_cores.saturating_sub(request.requested_cores);
+    state.reserved_memory_bytes = state.reserved_memory_bytes.saturating_sub(request.requested_memory_bytes);
+}
+
+#[derive(Default)]
+struct BlockedResourceMask {
+    build_slots: bool,
+    substitution_slots: bool,
+    cores: bool,
+    memory: bool,
+}
+
+impl BlockedResourceMask {
+    fn blocks(&self, request: &GlobalAdmissionRequest) -> bool {
+        let slot_blocked = match request.work_kind {
+            WorkKind::Build => self.build_slots,
+            WorkKind::Substitution => self.substitution_slots,
+        };
+        let cores_blocked = request.requested_cores > 0 && self.cores;
+        let memory_blocked = request.requested_memory_bytes > 0 && self.memory;
+        slot_blocked || cores_blocked || memory_blocked
+    }
+
+    fn record_blocked(
+        &mut self,
+        limits: GlobalSchedulerLimits,
+        state: &GlobalSchedulerState,
+        req: &GlobalAdmissionRequest,
+    ) {
+        let already_blocked = self.blocks(req);
+        match req.work_kind {
+            WorkKind::Build if already_blocked || state.active_jobs >= limits.max_jobs => {
+                self.build_slots = true;
+            }
+            WorkKind::Substitution if already_blocked || state.active_substitutions >= limits.max_substitution_jobs => {
+                self.substitution_slots = true;
+            }
+            _ => {}
+        }
+        if req.requested_cores > 0
+            && (already_blocked
+                || state.active_cores.checked_add(req.requested_cores).is_none_or(|total| total > limits.max_cores))
+        {
+            self.cores = true;
+        }
+        if req.requested_memory_bytes > 0
+            && (already_blocked
+                || state
+                    .reserved_memory_bytes
+                    .checked_add(req.requested_memory_bytes)
+                    .is_none_or(|total| total > limits.max_memory_bytes))
+        {
+            self.memory = true;
+        }
+    }
+}
+
+fn is_blocked_by_queued_waiters(
+    limits: GlobalSchedulerLimits,
+    state: &GlobalSchedulerState,
+    request: &GlobalAdmissionRequest,
+) -> bool {
+    let mut blocked = BlockedResourceMask::default();
+    for entry in state.waiters.values() {
+        if entry.granted {
+            continue;
+        }
+        if entry.request.priority_class >= request.priority_class {
+            blocked.record_blocked(limits, state, &entry.request);
+        }
+    }
+    blocked.blocks(request)
+}
+
+fn dispatch_waiters(limits: GlobalSchedulerLimits, state: &mut GlobalSchedulerState) -> Vec<Arc<Notify>> {
+    let mut to_wake = Vec::new();
+    let mut blocked = BlockedResourceMask::default();
+    let keys: Vec<WaiterKey> = state.waiters.keys().copied().collect();
+
+    for key in keys {
+        let Some(entry) = state.waiters.get(&key) else {
+            continue;
+        };
+        if entry.granted {
+            continue;
+        }
+        let req = entry.request.clone();
+        if !blocked.blocks(&req) && can_admit_now(limits, state, &req) {
+            let lease_id = reserve_resources(state, &req);
+            if let Some(mut_entry) = state.waiters.get_mut(&key) {
+                mut_entry.granted = true;
+                mut_entry.lease_id = lease_id;
+                to_wake.push(Arc::clone(&mut_entry.notify));
+            }
+        } else {
+            blocked.record_blocked(limits, state, &req);
+        }
+    }
+
+    to_wake
 }
 
 #[cfg(kani)]
