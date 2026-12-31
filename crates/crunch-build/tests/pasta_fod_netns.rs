@@ -319,13 +319,21 @@ fn pasta_argv_blocks_host_loopback_without_proxy_and_forwards_only_exact_port_wi
         "none",
         "--dns-forward",
         "10.53.0.2",
-        "--dns-forward",
-        "2001:db8::53",
         "--",
         "/usr/bin/bwrap",
         "--",
         "builtin:fetchurl",
     ]);
+    assert_eq!(proxy_spec.active_dns_forward, Some(IpAddr::V4(Ipv4Addr::new(10, 53, 0, 2))));
+    assert_eq!(proxy_spec.unforwarded_dns_servers, vec![IpAddr::V6(Ipv6Addr::new(
+        0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53
+    ))]);
+    assert_eq!(proxy_spec.dns_forward_diagnostics.len(), 1);
+    assert!(proxy_spec.dns_forward_diagnostics[0].contains("2001:db8::53"));
+    let report = proxy_spec.isolation_report();
+    assert_eq!(report.active_dns_forward, Some(IpAddr::V4(Ipv4Addr::new(10, 53, 0, 2))));
+    assert_eq!(report.unforwarded_dns_servers, vec![IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53))]);
+    assert_eq!(report.dns_forward_diagnostics.len(), 1);
     assert!(!proxy_spec.pasta_args.windows(2).any(|w| w == ["-T", "none"]));
     assert!(proxy_spec.abstract_socket_mitigation.isolated_netns);
     assert_eq!(
@@ -455,4 +463,80 @@ fn network_policy_integration_wires_fod_and_compatibility_dns_forwarding() {
     // Resolving with an empty PATH fails closed by default.
     let err = fod_plan.resolve(Some(OsStr::new(""))).unwrap_err();
     assert!(matches!(err, PastaNetnsError::PastaBinaryNotFound { .. }));
+}
+
+#[test]
+fn schemeless_proxy_env_vars_are_accepted_while_unsafe_schemes_remain_rejected() {
+    let env = env_pairs(&[
+        ("http_proxy", "127.0.0.1:3128"),
+        ("HTTPS_PROXY", "localhost:8118"),
+        ("all_proxy", "[::1]:1080"),
+        ("ftp_proxy", "proxy.corp.example:8080"),
+    ]);
+
+    let spec = plan_pasta_fod_launch(&FodNetworkIsolationMode::default(), &env, &[], &sample_command()).unwrap();
+    assert_eq!(spec.forwarded_ports, vec![1080, 3128, 8118]);
+    assert_eq!(spec.loopback_proxies.len(), 3);
+    assert_eq!(spec.redacted_proxy_summary.len(), 4);
+    assert!(spec.redacted_proxy_summary.iter().all(|entry| entry.scheme == "http"));
+    assert_eq!(spec.redacted_proxy_summary[0].redacted_url, "http://127.0.0.1:3128");
+    assert_eq!(spec.redacted_proxy_summary[1].redacted_url, "http://localhost:8118");
+    assert_eq!(spec.redacted_proxy_summary[2].redacted_url, "http://[::1]:1080");
+    assert!(!spec.redacted_proxy_summary[3].is_loopback);
+    assert_eq!(spec.redacted_proxy_summary[3].redacted_url, "http://proxy.corp.example:8080");
+
+    // Scheme-less proxy with credentials must still redact userinfo cleanly.
+    let with_creds = parse_proxy_url("http_proxy", "ci-user:SuperSecret123@127.0.0.1:3128").unwrap();
+    assert!(with_creds.is_loopback);
+    assert!(with_creds.credentials_redacted);
+    assert_eq!(with_creds.port, 3128);
+    assert_eq!(with_creds.redacted_url, "http://<redacted>@127.0.0.1:3128");
+
+    // Scheme-less with port 0 or missing host still fails closed without leaking credentials.
+    assert_eq!(parse_proxy_url("http_proxy", "127.0.0.1:0").unwrap_err(), PastaNetnsError::InvalidProxyPort {
+        env_var: "http_proxy".to_string(),
+        port: 0,
+    });
+    let missing_host = parse_proxy_url("http_proxy", "ci-user:SuperSecret123@:3128").unwrap_err();
+    assert!(matches!(missing_host, PastaNetnsError::InvalidProxyUrl { .. }));
+    assert!(!missing_host.to_string().contains("SuperSecret123"));
+    assert!(!missing_host.to_string().contains("ci-user"));
+
+    // Explicit unsafe schemes remain strictly rejected.
+    for (scheme, raw) in [
+        ("file", "file:///etc/passwd"),
+        ("unix", "unix:///var/run/docker.sock"),
+        ("udp", "udp://127.0.0.1:5353"),
+    ] {
+        assert_eq!(parse_proxy_url("http_proxy", raw).unwrap_err(), PastaNetnsError::UnsupportedProxyScheme {
+            env_var: "http_proxy".to_string(),
+            scheme: scheme.to_string(),
+        });
+    }
+}
+
+#[test]
+fn pasta_emits_at_most_one_dns_forward_flag_and_records_remaining_nameservers_in_diagnostics() {
+    let dns = vec![
+        IpAddr::V4(Ipv4Addr::new(10, 53, 0, 2)),
+        IpAddr::V4(Ipv4Addr::new(10, 53, 0, 3)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53)),
+    ];
+    let spec = plan_pasta_fod_launch(&FodNetworkIsolationMode::default(), &[], &dns, &sample_command()).unwrap();
+    let dns_flags: Vec<&str> =
+        spec.pasta_args.windows(2).filter(|w| w[0] == "--dns-forward").map(|w| w[1].as_str()).collect();
+    assert_eq!(dns_flags, vec!["10.53.0.2"], "pasta accepts only a single --dns-forward <ip> flag");
+    assert_eq!(spec.dns_servers, dns);
+    assert_eq!(spec.active_dns_forward, Some(dns[0]));
+    assert_eq!(spec.unforwarded_dns_servers, vec![dns[1], dns[2]]);
+    assert_eq!(spec.dns_forward_diagnostics.len(), 1);
+    assert!(spec.dns_forward_diagnostics[0].contains("10.53.0.3"));
+    assert!(spec.dns_forward_diagnostics[0].contains("2001:db8::53"));
+
+    // Single configured nameserver emits one --dns-forward flag with no extra diagnostics.
+    let single_spec =
+        plan_pasta_fod_launch(&FodNetworkIsolationMode::default(), &[], &dns[..1], &sample_command()).unwrap();
+    assert_eq!(single_spec.active_dns_forward, Some(dns[0]));
+    assert!(single_spec.unforwarded_dns_servers.is_empty());
+    assert!(single_spec.dns_forward_diagnostics.is_empty());
 }

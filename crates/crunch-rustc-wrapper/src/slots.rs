@@ -152,19 +152,26 @@ impl SlotAuthority {
             );
             (request_id, timeout_ms, receipt)
         };
-        self.emit(&receipt);
         if receipt.decision == SlotDecision::Rejected {
+            self.emit(&receipt);
             return write_frame(stream, &receipt, SLOT_FRAME_BYTES);
         }
+        // Construct RAII reservation BEFORE emitting the Queued receipt so a panicking
+        // custom receipt_sink cannot leak the queued entry or any granted slot.
         let mut reservation = ServerReservation {
             authority: self,
             request_id,
+            build_id: receipt.build_id.clone(),
+            admitted_ms,
             child: None,
             child_group: None,
             settled: false,
         };
-        self.reserve_available()?;
-        let grant = self.wait_for_grant(stream, request_id, admitted_ms, timeout_ms)?;
+        self.emit(&receipt);
+        if !disconnected(stream) {
+            self.reserve_available()?;
+        }
+        let grant = self.wait_for_grant(stream, request_id, &reservation.build_id, admitted_ms, timeout_ms)?;
         if grant.decision != SlotDecision::Granted {
             reservation.settled = true;
             return write_frame(stream, &grant, SLOT_FRAME_BYTES);
@@ -183,27 +190,55 @@ impl SlotAuthority {
         &self,
         stream: &UnixStream,
         request_id: u64,
+        build_id: &str,
         admitted_ms: u64,
         timeout_ms: u64,
     ) -> Result<SlotReceipt, Error> {
         let mut state = self.lock()?;
         loop {
+            // Check disconnect BEFORE grant(request_id) so dead waiters never receive
+            // spurious Granted receipts or enter serve_lease.
+            if disconnected(stream) {
+                let now_ms = self.now_ms();
+                let receipt = state
+                    .slots
+                    .cancel(request_id, now_ms, SlotRejectReason::Cancelled)
+                    .or_else(|| state.slots.release(request_id, now_ms))
+                    .unwrap_or_else(|| {
+                        state.slots.cancelled_receipt(
+                            &SlotRequest {
+                                request_id,
+                                build_id: build_id.to_string(),
+                            },
+                            admitted_ms,
+                            now_ms,
+                            SlotRejectReason::Cancelled,
+                        )
+                    });
+                drop(state);
+                self.emit(&receipt);
+                self.changed.notify_all();
+                self.reserve_available()?;
+                return Ok(receipt);
+            }
             if let Some(receipt) = state.slots.grant(request_id) {
                 return Ok(receipt);
             }
-            let elapsed_ms = self.now_ms().saturating_sub(admitted_ms);
-            let reason = if disconnected(stream) {
-                Some(SlotRejectReason::Cancelled)
-            } else if elapsed_ms >= timeout_ms {
-                Some(SlotRejectReason::WaitTimeout)
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                let receipt = state
-                    .slots
-                    .cancel(request_id, self.now_ms(), reason)
-                    .ok_or_else(|| Error::Protocol("compile-slot-cancel-missing".to_string()))?;
+            let now_ms = self.now_ms();
+            let elapsed_ms = now_ms.saturating_sub(admitted_ms);
+            if elapsed_ms >= timeout_ms {
+                let receipt =
+                    state.slots.cancel(request_id, now_ms, SlotRejectReason::WaitTimeout).unwrap_or_else(|| {
+                        state.slots.cancelled_receipt(
+                            &SlotRequest {
+                                request_id,
+                                build_id: build_id.to_string(),
+                            },
+                            admitted_ms,
+                            now_ms,
+                            SlotRejectReason::WaitTimeout,
+                        )
+                    });
                 drop(state);
                 self.emit(&receipt);
                 self.changed.notify_all();
@@ -277,6 +312,8 @@ impl SlotAuthority {
 struct ServerReservation<'a> {
     authority: &'a SlotAuthority,
     request_id: u64,
+    build_id: String,
+    admitted_ms: u64,
     child: Option<OwnedFd>,
     child_group: Option<i32>,
     settled: bool,
@@ -292,14 +329,30 @@ impl ServerReservation<'_> {
         }
         let receipt = {
             let mut state = self.authority.lock()?;
+            let now_ms = self.authority.now_ms();
             state
                 .slots
-                .release(self.request_id, self.authority.now_ms())
-                .or_else(|| state.slots.cancel(self.request_id, self.authority.now_ms(), SlotRejectReason::Cancelled))
-                .ok_or_else(|| Error::Protocol("compile-slot-release-missing".to_string()))?
+                .release(self.request_id, now_ms)
+                .or_else(|| state.slots.cancel(self.request_id, now_ms, SlotRejectReason::Cancelled))
+                .unwrap_or_else(|| {
+                    state.slots.cancelled_receipt(
+                        &SlotRequest {
+                            request_id: self.request_id,
+                            build_id: self.build_id.clone(),
+                        },
+                        self.admitted_ms,
+                        now_ms,
+                        SlotRejectReason::Cancelled,
+                    )
+                })
         };
         self.settled = true;
-        self.authority.emit(&receipt);
+        if std::thread::panicking() {
+            // Avoid double-panic abort if a custom receipt_sink panics while unwinding.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.authority.emit(&receipt)));
+        } else {
+            self.authority.emit(&receipt);
+        }
         self.authority.changed.notify_all();
         self.authority.reserve_available()?;
         Ok(receipt)
@@ -1259,5 +1312,69 @@ mod tests {
             .map(|r| r.build_id.as_str())
             .collect();
         assert_eq!(granted_builds, vec!["heavy", "heavy", "probe", "heavy"]);
+    }
+
+    #[test]
+    fn panicking_receipt_sink_does_not_leak_admitted_slot_or_queue_entry() {
+        let authority = Arc::new(
+            SlotAuthority::with_receipt_sink(
+                policy(1),
+                Arc::new(|receipt| {
+                    if receipt.decision == SlotDecision::Queued {
+                        panic!("simulated custom receipt_sink panic");
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+        let (mut server_stream, client_stream) = UnixStream::pair().unwrap();
+        let req = SlotAcquireRequest {
+            schema: SLOT_ACQUIRE_SCHEMA.to_string(),
+            build_id: "panic-sink-build".to_string(),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = authority.handle_connection(&mut server_stream, req);
+        }));
+        assert!(panicked.is_err());
+        drop(client_stream);
+        assert_eq!(
+            authority.occupancy().unwrap(),
+            (0, 0),
+            "RAII ServerReservation must reclaim admitted entry even when receipt_sink panics"
+        );
+    }
+
+    #[test]
+    fn disconnected_waiter_does_not_receive_spurious_grant_receipt() {
+        let (sink_tx, receipts_rx) = mpsc::channel();
+        let authority = Arc::new(
+            SlotAuthority::with_receipt_sink(
+                policy(1),
+                Arc::new(move |receipt| {
+                    let _ = sink_tx.send(receipt.clone());
+                }),
+            )
+            .unwrap(),
+        );
+        let (mut server_stream, client_stream) = UnixStream::pair().unwrap();
+        // Close client end BEFORE handle_connection runs so stream is already disconnected.
+        drop(client_stream);
+        let req = SlotAcquireRequest {
+            schema: SLOT_ACQUIRE_SCHEMA.to_string(),
+            build_id: "already-dead-client".to_string(),
+        };
+        let _ = authority.handle_connection(&mut server_stream, req);
+        assert_eq!(authority.occupancy().unwrap(), (0, 0));
+        let emitted: Vec<_> = receipts_rx.try_iter().collect();
+        assert!(
+            emitted.iter().all(|r| r.decision != SlotDecision::Granted),
+            "dead waiter must never receive a spurious Granted receipt: {emitted:?}"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|r| r.decision == SlotDecision::Cancelled && r.reason == Some(SlotRejectReason::Cancelled)),
+            "dead waiter should emit Cancelled receipt: {emitted:?}"
+        );
     }
 }

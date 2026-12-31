@@ -3,6 +3,7 @@ use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -237,7 +238,38 @@ impl SlotState {
         self.receipt(request, SlotDecision::Rejected, Some(reason), now_ms, 0)
     }
 
+    /// Build a cancellation receipt for a request that was already pruned as
+    /// expired before its connection woke to observe the timeout.
+    pub fn cancelled_receipt(
+        &self,
+        request: &SlotRequest,
+        admitted_ms: u64,
+        now_ms: u64,
+        reason: SlotRejectReason,
+    ) -> SlotReceipt {
+        self.receipt(request, SlotDecision::Cancelled, Some(reason), now_ms, now_ms.saturating_sub(admitted_ms))
+    }
+
+    /// Remove expired queued waiters and clean up any builds that become idle.
+    pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        let before = self.queue.len();
+        let timeout_ms = self.policy.wait_timeout_ms;
+        let mut removed_builds = Vec::new();
+        self.queue.retain(|pending| {
+            let unexpired = now_ms.saturating_sub(pending.admitted_ms) < timeout_ms;
+            if !unexpired {
+                removed_builds.push(pending.request.build_id.clone());
+            }
+            unexpired
+        });
+        for build_id in removed_builds {
+            self.remove_idle_build(&build_id);
+        }
+        before.saturating_sub(self.queue.len())
+    }
+
     pub fn admit(&mut self, request: SlotRequest, now_ms: u64) -> SlotReceipt {
+        self.prune_expired(now_ms);
         if let Some(reason) = self.admission_rejection(&request) {
             return self.rejection(&request, now_ms, reason);
         }
@@ -345,13 +377,27 @@ impl SlotState {
             }
             SlotFairness::FewestHeldFirst => {
                 let held_by_build = self.active_count_by_build();
+                let aging_threshold_ms = self.policy.wait_timeout_ms.div_ceil(2);
                 self.queue
                     .iter()
                     .enumerate()
                     .filter(|(_, pending)| unexpired(pending))
                     .filter_map(|(index, pending)| {
                         let held = held_by_build.get(pending.request.build_id.as_str()).copied().unwrap_or(0);
-                        (held < self.policy.per_build_max).then_some(((held, pending.request.request_id), index))
+                        if held >= self.policy.per_build_max {
+                            return None;
+                        }
+                        let waited_ms = now_ms.saturating_sub(pending.admitted_ms);
+                        // Starvation protection: any eligible waiter that has waited at least
+                        // half of `wait_timeout_ms` is promoted into priority band 0 ahead of
+                        // newly-arriving `held == 0` builds (band 1), ordered by earliest
+                        // `admitted_ms` and then `request_id`.
+                        let sort_key = if waited_ms >= aging_threshold_ms {
+                            (0_u8, 0_u32, pending.admitted_ms, pending.request.request_id)
+                        } else {
+                            (1_u8, held, 0_u64, pending.request.request_id)
+                        };
+                        Some((sort_key, index))
                     })
                     .min_by_key(|(key, _)| *key)
                     .map(|(_, index)| index)
@@ -791,5 +837,83 @@ mod tests {
             active_builds: 0,
             max_held_by_single_build: 0,
         });
+    }
+
+    #[test]
+    fn fewest_held_first_aging_prevents_starvation_under_continuous_zero_held_churn() {
+        let mut p = fewest_held_policy(2, 2);
+        p.wait_timeout_ms = 100;
+        let mut state = SlotState::new(p).unwrap();
+
+        // Heavy build holds 1 slot continuously; slot 2 is occupied by rotating 0-held probes.
+        assert_eq!(state.admit(request(1, "heavy"), 0).decision, SlotDecision::Queued);
+        assert_eq!(state.admit(request(2, "probe-0"), 0).decision, SlotDecision::Queued);
+        assert_eq!(state.reserve(0).unwrap().request_id, 1);
+        assert_eq!(state.reserve(0).unwrap().request_id, 2);
+
+        // Heavy queues a 2nd waiter (request 3) at t=0 while holding 1 slot.
+        assert_eq!(state.admit(request(3, "heavy"), 0).decision, SlotDecision::Queued);
+
+        // Before aging threshold (t=10, 20, 30, 40 < 50ms), newly-arriving 0-held probes
+        // legitimately preempt heavy's queued waiter.
+        let mut active_probe_id = 2_u64;
+        let mut next_id = 10_u64;
+        for step_ms in [10_u64, 20, 30, 40] {
+            state.release(active_probe_id, step_ms).unwrap();
+            let probe_name = alloc::format!("probe-{next_id}");
+            assert_eq!(state.admit(request(next_id, &probe_name), step_ms).decision, SlotDecision::Queued);
+            let grant = state.reserve(step_ms).unwrap();
+            assert_eq!(grant.request_id, next_id, "before aging threshold, 0-held probe should run first");
+            active_probe_id = next_id;
+            next_id += 1;
+        }
+
+        // At t=50 (waited_ms == 50 >= wait_timeout_ms / 2 == 50), another 0-held probe arrives
+        // right as the slot frees. Aging MUST promote heavy (request 3) ahead of the fresh 0-held
+        // probe so heavy is NEVER starved to WaitTimeout!
+        state.release(active_probe_id, 50).unwrap();
+        assert_eq!(state.admit(request(next_id, "probe-at-50"), 50).decision, SlotDecision::Queued);
+        let promoted = state.reserve(50).unwrap();
+        assert_eq!(promoted.request_id, 3);
+        assert_eq!(promoted.build_id, "heavy");
+        assert_eq!(promoted.waited_ms, 50);
+        assert!(promoted.is_grant_for("heavy"));
+
+        // The 0-held probe is still queued and gets the very next freed slot.
+        state.release(3, 55).unwrap();
+        let next_grant = state.reserve(55).unwrap();
+        assert_eq!(next_grant.request_id, next_id);
+        assert_eq!(next_grant.build_id, "probe-at-50");
+    }
+
+    #[test]
+    fn admit_prunes_expired_waiters_before_queue_capacity_checks() {
+        let mut p = fewest_held_policy(1, 1);
+        p.total_queue = 2;
+        p.per_build_queue = 1;
+        p.wait_timeout_ms = 100;
+        let mut state = SlotState::new(p).unwrap();
+
+        // Fill the single active slot and fill the entire queue (2/2, 1 per build) at t=0.
+        state.admit(request(1, "holder"), 0);
+        assert_eq!(state.reserve(0).unwrap().request_id, 1);
+        assert_eq!(state.admit(request(2, "build-a"), 0).decision, SlotDecision::Queued);
+        assert_eq!(state.admit(request(3, "build-b"), 0).decision, SlotDecision::Queued);
+        assert_eq!(state.stats().queued_requests, 2);
+
+        // At t=50 (unexpired), queue bounds reject both per-build and total queue overflows.
+        assert_eq!(state.admit(request(4, "build-a"), 50).reason, Some(SlotRejectReason::TotalQueueFull));
+
+        // At t=100, requests 2 and 3 have expired (waited 100ms >= 100ms).
+        // Calling admit() MUST prune them so neither BuildQueueFull nor TotalQueueFull triggers!
+        let fresh_a = state.admit(request(5, "build-a"), 100);
+        assert_eq!(fresh_a.decision, SlotDecision::Queued);
+        assert_eq!(fresh_a.queued_requests, 1);
+        assert_eq!(state.stats().queued_requests, 1);
+
+        let fresh_c = state.admit(request(6, "build-c"), 100);
+        assert_eq!(fresh_c.decision, SlotDecision::Queued);
+        assert_eq!(fresh_c.queued_requests, 2);
+        assert_eq!(state.stats().queued_requests, 2);
     }
 }

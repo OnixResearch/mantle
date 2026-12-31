@@ -10,8 +10,9 @@
 //!
 //! [`JobserverTokenGuard`] provides panic-safe RAII token conservation: dropping a guard
 //! always writes its exact acquired token bytes back to the FIFO.
-//! [`JobserverPool::reconcile_tokens`] inspects unread bytes in the FIFO and replenishes tokens
-//! lost to crashed child processes.
+//! [`JobserverPool::inspect_health`] inspects unread bytes in the FIFO read-only, while
+//! [`JobserverPool::reclaim_abandoned_tokens`] explicitly replenishes tokens for reaped dead
+//! child processes without ever exceeding pool capacity.
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -41,6 +42,9 @@ pub const MAX_JOBSERVER_SLOTS: usize = 4096;
 
 /// Prefix for the `MAKEFLAGS` FIFO jobserver authentication token.
 pub const MAKEFLAGS_FIFO_PREFIX: &str = "--jobserver-auth=fifo:";
+
+/// Default owner-only POSIX permissions (`0o600`) for newly created jobserver FIFOs.
+pub const DEFAULT_FIFO_PERMISSIONS: u32 = 0o600;
 
 static FIFO_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +91,10 @@ pub enum JobserverError {
     UnsupportedPlatform,
     #[error("invalid jobserver slot count {total_slots}: must be in 1..={MAX_JOBSERVER_SLOTS}")]
     InvalidSlotCount { total_slots: usize },
+    #[error(
+        "invalid jobserver FIFO permissions {permissions:#o}: must grant owner rw (0o600) and only bits within 0o660"
+    )]
+    InvalidFifoPermissions { permissions: u32 },
     #[error("jobserver directory does not exist or is not a directory: {path}")]
     InvalidDirectory { path: PathBuf },
     #[error("jobserver FIFO path contains an interior NUL byte")]
@@ -111,15 +119,17 @@ pub enum JobserverError {
     },
 }
 
-/// Result of inspecting and repairing the FIFO token count via [`JobserverPool::reconcile_tokens`].
+/// Result of inspecting the FIFO via [`JobserverPool::inspect_health`] or explicitly
+/// reclaiming tokens from reaped dead children via [`JobserverPool::reclaim_abandoned_tokens`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobserverHealthReport {
-    /// Expected number of unread token bytes currently in the FIFO (`initial_fifo_tokens -
-    /// in_flight_guards`).
+    /// Expected number of unread token bytes in the FIFO when no external child holds a token
+    /// (`initial_fifo_tokens - in_flight_guards`).
     pub expected: usize,
-    /// Actual number of unread bytes observed in the FIFO before repair.
+    /// Actual number of unread bytes observed in the FIFO before reclamation.
     pub observed: usize,
-    /// Number of missing token bytes replenished into the FIFO.
+    /// Number of abandoned token bytes replenished into the FIFO (always `0` for read-only
+    /// [`JobserverPool::inspect_health`]).
     pub repaired: usize,
     /// Number of tokens currently checked out via live [`JobserverTokenGuard`] handles.
     pub in_flight_guards: usize,
@@ -169,13 +179,25 @@ impl JobserverPool {
     /// Creates a new `0o600` POSIX FIFO jobserver inside `dir` using
     /// [`JobserverMode::ImplicitFirstToken`] (seeding `total_slots.saturating_sub(1)` token bytes).
     pub fn create(dir: &Path, total_slots: usize) -> Result<Self, JobserverError> {
-        Self::create_with_mode(dir, total_slots, JobserverMode::ImplicitFirstToken)
+        Self::create_with_mode(dir, total_slots, JobserverMode::ImplicitFirstToken, DEFAULT_FIFO_PERMISSIONS)
     }
 
-    /// Creates a new `0o600` POSIX FIFO jobserver inside `dir` with an explicit [`JobserverMode`].
-    pub fn create_with_mode(dir: &Path, total_slots: usize, mode: JobserverMode) -> Result<Self, JobserverError> {
+    /// Creates a new POSIX FIFO jobserver inside `dir` with an explicit [`JobserverMode`] and
+    /// POSIX `fifo_permissions` (e.g. `0o600` owner-only or `0o660` for group-shared `subuid`
+    /// build workers).
+    pub fn create_with_mode(
+        dir: &Path,
+        total_slots: usize,
+        mode: JobserverMode,
+        fifo_permissions: u32,
+    ) -> Result<Self, JobserverError> {
         if total_slots == 0 || total_slots > MAX_JOBSERVER_SLOTS {
             return Err(JobserverError::InvalidSlotCount { total_slots });
+        }
+        if (fifo_permissions & 0o600) != 0o600 || (fifo_permissions & !0o660) != 0 {
+            return Err(JobserverError::InvalidFifoPermissions {
+                permissions: fifo_permissions,
+            });
         }
         if !dir.is_dir() {
             return Err(JobserverError::InvalidDirectory {
@@ -185,7 +207,7 @@ impl JobserverPool {
 
         #[cfg(not(unix))]
         {
-            let _ = (dir, mode);
+            let _ = (dir, mode, fifo_permissions);
             Err(JobserverError::UnsupportedPlatform)
         }
 
@@ -196,9 +218,10 @@ impl JobserverPool {
             let fifo_path = dir.join(format!("mantle-jobserver-{pid}-{seq}.fifo"));
             let c_path =
                 CString::new(fifo_path.as_os_str().as_bytes()).map_err(|_| JobserverError::InvalidPathEncoding)?;
+            let fifo_mode = fifo_permissions as libc::mode_t;
 
             // SAFETY: `c_path` is a valid NUL-terminated path pointer for the duration of the syscall.
-            let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), fifo_mode) };
             if mkfifo_rc != 0 {
                 return Err(JobserverError::CreateFifo {
                     path: fifo_path,
@@ -206,9 +229,9 @@ impl JobserverPool {
                 });
             }
 
-            // Enforce exact 0o600 permissions regardless of process umask.
+            // Enforce exact requested FIFO permissions regardless of process umask.
             // SAFETY: `c_path` is a valid NUL-terminated path pointer to the FIFO just created.
-            let chmod_rc = unsafe { libc::chmod(c_path.as_ptr(), 0o600) };
+            let chmod_rc = unsafe { libc::chmod(c_path.as_ptr(), fifo_mode) };
             if chmod_rc != 0 {
                 let err = std::io::Error::last_os_error();
                 let _ = std::fs::remove_file(&fifo_path);
@@ -375,11 +398,11 @@ impl JobserverPool {
         }
     }
 
-    /// Inspects the unread token byte count in the FIFO and replenishes any tokens lost
-    /// (for example, when a child process crashed while holding a token).
+    /// Read-only inspection of the unread token byte count currently sitting in the FIFO.
     ///
-    /// Returns exact `expected`, `observed`, and `repaired` counts.
-    pub fn reconcile_tokens(&self) -> Result<JobserverHealthReport, JobserverError> {
+    /// Never injects tokens, because tokens missing from the FIFO may legitimately be held by
+    /// live external GNU Make / Cargo / Ninja child processes.
+    pub fn inspect_health(&self) -> Result<JobserverHealthReport, JobserverError> {
         #[cfg(not(unix))]
         {
             Err(JobserverError::UnsupportedPlatform)
@@ -395,24 +418,55 @@ impl JobserverPool {
                 source,
             })?;
 
-            let repaired = if observed < expected {
-                let missing = expected.saturating_sub(observed);
-                let replacement = vec![JOBSERVER_TOKEN_BYTE; missing];
+            Ok(JobserverHealthReport {
+                expected,
+                observed,
+                repaired: 0,
+                in_flight_guards,
+            })
+        }
+    }
+
+    /// Explicitly replenishes up to `dead_child_tokens` abandoned by already-reaped crashed child
+    /// processes.
+    ///
+    /// Strictly capacity-capped so `observed_in_fifo + active_guards + repaired <= capacity`
+    /// (`initial_fifo_tokens`), guaranteeing reclamation can NEVER oversubscribe the pool even if
+    /// live external children still hold tokens or the caller over-reports `dead_child_tokens`.
+    pub fn reclaim_abandoned_tokens(&self, dead_child_tokens: usize) -> Result<JobserverHealthReport, JobserverError> {
+        #[cfg(not(unix))]
+        {
+            let _ = dead_child_tokens;
+            Err(JobserverError::UnsupportedPlatform)
+        }
+
+        #[cfg(unix)]
+        {
+            let _guard = self.inner.io_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let in_flight_guards = self.inner.active_guard_tokens.load(Ordering::Acquire);
+            let capacity = self.inner.initial_fifo_tokens;
+            let expected = capacity.saturating_sub(in_flight_guards);
+            let observed = fifo_readable_bytes(self.inner.fd.as_raw_fd()).map_err(|source| JobserverError::Io {
+                operation: "inspect readable FIFO bytes",
+                source,
+            })?;
+
+            let headroom = capacity.saturating_sub(in_flight_guards.saturating_add(observed));
+            let to_inject = dead_child_tokens.min(headroom);
+            if to_inject > 0 {
+                let replacement = vec![JOBSERVER_TOKEN_BYTE; to_inject];
                 write_all_nonblocking(self.inner.fd.as_raw_fd(), &replacement).map_err(|source| {
                     JobserverError::Io {
-                        operation: "replenish lost tokens",
+                        operation: "reclaim abandoned tokens",
                         source,
                     }
                 })?;
-                missing
-            } else {
-                0
-            };
+            }
 
             Ok(JobserverHealthReport {
                 expected,
                 observed,
-                repaired,
+                repaired: to_inject,
                 in_flight_guards,
             })
         }
@@ -562,7 +616,7 @@ mod tests {
             assert_eq!(mode, 0o600);
             assert_eq!(pool.makeflags_value(), format!("--jobserver-auth=fifo:{}", path.display()));
             assert_eq!(pool.initial_fifo_tokens(), 3);
-            let report = pool.reconcile_tokens().unwrap();
+            let report = pool.inspect_health().unwrap();
             assert_eq!(report.expected, 3);
             assert_eq!(report.observed, 3);
             assert_eq!(report.repaired, 0);
@@ -574,9 +628,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fifo_permissions_support_0660_for_subuid_and_reject_world_accessible() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = JobserverPool::create_with_mode(dir.path(), 4, JobserverMode::ExplicitAllTokens, 0o660).unwrap();
+        let mode = std::fs::metadata(pool.fifo_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+
+        for invalid in [0o666, 0o777, 0o644, 0o400, 0o000] {
+            assert!(matches!(
+                JobserverPool::create_with_mode(dir.path(), 4, JobserverMode::ExplicitAllTokens, invalid),
+                Err(JobserverError::InvalidFifoPermissions { permissions }) if permissions == invalid
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn acquire_many_rolls_back_atomically_when_insufficient() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = JobserverPool::create_with_mode(dir.path(), 3, JobserverMode::ExplicitAllTokens).unwrap();
+        let pool =
+            JobserverPool::create_with_mode(dir.path(), 3, JobserverMode::ExplicitAllTokens, DEFAULT_FIFO_PERMISSIONS)
+                .unwrap();
         let g1 = pool.acquire_many(2).unwrap().unwrap();
         assert_eq!(g1.token_count(), 2);
         // Only 1 token remains; requesting 2 must fail cleanly without leaking the 1 remaining token.
@@ -586,7 +660,7 @@ mod tests {
         assert!(pool.try_acquire().unwrap().is_none());
         drop(g1);
         drop(g2);
-        let report = pool.reconcile_tokens().unwrap();
+        let report = pool.inspect_health().unwrap();
         assert_eq!(report.expected, 3);
         assert_eq!(report.observed, 3);
         assert_eq!(report.repaired, 0);

@@ -13,6 +13,7 @@ use crunch_build::chunk_affinity::PLACEMENT_DECISION_SCHEMA;
 use crunch_build::chunk_affinity::PlacementError;
 use crunch_build::chunk_affinity::RemoteBuilderProfile;
 use crunch_build::chunk_affinity::score_builder_placement;
+use crunch_build::jobserver::DEFAULT_FIFO_PERMISSIONS;
 use crunch_build::jobserver::JOBSERVER_TOKEN_BYTE;
 use crunch_build::jobserver::JobserverMode;
 use crunch_build::jobserver::JobserverPool;
@@ -83,8 +84,13 @@ fn jobserver_makeflags_format_and_modes() {
     assert_eq!(implicit_pool.mode(), JobserverMode::ImplicitFirstToken);
     assert_eq!(implicit_pool.initial_fifo_tokens(), 5);
 
-    let explicit_pool =
-        JobserverPool::create_with_mode(dir.path(), 6, JobserverMode::from_implicit_first_token(false)).unwrap();
+    let explicit_pool = JobserverPool::create_with_mode(
+        dir.path(),
+        6,
+        JobserverMode::from_implicit_first_token(false),
+        DEFAULT_FIFO_PERMISSIONS,
+    )
+    .unwrap();
     assert_eq!(explicit_pool.mode(), JobserverMode::ExplicitAllTokens);
     assert_eq!(explicit_pool.initial_fifo_tokens(), 6);
 
@@ -99,7 +105,7 @@ fn jobserver_makeflags_format_and_modes() {
 
     drop(guards);
     assert_eq!(explicit_pool.active_guard_tokens(), 0);
-    let report = explicit_pool.reconcile_tokens().unwrap();
+    let report = explicit_pool.inspect_health().unwrap();
     assert_eq!(report.expected, 6);
     assert_eq!(report.observed, 6);
     assert_eq!(report.repaired, 0);
@@ -111,8 +117,15 @@ fn jobserver_makeflags_format_and_modes() {
 fn jobserver_conserves_tokens_across_concurrent_threads() {
     let dir = tempfile::tempdir().unwrap();
     let total_slots = 8;
-    let pool =
-        Arc::new(JobserverPool::create_with_mode(dir.path(), total_slots, JobserverMode::ExplicitAllTokens).unwrap());
+    let pool = Arc::new(
+        JobserverPool::create_with_mode(
+            dir.path(),
+            total_slots,
+            JobserverMode::ExplicitAllTokens,
+            DEFAULT_FIFO_PERMISSIONS,
+        )
+        .unwrap(),
+    );
     let in_use = Arc::new(AtomicUsize::new(0));
     let peak_in_use = Arc::new(AtomicUsize::new(0));
     let total_acquisitions = Arc::new(AtomicUsize::new(0));
@@ -155,7 +168,7 @@ fn jobserver_conserves_tokens_across_concurrent_threads() {
     assert_eq!(total_acquisitions.load(Ordering::Relaxed), 16 * 40);
     assert_eq!(pool.active_guard_tokens(), 0);
 
-    let report = pool.reconcile_tokens().unwrap();
+    let report = pool.inspect_health().unwrap();
     assert_eq!(report.expected, total_slots);
     assert_eq!(report.observed, total_slots);
     assert_eq!(report.repaired, 0);
@@ -166,7 +179,9 @@ fn jobserver_conserves_tokens_across_concurrent_threads() {
 #[test]
 fn jobserver_raii_guard_returns_tokens_even_on_panic() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = JobserverPool::create_with_mode(dir.path(), 4, JobserverMode::ExplicitAllTokens).unwrap();
+    let pool =
+        JobserverPool::create_with_mode(dir.path(), 4, JobserverMode::ExplicitAllTokens, DEFAULT_FIFO_PERMISSIONS)
+            .unwrap();
 
     let single_panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let _guard = pool.try_acquire().unwrap().expect("token available");
@@ -181,7 +196,7 @@ fn jobserver_raii_guard_returns_tokens_even_on_panic() {
     assert!(multi_panic.is_err());
 
     assert_eq!(pool.active_guard_tokens(), 0);
-    let report = pool.reconcile_tokens().unwrap();
+    let report = pool.inspect_health().unwrap();
     assert_eq!(report.expected, 4);
     assert_eq!(report.observed, 4);
     assert_eq!(report.repaired, 0);
@@ -193,49 +208,102 @@ fn jobserver_raii_guard_returns_tokens_even_on_panic() {
 
 #[cfg(unix)]
 #[test]
-fn jobserver_detects_crashed_child_token_leak_and_repairs_via_reconcile() {
+fn jobserver_reclaim_abandoned_tokens_never_oversubscribes_live_children_and_caps_at_capacity() {
     use std::io::Read;
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let pool = JobserverPool::create(dir.path(), 6).unwrap(); // 5 FIFO tokens (implicit first token)
+    // 6 total slots in ImplicitFirstToken mode -> 5 FIFO tokens; 0o660 for subuid group sharing.
+    let pool = JobserverPool::create_with_mode(dir.path(), 6, JobserverMode::ImplicitFirstToken, 0o660).unwrap();
+    assert_eq!(std::fs::metadata(pool.fifo_path()).unwrap().permissions().mode() & 0o777, 0o660);
     let held_by_parent = pool.try_acquire().unwrap().expect("parent guard acquired");
 
-    // Simulate a Make/Cargo child opening the FIFO via `--jobserver-auth=fifo:<path>`,
-    // consuming 2 tokens, and crashing without writing them back.
+    // Child A is a LIVE external Make/Cargo process holding 1 token.
+    let mut live_child_fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(pool.fifo_path())
+        .unwrap();
+    let mut live_child_token = [0_u8; 1];
+    live_child_fifo.read_exact(&mut live_child_token).unwrap();
+    assert_eq!(live_child_token, [JOBSERVER_TOKEN_BYTE]);
+
+    // Child B opens the FIFO, consumes 2 tokens, and crashes without writing them back.
     {
-        let mut child_fifo = std::fs::OpenOptions::new()
+        let mut crashed_child_fifo = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(pool.fifo_path())
             .unwrap();
         let mut leaked = [0_u8; 2];
-        child_fifo.read_exact(&mut leaked).unwrap();
+        crashed_child_fifo.read_exact(&mut leaked).unwrap();
         assert_eq!(leaked, [JOBSERVER_TOKEN_BYTE; 2]);
-        // Child exits/crashes here without writing tokens back.
     }
 
-    // With 1 live parent guard and 5 initial FIFO tokens, expected in FIFO is 4,
-    // but only 2 remain because the crashed child leaked 2 tokens.
-    let repair_report = pool.reconcile_tokens().unwrap();
-    assert_eq!(repair_report.in_flight_guards, 1);
-    assert_eq!(repair_report.expected, 4);
-    assert_eq!(repair_report.observed, 2);
-    assert_eq!(repair_report.repaired, 2);
-    assert!(!repair_report.is_healthy());
+    // State: capacity = 5, active_guards = 1, live_child = 1, crashed_child = 2, observed in FIFO = 1.
+    // Read-only inspect_health MUST NOT inject tokens (must not mistake live child for leaked).
+    let inspect = pool.inspect_health().unwrap();
+    assert_eq!(inspect.in_flight_guards, 1);
+    assert_eq!(inspect.expected, 4);
+    assert_eq!(inspect.observed, 1);
+    assert_eq!(inspect.repaired, 0);
+    assert!(!inspect.is_healthy());
 
-    // Subsequent reconciliation confirms full health.
-    let healthy_report = pool.reconcile_tokens().unwrap();
-    assert_eq!(healthy_report.expected, 4);
-    assert_eq!(healthy_report.observed, 4);
-    assert_eq!(healthy_report.repaired, 0);
-    assert!(healthy_report.is_healthy());
+    // Confirm FIFO still has exactly 1 byte (read-only inspection did not mutate it).
+    assert_eq!(pool.inspect_health().unwrap().observed, 1);
 
-    // Releasing the parent guard restores all 5 initial FIFO tokens.
+    // Explicitly reclaim ONLY the 2 tokens belonging to reaped crashed child B.
+    let reclaim_b = pool.reclaim_abandoned_tokens(2).unwrap();
+    assert_eq!(reclaim_b.in_flight_guards, 1);
+    assert_eq!(reclaim_b.expected, 4);
+    assert_eq!(reclaim_b.observed, 1);
+    assert_eq!(reclaim_b.repaired, 2);
+
+    // Now FIFO has 1 + 2 = 3 bytes, live child still holds 1, parent holds 1 -> total = 5!
+    assert_eq!(pool.inspect_health().unwrap().observed, 3);
+
+    // Live child A finishes and writes its 1 token back cleanly -> FIFO now has 4 bytes.
+    live_child_fifo.write_all(&live_child_token).unwrap();
+    drop(live_child_fifo);
+    let after_live_return = pool.inspect_health().unwrap();
+    assert_eq!(after_live_return.expected, 4);
+    assert_eq!(after_live_return.observed, 4);
+    assert_eq!(after_live_return.repaired, 0);
+    assert!(after_live_return.is_healthy());
+
+    // Over-reporting dead_child_tokens MUST be capacity-capped at 0 when FIFO + guards == capacity!
+    let over_report = pool.reclaim_abandoned_tokens(10).unwrap();
+    assert_eq!(over_report.repaired, 0);
+    assert_eq!(over_report.observed, 4);
+    assert!(over_report.is_healthy());
+
+    // Also test partial capacity cap: if 1 token is genuinely missing and caller over-reports 99,
+    // reclaim_abandoned_tokens injects at most 1 so observed + guards + repaired <= capacity (5).
+    {
+        let mut crashed_c = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(pool.fifo_path())
+            .unwrap();
+        let mut one = [0_u8; 1];
+        crashed_c.read_exact(&mut one).unwrap();
+    }
+    let capped_report = pool.reclaim_abandoned_tokens(99).unwrap();
+    assert_eq!(capped_report.observed, 3);
+    assert_eq!(capped_report.in_flight_guards, 1);
+    assert_eq!(capped_report.repaired, 1);
+    assert_eq!(capped_report.observed + capped_report.in_flight_guards + capped_report.repaired, 5);
+
+    // Releasing the parent guard restores exact 5 initial FIFO tokens (never 6+).
     drop(held_by_parent);
     let final_guard = pool.acquire_many(5).unwrap().expect("all 5 FIFO tokens available");
     assert_eq!(final_guard.token_count(), 5);
+    assert!(pool.try_acquire().unwrap().is_none(), "pool must never be oversubscribed beyond capacity");
 }
 
 #[tokio::test]

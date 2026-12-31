@@ -136,17 +136,22 @@ fn read_your_writes_coherence_serves_in_flight_entries_before_flush() {
         .expect("enqueue manifest v2");
 
     // Read-your-writes coherence: every in-flight entry is immediately readable with exact bytes.
+    // `o/in-flight-1` already completed local `TieredPackStore::put` and released its pending/queued
+    // slot BEFORE entering the slow remote mirror hook (HIGH-4), while `o/in-flight-2` and
+    // `m/build-head` are served directly from the in-memory pending table.
     assert_eq!(queue.get("o/in-flight-1").expect("get 1"), Some(payload_1.clone()));
     assert_eq!(queue.get("o/in-flight-2").expect("get 2"), Some(payload_2.clone()));
     assert_eq!(queue.get("m/build-head").expect("get manifest"), Some(manifest_v2.clone()));
 
     let before_flush = queue.stats();
-    assert!(
-        before_flush.pending_read_hits >= 3,
-        "expected >= 3 pending read hits before flush, got {}",
+    assert_eq!(
+        before_flush.pending_read_hits, 2,
+        "expected 2 pending read hits (o/in-flight-2 + m/build-head) while o/in-flight-1 is already on disk, got {}",
         before_flush.pending_read_hits
     );
-    assert!(before_flush.queued_entries >= 3);
+    // `o/in-flight-1` was released before remote mirror I/O; 3 queued writes remain
+    // (o/in-flight-2, m/build-head v1, m/build-head v2).
+    assert_eq!(before_flush.queued_entries, 3);
     assert!(before_flush.queued_bytes > 0);
 
     // Unblock worker and flush to completion.
@@ -371,16 +376,23 @@ fn backpressure_reject_queue_full_and_sync_fallback() {
 
     reject_queue.enqueue_put("o/r1", vec![1_u8; 50], Mutability::Immutable).expect("enqueue r1");
     gate1.wait_for_arrivals(1);
+    // HIGH-4: r1 already finished local TieredPackStore::put and released its queued slot
+    // BEFORE running the slow remote mirror hook!
+    assert_eq!(reject_queue.stats().queued_entries, 0);
+    assert_eq!(reject_queue.stats().queued_bytes, 0);
+
+    // Worker is busy in r1's mirror hook, so r2 stays queued (1/2 entries, 50/120 bytes).
+    reject_queue.enqueue_put("o/r2", vec![2_u8; 50], Mutability::Immutable).expect("enqueue r2");
 
     // Byte cap: 50 + 80 = 130 > 120 -> rejected immediately.
     let byte_full = reject_queue.enqueue_put("o/r-too-big-for-queue", vec![9_u8; 80], Mutability::Immutable);
     assert!(matches!(byte_full, Err(AsyncPutError::QueueFull { .. })));
 
     // 50 + 50 = 100 <= 120 and 2 <= 2 -> accepted.
-    reject_queue.enqueue_put("o/r2", vec![2_u8; 50], Mutability::Immutable).expect("enqueue r2");
+    reject_queue.enqueue_put("o/r3", vec![3_u8; 50], Mutability::Immutable).expect("enqueue r3");
 
     // Entry cap: 3 > 2 -> rejected immediately.
-    let entry_full = reject_queue.enqueue_put("o/r3", vec![3_u8; 10], Mutability::Immutable);
+    let entry_full = reject_queue.enqueue_put("o/r4", vec![4_u8; 10], Mutability::Immutable);
     assert!(matches!(entry_full, Err(AsyncPutError::QueueFull { .. })));
 
     let rstats_before = reject_queue.stats();
@@ -391,13 +403,17 @@ fn backpressure_reject_queue_full_and_sync_fallback() {
     reject_queue.flush();
     assert_eq!(store1.get("o/r1").expect("r1"), Some(vec![1_u8; 50]));
     assert_eq!(store1.get("o/r2").expect("r2"), Some(vec![2_u8; 50]));
-    assert_eq!(store1.get("o/r3").expect("r3"), None);
+    assert_eq!(store1.get("o/r3").expect("r3"), Some(vec![3_u8; 50]));
+    assert_eq!(store1.get("o/r4").expect("r4"), None);
     assert_eq!(store1.get("o/r-too-big-for-queue").expect("r-big"), None);
 
-    // 2. SyncFallback (persists synchronously on caller thread when queue is full).
+    // 2. SyncFallback (persists synchronously on caller thread when queue is full and invokes
+    //    RemoteMirrorHook too).
     let (_dir2, store2) = open_store(64 * 1024, None, 4096);
     let gate2 = TestGate::new();
     let hook_gate2 = Arc::clone(&gate2);
+    let fallback_mirrored = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fallback_mirrored_hook = Arc::clone(&fallback_mirrored);
     let fallback_queue = AsyncPutQueue::with_remote_mirror(
         Arc::clone(&store2),
         AsyncPutQueueConfig {
@@ -406,8 +422,11 @@ fn backpressure_reject_queue_full_and_sync_fallback() {
             worker_threads: 1,
             backpressure: PutBackpressurePolicy::SyncFallback,
         },
-        Arc::new(move |_, _| {
-            hook_gate2.arrive_and_wait();
+        Arc::new(move |key, _| {
+            if key == "o/s1" {
+                hook_gate2.arrive_and_wait();
+            }
+            fallback_mirrored_hook.lock().expect("lock mirrored").push(key.to_string());
             Ok(())
         }),
     )
@@ -415,32 +434,42 @@ fn backpressure_reject_queue_full_and_sync_fallback() {
 
     fallback_queue.enqueue_put("o/s1", vec![10_u8; 40], Mutability::Immutable).expect("enqueue s1");
     gate2.wait_for_arrivals(1);
+    // s1 released its queue slot before entering the slow mirror hook; enqueue s2 to fill 1/1.
+    let s2_out = fallback_queue
+        .enqueue_put("o/s2-queued", vec![15_u8; 40], Mutability::Immutable)
+        .expect("enqueue s2");
+    assert!(matches!(s2_out, EnqueueOutcome::Queued { .. }));
 
-    // Queue is full (1/1 entries): next put MUST fall back to synchronous local persistence.
+    // Queue is full (1/1 entries): next put MUST fall back to synchronous local persistence AND
+    // invoke the RemoteMirrorHook.
     let sync_out = fallback_queue
-        .enqueue_put("o/s2", vec![20_u8; 40], Mutability::Immutable)
-        .expect("sync fallback s2");
+        .enqueue_put("o/s3-sync", vec![20_u8; 40], Mutability::Immutable)
+        .expect("sync fallback s3");
     assert!(matches!(sync_out, EnqueueOutcome::PersistedSync(PutOutcome::Inserted { .. })));
 
-    // Entry s2 is ALREADY persisted on disk even while worker is still blocked on s1!
-    assert_eq!(store2.get("o/s2").expect("store s2"), Some(vec![20_u8; 40]));
+    // Entry s3 is ALREADY persisted on disk AND mirrored even while worker is still blocked on s1!
+    assert_eq!(store2.get("o/s3-sync").expect("store s3"), Some(vec![20_u8; 40]));
 
     // Also test byte-cap SyncFallback when a single entry exceeds max_queued_bytes (but <=
     // max_entry_bytes).
     let sync_big = fallback_queue
-        .enqueue_put("o/s3-big", vec![30_u8; 150], Mutability::Immutable)
-        .expect("sync fallback s3-big");
+        .enqueue_put("o/s4-big", vec![30_u8; 150], Mutability::Immutable)
+        .expect("sync fallback s4-big");
     assert!(matches!(sync_big, EnqueueOutcome::PersistedSync(PutOutcome::Inserted { .. })));
-    assert_eq!(store2.get("o/s3-big").expect("store s3-big"), Some(vec![30_u8; 150]));
+    assert_eq!(store2.get("o/s4-big").expect("store s4-big"), Some(vec![30_u8; 150]));
 
     let fstats_before = fallback_queue.stats();
     assert_eq!(fstats_before.sync_fallbacks, 2);
     assert_eq!(fstats_before.rejected_full, 0);
+    assert_eq!(fstats_before.remote_mirror_ok, 2);
 
     gate2.release();
     fallback_queue.flush();
     assert_eq!(store2.get("o/s1").expect("store s1"), Some(vec![10_u8; 40]));
-    assert_eq!(fallback_queue.stats().total_persisted, 3);
+    assert_eq!(store2.get("o/s2-queued").expect("store s2"), Some(vec![15_u8; 40]));
+    assert_eq!(fallback_queue.stats().total_persisted, 4);
+    assert_eq!(fallback_queue.stats().remote_mirror_ok, 4);
+    assert_eq!(fallback_mirrored.lock().expect("lock mirrored").len(), 4);
 }
 
 #[test]
@@ -555,5 +584,133 @@ fn multi_worker_concurrent_puts_and_drop_drains_cleanly() {
             assert_eq!(store.get(&key).expect("persisted after drop"), Some(expected));
         }
     }
-    assert!(mirror_count.load(Ordering::Relaxed) <= 100);
+    assert_eq!(mirror_count.load(Ordering::Relaxed), 100);
+}
+
+#[test]
+fn oversized_entries_skip_without_self_eviction_and_direct_cold_writes_preserve_hot() {
+    // 1. Hot-only store: entry larger than hot_budget_bytes returns SkippedExceedsBudget without
+    //    writing, self-evicting, or evicting existing hot entries.
+    let (_dir_hot_only, hot_only) = open_store(64, None, 1024);
+    let existing = vec![0x11_u8; 48];
+    assert!(matches!(
+        hot_only.put("o/existing-hot", &existing, Mutability::Immutable).expect("put existing"),
+        PutOutcome::Inserted { .. }
+    ));
+
+    let too_big = vec![0x22_u8; 100];
+    let skipped = hot_only.put("o/too-big-hot-only", &too_big, Mutability::Immutable).expect("put oversized");
+    assert_eq!(skipped, PutOutcome::SkippedExceedsBudget);
+    assert_eq!(hot_only.get("o/too-big-hot-only").expect("get oversized"), None);
+    assert_eq!(hot_only.get("o/existing-hot").expect("existing preserved"), Some(existing.clone()));
+    let hot_only_stats = hot_only.stats();
+    assert_eq!(hot_only_stats.hot_entries, 1);
+    assert_eq!(hot_only_stats.hot_bytes, 48);
+    assert_eq!(hot_only_stats.evictions, 0);
+
+    // 2. Two-tier store (hot=64, cold=128):
+    //    - 100B entry (> hot, <= cold) writes directly to cold tier without demoting hot entries.
+    //    - 200B entry (> hot and > cold) returns SkippedExceedsBudget without touching hot or cold.
+    let (_dir_tiered, tiered) = open_store(64, Some(128), 1024);
+    assert!(matches!(
+        tiered.put("o/hot-keep", &existing, Mutability::Immutable).expect("put hot"),
+        PutOutcome::Inserted { .. }
+    ));
+
+    let cold_direct = vec![0x33_u8; 100];
+    let cold_out = tiered.put("o/cold-direct", &cold_direct, Mutability::Immutable).expect("put direct cold");
+    assert!(matches!(cold_out, PutOutcome::Inserted { .. }));
+    assert_eq!(tiered.metadata("o/cold-direct").expect("cold meta").tier, PackTier::Cold);
+    assert_eq!(tiered.metadata("o/hot-keep").expect("hot meta").tier, PackTier::Hot);
+    assert_eq!(tiered.get("o/cold-direct").expect("get cold direct"), Some(cold_direct.clone()));
+    assert_eq!(tiered.stats().demotions, 0);
+    assert_eq!(tiered.stats().evictions, 0);
+
+    let exceeds_both = vec![0x44_u8; 200];
+    let skipped_both = tiered.put("o/exceeds-both", &exceeds_both, Mutability::Immutable).expect("put exceeds both");
+    assert_eq!(skipped_both, PutOutcome::SkippedExceedsBudget);
+    assert_eq!(tiered.get("o/exceeds-both").expect("get exceeds both"), None);
+    assert_eq!(tiered.get("o/hot-keep").expect("hot intact"), Some(existing));
+    assert_eq!(tiered.get("o/cold-direct").expect("cold intact"), Some(cold_direct));
+    assert_eq!(tiered.stats().evictions, 0);
+}
+
+#[test]
+fn sync_fallback_tracks_in_flight_for_flush_barrier_and_preserves_manifest_order() {
+    let (_dir, store) = open_store(64 * 1024, None, 4096);
+    let sync_mirror_gate = TestGate::new();
+    let mirror_order = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+
+    let gate_hook = Arc::clone(&sync_mirror_gate);
+    let order_hook = Arc::clone(&mirror_order);
+    let queue = Arc::new(
+        AsyncPutQueue::with_remote_mirror(
+            Arc::clone(&store),
+            AsyncPutQueueConfig {
+                max_queued_entries: 4,
+                // Small byte cap so v1 (64B) triggers SyncFallback, while v2 (16B) fits in queue.
+                max_queued_bytes: 32,
+                worker_threads: 1,
+                backpressure: PutBackpressurePolicy::SyncFallback,
+            },
+            Arc::new(move |key, val| {
+                if val.len() == 64 {
+                    gate_hook.arrive_and_wait();
+                }
+                order_hook.lock().expect("lock order").push((key.to_string(), val.to_vec()));
+                Ok(())
+            }),
+        )
+        .expect("create queue"),
+    );
+
+    let v1 = vec![b'1'; 64];
+    let v2 = vec![b'2'; 16];
+
+    // Thread 1 triggers SyncFallback for m/order (64B > 32B) and pauses inside RemoteMirrorHook.
+    let q_sync = Arc::clone(&queue);
+    let v1_clone = v1.clone();
+    let sync_thread = thread::spawn(move || {
+        let out = q_sync.enqueue_put("m/order", v1_clone, Mutability::Manifest).expect("sync fallback v1");
+        assert!(matches!(out, EnqueueOutcome::PersistedSync(PutOutcome::Inserted { .. })));
+    });
+
+    // Wait until SyncFallback is inside RemoteMirrorHook (in_flight_keys + in_flight_seqs active).
+    sync_mirror_gate.wait_for_arrivals(1);
+
+    // Enqueue v2 (16B <= 32B) into the async queue while SyncFallback for v1 is still in-flight.
+    // Because v1 holds `in_flight_keys`, the worker MUST NOT run v2 until v1 finishes!
+    let v2_out = queue.enqueue_put("m/order", v2.clone(), Mutability::Manifest).expect("enqueue v2");
+    assert!(matches!(v2_out, EnqueueOutcome::Queued { .. }));
+
+    // Launch flush() on another thread: it MUST block until both SyncFallback (v1) and v2 finish!
+    let flush_done = Arc::new(AtomicUsize::new(0));
+    let q_flush = Arc::clone(&queue);
+    let flush_done_clone = Arc::clone(&flush_done);
+    let flush_thread = thread::spawn(move || {
+        q_flush.flush();
+        flush_done_clone.store(1, Ordering::SeqCst);
+    });
+
+    // Give the worker and flusher a brief window; neither may overtake the gated SyncFallback.
+    thread::sleep(std::time::Duration::from_millis(25));
+    assert_eq!(flush_done.load(Ordering::SeqCst), 0, "flush() must wait for in-flight SyncFallback");
+    assert!(
+        mirror_order.lock().expect("lock order").is_empty(),
+        "v2 must not overtake in-flight SyncFallback v1"
+    );
+
+    // Release SyncFallback's mirror gate; both threads complete in strict v1 -> v2 order.
+    sync_mirror_gate.release();
+    sync_thread.join().expect("join sync thread");
+    flush_thread.join().expect("join flush thread");
+
+    assert_eq!(flush_done.load(Ordering::SeqCst), 1);
+    assert_eq!(store.get("m/order").expect("final manifest"), Some(v2.clone()));
+    let observed = mirror_order.lock().expect("lock order").clone();
+    assert_eq!(observed, vec![("m/order".to_string(), v1), ("m/order".to_string(), v2)]);
+    let stats = queue.stats();
+    assert_eq!(stats.sync_fallbacks, 1);
+    assert_eq!(stats.total_persisted, 2);
+    assert_eq!(stats.remote_mirror_ok, 2);
 }

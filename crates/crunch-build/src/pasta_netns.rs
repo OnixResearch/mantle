@@ -14,7 +14,8 @@
 //! - blocks all host loopback TCP (`-T none`) unless an explicit loopback proxy is configured via
 //!   standard proxy environment variables, in which case ONLY the exact deduplicated TCP port(s)
 //!   are forwarded (`-T <port>`),
-//! - forwards configured sandbox DNS nameservers (`--dns-forward <ip>`),
+//! - forwards at most one guest-side sandbox DNS nameserver (`--dns-forward <ip>`), recording any
+//!   remaining nameservers in diagnostics rather than emitting invalid duplicate flags,
 //! - redacts proxy credentials from all audit summaries and diagnostics, and
 //! - fails closed when `pasta` is unavailable unless the caller explicitly enables
 //!   `allow_host_fallback` or `FodNetworkIsolationMode::HostUnisolated`.
@@ -24,6 +25,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -259,6 +261,12 @@ pub struct PastaIsolationReport {
     pub host_loopback_blocked: bool,
     pub forwarded_loopback_ports: Vec<u16>,
     pub dns_forward_servers: Vec<IpAddr>,
+    /// Single guest-side DNS forward IP emitted via `--dns-forward <ip>` when isolated.
+    pub active_dns_forward: Option<IpAddr>,
+    /// Additional configured DNS nameservers not emitted as duplicate `--dns-forward` flags.
+    pub unforwarded_dns_servers: Vec<IpAddr>,
+    /// Diagnostic messages describing any additional nameservers omitted from `--dns-forward`.
+    pub dns_forward_diagnostics: Vec<String>,
     pub redacted_proxy_summary: Vec<RedactedProxySummary>,
     pub abstract_socket_mitigation: AbstractSocketMitigation,
     pub fallback_report: Option<PastaFallbackReport>,
@@ -307,6 +315,8 @@ impl PastaIsolationReport {
             ),
         };
         let host_loopback_blocked = isolated_netns && forwarded_loopback_ports.is_empty();
+        let (active_dns_forward, unforwarded_dns_servers, dns_forward_diagnostics) =
+            plan_dns_forward_diagnostics(isolated_netns, &dns_forward_servers);
         Self {
             schema: PASTA_ISOLATION_SCHEMA.to_string(),
             mode: mode.clone(),
@@ -314,6 +324,9 @@ impl PastaIsolationReport {
             host_loopback_blocked,
             forwarded_loopback_ports,
             dns_forward_servers,
+            active_dns_forward,
+            unforwarded_dns_servers,
+            dns_forward_diagnostics,
             redacted_proxy_summary: proxy_analysis.redacted_proxy_summary.clone(),
             abstract_socket_mitigation,
             fallback_report,
@@ -333,8 +346,15 @@ pub struct PastaLaunchSpec {
     pub loopback_proxies: Vec<LoopbackProxyForward>,
     /// Deduplicated, sorted TCP ports forwarded into the namespace (bounded to `<= 16`).
     pub forwarded_ports: Vec<u16>,
-    /// Deduplicated custom DNS servers forwarded via `--dns-forward <ip>`.
+    /// Deduplicated custom DNS servers configured for this launch.
     pub dns_servers: Vec<IpAddr>,
+    /// Single guest-side DNS forward IP passed via `--dns-forward <ip>` (at most one).
+    pub active_dns_forward: Option<IpAddr>,
+    /// Additional configured DNS nameservers recorded in diagnostics rather than emitted as
+    /// invalid duplicate `--dns-forward` flags.
+    pub unforwarded_dns_servers: Vec<IpAddr>,
+    /// Diagnostic messages describing any remaining nameservers omitted from `--dns-forward`.
+    pub dns_forward_diagnostics: Vec<String>,
     /// Credentials-redacted audit summary of all active proxy environment variables.
     pub redacted_proxy_summary: Vec<RedactedProxySummary>,
     /// Explicit abstract Unix domain socket mitigation metadata.
@@ -457,7 +477,8 @@ impl PastaFodPlan {
 /// - `-t none -u none`
 /// - `-T <port>` for each unique detected loopback proxy port, or `-T none` when none exist
 /// - `-U none`
-/// - `--dns-forward <ip>` for each configured sandbox DNS nameserver
+/// - `--dns-forward <ip>` for at most one guest-side sandbox DNS nameserver (recording any
+///   remaining nameservers in diagnostics)
 /// - `-- <wrapped_command...>`
 pub fn plan_pasta_fod_launch(
     mode: &FodNetworkIsolationMode,
@@ -487,7 +508,9 @@ pub fn plan_pasta_fod_launch_with_extra_ports(
 
     match mode {
         FodNetworkIsolationMode::Pasta { .. } => {
-            let pasta_args = build_pasta_argv(&forwarded_ports, &deduped_dns, command_and_args);
+            let (active_dns_forward, unforwarded_dns_servers, dns_forward_diagnostics) =
+                plan_dns_forward_diagnostics(true, &deduped_dns);
+            let pasta_args = build_pasta_argv(&forwarded_ports, active_dns_forward, command_and_args);
             Ok(PastaLaunchSpec {
                 mode: mode.clone(),
                 pasta_args,
@@ -495,6 +518,9 @@ pub fn plan_pasta_fod_launch_with_extra_ports(
                 loopback_proxies: proxy_analysis.loopback_forwards,
                 forwarded_ports,
                 dns_servers: deduped_dns,
+                active_dns_forward,
+                unforwarded_dns_servers,
+                dns_forward_diagnostics,
                 redacted_proxy_summary: proxy_analysis.redacted_proxy_summary,
                 abstract_socket_mitigation: AbstractSocketMitigation::isolated_by_pasta(),
             })
@@ -506,6 +532,9 @@ pub fn plan_pasta_fod_launch_with_extra_ports(
             loopback_proxies: proxy_analysis.loopback_forwards,
             forwarded_ports: Vec::new(),
             dns_servers: deduped_dns,
+            active_dns_forward: None,
+            unforwarded_dns_servers: Vec::new(),
+            dns_forward_diagnostics: Vec::new(),
             redacted_proxy_summary: proxy_analysis.redacted_proxy_summary,
             abstract_socket_mitigation: AbstractSocketMitigation::unisolated(
                 "explicit HostUnisolated mode requested; abstract Unix domain sockets are not isolated",
@@ -576,9 +605,26 @@ where I: IntoIterator<Item = (&'a str, &'a str)> {
 /// Parse a single proxy URL string, strictly classifying loopback targets
 /// (`localhost`, `127.0.0.0/8`, `::1`, and IPv4-mapped loopback), validating the scheme
 /// and TCP port, and redacting credentials.
+///
+/// Scheme-less proxy authorities such as `127.0.0.1:3128`, `localhost:8118`, or `[::1]:1080`
+/// are normalized by prepending `http://` (matching `curl`/Go/Python proxy env semantics),
+/// while explicit unsafe schemes (`file://`, `unix://`, `udp://`, `javascript:...`) are rejected.
 pub fn parse_proxy_url(env_var: &str, raw_url: &str) -> Result<RedactedProxySummary, PastaNetnsError> {
     assert!(!env_var.is_empty(), "proxy environment variable name must not be empty");
-    let parsed = Url::parse(raw_url.trim()).map_err(|err| PastaNetnsError::InvalidProxyUrl {
+    let trimmed = raw_url.trim();
+    let candidate = if trimmed.contains("://") {
+        std::borrow::Cow::Borrowed(trimmed)
+    } else if has_missing_host_after_userinfo(trimmed) {
+        return Err(PastaNetnsError::InvalidProxyUrl {
+            env_var: env_var.to_string(),
+            detail: "proxy URL must specify a host".to_string(),
+        });
+    } else if is_schemeless_proxy_authority(trimmed) {
+        std::borrow::Cow::Owned(format!("http://{trimmed}"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let parsed = Url::parse(&candidate).map_err(|err| PastaNetnsError::InvalidProxyUrl {
         env_var: env_var.to_string(),
         detail: err.to_string(),
     })?;
@@ -761,7 +807,30 @@ fn deduplicate_dns_servers(dns_servers: &[IpAddr]) -> Result<Vec<IpAddr>, PastaN
     Ok(deduped)
 }
 
-fn build_pasta_argv(forwarded_ports: &[u16], dns_servers: &[IpAddr], command_and_args: &[String]) -> Vec<String> {
+fn plan_dns_forward_diagnostics(isolated: bool, dns_servers: &[IpAddr]) -> (Option<IpAddr>, Vec<IpAddr>, Vec<String>) {
+    if !isolated || dns_servers.is_empty() {
+        return (None, Vec::new(), Vec::new());
+    }
+    let primary = dns_servers[0];
+    let remaining = dns_servers[1..].to_vec();
+    let diagnostics = if remaining.is_empty() {
+        Vec::new()
+    } else {
+        let extra_list = remaining.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        vec![format!(
+            "pasta accepts at most one --dns-forward guest IP; forwarding {primary} and recording {} additional \
+             nameserver(s) in diagnostics only: {extra_list}",
+            remaining.len()
+        )]
+    };
+    (Some(primary), remaining, diagnostics)
+}
+
+fn build_pasta_argv(
+    forwarded_ports: &[u16],
+    active_dns_forward: Option<IpAddr>,
+    command_and_args: &[String],
+) -> Vec<String> {
     debug_assert!(!command_and_args.is_empty(), "command_and_args must not be empty");
     debug_assert!(
         forwarded_ports.len() <= MAX_FORWARDED_PROXY_PORTS,
@@ -791,7 +860,7 @@ fn build_pasta_argv(forwarded_ports: &[u16], dns_servers: &[IpAddr], command_and
     args.push("-U".to_string());
     args.push("none".to_string());
 
-    for &dns_ip in dns_servers {
+    if let Some(dns_ip) = active_dns_forward {
         args.push("--dns-forward".to_string());
         args.push(dns_ip.to_string());
     }
@@ -799,6 +868,49 @@ fn build_pasta_argv(forwarded_ports: &[u16], dns_servers: &[IpAddr], command_and
     args.push("--".to_string());
     args.extend(command_and_args.iter().cloned());
     args
+}
+
+fn has_missing_host_after_userinfo(trimmed: &str) -> bool {
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    authority
+        .rsplit_once('@')
+        .is_some_and(|(_, host_port)| host_port.is_empty() || host_port.starts_with(':'))
+}
+
+fn is_schemeless_proxy_authority(trimmed: &str) -> bool {
+    if trimmed.contains("://") || trimmed.starts_with('/') {
+        return false;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((addr, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    if host_port.parse::<Ipv4Addr>().is_ok()
+        || host_port.eq_ignore_ascii_case("localhost")
+        || host_port.eq_ignore_ascii_case("localhost.")
+    {
+        return true;
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        return !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
@@ -921,8 +1033,13 @@ mod tests {
         ];
         let spec = plan_pasta_fod_launch(&FodNetworkIsolationMode::default(), &[], &dns, &cmd()).unwrap();
         assert_eq!(spec.dns_servers, vec![dns[0], dns[1]]);
-        assert!(spec.pasta_args.windows(2).any(|w| w == ["--dns-forward", "10.53.0.2"]));
-        assert!(spec.pasta_args.windows(2).any(|w| w == ["--dns-forward", "2001:db8::53"]));
+        assert_eq!(spec.active_dns_forward, Some(dns[0]));
+        assert_eq!(spec.unforwarded_dns_servers, vec![dns[1]]);
+        assert_eq!(spec.dns_forward_diagnostics.len(), 1);
+        assert!(spec.dns_forward_diagnostics[0].contains("2001:db8::53"));
+        let dns_flags: Vec<&str> =
+            spec.pasta_args.windows(2).filter(|w| w[0] == "--dns-forward").map(|w| w[1].as_str()).collect();
+        assert_eq!(dns_flags, vec!["10.53.0.2"]);
 
         let too_many: Vec<IpAddr> = (1..=9).map(|octet| IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet))).collect();
         let err = plan_pasta_fod_launch(&FodNetworkIsolationMode::default(), &[], &too_many, &cmd()).unwrap_err();
