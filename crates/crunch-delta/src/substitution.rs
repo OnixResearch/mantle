@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -9,6 +11,8 @@ use snix_castore::B3Digest;
 use snix_castore::Node;
 use snix_store::path_info::PathInfo;
 
+use crate::BaseRelativeBlobEntry;
+use crate::BaseRelativeManifestV2;
 use crate::BenchCase;
 use crate::ChunkProfileWire;
 use crate::ClosureFixture;
@@ -17,7 +21,17 @@ use crate::NegotiatedProtocol;
 use crate::NegotiationError;
 use crate::NegotiationOffer;
 use crate::OutputFixture;
+use crate::PlannedRangeKind;
 use crate::ReceiverManifest;
+use crate::StaticHttpBlobSource;
+use crate::StaticHttpBlobStrategy;
+use crate::StaticHttpFallbackSource;
+use crate::StaticHttpFetchLimits;
+use crate::StaticHttpFetchPlan;
+use crate::ZstdPatchCoreError;
+use crate::ZstdPatchError;
+use crate::ZstdPatchLimits;
+use crate::blake3_digest;
 use crate::build_receiver_manifest;
 use crate::chunk_profile_wire_v1;
 use crate::model::b3_digest_from_delta;
@@ -29,6 +43,11 @@ use crate::model::manifest_insert_known_blob;
 use crate::model::manifest_insert_known_chunk;
 use crate::model::new_receiver_manifest;
 use crate::negotiate_protocol;
+use crate::plan_static_http_fetch;
+use crate::zstd_patch::DeltaFallbackReason as ZstdPatchFallbackReason;
+use crate::zstd_patch::StaticHttpBlobApplyOutcome;
+use crate::zstd_patch::apply_static_http_blob_with_fallback;
+use crate::zstd_patch::decode_and_verify_zstd_patch_delta;
 
 pub const MAX_ACTIVE_DIRECTORY_WINDOWS: u32 = 8;
 #[cfg(test)]
@@ -56,6 +75,16 @@ impl DeltaHttpEndpoints {
             stream_path: format!("{base}/delta/stream"),
         }
     }
+
+    /// Relative HTTP path for `manifest.v2` base-relative `zstd --patch-from`
+    /// manifests under the same cache authority.
+    pub fn zstd_patch_manifest_path(&self) -> String {
+        let base = self
+            .capability_path
+            .strip_suffix("/delta/capabilities")
+            .unwrap_or_else(|| self.capability_path.trim_end_matches('/'));
+        format!("{base}/delta/manifest.v2")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +100,12 @@ impl DeltaCapabilityAdvertisement {
             supported_versions: self.supported_versions.clone(),
             supported_chunk_profiles: self.supported_chunk_profiles.clone(),
         }
+    }
+
+    /// Returns whether this advertisement supports `delta.v1` `zstd --patch-from`
+    /// substitution (defaults to `true` whenever protocol v1 is advertised).
+    pub fn zstd_patch_v1(&self) -> bool {
+        self.supported_versions.contains(&crate::PROTOCOL_VERSION_V1)
     }
 }
 
@@ -177,6 +212,18 @@ impl RetainedContentStore {
         self.chunks.insert(digest, bytes);
     }
 
+    pub fn retain_blob_by_raw_digest(&mut self, digest: [u8; 32], bytes: Vec<u8>) {
+        self.full_blobs.insert(B3Digest::from(&digest), bytes);
+    }
+
+    pub fn load_blob_by_raw_digest(&self, digest: [u8; 32]) -> Option<Vec<u8>> {
+        self.full_blobs.get(&B3Digest::from(&digest)).cloned()
+    }
+
+    pub fn local_blob_digests(&self) -> BTreeSet<[u8; 32]> {
+        self.full_blobs.keys().map(|digest| (*digest).into()).collect()
+    }
+
     fn has_blob(&self, digest: &B3Digest) -> bool {
         self.full_blobs.contains_key(digest)
     }
@@ -184,6 +231,291 @@ impl RetainedContentStore {
     fn has_chunk(&self, digest: &B3Digest) -> bool {
         self.chunks.contains_key(digest)
     }
+}
+
+/// Verified outcome of substituting a `manifest.v2` base-relative closure via
+/// `zstd --patch-from` (`delta.v1`) with deterministic chunk/NAR fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZstdPatchSubstitutionOutcome {
+    pub plan: StaticHttpFetchPlan,
+    pub reconstructed_blobs: BTreeMap<String, Vec<u8>>,
+    pub wire_bytes: u64,
+    pub raw_bytes: u64,
+    pub patch_hits: u64,
+    pub elided_count: u64,
+    pub fallback_count: u64,
+    pub fallback_reasons: Vec<(String, ZstdPatchFallbackReason)>,
+}
+
+impl ZstdPatchSubstitutionOutcome {
+    /// Net wire bytes avoided relative to transferring raw target blobs.
+    pub fn saved_bytes(&self) -> u64 {
+        self.raw_bytes.saturating_sub(self.wire_bytes)
+    }
+}
+
+/// Configurable substitution client wiring `zstd --patch-from` (`delta.v1`)
+/// planning, reconstruction, and fail-closed fallback against `DeltaReceiverState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaSubstitutionClient {
+    pub zstd_patch_v1: bool,
+    pub limits: StaticHttpFetchLimits,
+}
+
+impl Default for DeltaSubstitutionClient {
+    fn default() -> Self {
+        Self {
+            zstd_patch_v1: true,
+            limits: StaticHttpFetchLimits::default(),
+        }
+    }
+}
+
+impl DeltaSubstitutionClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_zstd_patch_v1(mut self, enabled: bool) -> Self {
+        self.zstd_patch_v1 = enabled;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: StaticHttpFetchLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn plan_zstd_patch_fetch(
+        &self,
+        manifest: &BaseRelativeManifestV2,
+        receiver: &DeltaReceiverState,
+    ) -> Result<StaticHttpFetchPlan, DeltaSubstitutionError> {
+        let local_have = receiver.local_blob_digests();
+        Ok(plan_static_http_fetch(manifest, &local_have, &self.limits)?)
+    }
+
+    /// Reconstruct a single [`BaseRelativeBlobEntry`] via `delta.v1`
+    /// `zstd --patch-from` when enabled and a local base digest exists,
+    /// falling back deterministically to verified chunk/NAR bytes on any
+    /// missing base, digest mismatch, decompression bomb, or HTTP error.
+    pub fn fetch_blob_zstd_patch_or_fallback<FPatch, FFallback>(
+        &self,
+        entry: &BaseRelativeBlobEntry,
+        receiver: &mut DeltaReceiverState,
+        mut fetch_patch_bytes: FPatch,
+        mut fetch_fallback_bytes: FFallback,
+    ) -> Result<StaticHttpBlobApplyOutcome, DeltaSubstitutionError>
+    where
+        FPatch: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+        FFallback: FnMut(
+            &BaseRelativeBlobEntry,
+            &ZstdPatchFallbackReason,
+        ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError>,
+    {
+        if !self.zstd_patch_v1 {
+            return apply_forced_fallback_blob(entry, &self.limits.patch_limits, receiver, &mut fetch_fallback_bytes);
+        }
+        let outcome = apply_static_http_blob_with_fallback(
+            entry,
+            &self.limits.patch_limits,
+            |base_digest| receiver.retained.load_blob_by_raw_digest(base_digest),
+            |pack, off, len| fetch_patch_bytes(pack, off, len),
+            |blob_entry, reason| fetch_fallback_bytes(blob_entry, reason),
+        )?;
+        receiver.retained.retain_blob_by_raw_digest(entry.target_digest, outcome.bytes.clone());
+        Ok(outcome)
+    }
+
+    /// Plan and execute a full [`BaseRelativeManifestV2`] substitution against
+    /// `receiver`, coalescing HTTP byte ranges, decoding `ZstdPatchRange`
+    /// entries with fail-closed verification, and automatically falling back
+    /// to chunk/NAR payloads on any error.
+    pub fn fetch_with_zstd_patch_manifest<FRange, FFallback>(
+        &self,
+        manifest: &BaseRelativeManifestV2,
+        receiver: &mut DeltaReceiverState,
+        mut fetch_http_range: FRange,
+        mut fetch_fallback_bytes: FFallback,
+    ) -> Result<ZstdPatchSubstitutionOutcome, DeltaSubstitutionError>
+    where
+        FRange: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+        FFallback: FnMut(
+            &BaseRelativeBlobEntry,
+            &ZstdPatchFallbackReason,
+        ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError>,
+    {
+        let plan = self.plan_zstd_patch_fetch(manifest, receiver)?;
+        let (mut prefetched_patch_slices, mut prefetched_chunk_slices, mut wire_bytes) = if self.zstd_patch_v1 {
+            execute_planned_http_ranges(&plan, &mut fetch_http_range)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), 0_u64)
+        };
+
+        let mut reconstructed_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut raw_bytes: u64 = 0;
+        let mut patch_hits: u64 = 0;
+        let mut fallback_count: u64 = 0;
+        let mut fallback_reasons: Vec<(String, ZstdPatchFallbackReason)> = Vec::new();
+        let elided_count = u64::try_from(manifest.elided_unchanged_paths.len()).unwrap_or(u64::MAX);
+
+        for entry in &manifest.changed_blobs {
+            raw_bytes = raw_bytes.saturating_add(entry.target_size);
+
+            if let Some(local_bytes) = receiver.retained.load_blob_by_raw_digest(entry.target_digest)
+                && (local_bytes.len() as u64) == entry.target_size
+                && blake3_digest(&local_bytes) == entry.target_digest
+            {
+                reconstructed_blobs.insert(entry.path.clone(), local_bytes);
+                continue;
+            }
+
+            let outcome = if !self.zstd_patch_v1 {
+                apply_forced_fallback_blob(entry, &self.limits.patch_limits, receiver, &mut fetch_fallback_bytes)?
+            } else {
+                let mut prefetched_patch = prefetched_patch_slices.remove(&entry.path);
+                let mut prefetched_chunk = prefetched_chunk_slices.remove(&entry.path);
+                self.fetch_blob_zstd_patch_or_fallback(
+                    entry,
+                    receiver,
+                    |pack, off, len| match prefetched_patch.take() {
+                        Some(result) => result,
+                        None => fetch_http_range(pack, off, len),
+                    },
+                    |blob_entry, reason| {
+                        if let Some(Ok(chunk_bytes)) = prefetched_chunk.take()
+                            && (chunk_bytes.len() as u64) == blob_entry.target_size
+                            && blake3_digest(&chunk_bytes) == blob_entry.target_digest
+                        {
+                            return Ok((chunk_bytes, StaticHttpBlobSource::ChunkPackFallback));
+                        }
+                        fetch_fallback_bytes(blob_entry, reason)
+                    },
+                )?
+            };
+
+            wire_bytes = wire_bytes.saturating_add(outcome.wire_bytes_consumed);
+            match outcome.source {
+                StaticHttpBlobSource::ZstdPatch => {
+                    patch_hits = patch_hits.saturating_add(1);
+                }
+                StaticHttpBlobSource::ChunkPackFallback | StaticHttpBlobSource::FullNarFallback => {
+                    fallback_count = fallback_count.saturating_add(1);
+                    if let Some(reason) = outcome.fallback_reason {
+                        fallback_reasons.push((entry.path.clone(), reason));
+                    }
+                }
+            }
+            reconstructed_blobs.insert(entry.path.clone(), outcome.bytes);
+        }
+
+        Ok(ZstdPatchSubstitutionOutcome {
+            plan,
+            reconstructed_blobs,
+            wire_bytes,
+            raw_bytes,
+            patch_hits,
+            elided_count,
+            fallback_count,
+            fallback_reasons,
+        })
+    }
+}
+
+type PrefetchedSlices = BTreeMap<String, Result<Vec<u8>, ZstdPatchError>>;
+
+fn execute_planned_http_ranges<FRange>(
+    plan: &StaticHttpFetchPlan,
+    fetch_http_range: &mut FRange,
+) -> (PrefetchedSlices, PrefetchedSlices, u64)
+where
+    FRange: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+{
+    let mut patch_slices: PrefetchedSlices = BTreeMap::new();
+    let mut chunk_slices: PrefetchedSlices = BTreeMap::new();
+    let mut gap_overhead_bytes: u64 = 0;
+
+    for range_req in &plan.http_ranges {
+        match fetch_http_range(&range_req.pack_rel_path, range_req.byte_offset, range_req.byte_len) {
+            Ok(body) => {
+                if (body.len() as u64) == range_req.byte_len {
+                    gap_overhead_bytes = gap_overhead_bytes.saturating_add(range_req.gap_overhead_bytes);
+                }
+                for slice in &range_req.slices {
+                    let start = usize::try_from(slice.relative_offset_in_range).unwrap_or(usize::MAX);
+                    let end = start.saturating_add(usize::try_from(slice.byte_len).unwrap_or(usize::MAX));
+                    let slice_bytes = if start < body.len() {
+                        body[start..end.min(body.len())].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let target_map = match slice.kind {
+                        PlannedRangeKind::ZstdPatch => &mut patch_slices,
+                        PlannedRangeKind::ChunkPack | PlannedRangeKind::FallbackChunkPack => &mut chunk_slices,
+                    };
+                    target_map.insert(slice.blob_path.clone(), Ok(slice_bytes));
+                }
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                for slice in &range_req.slices {
+                    let target_map = match slice.kind {
+                        PlannedRangeKind::ZstdPatch => &mut patch_slices,
+                        PlannedRangeKind::ChunkPack | PlannedRangeKind::FallbackChunkPack => &mut chunk_slices,
+                    };
+                    target_map.insert(
+                        slice.blob_path.clone(),
+                        Err(ZstdPatchError::HttpRangeFetchFailed {
+                            pack_rel_path: range_req.pack_rel_path.clone(),
+                            byte_offset: range_req.byte_offset,
+                            byte_len: range_req.byte_len,
+                            detail: detail.clone(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    (patch_slices, chunk_slices, gap_overhead_bytes)
+}
+
+fn apply_forced_fallback_blob<FFallback>(
+    entry: &BaseRelativeBlobEntry,
+    limits: &ZstdPatchLimits,
+    receiver: &mut DeltaReceiverState,
+    fetch_fallback_bytes: &mut FFallback,
+) -> Result<StaticHttpBlobApplyOutcome, DeltaSubstitutionError>
+where
+    FFallback: FnMut(
+        &BaseRelativeBlobEntry,
+        &ZstdPatchFallbackReason,
+    ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError>,
+{
+    let fallback_entry = BaseRelativeBlobEntry {
+        path: entry.path.clone(),
+        base_digest: entry.base_digest,
+        target_digest: entry.target_digest,
+        target_size: entry.target_size,
+        strategy: StaticHttpBlobStrategy::FullNarFallback {
+            nar_rel_path: crate::default_nar_fallback_rel_path(entry.target_digest),
+            nar_size: entry.target_size,
+        },
+        fallback: entry.fallback.clone(),
+    };
+    let outcome = apply_static_http_blob_with_fallback(
+        &fallback_entry,
+        limits,
+        |_base| None,
+        |_pack, _off, _len| {
+            Err(ZstdPatchError::FallbackFetchFailed {
+                detail: "zstd_patch_v1 disabled".to_owned(),
+            })
+        },
+        |_synthetic_entry, reason| fetch_fallback_bytes(entry, reason),
+    )?;
+    receiver.retained.retain_blob_by_raw_digest(entry.target_digest, outcome.bytes.clone());
+    Ok(outcome)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +559,85 @@ impl DeltaReceiverState {
         }
         Ok(manifest)
     }
+
+    pub fn local_blob_digests(&self) -> BTreeSet<[u8; 32]> {
+        self.retained.local_blob_digests()
+    }
+
+    pub fn plan_zstd_patch_fetch(
+        &self,
+        manifest: &BaseRelativeManifestV2,
+        limits: &StaticHttpFetchLimits,
+    ) -> Result<StaticHttpFetchPlan, DeltaSubstitutionError> {
+        DeltaSubstitutionClient::new().with_limits(limits.clone()).plan_zstd_patch_fetch(manifest, self)
+    }
+
+    /// Decode and cryptographically verify a raw `delta.v1` `zstd --patch-from`
+    /// blob directly against a locally retained base blob, retaining the
+    /// reconstructed target blob on success.
+    pub fn apply_local_zstd_patch_delta(
+        &mut self,
+        base_digest: [u8; 32],
+        delta_bytes: &[u8],
+        limits: &ZstdPatchLimits,
+    ) -> Result<Vec<u8>, DeltaSubstitutionError> {
+        let base_bytes = self
+            .retained
+            .load_blob_by_raw_digest(base_digest)
+            .ok_or_else(|| DeltaSubstitutionError::MissingRetainedBlob(B3Digest::from(&base_digest)))?;
+        let reconstructed = decode_and_verify_zstd_patch_delta(&base_bytes, delta_bytes, limits)?;
+        let target_digest = blake3_digest(&reconstructed);
+        self.retained.retain_blob_by_raw_digest(target_digest, reconstructed.clone());
+        Ok(reconstructed)
+    }
+
+    pub fn fetch_blob_zstd_patch_or_fallback<FPatch, FFallback>(
+        &mut self,
+        entry: &BaseRelativeBlobEntry,
+        limits: &ZstdPatchLimits,
+        fetch_patch_bytes: FPatch,
+        fetch_fallback_bytes: FFallback,
+    ) -> Result<StaticHttpBlobApplyOutcome, DeltaSubstitutionError>
+    where
+        FPatch: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+        FFallback: FnMut(
+            &BaseRelativeBlobEntry,
+            &ZstdPatchFallbackReason,
+        ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError>,
+    {
+        let fetch_limits = StaticHttpFetchLimits {
+            patch_limits: *limits,
+            ..StaticHttpFetchLimits::default()
+        };
+        DeltaSubstitutionClient::new().with_limits(fetch_limits).fetch_blob_zstd_patch_or_fallback(
+            entry,
+            self,
+            fetch_patch_bytes,
+            fetch_fallback_bytes,
+        )
+    }
+
+    pub fn fetch_with_zstd_patch_manifest<FRange, FFallback>(
+        &mut self,
+        manifest: &BaseRelativeManifestV2,
+        limits: &StaticHttpFetchLimits,
+        fetch_http_range: FRange,
+        fetch_fallback_bytes: FFallback,
+    ) -> Result<ZstdPatchSubstitutionOutcome, DeltaSubstitutionError>
+    where
+        FRange: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+        FFallback: FnMut(
+            &BaseRelativeBlobEntry,
+            &ZstdPatchFallbackReason,
+        ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError>,
+    {
+        DeltaSubstitutionClient::new().with_limits(limits.clone()).fetch_with_zstd_patch_manifest(
+            manifest,
+            self,
+            fetch_http_range,
+            fetch_fallback_bytes,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,8 +651,47 @@ impl ContentCatalog {
         self.full_blobs.insert(digest, bytes);
     }
 
+    pub fn insert_blob_by_raw_digest(&mut self, digest: [u8; 32], bytes: Vec<u8>) {
+        self.full_blobs.insert(B3Digest::from(&digest), bytes);
+    }
+
     pub fn insert_chunks(&mut self, digest: B3Digest, chunks: Vec<Vec<u8>>) {
         self.chunks.insert(digest, chunks);
+    }
+
+    pub fn insert_chunks_by_raw_digest(&mut self, digest: [u8; 32], chunks: Vec<Vec<u8>>) {
+        self.chunks.insert(B3Digest::from(&digest), chunks);
+    }
+
+    /// Resolve verified fallback bytes for a [`BaseRelativeBlobEntry`] from
+    /// chunk-pack slices or full-NAR blob storage in this catalog.
+    pub fn fallback_bytes_for_entry(
+        &self,
+        entry: &BaseRelativeBlobEntry,
+    ) -> Result<(Vec<u8>, StaticHttpBlobSource), ZstdPatchError> {
+        let digest = B3Digest::from(&entry.target_digest);
+        let prefer_chunks = matches!(entry.strategy, StaticHttpBlobStrategy::ChunkPackRange { .. })
+            || matches!(entry.fallback, Some(StaticHttpFallbackSource::ChunkPackRange { .. }));
+        if prefer_chunks {
+            if let Some(chunks) = self.chunks.get(&digest) {
+                let assembled = chunks.iter().flat_map(|chunk| chunk.iter().copied()).collect::<Vec<_>>();
+                return Ok((assembled, StaticHttpBlobSource::ChunkPackFallback));
+            }
+            if let Some(bytes) = self.full_blobs.get(&digest) {
+                return Ok((bytes.clone(), StaticHttpBlobSource::FullNarFallback));
+            }
+        } else {
+            if let Some(bytes) = self.full_blobs.get(&digest) {
+                return Ok((bytes.clone(), StaticHttpBlobSource::FullNarFallback));
+            }
+            if let Some(chunks) = self.chunks.get(&digest) {
+                let assembled = chunks.iter().flat_map(|chunk| chunk.iter().copied()).collect::<Vec<_>>();
+                return Ok((assembled, StaticHttpBlobSource::ChunkPackFallback));
+            }
+        }
+        Err(ZstdPatchError::FallbackFetchFailed {
+            detail: format!("fallback content missing from catalog for '{}'", entry.path),
+        })
     }
 }
 
@@ -257,6 +707,10 @@ pub struct InMemoryDeltaAuthority {
 }
 
 impl InMemoryDeltaAuthority {
+    pub fn supports_zstd_patch_v1(&self) -> bool {
+        self.support_delta
+    }
+
     pub fn capabilities(&self) -> Option<DeltaCapabilityAdvertisement> {
         if !self.support_delta {
             return None;
@@ -266,6 +720,27 @@ impl InMemoryDeltaAuthority {
             supported_chunk_profiles: vec![chunk_profile_wire_v1()],
             endpoints: DeltaHttpEndpoints::under_cache_authority(&self.authority_prefix),
         })
+    }
+
+    /// Execute a `manifest.v2` `zstd --patch-from` substitution against this
+    /// authority's `ContentCatalog` fallback store and `receiver`'s retained
+    /// base blobs, honoring `self.supports_zstd_patch_v1()`.
+    pub fn substitute_zstd_patch_manifest<FRange>(
+        &self,
+        manifest: &BaseRelativeManifestV2,
+        receiver: &mut DeltaReceiverState,
+        limits: &StaticHttpFetchLimits,
+        fetch_http_range: FRange,
+    ) -> Result<ZstdPatchSubstitutionOutcome, DeltaSubstitutionError>
+    where
+        FRange: FnMut(&str, u64, u64) -> Result<Vec<u8>, ZstdPatchError>,
+    {
+        DeltaSubstitutionClient::new()
+            .with_zstd_patch_v1(self.supports_zstd_patch_v1())
+            .with_limits(limits.clone())
+            .fetch_with_zstd_patch_manifest(manifest, receiver, fetch_http_range, |entry, _reason| {
+                self.catalog.fallback_bytes_for_entry(entry)
+            })
     }
 
     pub fn request_candidates(
@@ -351,6 +826,10 @@ pub enum DeltaSubstitutionError {
     MissingFallback(String),
     #[error("persisting attestation: {0}")]
     Attestation(String),
+    #[error("zstd patch substitution failed: {0}")]
+    ZstdPatch(#[from] ZstdPatchError),
+    #[error("zstd patch manifest/core error: {0}")]
+    ZstdPatchCore(#[from] ZstdPatchCoreError),
 }
 
 struct FallbackContext<'a> {
@@ -1120,5 +1599,187 @@ mod tests {
 
         assert_eq!(outcome.acceptance, DeltaAcceptanceMode::Delta);
         assert_eq!(receiver.retained.full_blobs.get(&sender_blob_b3_digest), Some(&body.to_vec()));
+    }
+
+    #[test]
+    fn zstd_patch_capability_advertisement_and_client_substitution_with_fallbacks() {
+        let mut base = vec![0x3Cu8; 256 * 1024];
+        for (idx, byte) in base.iter_mut().enumerate() {
+            *byte = ((idx.wrapping_mul(31) ^ (idx >> 5)) & 0xFF) as u8;
+        }
+        let mut target = base.clone();
+        for offset in (1024..target.len()).step_by(32 * 1024) {
+            target[offset] ^= 0xA5;
+        }
+
+        let delta = crate::encode_zstd_patch_delta(&base, &target, &crate::ZstdPatchConfig::strict())
+            .expect("encode strict zstd patch delta");
+        let base_digest = blake3_digest(&base);
+        let target_digest = blake3_digest(&target);
+
+        let mut missing_base_target = base.clone();
+        missing_base_target[0] ^= 0x55;
+        let missing_base_digest = blake3_digest(b"absent-local-base");
+        let missing_target_digest = blake3_digest(&missing_base_target);
+        let missing_delta = crate::encode_zstd_patch_delta(
+            b"absent-local-base",
+            &missing_base_target,
+            &crate::ZstdPatchConfig::default(),
+        )
+        .expect("encode delta for absent base");
+
+        let mut elided = BTreeSet::new();
+        elided.insert("lib/unchanged.so".to_owned());
+        elided.insert("share/unchanged.dat".to_owned());
+
+        let manifest = BaseRelativeManifestV2::new(
+            blake3_digest(b"base-closure-v1"),
+            blake3_digest(b"target-closure-v2"),
+            elided,
+            vec![
+                BaseRelativeBlobEntry {
+                    path: "bin/patched".to_owned(),
+                    base_digest: Some(base_digest),
+                    target_digest,
+                    target_size: target.len() as u64,
+                    strategy: StaticHttpBlobStrategy::ZstdPatchRange {
+                        pack_rel_path: "packs/delta.pack".to_owned(),
+                        byte_offset: 0,
+                        byte_len: delta.wire_len() as u64,
+                        delta_header: delta.header.clone(),
+                    },
+                    fallback: Some(StaticHttpFallbackSource::FullNar {
+                        nar_rel_path: "nar/patched.nar".to_owned(),
+                        nar_size: target.len() as u64,
+                    }),
+                },
+                BaseRelativeBlobEntry {
+                    path: "bin/missing-base".to_owned(),
+                    base_digest: Some(missing_base_digest),
+                    target_digest: missing_target_digest,
+                    target_size: missing_base_target.len() as u64,
+                    strategy: StaticHttpBlobStrategy::ZstdPatchRange {
+                        pack_rel_path: "packs/delta.pack".to_owned(),
+                        byte_offset: delta.wire_len() as u64,
+                        byte_len: missing_delta.wire_len() as u64,
+                        delta_header: missing_delta.header.clone(),
+                    },
+                    fallback: Some(StaticHttpFallbackSource::ChunkPackRange {
+                        pack_rel_path: "packs/chunks.pack".to_owned(),
+                        byte_offset: 0,
+                        byte_len: missing_base_target.len() as u64,
+                    }),
+                },
+            ],
+        );
+
+        let endpoints = DeltaHttpEndpoints::under_cache_authority("/binary-cache");
+        assert_eq!(endpoints.zstd_patch_manifest_path(), "/binary-cache/delta/manifest.v2");
+        let caps = DeltaCapabilityAdvertisement {
+            supported_versions: vec![crate::PROTOCOL_VERSION_V1],
+            supported_chunk_profiles: vec![chunk_profile_wire_v1()],
+            endpoints,
+        };
+        assert!(caps.zstd_patch_v1());
+
+        let mut catalog = ContentCatalog::default();
+        catalog.insert_blob_by_raw_digest(target_digest, target.clone());
+        catalog.insert_chunks_by_raw_digest(missing_target_digest, vec![missing_base_target.clone()]);
+
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&delta.wire_bytes);
+        pack.extend_from_slice(&missing_delta.wire_bytes);
+
+        let mut receiver = DeltaReceiverState::default();
+        receiver.retained.retain_blob_by_raw_digest(base_digest, base.clone());
+
+        let client = DeltaSubstitutionClient::new();
+        assert!(client.zstd_patch_v1);
+        let outcome = client
+            .fetch_with_zstd_patch_manifest(
+                &manifest,
+                &mut receiver,
+                |pack_rel_path, off, len| {
+                    let source = match pack_rel_path {
+                        "packs/delta.pack" => pack.as_slice(),
+                        "packs/chunks.pack" => missing_base_target.as_slice(),
+                        other => {
+                            return Err(ZstdPatchError::HttpRangeFetchFailed {
+                                pack_rel_path: other.to_owned(),
+                                byte_offset: off,
+                                byte_len: len,
+                                detail: "unknown pack".to_owned(),
+                            });
+                        }
+                    };
+                    Ok(source[off as usize..(off + len) as usize].to_vec())
+                },
+                |entry, _reason| catalog.fallback_bytes_for_entry(entry),
+            )
+            .expect("zstd patch substitution with mixed hit + missing-base fallback");
+
+        assert_eq!(outcome.patch_hits, 1);
+        assert_eq!(outcome.elided_count, 2);
+        assert_eq!(outcome.fallback_count, 1);
+        assert_eq!(outcome.fallback_reasons.len(), 1);
+        assert_eq!(outcome.fallback_reasons[0].0, "bin/missing-base");
+        assert_eq!(outcome.fallback_reasons[0].1, ZstdPatchFallbackReason::MissingLocalBase {
+            required_base_digest: missing_base_digest,
+        });
+        assert_eq!(outcome.reconstructed_blobs.get("bin/patched"), Some(&target));
+        assert_eq!(outcome.reconstructed_blobs.get("bin/missing-base"), Some(&missing_base_target));
+        assert!(outcome.wire_bytes < outcome.raw_bytes);
+        assert!(outcome.saved_bytes() > 200_000);
+
+        // Direct local patch apply helper.
+        let mut direct_receiver = DeltaReceiverState::default();
+        direct_receiver.retained.retain_blob_by_raw_digest(base_digest, base.clone());
+        let direct = direct_receiver
+            .apply_local_zstd_patch_delta(base_digest, &delta.wire_bytes, &ZstdPatchLimits::default())
+            .expect("direct local patch apply");
+        assert_eq!(direct, target);
+        assert_eq!(direct_receiver.retained.load_blob_by_raw_digest(target_digest), Some(target.clone()));
+
+        // HTTP range error falls back cleanly without failing the manifest.
+        let mut http_err_receiver = DeltaReceiverState::default();
+        http_err_receiver.retained.retain_blob_by_raw_digest(base_digest, base.clone());
+        let http_err_outcome = client
+            .fetch_with_zstd_patch_manifest(
+                &manifest,
+                &mut http_err_receiver,
+                |pack_rel_path, byte_offset, byte_len| {
+                    Err(ZstdPatchError::HttpRangeFetchFailed {
+                        pack_rel_path: pack_rel_path.to_owned(),
+                        byte_offset,
+                        byte_len,
+                        detail: "simulated 503".to_owned(),
+                    })
+                },
+                |entry, _reason| catalog.fallback_bytes_for_entry(entry),
+            )
+            .expect("HTTP error must fall back cleanly");
+        assert_eq!(http_err_outcome.patch_hits, 0);
+        assert_eq!(http_err_outcome.fallback_count, 2);
+        assert_eq!(http_err_outcome.reconstructed_blobs.get("bin/patched"), Some(&target));
+        assert!(matches!(
+            &http_err_outcome.fallback_reasons[0],
+            (path, ZstdPatchFallbackReason::HttpRangeFetchError { .. }) if path == "bin/patched"
+        ));
+
+        // Disabling zstd_patch_v1 bypasses delta ranges and falls back cleanly.
+        let mut disabled_receiver = DeltaReceiverState::default();
+        disabled_receiver.retained.retain_blob_by_raw_digest(base_digest, base);
+        let disabled_outcome = DeltaSubstitutionClient::new()
+            .with_zstd_patch_v1(false)
+            .fetch_with_zstd_patch_manifest(
+                &manifest,
+                &mut disabled_receiver,
+                |_pack, _off, _len| panic!("HTTP delta range must not be fetched when zstd_patch_v1 is disabled"),
+                |entry, _reason| catalog.fallback_bytes_for_entry(entry),
+            )
+            .expect("disabled zstd_patch_v1 falls back cleanly");
+        assert_eq!(disabled_outcome.patch_hits, 0);
+        assert_eq!(disabled_outcome.fallback_count, 2);
+        assert_eq!(disabled_outcome.reconstructed_blobs.get("bin/patched"), Some(&target));
     }
 }

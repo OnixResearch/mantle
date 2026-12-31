@@ -5,12 +5,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crunch_store::AdoptBlobMode;
+use crunch_store::AdoptOptions;
 use crunch_store::AdoptPathStatus;
 use crunch_store::StoreBackend;
 use crunch_store::StoreConfig;
 use crunch_store::StoreFallbackMode;
 use crunch_store::StoreHandle;
 use crunch_store::adopt_store_paths;
+use crunch_store::adopt_store_paths_with_options;
 use crunch_store::calculate_nar_digests;
 use data_encoding::HEXLOWER;
 use nix_compat::narinfo::SigningKey;
@@ -504,4 +507,186 @@ async fn parallel_adopt_commits_atomically_on_overlay_store() {
 
     drop(overlay_store);
     set_tree_read_only(&base_state, false);
+}
+
+#[cfg(unix)]
+struct DirModeRestoreGuard {
+    dirs: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl DirModeRestoreGuard {
+    fn lock_unreadable(dirs: Vec<PathBuf>) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        for dir in &dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).expect("chmod dir 0000");
+        }
+        Self { dirs }
+    }
+
+    fn restore_now(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for dir in self.dirs.drain(..) {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirModeRestoreGuard {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_dirty_closure_adopt_skips_already_adopted_paths_without_rehash() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_store_dir = temp.path().join("nix-store");
+    let store_prefix = fake_store_dir.to_str().expect("utf8 store prefix").to_string();
+    fs::create_dir_all(&fake_store_dir).expect("create fake store dir");
+
+    const EXISTING_CLOSURE_LEN: usize = 25;
+    let mut existing_bases = Vec::with_capacity(EXISTING_CLOSURE_LEN);
+    let mut existing_dirs = Vec::with_capacity(EXISTING_CLOSURE_LEN);
+    let mut existing_full_paths = Vec::with_capacity(EXISTING_CLOSURE_LEN);
+
+    for idx in 0..EXISTING_CLOSURE_LEN {
+        let base = synthetic_store_base(idx);
+        let dir = fake_store_dir.join(&base);
+        fs::create_dir_all(dir.join("data")).expect("mkdir data");
+
+        let mut payload = Vec::with_capacity(128 * 1024);
+        let header = if idx == 0 {
+            format!("base-leaf-{idx:04}\n")
+        } else {
+            format!(
+                "node-{idx:04}\nprev={store_prefix}/{}\nmid={store_prefix}/{}\n",
+                existing_bases[idx - 1],
+                existing_bases[idx / 2],
+            )
+        };
+        payload.extend_from_slice(header.as_bytes());
+        while payload.len() < 128 * 1024 {
+            payload.extend_from_slice(format!("pkg={idx:04}-block-{:06}\n", payload.len()).as_bytes());
+        }
+        fs::write(dir.join("data/payload.bin"), &payload).expect("write payload.bin");
+
+        existing_full_paths.push(format!("{store_prefix}/{base}"));
+        existing_dirs.push(dir);
+        existing_bases.push(base);
+    }
+
+    let store = open_snix_store(temp.path().join("state"), &store_prefix, fake_store_dir.clone()).await;
+    let closure_opts = AdoptOptions {
+        blob_mode: AdoptBlobMode::ZeroCopy,
+        closure: true,
+    };
+
+    // 1. Cold adopt of the 25-path transitive closure from its top root.
+    let cold_start = Instant::now();
+    let cold = adopt_store_paths_with_options(
+        &store,
+        std::slice::from_ref(existing_full_paths.last().expect("25 paths")),
+        None,
+        closure_opts,
+    )
+    .await
+    .expect("cold 25-path zero-copy closure adopt");
+    let cold_elapsed = cold_start.elapsed();
+
+    assert!(cold.zero_copy);
+    assert!(cold.closure);
+    assert_eq!(cold.adopted, EXISTING_CLOSURE_LEN as u64);
+    assert_eq!(cold.skipped, 0);
+    assert_eq!(cold.skipped_already_present_count, 0);
+    assert_eq!(cold.paths.len(), EXISTING_CLOSURE_LEN);
+    assert_eq!(cold.store_backed_blobs_registered, EXISTING_CLOSURE_LEN as u64);
+    assert!(cold.paths.iter().all(|entry| entry.status == AdoptPathStatus::Adopted && !entry.already_present));
+
+    // 2. Add 1 new leaf root referencing the already-adopted 25-path closure.
+    let new_leaf_base = synthetic_store_base(EXISTING_CLOSURE_LEN);
+    let new_leaf_dir = fake_store_dir.join(&new_leaf_base);
+    fs::create_dir_all(&new_leaf_dir).expect("mkdir new leaf");
+    fs::write(
+        new_leaf_dir.join("manifest.txt"),
+        format!("new-leaf-root -> {}\n", existing_full_paths[EXISTING_CLOSURE_LEN - 1]).as_bytes(),
+    )
+    .expect("write new leaf manifest");
+    let new_leaf_full = format!("{store_prefix}/{new_leaf_base}");
+
+    // Prove zero filesystem walks / reads / BLAKE3 hashing on all 25 existing paths:
+    // lock all 25 existing directories unreadable (0o000) so any attempt to read_dir or
+    // open files inside them fails immediately on non-root Unix.
+    #[cfg(unix)]
+    let mut lock_guard = DirModeRestoreGuard::lock_unreadable(existing_dirs.clone());
+
+    let warm_start = Instant::now();
+    let warm = adopt_store_paths_with_options(&store, std::slice::from_ref(&new_leaf_full), None, closure_opts)
+        .await
+        .expect("warm incremental closure adopt must skip all 25 existing paths without walking them");
+    let warm_elapsed = warm_start.elapsed();
+
+    assert_eq!(warm.adopted, 1, "only the 1 new leaf root should be adopted");
+    assert_eq!(warm.skipped, EXISTING_CLOSURE_LEN as u64, "all 25 existing paths must be skipped");
+    assert_eq!(warm.skipped_already_present_count, EXISTING_CLOSURE_LEN as u64);
+    assert_eq!(warm.paths.len(), EXISTING_CLOSURE_LEN + 1);
+    assert_eq!(
+        warm.store_backed_blobs_registered, 1,
+        "only the 1 file inside the new leaf root should be hashed and registered"
+    );
+
+    assert_eq!(warm.paths[0].store_path, new_leaf_full);
+    assert_eq!(warm.paths[0].status, AdoptPathStatus::Adopted);
+    assert!(!warm.paths[0].already_present);
+    assert!(warm.paths[0].blake3.is_some());
+    for skipped_entry in &warm.paths[1..] {
+        assert_eq!(skipped_entry.status, AdoptPathStatus::Skipped);
+        assert!(skipped_entry.already_present, "skipped closure member must have already_present == true");
+        assert!(skipped_entry.blake3.is_none());
+    }
+
+    // 3. Second idempotent run adopts 0 and completes purely via fast PathInfo lookups.
+    let idempotent_start = Instant::now();
+    let idempotent = adopt_store_paths_with_options(&store, std::slice::from_ref(&new_leaf_full), None, closure_opts)
+        .await
+        .expect("idempotent closure adopt must succeed without walking already-adopted paths");
+    let idempotent_elapsed = idempotent_start.elapsed();
+
+    assert_eq!(idempotent.adopted, 0);
+    assert_eq!(idempotent.skipped, (EXISTING_CLOSURE_LEN + 1) as u64);
+    assert_eq!(idempotent.skipped_already_present_count, (EXISTING_CLOSURE_LEN + 1) as u64);
+    assert_eq!(idempotent.paths.len(), EXISTING_CLOSURE_LEN + 1);
+    assert_eq!(idempotent.store_backed_blobs_registered, 0);
+    assert!(
+        idempotent
+            .paths
+            .iter()
+            .all(|entry| entry.status == AdoptPathStatus::Skipped && entry.already_present && entry.blake3.is_none())
+    );
+    assert!(
+        idempotent_elapsed < std::time::Duration::from_secs(2),
+        "idempotent closure adopt should complete quickly, took {idempotent_elapsed:?}"
+    );
+
+    #[cfg(unix)]
+    lock_guard.restore_now();
+
+    // Confirm the newly adopted leaf PathInfo is complete and renders its exact NAR.
+    let leaf_sp =
+        StorePath::<String>::from_absolute_path_with_prefix(new_leaf_full.as_bytes(), &store_prefix).expect("parse");
+    let leaf_pi = store.pathinfo_service().get(*leaf_sp.digest()).await.expect("get pi").expect("leaf pi present");
+    let recomputed = calculate_nar_digests(&leaf_pi.node, store.blob_service(), store.directory_service())
+        .await
+        .expect("recompute leaf NAR");
+    assert_eq!(recomputed.nar_size, warm.paths[0].nar_size);
+    assert_eq!(NixHash::Sha256(recomputed.nar_sha256).to_sri_string(), warm.paths[0].nar_hash);
+
+    eprintln!(
+        "incremental dirty-closure adopt (25 existing + 1 new): \
+         cold={:.2}ms | warm_incremental={:.2}ms | idempotent={:.2}ms",
+        cold_elapsed.as_secs_f64() * 1_000.0,
+        warm_elapsed.as_secs_f64() * 1_000.0,
+        idempotent_elapsed.as_secs_f64() * 1_000.0,
+    );
 }

@@ -211,6 +211,8 @@ pub struct AdoptPathEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blake3: Option<Blake3Hex>,
     pub references: Vec<String>,
+    #[serde(skip_serializing)]
+    pub already_present: bool,
 }
 
 /// Structured summary returned by `adopt_store_paths`.
@@ -219,6 +221,8 @@ pub struct AdoptReport {
     pub store_prefix: String,
     pub adopted: u64,
     pub skipped: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub skipped_already_present_count: u64,
     #[serde(skip_serializing_if = "is_false")]
     pub zero_copy: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -642,7 +646,7 @@ pub async fn adopt_store_paths_with_options(
     let (unique_targets, input_slots) = prevalidate_and_dedup_adopt_paths(raw_paths, store_dir, &canonical_store_root)?;
     let explicit_unique_count = unique_targets.len();
 
-    let (mut resolved_entries, all_completed) = if options.closure {
+    let (mut resolved_entries, all_completed, skipped_already_present_count) = if options.closure {
         discover_and_observe_adopt_closure(
             handle,
             unique_targets,
@@ -691,6 +695,7 @@ pub async fn adopt_store_paths_with_options(
                 nar_size: item.summary.nar_size,
                 blake3: Some(blake3_hex),
                 references: reference_strings,
+                already_present: false,
             };
             let path_info = build_path_info(PathInfoBuild {
                 store_path: item.store_path,
@@ -718,6 +723,7 @@ pub async fn adopt_store_paths_with_options(
         &resolved_entries,
         options,
         store_backed_blobs_registered,
+        skipped_already_present_count,
     )?;
     if !options.closure {
         assert_eq!(report.paths.len(), raw_paths.len());
@@ -734,12 +740,12 @@ async fn observe_explicit_adopt_batch(
     store_dir: &str,
     canonical_store_root: &Arc<PathBuf>,
     blob_mode: AdoptBlobMode,
-) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>), Error> {
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>, u64), Error> {
     let read_concurrency = adopt_worker_count(unique_targets.len());
-    let (resolved_entries, to_adopt) =
+    let (resolved_entries, to_adopt, skipped_already_present_count) =
         probe_existing_adopt_targets(handle, unique_targets, store_dir, read_concurrency).await?;
     if to_adopt.is_empty() {
-        return Ok((resolved_entries, Vec::new()));
+        return Ok((resolved_entries, Vec::new(), skipped_already_present_count));
     }
 
     let worker_count = adopt_worker_count(to_adopt.len());
@@ -756,7 +762,7 @@ async fn observe_explicit_adopt_batch(
         worker_count,
     )
     .await?;
-    Ok((resolved_entries, completed))
+    Ok((resolved_entries, completed, skipped_already_present_count))
 }
 
 enum ClosureFrontierItem {
@@ -764,7 +770,7 @@ enum ClosureFrontierItem {
         unique_idx: usize,
         target: ValidatedAdoptTarget,
     },
-    ReferenceFromExisting {
+    DeferredReference {
         unique_idx: usize,
         store_path: StorePath<String>,
         logical_path: String,
@@ -774,23 +780,91 @@ enum ClosureFrontierItem {
 impl ClosureFrontierItem {
     fn unique_idx(&self) -> usize {
         match self {
-            Self::ValidatedDisk { unique_idx, .. } | Self::ReferenceFromExisting { unique_idx, .. } => *unique_idx,
+            Self::ValidatedDisk { unique_idx, .. } | Self::DeferredReference { unique_idx, .. } => *unique_idx,
         }
     }
 
     fn store_path(&self) -> &StorePath<String> {
         match self {
             Self::ValidatedDisk { target, .. } => &target.store_path,
-            Self::ReferenceFromExisting { store_path, .. } => store_path,
+            Self::DeferredReference { store_path, .. } => store_path,
         }
     }
 
     fn logical_path(&self) -> &str {
         match self {
             Self::ValidatedDisk { target, .. } => &target.logical_path,
-            Self::ReferenceFromExisting { logical_path, .. } => logical_path,
+            Self::DeferredReference { logical_path, .. } => logical_path,
         }
     }
+}
+
+fn enqueue_closure_references(
+    refs: Vec<StorePath<String>>,
+    store_dir: &str,
+    seen_digests: &mut HashMap<[u8; DIGEST_SIZE], StorePath<String>>,
+    resolved_entries: &mut Vec<Option<AdoptPathEntry>>,
+    next_frontier: &mut Vec<ClosureFrontierItem>,
+) -> Result<(), Error> {
+    for ref_sp in refs {
+        let digest = *ref_sp.digest();
+        if let Some(existing_sp) = seen_digests.get(&digest) {
+            if *existing_sp != ref_sp {
+                return Err(Error::Store(format!(
+                    "store adopt closure digest collision between '{}' and '{}'",
+                    existing_sp.to_absolute_path_with_prefix(store_dir),
+                    ref_sp.to_absolute_path_with_prefix(store_dir),
+                )));
+            }
+            continue;
+        }
+        if seen_digests.len() >= MAX_ADOPT_CLOSURE_PATHS {
+            return Err(Error::Store(format!("store adopt --closure exceeded limit {MAX_ADOPT_CLOSURE_PATHS} paths")));
+        }
+        let logical_path = ref_sp.to_absolute_path_with_prefix(store_dir);
+        let unique_idx = resolved_entries.len();
+        resolved_entries.push(None);
+        seen_digests.insert(digest, ref_sp.clone());
+        next_frontier.push(ClosureFrontierItem::DeferredReference {
+            unique_idx,
+            store_path: ref_sp,
+            logical_path,
+        });
+    }
+    Ok(())
+}
+
+async fn probe_closure_frontier(
+    pathinfo_service: &Arc<dyn snix_store::pathinfoservice::PathInfoService>,
+    frontier: Vec<ClosureFrontierItem>,
+) -> Result<Vec<(ClosureFrontierItem, Option<PathInfo>)>, Error> {
+    if frontier.len() == 1 {
+        let item = frontier.into_iter().next().expect("checked len == 1");
+        let digest = *item.store_path().digest();
+        let existing = pathinfo_service.get(digest).await.map_err(|error| {
+            Error::PathInfoService(format!("checking existing PathInfo for '{}': {error}", item.logical_path()))
+        })?;
+        return Ok(vec![(item, existing)]);
+    }
+    let read_concurrency = adopt_worker_count(frontier.len());
+    let mut probe_stream = futures::stream::iter(frontier.into_iter())
+        .map(|item| {
+            let pathinfo_service = pathinfo_service.clone();
+            async move {
+                let digest = *item.store_path().digest();
+                let existing = pathinfo_service.get(digest).await.map_err(|error| {
+                    Error::PathInfoService(format!("checking existing PathInfo for '{}': {error}", item.logical_path()))
+                })?;
+                Ok::<_, Error>((item, existing))
+            }
+        })
+        .buffer_unordered(read_concurrency.max(1));
+
+    let mut probed = Vec::new();
+    while let Some(result) = probe_stream.next().await {
+        probed.push(result?);
+    }
+    Ok(probed)
 }
 
 async fn discover_and_observe_adopt_closure(
@@ -799,7 +873,7 @@ async fn discover_and_observe_adopt_closure(
     store_dir: &str,
     canonical_store_root: &Arc<PathBuf>,
     blob_mode: AdoptBlobMode,
-) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>), Error> {
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<CompletedAdoptPath>, u64), Error> {
     let mut seen_digests: HashMap<[u8; DIGEST_SIZE], StorePath<String>> = HashMap::with_capacity(unique_targets.len());
     let mut resolved_entries: Vec<Option<AdoptPathEntry>> = vec![None; unique_targets.len()];
     let mut frontier: Vec<ClosureFrontierItem> = Vec::with_capacity(unique_targets.len());
@@ -814,32 +888,22 @@ async fn discover_and_observe_adopt_closure(
     let dedup_blobs: Arc<Mutex<HashSet<B3Digest>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut store_index: Option<Arc<StoreRefIndex>> = None;
     let mut all_completed: Vec<CompletedAdoptPath> = Vec::new();
+    let mut skipped_already_present_count: u64 = 0;
 
     for _wave in 0..MAX_ADOPT_CLOSURE_WAVES {
         if frontier.is_empty() {
             break;
         }
-        let read_concurrency = adopt_worker_count(frontier.len());
-        let mut probe_stream = futures::stream::iter(frontier.into_iter())
-            .map(|item| {
-                let pathinfo_service = pathinfo_service.clone();
-                async move {
-                    let digest = *item.store_path().digest();
-                    let existing = pathinfo_service.get(digest).await.map_err(|error| {
-                        Error::PathInfoService(format!(
-                            "checking existing PathInfo for '{}': {error}",
-                            item.logical_path()
-                        ))
-                    })?;
-                    Ok::<_, Error>((item, existing))
-                }
-            })
-            .buffer_unordered(read_concurrency.max(1));
+        // Incremental dirty-closure fast path: probe PathInfo FIRST for every
+        // frontier item. Already-adopted paths are skipped immediately without
+        // disk validation, directory walks, BLAKE3 hashing, or file reference
+        // scanning; their transitive references are followed directly from the
+        // cached PathInfo via Redb lookups only.
+        let probed = probe_closure_frontier(&pathinfo_service, frontier).await?;
 
         let mut wave_to_adopt: Vec<PendingAdoptTarget> = Vec::new();
         let mut wave_existing_refs: Vec<StorePath<String>> = Vec::new();
-        while let Some(result) = probe_stream.next().await {
-            let (item, existing) = result?;
+        for (item, existing) in probed {
             let unique_idx = item.unique_idx();
             if let Some(existing) = existing {
                 if existing.store_path != *item.store_path() {
@@ -855,6 +919,7 @@ async fn discover_and_observe_adopt_closure(
                     .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
                     .collect();
                 wave_existing_refs.extend(existing.references);
+                skipped_already_present_count = skipped_already_present_count.saturating_add(1);
                 resolved_entries[unique_idx] = Some(AdoptPathEntry {
                     store_path: item.logical_path().to_string(),
                     status: AdoptPathStatus::Skipped,
@@ -862,6 +927,7 @@ async fn discover_and_observe_adopt_closure(
                     nar_size: existing.nar_size,
                     blake3: None,
                     references: reference_strings,
+                    already_present: true,
                 });
             } else {
                 let pending = match item {
@@ -871,7 +937,7 @@ async fn discover_and_observe_adopt_closure(
                         canonical_path: target.canonical_path,
                         logical_path: target.logical_path,
                     },
-                    ClosureFrontierItem::ReferenceFromExisting {
+                    ClosureFrontierItem::DeferredReference {
                         unique_idx,
                         logical_path,
                         ..
@@ -918,65 +984,23 @@ async fn discover_and_observe_adopt_closure(
             }
         }
 
+        // Enqueue both newly observed references and cached-PathInfo references
+        // as DeferredReference so PathInfo is checked BEFORE touching disk.
         let mut next_frontier: Vec<ClosureFrontierItem> = Vec::new();
-        for ref_sp in wave_observed_refs {
-            let digest = *ref_sp.digest();
-            if let Some(existing_sp) = seen_digests.get(&digest) {
-                if *existing_sp != ref_sp {
-                    return Err(Error::Store(format!(
-                        "store adopt closure digest collision between '{}' and '{}'",
-                        existing_sp.to_absolute_path_with_prefix(store_dir),
-                        ref_sp.to_absolute_path_with_prefix(store_dir),
-                    )));
-                }
-                continue;
-            }
-            if seen_digests.len() >= MAX_ADOPT_CLOSURE_PATHS {
-                return Err(Error::Store(format!(
-                    "store adopt --closure exceeded limit {MAX_ADOPT_CLOSURE_PATHS} paths"
-                )));
-            }
-            let logical_path = ref_sp.to_absolute_path_with_prefix(store_dir);
-            let (validated_sp, canonical_path) = validate_adopt_path(&logical_path, store_dir, canonical_store_root)?;
-            let unique_idx = resolved_entries.len();
-            resolved_entries.push(None);
-            seen_digests.insert(digest, validated_sp.clone());
-            next_frontier.push(ClosureFrontierItem::ValidatedDisk {
-                unique_idx,
-                target: ValidatedAdoptTarget {
-                    store_path: validated_sp,
-                    canonical_path,
-                    logical_path,
-                },
-            });
-        }
-        for ref_sp in wave_existing_refs {
-            let digest = *ref_sp.digest();
-            if let Some(existing_sp) = seen_digests.get(&digest) {
-                if *existing_sp != ref_sp {
-                    return Err(Error::Store(format!(
-                        "store adopt closure digest collision between '{}' and '{}'",
-                        existing_sp.to_absolute_path_with_prefix(store_dir),
-                        ref_sp.to_absolute_path_with_prefix(store_dir),
-                    )));
-                }
-                continue;
-            }
-            if seen_digests.len() >= MAX_ADOPT_CLOSURE_PATHS {
-                return Err(Error::Store(format!(
-                    "store adopt --closure exceeded limit {MAX_ADOPT_CLOSURE_PATHS} paths"
-                )));
-            }
-            let logical_path = ref_sp.to_absolute_path_with_prefix(store_dir);
-            let unique_idx = resolved_entries.len();
-            resolved_entries.push(None);
-            seen_digests.insert(digest, ref_sp.clone());
-            next_frontier.push(ClosureFrontierItem::ReferenceFromExisting {
-                unique_idx,
-                store_path: ref_sp,
-                logical_path,
-            });
-        }
+        enqueue_closure_references(
+            wave_observed_refs,
+            store_dir,
+            &mut seen_digests,
+            &mut resolved_entries,
+            &mut next_frontier,
+        )?;
+        enqueue_closure_references(
+            wave_existing_refs,
+            store_dir,
+            &mut seen_digests,
+            &mut resolved_entries,
+            &mut next_frontier,
+        )?;
 
         frontier = next_frontier;
     }
@@ -986,7 +1010,7 @@ async fn discover_and_observe_adopt_closure(
     }
 
     all_completed.sort_by_key(|item| item.unique_idx);
-    Ok((resolved_entries, all_completed))
+    Ok((resolved_entries, all_completed, skipped_already_present_count))
 }
 
 async fn build_store_ref_index_async(canonical_store_root: &Arc<PathBuf>) -> Result<Arc<StoreRefIndex>, Error> {
@@ -1121,7 +1145,7 @@ async fn probe_existing_adopt_targets(
     unique_targets: Vec<ValidatedAdoptTarget>,
     store_dir: &str,
     concurrency: usize,
-) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<PendingAdoptTarget>), Error> {
+) -> Result<(Vec<Option<AdoptPathEntry>>, Vec<PendingAdoptTarget>, u64), Error> {
     let target_count = unique_targets.len();
     let pathinfo_service = handle.pathinfo_service();
     let mut stream = futures::stream::iter(unique_targets.into_iter().enumerate())
@@ -1138,6 +1162,7 @@ async fn probe_existing_adopt_targets(
 
     let mut resolved: Vec<Option<AdoptPathEntry>> = vec![None; target_count];
     let mut to_adopt: Vec<PendingAdoptTarget> = Vec::new();
+    let mut skipped_already_present_count: u64 = 0;
     while let Some(result) = stream.next().await {
         let (unique_idx, target, existing) = result?;
         if let Some(existing) = existing {
@@ -1153,6 +1178,7 @@ async fn probe_existing_adopt_targets(
                 .iter()
                 .map(|reference| reference.to_absolute_path_with_prefix(store_dir))
                 .collect();
+            skipped_already_present_count = skipped_already_present_count.saturating_add(1);
             resolved[unique_idx] = Some(AdoptPathEntry {
                 store_path: target.logical_path,
                 status: AdoptPathStatus::Skipped,
@@ -1160,6 +1186,7 @@ async fn probe_existing_adopt_targets(
                 nar_size: existing.nar_size,
                 blake3: None,
                 references,
+                already_present: true,
             });
         } else {
             to_adopt.push(PendingAdoptTarget {
@@ -1172,7 +1199,7 @@ async fn probe_existing_adopt_targets(
     }
 
     to_adopt.sort_by_key(|target| target.unique_idx);
-    Ok((resolved, to_adopt))
+    Ok((resolved, to_adopt, skipped_already_present_count))
 }
 
 async fn observe_and_upload_adopt_batch(
@@ -1743,6 +1770,7 @@ fn assemble_adopt_report(
     resolved_entries: &[Option<AdoptPathEntry>],
     options: AdoptOptions,
     store_backed_blobs_registered: u64,
+    skipped_already_present_count: u64,
 ) -> Result<AdoptReport, Error> {
     let transitive_count = resolved_entries.len().saturating_sub(explicit_unique_count);
     let mut entries = Vec::with_capacity(input_slots.len().saturating_add(transitive_count));
@@ -1764,6 +1792,7 @@ fn assemble_adopt_report(
                 nar_size: base_entry.nar_size,
                 blake3: None,
                 references: base_entry.references.clone(),
+                already_present: base_entry.already_present,
             }
         };
         match entry.status {
@@ -1795,6 +1824,7 @@ fn assemble_adopt_report(
         store_prefix: store_dir.to_string(),
         adopted,
         skipped,
+        skipped_already_present_count,
         zero_copy: options.blob_mode == AdoptBlobMode::ZeroCopy,
         closure: options.closure,
         store_backed_blobs_registered,

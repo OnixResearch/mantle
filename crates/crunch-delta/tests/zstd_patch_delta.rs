@@ -1,8 +1,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use crunch_delta::ArtifactNode;
 use crunch_delta::BaseRelativeBlobEntry;
 use crunch_delta::BaseRelativeManifestV2;
+use crunch_delta::BlobNode;
+use crunch_delta::ClosureFixture;
+use crunch_delta::ContentCatalog;
+use crunch_delta::DeltaReceiverState;
+use crunch_delta::InMemoryDeltaAuthority;
+use crunch_delta::OutputFixture;
 use crunch_delta::PlannedFallbackReason;
 use crunch_delta::PlannedRangeKind;
 use crunch_delta::StaticHttpBlobSource;
@@ -24,6 +31,10 @@ use crunch_delta::encode_zstd_patch_delta;
 use crunch_delta::plan_static_http_fetch;
 use crunch_delta::serialize_base_relative_manifest_v2_json;
 use crunch_delta::zstd_patch::DeltaFallbackReason;
+use nix_compat::store_path::StorePath;
+use snix_castore::B3Digest;
+use snix_castore::Node;
+use snix_store::path_info::PathInfo;
 use zstd::zstd_safe;
 use zstd::zstd_safe::CCtx;
 use zstd::zstd_safe::CParameter;
@@ -740,4 +751,186 @@ fn base_relative_manifest_v2_range_coalescing_elision_json_and_e2e_pack_apply() 
     };
     let split_plan = plan_static_http_fetch(&decoded_manifest, &local_have, &split_by_range_cap).expect("split plan");
     assert_eq!(split_plan.http_ranges.len(), 3);
+}
+
+#[test]
+fn end_to_end_substitution_wires_zstd_patch_hit_and_corrupt_delta_fallback() {
+    let base_elf = build_synthetic_elf_binary(1_024 * 1024, 0x50B1_0001);
+    let target_elf = mutate_elf_rebuild(&base_elf, 0x50B1_0002);
+    let delta_elf = encode_zstd_patch_delta(&base_elf, &target_elf, &ZstdPatchConfig::strict()).expect("elf delta");
+
+    let base_text = build_synthetic_text_corpus(512 * 1024, 0x50B2_0001);
+    let target_text = mutate_text_corpus(&base_text);
+    let delta_text = encode_zstd_patch_delta(&base_text, &target_text, &ZstdPatchConfig::strict()).expect("text delta");
+
+    let mut pack_bytes = Vec::new();
+    let off_elf = 0_u64;
+    pack_bytes.extend_from_slice(&delta_elf.wire_bytes);
+    let off_text = pack_bytes.len() as u64;
+    pack_bytes.extend_from_slice(&delta_text.wire_bytes);
+
+    let mut elided = BTreeSet::new();
+    elided.insert("lib/libc.so.6".to_string());
+    elided.insert("share/terminfo".to_string());
+
+    let manifest = BaseRelativeManifestV2::new(
+        blake3_digest(b"sub-base-manifest"),
+        blake3_digest(b"sub-target-manifest"),
+        elided,
+        vec![
+            BaseRelativeBlobEntry {
+                path: "bin/mantle-elf".to_string(),
+                base_digest: Some(delta_elf.header.base_digest),
+                target_digest: delta_elf.header.target_digest,
+                target_size: target_elf.len() as u64,
+                strategy: StaticHttpBlobStrategy::ZstdPatchRange {
+                    pack_rel_path: "packs/sub-00.pack".to_string(),
+                    byte_offset: off_elf,
+                    byte_len: delta_elf.wire_len() as u64,
+                    delta_header: delta_elf.header.clone(),
+                },
+                fallback: Some(StaticHttpFallbackSource::FullNar {
+                    nar_rel_path: "nar/mantle-elf.nar".to_string(),
+                    nar_size: target_elf.len() as u64,
+                }),
+            },
+            BaseRelativeBlobEntry {
+                path: "etc/mantle.lock".to_string(),
+                base_digest: Some(delta_text.header.base_digest),
+                target_digest: delta_text.header.target_digest,
+                target_size: target_text.len() as u64,
+                strategy: StaticHttpBlobStrategy::ZstdPatchRange {
+                    pack_rel_path: "packs/sub-00.pack".to_string(),
+                    byte_offset: off_text,
+                    byte_len: delta_text.wire_len() as u64,
+                    delta_header: delta_text.header.clone(),
+                },
+                fallback: Some(StaticHttpFallbackSource::ChunkPackRange {
+                    pack_rel_path: "packs/chunks-00.pack".to_string(),
+                    byte_offset: 0,
+                    byte_len: target_text.len() as u64,
+                }),
+            },
+        ],
+    );
+
+    let mut catalog = ContentCatalog::default();
+    catalog.insert_blob_by_raw_digest(delta_elf.header.target_digest, target_elf.clone());
+    let mid = target_text.len() / 2;
+    catalog.insert_chunks_by_raw_digest(delta_text.header.target_digest, vec![
+        target_text[..mid].to_vec(),
+        target_text[mid..].to_vec(),
+    ]);
+
+    let root_node = ArtifactNode::Blob(BlobNode {
+        digest: B3Digest::from(&delta_elf.header.target_digest),
+        size_bytes: target_elf.len() as u64,
+        chunks: Vec::new(),
+    });
+    let store_path = StorePath::from_name_and_digest_fixed("mantle-sub", [0x11u8; 20]).expect("store path");
+    let path_info = PathInfo {
+        store_path,
+        node: Node::File {
+            digest: B3Digest::from(&delta_elf.header.target_digest),
+            size: target_elf.len() as u64,
+            executable: true,
+        },
+        references: Vec::new(),
+        nar_size: target_elf.len() as u64,
+        nar_sha256: [0x22u8; 32],
+        signatures: Vec::new(),
+        deriver: None,
+        ca: None,
+    };
+
+    let authority = InMemoryDeltaAuthority {
+        authority_prefix: "/cache.mantle.test".to_string(),
+        support_delta: true,
+        sender: ClosureFixture {
+            store_prefix: "/nix/store".to_string(),
+            outputs: vec![OutputFixture {
+                output_id: "out".to_string(),
+                root: root_node,
+            }],
+        },
+        catalog,
+        output_name: "out".to_string(),
+        delta_path_info: path_info.clone(),
+        full_artifact_path_info: path_info,
+    };
+
+    let caps = authority.capabilities().expect("delta capabilities advertised");
+    assert!(caps.zstd_patch_v1());
+    assert_eq!(caps.endpoints.zstd_patch_manifest_path(), "/cache.mantle.test/delta/manifest.v2");
+
+    // 1) Clean zstd_patch hit: wire_bytes << raw_bytes, zero fallbacks.
+    let mut clean_receiver = DeltaReceiverState::default();
+    clean_receiver.retained.retain_blob_by_raw_digest(delta_elf.header.base_digest, base_elf.clone());
+    clean_receiver.retained.retain_blob_by_raw_digest(delta_text.header.base_digest, base_text.clone());
+
+    let limits = StaticHttpFetchLimits::default();
+    let clean_outcome = authority
+        .substitute_zstd_patch_manifest(&manifest, &mut clean_receiver, &limits, |_pack, off, len| {
+            Ok(pack_bytes[off as usize..(off + len) as usize].to_vec())
+        })
+        .expect("clean zstd_patch substitution should succeed");
+
+    assert_eq!(clean_outcome.patch_hits, 2);
+    assert_eq!(clean_outcome.elided_count, 2);
+    assert_eq!(clean_outcome.fallback_count, 0);
+    assert!(clean_outcome.fallback_reasons.is_empty());
+    assert_eq!(clean_outcome.raw_bytes, (target_elf.len() + target_text.len()) as u64);
+    assert!(
+        clean_outcome.wire_bytes * 5 < clean_outcome.raw_bytes,
+        "expected wire_bytes ({}) * 5 < raw_bytes ({})",
+        clean_outcome.wire_bytes,
+        clean_outcome.raw_bytes
+    );
+    assert!(clean_outcome.saved_bytes() > 1_000_000);
+    assert_eq!(clean_outcome.reconstructed_blobs.get("bin/mantle-elf"), Some(&target_elf));
+    assert_eq!(clean_outcome.reconstructed_blobs.get("etc/mantle.lock"), Some(&target_text));
+    assert_eq!(
+        clean_receiver.retained.load_blob_by_raw_digest(delta_elf.header.target_digest),
+        Some(target_elf.clone())
+    );
+    assert_eq!(
+        clean_receiver.retained.load_blob_by_raw_digest(delta_text.header.target_digest),
+        Some(target_text.clone())
+    );
+
+    // 2) Corrupt delta injected into the HTTP pack -> deterministic fail-closed fallback to NAR (for
+    //    bin/mantle-elf) and chunk-pack (for etc/mantle.lock).
+    let mut corrupt_pack = pack_bytes.clone();
+    corrupt_pack[off_elf as usize + ZSTD_PATCH_HEADER_BYTES + 16] ^= 0xFF;
+    corrupt_pack[off_text as usize + ZSTD_PATCH_HEADER_BYTES + 8] ^= 0xFF;
+
+    let mut fallback_receiver = DeltaReceiverState::default();
+    fallback_receiver.retained.retain_blob_by_raw_digest(delta_elf.header.base_digest, base_elf);
+    fallback_receiver.retained.retain_blob_by_raw_digest(delta_text.header.base_digest, base_text);
+
+    let fallback_outcome = authority
+        .substitute_zstd_patch_manifest(&manifest, &mut fallback_receiver, &limits, |_pack, off, len| {
+            Ok(corrupt_pack[off as usize..(off + len) as usize].to_vec())
+        })
+        .expect("corrupt deltas must fall back cleanly to NAR/chunk substitution");
+
+    assert_eq!(fallback_outcome.patch_hits, 0);
+    assert_eq!(fallback_outcome.elided_count, 2);
+    assert_eq!(fallback_outcome.fallback_count, 2);
+    assert_eq!(fallback_outcome.fallback_reasons.len(), 2);
+    assert_eq!(
+        fallback_outcome.fallback_reasons[0],
+        ("bin/mantle-elf".to_string(), DeltaFallbackReason::PayloadDigestMismatch)
+    );
+    assert_eq!(
+        fallback_outcome.fallback_reasons[1],
+        ("etc/mantle.lock".to_string(), DeltaFallbackReason::PayloadDigestMismatch)
+    );
+    assert_eq!(fallback_outcome.reconstructed_blobs.get("bin/mantle-elf"), Some(&target_elf));
+    assert_eq!(fallback_outcome.reconstructed_blobs.get("etc/mantle.lock"), Some(&target_text));
+    assert_eq!(fallback_receiver.retained.load_blob_by_raw_digest(delta_elf.header.target_digest), Some(target_elf));
+    assert_eq!(
+        fallback_receiver.retained.load_blob_by_raw_digest(delta_text.header.target_digest),
+        Some(target_text)
+    );
 }
