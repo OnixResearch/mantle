@@ -31,6 +31,7 @@ pub mod finish_gates;
 mod fod;
 pub mod goal;
 mod hermeticity;
+pub mod idmap_store;
 pub mod live_cpu;
 pub mod local_execution_policy;
 mod network_policy;
@@ -44,6 +45,7 @@ pub mod rewrite;
 pub mod rust_waits;
 pub mod scheduling;
 pub mod signing;
+pub mod subuid_broker;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod trust_boundary_nominal;
