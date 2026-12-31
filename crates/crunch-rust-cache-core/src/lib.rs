@@ -30,6 +30,7 @@ pub mod hyperstore_commit;
 pub mod hyperstore_plane;
 pub mod mesh_health;
 pub mod nix_accel;
+pub mod procmacro_id;
 pub mod quic_pool;
 pub mod quorum;
 pub mod repro_diff;

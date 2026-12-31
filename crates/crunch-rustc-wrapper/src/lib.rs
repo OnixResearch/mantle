@@ -10,6 +10,7 @@ pub mod early_cutoff;
 pub mod gocache;
 pub mod iroh_mesh_cache;
 pub mod observed_process;
+pub mod procmacro_stream;
 pub mod quorum_cli;
 pub mod slots;
 pub mod waits;
