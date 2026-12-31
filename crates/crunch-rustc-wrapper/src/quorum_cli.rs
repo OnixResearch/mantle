@@ -1286,7 +1286,10 @@ fn build_perturbed_compiler_command(
         if Path::new("/nix/store").exists() && bound_ro.insert("/nix/store".to_string()) {
             command.args(["--ro-bind", "/nix/store", "/nix/store"]);
         }
-        if !ctx.compiler_str.starts_with("/nix/store/") {
+        if Path::new("/mantle/store").exists() && bound_ro.insert("/mantle/store".to_string()) {
+            command.args(["--ro-bind", "/mantle/store", "/mantle/store"]);
+        }
+        if !ctx.compiler_str.starts_with("/nix/store/") && !ctx.compiler_str.starts_with("/mantle/store/") {
             for sys_dir in ["/usr", "/lib", "/lib64", "/bin"] {
                 if Path::new(sys_dir).exists() && bound_ro.insert(sys_dir.to_string()) {
                     command.args(["--ro-bind", sys_dir, sys_dir]);

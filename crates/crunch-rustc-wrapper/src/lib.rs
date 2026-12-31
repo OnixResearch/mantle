@@ -2325,12 +2325,22 @@ fn sandbox_command(
         let mut bound_paths = BTreeSet::new();
         let bind_nix_store = policy.readable_roots.iter().any(|root| root == "/nix/store")
             && (request.input.real_compiler_path.starts_with("/nix/store/")
-                || declared_inputs.iter().any(|input| input.path == "/nix/store"));
+                || declared_inputs.iter().any(|input| input.path == "/nix/store")
+                || policy.sandbox_program.starts_with("/nix/store/"));
         if bind_nix_store && Path::new("/nix/store").exists() && bound_paths.insert("/nix/store") {
             command.args(["--ro-bind", "/nix/store", "/nix/store"]);
         }
+        let bind_mantle_store = policy.readable_roots.iter().any(|root| root == STORE_PREFIX)
+            && (request.input.real_compiler_path.starts_with("/mantle/store/")
+                || declared_inputs.iter().any(|input| input.path == STORE_PREFIX)
+                || policy.sandbox_program.starts_with("/mantle/store/"));
+        if bind_mantle_store && Path::new(STORE_PREFIX).exists() && bound_paths.insert(STORE_PREFIX) {
+            command.args(["--ro-bind", STORE_PREFIX, STORE_PREFIX]);
+        }
         for input in declared_inputs {
-            if bind_nix_store && input.path.starts_with("/nix/store/") {
+            if (bind_nix_store && input.path.starts_with("/nix/store/"))
+                || (bind_mantle_store && input.path.starts_with("/mantle/store/"))
+            {
                 continue;
             }
             if bound_paths.insert(input.path.as_str()) {
@@ -3540,6 +3550,41 @@ fn common_destination_parent(contracts: &[WrapperOutputContract]) -> Result<Path
     Ok(parent)
 }
 
+fn resolve_client_compiler_path(compiler: &OsString, policy: &WrapperDaemonPolicy) -> Result<String, Error> {
+    let raw = compiler.to_str().ok_or_else(|| Error::Policy("rustc-wrapper-compiler-path-not-utf8".to_string()))?;
+    let candidate = if !raw.contains('/') {
+        std::env::var_os("PATH")
+            .and_then(|path_env| {
+                std::env::split_paths(&path_env).map(|dir| dir.join(raw)).find(|joined| joined.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let resolved = if candidate.is_absolute()
+        && fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        match fs::canonicalize(&candidate) {
+            Ok(canonical)
+                if canonical.is_file()
+                    && canonical.to_str().is_some_and(|text| {
+                        is_deterministic_store_path(text)
+                            || policy.readable_roots.iter().any(|root| path_contains_or_equals(root, text))
+                    }) =>
+            {
+                canonical
+            }
+            _ => candidate,
+        }
+    } else {
+        candidate
+    };
+    resolved
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| Error::Policy("rustc-wrapper-compiler-path-not-utf8".to_string()))
+}
+
 fn build_client_request(
     policy: &WrapperDaemonPolicy,
     compiler: &OsString,
@@ -3547,10 +3592,7 @@ fn build_client_request(
 ) -> Result<WrapperRequest, Error> {
     assert!(!arguments.is_empty());
     assert!(!policy.policy_id.is_empty());
-    let real_compiler_path = compiler
-        .to_str()
-        .ok_or_else(|| Error::Policy("rustc-wrapper-compiler-path-not-utf8".to_string()))?
-        .to_string();
+    let real_compiler_path = resolve_client_compiler_path(compiler, policy)?;
     let manifest_path = resolve_manifest_path(&arguments)?;
     let manifest = manifest_path
         .as_ref()
@@ -4064,8 +4106,8 @@ fn is_trusted_policy_ancestor_dir(path: &Path, uid: u32, mode: u32) -> bool {
     if (mode & 0o020) == 0 {
         return true;
     }
-    // NixOS mounts `/nix/store` as `0o1775 root:nixbld` (group-writable with sticky bit).
-    path == Path::new("/nix/store") && (mode & 0o1000) != 0
+    // NixOS/OnixOS mount `/nix/store` and `/mantle/store` as `0o1775` (group-writable with sticky bit).
+    (path == Path::new("/nix/store") || path == Path::new(STORE_PREFIX)) && (mode & 0o1000) != 0
 }
 
 fn is_trusted_policy_regular_file(path: &Path, uid: u32, mode: u32) -> bool {
@@ -4088,6 +4130,7 @@ fn is_allowed_nixos_store_policy_target(canonical: &Path, symlink_uid: u32) -> b
     }
     bytes
         .strip_prefix(b"/nix/store/")
+        .or_else(|| bytes.strip_prefix(b"/mantle/store/"))
         .and_then(|rest| rest.first().copied())
         .is_some_and(|first| first != b'/' && first != b'.')
 }
@@ -8412,15 +8455,22 @@ mod tests {
         assert!(is_trusted_policy_ancestor_dir(Path::new("/"), 0, 0o755));
         assert!(is_trusted_policy_ancestor_dir(Path::new("/etc"), 0, 0o755));
         assert!(is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o1775));
+        assert!(is_trusted_policy_ancestor_dir(Path::new("/mantle/store"), 0, 0o1775));
         assert!(!is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o0775));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/mantle/store"), 0, 0o0775));
         assert!(!is_trusted_policy_ancestor_dir(Path::new("/nix/store"), 0, 0o1777));
+        assert!(!is_trusted_policy_ancestor_dir(Path::new("/mantle/store"), 0, 0o1777));
         assert!(!is_trusted_policy_ancestor_dir(Path::new("/etc"), 0, 0o775));
         assert!(!is_trusted_policy_ancestor_dir(Path::new("/tmp"), 0, 0o1777));
         assert!(!is_trusted_policy_ancestor_dir(Path::new("/etc"), 1000, 0o755));
 
         let valid_store_file =
             Path::new("/nix/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json");
+        let valid_mantle_store_file =
+            Path::new("/mantle/store/yw9n301i60a5w9yan3rc1ghxj8sij7yk-kiln-mantle-rust-cache-policy.json");
         assert!(is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o444));
+        assert!(is_trusted_policy_regular_file(valid_mantle_store_file, 0, libc::S_IFREG | 0o444));
+        assert!(!is_trusted_policy_regular_file(valid_mantle_store_file, 1000, libc::S_IFREG | 0o444));
         assert!(!is_trusted_policy_regular_file(valid_store_file, 1000, libc::S_IFREG | 0o444));
         assert!(!is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o664));
         assert!(!is_trusted_policy_regular_file(valid_store_file, 0, libc::S_IFREG | 0o646));
