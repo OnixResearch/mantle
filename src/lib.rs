@@ -388,6 +388,8 @@ pub mod omnibin_fuse;
 pub mod polyglot_dag;
 pub mod rust_pipelining;
 pub mod sandbox_profile_hash;
+pub mod sbom_receipt;
+pub mod store_graft;
 pub mod store_relocate;
 pub mod storeld_codegen;
 pub mod ux_diagnostics;
