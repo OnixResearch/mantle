@@ -27,7 +27,6 @@ use crunch_store::StoreSourceLease;
 use crunch_store::nix_daemon_server::DAEMON_VERSION;
 use crunch_store::nix_daemon_server::NixDaemonSecurityPolicy;
 use crunch_store::nix_daemon_server::NixDaemonServerConfig;
-use crunch_store::nix_daemon_server::RESTRICTED_SETTINGS;
 use crunch_store::nix_daemon_server::SERVER_PROTOCOL_VERSION;
 use crunch_store::nix_daemon_server::STDERR_ERROR;
 use crunch_store::nix_daemon_server::STDERR_LAST;
@@ -35,6 +34,8 @@ use crunch_store::nix_daemon_server::STDERR_NEXT;
 use crunch_store::nix_daemon_server::UntrustedOptionPolicy;
 use crunch_store::nix_daemon_server::WORKER_MAGIC_1;
 use crunch_store::nix_daemon_server::WORKER_MAGIC_2;
+use crunch_store::nix_daemon_server::is_restricted_setting;
+use crunch_store::nix_daemon_server::is_untrusted_allowed_setting;
 use crunch_store::nix_daemon_server::opcode;
 use crunch_store::nix_daemon_server::start_nix_daemon_server;
 use crunch_store::nix_daemon_server::start_nix_daemon_server_with_policy;
@@ -54,7 +55,10 @@ use nix_compat::derivation::Output;
 use nix_compat::narinfo::SigningKey;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
+use nix_compat::nixhash::CAHash;
+use nix_compat::nixhash::NixHash;
 use nix_compat::store_path::StorePath;
+use nix_compat::store_path::build_ca_path_with_store_dir;
 use sha2::Digest as _;
 use sha2::Sha256;
 use snix_castore::Node;
@@ -316,13 +320,13 @@ const EXPECTATIONS: &[ConformanceExpectation] = &[
         id: "sec_untrusted_repair_add_nar_rejected",
         category: "security",
         status: ExpectationStatus::Pass,
-        justification: "CVE-2026-110450 defense: untrusted clients cannot pass repair=true to AddToStoreNar.",
+        justification: "Untrusted repair-flag privilege escalation defense: untrusted clients cannot pass repair=true to AddToStoreNar.",
     },
     ConformanceExpectation {
         id: "sec_untrusted_repair_add_multiple_rejected",
         category: "security",
         status: ExpectationStatus::Pass,
-        justification: "CVE-2026-110450 defense: untrusted clients cannot pass repair=true to AddMultipleToStore.",
+        justification: "Untrusted repair-flag privilege escalation defense: untrusted clients cannot pass repair=true to AddMultipleToStore.",
     },
     ConformanceExpectation {
         id: "sec_untrusted_repair_build_paths_rejected",
@@ -334,13 +338,43 @@ const EXPECTATIONS: &[ConformanceExpectation] = &[
         id: "sec_untrusted_set_options_restricted_rejected",
         category: "security",
         status: ExpectationStatus::Pass,
-        justification: "Untrusted SetOptions overrides for privileged settings fail closed under Reject policy.",
+        justification: "Untrusted SetOptions overrides for non-allowlisted settings fail closed under opt-in Reject policy.",
     },
     ConformanceExpectation {
         id: "sec_untrusted_set_options_warn_and_ignore",
         category: "security",
         status: ExpectationStatus::Pass,
         justification: "Untrusted SetOptions overrides emit STDERR_NEXT warnings without applying under WarnAndIgnore.",
+    },
+    ConformanceExpectation {
+        id: "sec_untrusted_set_options_nixos_default_policy",
+        category: "security",
+        status: ExpectationStatus::Pass,
+        justification: "Default NixDaemonSecurityPolicy accepts real NixOS-style SetOptions payloads, preserves allowlisted timeout, and drops privileged keys.",
+    },
+    ConformanceExpectation {
+        id: "sec_untrusted_forged_sig_rejected",
+        category: "security",
+        status: ExpectationStatus::Pass,
+        justification: "Untrusted AddToStoreNar rejects forged or untrusted Ed25519 signatures (including x:AAAA).",
+    },
+    ConformanceExpectation {
+        id: "sec_untrusted_valid_ed25519_sig_accepted",
+        category: "security",
+        status: ExpectationStatus::Pass,
+        justification: "Untrusted AddToStoreNar accepts paths carrying a cryptographically valid Ed25519 signature matching trusted_public_keys.",
+    },
+    ConformanceExpectation {
+        id: "sec_untrusted_ca_path_squatting_rejected",
+        category: "security",
+        status: ExpectationStatus::Pass,
+        justification: "Untrusted AddToStoreNar rejects fixed: CA path-squatting attempts and unverified text: CA claims.",
+    },
+    ConformanceExpectation {
+        id: "sec_untrusted_valid_fixed_ca_accepted",
+        category: "security",
+        status: ExpectationStatus::Pass,
+        justification: "Untrusted AddToStoreNar accepts valid fixed: CA paths whose content hash and computed CA store path match.",
     },
     ConformanceExpectation {
         id: "sec_untrusted_add_perm_root_rejected",
@@ -1532,7 +1566,8 @@ async fn upstream_nix_daemon_conformance_ratchet() {
         let mut all_rejected = true;
         let mut failure = String::new();
         for key in required_restricted {
-            assert!(RESTRICTED_SETTINGS.contains(&key), "{key} must be in RESTRICTED_SETTINGS");
+            assert!(is_restricted_setting(key), "{key} must be restricted");
+            assert!(!is_untrusted_allowed_setting(key), "{key} must not be allowlisted");
             uclient.send(&encode_set_options_req(&[(key, "attacker-val")])).await.unwrap();
             match uclient.drain_stderr().await {
                 Err(msg) if msg.contains(key) => {}
@@ -1570,20 +1605,29 @@ async fn upstream_nix_daemon_conformance_ratchet() {
     drop(uclient);
     reject_handle.shutdown().await.unwrap();
 
-    // Untrusted SetOptions under WarnAndIgnore policy
+    // Untrusted SetOptions under WarnAndIgnore + default NixDaemonSecurityPolicy + ingest trust gate
     {
         let warn_cfg = NixDaemonServerConfig {
             socket_path: tmp.path().join("untrusted-warn.sock"),
             trusted: false,
             ..NixDaemonServerConfig::default()
         };
-        let warn_policy = NixDaemonSecurityPolicy {
-            untrusted_option_policy: UntrustedOptionPolicy::WarnAndIgnore,
+        let default_policy = NixDaemonSecurityPolicy {
+            trusted_public_keys: vec![verifying_key.to_string()],
             ..NixDaemonSecurityPolicy::default()
         };
-        let warn_handle =
-            start_nix_daemon_server_with_policy(untrusted_store, warn_cfg, None, warn_policy).await.unwrap();
+        assert_eq!(default_policy.untrusted_option_policy, UntrustedOptionPolicy::WarnAndIgnore);
+        let warn_handle = start_nix_daemon_server_with_policy(
+            Arc::clone(&untrusted_store),
+            warn_cfg,
+            Some(Arc::clone(&hook)),
+            default_policy,
+        )
+        .await
+        .unwrap();
         let mut wclient = WireClient::connect(warn_handle.socket_path(), V137).await.unwrap();
+        assert_eq!(wclient.trust, Some(2));
+
         wclient
             .send(&encode_set_options_req(&[("substituters", "https://evil.example"), ("sandbox", "false")]))
             .await
@@ -1599,6 +1643,172 @@ async fn upstream_nix_daemon_conformance_ratchet() {
             }
             other => CaseOutcome::Failed(format!("expected 2 STDERR_NEXT warnings, got {other:?}")),
         });
+
+        // Real NixOS-style SetOptions payload succeeds under default policy, preserves timeout=42, drops
+        // privileged keys.
+        wclient
+            .send(&encode_set_options_req(&[
+                ("substituters", "https://cache.nixos.org"),
+                ("trusted-public-keys", "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="),
+                ("sandbox", "true"),
+                ("system-features", "nixos-test benchmark big-parallel kvm"),
+                ("require-sigs", "true"),
+                ("trusted-users", "root"),
+                ("timeout", "42"),
+            ]))
+            .await
+            .unwrap();
+        let nixos_res = wclient.drain_stderr().await;
+        outcomes.insert("sec_untrusted_set_options_nixos_default_policy", match nixos_res {
+            Ok(warnings)
+                if warnings.len() == 6
+                    && warnings.iter().all(|w| !w.contains("timeout"))
+                    && warnings.iter().any(|w| w.contains("substituters"))
+                    && warnings.iter().any(|w| w.contains("trusted-users")) =>
+            {
+                CaseOutcome::Passed
+            }
+            other => CaseOutcome::Failed(format!("unexpected NixOS SetOptions outcome: {other:?}")),
+        });
+
+        // Untrusted forged signature (`x:AAAA` and wrong-key Ed25519) rejected.
+        {
+            let mut forged_info = wire_info(&upload_nar_pi);
+            forged_info.sigs = vec!["x:AAAA".to_string()];
+            let mut req = Vec::new();
+            put_u64(&mut req, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req, &full(&upload_nar_pi.store_path));
+            encode_unkeyed_valid_path_info(&mut req, &forged_info).unwrap();
+            put_u64(&mut req, 0);
+            put_u64(&mut req, 0);
+            put_framed(&mut req, &upload_nar_bytes, 64);
+            wclient.send(&req).await.unwrap();
+            let res_forged = wclient.drain_stderr().await;
+
+            let rogue_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+            let rogue_signer = SigningKey::new("conformance-cache-1".to_string(), rogue_sk);
+            let mut rogue_narinfo = upload_nar_pi.to_narinfo();
+            rogue_narinfo.signatures.clear();
+            rogue_narinfo.add_signature_with_store_dir(&rogue_signer, "/nix/store");
+            let mut wrong_key_info = wire_info(&upload_nar_pi);
+            wrong_key_info.sigs = rogue_narinfo.signatures.iter().map(ToString::to_string).collect();
+            let mut req2 = Vec::new();
+            put_u64(&mut req2, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req2, &full(&upload_nar_pi.store_path));
+            encode_unkeyed_valid_path_info(&mut req2, &wrong_key_info).unwrap();
+            put_u64(&mut req2, 0);
+            put_u64(&mut req2, 0);
+            put_framed(&mut req2, &upload_nar_bytes, 64);
+            wclient.send(&req2).await.unwrap();
+            let res_wrong_key = wclient.drain_stderr().await;
+
+            outcomes.insert("sec_untrusted_forged_sig_rejected", match (res_forged, res_wrong_key) {
+                (Err(e1), Err(e2)) if e1.contains("signature") && e2.contains("signature") => CaseOutcome::Passed,
+                other => CaseOutcome::Failed(format!("expected forged sig rejections, got {other:?}")),
+            });
+        }
+
+        // Untrusted valid Ed25519 signature matching trusted_public_keys accepted.
+        {
+            let mut req = Vec::new();
+            put_u64(&mut req, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req, &full(&upload_nar_pi.store_path));
+            encode_unkeyed_valid_path_info(&mut req, &wire_info(&upload_nar_pi)).unwrap();
+            put_u64(&mut req, 0);
+            put_u64(&mut req, 0);
+            put_framed(&mut req, &upload_nar_bytes, 64);
+            wclient.send(&req).await.unwrap();
+            let add_res = wclient.drain_stderr().await;
+            let mut check = Vec::new();
+            put_u64(&mut check, opcode::IS_VALID_PATH);
+            put_str(&mut check, &full(&upload_nar_pi.store_path));
+            wclient.send(&check).await.unwrap();
+            wclient.drain_stderr().await.unwrap();
+            let valid = read_u64(&mut wclient.r).await.unwrap();
+            outcomes.insert("sec_untrusted_valid_ed25519_sig_accepted", match add_res {
+                Ok(_) if valid == 1 => CaseOutcome::Passed,
+                other => CaseOutcome::Failed(format!("add_res={other:?} valid={valid}")),
+            });
+        }
+
+        // Untrusted fixed: CA path-squatting & unverified ca=text:... rejected.
+        let ca_nar_sha256: [u8; 32] = Sha256::digest(&batch_a_nar).into();
+        let recursive_ca = CAHash::Nar(NixHash::Sha256(ca_nar_sha256));
+        let ca_wire_info = WireUnkeyedValidPathInfo {
+            deriver: String::new(),
+            nar_hash_hex: data_encoding::HEXLOWER.encode(&ca_nar_sha256),
+            references: Vec::new(),
+            registration_time: 0,
+            nar_size: batch_a_nar.len() as u64,
+            ultimate: false,
+            sigs: Vec::new(),
+            ca: recursive_ca.to_nix_nixbase32_string(),
+        };
+        {
+            let squatted_sp = make_store_path("conformance-ca-1.0", 0xfe);
+            let mut req = Vec::new();
+            put_u64(&mut req, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req, &full(&squatted_sp));
+            encode_unkeyed_valid_path_info(&mut req, &ca_wire_info).unwrap();
+            put_u64(&mut req, 0);
+            put_u64(&mut req, 0);
+            put_framed(&mut req, &batch_a_nar, 64);
+            wclient.send(&req).await.unwrap();
+            let squat_res = wclient.drain_stderr().await;
+
+            let fake_text_info = WireUnkeyedValidPathInfo {
+                ca: CAHash::Text([0x22u8; 32]).to_nix_nixbase32_string(),
+                ..ca_wire_info.clone()
+            };
+            let mut req2 = Vec::new();
+            put_u64(&mut req2, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req2, &full(&squatted_sp));
+            encode_unkeyed_valid_path_info(&mut req2, &fake_text_info).unwrap();
+            put_u64(&mut req2, 0);
+            put_u64(&mut req2, 0);
+            put_framed(&mut req2, &batch_a_nar, 64);
+            wclient.send(&req2).await.unwrap();
+            let text_res = wclient.drain_stderr().await;
+
+            outcomes.insert("sec_untrusted_ca_path_squatting_rejected", match (squat_res, text_res) {
+                (Err(e1), Err(e2)) if e1.contains("store path mismatch") && e2.contains("mismatch") => {
+                    CaseOutcome::Passed
+                }
+                other => CaseOutcome::Failed(format!("expected CA rejections, got {other:?}")),
+            });
+        }
+
+        // Untrusted valid fixed: CA with matching hash + computed CA store path accepted.
+        {
+            let valid_ca_sp: StorePath<String> = build_ca_path_with_store_dir(
+                "conformance-ca-1.0",
+                &recursive_ca,
+                Vec::<String>::new(),
+                false,
+                "/nix/store",
+            )
+            .unwrap();
+            let mut req = Vec::new();
+            put_u64(&mut req, opcode::ADD_TO_STORE_NAR);
+            put_str(&mut req, &full(&valid_ca_sp));
+            encode_unkeyed_valid_path_info(&mut req, &ca_wire_info).unwrap();
+            put_u64(&mut req, 0);
+            put_u64(&mut req, 0);
+            put_framed(&mut req, &batch_a_nar, 64);
+            wclient.send(&req).await.unwrap();
+            let add_res = wclient.drain_stderr().await;
+            let mut check = Vec::new();
+            put_u64(&mut check, opcode::IS_VALID_PATH);
+            put_str(&mut check, &full(&valid_ca_sp));
+            wclient.send(&check).await.unwrap();
+            wclient.drain_stderr().await.unwrap();
+            let valid = read_u64(&mut wclient.r).await.unwrap();
+            outcomes.insert("sec_untrusted_valid_fixed_ca_accepted", match add_res {
+                Ok(_) if valid == 1 => CaseOutcome::Passed,
+                other => CaseOutcome::Failed(format!("add_res={other:?} valid={valid}")),
+            });
+        }
+
         drop(wclient);
         warn_handle.shutdown().await.unwrap();
     }
@@ -1607,8 +1817,8 @@ async fn upstream_nix_daemon_conformance_ratchet() {
     let summary = evaluate_ratchet(EXPECTATIONS, &outcomes).unwrap_or_else(|errs| {
         panic!("nix-daemon conformance ratchet failed ({} violation(s)):\n{}", errs.len(), errs.join("\n"));
     });
-    assert_eq!(summary.total, 41);
-    assert_eq!(summary.passed, 34);
+    assert_eq!(summary.total, 46);
+    assert_eq!(summary.passed, 39);
     assert_eq!(summary.expected_unsupported, 7);
 }
 
