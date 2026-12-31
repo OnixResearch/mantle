@@ -2323,17 +2323,15 @@ fn sandbox_command(
         ]);
         command.args(["--dir", &request.input.working_directory]);
         let mut bound_paths = BTreeSet::new();
+        let store_backed_toolchain = is_deterministic_store_path(&request.input.real_compiler_path)
+            || is_deterministic_store_path(&policy.sandbox_program);
         let bind_nix_store = policy.readable_roots.iter().any(|root| root == "/nix/store")
-            && (request.input.real_compiler_path.starts_with("/nix/store/")
-                || declared_inputs.iter().any(|input| input.path == "/nix/store")
-                || policy.sandbox_program.starts_with("/nix/store/"));
+            && (store_backed_toolchain || declared_inputs.iter().any(|input| input.path == "/nix/store"));
         if bind_nix_store && Path::new("/nix/store").exists() && bound_paths.insert("/nix/store") {
             command.args(["--ro-bind", "/nix/store", "/nix/store"]);
         }
         let bind_mantle_store = policy.readable_roots.iter().any(|root| root == STORE_PREFIX)
-            && (request.input.real_compiler_path.starts_with("/mantle/store/")
-                || declared_inputs.iter().any(|input| input.path == STORE_PREFIX)
-                || policy.sandbox_program.starts_with("/mantle/store/"));
+            && (store_backed_toolchain || declared_inputs.iter().any(|input| input.path == STORE_PREFIX));
         if bind_mantle_store && Path::new(STORE_PREFIX).exists() && bound_paths.insert(STORE_PREFIX) {
             command.args(["--ro-bind", STORE_PREFIX, STORE_PREFIX]);
         }
