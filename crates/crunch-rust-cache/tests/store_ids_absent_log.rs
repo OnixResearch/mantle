@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -6,6 +6,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::UNIX_EPOCH;
 
 use crunch_rust_cache::store_ids::AbsentLookupLog;
 use crunch_rust_cache::store_ids::ManifestValidationOutcome;
@@ -14,8 +17,21 @@ use crunch_rust_cache::store_ids::StoreIdError;
 use crunch_rust_cache::store_ids::StoreIdentityMemo;
 use crunch_rust_cache::store_ids::StoreRootConfinement;
 use crunch_rust_cache::store_ids::check_absent_lookups_on_disk;
+use crunch_rust_cache::store_ids::hash_regular_file_on_disk;
 use crunch_rust_cache::store_ids::revalidate_cc_manifest_on_disk;
 use tempfile::TempDir;
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn create_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path without nul");
+    // SAFETY: `c_path` is a valid NUL-terminated C string passed to `mkfifo(3)`.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+}
 
 fn make_store_dir(temp: &TempDir) -> (PathBuf, StoreRootConfinement) {
     let store = temp.path().join("store");
@@ -346,4 +362,170 @@ fn store_identity_memo_bounded_capacity_eviction_and_thread_safety() {
         handle.join().expect("thread join");
     }
     assert!(memo.len() <= 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_inside_store_and_build_tree_does_not_block() {
+    let temp = TempDir::new().expect("tempdir");
+    let (store, confinement) = make_store_dir(&temp);
+    let store_fifo = store.join("pkg/include/trap.fifo");
+    fs::create_dir_all(store_fifo.parent().expect("parent")).expect("mkdir");
+    create_fifo(&store_fifo);
+
+    let build_fifo = temp.path().join("build_trap.fifo");
+    create_fifo(&build_fifo);
+
+    let memo = StoreIdentityMemo::new(confinement);
+
+    // FIFO inside store root must return Ok(None) immediately via openat(..., O_NONBLOCK).
+    let start = Instant::now();
+    assert_eq!(memo.identity_of(&store_fifo).expect("store fifo ok"), None);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "store FIFO lookup should return immediately without blocking"
+    );
+    assert!(memo.is_empty());
+
+    // FIFO as non-store input must also return Ok(None) immediately via O_NONBLOCK.
+    let start_build = Instant::now();
+    assert_eq!(hash_regular_file_on_disk(&build_fifo).expect("build fifo ok"), None);
+    assert!(
+        start_build.elapsed() < Duration::from_secs(2),
+        "non-store FIFO lookup should return immediately without blocking"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_identity_memo_invalidates_on_ctime_change_with_normalized_mtime_one() {
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let temp = TempDir::new().expect("tempdir");
+    let (store, confinement) = make_store_dir(&temp);
+    let header_path = store.join("pkg/include/normalized.h");
+    fs::create_dir_all(header_path.parent().expect("parent")).expect("mkdir");
+    fs::write(&header_path, b"abc").expect("write v1");
+
+    let mtime_one = UNIX_EPOCH + Duration::from_secs(1);
+    {
+        let f = fs::OpenOptions::new().write(true).open(&header_path).expect("open for mtime");
+        f.set_modified(mtime_one).expect("set mtime=1");
+    }
+    let meta_before = fs::metadata(&header_path).expect("meta before");
+    assert_eq!(meta_before.mtime(), 1);
+
+    let memo = StoreIdentityMemo::new(confinement);
+    let id_v1 = memo.identity_of(&header_path).expect("v1 ok").expect("v1 present");
+    assert_eq!(id_v1, StoreFileIdentity::hash_bytes(b"abc"));
+    assert_eq!(memo.stats().memo_misses, 1);
+
+    // Repeat lookup hits memo while unchanged.
+    assert_eq!(memo.identity_of(&header_path).expect("v1 hit"), Some(id_v1));
+    assert_eq!(memo.stats().memo_hits, 1);
+
+    // Mutate file in-place with identical size ("xyz"), keeping identical (dev, ino, size)
+    // and resetting mtime back to 1 (simulating Nix/Mantle normalized mtime=1 inode reuse).
+    // Wait briefly so the filesystem ctime tick is guaranteed to advance.
+    let mut meta_after = meta_before.clone();
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(5));
+        let mut f = fs::OpenOptions::new().write(true).open(&header_path).expect("open inplace");
+        f.write_all(b"xyz").expect("overwrite same-size content");
+        f.set_modified(mtime_one).expect("reset mtime=1");
+        drop(f);
+        meta_after = fs::metadata(&header_path).expect("meta after");
+        if (meta_after.ctime(), meta_after.ctime_nsec()) != (meta_before.ctime(), meta_before.ctime_nsec()) {
+            break;
+        }
+    }
+
+    assert_eq!(meta_after.dev(), meta_before.dev());
+    assert_eq!(meta_after.ino(), meta_before.ino());
+    assert_eq!(meta_after.len(), meta_before.len());
+    assert_eq!(meta_after.mtime(), 1);
+    assert_eq!(meta_after.mtime_nsec(), meta_before.mtime_nsec());
+    assert_ne!(
+        (meta_after.ctime(), meta_after.ctime_nsec()),
+        (meta_before.ctime(), meta_before.ctime_nsec()),
+        "ctime must advance across in-place rewrite"
+    );
+
+    let id_v2 = memo.identity_of(&header_path).expect("v2 ok").expect("v2 present");
+    assert_eq!(id_v2, StoreFileIdentity::hash_bytes(b"xyz"));
+    assert_ne!(id_v2, id_v1);
+    assert_eq!(memo.stats().memo_misses, 2);
+    assert_eq!(memo.stats().invalidations, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn absent_lookup_log_requires_normalized_absolute_paths_and_ignores_dangling_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("tempdir");
+    let (store, confinement) = make_store_dir(&temp);
+    let build_tree = temp.path().join("build");
+    let inc_dir = build_tree.join("include");
+    fs::create_dir_all(&inc_dir).expect("mkdir include");
+
+    // Raw parse MUST reject relative paths and unnormalized segments.
+    assert!(matches!(
+        AbsentLookupLog::parse("include/missing.h\n"),
+        Err(StoreIdError::InvalidPath {
+            reason: "relative-path",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AbsentLookupLog::parse(&format!("{}/../build/include/missing.h", inc_dir.display())),
+        Err(StoreIdError::InvalidPath {
+            reason: "parent-traversal",
+            ..
+        })
+    ));
+
+    // Resolving relative paths via from_lines_with_cwd succeeds cleanly.
+    let log = AbsentLookupLog::from_lines_with_cwd(
+        ["include/dangling.h", "./include/../include/real_shadow.h"],
+        build_tree.to_str().expect("utf8 cwd"),
+    )
+    .expect("from_lines_with_cwd");
+    assert_eq!(log.len(), 2);
+
+    // Pre-existing dangling symlink at recorded absent path MUST NOT trigger false ShadowedByNewFile!
+    let dangling_target = build_tree.join("not_yet_created.h");
+    let dangling_link = inc_dir.join("dangling.h");
+    symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+
+    let store_header = store.join("pkg/include/base.h");
+    fs::create_dir_all(store_header.parent().expect("parent")).expect("mkdir");
+    fs::write(&store_header, b"#define BASE 1\n").expect("write base.h");
+
+    let memo = StoreIdentityMemo::new(confinement);
+    let base_id = memo.identity_of(&store_header).expect("store header").expect("present");
+    let mut present = BTreeMap::new();
+    present.insert(store_header.to_str().expect("utf8").to_string(), base_id);
+
+    assert_eq!(
+        check_absent_lookups_on_disk(&log),
+        None,
+        "dangling symlink (ENOENT) must still be treated as absent"
+    );
+    assert_eq!(
+        revalidate_cc_manifest_on_disk(&memo, &present, &log).expect("revalidate"),
+        ManifestValidationOutcome::Valid
+    );
+
+    // Once the dangling symlink's target materializes, it DOES shadow and invalidate!
+    fs::write(&dangling_target, b"#define BASE 999\n").expect("materialize target");
+    let expected_shadow = dangling_link.to_str().expect("utf8").to_string();
+    assert_eq!(check_absent_lookups_on_disk(&log), Some(expected_shadow.clone()));
+    assert_eq!(
+        revalidate_cc_manifest_on_disk(&memo, &present, &log).expect("revalidate shadowed"),
+        ManifestValidationOutcome::ShadowedByNewFile {
+            absent_path: expected_shadow,
+        }
+    );
 }

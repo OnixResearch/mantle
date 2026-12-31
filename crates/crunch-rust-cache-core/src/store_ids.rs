@@ -77,6 +77,8 @@ pub enum StoreIdError {
     TooManyAbsentLookups { count: usize, max: usize },
     /// Raw absent lookup log exceeded [`MAX_ABSENT_LOG_BYTES`].
     AbsentLogTooLarge { bytes: usize, max: usize },
+    /// Candidate regular file exceeded the configured maximum hashable byte bound.
+    FileTooLarge { path: String, bytes: u64, max_bytes: u64 },
     /// Underlying filesystem I/O failure reported by the shell.
     Io { path: String, detail: String },
 }
@@ -94,6 +96,7 @@ impl StoreIdError {
             Self::InvalidIdentity { .. } => "store-id-invalid-identity",
             Self::TooManyAbsentLookups { .. } => "store-id-too-many-absent-lookups",
             Self::AbsentLogTooLarge { .. } => "store-id-absent-log-too-large",
+            Self::FileTooLarge { .. } => "store-id-file-too-large",
             Self::Io { .. } => "store-id-io",
         }
     }
@@ -126,6 +129,9 @@ impl fmt::Display for StoreIdError {
             Self::AbsentLogTooLarge { bytes, max } => {
                 write!(formatter, "{}:{bytes}>{max}", self.code())
             }
+            Self::FileTooLarge { path, bytes, max_bytes } => {
+                write!(formatter, "{}:{path}:{bytes}>{max_bytes}", self.code())
+            }
             Self::Io { path, detail } => {
                 write!(formatter, "{}:{path}:{detail}", self.code())
             }
@@ -137,6 +143,10 @@ impl Error for StoreIdError {}
 
 /// Filesystem metadata stamp used as the memoization key alongside a canonical
 /// store path so GC + rebuild at the same path invalidates cached digests.
+///
+/// Includes `ctime_sec`/`ctime_nsec` in addition to `mtime` because Nix/Mantle
+/// stores normalize `mtime` to `1`, making `ctime` essential to detect GC +
+/// rebuild inode reuse of same-size files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreFileStamp {
@@ -145,6 +155,8 @@ pub struct StoreFileStamp {
     pub size: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
 }
 
 /// Content identity of a store or build-tree input file.
@@ -457,6 +469,10 @@ impl AbsentLookupLog {
 
     /// Parse a newline-delimited `$ABSENT_LOG` payload into a canonically
     /// deduplicated and sorted [`AbsentLookupLog`].
+    ///
+    /// Every non-empty entry MUST already be a normalized absolute path; use
+    /// [`Self::from_lines_with_cwd`] or [`Self::parse_with_cwd`] when entries
+    /// may contain relative paths or `.`/`..` segments.
     pub fn parse(raw: &str) -> Result<Self, StoreIdError> {
         if raw.len() > MAX_ABSENT_LOG_BYTES {
             return Err(StoreIdError::AbsentLogTooLarge {
@@ -482,6 +498,49 @@ impl AbsentLookupLog {
         Ok(Self {
             entries: unique.into_iter().collect(),
         })
+    }
+
+    /// Construct a canonical [`AbsentLookupLog`] from raw lines by resolving
+    /// relative paths against an explicit absolute `cwd` and lexically
+    /// normalizing `.`, `..`, and duplicate `/` segments.
+    pub fn from_lines_with_cwd<I, S>(lines: I, cwd: &str) -> Result<Self, StoreIdError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let cwd_segments = normalize_cwd_segments(cwd)?;
+        let mut unique = BTreeSet::new();
+        for line in lines {
+            let raw = line.as_ref();
+            let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_absent_lookup_path_with_cwd(trimmed, &cwd_segments)?;
+            let entry = AbsentLookupEntry::new(normalized)?;
+            if !unique.contains(&entry) && unique.len() >= MAX_ABSENT_LOOKUPS {
+                return Err(StoreIdError::TooManyAbsentLookups {
+                    count: unique.len() + 1,
+                    max: MAX_ABSENT_LOOKUPS,
+                });
+            }
+            unique.insert(entry);
+        }
+        Ok(Self {
+            entries: unique.into_iter().collect(),
+        })
+    }
+
+    /// Parse a newline-delimited `$ABSENT_LOG` payload while resolving relative
+    /// entries against `cwd` and normalizing path segments.
+    pub fn parse_with_cwd(raw: &str, cwd: &str) -> Result<Self, StoreIdError> {
+        if raw.len() > MAX_ABSENT_LOG_BYTES {
+            return Err(StoreIdError::AbsentLogTooLarge {
+                bytes: raw.len(),
+                max: MAX_ABSENT_LOG_BYTES,
+            });
+        }
+        Self::from_lines_with_cwd(raw.split('\n'), cwd)
     }
 
     /// Serialize into canonical newline-delimited form.
@@ -776,7 +835,163 @@ fn validate_absent_lookup_path(path: &str) -> Result<(), StoreIdError> {
             reason: "newline-in-path",
         });
     }
+    if path.contains('\\') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(path),
+            reason: "backslash-forbidden",
+        });
+    }
+    if !path.starts_with('/') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(path),
+            reason: "relative-path",
+        });
+    }
+    if path == "/" {
+        return Err(StoreIdError::InvalidPath {
+            path: path.to_string(),
+            reason: "filesystem-root-forbidden",
+        });
+    }
+    if path.ends_with('/') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(path),
+            reason: "trailing-slash",
+        });
+    }
+    for segment in path[1..].split('/') {
+        if segment.is_empty() {
+            return Err(StoreIdError::InvalidPath {
+                path: truncate_for_error(path),
+                reason: "empty-path-segment",
+            });
+        }
+        if segment == "." {
+            return Err(StoreIdError::InvalidPath {
+                path: truncate_for_error(path),
+                reason: "dot-segment",
+            });
+        }
+        if segment == ".." {
+            return Err(StoreIdError::InvalidPath {
+                path: truncate_for_error(path),
+                reason: "parent-traversal",
+            });
+        }
+    }
     Ok(())
+}
+
+fn normalize_cwd_segments(cwd: &str) -> Result<Vec<&str>, StoreIdError> {
+    if cwd.is_empty() {
+        return Err(StoreIdError::InvalidPath {
+            path: String::new(),
+            reason: "empty-cwd",
+        });
+    }
+    if cwd.len() > MAX_PATH_BYTES {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(cwd),
+            reason: "cwd-too-long",
+        });
+    }
+    if cwd.as_bytes().contains(&0) {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(cwd),
+            reason: "nul-byte",
+        });
+    }
+    if cwd.contains('\n') || cwd.contains('\r') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(cwd),
+            reason: "newline-in-path",
+        });
+    }
+    if cwd.contains('\\') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(cwd),
+            reason: "backslash-forbidden",
+        });
+    }
+    if !cwd.starts_with('/') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(cwd),
+            reason: "relative-cwd",
+        });
+    }
+    let mut segments = Vec::new();
+    for segment in cwd[1..].split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            let _ = segments.pop();
+        } else {
+            segments.push(segment);
+        }
+    }
+    Ok(segments)
+}
+
+fn normalize_absent_lookup_path_with_cwd(raw: &str, cwd_segments: &[&str]) -> Result<String, StoreIdError> {
+    if raw.len() > MAX_PATH_BYTES {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(raw),
+            reason: "absent-path-too-long",
+        });
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(raw),
+            reason: "nul-byte",
+        });
+    }
+    if raw.contains('\n') || raw.contains('\r') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(raw),
+            reason: "newline-in-path",
+        });
+    }
+    if raw.contains('\\') {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(raw),
+            reason: "backslash-forbidden",
+        });
+    }
+    let mut segments: Vec<&str> = if raw.starts_with('/') {
+        Vec::new()
+    } else {
+        cwd_segments.to_vec()
+    };
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            let _ = segments.pop();
+        } else {
+            segments.push(segment);
+        }
+    }
+    if segments.is_empty() {
+        return Err(StoreIdError::InvalidPath {
+            path: "/".to_string(),
+            reason: "filesystem-root-forbidden",
+        });
+    }
+    let total_len: usize = segments.iter().map(|segment| 1 + segment.len()).sum();
+    if total_len > MAX_PATH_BYTES {
+        return Err(StoreIdError::InvalidPath {
+            path: truncate_for_error(raw),
+            reason: "absent-path-too-long",
+        });
+    }
+    let mut normalized = String::with_capacity(total_len);
+    for segment in segments {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    Ok(normalized)
 }
 
 fn truncate_for_error(value: &str) -> String {
@@ -999,5 +1214,79 @@ mod tests {
                 path: "/mantle/store/pkg/a.h".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn store_file_stamp_distinguishes_ctime_when_mtime_is_normalized() {
+        let base = StoreFileStamp {
+            dev: 42,
+            ino: 9999,
+            size: 128,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 123_456_789,
+        };
+        let same_ctime = base;
+        let newer_ctime_sec = StoreFileStamp {
+            ctime_sec: base.ctime_sec + 1,
+            ..base
+        };
+        let newer_ctime_nsec = StoreFileStamp {
+            ctime_nsec: base.ctime_nsec + 1,
+            ..base
+        };
+        assert_eq!(base, same_ctime);
+        assert_ne!(base, newer_ctime_sec);
+        assert_ne!(base, newer_ctime_nsec);
+    }
+
+    #[test]
+    fn absent_lookup_log_rejects_unnormalized_and_relative_paths_and_resolves_with_cwd() {
+        for (raw, expected_reason) in [
+            ("include/foo.h", "relative-path"),
+            ("./foo.h", "relative-path"),
+            ("/build/./foo.h", "dot-segment"),
+            ("/build/../foo.h", "parent-traversal"),
+            ("/build//foo.h", "empty-path-segment"),
+            ("/build/inc/", "trailing-slash"),
+            ("/", "filesystem-root-forbidden"),
+        ] {
+            assert!(
+                matches!(
+                    AbsentLookupLog::parse(raw),
+                    Err(StoreIdError::InvalidPath { reason, .. }) if reason == expected_reason
+                ),
+                "expected {expected_reason} for {raw:?}"
+            );
+        }
+
+        // Resolving via from_lines_with_cwd normalizes relative, dot, parent, and duplicate slashes.
+        let log = AbsentLookupLog::from_lines_with_cwd(
+            [
+                "include/foo.h",
+                "./include//foo.h",
+                "../shared/./bar.h",
+                "/opt/sdk/include/../sys/baz.h",
+                "",
+            ],
+            "/work/project/build",
+        )
+        .expect("from_lines_with_cwd");
+        let resolved: Vec<&str> = log.entries().iter().map(AbsentLookupEntry::as_str).collect();
+        assert_eq!(resolved, vec![
+            "/opt/sdk/sys/baz.h",
+            "/work/project/build/include/foo.h",
+            "/work/project/shared/bar.h",
+        ]);
+
+        // Relative cwd itself is rejected.
+        assert!(matches!(
+            AbsentLookupLog::from_lines_with_cwd(["foo.h"], "relative/cwd"),
+            Err(StoreIdError::InvalidPath {
+                reason: "relative-cwd",
+                ..
+            })
+        ));
     }
 }

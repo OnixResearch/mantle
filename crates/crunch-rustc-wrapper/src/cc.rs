@@ -1,5 +1,6 @@
 //! Explicit C/C++ compiler driver and existing-daemon object protocol.
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::fs::{self};
@@ -13,10 +14,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -25,6 +28,16 @@ use crunch_rust_cache::cc::CcDepfilePart;
 use crunch_rust_cache::cc::CcRecord;
 use crunch_rust_cache::cc::MAX_CC_DIAGNOSTIC_BYTES;
 use crunch_rust_cache::cc::MAX_CC_OBJECT_BYTES;
+use crunch_rust_cache::store_ids::AbsentLookupLog;
+use crunch_rust_cache::store_ids::DEFAULT_MEMO_MAX_ENTRIES;
+use crunch_rust_cache::store_ids::DEFAULT_STORE_ROOTS;
+use crunch_rust_cache::store_ids::MAX_ABSENT_LOG_BYTES;
+use crunch_rust_cache::store_ids::MAX_STORE_ROOTS;
+use crunch_rust_cache::store_ids::StoreFileIdentity;
+use crunch_rust_cache::store_ids::StoreIdError;
+use crunch_rust_cache::store_ids::StoreIdentityMemo;
+use crunch_rust_cache::store_ids::StoreRootConfinement;
+use crunch_rust_cache::store_ids::check_absent_lookups_on_disk;
 use crunch_rust_cache_core::cc;
 use serde::Deserialize;
 use serde::Serialize;
@@ -37,6 +50,9 @@ pub const CC_PROTOCOL_SCHEMA: &str = "mantle-cc-cache-request-v1";
 pub const MAX_CC_FRAME_BYTES: u64 = 40_000_000;
 pub const SOCKET_ENV: &str = "MANTLE_CC_CACHE_SOCKET";
 pub const BUILD_ID_ENV: &str = "MANTLE_COMPILE_BUILD_ID";
+pub const UNGROUPED_BUILD_ID: &str = "driver-ungrouped";
+pub const ABSENT_LOG_ENV: &str = "MANTLE_CC_ABSENT_LOG";
+const MAX_CC_INPUT_FILE_BYTES: u64 = 268_435_456;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,11 +229,151 @@ struct Execution {
     cacheable: bool,
 }
 
-/// One driver invocation: the policy, the daemon socket and the build identity.
+/// Resolve the compile-slot build identity from `MANTLE_COMPILE_BUILD_ID`.
+///
+/// When unset or empty/whitespace-only, returns the deterministic shared
+/// `"driver-ungrouped"` identity instead of a per-PID ID so ungrouped parallel
+/// builds (`make -jN`) share one `FewestHeldFirst` bucket and cannot hijack
+/// scheduling priority.
+#[must_use]
+pub(crate) fn resolve_build_id(raw_env: Option<&str>) -> String {
+    match raw_env.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.to_owned(),
+        None => UNGROUPED_BUILD_ID.to_owned(),
+    }
+}
+
+/// Build a confined [`StoreIdentityMemo`] covering immutable store roots
+/// (`/mantle/store`, `/nix/store`) plus admitted directory roots in `policy`.
+pub(crate) fn build_store_memo(policy: &DriverPolicy) -> StoreIdentityMemo {
+    let mut roots: Vec<String> = DEFAULT_STORE_ROOTS.iter().copied().map(str::to_owned).collect();
+    for root in &policy.roots {
+        if roots.len() >= MAX_STORE_ROOTS {
+            break;
+        }
+        if !root.path.is_dir() {
+            continue;
+        }
+        let Some(root_str) = root.path.to_str() else {
+            continue;
+        };
+        let trimmed = root_str.trim_end_matches('/');
+        if !trimmed.is_empty() && !roots.iter().any(|existing| existing == trimmed) {
+            roots.push(trimmed.to_owned());
+        }
+    }
+    let confinement = StoreRootConfinement::new(roots).unwrap_or_else(|_| StoreRootConfinement::default_store_roots());
+    StoreIdentityMemo::with_capacity_and_max_file_bytes(confinement, DEFAULT_MEMO_MAX_ENTRIES, MAX_CC_INPUT_FILE_BYTES)
+}
+
+/// Store-confined BLAKE3 identity memo paired with a per-driver set of
+/// content digests already proven free of volatile preprocessor tokens.
+struct StoreDigestCache {
+    memo: StoreIdentityMemo,
+    non_volatile: Mutex<HashSet<StoreFileIdentity>>,
+}
+
+impl StoreDigestCache {
+    fn for_policy(policy: &DriverPolicy) -> Self {
+        Self {
+            memo: build_store_memo(policy),
+            non_volatile: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn file_digest(&self, path: &Path) -> Result<String, Error> {
+        self.digest(path, false)
+    }
+
+    fn input_digest(&self, path: &Path) -> Result<String, Error> {
+        self.digest(path, true)
+    }
+
+    fn digest(&self, path: &Path, check_volatile: bool) -> Result<String, Error> {
+        let candidate = clean_absolute_path(path)?;
+        if let Some(candidate_str) = candidate.to_str()
+            && self.memo.confinement().is_within_store(candidate_str)
+        {
+            match self.memo.identity_of(&candidate) {
+                Ok(Some(identity)) => {
+                    if !check_volatile {
+                        return Ok(identity.blake3_hex());
+                    }
+                    let already_verified =
+                        self.non_volatile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&identity);
+                    if already_verified {
+                        return Ok(identity.blake3_hex());
+                    }
+                    // Verify non-volatility once for this content identity; if the
+                    // freshly scanned digest matches, memoize the non-volatile proof
+                    // so subsequent `current_manifest` / `publish` lookups skip I/O.
+                    let verified_hex = digest_file(&candidate, true)?;
+                    if verified_hex == identity.blake3_hex() {
+                        self.non_volatile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(identity);
+                    }
+                    return Ok(verified_hex);
+                }
+                Ok(None) => return Err(Error::Bound("cc-file-bound".into())),
+                Err(StoreIdError::FileTooLarge { .. }) => return Err(Error::Bound("cc-file-bound".into())),
+                Err(StoreIdError::Io { detail, .. }) => return Err(io(std::io::Error::other(detail))),
+                Err(err) => return Err(Error::Policy(err.code().into())),
+            }
+        }
+        digest_file(path, check_volatile)
+    }
+}
+
+fn clean_absolute_path(path: &Path) -> Result<PathBuf, Error> {
+    let raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(io)?.join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in raw.components() {
+        if !matches!(component, Component::CurDir) {
+            cleaned.push(component.as_os_str());
+        }
+    }
+    Ok(cleaned)
+}
+
+fn load_absent_log_from_path(path: &Path, cwd: &Path) -> Result<AbsentLookupLog, Error> {
+    let bytes = bounded_read(path, MAX_ABSENT_LOG_BYTES as u64).map_err(io)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Protocol("cc-absent-log-utf8".into()))?;
+    let cwd_str = cwd.to_str().ok_or_else(|| Error::Policy("cc-absent-log-cwd-utf8".into()))?;
+    AbsentLookupLog::from_lines_with_cwd(text.lines(), cwd_str).map_err(|err| Error::Policy(err.code().into()))
+}
+
+fn load_absent_log_from_env() -> Option<Result<AbsentLookupLog, Error>> {
+    let raw = std::env::var_os(ABSENT_LOG_ENV)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(err) => return Some(Err(io(err))),
+    };
+    Some(load_absent_log_from_path(Path::new(&raw), &cwd))
+}
+
+#[must_use]
+fn absent_log_allows_replay(absent_log: Option<&Result<AbsentLookupLog, Error>>) -> bool {
+    match absent_log {
+        None => true,
+        Some(Err(_)) => false,
+        Some(Ok(log)) => check_absent_lookups_on_disk(log).is_none(),
+    }
+}
+
+/// One driver invocation: the policy, the daemon socket, build identity, and
+/// store-confined digest memo.
 struct Driver<'a> {
     policy: &'a DriverPolicy,
     socket: Option<PathBuf>,
     build_id: String,
+    digest_cache: StoreDigestCache,
+    absent_log: Option<Result<AbsentLookupLog, Error>>,
 }
 
 impl Driver<'_> {
@@ -277,9 +433,14 @@ fn replay_hit(
     inputs: &mut cc::KeyInputs,
     base_key: &str,
     response: &Response,
+    digest_cache: &StoreDigestCache,
+    absent_log: Option<&Result<AbsentLookupLog, Error>>,
 ) -> Option<i32> {
     // Invalid/corrupt records are advisory misses, not build errors.
     if !response.accepted {
+        return None;
+    }
+    if !absent_log_allows_replay(absent_log) {
         return None;
     }
     let Some(record) = &response.record else {
@@ -291,7 +452,7 @@ fn replay_hit(
     if record.base_key != base_key {
         return None;
     }
-    let Ok(manifest) = current_manifest(policy, &record.dependencies) else {
+    let Ok(manifest) = current_manifest(policy, &record.dependencies, digest_cache) else {
         return None;
     };
     inputs.manifest = manifest;
@@ -389,6 +550,7 @@ struct Publication<'a> {
     inputs: &'a mut cc::KeyInputs,
     base_key: String,
     socket: Option<&'a Path>,
+    digest_cache: &'a StoreDigestCache,
     depfile: PathBuf,
     out_reader: &'a mut File,
     err_reader: &'a mut File,
@@ -402,13 +564,13 @@ impl Publication<'_> {
         if !self.execution.cacheable {
             return Ok(());
         }
-        let after = prepare(self.policy, self.invocation)?;
+        let after = prepare(self.policy, self.invocation, self.digest_cache)?;
         if key(self.invocation, &after)? != self.base_key {
             return Ok(());
         }
         let learned_path = self.invocation.depfile.as_deref().map(Path::new).unwrap_or(self.depfile.as_path());
-        let dependencies = learn(self.policy, self.invocation, learned_path)?;
-        self.inputs.manifest = current_manifest(self.policy, &dependencies)?;
+        let dependencies = learn(self.policy, self.invocation, learned_path, self.digest_cache)?;
+        self.inputs.manifest = current_manifest(self.policy, &dependencies, self.digest_cache)?;
         let key = key(self.invocation, self.inputs)?;
         if self.execution.status != 0 {
             let is_output_present = self.is_output_existed || path_entry_exists(Path::new(&self.invocation.output));
@@ -473,7 +635,9 @@ pub fn run_driver(policy: &DriverPolicy, arguments: &[OsString]) -> Result<i32, 
     let driver = Driver {
         policy,
         socket: std::env::var_os(SOCKET_ENV).map(PathBuf::from),
-        build_id: std::env::var(BUILD_ID_ENV).unwrap_or_else(|_| format!("driver-{}", std::process::id())),
+        build_id: resolve_build_id(std::env::var(BUILD_ID_ENV).ok().as_deref()),
+        digest_cache: StoreDigestCache::for_policy(policy),
+        absent_log: load_absent_log_from_env(),
     };
     let Some(invocation) = classify_invocation(arguments) else {
         return driver.forward(arguments, CacheDisposition::ForwardUnchanged);
@@ -481,7 +645,7 @@ pub fn run_driver(policy: &DriverPolicy, arguments: &[OsString]) -> Result<i32, 
     if !policy.cache_enabled {
         return driver.forward(arguments, CacheDisposition::CacheOff);
     }
-    let Ok(mut inputs) = prepare(policy, &invocation) else {
+    let Ok(mut inputs) = prepare(policy, &invocation, &driver.digest_cache) else {
         return driver.forward(arguments, CacheDisposition::ForwardUnprovenInputs);
     };
     let Ok(base_key) = key(&invocation, &inputs) else {
@@ -489,7 +653,15 @@ pub fn run_driver(policy: &DriverPolicy, arguments: &[OsString]) -> Result<i32, 
     };
     let mut disposition = CacheDisposition::CacheMiss;
     if let Some(response) = driver.look_up(&base_key) {
-        if let Some(status) = replay_hit(policy, &invocation, &mut inputs, &base_key, &response) {
+        if let Some(status) = replay_hit(
+            policy,
+            &invocation,
+            &mut inputs,
+            &base_key,
+            &response,
+            &driver.digest_cache,
+            driver.absent_log.as_ref(),
+        ) {
             return Ok(status);
         }
     } else {
@@ -516,6 +688,7 @@ pub fn run_driver(policy: &DriverPolicy, arguments: &[OsString]) -> Result<i32, 
         inputs: &mut inputs,
         base_key,
         socket: driver.socket.as_deref(),
+        digest_cache: &driver.digest_cache,
         depfile: capture.depfile.clone(),
         out_reader: &mut capture.out_reader,
         err_reader: &mut capture.err_reader,
@@ -719,7 +892,11 @@ fn validate_policy(policy: &DriverPolicy) -> Result<(), Error> {
     Ok(())
 }
 
-fn prepare(policy: &DriverPolicy, invocation: &cc::Invocation) -> Result<cc::KeyInputs, Error> {
+fn prepare(
+    policy: &DriverPolicy,
+    invocation: &cc::Invocation,
+    digest_cache: &StoreDigestCache,
+) -> Result<cc::KeyInputs, Error> {
     let mut roots = Vec::with_capacity(policy.roots.len());
     let mut toolchain = blake3::Hasher::new();
     for root in &policy.roots {
@@ -730,7 +907,7 @@ fn prepare(policy: &DriverPolicy, invocation: &cc::Invocation) -> Result<cc::Key
             } else {
                 crunch_rust_cache_core::wrapper::DeclaredInputKind::File
             },
-            268_435_456,
+            MAX_CC_INPUT_FILE_BYTES,
         )?;
         toolchain.update(root.alias.as_bytes());
         toolchain.update(digest.as_bytes());
@@ -745,6 +922,7 @@ fn prepare(policy: &DriverPolicy, invocation: &cc::Invocation) -> Result<cc::Key
     let mut environment = std::env::vars().collect::<BTreeMap<_, _>>();
     environment.remove(SOCKET_ENV);
     environment.remove(BUILD_ID_ENV);
+    environment.remove(ABSENT_LOG_ENV);
     if environment != policy.environment {
         return Err(Error::Policy("cc-environment-not-admitted".into()));
     }
@@ -754,16 +932,16 @@ fn prepare(policy: &DriverPolicy, invocation: &cc::Invocation) -> Result<cc::Key
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
     debug_assert_eq!(normalized.len(), environment.len(), "each environment value is normalized in place");
     let source = Path::new(&invocation.source);
-    let source_digest = input_digest(source)?;
+    let source_digest = digest_cache.input_digest(source)?;
     Ok(cc::KeyInputs {
-        compiler_blake3: file_digest(&policy.compiler)?,
+        compiler_blake3: digest_cache.file_digest(&policy.compiler)?,
         source_blake3: source_digest.clone(),
         platform_blake3: blake3::hash(policy.platform.as_bytes()).to_hex().to_string(),
         environment_blake3: blake3::hash(&serde_json::to_vec(&(&normalized, process_umask()?)).map_err(json)?)
             .to_hex()
             .to_string(),
         toolchain_blake3: toolchain.finalize().to_hex().to_string(),
-        probe_blake3: policy.probe_script.as_deref().map(file_digest).transpose()?,
+        probe_blake3: policy.probe_script.as_deref().map(|p| digest_cache.file_digest(p)).transpose()?,
         roots,
         manifest: cc::DependencyManifest {
             complete: true,
@@ -882,13 +1060,17 @@ fn resolve(policy: &DriverPolicy, locator: &str) -> Result<PathBuf, Error> {
         .ok_or_else(|| Error::Policy("cc-locator-root".into()))?;
     Ok(root.path.join(relative))
 }
-fn current_manifest(policy: &DriverPolicy, deps: &[CcDependency]) -> Result<cc::DependencyManifest, Error> {
+fn current_manifest(
+    policy: &DriverPolicy,
+    deps: &[CcDependency],
+    digest_cache: &StoreDigestCache,
+) -> Result<cc::DependencyManifest, Error> {
     let dependencies = deps
         .iter()
         .map(|d| {
             Ok(cc::DependencyIdentity {
                 name: d.locator.clone(),
-                digest_blake3: input_digest(&resolve(policy, &d.locator)?)?,
+                digest_blake3: digest_cache.input_digest(&resolve(policy, &d.locator)?)?,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -897,7 +1079,12 @@ fn current_manifest(policy: &DriverPolicy, deps: &[CcDependency]) -> Result<cc::
         dependencies,
     })
 }
-fn learn(policy: &DriverPolicy, invocation: &cc::Invocation, depfile: &Path) -> Result<Vec<CcDependency>, Error> {
+fn learn(
+    policy: &DriverPolicy,
+    invocation: &cc::Invocation,
+    depfile: &Path,
+    digest_cache: &StoreDigestCache,
+) -> Result<Vec<CcDependency>, Error> {
     // -MMD omits system headers; it is never a complete replay manifest.
     if invocation.dependency_mode == Some(cc::DependencyMode::Mmd) {
         return Err(Error::Policy("cc-incomplete-system-manifest".into()));
@@ -911,7 +1098,7 @@ fn learn(policy: &DriverPolicy, invocation: &cc::Invocation, depfile: &Path) -> 
         .map(|p| {
             Ok(CcDependency {
                 locator: locator(policy, Path::new(&p))?,
-                digest_blake3: input_digest(Path::new(&p))?,
+                digest_blake3: digest_cache.input_digest(Path::new(&p))?,
             })
         })
         .collect()
@@ -1158,8 +1345,9 @@ fn receipt(
     let _receipt_write = write();
 }
 fn bounded_read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > max {
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max {
         return Err(std::io::Error::other("cc-file-bound"));
     }
     let mut bytes = Vec::new();
@@ -1169,17 +1357,20 @@ fn bounded_read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn file_digest(path: &Path) -> Result<String, Error> {
-    digest_file(path, false)
-}
+
+#[cfg(test)]
 fn input_digest(path: &Path) -> Result<String, Error> {
     digest_file(path, true)
 }
 
 fn digest_file(path: &Path, check_volatile: bool) -> Result<String, Error> {
-    let mut file = File::open(path).map_err(io)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
-    if !metadata.is_file() || metadata.len() > 268_435_456 {
+    if !metadata.is_file() || metadata.len() > MAX_CC_INPUT_FILE_BYTES {
         return Err(Error::Bound("cc-file-bound".into()));
     }
     let mut buffer = [0_u8; 65_552];
@@ -1189,7 +1380,7 @@ fn digest_file(path: &Path, check_volatile: bool) -> Result<String, Error> {
     let mut count = file.read(&mut buffer[overlap..]).map_err(io)?;
     while count != 0 {
         total += count as u64;
-        if total > 268_435_456 {
+        if total > MAX_CC_INPUT_FILE_BYTES {
             return Err(Error::Bound("cc-file-bound".into()));
         }
         let Some(end) = overlap.checked_add(count) else {
@@ -1489,5 +1680,95 @@ mod tests {
         let resp: Response = read_frame(&mut client_ok, MAX_CC_FRAME_BYTES).unwrap();
         assert!(resp.accepted);
         assert!(cache.cc_lookup(&base_key).unwrap().is_some());
+    }
+
+    #[test]
+    fn ungrouped_build_id_is_stable_and_not_per_pid() {
+        let first = resolve_build_id(None);
+        let second = resolve_build_id(None);
+        assert_eq!(first, UNGROUPED_BUILD_ID);
+        assert_eq!(first, second);
+        assert!(!first.contains(&std::process::id().to_string()));
+        assert_eq!(resolve_build_id(Some("")), UNGROUPED_BUILD_ID);
+        assert_eq!(resolve_build_id(Some("   \t\n")), UNGROUPED_BUILD_ID);
+        assert_eq!(resolve_build_id(Some("build-42")), "build-42");
+        assert_eq!(resolve_build_id(Some("  build-99  ")), "build-99");
+    }
+
+    #[test]
+    fn store_digest_cache_uses_confined_store_identity_memo_and_rejects_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("store");
+        let outside_dir = root.path().join("outside");
+        fs::create_dir_all(store_dir.join("include")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let header = store_dir.join("include/defs.h");
+        fs::write(&header, b"#define DEFS_OK 1\n").unwrap();
+        let volatile = store_dir.join("include/volatile.h");
+        fs::write(&volatile, b"const char *t = __TIMESTAMP__;\n").unwrap();
+        let outside_secret = outside_dir.join("secret.h");
+        fs::write(&outside_secret, b"TOP SECRET").unwrap();
+        let escape_link = store_dir.join("include/escape.h");
+        std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
+
+        let policy = policy(&store_dir);
+        let cache = StoreDigestCache::for_policy(&policy);
+
+        // First input_digest populates the confined StoreIdentityMemo.
+        let expected = blake3::hash(b"#define DEFS_OK 1\n").to_hex().to_string();
+        assert_eq!(cache.input_digest(&header).unwrap(), expected);
+        assert_eq!(cache.memo.stats().memo_misses, 1);
+        assert_eq!(cache.memo.stats().memo_hits, 0);
+
+        // Subsequent file_digest and current_manifest calls hit the memo without re-hashing.
+        assert_eq!(cache.file_digest(&header).unwrap(), expected);
+        let manifest = current_manifest(
+            &policy,
+            &[CcDependency {
+                locator: "source/include/defs.h".into(),
+                digest_blake3: expected.clone(),
+            }],
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(manifest.dependencies[0].digest_blake3, expected);
+        assert_eq!(cache.memo.stats().memo_misses, 1);
+        assert_eq!(cache.memo.stats().memo_hits, 2);
+
+        // Symlink escape outside store/policy roots fails closed.
+        let escape_err = cache.file_digest(&escape_link).unwrap_err();
+        assert!(matches!(escape_err, Error::Policy(ref code) if code == "store-id-symlink-escape"), "{escape_err:?}");
+
+        // Volatile inputs are still rejected even inside policy roots.
+        assert!(cache.input_digest(&volatile).is_err());
+    }
+
+    #[test]
+    fn optional_absent_log_revalidation_gates_replay_and_ignores_dangling_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let build_dir = root.path().join("build");
+        let inc_dir = build_dir.join("include");
+        fs::create_dir_all(&inc_dir).unwrap();
+
+        let dangling_target = build_dir.join("missing_target.h");
+        let dangling_link = inc_dir.join("dangling.h");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+
+        let absent_file = root.path().join("absent.log");
+        fs::write(&absent_file, "include/dangling.h\n./include/../include/shadow.h\n").unwrap();
+
+        let loaded = load_absent_log_from_path(&absent_file, &build_dir);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(absent_log_allows_replay(None));
+        assert!(absent_log_allows_replay(Some(&loaded)), "missing path and dangling symlink must allow replay");
+
+        // Creating the shadowing header invalidates replay.
+        fs::write(inc_dir.join("shadow.h"), b"#define SHADOW 1\n").unwrap();
+        assert!(!absent_log_allows_replay(Some(&loaded)), "shadowing header must force cache miss");
+
+        // Missing/unreadable configured absent log fails closed.
+        let missing_loaded = load_absent_log_from_path(&root.path().join("no-such.log"), &build_dir);
+        assert!(!absent_log_allows_replay(Some(&missing_loaded)));
     }
 }
