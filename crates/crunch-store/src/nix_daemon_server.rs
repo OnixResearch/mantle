@@ -95,15 +95,19 @@ pub const STDERR_ERROR: u64 = 0x6378_7470;
 /// Worker opcodes understood by [`start_nix_daemon_server`].
 pub mod opcode {
     pub const IS_VALID_PATH: u64 = 1;
+    pub const QUERY_REFERRERS: u64 = 6;
+    pub const BUILD_PATHS: u64 = 9;
     pub const ENSURE_PATH: u64 = 10;
     pub const ADD_TEMP_ROOT: u64 = 11;
     pub const ADD_INDIRECT_ROOT: u64 = 12;
+    pub const FIND_ROOTS: u64 = 14;
     pub const SET_OPTIONS: u64 = 19;
     pub const QUERY_PATH_INFO: u64 = 26;
     pub const QUERY_PATH_FROM_HASH_PART: u64 = 29;
     pub const QUERY_SUBSTITUTABLE_PATH_INFOS: u64 = 30;
     pub const QUERY_VALID_PATHS: u64 = 31;
     pub const QUERY_SUBSTITUTABLE_PATHS: u64 = 32;
+    pub const QUERY_VALID_DERIVERS: u64 = 33;
     pub const BUILD_DERIVATION: u64 = 36;
     pub const NAR_FROM_PATH: u64 = 38;
     pub const ADD_TO_STORE_NAR: u64 = 39;
@@ -111,17 +115,63 @@ pub mod opcode {
     pub const QUERY_DERIVATION_OUTPUT_MAP: u64 = 41;
     pub const ADD_MULTIPLE_TO_STORE: u64 = 44;
     pub const BUILD_PATHS_WITH_RESULTS: u64 = 46;
+    pub const ADD_PERM_ROOT: u64 = 47;
 }
 
 const MAX_WIRE_STRING_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WIRE_LIST_ITEMS: u64 = 1_048_576;
 const MAX_FRAMED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ADD_MULTIPLE_ENTRIES: u64 = 65_536;
+const MAX_DAEMON_PATHINFO_SCAN: u32 = 1_000_000;
+const MAX_PERM_ROOT_PATH_BYTES: usize = 240;
+const PERM_ROOT_REASON_PREFIX: &str = "perm-root:";
+const BUILD_MODE_REPAIR: u64 = 1;
 const NIX_HASH_PART_LEN: usize = 32;
 const PLACEHOLDER_DRV_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const DEFAULT_DAEMON_SOCKET_MODE: u32 = 0o600;
 const MAX_DAEMON_CONCURRENT_CONNECTIONS: usize = 128;
 const DEFAULT_DAEMON_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Privileged Nix settings that untrusted clients are forbidden from overriding via
+/// `wopSetOptions`.
+pub const RESTRICTED_SETTINGS: &[&str] = &[
+    "substituters",
+    "extra-substituters",
+    "trusted-public-keys",
+    "extra-trusted-public-keys",
+    "extra-sandbox-paths",
+    "sandbox",
+    "builders",
+    "post-build-hook",
+    "plugin-files",
+    "impure-env",
+    "trusted-users",
+    "allowed-users",
+    "system-features",
+    "require-sigs",
+    "ssl-cert-file",
+    "netrc-file",
+    "secret-key-files",
+];
+
+/// Returns `true` if `name` is a privileged Nix setting restricted to trusted clients.
+#[must_use]
+pub fn is_restricted_setting(name: &str) -> bool {
+    let trimmed = name.trim();
+    RESTRICTED_SETTINGS.iter().any(|restricted| restricted.eq_ignore_ascii_case(trimmed))
+}
+
+/// How the daemon handles an untrusted client attempting to override a restricted setting in
+/// `wopSetOptions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UntrustedOptionPolicy {
+    /// Fail closed: reject the `SetOptions` request with `STDERR_ERROR` (default).
+    #[default]
+    Reject,
+    /// Ignore restricted settings while emitting a `STDERR_NEXT` warning line per rejected key
+    /// (matches upstream Nix daemon compatibility mode).
+    WarnAndIgnore,
+}
 
 /// Socket-level security policy for [`start_nix_daemon_server_with_policy`].
 #[derive(Clone, Debug)]
@@ -130,6 +180,13 @@ pub struct NixDaemonSecurityPolicy {
     pub socket_mode: u32,
     /// Optional explicit UID allowlist verified via `SO_PEERCRED` (default: owner UID + root `0`).
     pub allowed_uids: Option<Vec<u32>>,
+    /// Optional explicit UID allowlist granted trusted-client status (default: owner UID + root `0`
+    /// when [`NixDaemonServerConfig::trusted`] is `true`; ignored when `config.trusted` is
+    /// `false`).
+    pub trusted_uids: Option<Vec<u32>>,
+    /// Policy when an untrusted client sends restricted setting overrides in `wopSetOptions`
+    /// (default: [`UntrustedOptionPolicy::Reject`]).
+    pub untrusted_option_policy: UntrustedOptionPolicy,
     /// Maximum concurrent client connections permitted (default: 128).
     pub max_connections: usize,
     /// Maximum time allowed for client protocol handshake (default: 15s).
@@ -141,6 +198,8 @@ impl Default for NixDaemonSecurityPolicy {
         Self {
             socket_mode: DEFAULT_DAEMON_SOCKET_MODE,
             allowed_uids: None,
+            trusted_uids: None,
+            untrusted_option_policy: UntrustedOptionPolicy::default(),
             max_connections: MAX_DAEMON_CONCURRENT_CONNECTIONS,
             handshake_timeout: DEFAULT_DAEMON_HANDSHAKE_TIMEOUT,
         }
@@ -376,6 +435,11 @@ pub async fn start_nix_daemon_server_with_policy(
     }
 
     let allowed_uids = Arc::new(resolve_daemon_allowed_uids(security.allowed_uids.as_deref()));
+    let trusted_uids = if config.trusted {
+        resolve_daemon_allowed_uids(security.trusted_uids.as_deref())
+    } else {
+        BTreeSet::new()
+    };
     let conn_semaphore = Arc::new(Semaphore::new(security.max_connections.max(1)));
 
     let mut service = NixRemoteService::new(Arc::clone(&store), config.grpc_config());
@@ -391,35 +455,41 @@ pub async fn start_nix_daemon_server_with_policy(
         http: reqwest::Client::new(),
         next_assign_id: AtomicU64::new(1),
         handshake_timeout: security.handshake_timeout,
+        trusted_uids,
+        untrusted_option_policy: security.untrusted_option_policy,
     });
 
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
-            while connections.try_join_next().is_some() {}
-            match listener.accept().await {
-                Ok((stream, _addr)) => {
-                    if !daemon_peer_uid_allowed(&stream, &allowed_uids) {
-                        tracing::warn!("nix_daemon_server: rejected unauthorized SO_PEERCRED UID");
-                        drop(stream);
-                        continue;
-                    }
-                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                        tracing::warn!("nix_daemon_server: max concurrent connection cap reached; rejecting client");
-                        drop(stream);
-                        continue;
-                    };
-                    let ctx = Arc::clone(&ctx);
-                    connections.spawn(async move {
-                        let _permit = permit;
-                        if let Err(err) = ctx.serve_connection(stream).await {
-                            tracing::debug!("nix_daemon_server: connection closed with error: {err}");
+            tokio::select! {
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _addr)) => {
+                            if !daemon_peer_uid_allowed(&stream, &allowed_uids) {
+                                tracing::warn!("nix_daemon_server: rejected unauthorized SO_PEERCRED UID");
+                                drop(stream);
+                                continue;
+                            }
+                            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                                tracing::warn!("nix_daemon_server: max concurrent connection cap reached; rejecting client");
+                                drop(stream);
+                                continue;
+                            };
+                            let ctx = Arc::clone(&ctx);
+                            connections.spawn(async move {
+                                let _permit = permit;
+                                if let Err(err) = ctx.serve_connection(stream).await {
+                                    tracing::debug!("nix_daemon_server: connection closed with error: {err}");
+                                }
+                            });
                         }
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!("nix_daemon_server: accept failed: {err}");
-                    tokio::task::yield_now().await;
+                        Err(err) => {
+                            tracing::warn!("nix_daemon_server: accept failed: {err}");
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
             }
         }
@@ -476,10 +546,16 @@ async fn read_bytes<R: AsyncRead + Unpin>(r: &mut R, max_len: u64) -> io::Result
     if len > max_len {
         return Err(invalid_data(format!("wire string length {len} exceeds maximum {max_len}")));
     }
-    let len = usize::try_from(len).map_err(|_| invalid_data("wire string length exceeds address space"))?;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    let rem = len % 8;
+    let mut remaining = usize::try_from(len).map_err(|_| invalid_data("wire string length exceeds address space"))?;
+    let mut buf = Vec::with_capacity(remaining.min(64 * 1024));
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        r.read_exact(&mut scratch[..to_read]).await?;
+        buf.extend_from_slice(&scratch[..to_read]);
+        remaining -= to_read;
+    }
+    let rem = buf.len() % 8;
     if rem != 0 {
         let mut pad = [0u8; 8];
         r.read_exact(&mut pad[..8 - rem]).await?;
@@ -515,6 +591,7 @@ async fn read_strings<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<String>
 /// Read a Nix `FramedSource` stream (`u64 len` + `len` raw bytes, terminated by a zero length).
 async fn read_framed<R: AsyncRead + Unpin>(r: &mut R, max_total: u64) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
     loop {
         let len = read_u64(r).await?;
         if len == 0 {
@@ -523,10 +600,13 @@ async fn read_framed<R: AsyncRead + Unpin>(r: &mut R, max_total: u64) -> io::Res
         if (out.len() as u64).saturating_add(len) > max_total {
             return Err(invalid_data(format!("framed stream exceeds limit of {max_total} bytes")));
         }
-        let len = usize::try_from(len).map_err(|_| invalid_data("frame length exceeds address space"))?;
-        let start = out.len();
-        out.resize(start + len, 0);
-        r.read_exact(&mut out[start..]).await?;
+        let mut remaining = usize::try_from(len).map_err(|_| invalid_data("frame length exceeds address space"))?;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            r.read_exact(&mut scratch[..to_read]).await?;
+            out.extend_from_slice(&scratch[..to_read]);
+            remaining -= to_read;
+        }
     }
 }
 
@@ -679,11 +759,14 @@ struct DaemonContext {
     http: reqwest::Client,
     next_assign_id: AtomicU64,
     handshake_timeout: Duration,
+    trusted_uids: BTreeSet<u32>,
+    untrusted_option_policy: UntrustedOptionPolicy,
 }
 
 /// Per-connection negotiated state.
 struct ConnState {
     version: u64,
+    trusted_client: bool,
     max_silent_time: u64,
     build_timeout: u64,
     overrides: BTreeMap<String, String>,
@@ -723,14 +806,16 @@ impl DaemonContext {
     }
 
     async fn serve_connection(&self, stream: UnixStream) -> io::Result<()> {
+        let trusted_client = daemon_peer_uid_allowed(&stream, &self.trusted_uids);
         let (read_half, write_half) = stream.into_split();
         let mut r = BufReader::new(read_half);
         let mut w = BufWriter::new(write_half);
-        let version = tokio::time::timeout(self.handshake_timeout, self.handshake(&mut r, &mut w))
+        let version = tokio::time::timeout(self.handshake_timeout, self.handshake(&mut r, &mut w, trusted_client))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "nix daemon handshake timed out"))??;
         let mut state = ConnState {
             version,
+            trusted_client,
             max_silent_time: 0,
             build_timeout: 0,
             overrides: BTreeMap::new(),
@@ -763,7 +848,7 @@ impl DaemonContext {
         }
     }
 
-    async fn handshake<R, W>(&self, r: &mut R, w: &mut W) -> io::Result<u64>
+    async fn handshake<R, W>(&self, r: &mut R, w: &mut W, trusted_client: bool) -> io::Result<u64>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -799,7 +884,7 @@ impl DaemonContext {
             put_str(&mut out, DAEMON_VERSION);
         }
         if minor >= 35 {
-            put_u64(&mut out, if self.config.trusted { 1 } else { 2 });
+            put_u64(&mut out, if trusted_client { 1 } else { 2 });
         }
         put_u64(&mut out, STDERR_LAST);
         w.write_all(&out).await?;
@@ -820,6 +905,22 @@ impl DaemonContext {
                 put_u64(&mut out, STDERR_LAST);
                 put_u64(&mut out, u64::from(valid));
             }
+            opcode::QUERY_REFERRERS => {
+                let path = read_string(r).await?;
+                let referrers = self.query_referrers(&path).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_strs(&mut out, &referrers);
+            }
+            opcode::BUILD_PATHS => {
+                let paths = read_strings(r).await?;
+                let build_mode = if proto_minor(state.version) >= 15 {
+                    read_u64(r).await?
+                } else {
+                    0
+                };
+                self.build_paths(state, paths, build_mode, w).await?;
+                return Ok(());
+            }
             opcode::ENSURE_PATH => {
                 let path = read_string(r).await?;
                 if self.query_valid(vec![path.clone()], true).await?.is_empty() {
@@ -839,8 +940,21 @@ impl DaemonContext {
                 put_u64(&mut out, STDERR_LAST);
                 put_u64(&mut out, 1);
             }
+            opcode::FIND_ROOTS => {
+                let roots = self.find_roots()?;
+                put_u64(&mut out, STDERR_LAST);
+                put_u64(&mut out, roots.len() as u64);
+                for (link, target) in &roots {
+                    put_str(&mut out, link);
+                    put_str(&mut out, target);
+                }
+            }
             opcode::SET_OPTIONS => {
-                self.read_set_options(state, r).await?;
+                let warnings = self.read_set_options(state, r).await?;
+                for warning in warnings {
+                    put_u64(&mut out, STDERR_NEXT);
+                    put_str(&mut out, &warning);
+                }
                 put_u64(&mut out, STDERR_LAST);
             }
             opcode::QUERY_PATH_INFO => {
@@ -914,6 +1028,12 @@ impl DaemonContext {
                 put_u64(&mut out, STDERR_LAST);
                 put_strs(&mut out, &found);
             }
+            opcode::QUERY_VALID_DERIVERS => {
+                let path = read_string(r).await?;
+                let derivers = self.query_valid_derivers(&path).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_strs(&mut out, &derivers);
+            }
             opcode::BUILD_DERIVATION => {
                 let drv_path = read_string(r).await?;
                 let drv = read_basic_derivation(r).await?;
@@ -936,7 +1056,7 @@ impl DaemonContext {
                 let repair = read_bool(r).await?;
                 let _dont_check_sigs = read_bool(r).await?;
                 let nar = read_framed(r, MAX_FRAMED_BYTES).await?;
-                self.ingest_wire_path(&WireValidPathInfo { path, info }, &nar, repair).await?;
+                self.ingest_wire_path(&WireValidPathInfo { path, info }, &nar, repair, state.trusted_client).await?;
                 put_u64(&mut out, STDERR_LAST);
             }
             opcode::QUERY_MISSING => {
@@ -964,7 +1084,7 @@ impl DaemonContext {
                 let repair = read_bool(r).await?;
                 let _dont_check_sigs = read_bool(r).await?;
                 let payload = read_framed(r, MAX_FRAMED_BYTES).await?;
-                self.add_multiple(&payload, repair).await?;
+                self.add_multiple(&payload, repair, state.trusted_client).await?;
                 put_u64(&mut out, STDERR_LAST);
             }
             opcode::BUILD_PATHS_WITH_RESULTS => {
@@ -972,6 +1092,13 @@ impl DaemonContext {
                 let build_mode = read_u64(r).await?;
                 self.build_paths_with_results(state, paths, build_mode, w).await?;
                 return Ok(());
+            }
+            opcode::ADD_PERM_ROOT => {
+                let store_path = read_string(r).await?;
+                let gc_root = read_string(r).await?;
+                let link = self.add_perm_root(state, &store_path, &gc_root).await?;
+                put_u64(&mut out, STDERR_LAST);
+                put_str(&mut out, &link);
             }
             other => {
                 return Err(DaemonError::Fatal(format!("invalid or unsupported worker operation {other}")));
@@ -982,26 +1109,67 @@ impl DaemonContext {
         Ok(())
     }
 
-    async fn read_set_options<R: AsyncRead + Unpin>(&self, state: &mut ConnState, r: &mut R) -> io::Result<()> {
+    async fn read_set_options<R: AsyncRead + Unpin>(
+        &self,
+        state: &mut ConnState,
+        r: &mut R,
+    ) -> Result<Vec<String>, DaemonError> {
         let _keep_failed = read_bool(r).await?;
         let _keep_going = read_bool(r).await?;
         let _try_fallback = read_bool(r).await?;
         let _verbosity = read_u64(r).await?;
         let _max_build_jobs = read_u64(r).await?;
-        state.max_silent_time = read_u64(r).await?;
+        let max_silent_time = read_u64(r).await?;
         let _use_build_hook = read_u64(r).await?;
         let _verbose_build = read_bool(r).await?;
         let _log_type = read_u64(r).await?;
         let _print_build_trace = read_u64(r).await?;
         let _build_cores = read_u64(r).await?;
         let _use_substitutes = read_bool(r).await?;
+        // Consume every override pair before enforcing policy so a rejected SetOptions never
+        // desynchronizes the connection framing.
+        let mut parsed_overrides = Vec::new();
         if proto_minor(state.version) >= 12 {
             let count = read_count(r, "SetOptions overrides").await?;
+            parsed_overrides.reserve(count.min(1024));
             for _ in 0..count {
                 let name = read_string(r).await?;
                 let value = read_string(r).await?;
-                state.overrides.insert(name, value);
+                parsed_overrides.push((name, value));
             }
+        }
+
+        let mut restricted_rejected = Vec::new();
+        let mut accepted = Vec::with_capacity(parsed_overrides.len());
+        for (name, value) in parsed_overrides {
+            if !state.trusted_client && is_restricted_setting(&name) {
+                restricted_rejected.push(name);
+            } else {
+                accepted.push((name, value));
+            }
+        }
+
+        let mut warnings = Vec::new();
+        if !restricted_rejected.is_empty() {
+            match self.untrusted_option_policy {
+                UntrustedOptionPolicy::Reject => {
+                    return Err(DaemonError::Op(format!(
+                        "untrusted client is not allowed to override restricted setting(s): {}",
+                        restricted_rejected.join(", ")
+                    )));
+                }
+                UntrustedOptionPolicy::WarnAndIgnore => {
+                    for name in restricted_rejected {
+                        warnings
+                            .push(format!("warning: ignoring untrusted override for restricted setting '{name}'\n"));
+                    }
+                }
+            }
+        }
+
+        state.max_silent_time = max_silent_time;
+        for (name, value) in accepted {
+            state.overrides.insert(name, value);
         }
         if let Some(timeout) = state.overrides.get("timeout").and_then(|v| v.parse::<u64>().ok()) {
             state.build_timeout = timeout;
@@ -1009,7 +1177,162 @@ impl DaemonContext {
         if let Some(silent) = state.overrides.get("max-silent-time").and_then(|v| v.parse::<u64>().ok()) {
             state.max_silent_time = silent;
         }
-        Ok(())
+        Ok(warnings)
+    }
+
+    async fn query_referrers(&self, path: &str) -> Result<Vec<String>, DaemonError> {
+        let target = self.parse_store_path(path)?;
+        let all_infos = self
+            .store
+            .store_list_pathinfos_bounded(MAX_DAEMON_PATHINFO_SCAN)
+            .await
+            .map_err(|err| DaemonError::Op(format!("scanning store for referrers of '{path}': {err}")))?;
+        let mut referrers = BTreeSet::new();
+        for pi in all_infos {
+            if pi.references.iter().any(|reference| reference == &target) {
+                referrers.insert(self.full_path(&pi.store_path.to_string()));
+            }
+        }
+        Ok(referrers.into_iter().collect())
+    }
+
+    async fn query_valid_derivers(&self, path: &str) -> Result<Vec<String>, DaemonError> {
+        let target = self.parse_store_path(path)?;
+        let mut derivers = BTreeSet::new();
+        if let Some(pi) = self
+            .store
+            .pathinfo_service()
+            .get(*target.digest())
+            .await
+            .map_err(|err| DaemonError::Op(format!("pathinfo lookup failed for '{path}': {err}")))?
+            && pi.store_path == target
+            && let Some(drv) = pi.deriver
+        {
+            let drv_base = drv.to_string();
+            let drv_full = if drv_base.ends_with(".drv") {
+                self.full_path(&drv_base)
+            } else {
+                self.full_path(&format!("{drv_base}.drv"))
+            };
+            if !self.query_valid(vec![drv_full.clone()], false).await?.is_empty() {
+                derivers.insert(drv_full);
+            }
+        }
+        Ok(derivers.into_iter().collect())
+    }
+
+    async fn add_perm_root(
+        &self,
+        state: &ConnState,
+        store_path_raw: &str,
+        gc_root_raw: &str,
+    ) -> Result<String, DaemonError> {
+        if !state.trusted_client {
+            return Err(DaemonError::Op("untrusted client is not privileged to create permanent GC roots".to_string()));
+        }
+        let sp = self.parse_store_path(store_path_raw)?;
+        let full_store_path = self.full_path(&sp.to_string());
+
+        if gc_root_raw.is_empty() || gc_root_raw.contains('\0') || gc_root_raw.chars().any(char::is_control) {
+            return Err(DaemonError::Op(format!("invalid permanent GC root path '{gc_root_raw}'")));
+        }
+        if gc_root_raw.len() > MAX_PERM_ROOT_PATH_BYTES {
+            return Err(DaemonError::Op(format!(
+                "permanent GC root path exceeds maximum supported length of {MAX_PERM_ROOT_PATH_BYTES} bytes"
+            )));
+        }
+        let gc_root_path = Path::new(gc_root_raw);
+        if !gc_root_path.is_absolute() {
+            return Err(DaemonError::Op(format!("permanent GC root path must be absolute: '{gc_root_raw}'")));
+        }
+        for component in gc_root_path.components() {
+            if matches!(component, std::path::Component::ParentDir | std::path::Component::CurDir) {
+                return Err(DaemonError::Op(format!(
+                    "permanent GC root path must not contain '.' or '..': '{gc_root_raw}'"
+                )));
+            }
+        }
+        let store_dir = self.store_dir();
+        if gc_root_raw == store_dir || gc_root_raw.starts_with(&format!("{store_dir}/")) {
+            return Err(DaemonError::Op(format!(
+                "permanent GC root path '{gc_root_raw}' must not point inside store directory '{store_dir}'"
+            )));
+        }
+        let Some(parent) = gc_root_path.parent() else {
+            return Err(DaemonError::Op(format!("permanent GC root path '{gc_root_raw}' has no parent directory")));
+        };
+        if !parent.is_dir() {
+            return Err(DaemonError::Op(format!(
+                "parent directory '{}' for permanent GC root does not exist",
+                parent.display()
+            )));
+        }
+        match std::fs::symlink_metadata(gc_root_path) {
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                return Err(DaemonError::Op(format!(
+                    "refusing to overwrite non-symlink permanent GC root path '{gc_root_raw}'"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(DaemonError::Op(format!("inspecting permanent GC root path '{gc_root_raw}': {err}")));
+            }
+        }
+
+        // Persist the root registration before touching the filesystem so missing store paths
+        // fail cleanly with zero side effects.
+        let reason = format!("{PERM_ROOT_REASON_PREFIX}{gc_root_raw}");
+        self.store
+            .pin_retained_root(&full_store_path, "nix-daemon", &reason)
+            .await
+            .map_err(|err| DaemonError::Op(format!("registering permanent GC root for '{full_store_path}': {err}")))?;
+
+        #[cfg(unix)]
+        {
+            let tmp_name = format!(
+                ".mantle-perm-root-{}-{}.tmp",
+                std::process::id(),
+                self.next_assign_id.fetch_add(1, Ordering::Relaxed)
+            );
+            let tmp_link = parent.join(tmp_name);
+            std::os::unix::fs::symlink(&full_store_path, &tmp_link).map_err(|err| {
+                DaemonError::Op(format!(
+                    "creating staging symlink '{}' -> '{full_store_path}': {err}",
+                    tmp_link.display()
+                ))
+            })?;
+            if let Err(err) = std::fs::rename(&tmp_link, gc_root_path) {
+                let _ = std::fs::remove_file(&tmp_link);
+                return Err(DaemonError::Op(format!("installing permanent GC root symlink '{gc_root_raw}': {err}")));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(DaemonError::Op("permanent GC root symlinks require Unix".to_string()));
+        }
+
+        Ok(gc_root_raw.to_string())
+    }
+
+    fn find_roots(&self) -> Result<Vec<(String, String)>, DaemonError> {
+        let reports = crate::roots::list_interest_reports(self.store.state_dir())
+            .map_err(|err| DaemonError::Op(format!("listing GC roots: {err}")))?;
+        let mut roots = BTreeMap::new();
+        for entry in reports {
+            for fact in entry.interests {
+                if let Some(link) = fact.reason.strip_prefix(PERM_ROOT_REASON_PREFIX) {
+                    if std::fs::read_link(link).ok().as_deref() == Some(Path::new(&entry.logical_path)) {
+                        roots.insert(link.to_string(), entry.logical_path.clone());
+                    }
+                } else {
+                    let record_id = fact.record_id.as_deref().unwrap_or("legacy");
+                    let synthetic = format!("{}/gc-roots/{}/{record_id}", self.store.state_dir().display(), fact.owner);
+                    roots.insert(synthetic, entry.logical_path.clone());
+                }
+            }
+        }
+        Ok(roots.into_iter().collect())
     }
 
     /// Returns full store paths of the valid subset of `paths`, preserving request order.
@@ -1143,6 +1466,9 @@ impl DaemonContext {
         build_mode: u64,
         w: &mut W,
     ) -> OpResult {
+        if build_mode == BUILD_MODE_REPAIR && !state.trusted_client {
+            return Err(DaemonError::Op("untrusted client is not allowed to use repair build mode".to_string()));
+        }
         let sp = self.parse_store_path(drv_path)?;
         if !sp.name().ends_with(".drv") {
             return Err(DaemonError::Op(format!("derivation path '{drv_path}' must end with '.drv'")));
@@ -1235,13 +1561,16 @@ impl DaemonContext {
             .collect())
     }
 
-    async fn build_paths_with_results<W: AsyncWrite + Unpin + Send>(
+    async fn execute_build_paths<W: AsyncWrite + Unpin + Send>(
         &self,
         state: &ConnState,
         paths: Vec<String>,
         build_mode: u64,
         w: &mut W,
-    ) -> OpResult {
+    ) -> Result<Vec<(String, WireBuildResult)>, DaemonError> {
+        if build_mode == BUILD_MODE_REPAIR && !state.trusted_client {
+            return Err(DaemonError::Op("untrusted client is not allowed to use repair build mode".to_string()));
+        }
         let mut built_drvs: BTreeMap<StorePath<String>, WireBuildResult> = BTreeMap::new();
         let mut results: Vec<(String, WireBuildResult)> = Vec::with_capacity(paths.len());
 
@@ -1267,6 +1596,44 @@ impl DaemonContext {
             };
             results.push((raw, res));
         }
+
+        Ok(results)
+    }
+
+    async fn build_paths<W: AsyncWrite + Unpin + Send>(
+        &self,
+        state: &ConnState,
+        paths: Vec<String>,
+        build_mode: u64,
+        w: &mut W,
+    ) -> OpResult {
+        let results = self.execute_build_paths(state, paths, build_mode, w).await?;
+        for (path, res) in &results {
+            if !matches!(res.status, 0 | 1 | 2 | 13) {
+                let detail = if res.error_msg.is_empty() {
+                    format!("build of '{path}' failed with status {}", res.status)
+                } else {
+                    format!("build of '{path}' failed (status {}): {}", res.status, res.error_msg)
+                };
+                return Err(DaemonError::Op(detail));
+            }
+        }
+        let mut out = Vec::with_capacity(16);
+        put_u64(&mut out, STDERR_LAST);
+        put_u64(&mut out, 1);
+        w.write_all(&out).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    async fn build_paths_with_results<W: AsyncWrite + Unpin + Send>(
+        &self,
+        state: &ConnState,
+        paths: Vec<String>,
+        build_mode: u64,
+        w: &mut W,
+    ) -> OpResult {
+        let results = self.execute_build_paths(state, paths, build_mode, w).await?;
 
         let mut out = Vec::new();
         put_u64(&mut out, STDERR_LAST);
@@ -1404,7 +1771,12 @@ impl DaemonContext {
         Ok(output.result)
     }
 
-    async fn add_multiple(&self, payload: &[u8], repair: bool) -> OpResult {
+    async fn add_multiple(&self, payload: &[u8], repair: bool, trusted_client: bool) -> OpResult {
+        if repair && !trusted_client {
+            return Err(DaemonError::Op(
+                "untrusted client is not allowed to repair store paths via AddMultipleToStore".to_string(),
+            ));
+        }
         let mut cursor = Cursor::new(payload);
         let mut count_buf = [0u8; 8];
         std::io::Read::read_exact(&mut cursor, &mut count_buf)
@@ -1425,16 +1797,28 @@ impl DaemonContext {
                 .checked_add(nar_len)
                 .filter(|end| *end <= payload.len())
                 .ok_or_else(|| DaemonError::Op(format!("truncated NAR payload for {}", vpi.path)))?;
-            self.ingest_wire_path(&vpi, &payload[pos..end], repair).await?;
+            self.ingest_wire_path(&vpi, &payload[pos..end], repair, trusted_client).await?;
             cursor.set_position(end as u64);
         }
         Ok(())
     }
 
-    async fn ingest_wire_path(&self, vpi: &WireValidPathInfo, nar: &[u8], repair: bool) -> OpResult {
+    async fn ingest_wire_path(
+        &self,
+        vpi: &WireValidPathInfo,
+        nar: &[u8],
+        repair: bool,
+        trusted_client: bool,
+    ) -> OpResult {
         let store_dir = self.store_dir().to_string();
         let store_path = self.parse_store_path(&vpi.path)?;
-        if !self.config.trusted && vpi.info.sigs.is_empty() && vpi.info.ca.is_empty() {
+        if repair && !trusted_client {
+            return Err(DaemonError::Op(format!(
+                "untrusted client is not allowed to repair store path '{}'",
+                vpi.path
+            )));
+        }
+        if !trusted_client && vpi.info.sigs.is_empty() && vpi.info.ca.is_empty() {
             return Err(DaemonError::Op(format!(
                 "untrusted client cannot add unsigned input-addressed path '{}'",
                 vpi.path
@@ -2396,5 +2780,230 @@ mod tests {
             .unwrap();
         assert_eq!(n2, 0, "stalled handshake must close connection");
         timeout_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_referrers_query_valid_derivers_add_perm_root_find_roots_and_build_paths() {
+        use nix_compat::derivation::Output;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = open_test_store(&tmp.path().join("store")).await;
+
+        // Seed a dependency, a valid .drv, and two dependents referencing dep.
+        let dep = put_file_path(&store, "libdep-1.0", 0xd1, b"dep-bytes", vec![], None).await;
+        let app_drv_sp = make_store_path("app-1.0.drv", 0xd2);
+        let app_out_sp = make_store_path("app-1.0", 0xd3);
+        let app_drv = Derivation {
+            outputs: BTreeMap::from([("out".to_string(), Output {
+                path: Some(app_out_sp.clone()),
+                ca_hash: None,
+            })]),
+            system: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            arguments: vec!["-c".to_string(), "echo app > $out".to_string()],
+            environment: BTreeMap::from([("out".to_string(), full(&app_out_sp).into())]),
+            ..Derivation::default()
+        };
+        let _drv_pi = put_file_path(&store, "app-1.0.drv", 0xd2, &app_drv.to_aterm_bytes(), vec![], None).await;
+        // Put output referencing `dep` and derived from `app-1.0.drv` (matching digest!).
+        let app_pi = put_file_path(
+            &store,
+            "app-1.0",
+            0xd3,
+            b"app-bytes",
+            vec![dep.store_path.clone()],
+            Some(app_drv_sp.clone()),
+        )
+        .await;
+        let tool_pi = put_file_path(&store, "tool-1.0", 0xd4, b"tool-bytes", vec![dep.store_path.clone()], None).await;
+        // Missing deriver should NOT be returned by QueryValidDerivers.
+        let orphan_drv = make_store_path("orphan-1.0.drv", 0xd5);
+        let orphan_pi = put_file_path(&store, "orphan-1.0", 0xd6, b"orphan", vec![], Some(orphan_drv)).await;
+
+        let hook: Arc<dyn BuildDerivationHook> = Arc::new(StubHook);
+        let handle = start_nix_daemon_server(store, daemon_config(tmp.path()), Some(hook)).await.unwrap();
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        client.set_options(&[("timeout", "60"), ("max-silent-time", "30")]).await;
+
+        // OP_QUERY_REFERRERS (6)
+        client.op_with_path(opcode::QUERY_REFERRERS, &full(&dep.store_path)).await.unwrap();
+        let mut expected_refs = vec![full(&app_pi.store_path), full(&tool_pi.store_path)];
+        expected_refs.sort();
+        assert_eq!(client.strings().await, expected_refs);
+
+        client.op_with_path(opcode::QUERY_REFERRERS, &full(&app_pi.store_path)).await.unwrap();
+        assert!(client.strings().await.is_empty());
+
+        // OP_QUERY_VALID_DERIVERS (33)
+        client.op_with_path(opcode::QUERY_VALID_DERIVERS, &full(&app_pi.store_path)).await.unwrap();
+        assert_eq!(client.strings().await, vec![full(&app_drv_sp)]);
+
+        client.op_with_path(opcode::QUERY_VALID_DERIVERS, &full(&orphan_pi.store_path)).await.unwrap();
+        assert!(client.strings().await.is_empty());
+
+        // OP_BUILD_PATHS (9)
+        let derived = format!("{}!out", full(&app_drv_sp));
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::BUILD_PATHS);
+        put_strs(&mut req, &[derived, full(&dep.store_path)]);
+        put_u64(&mut req, 0); // bmNormal
+        client.send(&req).await;
+        let logs = client.stderr().await.unwrap();
+        assert!(!logs.is_empty(), "expected streamed build logs from BuildPaths");
+        assert_eq!(client.u64().await, 1);
+
+        // OP_ADD_PERM_ROOT (47) + OP_FIND_ROOTS (14)
+        let roots_dir = tmp.path().join("roots");
+        std::fs::create_dir_all(&roots_dir).unwrap();
+        let gc_root = roots_dir.join("app-result");
+        let gc_root_str = gc_root.to_string_lossy().into_owned();
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::ADD_PERM_ROOT);
+        put_str(&mut req, &full(&app_pi.store_path));
+        put_str(&mut req, &gc_root_str);
+        client.send(&req).await;
+        client.stderr().await.unwrap();
+        assert_eq!(client.string().await, gc_root_str);
+        assert_eq!(std::fs::read_link(&gc_root).unwrap(), PathBuf::from(full(&app_pi.store_path)));
+
+        // Reject traversal and non-symlink clobbering on AddPermRoot.
+        let regular = roots_dir.join("not-a-symlink");
+        std::fs::write(&regular, b"keep").unwrap();
+        let mut bad_req = Vec::new();
+        put_u64(&mut bad_req, opcode::ADD_PERM_ROOT);
+        put_str(&mut bad_req, &full(&app_pi.store_path));
+        put_str(&mut bad_req, &regular.to_string_lossy());
+        client.send(&bad_req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("non-symlink"), "{err}");
+
+        let mut traversal_req = Vec::new();
+        put_u64(&mut traversal_req, opcode::ADD_PERM_ROOT);
+        put_str(&mut traversal_req, &full(&app_pi.store_path));
+        put_str(&mut traversal_req, &format!("{}/../escape", roots_dir.display()));
+        client.send(&traversal_req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("'..'"), "{err}");
+
+        // OP_FIND_ROOTS (14) returns the registered permanent root mapping.
+        client.send_u64(opcode::FIND_ROOTS).await;
+        client.stderr().await.unwrap();
+        let count = client.u64().await;
+        let mut found = BTreeMap::new();
+        for _ in 0..count {
+            let link = client.string().await;
+            let target = client.string().await;
+            found.insert(link, target);
+        }
+        assert_eq!(found.get(&gc_root_str).map(String::as_str), Some(full(&app_pi.store_path).as_str()));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn untrusted_client_security_policy_enforces_set_options_repair_and_perm_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = open_test_store(&tmp.path().join("src")).await;
+        let dst = Arc::new(open_test_store(&tmp.path().join("dst")).await);
+        let pi = put_file_path(&src, "signed-1.0", 0xe1, b"signed-body", vec![], None).await;
+        let nar = render(&src, &pi).await;
+
+        // Untrusted via explicit empty `trusted_uids` even while `config.trusted == true`.
+        let reject_policy = NixDaemonSecurityPolicy {
+            trusted_uids: Some(vec![]),
+            untrusted_option_policy: UntrustedOptionPolicy::Reject,
+            ..NixDaemonSecurityPolicy::default()
+        };
+        let handle =
+            start_nix_daemon_server_with_policy(Arc::clone(&dst), daemon_config(tmp.path()), None, reject_policy)
+                .await
+                .unwrap();
+
+        let mut client = TestClient::connect(handle.socket_path(), V137).await;
+        assert_eq!(client.trust, Some(2), "empty trusted_uids must mark peer as untrusted");
+
+        // Restricted setting override rejected with STDERR_ERROR and connection remains in sync.
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::SET_OPTIONS);
+        for v in [0u64, 0, 0, 3, 4, 0, 0, 0, 0, 0, 8, 1] {
+            put_u64(&mut req, v);
+        }
+        put_u64(&mut req, 2);
+        put_str(&mut req, "timeout");
+        put_str(&mut req, "45");
+        put_str(&mut req, "substituters");
+        put_str(&mut req, "https://evil.example/cache");
+        client.send(&req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("substituters"), "{err}");
+
+        // Safe setting still works on the same connection.
+        client.set_options(&[("timeout", "45")]).await;
+
+        // Untrusted AddToStoreNar with repair = true MUST be rejected (CVE-2026-110450 class).
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::ADD_TO_STORE_NAR);
+        put_str(&mut req, &full(&pi.store_path));
+        crate::nix_grpc_server::encode_unkeyed_valid_path_info(&mut req, &wire_info(&pi)).unwrap();
+        put_u64(&mut req, 1); // repair = true
+        put_u64(&mut req, 0);
+        TestClient::put_framed(&mut req, &nar, 64);
+        client.send(&req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("repair"), "{err}");
+
+        // Untrusted AddMultipleToStore with repair = true MUST be rejected.
+        let mut payload = Vec::new();
+        put_u64(&mut payload, 0);
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::ADD_MULTIPLE_TO_STORE);
+        put_u64(&mut req, 1); // repair = true
+        put_u64(&mut req, 0);
+        TestClient::put_framed(&mut req, &payload, 64);
+        client.send(&req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("repair"), "{err}");
+
+        // Untrusted AddPermRoot MUST be rejected.
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::ADD_PERM_ROOT);
+        put_str(&mut req, &full(&pi.store_path));
+        put_str(&mut req, &tmp.path().join("untrusted-root").to_string_lossy());
+        client.send(&req).await;
+        let err = client.stderr().await.unwrap_err();
+        assert!(err.contains("not privileged"), "{err}");
+
+        // Connection stays alive after all rejections.
+        assert!(!client.is_valid_path(&full(&pi.store_path)).await);
+        handle.shutdown().await.unwrap();
+
+        // WarnAndIgnore policy ignores restricted settings and emits STDERR_NEXT warnings.
+        let warn_cfg = NixDaemonServerConfig {
+            socket_path: tmp.path().join("warn-daemon.sock"),
+            trusted: false,
+            ..NixDaemonServerConfig::default()
+        };
+        let warn_policy = NixDaemonSecurityPolicy {
+            untrusted_option_policy: UntrustedOptionPolicy::WarnAndIgnore,
+            ..NixDaemonSecurityPolicy::default()
+        };
+        let warn_handle = start_nix_daemon_server_with_policy(dst, warn_cfg, None, warn_policy).await.unwrap();
+        let mut wclient = TestClient::connect(warn_handle.socket_path(), V137).await;
+        let mut req = Vec::new();
+        put_u64(&mut req, opcode::SET_OPTIONS);
+        for v in [0u64, 0, 0, 3, 4, 0, 0, 0, 0, 0, 8, 1] {
+            put_u64(&mut req, v);
+        }
+        put_u64(&mut req, 2);
+        put_str(&mut req, "post-build-hook");
+        put_str(&mut req, "/bin/pwn");
+        put_str(&mut req, "extra-sandbox-paths");
+        put_str(&mut req, "/etc/shadow");
+        wclient.send(&req).await;
+        let warnings = wclient.stderr().await.unwrap();
+        assert_eq!(warnings.len(), 2, "expected 2 STDERR_NEXT warnings: {warnings:?}");
+        assert!(warnings[0].contains("post-build-hook"));
+        assert!(warnings[1].contains("extra-sandbox-paths"));
+        warn_handle.shutdown().await.unwrap();
     }
 }
