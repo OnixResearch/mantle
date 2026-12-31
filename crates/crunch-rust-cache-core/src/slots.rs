@@ -1,4 +1,5 @@
 //! Pure, bounded machine-wide compile admission. Time is supplied by the shell.
+use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -17,6 +18,17 @@ pub const MAX_WAIT_TIMEOUT_MS: u64 = 3_600_000;
 #[serde(rename_all = "snake_case")]
 pub enum SlotFairness {
     RoundRobin,
+    FewestHeldFirst,
+}
+
+/// Bounded occupancy and fairness snapshot for a [`SlotState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotStats {
+    pub active_slots: u32,
+    pub queued_requests: u32,
+    pub active_builds: u32,
+    pub max_held_by_single_build: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +205,34 @@ impl SlotState {
         self.queue.len() as u32
     }
 
+    /// Snapshot current occupancy and per-build fairness counts while asserting
+    /// core bounded-admission invariants.
+    pub fn stats(&self) -> SlotStats {
+        let held_by_build = self.active_count_by_build();
+        let active_slots = self.active_count();
+        let sum_held: u32 = held_by_build.values().copied().sum();
+        let active_builds = held_by_build.len() as u32;
+        let max_held_by_single_build = held_by_build.values().copied().max().unwrap_or(0);
+        assert_eq!(active_slots, sum_held);
+        assert!(active_slots <= self.policy.total_slots);
+        assert!(max_held_by_single_build <= self.policy.per_build_max);
+        SlotStats {
+            active_slots,
+            queued_requests: self.queued_count(),
+            active_builds,
+            max_held_by_single_build,
+        }
+    }
+
+    fn active_count_by_build(&self) -> BTreeMap<&str, u32> {
+        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+        for reservation in &self.active {
+            let count = counts.entry(reservation.request.build_id.as_str()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        counts
+    }
+
     pub fn rejection(&self, request: &SlotRequest, now_ms: u64, reason: SlotRejectReason) -> SlotReceipt {
         self.receipt(request, SlotDecision::Rejected, Some(reason), now_ms, 0)
     }
@@ -248,21 +288,25 @@ impl SlotState {
         None
     }
 
-    /// Round-robin among eligible builds, FIFO within each build. Expired
-    /// requests cannot reserve even when their connection has not yet woken.
+    /// Grants the next eligible unexpired queued waiter according to
+    /// `policy.fairness` (`RoundRobin` rotates eligible builds FIFO within each
+    /// build; `FewestHeldFirst` picks the eligible build holding the fewest
+    /// active slots, breaking ties deterministically by earliest `request_id`).
+    /// Expired requests cannot reserve even when their connection has not yet woken.
     pub fn reserve(&mut self, now_ms: u64) -> Option<SlotReceipt> {
         if self.active_count() >= self.policy.total_slots {
             return None;
         }
-        let unexpired = |pending: &Pending| now_ms.saturating_sub(pending.admitted_ms) < self.policy.wait_timeout_ms;
-        let build_index = self.build_order.iter().position(|build| {
-            let active = self.active.iter().filter(|r| r.request.build_id == *build).count() as u64;
-            active < u64::from(self.policy.per_build_max)
-                && self.queue.iter().any(|pending| pending.request.build_id == *build && unexpired(pending))
-        })?;
-        let next_build = &self.build_order[build_index];
-        let index = self.queue.iter().position(|p| p.request.build_id == *next_build && unexpired(p))?;
-        self.build_order.rotate_left(build_index.saturating_add(1));
+        let Some(index) = self.select_next_queue_index(now_ms) else {
+            let held_by_build = self.active_count_by_build();
+            let has_eligible_waiter = self.queue.iter().any(|pending| {
+                let unexpired = now_ms.saturating_sub(pending.admitted_ms) < self.policy.wait_timeout_ms;
+                let held = held_by_build.get(pending.request.build_id.as_str()).copied().unwrap_or(0);
+                unexpired && held < self.policy.per_build_max
+            });
+            assert!(!has_eligible_waiter);
+            return None;
+        };
         let pending = self.queue.remove(index)?;
         self.last_build = Some(pending.request.build_id.clone());
         let waited_ms = now_ms.saturating_sub(pending.admitted_ms);
@@ -283,6 +327,36 @@ impl SlotState {
             observed_ms: now_ms,
             waited_ms,
         }))
+    }
+
+    fn select_next_queue_index(&mut self, now_ms: u64) -> Option<usize> {
+        let unexpired = |pending: &Pending| now_ms.saturating_sub(pending.admitted_ms) < self.policy.wait_timeout_ms;
+        match self.policy.fairness {
+            SlotFairness::RoundRobin => {
+                let build_index = self.build_order.iter().position(|build| {
+                    let active = self.active.iter().filter(|r| r.request.build_id == *build).count() as u64;
+                    active < u64::from(self.policy.per_build_max)
+                        && self.queue.iter().any(|pending| pending.request.build_id == *build && unexpired(pending))
+                })?;
+                let next_build = &self.build_order[build_index];
+                let index = self.queue.iter().position(|p| p.request.build_id == *next_build && unexpired(p))?;
+                self.build_order.rotate_left(build_index.saturating_add(1));
+                Some(index)
+            }
+            SlotFairness::FewestHeldFirst => {
+                let held_by_build = self.active_count_by_build();
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pending)| unexpired(pending))
+                    .filter_map(|(index, pending)| {
+                        let held = held_by_build.get(pending.request.build_id.as_str()).copied().unwrap_or(0);
+                        (held < self.policy.per_build_max).then_some(((held, pending.request.request_id), index))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, index)| index)
+            }
+        }
     }
 
     pub fn grant(&self, request_id: u64) -> Option<SlotReceipt> {
@@ -486,5 +560,236 @@ mod tests {
         assert!(state.release(1, 1).is_none());
         assert_eq!(state.reserve(1).unwrap().request_id, 2);
         assert_eq!(state.active_count(), 2);
+    }
+
+    fn fewest_held_policy(total_slots: u32, per_build_max: u32) -> SlotPolicy {
+        SlotPolicy {
+            schema: SLOT_POLICY_SCHEMA.to_string(),
+            total_slots,
+            per_build_max,
+            total_queue: 64,
+            per_build_queue: 32,
+            wait_timeout_ms: 1_000,
+            fairness: SlotFairness::FewestHeldFirst,
+        }
+    }
+
+    #[test]
+    fn fewest_held_first_serde_round_trip() {
+        assert_eq!(serde_json::to_string(&SlotFairness::RoundRobin).unwrap(), "\"round_robin\"");
+        assert_eq!(serde_json::to_string(&SlotFairness::FewestHeldFirst).unwrap(), "\"fewest_held_first\"");
+        assert_eq!(
+            serde_json::from_str::<SlotFairness>("\"fewest_held_first\"").unwrap(),
+            SlotFairness::FewestHeldFirst
+        );
+        let p = fewest_held_policy(4, 4);
+        let encoded = serde_json::to_string(&p).unwrap();
+        let decoded: SlotPolicy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, p);
+        let mut state = SlotState::new(decoded).unwrap();
+        state.admit(request(1, "probe"), 0);
+        let grant = state.reserve(5).unwrap();
+        assert_eq!(grant.fairness, SlotFairness::FewestHeldFirst);
+        assert!(grant.is_grant_for("probe"));
+    }
+
+    #[test]
+    fn fewest_held_first_vs_round_robin_j16_burst_and_serial_probes() {
+        let mut fhf = SlotState::new(fewest_held_policy(4, 4)).unwrap();
+        let mut rr_policy = fewest_held_policy(4, 4);
+        rr_policy.fairness = SlotFairness::RoundRobin;
+        let mut rr = SlotState::new(rr_policy).unwrap();
+
+        // Heavy -j16 burst submits 16 requests; first 4 fill all slots, 12 stay queued.
+        for id in 1..=16 {
+            assert_eq!(fhf.admit(request(id, "heavy-j16"), 0).decision, SlotDecision::Queued);
+            assert_eq!(rr.admit(request(id, "heavy-j16"), 0).decision, SlotDecision::Queued);
+        }
+        for expected in 1..=4 {
+            assert_eq!(fhf.reserve(0).unwrap().request_id, expected);
+            assert_eq!(rr.reserve(0).unwrap().request_id, expected);
+        }
+        assert!(fhf.reserve(0).is_none());
+        assert!(rr.reserve(0).is_none());
+        assert_eq!(fhf.stats(), SlotStats {
+            active_slots: 4,
+            queued_requests: 12,
+            active_builds: 1,
+            max_held_by_single_build: 4,
+        });
+
+        // Serial probe 1 arrives after all 12 queued heavy waiters.
+        fhf.admit(request(17, "configure-probe"), 1);
+        rr.admit(request(17, "configure-probe"), 1);
+        fhf.release(1, 2).unwrap();
+        rr.release(1, 2).unwrap();
+        assert_eq!(fhf.reserve(2).unwrap().build_id, "configure-probe");
+        assert_eq!(rr.reserve(2).unwrap().build_id, "configure-probe");
+        assert_eq!(fhf.stats(), SlotStats {
+            active_slots: 4,
+            queued_requests: 12,
+            active_builds: 2,
+            max_held_by_single_build: 3,
+        });
+
+        // Probe 1 finishes quickly (now holds 0 slots) and submits serial probe 2
+        // while heavy-j16 still holds 3 slots and has 12 queued waiters.
+        fhf.release(17, 3).unwrap();
+        rr.release(17, 3).unwrap();
+        fhf.admit(request(18, "configure-probe"), 3);
+        rr.admit(request(18, "configure-probe"), 3);
+
+        // Under FewestHeldFirst, configure-probe holds 0 < 3 so probe 2 gets the
+        // freed slot immediately. Under RoundRobin, configure-probe was last_build
+        // so it rotates behind heavy-j16 and waits while heavy-j16 takes all 4 slots.
+        let fhf_next = fhf.reserve(3).unwrap();
+        let rr_next = rr.reserve(3).unwrap();
+        assert_eq!(fhf_next.build_id, "configure-probe");
+        assert_eq!(fhf_next.request_id, 18);
+        assert_eq!(rr_next.build_id, "heavy-j16");
+        assert_eq!(rr_next.request_id, 5);
+
+        // Sustained serial configure probes (3..=6) continue to get zero queueing
+        // behind heavy-j16 under FewestHeldFirst.
+        let mut prev_probe = 18;
+        for step in 19..=22 {
+            fhf.release(prev_probe, step).unwrap();
+            fhf.admit(request(step, "configure-probe"), step);
+            let granted = fhf.reserve(step).unwrap();
+            assert_eq!(granted.build_id, "configure-probe");
+            assert_eq!(granted.request_id, step);
+            assert_eq!(fhf.stats().active_builds, 2);
+            assert_eq!(fhf.stats().max_held_by_single_build, 3);
+            prev_probe = step;
+        }
+    }
+
+    #[test]
+    fn fewest_held_first_tie_breaks_by_earliest_request_id_without_starvation() {
+        let mut state = SlotState::new(fewest_held_policy(4, 4)).unwrap();
+
+        // Heavy fills 4 slots and queues 2 more.
+        for id in 1..=6 {
+            state.admit(request(id, "heavy"), 0);
+        }
+        for _ in 0..4 {
+            assert_eq!(state.reserve(0).unwrap().build_id, "heavy");
+        }
+
+        // Three 0-slot builds arrive in order: probe-a (7), probe-b (8), probe-c (9).
+        state.admit(request(7, "probe-a"), 1);
+        state.admit(request(8, "probe-b"), 1);
+        state.admit(request(9, "probe-c"), 1);
+
+        // Releasing one heavy slot leaves heavy=3 vs probes=0; earliest request_id (7) wins.
+        state.release(1, 2).unwrap();
+        assert_eq!(state.reserve(2).unwrap().request_id, 7);
+
+        // Even if probe-a immediately releases (back to 0 held) and re-queues with id 10,
+        // probe-b (id 8) and probe-c (id 9) MUST precede probe-a (id 10) -> zero starvation.
+        state.release(7, 3).unwrap();
+        state.admit(request(10, "probe-a"), 3);
+        assert_eq!(state.reserve(3).unwrap().request_id, 8);
+
+        state.release(2, 4).unwrap();
+        assert_eq!(state.reserve(4).unwrap().request_id, 9);
+
+        state.release(3, 5).unwrap();
+        assert_eq!(state.reserve(5).unwrap().request_id, 10);
+
+        // Now heavy=1, probe-b=1, probe-c=1, probe-a=1. Queue ties at held=1:
+        // probe-c queues id 11, heavy already has id 5 and 6 queued.
+        state.admit(request(11, "probe-c"), 6);
+        state.release(8, 6).unwrap();
+        // Now probe-b=0 (no waiters), heavy=1 (id 5), probe-c=1 (id 11) -> id 5 wins tie at held=1.
+        let tie_at_one = state.reserve(6).unwrap();
+        assert_eq!(tie_at_one.build_id, "heavy");
+        assert_eq!(tie_at_one.request_id, 5);
+    }
+
+    #[test]
+    fn fewest_held_first_timeout_expiration_and_cancellation() {
+        let mut p = fewest_held_policy(2, 2);
+        p.wait_timeout_ms = 100;
+        let mut state = SlotState::new(p).unwrap();
+
+        state.admit(request(1, "heavy"), 0);
+        state.admit(request(2, "heavy"), 0);
+        assert_eq!(state.reserve(0).unwrap().request_id, 1);
+        assert_eq!(state.reserve(0).unwrap().request_id, 2);
+
+        // probe-expired admitted at t=0, probe-cancelled at t=20, heavy waiter at t=50.
+        state.admit(request(3, "probe-expired"), 0);
+        state.admit(request(4, "probe-cancelled"), 20);
+        state.admit(request(5, "heavy"), 50);
+
+        // Cancel probe-cancelled before slot frees.
+        let cancelled = state.cancel(4, 60, SlotRejectReason::Cancelled).unwrap();
+        assert_eq!(cancelled.decision, SlotDecision::Cancelled);
+        assert_eq!(cancelled.fairness, SlotFairness::FewestHeldFirst);
+        assert_eq!(state.stats().queued_requests, 2);
+
+        // At t=100, probe-expired (admitted at 0) has waited 100ms >= 100ms -> ineligible.
+        // heavy waiter (admitted at 50) has waited 50ms < 100ms -> granted despite holding 1 slot.
+        state.release(1, 100).unwrap();
+        let granted = state.reserve(100).unwrap();
+        assert_eq!(granted.request_id, 5);
+        assert_eq!(granted.build_id, "heavy");
+
+        // Releasing another slot at t=100 leaves only expired request 3 -> reserve returns None.
+        state.release(2, 100).unwrap();
+        assert!(state.reserve(100).is_none());
+        assert_eq!(state.stats().active_slots, 1);
+        assert_eq!(state.stats().queued_requests, 1);
+    }
+
+    #[test]
+    fn fewest_held_first_per_build_cap_and_stats_invariants() {
+        let mut state = SlotState::new(fewest_held_policy(4, 2)).unwrap();
+
+        // Build "a" admits 3 requests, build "b" admits 1 request.
+        state.admit(request(1, "a"), 0);
+        state.admit(request(2, "a"), 0);
+        state.admit(request(3, "a"), 0);
+        state.admit(request(4, "b"), 0);
+
+        // Reserve drains all eligible waiters:
+        // 1st: a (0, id 1), 2nd: b (0, id 4), 3rd: a (1, id 2).
+        // 4th: a holds 2 == per_build_max, so request 3 cannot reserve even though active_slots (3) <
+        // total_slots (4).
+        assert_eq!(state.reserve(0).unwrap().request_id, 1);
+        assert_eq!(state.reserve(0).unwrap().request_id, 4);
+        assert_eq!(state.reserve(0).unwrap().request_id, 2);
+        assert!(state.reserve(0).is_none());
+        assert_eq!(state.stats(), SlotStats {
+            active_slots: 3,
+            queued_requests: 1,
+            active_builds: 2,
+            max_held_by_single_build: 2,
+        });
+
+        // Admitting an eligible build "c" immediately drains queue for "c" up to total_slots.
+        state.admit(request(5, "c"), 1);
+        assert_eq!(state.reserve(1).unwrap().request_id, 5);
+        assert_eq!(state.stats(), SlotStats {
+            active_slots: 4,
+            queued_requests: 1,
+            active_builds: 3,
+            max_held_by_single_build: 2,
+        });
+
+        // Releasing all slots drains request 3 and leaves queued == 0 when active < total.
+        state.release(1, 2).unwrap();
+        assert_eq!(state.reserve(2).unwrap().request_id, 3);
+        assert_eq!(state.stats().queued_requests, 0);
+        for id in [2, 3, 4, 5] {
+            state.release(id, 3).unwrap();
+        }
+        assert_eq!(state.stats(), SlotStats {
+            active_slots: 0,
+            queued_requests: 0,
+            active_builds: 0,
+            max_held_by_single_build: 0,
+        });
     }
 }

@@ -30,6 +30,7 @@ use crunch_rust_cache_core::slots::SlotReceipt;
 use crunch_rust_cache_core::slots::SlotRejectReason;
 use crunch_rust_cache_core::slots::SlotRequest;
 use crunch_rust_cache_core::slots::SlotState;
+use crunch_rust_cache_core::slots::SlotStats;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -171,8 +172,9 @@ impl SlotAuthority {
         let result = self.serve_lease(stream, &mut reservation, &grant, timeout_ms);
         if result.is_err() {
             // Unblock a forked child still waiting for ACK before waiting on its pidfd.
-            let shutdown = stream.shutdown(std::net::Shutdown::Both);
-            debug_assert!(shutdown.is_ok(), "compile-slot-shutdown-failed");
+            if let Err(error) = stream.shutdown(std::net::Shutdown::Both) {
+                debug_assert_eq!(error.kind(), io::ErrorKind::NotConnected, "compile-slot-shutdown-failed: {error}");
+            }
         }
         result
     }
@@ -263,6 +265,12 @@ impl SlotAuthority {
     pub fn occupancy(&self) -> Result<(u32, u32), Error> {
         let state = self.lock()?;
         Ok((state.slots.active_count(), state.slots.queued_count()))
+    }
+
+    /// A bounded snapshot of slot occupancy and per-build fairness counts.
+    pub fn stats(&self) -> Result<SlotStats, Error> {
+        let state = self.lock()?;
+        Ok(state.slots.stats())
     }
 }
 
@@ -1177,5 +1185,79 @@ mod tests {
         next.join().unwrap();
         server.join().unwrap();
         assert_eq!(authority.occupancy().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn fewest_held_first_flows_through_authority_receipts_and_drop_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let p = SlotPolicy {
+            schema: SLOT_POLICY_SCHEMA.to_string(),
+            total_slots: 2,
+            per_build_max: 2,
+            total_queue: 8,
+            per_build_queue: 4,
+            wait_timeout_ms: 3_000,
+            fairness: SlotFairness::FewestHeldFirst,
+        };
+        let (authority, socket, server, receipts) = fixture(root.path(), p, 4);
+        let heavy_1 = granted(&socket, "heavy");
+        let heavy_2 = granted(&socket, "heavy");
+        assert_eq!(heavy_1.grant_receipt.fairness, SlotFairness::FewestHeldFirst);
+        assert_eq!(authority.stats().unwrap(), SlotStats {
+            active_slots: 2,
+            queued_requests: 0,
+            active_builds: 1,
+            max_held_by_single_build: 2,
+        });
+
+        let (heavy_q_tx, heavy_q_rx) = mpsc::channel();
+        let heavy_socket = socket.clone();
+        let heavy_waiter = thread::spawn(move || {
+            heavy_q_tx.send(granted(&heavy_socket, "heavy")).unwrap();
+        });
+        await_occupancy(&authority, (2, 1));
+
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let probe_socket = socket.clone();
+        let probe_waiter = thread::spawn(move || {
+            probe_tx.send(granted(&probe_socket, "probe")).unwrap();
+        });
+        await_occupancy(&authority, (2, 2));
+
+        // Abruptly drop heavy_1 without explicit release -> daemon reclaims slot
+        // and immediately grants it to 0-slot "probe" ahead of queued "heavy".
+        drop(heavy_1);
+        let probe_lease = probe_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(probe_lease.grant_receipt.build_id, "probe");
+        assert_eq!(probe_lease.grant_receipt.fairness, SlotFairness::FewestHeldFirst);
+        assert!(matches!(heavy_q_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(authority.stats().unwrap(), SlotStats {
+            active_slots: 2,
+            queued_requests: 1,
+            active_builds: 2,
+            max_held_by_single_build: 1,
+        });
+
+        assert_eq!(probe_lease.release().unwrap().decision, SlotDecision::Released);
+        let heavy_3 = heavy_q_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(heavy_3.release().unwrap().decision, SlotDecision::Released);
+        assert_eq!(heavy_2.release().unwrap().decision, SlotDecision::Released);
+        heavy_waiter.join().unwrap();
+        probe_waiter.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(authority.stats().unwrap(), SlotStats {
+            active_slots: 0,
+            queued_requests: 0,
+            active_builds: 0,
+            max_held_by_single_build: 0,
+        });
+        let all_receipts: Vec<_> = receipts.try_iter().collect();
+        assert!(all_receipts.iter().all(|r| r.fairness == SlotFairness::FewestHeldFirst));
+        let granted_builds: Vec<_> = all_receipts
+            .iter()
+            .filter(|r| r.decision == SlotDecision::Granted)
+            .map(|r| r.build_id.as_str())
+            .collect();
+        assert_eq!(granted_builds, vec!["heavy", "heavy", "probe", "heavy"]);
     }
 }
