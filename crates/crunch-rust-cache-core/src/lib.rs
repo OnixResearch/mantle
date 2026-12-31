@@ -38,6 +38,7 @@ pub mod rustc_argv;
 pub mod sealed_crate_name;
 pub mod sealed_store_hash;
 pub mod slots;
+pub mod store_ids;
 pub mod ucan;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

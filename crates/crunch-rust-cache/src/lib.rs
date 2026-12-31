@@ -10,6 +10,7 @@ pub mod cas_server;
 pub mod cc;
 pub mod early_cutoff;
 pub mod quorum;
+pub mod store_ids;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
