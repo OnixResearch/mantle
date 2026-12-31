@@ -21,9 +21,12 @@ use crunch_build::idmap_store::StoreOwnershipModel;
 use crunch_build::idmap_store::StoreViewMode;
 use crunch_build::idmap_store::apply_idmap_mount_if_capable;
 use crunch_build::idmap_store::apply_or_fallback_idmap_mount;
+#[cfg(target_os = "linux")]
+use crunch_build::idmap_store::create_idmap_userns_fd;
 use crunch_build::idmap_store::plan_idmap_mount_syscalls;
 use crunch_build::idmap_store::probe_idmap_mount_support;
 use crunch_build::idmap_store::resolve_store_state;
+use crunch_build::local_execution_policy::LocalExecutionPolicy;
 use crunch_build::subuid_broker::SPAWN_ANCHOR_SCHEMA_V1;
 use crunch_build::subuid_broker::SUBUID_BROKER_SCHEMA_V1;
 use crunch_build::subuid_broker::SubidRange;
@@ -523,4 +526,259 @@ fn probe_idmap_support_and_fail_closed_apply_under_unprivileged_execution() {
             IdmapStoreState::FallbackDirectUnprivileged { store_dir, .. } if store_dir == backing
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn current_effective_uid_gid() -> (u32, u32) {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    let mut euid = None;
+    let mut egid = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Fields: real, effective, saved-set, filesystem.
+            euid = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            egid = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+        }
+    }
+    (euid.expect("effective UID in /proc/self/status"), egid.expect("effective GID in /proc/self/status"))
+}
+
+#[cfg(target_os = "linux")]
+fn count_zombie_children_of_current_process() -> usize {
+    let my_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut zombies = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let status_path = entry.path().join("status");
+        let Ok(status) = std::fs::read_to_string(status_path) else {
+            continue;
+        };
+        let mut ppid = None;
+        let mut is_zombie = false;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("PPid:") {
+                ppid = rest.trim().parse::<u32>().ok();
+            } else if let Some(rest) = line.strip_prefix("State:") {
+                is_zombie = rest.trim_start().starts_with('Z');
+            }
+        }
+        if ppid == Some(my_pid) && is_zombie {
+            zombies += 1;
+        }
+    }
+    zombies
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn create_idmap_userns_fd_live_and_zero_zombies() {
+    use std::os::fd::AsRawFd;
+
+    let (euid, egid) = current_effective_uid_gid();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backing = tmp.path().join("backing-store");
+    let mount_pt = tmp.path().join("store-view");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mount_pt).unwrap();
+
+    if euid > 0 && egid > 0 {
+        let plan = IdmapMappingPlan::from_ownership_model(&StoreOwnershipModel::UnprivilegedOwner {
+            store_uid: euid,
+            store_gid: egid,
+            view_mode: StoreViewMode::IdmappedRootReadOnly {
+                mount_point: mount_pt.clone(),
+                backing_store: backing.clone(),
+                allow_fallback_direct: false,
+            },
+        })
+        .expect("valid idmap plan for current unprivileged uid/gid");
+
+        let self_userns_target = std::fs::read_link("/proc/self/ns/user").expect("readlink /proc/self/ns/user");
+
+        // Exercise sequential and concurrent userns creation to verify valid userns fds and zero
+        // deadlocks/zombies.
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let plan = plan.clone();
+                let barrier = Arc::clone(&barrier);
+                let self_userns_target = self_userns_target.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    match create_idmap_userns_fd(&plan) {
+                        Ok(userns_fd) => {
+                            let fd_link = std::fs::read_link(format!("/proc/self/fd/{}", userns_fd.as_raw_fd()))
+                                .expect("userns OwnedFd must be a live /proc/self/fd entry");
+                            let target_str = fd_link.to_string_lossy();
+                            assert!(
+                                target_str.starts_with("user:[") && target_str.ends_with(']'),
+                                "expected user namespace fd target 'user:[...]', got '{target_str}'"
+                            );
+                            assert_ne!(
+                                fd_link, self_userns_target,
+                                "created userns fd must refer to a fresh user namespace"
+                            );
+                            drop(userns_fd);
+                        }
+                        Err(err) => {
+                            assert!(
+                                matches!(err, IdmapStoreError::PermissionDenied { .. }),
+                                "unprivileged userns failure must report PermissionDenied, got {err:?}"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("concurrent userns creation thread must not panic");
+        }
+
+        // Unprivileged mapping of a foreign UID != euid must fail cleanly with PermissionDenied.
+        let report = probe_idmap_mount_support(&backing);
+        if !report.has_cap_sys_admin {
+            let foreign_uid = if euid == 65_432 { 65_433 } else { 65_432 };
+            let foreign_plan = IdmapMappingPlan::from_ownership_model(&StoreOwnershipModel::UnprivilegedOwner {
+                store_uid: foreign_uid,
+                store_gid: egid,
+                view_mode: StoreViewMode::IdmappedRootReadOnly {
+                    mount_point: mount_pt,
+                    backing_store: backing,
+                    allow_fallback_direct: false,
+                },
+            })
+            .unwrap();
+            let err = create_idmap_userns_fd(&foreign_plan).unwrap_err();
+            assert!(
+                matches!(err, IdmapStoreError::PermissionDenied { .. }),
+                "mapping foreign uid without CAP_SETUID must return PermissionDenied, got {err:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        count_zombie_children_of_current_process(),
+        0,
+        "create_idmap_userns_fd must leave zero zombie child processes"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn apply_idmap_mount_if_capable_never_returns_missing_userns_fd() {
+    let (euid, egid) = current_effective_uid_gid();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backing = tmp.path().join("backing-store");
+    let mount_pt = tmp.path().join("store-view");
+    std::fs::create_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&mount_pt).unwrap();
+
+    let (store_uid, store_gid) = if euid > 0 && egid > 0 {
+        (euid, egid)
+    } else {
+        (1555, 998)
+    };
+    let plan = IdmapMappingPlan::from_ownership_model(&StoreOwnershipModel::UnprivilegedOwner {
+        store_uid,
+        store_gid,
+        view_mode: StoreViewMode::IdmappedRootReadOnly {
+            mount_point: mount_pt,
+            backing_store: backing,
+            allow_fallback_direct: false,
+        },
+    })
+    .unwrap();
+
+    match apply_idmap_mount_if_capable(&plan) {
+        Ok(state) => {
+            assert!(matches!(state, IdmapStoreState::MountedIdmappedReadOnly { .. }));
+        }
+        Err(err) => {
+            assert!(
+                !matches!(err, IdmapStoreError::MissingUserNamespaceFd),
+                "apply_idmap_mount_if_capable must create a real userns fd and never return MissingUserNamespaceFd"
+            );
+            assert!(
+                matches!(
+                    err,
+                    IdmapStoreError::PermissionDenied { .. }
+                        | IdmapStoreError::UnsupportedFilesystem { .. }
+                        | IdmapStoreError::KernelTooOld { .. }
+                        | IdmapStoreError::SyscallFailed { .. }
+                ),
+                "unexpected error variant: {err:?}"
+            );
+        }
+    }
+
+    assert_eq!(count_zombie_children_of_current_process(), 0);
+}
+
+#[test]
+fn local_execution_policy_subuid_broker_lease_and_drop_reclamation() {
+    let default_policy = LocalExecutionPolicy::standard();
+    assert!(default_policy.subuid_broker().is_none());
+    assert!(default_policy.acquire_build_subuid_lease().unwrap().is_none());
+
+    let broker = Arc::new(
+        SubuidBroker::new(SubuidPoolConfig {
+            owner_user: "mantle".to_string(),
+            store_owner_uid: Some(1555),
+            store_owner_gid: Some(998),
+            subuid_ranges: vec![SubidRange::new("mantle", 100_000, 131_072).unwrap()],
+            subgid_ranges: vec![SubidRange::new("mantle", 200_000, 131_072).unwrap()],
+            slot_width: 65_536,
+            max_concurrent_slots: 2,
+            require_disjoint_from_owner: true,
+        })
+        .expect("valid subuid broker"),
+    );
+
+    let policy = LocalExecutionPolicy::standard().with_subuid_broker(Arc::clone(&broker));
+    assert!(policy.validate().is_ok());
+    assert!(policy.to_snix_execution_policy().is_ok());
+    assert!(Arc::ptr_eq(policy.subuid_broker().unwrap(), &broker));
+
+    let lease_a = policy.acquire_build_subuid_lease().unwrap().expect("slot 0");
+    let cloned_policy = policy.clone();
+    let lease_b = cloned_policy.acquire_build_subuid_lease().unwrap().expect("slot 1");
+    assert_eq!((lease_a.uid_base(), lease_a.gid_base()), (100_000, 200_000));
+    assert_eq!((lease_b.uid_base(), lease_b.gid_base()), (165_536, 265_536));
+    assert_eq!(broker.active_slots(), 2);
+    assert_eq!(broker.available_slots(), 0);
+    assert!(matches!(policy.acquire_build_subuid_lease().unwrap_err(), SubuidError::PoolExhausted {
+        max_concurrent_slots: 2,
+        active_slots: 2,
+    }));
+
+    // Dropping lease_a reclaims slot 0 immediately.
+    drop(lease_a);
+    assert_eq!(broker.active_slots(), 1);
+    assert_eq!(broker.available_slots(), 1);
+
+    // Panic unwind while holding a lease acquired through LocalExecutionPolicy must also reclaim.
+    let policy_for_panic = policy.clone();
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let lease = policy_for_panic.acquire_build_subuid_lease().unwrap().expect("reclaimed slot 0");
+        assert_eq!(lease.slot_index(), 0);
+        panic!("simulated sandbox launch panic");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(broker.active_slots(), 1);
+    assert_eq!(broker.available_slots(), 1);
+
+    drop(lease_b);
+    assert_eq!(broker.active_slots(), 0);
+    assert_eq!(broker.available_slots(), 2);
 }

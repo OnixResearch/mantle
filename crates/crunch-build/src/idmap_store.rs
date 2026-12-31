@@ -884,11 +884,12 @@ pub fn apply_idmap_mount_if_capable(plan: &IdmapMappingPlan) -> Result<IdmapStor
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsFd;
+
         let probe = probe_idmap_mount_support(backing_store);
         verify_probe_for_apply(backing_store, &probe)?;
-        // All kernel, filesystem, and CAP_SYS_ADMIN checks passed; actually attaching
-        // MOUNT_ATTR_IDMAP requires a prepared userns fd mapping store_uid->0 and store_gid->0.
-        Err(IdmapStoreError::MissingUserNamespaceFd)
+        let userns_fd = create_idmap_userns_fd(plan)?;
+        apply_idmap_mount_with_userns_fd_probed(plan, userns_fd.as_fd(), &probe)
     }
 }
 
@@ -909,6 +910,320 @@ pub fn apply_or_fallback_idmap_mount(plan: &IdmapMappingPlan) -> Result<IdmapSto
             _ => Err(err),
         },
     }
+}
+
+/// Serializes the tiny `pipe2` + `fork` + parent-end-close critical section so concurrent
+/// callers in multi-threaded processes never cross-inherit each other's pipe descriptors.
+#[cfg(target_os = "linux")]
+static USERNS_FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII child reaper that closes the wake pipe and deterministically reaps the user-namespace
+/// helper child on both normal return and error/panic unwind paths.
+#[cfg(target_os = "linux")]
+struct UsernsChildReaper {
+    pid: libc::pid_t,
+    done_tx: Option<std::os::fd::OwnedFd>,
+    reaped: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl UsernsChildReaper {
+    fn new(pid: libc::pid_t, done_tx: std::os::fd::OwnedFd) -> Self {
+        Self {
+            pid,
+            done_tx: Some(done_tx),
+            reaped: false,
+        }
+    }
+
+    fn reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
+        // Closing `done_tx` delivers immediate EOF to the child's `read(done_rx)` so it calls
+        // `_exit(0)`.
+        drop(self.done_tx.take());
+
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `self.pid` is a child process spawned by this process and not yet reaped,
+            // and `&mut status` is a valid writable pointer.
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UsernsChildReaper {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pipe2_cloexec() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), IdmapStoreError> {
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid writable 2-element `c_int` array and `O_CLOEXEC` is a valid
+    // `pipe2(2)` flag. On success (`rc == 0`), both descriptors are freshly created and owned
+    // exclusively by this function.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IdmapStoreError::SyscallFailed {
+            operation: "pipe2",
+            detail: err.to_string(),
+        });
+    }
+    // SAFETY: `pipe2` succeeded, so `fds[0]` (read end) and `fds[1]` (write end) are valid open
+    // file descriptors with no other owners.
+    let rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: See above.
+    let tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((rx, tx))
+}
+
+/// Forks a minimal helper child whose post-`fork` code executes strictly async-signal-safe
+/// syscalls (`close`, `unshare`, `__errno_location`, `write`, `read`, `_exit`).
+#[cfg(target_os = "linux")]
+fn linux_fork_userns_helper(
+    ready_rx_raw: libc::c_int,
+    ready_tx_raw: libc::c_int,
+    done_rx_raw: libc::c_int,
+    done_tx_raw: libc::c_int,
+) -> Result<libc::pid_t, IdmapStoreError> {
+    // SAFETY: The child branch below invokes strictly POSIX async-signal-safe syscalls and
+    // terminates via `libc::_exit` without touching Rust allocators, stdio, or locks.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IdmapStoreError::SyscallFailed {
+            operation: "fork",
+            detail: err.to_string(),
+        });
+    }
+    if pid == 0 {
+        // SAFETY: Child owns inherited copies of these descriptors and closes the parent-only ends
+        // before unsharing into a new user namespace.
+        unsafe {
+            libc::close(ready_rx_raw);
+            libc::close(done_tx_raw);
+        }
+
+        // SAFETY: `CLONE_NEWUSER` is a valid flag for `unshare(2)` and is async-signal-safe.
+        let unshare_rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+        let status_errno: i32 = if unshare_rc == 0 {
+            0
+        } else {
+            // SAFETY: `__errno_location()` returns a valid pointer to this thread's `errno`.
+            let err_val = unsafe { *libc::__errno_location() };
+            if err_val == 0 { libc::EPERM } else { err_val }
+        };
+
+        let bytes = status_errno.to_ne_bytes();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            // SAFETY: `ready_tx_raw` is open, `bytes.as_ptr().add(written)` is within `bytes`,
+            // and `bytes.len() - written` is the exact remaining length.
+            let n = unsafe {
+                libc::write(ready_tx_raw, bytes.as_ptr().add(written).cast::<libc::c_void>(), bytes.len() - written)
+            };
+            if n > 0 {
+                written += n as usize;
+            } else if n < 0 {
+                // SAFETY: `__errno_location()` returns a valid pointer to this thread's `errno`.
+                let err_val = unsafe { *libc::__errno_location() };
+                if err_val == libc::EINTR {
+                    continue;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        // SAFETY: Closing `ready_tx_raw` before parking or exiting.
+        unsafe {
+            libc::close(ready_tx_raw);
+        }
+
+        if status_errno != 0 {
+            // SAFETY: Closing `done_rx_raw` and terminating immediately without running destructors.
+            unsafe {
+                libc::close(done_rx_raw);
+                libc::_exit(1);
+            }
+        }
+
+        let mut wake_buf = [0u8; 1];
+        loop {
+            // SAFETY: `done_rx_raw` is an open pipe read fd and `wake_buf` is a 1-byte buffer.
+            let n = unsafe { libc::read(done_rx_raw, wake_buf.as_mut_ptr().cast::<libc::c_void>(), 1) };
+            if n < 0 {
+                // SAFETY: `__errno_location()` returns a valid pointer to this thread's `errno`.
+                let err_val = unsafe { *libc::__errno_location() };
+                if err_val == libc::EINTR {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // SAFETY: Closing `done_rx_raw` and terminating cleanly without running parent destructors.
+        unsafe {
+            libc::close(done_rx_raw);
+            libc::_exit(0);
+        }
+    }
+
+    Ok(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn write_proc_userns_file(path: &str, operation: &'static str, contents: &[u8]) -> Result<(), IdmapStoreError> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        {
+            IdmapStoreError::PermissionDenied {
+                operation,
+                detail: format!("{path}: {err}"),
+            }
+        } else {
+            IdmapStoreError::SyscallFailed {
+                operation,
+                detail: format!("{path}: {err}"),
+            }
+        }
+    })?;
+    file.write_all(contents).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        {
+            IdmapStoreError::PermissionDenied {
+                operation,
+                detail: format!("{path}: {err}"),
+            }
+        } else {
+            IdmapStoreError::SyscallFailed {
+                operation,
+                detail: format!("{path}: {err}"),
+            }
+        }
+    })
+}
+
+/// Creates a fresh Linux user namespace mapping `0 -> plan.store_uid` and `0 -> plan.store_gid`
+/// and returns an open `O_RDONLY | O_CLOEXEC` file descriptor to `/proc/<child>/ns/user`.
+///
+/// Spawns a tiny pipe-synchronized child that executes strictly async-signal-safe syscalls
+/// (`unshare(CLONE_NEWUSER)` -> signal parent -> wait for EOF -> `_exit(0)`), configures
+/// `setgroups` (`"deny\n"`), `uid_map`, and `gid_map` from the parent, opens the userns fd, and
+/// deterministically reaps the child via an RAII guard so zero zombie processes can ever leak.
+#[cfg(target_os = "linux")]
+pub fn create_idmap_userns_fd(plan: &IdmapMappingPlan) -> Result<std::os::fd::OwnedFd, IdmapStoreError> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
+
+    if plan.store_uid == 0 {
+        return Err(IdmapStoreError::RootOwnerDisallowed { kind: "uid" });
+    }
+    if plan.store_gid == 0 {
+        return Err(IdmapStoreError::RootOwnerDisallowed { kind: "gid" });
+    }
+
+    let (ready_rx, mut reaper, child_pid) = {
+        let _fork_guard = USERNS_FORK_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (ready_rx, ready_tx) = linux_pipe2_cloexec()?;
+        let (done_rx, done_tx) = linux_pipe2_cloexec()?;
+
+        let pid = linux_fork_userns_helper(
+            ready_rx.as_raw_fd(),
+            ready_tx.as_raw_fd(),
+            done_rx.as_raw_fd(),
+            done_tx.as_raw_fd(),
+        )?;
+
+        // Drop child-only pipe ends before releasing the fork lock.
+        drop(ready_tx);
+        drop(done_rx);
+
+        let reaper = UsernsChildReaper::new(pid, done_tx);
+        (ready_rx, reaper, pid)
+    };
+
+    // Wait for the child to confirm `unshare(CLONE_NEWUSER)` succeeded (or report errno).
+    let mut ready_file = std::fs::File::from(ready_rx);
+    let mut status_bytes = [0u8; 4];
+    let read_res = ready_file.read_exact(&mut status_bytes);
+    drop(ready_file);
+    read_res.map_err(|err| IdmapStoreError::SyscallFailed {
+        operation: "userns_child_ready",
+        detail: err.to_string(),
+    })?;
+
+    let child_errno = i32::from_ne_bytes(status_bytes);
+    if child_errno != 0 {
+        reaper.reap();
+        let os_err = std::io::Error::from_raw_os_error(child_errno);
+        return match child_errno {
+            libc::EPERM | libc::EACCES | libc::EUSERS => Err(IdmapStoreError::PermissionDenied {
+                operation: "unshare(CLONE_NEWUSER)",
+                detail: os_err.to_string(),
+            }),
+            _ => Err(IdmapStoreError::SyscallFailed {
+                operation: "unshare(CLONE_NEWUSER)",
+                detail: os_err.to_string(),
+            }),
+        };
+    }
+
+    let proc_dir = format!("/proc/{child_pid}");
+    // Writing "deny\n" to `setgroups` is required on Linux before unprivileged `gid_map` writes
+    // and is harmless when privileged since this userns exists solely as a mount idmap anchor.
+    write_proc_userns_file(&format!("{proc_dir}/setgroups"), "write setgroups", b"deny\n")?;
+
+    let uid_map = format!("0 {} 1\n", plan.store_uid);
+    write_proc_userns_file(&format!("{proc_dir}/uid_map"), "write uid_map", uid_map.as_bytes())?;
+
+    let gid_map = format!("0 {} 1\n", plan.store_gid);
+    write_proc_userns_file(&format!("{proc_dir}/gid_map"), "write gid_map", gid_map.as_bytes())?;
+
+    // `std::fs::File::open` on Linux opens with `O_RDONLY | O_CLOEXEC`.
+    let ns_path = format!("{proc_dir}/ns/user");
+    let ns_file = std::fs::File::open(&ns_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        {
+            IdmapStoreError::PermissionDenied {
+                operation: "open ns/user",
+                detail: format!("{ns_path}: {err}"),
+            }
+        } else {
+            IdmapStoreError::SyscallFailed {
+                operation: "open ns/user",
+                detail: format!("{ns_path}: {err}"),
+            }
+        }
+    })?;
+    let userns_fd = OwnedFd::from(ns_file);
+
+    // Wake and reap the helper child immediately now that `userns_fd` pins the user namespace.
+    reaper.reap();
+
+    Ok(userns_fd)
 }
 
 #[cfg(target_os = "linux")]
@@ -951,6 +1266,21 @@ pub fn apply_idmap_mount_with_userns_fd(
     plan: &IdmapMappingPlan,
     userns_fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<IdmapStoreState, IdmapStoreError> {
+    let StoreViewMode::IdmappedRootReadOnly { backing_store, .. } = &plan.view_mode else {
+        return Ok(plan.initial_state());
+    };
+
+    let probe = probe_idmap_mount_support(backing_store);
+    verify_probe_for_apply(backing_store, &probe)?;
+    apply_idmap_mount_with_userns_fd_probed(plan, userns_fd, &probe)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_idmap_mount_with_userns_fd_probed(
+    plan: &IdmapMappingPlan,
+    userns_fd: std::os::fd::BorrowedFd<'_>,
+    probe: &IdmapSupportReport,
+) -> Result<IdmapStoreState, IdmapStoreError> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::fd::FromRawFd;
@@ -965,9 +1295,6 @@ pub fn apply_idmap_mount_with_userns_fd(
     else {
         return Ok(plan.initial_state());
     };
-
-    let probe = probe_idmap_mount_support(backing_store);
-    verify_probe_for_apply(backing_store, &probe)?;
 
     let c_backing = CString::new(backing_store.as_os_str().as_bytes()).map_err(|_| IdmapStoreError::InvalidPath {
         role: "backing_store",
@@ -987,7 +1314,7 @@ pub fn apply_idmap_mount_with_userns_fd(
     // before wrapping in `OwnedFd` for deterministic RAII close.
     let tree_fd_raw = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, c_backing.as_ptr(), open_flags) };
     if tree_fd_raw < 0 {
-        return Err(classify_linux_errno("open_tree", backing_store, &probe));
+        return Err(classify_linux_errno("open_tree", backing_store, probe));
     }
     // SAFETY: `tree_fd_raw >= 0` is a freshly opened detached mount fd owned exclusively here.
     let tree_fd = unsafe { OwnedFd::from_raw_fd(tree_fd_raw as i32) };
@@ -1007,7 +1334,7 @@ pub fn apply_idmap_mount_with_userns_fd(
         )
     };
     if setattr_rc < 0 {
-        return Err(classify_linux_errno("mount_setattr", backing_store, &probe));
+        return Err(classify_linux_errno("mount_setattr", backing_store, probe));
     }
 
     // SAFETY: `tree_fd` is an open detached mount fd, `c_empty` matches `MOVE_MOUNT_F_EMPTY_PATH`,
@@ -1023,7 +1350,7 @@ pub fn apply_idmap_mount_with_userns_fd(
         )
     };
     if move_rc < 0 {
-        return Err(classify_linux_errno("move_mount", mount_point, &probe));
+        return Err(classify_linux_errno("move_mount", mount_point, probe));
     }
 
     Ok(IdmapStoreState::MountedIdmappedReadOnly {
@@ -1037,24 +1364,53 @@ pub fn apply_idmap_mount_with_userns_fd(
 #[cfg(target_os = "linux")]
 fn classify_linux_errno(operation: &'static str, path: &Path, probe: &IdmapSupportReport) -> IdmapStoreError {
     let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EPERM | libc::EACCES) => IdmapStoreError::PermissionDenied {
-            operation,
-            detail: err.to_string(),
-        },
+    classify_linux_errno_code(operation, err.raw_os_error(), err.to_string(), path, probe)
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_errno_code(
+    operation: &'static str,
+    raw_errno: Option<i32>,
+    detail: String,
+    path: &Path,
+    probe: &IdmapSupportReport,
+) -> IdmapStoreError {
+    match raw_errno {
+        Some(libc::EPERM | libc::EACCES) => IdmapStoreError::PermissionDenied { operation, detail },
         Some(libc::ENOSYS) => IdmapStoreError::KernelTooOld {
             found: probe.os_release.clone().unwrap_or_else(|| "unknown".to_string()),
             minimum_required: "5.12",
         },
-        Some(libc::EOPNOTSUPP | libc::EINVAL) => IdmapStoreError::UnsupportedFilesystem {
+        Some(libc::EOPNOTSUPP) => IdmapStoreError::UnsupportedFilesystem {
             path: path.to_path_buf(),
             filesystem: probe.filesystem_name.clone(),
-            reason: err.to_string(),
+            reason: detail,
         },
-        _ => IdmapStoreError::SyscallFailed {
-            operation,
-            detail: err.to_string(),
-        },
+        // `EINVAL` on `open_tree`/`move_mount` (or on `mount_setattr` over a filesystem known to
+        // support idmapped mounts) indicates an invalid argument, bad `userns_fd`, or mount
+        // topology error rather than an unsupported filesystem.
+        Some(libc::EINVAL) if operation == "mount_setattr" && !probe.filesystem_supports_idmap => {
+            IdmapStoreError::UnsupportedFilesystem {
+                path: path.to_path_buf(),
+                filesystem: probe.filesystem_name.clone(),
+                reason: detail,
+            }
+        }
+        Some(libc::EINVAL) => IdmapStoreError::SyscallFailed { operation, detail },
+        _ => IdmapStoreError::SyscallFailed { operation, detail },
+    }
+}
+
+/// Normalizes a raw `statfs::f_type` value into an unsigned `u64` without 32-bit sign-extension
+/// of filesystem magic constants whose bit 31 is set (such as btrfs `0x9123_683E`, f2fs
+/// `0xF2F5_2010`, bcachefs `0xCA45_1A4E`, and erofs `0xE0F5_E1E2`).
+#[inline]
+const fn normalize_statfs_magic(raw_f_type: i64) -> u64 {
+    let bits = raw_f_type as u64;
+    if (bits >> 32) == 0xFFFF_FFFF {
+        bits & 0xFFFF_FFFF
+    } else {
+        bits
     }
 }
 
@@ -1075,7 +1431,7 @@ fn linux_statfs_magic(path: &Path) -> Option<u64> {
     }
     // SAFETY: `libc::statfs` succeeded (`rc == 0`), initializing `stat`.
     let initialized = unsafe { stat.assume_init() };
-    Some(initialized.f_type as u64)
+    Some(normalize_statfs_magic(initialized.f_type as i64))
 }
 
 fn validate_store_path(path: &Path, role: &'static str) -> Result<(), IdmapStoreError> {
@@ -1186,6 +1542,105 @@ mod tests {
         assert!(classify_filesystem_idmap_support(fs_magic::OVERLAYFS_SUPER_MAGIC, k519).1);
         assert!(!classify_filesystem_idmap_support(fs_magic::FUSE_SUPER_MAGIC, k519).1);
         assert!(!classify_filesystem_idmap_support(fs_magic::NFS_SUPER_MAGIC, k519).1);
+    }
+
+    #[test]
+    fn statfs_magic_normalization_prevents_32bit_sign_extension() {
+        // Simulate 32-bit signed `statfs::f_type` widening for magics with bit 31 set.
+        let btrfs_signed_32 = (fs_magic::BTRFS_SUPER_MAGIC as u32 as i32) as i64;
+        assert!(btrfs_signed_32 < 0);
+        assert_eq!(normalize_statfs_magic(btrfs_signed_32), fs_magic::BTRFS_SUPER_MAGIC);
+
+        let f2fs_signed_32 = (fs_magic::F2FS_SUPER_MAGIC as u32 as i32) as i64;
+        assert_eq!(normalize_statfs_magic(f2fs_signed_32), fs_magic::F2FS_SUPER_MAGIC);
+
+        let bcachefs_signed_32 = (fs_magic::BCACHEFS_SUPER_MAGIC as u32 as i32) as i64;
+        assert_eq!(normalize_statfs_magic(bcachefs_signed_32), fs_magic::BCACHEFS_SUPER_MAGIC);
+
+        let erofs_signed_32 = (fs_magic::EROFS_SUPER_MAGIC_V1 as u32 as i32) as i64;
+        assert_eq!(normalize_statfs_magic(erofs_signed_32), fs_magic::EROFS_SUPER_MAGIC_V1);
+
+        // Positive 64-bit magics pass through unchanged.
+        assert_eq!(normalize_statfs_magic(fs_magic::EXT4_SUPER_MAGIC as i64), fs_magic::EXT4_SUPER_MAGIC);
+        assert_eq!(normalize_statfs_magic(fs_magic::BTRFS_SUPER_MAGIC as i64), fs_magic::BTRFS_SUPER_MAGIC);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_errno_classification_distinguishes_einval_from_eopnotsupp() {
+        let supported_probe = IdmapSupportReport {
+            schema: IDMAP_SUPPORT_REPORT_SCHEMA_V1.to_string(),
+            probed_path: PathBuf::from("/var/lib/mantle/store"),
+            os_release: Some("6.12.0".to_string()),
+            kernel_version: Some(KernelVersion {
+                major: 6,
+                minor: 12,
+                patch: 0,
+            }),
+            kernel_supports_idmap: true,
+            kernel_supports_tmpfs_overlay_idmap: true,
+            filesystem_magic: Some(fs_magic::EXT4_SUPER_MAGIC),
+            filesystem_name: "ext4".to_string(),
+            filesystem_supports_idmap: true,
+            mountinfo_fstype: Some("ext4".to_string()),
+            has_cap_sys_admin: true,
+            overall_supported: true,
+            diagnostics: Vec::new(),
+        };
+
+        let mut unsupported_probe = supported_probe.clone();
+        unsupported_probe.filesystem_name = "fuse".to_string();
+        unsupported_probe.filesystem_supports_idmap = false;
+        unsupported_probe.overall_supported = false;
+
+        let path = Path::new("/var/lib/mantle/store");
+        assert!(matches!(
+            classify_linux_errno_code(
+                "mount_setattr",
+                Some(libc::EOPNOTSUPP),
+                "op not supp".into(),
+                path,
+                &supported_probe
+            ),
+            IdmapStoreError::UnsupportedFilesystem { .. }
+        ));
+        assert!(matches!(
+            classify_linux_errno_code("open_tree", Some(libc::EINVAL), "invalid arg".into(), path, &supported_probe),
+            IdmapStoreError::SyscallFailed {
+                operation: "open_tree",
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_linux_errno_code("move_mount", Some(libc::EINVAL), "invalid arg".into(), path, &supported_probe),
+            IdmapStoreError::SyscallFailed {
+                operation: "move_mount",
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_linux_errno_code(
+                "mount_setattr",
+                Some(libc::EINVAL),
+                "invalid userns_fd".into(),
+                path,
+                &supported_probe
+            ),
+            IdmapStoreError::SyscallFailed {
+                operation: "mount_setattr",
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_linux_errno_code(
+                "mount_setattr",
+                Some(libc::EINVAL),
+                "fs forbids idmap".into(),
+                path,
+                &unsupported_probe
+            ),
+            IdmapStoreError::UnsupportedFilesystem { .. }
+        ));
     }
 
     #[test]

@@ -5,9 +5,14 @@
 //! `snix_build::buildservice::BubblewrapBuildService` and `snix_build::bwrap`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Serialize;
+
+use crate::subuid_broker::SubuidBroker;
+use crate::subuid_broker::SubuidError;
+use crate::subuid_broker::SubuidLease;
 
 pub const LOCAL_EXECUTION_POLICY_SCHEMA: &str = "mantle-local-execution-policy-v1";
 pub const DEFAULT_WALL_DEADLINE_SECS: u64 = 3_600;
@@ -99,7 +104,7 @@ impl LocalResourceBudgetPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalExecutionPolicy {
     pub schema: String,
@@ -107,7 +112,27 @@ pub struct LocalExecutionPolicy {
     pub silence_budget: LocalSilenceBudgetPolicy,
     pub shutdown_grace_ms: u64,
     pub resources: LocalResourceBudgetPolicy,
+    #[serde(skip)]
+    subuid_broker: Option<Arc<SubuidBroker>>,
 }
+
+impl PartialEq for LocalExecutionPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        let brokers_eq = match (&self.subuid_broker, &other.subuid_broker) {
+            (None, None) => true,
+            (Some(lhs), Some(rhs)) => Arc::ptr_eq(lhs, rhs),
+            _ => false,
+        };
+        self.schema == other.schema
+            && self.wall_deadline == other.wall_deadline
+            && self.silence_budget == other.silence_budget
+            && self.shutdown_grace_ms == other.shutdown_grace_ms
+            && self.resources == other.resources
+            && brokers_eq
+    }
+}
+
+impl Eq for LocalExecutionPolicy {}
 
 impl Default for LocalExecutionPolicy {
     fn default() -> Self {
@@ -125,6 +150,7 @@ impl LocalExecutionPolicy {
             silence_budget: LocalSilenceBudgetPolicy::Disabled,
             shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
             resources: LocalResourceBudgetPolicy::disabled(),
+            subuid_broker: None,
         }
     }
 
@@ -135,7 +161,26 @@ impl LocalExecutionPolicy {
             silence_budget: LocalSilenceBudgetPolicy::Disabled,
             shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
             resources: LocalResourceBudgetPolicy::disabled(),
+            subuid_broker: None,
         }
+    }
+
+    /// Attaches a shared [`SubuidBroker`] so local sandbox runners can acquire RAII
+    /// subordinate UID/GID leases directly through this execution policy.
+    pub fn with_subuid_broker(mut self, broker: Arc<SubuidBroker>) -> Self {
+        self.subuid_broker = Some(broker);
+        self
+    }
+
+    /// Returns the attached [`SubuidBroker`], if configured on this policy.
+    pub fn subuid_broker(&self) -> Option<&Arc<SubuidBroker>> {
+        self.subuid_broker.as_ref()
+    }
+
+    /// Acquires an RAII [`SubuidLease`] from the attached [`SubuidBroker`], or returns
+    /// `Ok(None)` when no broker is configured.
+    pub fn acquire_build_subuid_lease(&self) -> Result<Option<SubuidLease>, SubuidError> {
+        self.subuid_broker.as_ref().map(|broker| broker.acquire()).transpose()
     }
 
     pub fn validate(&self) -> Result<(), LocalExecutionPolicyError> {
@@ -648,5 +693,57 @@ mod tests {
         valid_disabled.resources.scratch_limit_bytes = Some(MIN_SCRATCH_LIMIT_BYTES);
         assert!(valid_disabled.validate().is_ok());
         assert!(valid_disabled.to_snix_execution_policy().is_ok());
+    }
+
+    #[test]
+    fn optional_subuid_broker_wiring_acquires_reclaims_and_skips_serde() {
+        use crate::subuid_broker::SubidRange;
+        use crate::subuid_broker::SubuidPoolConfig;
+
+        let plain = LocalExecutionPolicy::standard();
+        assert!(plain.subuid_broker().is_none());
+        assert!(plain.acquire_build_subuid_lease().unwrap().is_none());
+
+        let broker = Arc::new(
+            SubuidBroker::new(SubuidPoolConfig {
+                owner_user: "mantle".to_string(),
+                store_owner_uid: Some(1555),
+                store_owner_gid: Some(998),
+                subuid_ranges: vec![SubidRange::new("mantle", 100_000, 131_072).unwrap()],
+                subgid_ranges: vec![SubidRange::new("mantle", 200_000, 131_072).unwrap()],
+                slot_width: 65_536,
+                max_concurrent_slots: 2,
+                require_disjoint_from_owner: true,
+            })
+            .expect("valid subuid broker"),
+        );
+
+        let with_broker = LocalExecutionPolicy::standard().with_subuid_broker(Arc::clone(&broker));
+        assert!(Arc::ptr_eq(with_broker.subuid_broker().unwrap(), &broker));
+        assert_ne!(with_broker, plain);
+        assert_eq!(with_broker, with_broker.clone());
+
+        let lease0 = with_broker.acquire_build_subuid_lease().unwrap().expect("slot 0 leased");
+        let lease1 = with_broker.acquire_build_subuid_lease().unwrap().expect("slot 1 leased");
+        assert_eq!(lease0.slot_index(), 0);
+        assert_eq!(lease1.slot_index(), 1);
+        assert!(matches!(with_broker.acquire_build_subuid_lease().unwrap_err(), SubuidError::PoolExhausted {
+            max_concurrent_slots: 2,
+            active_slots: 2,
+        }));
+
+        drop(lease0);
+        assert_eq!(broker.available_slots(), 1);
+        let reclaimed = with_broker.acquire_build_subuid_lease().unwrap().expect("slot 0 reclaimed");
+        assert_eq!(reclaimed.slot_index(), 0);
+        drop(reclaimed);
+        drop(lease1);
+        assert_eq!(broker.active_slots(), 0);
+
+        // Serde skips the runtime broker handle and preserves all policy fields.
+        let json = serde_json::to_string(&with_broker).expect("serialize policy");
+        let round_trip: LocalExecutionPolicy = serde_json::from_str(&json).expect("deserialize policy");
+        assert!(round_trip.subuid_broker().is_none());
+        assert_eq!(round_trip, plain);
     }
 }
