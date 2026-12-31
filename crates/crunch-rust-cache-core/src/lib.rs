@@ -25,6 +25,7 @@ pub mod determinism_proof;
 pub mod early_cutoff;
 pub mod error;
 pub mod fleet_peers;
+pub mod gocache;
 pub mod hyperstore_commit;
 pub mod hyperstore_plane;
 pub mod mesh_health;

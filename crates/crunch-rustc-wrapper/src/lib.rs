@@ -7,6 +7,7 @@
 //! cache orchestration, output publication, and receipt persistence.
 pub mod cc;
 pub mod early_cutoff;
+pub mod gocache;
 pub mod iroh_mesh_cache;
 pub mod observed_process;
 pub mod quorum_cli;
