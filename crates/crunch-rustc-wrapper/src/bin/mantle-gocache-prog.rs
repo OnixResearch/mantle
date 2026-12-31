@@ -2,41 +2,85 @@
 //! Thin Go 1.24+ `GOCACHEPROG` binary entrypoint (`GOCACHEPROG=mantle-gocache-prog`).
 
 use std::env;
+#[cfg(unix)]
+use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crunch_rustc_wrapper::gocache::DiskGoCacheBackend;
 use crunch_rustc_wrapper::gocache::GoCacheSessionConfig;
 use crunch_rustc_wrapper::gocache::run_gocache_prog_session;
+use crunch_rustc_wrapper::gocache::verify_strictly_private_dir;
+use tempfile::Builder;
+use tempfile::TempDir;
 
-fn resolve_cache_dir() -> PathBuf {
+enum ResolvedCacheDir {
+    Persistent(PathBuf),
+    Ephemeral(TempDir),
+}
+
+impl ResolvedCacheDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Persistent(path) => path.as_path(),
+            Self::Ephemeral(dir) => dir.path(),
+        }
+    }
+}
+
+fn resolve_cache_dir() -> io::Result<ResolvedCacheDir> {
     for key in ["MANTLE_GOCACHE_DIR", "GOCACHEPROG_DIR"] {
         if let Some(val) = env::var_os(key)
             && !val.is_empty()
         {
-            return PathBuf::from(val);
+            return Ok(ResolvedCacheDir::Persistent(PathBuf::from(val)));
         }
     }
     if let Some(xdg) = env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("mantle").join("gocache");
+        return Ok(ResolvedCacheDir::Persistent(PathBuf::from(xdg).join("mantle").join("gocache")));
     }
     if let Some(home) = env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".cache").join("mantle").join("gocache");
+        return Ok(ResolvedCacheDir::Persistent(PathBuf::from(home).join(".cache").join("mantle").join("gocache")));
     }
-    env::temp_dir().join("mantle-gocache")
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let runtime_path = PathBuf::from(runtime_dir);
+        if verify_strictly_private_dir(&runtime_path).is_ok() {
+            return Ok(ResolvedCacheDir::Persistent(runtime_path.join("mantle").join("gocache")));
+        }
+    }
+
+    // Never fall back to a predictable shared `/tmp/mantle-gocache` directory.
+    let dir = Builder::new().prefix("mantle-gocache-").tempdir()?;
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(ResolvedCacheDir::Ephemeral(dir))
 }
 
 fn main() -> ExitCode {
-    let cache_dir = resolve_cache_dir();
-    let backend = DiskGoCacheBackend::new(cache_dir);
+    let cache_dir = match resolve_cache_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("mantle-gocache-prog: failed to create private cache dir: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let backend = DiskGoCacheBackend::new(cache_dir.path()).with_strict_sha256_output_id(true);
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match run_gocache_prog_session(stdin.lock(), stdout.lock(), &backend, &GoCacheSessionConfig::default()) {
+    let result = run_gocache_prog_session(stdin.lock(), stdout.lock(), &backend, &GoCacheSessionConfig::default());
+    // Explicitly keep `cache_dir` (and any ephemeral TempDir) alive until after session exit.
+    drop(cache_dir);
+    match result {
         Ok(_stats) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("mantle-gocache-prog: {err}");

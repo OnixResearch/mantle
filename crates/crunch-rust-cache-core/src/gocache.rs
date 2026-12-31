@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure Go 1.24+ `GOCACHEPROG` JSON-lines wire protocol types, bounded
 //! validation, and canonical Mantle cache key derivation.
 //!
@@ -124,8 +125,8 @@ impl ProgRequest {
 /// Go 1.24+ `GOCACHEPROG` JSON response message written to stdout.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgResponse {
-    #[serde(rename = "ID", default, skip_serializing_if = "is_zero_i64")]
-    pub id: i64,
+    #[serde(rename = "ID", default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
     #[serde(rename = "Err", default, skip_serializing_if = "Option::is_none")]
     pub err: Option<String>,
     #[serde(rename = "KnownCommands", default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +149,7 @@ impl ProgResponse {
     #[must_use]
     pub fn handshake() -> Self {
         Self {
+            id: None,
             known_commands: Some(vec![
                 ProgCommand::Get.as_str().to_string(),
                 ProgCommand::Put.as_str().to_string(),
@@ -161,7 +163,7 @@ impl ProgResponse {
     #[must_use]
     pub fn miss(id: i64) -> Self {
         Self {
-            id,
+            id: Some(id),
             miss: true,
             ..Self::default()
         }
@@ -171,7 +173,7 @@ impl ProgResponse {
     #[must_use]
     pub fn hit(id: i64, output_id_b64: String, size: i64, time_rfc3339: Option<String>, disk_path: String) -> Self {
         Self {
-            id,
+            id: Some(id),
             output_id: Some(output_id_b64),
             size: Some(size),
             time: time_rfc3339,
@@ -184,7 +186,7 @@ impl ProgResponse {
     #[must_use]
     pub fn put_ok(id: i64, disk_path: String) -> Self {
         Self {
-            id,
+            id: Some(id),
             disk_path: Some(disk_path),
             ..Self::default()
         }
@@ -193,14 +195,17 @@ impl ProgResponse {
     /// Constructs a successful `close` acknowledgement for request `id`.
     #[must_use]
     pub fn close_ok(id: i64) -> Self {
-        Self { id, ..Self::default() }
+        Self {
+            id: Some(id),
+            ..Self::default()
+        }
     }
 
     /// Constructs an error response for request `id` while keeping the session alive.
     #[must_use]
     pub fn error(id: i64, message: impl Into<String>) -> Self {
         Self {
-            id,
+            id: Some(id),
             err: Some(message.into()),
             ..Self::default()
         }
@@ -385,6 +390,439 @@ pub fn go_output_key(output_id: &[u8]) -> String {
     format!("{GO_OUTPUT_KEY_PREFIX}{}", HEXLOWER.encode(output_id))
 }
 
+/// Fixed base64 batch size (multiple of 4) used by [`JsonBase64BodyDecoder`].
+const STREAM_B64_BATCH_BYTES: usize = 16 * 1024;
+
+/// Decoded byte capacity for one [`STREAM_B64_BATCH_BYTES`] batch (12 KiB).
+const STREAM_DECODED_BATCH_BYTES: usize = (STREAM_B64_BATCH_BYTES / 4) * 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonB64State {
+    BeforeQuote,
+    InString,
+    InEscape,
+    AfterQuote,
+}
+
+/// Pure, bounded, constant-memory streaming decoder for Go 1.24's second JSON
+/// body line (a JSON string containing standard padded base64 bytes).
+///
+/// Decodes arbitrary input chunks in fixed 16 KiB base64 batches without
+/// buffering the entire line or decoded payload in memory.
+#[derive(Debug, Clone)]
+pub struct JsonBase64BodyDecoder {
+    state: JsonB64State,
+    quartet: [u8; 4],
+    quartet_len: usize,
+    saw_padding: bool,
+    expected_size: usize,
+    max_body_bytes: usize,
+    decoded_bytes: usize,
+}
+
+impl JsonBase64BodyDecoder {
+    /// Creates a new streaming decoder validating against `expected_size` and
+    /// `max_body_bytes`.
+    pub fn new(expected_size: usize, max_body_bytes: usize) -> Result<Self, GoCacheCoreError> {
+        let effective_max = max_body_bytes.min(MAX_GOCACHE_BODY_BYTES);
+        if expected_size > effective_max {
+            return Err(GoCacheCoreError::BodyTooLarge {
+                actual: expected_size as u64,
+                max: effective_max,
+            });
+        }
+        Ok(Self {
+            state: JsonB64State::BeforeQuote,
+            quartet: [0_u8; 4],
+            quartet_len: 0,
+            saw_padding: false,
+            expected_size,
+            max_body_bytes: effective_max,
+            decoded_bytes: 0,
+        })
+    }
+
+    /// Feeds the next chunk of the JSON body line (without `\n`) and invokes
+    /// `on_decoded` with each decoded byte slice.
+    pub fn push_chunk<E, F>(&mut self, input: &[u8], mut on_decoded: F) -> Result<(), E>
+    where
+        E: From<GoCacheCoreError>,
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        let mut idx = 0;
+        let mut batch_out = [0_u8; STREAM_DECODED_BATCH_BYTES];
+
+        while idx < input.len() {
+            match self.state {
+                JsonB64State::BeforeQuote => {
+                    let byte = input[idx];
+                    idx += 1;
+                    if matches!(byte, b' ' | b'\t' | b'\r') {
+                        continue;
+                    }
+                    if byte == b'"' {
+                        self.state = JsonB64State::InString;
+                        continue;
+                    }
+                    return Err(GoCacheCoreError::InvalidJson(
+                        "expected opening quote for gocache body string".to_string(),
+                    )
+                    .into());
+                }
+                JsonB64State::InString => {
+                    if self.quartet_len == 0 && !self.saw_padding {
+                        let rest = &input[idx..];
+                        let stop =
+                            rest.iter().position(|&byte| matches!(byte, b'"' | b'\\' | b'=')).unwrap_or(rest.len());
+                        let full_quads = (stop / 4) * 4;
+                        if full_quads > 0 {
+                            let mut offset = 0;
+                            while offset < full_quads {
+                                let step = (full_quads - offset).min(STREAM_B64_BATCH_BYTES);
+                                let slice = &rest[offset..offset + step];
+                                let out_len = BASE64.decode_len(slice.len()).map_err(|_| {
+                                    GoCacheCoreError::InvalidBase64("invalid base64 length".to_string())
+                                })?;
+                                let decoded_len = BASE64
+                                    .decode_mut(slice, &mut batch_out[..out_len])
+                                    .map_err(|err| GoCacheCoreError::InvalidBase64(err.error.to_string()))?;
+                                self.account_decoded(decoded_len)?;
+                                on_decoded(&batch_out[..decoded_len])?;
+                                offset += step;
+                            }
+                            idx += full_quads;
+                            continue;
+                        }
+                    }
+
+                    let byte = input[idx];
+                    idx += 1;
+                    match byte {
+                        b'"' => {
+                            if self.quartet_len != 0 {
+                                return Err(
+                                    GoCacheCoreError::InvalidBase64("truncated base64 quartet".to_string()).into()
+                                );
+                            }
+                            self.state = JsonB64State::AfterQuote;
+                        }
+                        b'\\' => {
+                            self.state = JsonB64State::InEscape;
+                        }
+                        other => {
+                            self.push_b64_byte(other, &mut on_decoded)?;
+                        }
+                    }
+                }
+                JsonB64State::InEscape => {
+                    let byte = input[idx];
+                    idx += 1;
+                    if byte == b'/' {
+                        self.state = JsonB64State::InString;
+                        self.push_b64_byte(b'/', &mut on_decoded)?;
+                    } else {
+                        return Err(GoCacheCoreError::InvalidJson(
+                            "unsupported JSON escape in gocache base64 body".to_string(),
+                        )
+                        .into());
+                    }
+                }
+                JsonB64State::AfterQuote => {
+                    let byte = input[idx];
+                    idx += 1;
+                    if matches!(byte, b' ' | b'\t' | b'\r') {
+                        continue;
+                    }
+                    return Err(GoCacheCoreError::InvalidJson(
+                        "unexpected trailing bytes after gocache body string".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Finalizes decoding at end-of-line and verifies that the closing quote
+    /// was seen and the exact `expected_size` bytes were decoded.
+    pub fn finish(self) -> Result<usize, GoCacheCoreError> {
+        match self.state {
+            JsonB64State::BeforeQuote => Err(GoCacheCoreError::InvalidJson("empty body json line".to_string())),
+            JsonB64State::InString | JsonB64State::InEscape => {
+                Err(GoCacheCoreError::InvalidJson("unterminated gocache body json string".to_string()))
+            }
+            JsonB64State::AfterQuote => {
+                if self.quartet_len != 0 {
+                    return Err(GoCacheCoreError::InvalidBase64("truncated base64 quartet".to_string()));
+                }
+                if self.decoded_bytes != self.expected_size {
+                    return Err(GoCacheCoreError::BodySizeMismatch {
+                        expected: self.expected_size,
+                        actual: self.decoded_bytes,
+                    });
+                }
+                Ok(self.decoded_bytes)
+            }
+        }
+    }
+
+    fn push_b64_byte<E, F>(&mut self, byte: u8, on_decoded: &mut F) -> Result<(), E>
+    where
+        E: From<GoCacheCoreError>,
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        if self.saw_padding {
+            return Err(GoCacheCoreError::InvalidBase64("trailing base64 data after padding".to_string()).into());
+        }
+        self.quartet[self.quartet_len] = byte;
+        self.quartet_len += 1;
+        if self.quartet_len == 4 {
+            if self.quartet.contains(&b'=') {
+                self.saw_padding = true;
+            }
+            let mut decoded = [0_u8; 3];
+            let decoded_len = BASE64
+                .decode_mut(&self.quartet, &mut decoded)
+                .map_err(|err| GoCacheCoreError::InvalidBase64(err.error.to_string()))?;
+            self.quartet_len = 0;
+            self.account_decoded(decoded_len)?;
+            on_decoded(&decoded[..decoded_len])?;
+        }
+        Ok(())
+    }
+
+    fn account_decoded(&mut self, added: usize) -> Result<(), GoCacheCoreError> {
+        let next = self.decoded_bytes.saturating_add(added);
+        if next > self.max_body_bytes {
+            return Err(GoCacheCoreError::BodyTooLarge {
+                actual: next as u64,
+                max: self.max_body_bytes,
+            });
+        }
+        if next > self.expected_size {
+            return Err(GoCacheCoreError::BodySizeMismatch {
+                expected: self.expected_size,
+                actual: next,
+            });
+        }
+        self.decoded_bytes = next;
+        Ok(())
+    }
+}
+
+/// FIPS 180-4 SHA-256 initial state constants.
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+/// FIPS 180-4 SHA-256 round constants.
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Zero-dependency streaming SHA-256 hasher (FIPS 180-4) used to verify Go
+/// 1.24's `OutputID == sha256(body)` invariant while streaming bodies to disk.
+#[derive(Debug, Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    /// Initializes a fresh SHA-256 state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: SHA256_IV,
+            block: [0_u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Absorbs `data` into the running SHA-256 digest.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                compress_sha256_block(&mut self.state, &block);
+                self.block_len = 0;
+            }
+        }
+
+        while data.len() >= 64 {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(&data[..64]);
+            compress_sha256_block(&mut self.state, &block);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    /// Finalizes the SHA-256 digest and returns the 32-byte hash.
+    #[must_use]
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            let block = self.block;
+            compress_sha256_block(&mut self.state, &block);
+            self.block_len = 0;
+        }
+
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.block;
+        compress_sha256_block(&mut self.state, &block);
+
+        let mut out = [0_u8; 32];
+        for (idx, word) in self.state.iter().enumerate() {
+            out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn compress_sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0_u32; 64];
+    for (idx, chunk) in block.chunks_exact(4).enumerate() {
+        w[idx] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for idx in 16..64 {
+        let s0 = w[idx - 15].rotate_right(7) ^ w[idx - 15].rotate_right(18) ^ (w[idx - 15] >> 3);
+        let s1 = w[idx - 2].rotate_right(17) ^ w[idx - 2].rotate_right(19) ^ (w[idx - 2] >> 10);
+        w[idx] = w[idx - 16].wrapping_add(s0).wrapping_add(w[idx - 7]).wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for idx in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[idx]).wrapping_add(w[idx]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+/// Computes the 32-byte SHA-256 digest of `body` (matching Go 1.24's `OutputID`).
+#[must_use]
+pub fn compute_output_sha256(body: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(body);
+    hasher.finalize()
+}
+
 /// Computes the deterministic lowercase hexadecimal BLAKE3 digest of `body`.
 #[must_use]
 pub fn compute_output_blake3_hex(body: &[u8]) -> String {
@@ -481,11 +919,6 @@ const fn base64_encoded_len(raw_bytes: usize) -> usize {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero_i64(value: &i64) -> bool {
-    *value == 0
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -498,6 +931,112 @@ mod tests {
     fn handshake_renders_exact_go_wire_constant() {
         let rendered = render_prog_response_line(&ProgResponse::handshake()).unwrap();
         assert_eq!(rendered, GOCACHEPROG_HANDSHAKE_JSON);
+        assert!(!rendered.contains("\"ID\""));
+    }
+
+    #[test]
+    fn response_id_zero_is_always_serialized_on_non_handshake_responses() {
+        let miss = render_prog_response_line(&ProgResponse::miss(0)).unwrap();
+        assert!(miss.contains("\"ID\":0"), "miss must serialize ID 0: {miss}");
+        assert_eq!(serde_json::from_str::<ProgResponse>(&miss).unwrap().id, Some(0));
+
+        let err = render_prog_response_line(&ProgResponse::error(0, "bad frame")).unwrap();
+        assert!(err.contains("\"ID\":0"), "error must serialize ID 0: {err}");
+
+        let put = render_prog_response_line(&ProgResponse::put_ok(0, "/cache/o/00/00".to_string())).unwrap();
+        assert!(put.contains("\"ID\":0"), "put_ok must serialize ID 0: {put}");
+
+        let close = render_prog_response_line(&ProgResponse::close_ok(0)).unwrap();
+        assert!(close.contains("\"ID\":0"), "close_ok must serialize ID 0: {close}");
+
+        let hit = render_prog_response_line(&ProgResponse::hit(
+            0,
+            "BAUG".to_string(),
+            5,
+            Some("2026-01-01T00:00:00Z".to_string()),
+            "/cache/o/04/040506".to_string(),
+        ))
+        .unwrap();
+        assert!(hit.contains("\"ID\":0"), "hit must serialize ID 0: {hit}");
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_streaming_chunks() {
+        assert_eq!(
+            HEXLOWER.encode(&compute_output_sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            HEXLOWER.encode(&compute_output_sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(HEXLOWER.encode(&compute_output_sha256(msg)), expected);
+
+        let mut streaming = Sha256Hasher::new();
+        for chunk in msg.chunks(3) {
+            streaming.update(chunk);
+        }
+        assert_eq!(HEXLOWER.encode(&streaming.finalize()), expected);
+
+        // Multi-block boundary check (55, 56, 64, 128 bytes).
+        for len in [55_usize, 56, 63, 64, 65, 128] {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31)).collect();
+            let direct = compute_output_sha256(&payload);
+            let mut byte_by_byte = Sha256Hasher::new();
+            for &b in &payload {
+                byte_by_byte.update(&[b]);
+            }
+            assert_eq!(byte_by_byte.finalize(), direct);
+        }
+    }
+
+    #[test]
+    fn streaming_json_base64_decoder_handles_arbitrary_chunking_and_rejects_bad_frames() {
+        let payload: Vec<u8> = (0..4099).map(|i| (i % 251) as u8).collect();
+        let line = format!("  \"{}\" \r", BASE64.encode(&payload));
+
+        for chunk_size in [1_usize, 2, 3, 5, 17, 64, 1024] {
+            let mut decoder = JsonBase64BodyDecoder::new(payload.len(), MAX_GOCACHE_BODY_BYTES).unwrap();
+            let mut out = Vec::new();
+            for chunk in line.as_bytes().chunks(chunk_size) {
+                decoder
+                    .push_chunk(chunk, |bytes| -> Result<(), GoCacheCoreError> {
+                        out.extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let total = decoder.finish().unwrap();
+            assert_eq!(total, payload.len());
+            assert_eq!(out, payload);
+        }
+
+        // JSON-escaped slash (`\/`) inside base64 (e.g. [0xff, 0xff, 0xff] -> "////").
+        let escaped = br#""\/\/\/\/""#;
+        let mut esc_dec = JsonBase64BodyDecoder::new(3, MAX_GOCACHE_BODY_BYTES).unwrap();
+        let mut esc_out = Vec::new();
+        esc_dec
+            .push_chunk(escaped, |bytes| -> Result<(), GoCacheCoreError> {
+                esc_out.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(esc_dec.finish().unwrap(), 3);
+        assert_eq!(esc_out, vec![0xff, 0xff, 0xff]);
+
+        // Size mismatch (more decoded bytes than declared) fails during streaming.
+        let mut mismatch_dec = JsonBase64BodyDecoder::new(4, MAX_GOCACHE_BODY_BYTES).unwrap();
+        let err = mismatch_dec
+            .push_chunk(br#""aGVsbG8=""#, |_| -> Result<(), GoCacheCoreError> { Ok(()) })
+            .unwrap_err();
+        assert!(matches!(err, GoCacheCoreError::BodySizeMismatch { expected: 4, .. }));
+
+        // Trailing garbage after padding is rejected.
+        let mut pad_dec = JsonBase64BodyDecoder::new(10, MAX_GOCACHE_BODY_BYTES).unwrap();
+        let err = pad_dec.push_chunk(br#""YQ==AAAA""#, |_| -> Result<(), GoCacheCoreError> { Ok(()) }).unwrap_err();
+        assert!(matches!(err, GoCacheCoreError::InvalidBase64(_)));
     }
 
     #[test]
@@ -568,7 +1107,7 @@ mod tests {
         ))
         .unwrap();
         let parsed: ProgResponse = serde_json::from_str(&hit_json).unwrap();
-        assert_eq!(parsed.id, 7);
+        assert_eq!(parsed.id, Some(7));
         assert!(!parsed.miss);
         assert_eq!(parsed.size, Some(5));
         assert_eq!(parsed.disk_path.as_deref(), Some("/tmp/o/04/040506"));
