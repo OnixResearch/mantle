@@ -251,7 +251,16 @@ def check-rustfmt [repo: string, changed_only: bool, git_ctx: record]: nothing -
     })
   }
 
-  let res = (^$rustfmt_bin --edition 2024 --check ...$targets | complete)
+  let res = if $changed_only {
+    let sc = (^$rustfmt_bin --edition 2024 --unstable-features --skip-children --check ...$targets | complete)
+    if ($sc.exit_code != 0) and (($sc.stderr | str contains "unstable") or ($sc.stderr | str contains "skip-children")) {
+      ^$rustfmt_bin --edition 2024 --check ...$targets | complete
+    } else {
+      $sc
+    }
+  } else {
+    ^$rustfmt_bin --edition 2024 --check ...$targets | complete
+  }
   if $res.exit_code == 0 {
     return (make-check "rustfmt" "pass" $t0 $"($targets | length) .rs file\(s\) formatted cleanly \(edition 2024, scope=($scope)\)" {
       changed_only: $changed_only
