@@ -34,12 +34,12 @@ use crunch_store::distributed_ca_store::LargeBlobGetReceipt;
 use crunch_store::distributed_ca_store::LargeBlobPutReceipt;
 use crunch_store::distributed_ca_store::LargeBlobVerifyReceipt;
 use crunch_store::distributed_ca_store::PublishReceipt;
-use crunch_store::distributed_ca_store::StoreCloneFallbackOutcome;
 use crunch_store::distributed_ca_store::SyncDirReceipt;
 use crunch_store::distributed_ca_store::UNIFIED_CAS_DIR_DEFAULT;
 use crunch_store::distributed_ca_store::UNIFIED_STATE_DIR_DEFAULT;
 use crunch_store::distributed_ca_store::UnifiedCasBlobPermit;
 use crunch_store::distributed_ca_store::UnifiedStatePlan;
+use crunch_store::distributed_ca_store::UnifyBlobsOptions;
 use crunch_store::distributed_ca_store::UnifyCasBlobsReport;
 use crunch_store::distributed_ca_store::check_cas_http_health;
 use crunch_store::distributed_ca_store::fetch_store_path_with_fallback_and_delta_basis;
@@ -48,15 +48,13 @@ use crunch_store::distributed_ca_store::inspect_local_state_facts;
 use crunch_store::distributed_ca_store::publish_store_path_to_cas_with_delta_base;
 use crunch_store::distributed_ca_store::put_large_blob_to_cas;
 use crunch_store::distributed_ca_store::sync_dir_to_cas;
-use crunch_store::distributed_ca_store::unify_local_blobs_into_cas_with_store_dirs_and_clone;
+use crunch_store::distributed_ca_store::unify_local_blobs_into_cas_with_options;
 use crunch_store::distributed_ca_store::unify_state_plan;
 use crunch_store::distributed_ca_store::verify_large_blob_manifest;
 use serde::Serialize;
 
 use crate::ca_root_cmd::CaRootSetRequest;
 use crate::ca_root_cmd::run_ca_root_set;
-use crate::linux_rename::CowCloneOutcome;
-use crate::linux_rename::clone_file_cow;
 
 const DEFAULT_FLEET_PEERS_PATH: &str = "/etc/kiln/mantle-cas-peers.json";
 const STATUS_REPORT_SCHEMA: &str = "mantle.ca-store-status.v1";
@@ -210,6 +208,11 @@ enum CaStoreAction {
         /// Optional store directory (e.g. /mantle/store) whose read-only files are unified into CAS
         #[arg(long = "store-dir")]
         store_dirs: Vec<PathBuf>,
+
+        /// Allow byte-copy fallback when hardlink and FICLONE reflink are unavailable (preflights
+        /// available disk space for total copy bytes + 20% headroom before copying)
+        #[arg(long, default_value_t = false)]
+        allow_copy: bool,
     },
     /// Deterministically index a local directory into Aspen CAS via idempotent UCAN PUT
     SyncDir {
@@ -455,9 +458,10 @@ fn execute_cli(cli: CaStoreCli) -> Result<(), String> {
             state_dir,
             cas_dir,
             store_dirs,
+            allow_copy,
         } => {
-            let report =
-                run_unify_blobs_with_store_dirs(&state_dir, &cas_dir, &store_dirs).map_err(|err| err.to_string())?;
+            let report = run_unify_blobs_with_options(&state_dir, &cas_dir, &store_dirs, allow_copy)
+                .map_err(|err| err.to_string())?;
             emit_unify_blobs_output(&report, cli.json)
         }
         CaStoreAction::SyncDir {
@@ -614,6 +618,53 @@ pub fn run_verify_large(
     verify_large_blob_manifest(manifest_digest, cas_url, local_cas_dir, timeout)
 }
 
+/// Attempt a zero-copy Linux `FICLONE` CoW reflink ONLY (NEVER falls back to byte copying).
+#[cfg(target_os = "linux")]
+fn try_reflink_only(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if !src_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let src_file = std::fs::File::open(src)?;
+    let dst_file = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    match rustix::fs::ioctl_ficlone(&dst_file, &src_file) {
+        Ok(()) => {
+            drop(dst_file);
+            if let Err(err) = std::fs::set_permissions(dst, src_meta.permissions()) {
+                let _ = std::fs::remove_file(dst);
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Err(errno) => {
+            let err = std::io::Error::from(errno);
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            if matches!(
+                err.raw_os_error(),
+                Some(
+                    libc::EOPNOTSUPP
+                        | libc::EXDEV
+                        | libc::EINVAL
+                        | libc::ENOSYS
+                        | libc::ENOTTY
+                        | libc::EPERM
+                        | libc::ETXTBSY
+                )
+            ) {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_reflink_only(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 /// Admit a sealed [`UnifiedCasBlobPermit`] and hardlink-unify `<state-dir>/blobs` into
 /// `<cas-dir>/objects/<aa>/<64-hex>`.
 pub fn run_unify_blobs(state_dir: &Path, cas_dir: &Path) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
@@ -621,21 +672,33 @@ pub fn run_unify_blobs(state_dir: &Path, cas_dir: &Path) -> Result<UnifyCasBlobs
 }
 
 /// Admit a sealed [`UnifiedCasBlobPermit`] and unify `<state-dir>/blobs` plus any
-/// read-only regular files under `extra_store_dirs` (e.g. `/mantle/store`) into
-/// `<cas-dir>/objects/<aa>/<64-hex>` using hardlinks or Linux `FICLONE` CoW reflinks.
+/// read-only regular files (`0444`/`0555`) under `extra_store_dirs` (e.g. `/mantle/store`) into
+/// `<cas-dir>/objects/<aa>/<64-hex>` using zero-copy hardlinks or Linux `FICLONE` CoW reflinks
+/// (`allow_copy = false`).
 pub fn run_unify_blobs_with_store_dirs(
     state_dir: &Path,
     cas_dir: &Path,
     extra_store_dirs: &[PathBuf],
 ) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
+    run_unify_blobs_with_options(state_dir, cas_dir, extra_store_dirs, false)
+}
+
+/// Admit a sealed [`UnifiedCasBlobPermit`] and unify `<state-dir>/blobs` plus any
+/// read-only regular files (`0444`/`0555`) under `extra_store_dirs` into
+/// `<cas-dir>/objects/<aa>/<64-hex>` with explicit `allow_copy` control.
+pub fn run_unify_blobs_with_options(
+    state_dir: &Path,
+    cas_dir: &Path,
+    extra_store_dirs: &[PathBuf],
+    allow_copy: bool,
+) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
     let permit = UnifiedCasBlobPermit::admit(state_dir, cas_dir)?;
-    unify_local_blobs_into_cas_with_store_dirs_and_clone(&permit, extra_store_dirs, |src, dst| {
-        match clone_file_cow(src, dst)? {
-            CowCloneOutcome::Reflinked => Ok(StoreCloneFallbackOutcome::Reflinked),
-            CowCloneOutcome::Hardlinked => Ok(StoreCloneFallbackOutcome::Hardlinked),
-            CowCloneOutcome::Copied => Ok(StoreCloneFallbackOutcome::Copied),
-        }
-    })
+    unify_local_blobs_into_cas_with_options(
+        &permit,
+        extra_store_dirs,
+        UnifyBlobsOptions { allow_copy },
+        try_reflink_only,
+    )
 }
 
 /// Deterministically index a local directory into Aspen CAS via idempotent UCAN `PUT`,
@@ -807,9 +870,10 @@ fn emit_unify_blobs_output(report: &UnifyCasBlobsReport, is_json: bool) -> Resul
         let rendered =
             serde_json::to_string_pretty(report).map_err(|err| format!("serialize unify-blobs JSON: {err}"))?;
         println!("{rendered}");
-    } else if report.store_files_scanned > 0 || report.skipped_writable_or_symlink > 0 {
+    } else if report.store_files_scanned > 0 || report.skipped_writable_or_symlink > 0 || report.skipped_needs_copy > 0
+    {
         println!(
-            "unify-blobs scanned={} hardlinked={} already_in_cas={} copied={} store_scanned={} store_hardlinked={} store_reflinked={} store_copied={} bytes_deduplicated={} skipped_writable_or_symlink={} bytes={} zero_double_storage={}",
+            "unify-blobs scanned={} hardlinked={} already_in_cas={} copied={} store_scanned={} store_hardlinked={} store_reflinked={} store_copied={} bytes_deduplicated={} skipped_writable_or_symlink={} skipped_needs_copy={} bytes={} zero_double_storage={}",
             report.blobs_scanned,
             report.blobs_hardlinked,
             report.blobs_already_in_cas,
@@ -820,6 +884,7 @@ fn emit_unify_blobs_output(report: &UnifyCasBlobsReport, is_json: bool) -> Resul
             report.store_files_copied,
             report.bytes_deduplicated,
             report.skipped_writable_or_symlink,
+            report.skipped_needs_copy,
             report.bytes_unified,
             report.zero_double_storage
         );
@@ -1063,8 +1128,19 @@ mod tests {
         .expect("parse unify-blobs");
         assert!(matches!(
             unify_cli.action,
-            CaStoreAction::UnifyBlobs { ref store_dirs, .. } if store_dirs == &[PathBuf::from("/mantle/store")]
+            CaStoreAction::UnifyBlobs { ref store_dirs, allow_copy: false, .. }
+                if store_dirs == &[PathBuf::from("/mantle/store")]
         ));
+
+        let unify_allow_copy_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "unify-blobs",
+            "--store-dir",
+            "/mantle/store",
+            "--allow-copy",
+        ])
+        .expect("parse unify-blobs --allow-copy");
+        assert!(matches!(unify_allow_copy_cli.action, CaStoreAction::UnifyBlobs { allow_copy: true, .. }));
 
         let publish_delta_cli = CaStoreCli::try_parse_from([
             "mantle ca-store",
@@ -1109,5 +1185,18 @@ mod tests {
         ])
         .expect("parse sync-dir");
         assert!(matches!(sync_cli.action, CaStoreAction::SyncDir { .. }));
+    }
+
+    #[test]
+    fn unify_blobs_cli_rejects_nix_store_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let cas_dir = temp.path().join("cas");
+        fs::create_dir_all(&state_dir).expect("create state dir");
+        fs::create_dir_all(&cas_dir).expect("create cas dir");
+
+        let err = run_unify_blobs_with_store_dirs(&state_dir, &cas_dir, &[PathBuf::from("/nix/store")])
+            .expect_err("/nix/store must be rejected by unify-blobs");
+        assert!(matches!(err, DistributedCaStoreError::InvalidPath { .. }));
     }
 }

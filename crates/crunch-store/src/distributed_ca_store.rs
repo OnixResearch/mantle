@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
@@ -174,6 +175,16 @@ const DELTA_STREAM_DECOMPRESS_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Upper cap for upfront output vector preallocation during `delta.v1` decompression.
 const DELTA_INITIAL_OUTPUT_PREALLOC_CAP_BYTES: usize = 64 * 1024;
+
+/// Maximum total in-memory bytes permitted across `resolved_files` during `delta.v1` fetch
+/// (512 MiB, fail-closed).
+pub const MAX_DELTA_FETCH_IN_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum chained symlink hops followed during manifest symlink containment validation.
+const MAX_SYMLINK_CHAIN_HOPS: usize = 40;
+
+/// Maximum path components expanded while validating a manifest symlink chain.
+const MAX_SYMLINK_EXPANSION_COMPONENTS: usize = 1_024;
 
 const fn is_false(value: &bool) -> bool {
     !*value
@@ -363,6 +374,9 @@ impl StoreClosureManifest {
             let max_delta_wire_bytes =
                 DEFAULT_MAX_DELTA_PAYLOAD_BYTES.saturating_add(u64::try_from(ZSTD_PATCH_HEADER_BYTES).unwrap_or(0));
             let mut seen_rel_paths: BTreeSet<&str> = BTreeSet::new();
+            let mut symlink_targets: BTreeMap<&str, &str> = BTreeMap::new();
+            let mut file_paths: BTreeSet<&str> = BTreeSet::new();
+            let mut total_declared_file_bytes: u64 = 0;
             for entry in &self.files {
                 if !seen_rel_paths.insert(entry.rel_path.as_str()) {
                     return Err(DistributedCaStoreError::InvalidManifest(format!(
@@ -400,11 +414,11 @@ impl StoreClosureManifest {
                                 entry.rel_path
                             )));
                         };
-                        if target.is_empty() || target.contains('\0') {
-                            return Err(DistributedCaStoreError::InvalidManifest(format!(
-                                "symlink entry '{}' has empty or NUL target",
-                                entry.rel_path
-                            )));
+                        if target.is_empty() || target.contains('\0') || target.contains('\\') {
+                            return Err(DistributedCaStoreError::SymlinkEscape {
+                                link_path: entry.rel_path.clone(),
+                                target: target.to_string(),
+                            });
                         }
                         if entry.executable
                             || entry.blake3.is_some()
@@ -416,6 +430,7 @@ impl StoreClosureManifest {
                                 entry.rel_path
                             )));
                         }
+                        let _ = symlink_targets.insert(entry.rel_path.as_str(), target);
                     }
                     StoreClosureEntryKind::File => {
                         if entry.symlink_target.is_some() {
@@ -444,6 +459,20 @@ impl StoreClosureManifest {
                                 max: MAX_CLOSURE_ARCHIVE_BYTES,
                             });
                         }
+                        total_declared_file_bytes = total_declared_file_bytes.checked_add(file_size).ok_or(
+                            DistributedCaStoreError::BoundExceeded {
+                                context: "manifest.files.total_bytes".to_string(),
+                                actual: u64::MAX,
+                                max: MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+                            },
+                        )?;
+                        if total_declared_file_bytes > MAX_DELTA_FETCH_IN_MEMORY_BYTES {
+                            return Err(DistributedCaStoreError::BoundExceeded {
+                                context: "manifest.files.total_bytes".to_string(),
+                                actual: total_declared_file_bytes,
+                                max: MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+                            });
+                        }
                         if let Some(dp) = entry.delta_patch.as_ref() {
                             let _ = validate_blake3_hex(&dp.base_blake3)?;
                             let _ = validate_blake3_hex(&dp.patch_blake3)?;
@@ -461,8 +490,46 @@ impl StoreClosureManifest {
                                 )));
                             }
                         }
+                        let _ = file_paths.insert(entry.rel_path.as_str());
                     }
                 }
+            }
+
+            // Shift-left tree & symlink-chain containment:
+            // 1. Reject any entry whose ancestor path component is a Symlink (blocks `a->.`, `b->a/..`,
+            //    `b/escaped` and any write-through-symlink staging escape) or regular File.
+            // 2. Validate every symlink target (and any chained symlink hops through other manifest symlink
+            //    entries) stays strictly contained within the store root.
+            for entry in &self.files {
+                if entry.rel_path.is_empty() {
+                    continue;
+                }
+                for (slash_idx, byte) in entry.rel_path.bytes().enumerate() {
+                    if byte != b'/' {
+                        continue;
+                    }
+                    let ancestor = &entry.rel_path[..slash_idx];
+                    if symlink_targets.contains_key(ancestor) {
+                        return Err(DistributedCaStoreError::SymlinkEscape {
+                            link_path: ancestor.to_string(),
+                            target: format!(
+                                "manifest entry '{}' traverses symlink ancestor '{ancestor}'",
+                                entry.rel_path
+                            ),
+                        });
+                    }
+                    if file_paths.contains(ancestor) {
+                        return Err(DistributedCaStoreError::InvalidManifest(format!(
+                            "manifest entry '{}' traverses regular file ancestor '{ancestor}'",
+                            entry.rel_path
+                        )));
+                    }
+                }
+            }
+
+            let store_root = Path::new(&self.store_path);
+            for (&link_rel_path, &target) in &symlink_targets {
+                validate_manifest_symlink_chain(link_rel_path, target, &symlink_targets, store_root)?;
             }
         }
 
@@ -828,6 +895,139 @@ pub fn validate_symlink_target_within_dest(
                 return Err(DistributedCaStoreError::SymlinkEscape {
                     link_path: rel_link_parent.display().to_string(),
                     target: target_str.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_store_root_for_symlink(
+    abs_target: &str,
+    store_root: &Path,
+    link_rel_path: &str,
+    orig_target: &str,
+) -> Result<Vec<String>, DistributedCaStoreError> {
+    let Some(norm_store_root) = normalize_lexical_absolute(store_root) else {
+        return Err(DistributedCaStoreError::SymlinkEscape {
+            link_path: link_rel_path.to_string(),
+            target: orig_target.to_string(),
+        });
+    };
+    let Some(norm_target) = normalize_lexical_absolute(Path::new(abs_target)) else {
+        return Err(DistributedCaStoreError::SymlinkEscape {
+            link_path: link_rel_path.to_string(),
+            target: orig_target.to_string(),
+        });
+    };
+    let Ok(rel) = norm_target.strip_prefix(&norm_store_root) else {
+        return Err(DistributedCaStoreError::SymlinkEscape {
+            link_path: link_rel_path.to_string(),
+            target: orig_target.to_string(),
+        });
+    };
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err(DistributedCaStoreError::SymlinkEscape {
+                        link_path: link_rel_path.to_string(),
+                        target: orig_target.to_string(),
+                    });
+                };
+                segments.push(seg_str.to_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DistributedCaStoreError::SymlinkEscape {
+                    link_path: link_rel_path.to_string(),
+                    target: orig_target.to_string(),
+                });
+            }
+        }
+    }
+    Ok(segments)
+}
+
+/// Validate that a manifest symlink target — including any chained hops through other
+/// symlinks declared in `symlink_targets` — stays strictly contained within `store_root`.
+///
+/// Rejects single-hop escapes (`..` above store root, absolute paths outside `store_root`),
+/// chained relative escapes (`a -> .`, `b -> a/..`), symlink cycles, and expansion bombs.
+fn validate_manifest_symlink_chain(
+    link_rel_path: &str,
+    target: &str,
+    symlink_targets: &BTreeMap<&str, &str>,
+    store_root: &Path,
+) -> Result<(), DistributedCaStoreError> {
+    if target.is_empty() || target.contains('\0') || target.contains('\\') {
+        return Err(DistributedCaStoreError::SymlinkEscape {
+            link_path: link_rel_path.to_string(),
+            target: target.to_string(),
+        });
+    }
+
+    let (mut cur, mut queue): (Vec<String>, VecDeque<String>) = if target.starts_with('/') {
+        let remainder = strip_store_root_for_symlink(target, store_root, link_rel_path, target)?;
+        (Vec::new(), VecDeque::from(remainder))
+    } else {
+        let parent: Vec<String> = match link_rel_path.rsplit_once('/') {
+            Some((dir, _)) => dir.split('/').map(str::to_string).collect(),
+            None => Vec::new(),
+        };
+        let segs: VecDeque<String> = target.split('/').map(str::to_string).collect();
+        (parent, segs)
+    };
+
+    let mut hops: usize = 0;
+    let mut steps: usize = 0;
+    while let Some(seg) = queue.pop_front() {
+        steps = steps.saturating_add(1);
+        if steps > MAX_SYMLINK_EXPANSION_COMPONENTS {
+            return Err(DistributedCaStoreError::SymlinkEscape {
+                link_path: link_rel_path.to_string(),
+                target: target.to_string(),
+            });
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if cur.pop().is_none() {
+                return Err(DistributedCaStoreError::SymlinkEscape {
+                    link_path: link_rel_path.to_string(),
+                    target: target.to_string(),
+                });
+            }
+            continue;
+        }
+        cur.push(seg);
+        let candidate = cur.join("/");
+        if let Some(&next_target) = symlink_targets.get(candidate.as_str()) {
+            hops = hops.saturating_add(1);
+            if hops > MAX_SYMLINK_CHAIN_HOPS {
+                return Err(DistributedCaStoreError::SymlinkEscape {
+                    link_path: link_rel_path.to_string(),
+                    target: target.to_string(),
+                });
+            }
+            let _ = cur.pop();
+            if next_target.starts_with('/') {
+                let remainder = strip_store_root_for_symlink(next_target, store_root, link_rel_path, target)?;
+                cur.clear();
+                for comp in remainder.into_iter().rev() {
+                    queue.push_front(comp);
+                }
+            } else {
+                for comp in next_target.split('/').rev() {
+                    queue.push_front(comp.to_string());
+                }
+            }
+            if queue.len() > MAX_SYMLINK_EXPANSION_COMPONENTS {
+                return Err(DistributedCaStoreError::SymlinkEscape {
+                    link_path: link_rel_path.to_string(),
+                    target: target.to_string(),
                 });
             }
         }
@@ -2665,6 +2865,216 @@ where
     Ok(Some(fetched))
 }
 
+fn insert_resolved_delta_file(
+    resolved_files: &mut BTreeMap<String, Vec<u8>>,
+    resolved_files_bytes: &mut u64,
+    rel_path: String,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(), DistributedCaStoreError> {
+    let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let next_total = resolved_files_bytes.checked_add(file_len).ok_or(DistributedCaStoreError::BoundExceeded {
+        context: "delta_fetch.resolved_files_bytes".to_string(),
+        actual: u64::MAX,
+        max: max_bytes,
+    })?;
+    if next_total > max_bytes {
+        return Err(DistributedCaStoreError::BoundExceeded {
+            context: "delta_fetch.resolved_files_bytes".to_string(),
+            actual: next_total,
+            max: max_bytes,
+        });
+    }
+    *resolved_files_bytes = next_total;
+    let _ = resolved_files.insert(rel_path, bytes);
+    Ok(())
+}
+
+fn open_staged_file_create_new_nofollow(path: &Path) -> Result<File, DistributedCaStoreError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-staged-delta-file:{}", path.display()),
+        source,
+    })
+}
+
+/// Walk `staged_root` component-by-component through `segments`, verifying via
+/// `symlink_metadata` that every existing component is a real directory (NEVER a symlink or
+/// regular file) and creating missing directories one component at a time.
+fn ensure_staged_dir_components_no_symlink(
+    staged_root: &Path,
+    segments: &[&str],
+    full_rel_path: &str,
+) -> Result<PathBuf, DistributedCaStoreError> {
+    let mut cur = staged_root.to_path_buf();
+    for &seg in segments {
+        let _ = validate_archive_entry_name(seg.as_bytes())?;
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DistributedCaStoreError::SymlinkEscape {
+                        link_path: cur.display().to_string(),
+                        target: full_rel_path.to_string(),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(DistributedCaStoreError::InvalidArchive(format!(
+                        "non-directory ancestor '{}' while staging '{full_rel_path}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|source| DistributedCaStoreError::Io {
+                    context: format!("create-staged-delta-dir:{}", cur.display()),
+                    source,
+                })?;
+            }
+            Err(source) => {
+                return Err(DistributedCaStoreError::Io {
+                    context: format!("stat-staged-delta-dir:{}", cur.display()),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_staged_dir_no_symlink(staged_root: &Path, rel_path: &str) -> Result<PathBuf, DistributedCaStoreError> {
+    validate_closure_rel_path(rel_path)?;
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    ensure_staged_dir_components_no_symlink(staged_root, &segments, rel_path)
+}
+
+fn ensure_staged_parent_dirs_no_symlink(
+    staged_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, DistributedCaStoreError> {
+    validate_closure_rel_path(rel_path)?;
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let (&leaf, parents) = segments.split_last().ok_or_else(|| DistributedCaStoreError::PathTraversal {
+        entry: rel_path.to_string(),
+    })?;
+    let mut path = ensure_staged_dir_components_no_symlink(staged_root, parents, rel_path)?;
+    path.push(leaf);
+    Ok(path)
+}
+
+/// Materialize delta-reconstructed closure entries into `staged_root` in strict 3-phase order:
+/// 1. `Directory` entries first (verifying every component via `symlink_metadata`).
+/// 2. `File` entries second (verifying every parent via `symlink_metadata`, opening with
+///    `create_new(true)` + `O_NOFOLLOW` before any symlink exists in `staged_root`).
+/// 3. `Symlink` entries LAST (re-verifying ancestors and chained target containment).
+fn materialize_delta_entries_staged(
+    manifest: &StoreClosureManifest,
+    resolved_files: &BTreeMap<String, Vec<u8>>,
+    staged_root: &Path,
+    dest_path: &Path,
+) -> Result<(), DistributedCaStoreError> {
+    let is_single_root_entry = manifest.files.len() == 1 && manifest.files[0].rel_path.is_empty();
+    if is_single_root_entry {
+        let entry = &manifest.files[0];
+        match entry.kind {
+            StoreClosureEntryKind::File => {
+                let bytes = resolved_files
+                    .get(&entry.rel_path)
+                    .ok_or_else(|| DistributedCaStoreError::InvalidArchive("missing resolved root file".to_string()))?;
+                let mut file = open_staged_file_create_new_nofollow(staged_root)?;
+                file.write_all(bytes).map_err(|source| DistributedCaStoreError::Io {
+                    context: format!("write-staged-delta-root-file:{}", staged_root.display()),
+                    source,
+                })?;
+                set_file_executable_mode(&file, entry.executable, staged_root)?;
+            }
+            StoreClosureEntryKind::Symlink => {
+                let target = entry
+                    .symlink_target
+                    .as_deref()
+                    .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing symlink target".to_string()))?;
+                validate_symlink_target_within_dest(Path::new(""), target.as_bytes(), dest_path)?;
+                create_symlink_bytes(target.as_bytes(), staged_root)?;
+            }
+            StoreClosureEntryKind::Directory => {
+                fs::create_dir(staged_root).map_err(|source| DistributedCaStoreError::Io {
+                    context: format!("create-staged-delta-root-dir:{}", staged_root.display()),
+                    source,
+                })?;
+            }
+        }
+        return Ok(());
+    }
+
+    fs::create_dir(staged_root).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-staged-delta-root:{}", staged_root.display()),
+        source,
+    })?;
+
+    // Phase 1: Directory entries ONLY.
+    for entry in &manifest.files {
+        if entry.kind == StoreClosureEntryKind::Directory {
+            let _ = ensure_staged_dir_no_symlink(staged_root, &entry.rel_path)?;
+        }
+    }
+
+    // Phase 2: Regular file entries ONLY (zero symlinks exist in staged_root yet; every parent
+    // verified via symlink_metadata; leaf opened with create_new + O_NOFOLLOW).
+    for entry in &manifest.files {
+        if entry.kind == StoreClosureEntryKind::File {
+            let file_path = ensure_staged_parent_dirs_no_symlink(staged_root, &entry.rel_path)?;
+            let bytes = resolved_files.get(&entry.rel_path).ok_or_else(|| {
+                DistributedCaStoreError::InvalidArchive(format!("missing resolved file '{}'", entry.rel_path))
+            })?;
+            let mut file = open_staged_file_create_new_nofollow(&file_path)?;
+            file.write_all(bytes).map_err(|source| DistributedCaStoreError::Io {
+                context: format!("write-staged-delta-file:{}", file_path.display()),
+                source,
+            })?;
+            set_file_executable_mode(&file, entry.executable, &file_path)?;
+        }
+    }
+
+    // Phase 3: Symlink entries LAST (only after all directories and regular files are written).
+    let mut symlink_targets: BTreeMap<&str, &str> = BTreeMap::new();
+    for entry in &manifest.files {
+        if entry.kind == StoreClosureEntryKind::Symlink {
+            let target = entry
+                .symlink_target
+                .as_deref()
+                .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing symlink target".to_string()))?;
+            let _ = symlink_targets.insert(entry.rel_path.as_str(), target);
+        }
+    }
+    for entry in &manifest.files {
+        if entry.kind == StoreClosureEntryKind::Symlink {
+            let link_path = ensure_staged_parent_dirs_no_symlink(staged_root, &entry.rel_path)?;
+            if fs::symlink_metadata(&link_path).is_ok() {
+                return Err(DistributedCaStoreError::InvalidArchive(format!(
+                    "staged symlink path '{}' collides with an existing entry",
+                    entry.rel_path
+                )));
+            }
+            let target = entry
+                .symlink_target
+                .as_deref()
+                .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing symlink target".to_string()))?;
+            let rel_parent = Path::new(&entry.rel_path).parent().unwrap_or_else(|| Path::new(""));
+            validate_symlink_target_within_dest(rel_parent, target.as_bytes(), dest_path)?;
+            validate_manifest_symlink_chain(&entry.rel_path, target, &symlink_targets, dest_path)?;
+            create_symlink_bytes(target.as_bytes(), &link_path)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn try_fetch_and_materialize_via_delta<FC>(
     manifest: &StoreClosureManifest,
     manifest_blake3: &str,
@@ -2683,8 +3093,33 @@ where
         return Ok(None);
     }
 
+    // Fail-closed pre-check: sum of declared file sizes must not exceed
+    // MAX_DELTA_FETCH_IN_MEMORY_BYTES.
+    let mut declared_file_bytes: u64 = 0;
+    for entry in &manifest.files {
+        if entry.kind == StoreClosureEntryKind::File {
+            let expected_size = entry
+                .size
+                .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing file size".to_string()))?;
+            declared_file_bytes =
+                declared_file_bytes.checked_add(expected_size).ok_or(DistributedCaStoreError::BoundExceeded {
+                    context: "delta_fetch.resolved_files_bytes".to_string(),
+                    actual: u64::MAX,
+                    max: MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+                })?;
+            if declared_file_bytes > MAX_DELTA_FETCH_IN_MEMORY_BYTES {
+                return Err(DistributedCaStoreError::BoundExceeded {
+                    context: "delta_fetch.resolved_files_bytes".to_string(),
+                    actual: declared_file_bytes,
+                    max: MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+                });
+            }
+        }
+    }
+
     let limits = ZstdPatchLimits::default();
     let mut local_bases: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut local_bases_bytes: u64 = 0;
     for entry in &manifest.files {
         if let Some(dp) = entry.delta_patch.as_ref()
             && let Some(base_bytes) = locate_local_blob_for_delta(
@@ -2696,6 +3131,14 @@ where
                 limits.max_base_blob_bytes,
             )
         {
+            let base_len = u64::try_from(base_bytes.len()).unwrap_or(u64::MAX);
+            let Some(next_bases_bytes) = local_bases_bytes.checked_add(base_len) else {
+                break;
+            };
+            if next_bases_bytes > MAX_DELTA_FETCH_IN_MEMORY_BYTES {
+                break;
+            }
+            local_bases_bytes = next_bases_bytes;
             let _ = local_bases.insert(entry.rel_path.clone(), base_bytes);
         }
     }
@@ -2705,6 +3148,7 @@ where
     }
 
     let mut resolved_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut resolved_files_bytes: u64 = 0;
     let mut delta_reconstructed_files: u64 = 0;
     let mut delta_patch_bytes_fetched: u64 = 0;
     let mut fetched_objects: u64 = 0;
@@ -2722,7 +3166,7 @@ where
             .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing file size".to_string()))?;
 
         if let Some(dp) = entry.delta_patch.as_ref()
-            && let Some(base_bytes) = local_bases.get(&entry.rel_path)
+            && let Some(base_bytes) = local_bases.remove(&entry.rel_path)
         {
             let Some(patch_bytes) = fetch_cas_object_with_fallback_verified(
                 &dp.patch_blake3,
@@ -2742,7 +3186,8 @@ where
                     dp.patch_blake3, dp.patch_size
                 )));
             }
-            let reconstructed = apply_delta_v1_patch(base_bytes, &patch_bytes)?;
+            let reconstructed = apply_delta_v1_patch(&base_bytes, &patch_bytes)?;
+            drop(base_bytes);
             let actual_target_len = u64::try_from(reconstructed.len()).unwrap_or(u64::MAX);
             if actual_target_len != dp.target_size {
                 return Err(DistributedCaStoreError::InvalidArchive(format!(
@@ -2760,7 +3205,13 @@ where
             }
             delta_reconstructed_files = delta_reconstructed_files.saturating_add(1);
             delta_patch_bytes_fetched = delta_patch_bytes_fetched.saturating_add(actual_patch_len);
-            let _ = resolved_files.insert(entry.rel_path.clone(), reconstructed);
+            insert_resolved_delta_file(
+                &mut resolved_files,
+                &mut resolved_files_bytes,
+                entry.rel_path.clone(),
+                reconstructed,
+                MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+            )?;
             continue;
         }
 
@@ -2773,7 +3224,13 @@ where
             Some(expected_size),
             MAX_CLOSURE_ARCHIVE_BYTES,
         ) {
-            let _ = resolved_files.insert(entry.rel_path.clone(), local_bytes);
+            insert_resolved_delta_file(
+                &mut resolved_files,
+                &mut resolved_files_bytes,
+                entry.rel_path.clone(),
+                local_bytes,
+                MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+            )?;
             continue;
         }
         let Some(remote_bytes) =
@@ -2791,7 +3248,13 @@ where
             )));
         }
         fetched_objects = fetched_objects.saturating_add(1);
-        let _ = resolved_files.insert(entry.rel_path.clone(), remote_bytes);
+        insert_resolved_delta_file(
+            &mut resolved_files,
+            &mut resolved_files_bytes,
+            entry.rel_path.clone(),
+            remote_bytes,
+            MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+        )?;
     }
 
     fs::create_dir_all(dest_store).map_err(|source| DistributedCaStoreError::Io {
@@ -2806,95 +3269,7 @@ where
     })?;
     let staged_root = stage_dir.path().join("payload");
 
-    let is_single_root_entry = manifest.files.len() == 1 && manifest.files[0].rel_path.is_empty();
-    if is_single_root_entry {
-        let entry = &manifest.files[0];
-        match entry.kind {
-            StoreClosureEntryKind::File => {
-                let bytes = resolved_files
-                    .get(&entry.rel_path)
-                    .ok_or_else(|| DistributedCaStoreError::InvalidArchive("missing resolved root file".to_string()))?;
-                let mut file = File::create_new(&staged_root).map_err(|source| DistributedCaStoreError::Io {
-                    context: format!("create-staged-delta-root-file:{}", staged_root.display()),
-                    source,
-                })?;
-                file.write_all(bytes).map_err(|source| DistributedCaStoreError::Io {
-                    context: format!("write-staged-delta-root-file:{}", staged_root.display()),
-                    source,
-                })?;
-                set_file_executable_mode(&file, entry.executable, &staged_root)?;
-            }
-            StoreClosureEntryKind::Symlink => {
-                let target = entry
-                    .symlink_target
-                    .as_deref()
-                    .ok_or_else(|| DistributedCaStoreError::InvalidManifest("missing symlink target".to_string()))?;
-                validate_symlink_target_within_dest(Path::new(""), target.as_bytes(), dest_path)?;
-                create_symlink_bytes(target.as_bytes(), &staged_root)?;
-            }
-            StoreClosureEntryKind::Directory => {
-                fs::create_dir(&staged_root).map_err(|source| DistributedCaStoreError::Io {
-                    context: format!("create-staged-delta-root-dir:{}", staged_root.display()),
-                    source,
-                })?;
-            }
-        }
-    } else {
-        fs::create_dir(&staged_root).map_err(|source| DistributedCaStoreError::Io {
-            context: format!("create-staged-delta-root:{}", staged_root.display()),
-            source,
-        })?;
-        for entry in &manifest.files {
-            if entry.kind == StoreClosureEntryKind::Directory {
-                let dir_path = staged_root.join(&entry.rel_path);
-                fs::create_dir_all(&dir_path).map_err(|source| DistributedCaStoreError::Io {
-                    context: format!("create-staged-delta-dir:{}", dir_path.display()),
-                    source,
-                })?;
-            }
-        }
-        for entry in &manifest.files {
-            match entry.kind {
-                StoreClosureEntryKind::Directory => {}
-                StoreClosureEntryKind::File => {
-                    let file_path = staged_root.join(&entry.rel_path);
-                    if let Some(parent) = file_path.parent() {
-                        fs::create_dir_all(parent).map_err(|source| DistributedCaStoreError::Io {
-                            context: format!("create-staged-delta-file-parent:{}", parent.display()),
-                            source,
-                        })?;
-                    }
-                    let bytes = resolved_files.get(&entry.rel_path).ok_or_else(|| {
-                        DistributedCaStoreError::InvalidArchive(format!("missing resolved file '{}'", entry.rel_path))
-                    })?;
-                    let mut file = File::create_new(&file_path).map_err(|source| DistributedCaStoreError::Io {
-                        context: format!("create-staged-delta-file:{}", file_path.display()),
-                        source,
-                    })?;
-                    file.write_all(bytes).map_err(|source| DistributedCaStoreError::Io {
-                        context: format!("write-staged-delta-file:{}", file_path.display()),
-                        source,
-                    })?;
-                    set_file_executable_mode(&file, entry.executable, &file_path)?;
-                }
-                StoreClosureEntryKind::Symlink => {
-                    let link_path = staged_root.join(&entry.rel_path);
-                    if let Some(parent) = link_path.parent() {
-                        fs::create_dir_all(parent).map_err(|source| DistributedCaStoreError::Io {
-                            context: format!("create-staged-delta-symlink-parent:{}", parent.display()),
-                            source,
-                        })?;
-                    }
-                    let target = entry.symlink_target.as_deref().ok_or_else(|| {
-                        DistributedCaStoreError::InvalidManifest("missing symlink target".to_string())
-                    })?;
-                    let rel_parent = Path::new(&entry.rel_path).parent().unwrap_or_else(|| Path::new(""));
-                    validate_symlink_target_within_dest(rel_parent, target.as_bytes(), dest_path)?;
-                    create_symlink_bytes(target.as_bytes(), &link_path)?;
-                }
-            }
-        }
-    }
+    materialize_delta_entries_staged(manifest, &resolved_files, &staged_root, dest_path)?;
 
     // Fail-closed whole-closure canonical NAR verification before atomic promotion to dest_path.
     let reconstructed_nar = serialize_store_path_canonical(&staged_root)?;
@@ -3542,10 +3917,24 @@ pub struct UnifyCasBlobsReport {
     pub bytes_deduplicated: u64,
     #[serde(default)]
     pub skipped_writable_or_symlink: u64,
+    #[serde(default)]
+    pub skipped_needs_copy: u64,
 }
 
 /// Alias matching the Wave A+B store-unification report naming.
 pub type UnifyBlobsReport = UnifyCasBlobsReport;
+
+/// Options controlling [`unify_local_blobs_into_cas_with_options`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnifyBlobsOptions {
+    /// When `false` (the default), files that cannot be zero-copy hardlinked or `FICLONE`
+    /// reflinked are skipped and counted in `skipped_needs_copy` rather than silently
+    /// byte-copied (preventing unexpected disk-fill under `fs.protected_hardlinks=1` or `EXDEV`).
+    ///
+    /// When `true`, a `statvfs` disk-space preflight ensures available bytes cover the total
+    /// pending copy bytes plus 20% headroom before copying.
+    pub allow_copy: bool,
+}
 
 /// Outcome of a pluggable fallback clone attempt (e.g. Linux `FICLONE` CoW reflink ->
 /// hardlink -> atomic byte copy) used when unifying `--store-dir` files into Aspen CAS.
@@ -4196,12 +4585,90 @@ pub fn is_snix_encoded_blob_rel_path(rel_path: &str) -> bool {
 #[cfg(unix)]
 fn is_readonly_immutable_store_file(meta: &fs::Metadata) -> bool {
     let perm_bits = meta.permissions().mode() & 0o7777;
-    (perm_bits & 0o222) == 0 && (perm_bits & 0o7000) == 0
+    matches!(perm_bits, 0o444 | 0o555)
 }
 
 #[cfg(not(unix))]
 fn is_readonly_immutable_store_file(meta: &fs::Metadata) -> bool {
     meta.permissions().readonly()
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Result<u32, DistributedCaStoreError> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut fields = rest.split_whitespace();
+                let _real = fields.next();
+                if let Some(euid_str) = fields.next()
+                    && let Ok(euid) = euid_str.parse::<u32>()
+                {
+                    return Ok(euid);
+                }
+            }
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").map(|meta| meta.uid()).map_err(|source| DistributedCaStoreError::Io {
+        context: "read-current-euid:/proc/self".to_string(),
+        source,
+    })
+}
+
+fn check_cas_dir_owner_euid(cas_dir: &Path, owner_uid: u32, current_euid: u32) -> Result<(), DistributedCaStoreError> {
+    if owner_uid != current_euid {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: cas_dir.display().to_string(),
+            reason: format!(
+                "CAS directory owner uid {owner_uid} does not match current effective uid {current_euid}; refusing to run to avoid creating wrong-owner shard directories"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_cas_dir_ownership_matches_current_euid(cas_dir: &Path) -> Result<(), DistributedCaStoreError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let euid = current_effective_uid()?;
+    if let Ok(meta) = fs::symlink_metadata(cas_dir) {
+        check_cas_dir_owner_euid(cas_dir, meta.uid(), euid)?;
+        let objects_dir = cas_dir.join("objects");
+        if let Ok(objects_meta) = fs::symlink_metadata(&objects_dir) {
+            check_cas_dir_owner_euid(&objects_dir, objects_meta.uid(), euid)?;
+        }
+        return Ok(());
+    }
+
+    // If `cas_dir` does not exist yet and we are running as root (euid 0), refuse to create
+    // a root-owned CAS directory inside a non-root-owned parent directory.
+    if euid == 0 {
+        for ancestor in cas_dir.ancestors().skip(1) {
+            if ancestor == Path::new("/") {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(ancestor) {
+                check_cas_dir_owner_euid(cas_dir, meta.uid(), euid)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_cas_dir_ownership_matches_current_euid(_cas_dir: &Path) -> Result<(), DistributedCaStoreError> {
+    Ok(())
+}
+
+/// Compute required free disk bytes for copying `total_copy_bytes` with 20% headroom
+/// (`ceil(total_copy_bytes * 1.20)`), saturating at `u64::MAX`.
+#[must_use]
+fn required_copy_bytes_with_headroom(total_copy_bytes: u64) -> u64 {
+    let total = u128::from(total_copy_bytes);
+    let headroom = total.div_ceil(5);
+    u64::try_from(total.saturating_add(headroom)).unwrap_or(u64::MAX)
 }
 
 fn validate_unify_store_dir(path: &Path) -> Result<PathBuf, DistributedCaStoreError> {
@@ -4220,20 +4687,36 @@ fn validate_unify_store_dir(path: &Path) -> Result<PathBuf, DistributedCaStoreEr
             return Err(DistributedCaStoreError::PathTraversal { entry: raw.to_string() });
         }
     }
-    if path == Path::new("/") || path.starts_with(Path::new("/run/secrets")) {
+    if path == Path::new("/")
+        || path.starts_with(Path::new("/nix/store"))
+        || path.starts_with(Path::new("/run/secrets"))
+    {
         return Err(DistributedCaStoreError::InvalidPath {
             path: raw.to_string(),
-            reason: "store_dir must not be '/' or under /run/secrets".to_string(),
+            reason: "store_dir must not be '/', under /nix/store, or under /run/secrets".to_string(),
+        });
+    }
+    if let Some(normalized) = normalize_lexical_absolute(path)
+        && (normalized == Path::new("/")
+            || normalized.starts_with(Path::new("/nix/store"))
+            || normalized.starts_with(Path::new("/run/secrets")))
+    {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: raw.to_string(),
+            reason: "store_dir must not be '/', under /nix/store, or under /run/secrets".to_string(),
         });
     }
     let canonical = fs::canonicalize(path).map_err(|source| DistributedCaStoreError::Io {
         context: format!("canonicalize-store-dir:{}", path.display()),
         source,
     })?;
-    if canonical == Path::new("/") || canonical.starts_with(Path::new("/run/secrets")) {
+    if canonical == Path::new("/")
+        || canonical.starts_with(Path::new("/nix/store"))
+        || canonical.starts_with(Path::new("/run/secrets"))
+    {
         return Err(DistributedCaStoreError::InvalidPath {
             path: canonical.display().to_string(),
-            reason: "canonical store_dir must not be '/' or under /run/secrets".to_string(),
+            reason: "canonical store_dir must not be '/', under /nix/store, or under /run/secrets".to_string(),
         });
     }
     if !canonical.is_dir() {
@@ -4312,12 +4795,12 @@ fn collect_store_files_for_unify(
     Ok(())
 }
 
-fn default_store_clone_fallback(src: &Path, dst: &Path) -> std::io::Result<StoreCloneFallbackOutcome> {
+fn copy_store_file_to_temp_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut src_file = File::open(src)?;
     let mut dst_file = File::create_new(dst)?;
     let _ = std::io::copy(&mut src_file, &mut dst_file)?;
     dst_file.sync_all()?;
-    Ok(StoreCloneFallbackOutcome::Copied)
+    Ok(())
 }
 
 fn publish_temp_blob_noclobber(
@@ -4349,8 +4832,8 @@ fn publish_temp_blob_noclobber(
 }
 
 /// Unify local blobs under `<state_dir>/blobs` into the sharded Aspen CAS directory
-/// `<cas_dir>/objects/<aa>/<64-hex>` using BLAKE3 verification and hardlinks (falling
-/// back to atomic streaming copy only across filesystems) for zero double storage.
+/// `<cas_dir>/objects/<aa>/<64-hex>` using BLAKE3 verification and hardlinks for zero double
+/// storage (`allow_copy = false` by default).
 ///
 /// Snix-encoded `blobs/b3/...` and `chunks/b3/...` entries are keyed in CAS by their
 /// on-disk BLAKE3 digest (with an O(1) `nlink() >= 2` stat fast-path on Unix), while
@@ -4361,22 +4844,24 @@ pub fn unify_local_blobs_into_cas(
     unify_local_blobs_into_cas_with_store_dirs(permit, &[])
 }
 
-/// Unify both `<state_dir>/blobs` and read-only regular files under `extra_store_dirs`
-/// (e.g. `/mantle/store`) into `<cas_dir>/objects/<aa>/<64-hex>`.
+/// Unify both `<state_dir>/blobs` and read-only regular files (`0444`/`0555`) under
+/// `extra_store_dirs` (e.g. `/mantle/store`) into `<cas_dir>/objects/<aa>/<64-hex>` with
+/// `allow_copy = false` (zero disk-fill risk).
 ///
 /// Never mutates writable files or follows symlinks; counts skipped entries in
-/// `skipped_writable_or_symlink`.
+/// `skipped_writable_or_symlink` and files needing byte-copy in `skipped_needs_copy`.
 pub fn unify_local_blobs_into_cas_with_store_dirs(
     permit: &UnifiedCasBlobPermit,
     extra_store_dirs: &[PathBuf],
 ) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
-    unify_local_blobs_into_cas_with_store_dirs_and_clone(permit, extra_store_dirs, default_store_clone_fallback)
+    unify_local_blobs_into_cas_with_options(permit, extra_store_dirs, UnifyBlobsOptions::default(), |_src, _dst| {
+        Ok(false)
+    })
 }
 
-/// Unify `<state_dir>/blobs` and read-only regular files under `extra_store_dirs` into
-/// `<cas_dir>/objects/<aa>/<64-hex>`, invoking `clone_fallback(src, fresh_dst)` (for example
-/// Linux `FICLONE` ioctl `0x40049409` CoW reflink with byte-copy fallback) whenever direct
-/// hardlinking is unavailable or cross-filesystem.
+/// Unify `<state_dir>/blobs` and read-only regular files (`0444`/`0555`) under
+/// `extra_store_dirs` into `<cas_dir>/objects/<aa>/<64-hex>`, invoking `clone_fallback` for
+/// zero-copy reflink/hardlink attempts with `allow_copy = false`.
 pub fn unify_local_blobs_into_cas_with_store_dirs_and_clone<F>(
     permit: &UnifiedCasBlobPermit,
     extra_store_dirs: &[PathBuf],
@@ -4385,26 +4870,97 @@ pub fn unify_local_blobs_into_cas_with_store_dirs_and_clone<F>(
 where
     F: FnMut(&Path, &Path) -> std::io::Result<StoreCloneFallbackOutcome>,
 {
+    unify_local_blobs_into_cas_with_options(permit, extra_store_dirs, UnifyBlobsOptions::default(), |src, dst| {
+        match clone_fallback(src, dst)? {
+            StoreCloneFallbackOutcome::Reflinked | StoreCloneFallbackOutcome::Hardlinked => Ok(true),
+            StoreCloneFallbackOutcome::Copied => {
+                let _ = fs::remove_file(dst);
+                Ok(false)
+            }
+        }
+    })
+}
+
+/// Unify `<state_dir>/blobs` and read-only regular files (`0444`/`0555`) under
+/// `extra_store_dirs` into `<cas_dir>/objects/<aa>/<64-hex>` with explicit [`UnifyBlobsOptions`]
+/// and a zero-copy `try_reflink(src, fresh_dst) -> io::Result<bool>` hook (for Linux `FICLONE`).
+///
+/// - Fail-closed ownership guard: refuses when `current_euid != owner(cas_dir)`.
+/// - Rejects `/nix/store` (and `/nix/store/...`) in `extra_store_dirs`.
+/// - Existing CAS object relink uses ONLY direct `hard_link` (never copies-then-discards).
+/// - When `!options.allow_copy`, files whose hardlink and `try_reflink` both fail are skipped and
+///   counted in `skipped_needs_copy` with zero disk-fill risk.
+/// - When `options.allow_copy`, preflights `statvfs` (`fs2::available_space`) ensuring available
+///   bytes cover total pending copy bytes + 20% headroom before copying a single byte.
+pub fn unify_local_blobs_into_cas_with_options<RF>(
+    permit: &UnifiedCasBlobPermit,
+    extra_store_dirs: &[PathBuf],
+    options: UnifyBlobsOptions,
+    try_reflink: RF,
+) -> Result<UnifyCasBlobsReport, DistributedCaStoreError>
+where
+    RF: FnMut(&Path, &Path) -> std::io::Result<bool>,
+{
+    unify_local_blobs_into_cas_inner(
+        permit,
+        extra_store_dirs,
+        options,
+        |src, dst| fs::hard_link(src, dst),
+        try_reflink,
+        |path| fs2::available_space(path),
+    )
+}
+
+struct PendingUnifyCopy {
+    src_path: PathBuf,
+    target_path: PathBuf,
+    digest: String,
+    file_bytes: u64,
+    is_store_file: bool,
+}
+
+fn unify_local_blobs_into_cas_inner<HL, RF, SP>(
+    permit: &UnifiedCasBlobPermit,
+    extra_store_dirs: &[PathBuf],
+    options: UnifyBlobsOptions,
+    mut try_hard_link: HL,
+    mut try_reflink: RF,
+    mut available_space_fn: SP,
+) -> Result<UnifyCasBlobsReport, DistributedCaStoreError>
+where
+    HL: FnMut(&Path, &Path) -> std::io::Result<()>,
+    RF: FnMut(&Path, &Path) -> std::io::Result<bool>,
+    SP: FnMut(&Path) -> std::io::Result<u64>,
+{
     let state_dir = permit.state_dir();
     let cas_dir = permit.cas_dir();
     let blobs_dir = state_dir.join("blobs");
     let objects_dir = cas_dir.join("objects");
 
-    fs::create_dir_all(&objects_dir).map_err(|source| DistributedCaStoreError::Io {
-        context: format!("create-cas-objects-dir:{}", objects_dir.display()),
-        source,
-    })?;
+    // Fail-closed ownership guard BEFORE creating any CAS directory or shard directory.
+    verify_cas_dir_ownership_matches_current_euid(cas_dir)?;
 
     let mut validated_store_dirs: Vec<PathBuf> = Vec::with_capacity(extra_store_dirs.len());
     for dir in extra_store_dirs {
         validated_store_dirs.push(validate_unify_store_dir(dir)?);
     }
 
+    fs::create_dir_all(&objects_dir).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-cas-objects-dir:{}", objects_dir.display()),
+        source,
+    })?;
+
     let mut blobs_scanned: u64 = 0;
     let mut blobs_hardlinked: u64 = 0;
     let mut blobs_copied_fallback: u64 = 0;
     let mut blobs_already_in_cas: u64 = 0;
     let mut bytes_unified: u64 = 0;
+    let mut skipped_needs_copy: u64 = 0;
+
+    let mut pending_copies: Vec<PendingUnifyCopy> = Vec::new();
+    let mut queued_copy_digests: BTreeSet<String> = BTreeSet::new();
+    let mut total_copy_bytes: u64 = 0;
+    let mut duplicate_pending_unified_bytes: u64 = 0;
 
     if blobs_dir.exists() {
         if !blobs_dir.is_dir() {
@@ -4489,7 +5045,7 @@ where
                 continue;
             }
 
-            match fs::hard_link(&blob_path, &target_path) {
+            match try_hard_link(&blob_path, &target_path) {
                 Ok(()) => {
                     blobs_hardlinked = blobs_hardlinked.saturating_add(1);
                     bytes_unified = bytes_unified.saturating_add(file_bytes);
@@ -4507,9 +5063,22 @@ where
                     bytes_unified = bytes_unified.saturating_add(file_bytes);
                 }
                 Err(_) => {
-                    copy_file_to_cas_atomic(&blob_path, &target_path)?;
-                    blobs_copied_fallback = blobs_copied_fallback.saturating_add(1);
-                    bytes_unified = bytes_unified.saturating_add(file_bytes);
+                    if !options.allow_copy {
+                        skipped_needs_copy = skipped_needs_copy.saturating_add(1);
+                        continue;
+                    }
+                    if queued_copy_digests.insert(digest.clone()) {
+                        total_copy_bytes = total_copy_bytes.saturating_add(file_bytes);
+                        pending_copies.push(PendingUnifyCopy {
+                            src_path: blob_path,
+                            target_path,
+                            digest,
+                            file_bytes,
+                            is_store_file: false,
+                        });
+                    } else {
+                        duplicate_pending_unified_bytes = duplicate_pending_unified_bytes.saturating_add(file_bytes);
+                    }
                 }
             }
         }
@@ -4534,7 +5103,7 @@ where
 
         for src_path in readonly_files {
             // Re-verify symlink_metadata right before hashing/linking so we never follow symlinks
-            // or link writable files even under concurrent activity.
+            // or link non-immutable files even under concurrent activity.
             let src_meta = fs::symlink_metadata(&src_path).map_err(|source| DistributedCaStoreError::Io {
                 context: format!("recheck-store-file:{}", src_path.display()),
                 source,
@@ -4589,9 +5158,8 @@ where
                 }
 
                 // CAS object already exists with identical verified bytes on a different inode.
-                // Atomically relink/reflink the CAS object inside `<cas-dir>/objects/<aa>/` to
-                // share extents/inode with the immutable read-only store file (never mutating the
-                // store file itself!).
+                // Relink ONLY via direct hard_link: if hard_link returns EPERM/EXDEV/etc., skip
+                // cleanly and NEVER copy the file just to discard it.
                 let tmp_dir =
                     Builder::new().prefix(".mantle-unify-relink-").tempdir_in(shard_dir).map_err(|source| {
                         DistributedCaStoreError::Io {
@@ -4600,7 +5168,7 @@ where
                         }
                     })?;
                 let tmp_path = tmp_dir.path().join("blob");
-                if fs::hard_link(&src_path, &tmp_path).is_ok() {
+                if try_hard_link(&src_path, &tmp_path).is_ok() {
                     fs::rename(&tmp_path, &target_path).map_err(|source| DistributedCaStoreError::Io {
                         context: format!("atomic-relink-cas-object:{}", target_path.display()),
                         source,
@@ -4610,24 +5178,13 @@ where
                     bytes_unified = bytes_unified.saturating_add(file_bytes);
                     continue;
                 }
-                if let Ok(StoreCloneFallbackOutcome::Reflinked) = clone_fallback(&src_path, &tmp_path) {
-                    fs::rename(&tmp_path, &target_path).map_err(|source| DistributedCaStoreError::Io {
-                        context: format!("atomic-reflink-cas-object:{}", target_path.display()),
-                        source,
-                    })?;
-                    store_files_unified_reflink = store_files_unified_reflink.saturating_add(1);
-                    bytes_deduplicated = bytes_deduplicated.saturating_add(file_bytes);
-                    bytes_unified = bytes_unified.saturating_add(file_bytes);
-                    continue;
-                }
-                // Cross-filesystem without reflink support: keep verified existing CAS object as-is.
                 bytes_unified = bytes_unified.saturating_add(file_bytes);
                 continue;
             }
 
-            // CAS object does not exist yet: prefer zero-copy hardlink on same filesystem for
-            // read-only immutable store files, falling back to FICLONE reflink or atomic copy.
-            match fs::hard_link(&src_path, &target_path) {
+            // CAS object does not exist yet: try zero-copy hardlink first, then zero-copy
+            // FICLONE reflink ONLY. Never silently byte-copy when `!options.allow_copy`.
+            match try_hard_link(&src_path, &target_path) {
                 Ok(()) => {
                     store_files_unified_hardlink = store_files_unified_hardlink.saturating_add(1);
                     bytes_deduplicated = bytes_deduplicated.saturating_add(file_bytes);
@@ -4653,31 +5210,102 @@ where
                             }
                         })?;
                     let tmp_path = tmp_dir.path().join("blob");
-                    let outcome =
-                        clone_fallback(&src_path, &tmp_path).map_err(|source| DistributedCaStoreError::Io {
-                            context: format!("clone-store-file-to-cas:{}", target_path.display()),
+                    let reflinked =
+                        try_reflink(&src_path, &tmp_path).map_err(|source| DistributedCaStoreError::Io {
+                            context: format!("reflink-store-file-to-cas:{}", target_path.display()),
                             source,
                         })?;
-                    let published = publish_temp_blob_noclobber(&tmp_path, &target_path, &digest)?;
-                    if published {
-                        match outcome {
-                            StoreCloneFallbackOutcome::Reflinked => {
-                                store_files_unified_reflink = store_files_unified_reflink.saturating_add(1);
-                                bytes_deduplicated = bytes_deduplicated.saturating_add(file_bytes);
-                            }
-                            StoreCloneFallbackOutcome::Hardlinked => {
-                                store_files_unified_hardlink = store_files_unified_hardlink.saturating_add(1);
-                                bytes_deduplicated = bytes_deduplicated.saturating_add(file_bytes);
-                            }
-                            StoreCloneFallbackOutcome::Copied => {
-                                store_files_copied = store_files_copied.saturating_add(1);
-                            }
+                    if reflinked {
+                        let published = publish_temp_blob_noclobber(&tmp_path, &target_path, &digest)?;
+                        if published {
+                            store_files_unified_reflink = store_files_unified_reflink.saturating_add(1);
+                            bytes_deduplicated = bytes_deduplicated.saturating_add(file_bytes);
                         }
+                        bytes_unified = bytes_unified.saturating_add(file_bytes);
+                        continue;
                     }
-                    bytes_unified = bytes_unified.saturating_add(file_bytes);
+                    drop(tmp_dir);
+
+                    if !options.allow_copy {
+                        skipped_needs_copy = skipped_needs_copy.saturating_add(1);
+                        continue;
+                    }
+                    if queued_copy_digests.insert(digest.clone()) {
+                        total_copy_bytes = total_copy_bytes.saturating_add(file_bytes);
+                        pending_copies.push(PendingUnifyCopy {
+                            src_path,
+                            target_path,
+                            digest,
+                            file_bytes,
+                            is_store_file: true,
+                        });
+                    } else {
+                        duplicate_pending_unified_bytes = duplicate_pending_unified_bytes.saturating_add(file_bytes);
+                    }
                 }
             }
         }
+    }
+
+    if !pending_copies.is_empty() {
+        let required_bytes = required_copy_bytes_with_headroom(total_copy_bytes);
+        let available_bytes = available_space_fn(&objects_dir).map_err(|source| DistributedCaStoreError::Io {
+            context: format!("statvfs-cas-objects-dir:{}", objects_dir.display()),
+            source,
+        })?;
+        if available_bytes < required_bytes {
+            return Err(DistributedCaStoreError::BoundExceeded {
+                context: "unify_blobs.copy_disk_space_preflight".to_string(),
+                actual: required_bytes,
+                max: available_bytes,
+            });
+        }
+
+        for pending in pending_copies {
+            if pending.is_store_file {
+                let src_meta =
+                    fs::symlink_metadata(&pending.src_path).map_err(|source| DistributedCaStoreError::Io {
+                        context: format!("recheck-store-copy-file:{}", pending.src_path.display()),
+                        source,
+                    })?;
+                if src_meta.file_type().is_symlink()
+                    || !src_meta.file_type().is_file()
+                    || !is_readonly_immutable_store_file(&src_meta)
+                {
+                    skipped_writable_or_symlink = skipped_writable_or_symlink.saturating_add(1);
+                    continue;
+                }
+                let Some(shard_dir) = pending.target_path.parent() else {
+                    return Err(DistributedCaStoreError::InvalidPath {
+                        path: pending.target_path.display().to_string(),
+                        reason: "missing shard directory".to_string(),
+                    });
+                };
+                let tmp_dir = Builder::new().prefix(".mantle-unify-copy-").tempdir_in(shard_dir).map_err(|source| {
+                    DistributedCaStoreError::Io {
+                        context: format!("create-unify-copy-dir:{}", shard_dir.display()),
+                        source,
+                    }
+                })?;
+                let tmp_path = tmp_dir.path().join("blob");
+                copy_store_file_to_temp_atomic(&pending.src_path, &tmp_path).map_err(|source| {
+                    DistributedCaStoreError::Io {
+                        context: format!("copy-store-file-to-cas:{}", pending.target_path.display()),
+                        source,
+                    }
+                })?;
+                let published = publish_temp_blob_noclobber(&tmp_path, &pending.target_path, &pending.digest)?;
+                if published {
+                    store_files_copied = store_files_copied.saturating_add(1);
+                }
+                bytes_unified = bytes_unified.saturating_add(pending.file_bytes);
+            } else {
+                copy_file_to_cas_atomic(&pending.src_path, &pending.target_path)?;
+                blobs_copied_fallback = blobs_copied_fallback.saturating_add(1);
+                bytes_unified = bytes_unified.saturating_add(pending.file_bytes);
+            }
+        }
+        bytes_unified = bytes_unified.saturating_add(duplicate_pending_unified_bytes);
     }
 
     Ok(UnifyCasBlobsReport {
@@ -4697,6 +5325,7 @@ where
         store_files_copied,
         bytes_deduplicated,
         skipped_writable_or_symlink,
+        skipped_needs_copy,
     })
 }
 
@@ -6123,5 +6752,427 @@ mod tests {
             !tamper_dest_2.join(target_pkg_name).exists(),
             "dest must never be created on corrupt delta.v1 payload"
         );
+    }
+
+    #[test]
+    fn delta_manifest_blocks_chained_relative_symlink_escape_in_validate_and_fetch() {
+        let server = MockCasHttpServer::spawn();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base_dir = temp.path().join("basis");
+        let dest_store = temp.path().join("dest-store");
+        fs::create_dir_all(&base_dir).expect("create basis dir");
+        fs::create_dir_all(&dest_store).expect("create dest store");
+
+        let base_payload = vec![0x11_u8; 64 * 1024];
+        let mut target_payload = base_payload.clone();
+        target_payload[0] ^= 0xff;
+        let base_b3 = blake3::hash(&base_payload).to_hex().to_string();
+        let target_b3 = blake3::hash(&target_payload).to_hex().to_string();
+        let patch_bytes = encode_delta_v1_patch(&base_payload, &target_payload).expect("encode delta patch");
+        let patch_b3 = blake3::hash(&patch_bytes).to_hex().to_string();
+
+        // Seed basis and patch objects so a vulnerable fetcher would enter the delta staging path.
+        fs::create_dir_all(base_dir.join("b")).expect("create basis b dir");
+        fs::write(base_dir.join("b/escaped"), &base_payload).expect("write basis");
+        {
+            let mut guard = server.state.lock().expect("lock mock CAS");
+            let _ = guard.objects.insert(patch_b3.clone(), patch_bytes.clone());
+            let _ = guard.objects.insert(target_b3.clone(), target_payload.clone());
+        }
+
+        let dummy_nar = b"dummy-nar-payload";
+        let dummy_nar_b3 = blake3::hash(dummy_nar).to_hex().to_string();
+        let store_hash32 = "3123456789abcdfghijklmnpqrsvwxyz".to_string();
+        let store_path = format!("/mantle/store/{store_hash32}-symlink-escape");
+
+        // 1. Chained relative symlink escape WITH write-through file (`a -> .`, `b -> a/..`, `b/escaped`):
+        //    MUST fail `validate()`!
+        let malicious_manifest = StoreClosureManifest {
+            schema: STORE_CLOSURE_MANIFEST_SCHEMA.to_string(),
+            store_path: store_path.clone(),
+            store_hash32: store_hash32.clone(),
+            nar_blake3: dummy_nar_b3.clone(),
+            total_bytes: u64::try_from(dummy_nar.len()).expect("len"),
+            chunks: vec![StoreChunkRef {
+                blake3: Blake3Hex::parse(&dummy_nar_b3).expect("hex"),
+                offset: 0,
+                length: u64::try_from(dummy_nar.len()).expect("len"),
+            }],
+            references: Vec::new(),
+            files: vec![
+                StoreClosureFileEntry {
+                    rel_path: "a".to_string(),
+                    kind: StoreClosureEntryKind::Symlink,
+                    executable: false,
+                    symlink_target: Some(".".to_string()),
+                    blake3: None,
+                    size: None,
+                    delta_patch: None,
+                },
+                StoreClosureFileEntry {
+                    rel_path: "b".to_string(),
+                    kind: StoreClosureEntryKind::Symlink,
+                    executable: false,
+                    symlink_target: Some("a/..".to_string()),
+                    blake3: None,
+                    size: None,
+                    delta_patch: None,
+                },
+                StoreClosureFileEntry {
+                    rel_path: "b/escaped".to_string(),
+                    kind: StoreClosureEntryKind::File,
+                    executable: false,
+                    symlink_target: None,
+                    blake3: Some(Blake3Hex::parse(&target_b3).expect("hex")),
+                    size: Some(u64::try_from(target_payload.len()).expect("len")),
+                    delta_patch: Some(DeltaPatchRef {
+                        base_blake3: Blake3Hex::parse(&base_b3).expect("hex"),
+                        patch_blake3: Blake3Hex::parse(&patch_b3).expect("hex"),
+                        patch_size: u64::try_from(patch_bytes.len()).expect("len"),
+                        target_blake3: Blake3Hex::parse(&target_b3).expect("hex"),
+                        target_size: u64::try_from(target_payload.len()).expect("len"),
+                        base_size: Some(u64::try_from(base_payload.len()).expect("len")),
+                    }),
+                },
+            ],
+        };
+        let validate_err = malicious_manifest
+            .validate()
+            .expect_err("chained symlink + descendant file manifest MUST fail validate()");
+        assert!(
+            matches!(validate_err, DistributedCaStoreError::SymlinkEscape { .. }),
+            "expected SymlinkEscape from validate(), got {validate_err:?}"
+        );
+
+        // 2. Chained relative symlink escape WITHOUT any descendant file (`a -> .`, `b -> a/..`): MUST ALSO
+        //    fail `validate()`!
+        let mut chain_only_manifest = malicious_manifest.clone();
+        chain_only_manifest.files.truncate(2);
+        let chain_err = chain_only_manifest
+            .validate()
+            .expect_err("chained relative symlink escaping store root MUST fail validate()");
+        assert!(
+            matches!(chain_err, DistributedCaStoreError::SymlinkEscape { .. }),
+            "expected SymlinkEscape for chain-only manifest, got {chain_err:?}"
+        );
+
+        // 3. Symlink cycle (`x -> y`, `y -> x`) MUST fail `validate()`.
+        let mut cycle_manifest = malicious_manifest.clone();
+        cycle_manifest.files = vec![
+            StoreClosureFileEntry {
+                rel_path: "x".to_string(),
+                kind: StoreClosureEntryKind::Symlink,
+                executable: false,
+                symlink_target: Some("y".to_string()),
+                blake3: None,
+                size: None,
+                delta_patch: None,
+            },
+            StoreClosureFileEntry {
+                rel_path: "y".to_string(),
+                kind: StoreClosureEntryKind::Symlink,
+                executable: false,
+                symlink_target: Some("x".to_string()),
+                blake3: None,
+                size: None,
+                delta_patch: None,
+            },
+        ];
+        assert!(matches!(cycle_manifest.validate(), Err(DistributedCaStoreError::SymlinkEscape { .. })));
+
+        // 4. Serve the raw malicious manifest JSON from CAS and call fetch: MUST fail closed and write ZERO
+        //    files outside the staging directory!
+        let raw_malicious_json = serde_json::to_vec(&malicious_manifest).expect("serialize raw malicious json");
+        {
+            let mut guard = server.state.lock().expect("lock mock CAS");
+            let _ = guard.narinfo.insert(store_hash32.clone(), raw_malicious_json);
+        }
+        let basis = DeltaFetchBasis {
+            local_cas_dir: None,
+            delta_basis_dirs: vec![base_dir],
+        };
+        let fetch_err = fetch_store_path_from_cas_with_delta_basis(
+            &store_hash32,
+            &server.url,
+            &dest_store,
+            &basis,
+            Duration::from_secs(5),
+        )
+        .expect_err("fetch of chained-symlink manifest MUST fail closed");
+        assert!(
+            matches!(fetch_err, DistributedCaStoreError::SymlinkEscape { .. }),
+            "expected SymlinkEscape from fetch, got {fetch_err:?}"
+        );
+        assert!(!dest_store.join("escaped").exists(), "zero files written outside staging dir");
+        assert!(!temp.path().join("escaped").exists(), "zero files written in parent of dest_store");
+        assert!(
+            fs::read_dir(&dest_store).expect("read dest_store").next().is_none(),
+            "dest_store must remain completely empty after rejected fetch"
+        );
+
+        // 5. Defense-in-depth: even invoking `materialize_delta_entries_staged` directly on the unvalidated
+        //    malicious manifest fails closed (3-phase order + symlink_metadata checks) with zero files
+        //    written outside staged_root!
+        let stage_parent = temp.path().join("direct-stage-parent");
+        fs::create_dir_all(&stage_parent).expect("create stage parent");
+        let staged_root = stage_parent.join("payload");
+        let mut resolved = BTreeMap::new();
+        let _ = resolved.insert("b/escaped".to_string(), target_payload);
+        let stage_err = materialize_delta_entries_staged(
+            &malicious_manifest,
+            &resolved,
+            &staged_root,
+            &dest_store.join(format!("{store_hash32}-symlink-escape")),
+        )
+        .expect_err("direct staging of malicious manifest MUST fail closed");
+        assert!(
+            matches!(
+                stage_err,
+                DistributedCaStoreError::SymlinkEscape { .. } | DistributedCaStoreError::InvalidArchive(_)
+            ),
+            "expected fail-closed error from direct staging, got {stage_err:?}"
+        );
+        assert!(!stage_parent.join("escaped").exists(), "zero files written outside staged_root");
+        assert!(!temp.path().join("escaped").exists(), "zero files written above stage_parent");
+    }
+
+    #[test]
+    fn delta_fetch_enforces_max_in_memory_resolved_files_cap() {
+        // 1. Unit check of `insert_resolved_delta_file` exact boundary.
+        let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut total: u64 = 0;
+        insert_resolved_delta_file(&mut map, &mut total, "a".to_string(), vec![0_u8; 64], 100).expect("within cap");
+        assert_eq!(total, 64);
+        let err = insert_resolved_delta_file(&mut map, &mut total, "b".to_string(), vec![0_u8; 37], 100)
+            .expect_err("exceeding cap must fail closed");
+        assert!(matches!(err, DistributedCaStoreError::BoundExceeded {
+            actual: 101,
+            max: 100,
+            ..
+        }));
+        assert_eq!(total, 64);
+        assert!(!map.contains_key("b"));
+
+        // 2. Manifest declaring > MAX_DELTA_FETCH_IN_MEMORY_BYTES across files fails closed without
+        //    allocating 600 MiB.
+        let zero_b3 = Blake3Hex::parse(&"00".repeat(32)).expect("hex");
+        let oversize_manifest = StoreClosureManifest {
+            schema: STORE_CLOSURE_MANIFEST_SCHEMA.to_string(),
+            store_path: "/mantle/store/4123456789abcdfghijklmnpqrsvwxyz-oversize".to_string(),
+            store_hash32: "4123456789abcdfghijklmnpqrsvwxyz".to_string(),
+            nar_blake3: "00".repeat(32),
+            total_bytes: 16,
+            chunks: vec![StoreChunkRef {
+                blake3: zero_b3.clone(),
+                offset: 0,
+                length: 16,
+            }],
+            references: Vec::new(),
+            files: vec![
+                StoreClosureFileEntry {
+                    rel_path: "part1.bin".to_string(),
+                    kind: StoreClosureEntryKind::File,
+                    executable: false,
+                    symlink_target: None,
+                    blake3: Some(zero_b3.clone()),
+                    size: Some(300 * 1024 * 1024),
+                    delta_patch: None,
+                },
+                StoreClosureFileEntry {
+                    rel_path: "part2.bin".to_string(),
+                    kind: StoreClosureEntryKind::File,
+                    executable: false,
+                    symlink_target: None,
+                    blake3: Some(zero_b3),
+                    size: Some(300 * 1024 * 1024),
+                    delta_patch: None,
+                },
+            ],
+        };
+        let err = oversize_manifest
+            .validate()
+            .expect_err("total declared file bytes > MAX_DELTA_FETCH_IN_MEMORY_BYTES must fail closed");
+        assert!(matches!(err, DistributedCaStoreError::BoundExceeded {
+            max: MAX_DELTA_FETCH_IN_MEMORY_BYTES,
+            ..
+        }));
+    }
+
+    #[test]
+    fn unify_blobs_hardening_rejects_nix_store_non_world_readable_silent_copy_and_relink_copy() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let cas_dir = temp.path().join("cas");
+        let store_dir = temp.path().join("mantle-store");
+        fs::create_dir_all(&state_dir).expect("create state dir");
+        fs::create_dir_all(&cas_dir).expect("create cas dir");
+        fs::create_dir_all(store_dir.join("pkg")).expect("create store pkg dir");
+
+        let permit = UnifiedCasBlobPermit::admit(&state_dir, &cas_dir).expect("admit permit");
+
+        // (a) `/nix/store` and `/nix/store/...` MUST be rejected fail-closed.
+        assert!(
+            matches!(
+                validate_unify_store_dir(Path::new("/nix/store")),
+                Err(DistributedCaStoreError::InvalidPath { .. })
+            ),
+            "/nix/store must be rejected"
+        );
+        assert!(
+            matches!(
+                validate_unify_store_dir(Path::new("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo")),
+                Err(DistributedCaStoreError::InvalidPath { .. })
+            ),
+            "/nix/store/... must be rejected"
+        );
+        assert!(
+            matches!(
+                unify_local_blobs_into_cas_with_store_dirs(&permit, &[PathBuf::from("/nix/store")]),
+                Err(DistributedCaStoreError::InvalidPath { .. })
+            ),
+            "unify-blobs must reject /nix/store in --store-dir"
+        );
+
+        // (e) Ownership guard: mismatched owner uid vs euid MUST fail closed.
+        assert!(matches!(
+            check_cas_dir_owner_euid(Path::new("/var/lib/kiln-mantle/cas"), 1000, 0),
+            Err(DistributedCaStoreError::InvalidPath { .. })
+        ));
+        assert!(check_cas_dir_owner_euid(Path::new("/var/lib/kiln-mantle/cas"), 1000, 1000).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let my_euid = current_effective_uid().expect("current_effective_uid");
+            if my_euid != 0
+                && let Ok(tmp_meta) = fs::symlink_metadata("/tmp")
+                && tmp_meta.uid() != my_euid
+            {
+                let root_cas_permit = UnifiedCasBlobPermit::admit(&state_dir, "/tmp").expect("admit /tmp");
+                assert!(
+                    matches!(
+                        unify_local_blobs_into_cas(&root_cas_permit),
+                        Err(DistributedCaStoreError::InvalidPath { .. })
+                    ),
+                    "running as non-root against root-owned cas_dir must fail closed"
+                );
+            }
+        }
+
+        // (b) `0400` and `0440` non-world-readable files MUST be skipped (only `0444`/`0555` allowed).
+        let secret_0400_data = b"root-only-0400-must-be-skipped";
+        let secret_0400_b3 = blake3::hash(secret_0400_data).to_hex().to_string();
+        let secret_0400_path = store_dir.join("pkg/mode0400.dat");
+        fs::write(&secret_0400_path, secret_0400_data).expect("write 0400");
+        #[cfg(unix)]
+        fs::set_permissions(&secret_0400_path, fs::Permissions::from_mode(0o400)).expect("chmod 0400");
+
+        let group_0440_data = b"group-only-0440-must-be-skipped";
+        let group_0440_b3 = blake3::hash(group_0440_data).to_hex().to_string();
+        let group_0440_path = store_dir.join("pkg/mode0440.dat");
+        fs::write(&group_0440_path, group_0440_data).expect("write 0440");
+        #[cfg(unix)]
+        fs::set_permissions(&group_0440_path, fs::Permissions::from_mode(0o440)).expect("chmod 0440");
+
+        let good_0444_data = b"world-readable-immutable-0444-payload";
+        let good_0444_b3 = blake3::hash(good_0444_data).to_hex().to_string();
+        let good_0444_path = store_dir.join("pkg/mode0444.dat");
+        fs::write(&good_0444_path, good_0444_data).expect("write 0444");
+        #[cfg(unix)]
+        fs::set_permissions(&good_0444_path, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+        // (c) Default `allow_copy = false` NEVER byte-copies when hardlink fails (EPERM) and
+        //     reflink is unsupported: `skipped_needs_copy > 0` and CAS object is NOT created!
+        let report_no_copy = unify_local_blobs_into_cas_inner(
+            &permit,
+            std::slice::from_ref(&store_dir),
+            UnifyBlobsOptions { allow_copy: false },
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated EPERM")),
+            |_src, _dst| Ok(false),
+            |_dir| Ok(u64::MAX),
+        )
+        .expect("unify with allow_copy=false must succeed by skipping");
+        assert_eq!(report_no_copy.store_files_scanned, 1, "only 0444 file scanned; 0400/0440 skipped");
+        #[cfg(unix)]
+        assert_eq!(report_no_copy.skipped_writable_or_symlink, 2, "0400 and 0440 files must be skipped");
+        assert_eq!(report_no_copy.skipped_needs_copy, 1, "EPERM + no reflink with allow_copy=false must skip");
+        assert_eq!(report_no_copy.store_files_copied, 0, "zero bytes copied when allow_copy=false");
+        assert!(report_no_copy.zero_double_storage);
+        assert!(!local_cas_object_path(&cas_dir, &secret_0400_b3).expect("path").exists());
+        assert!(!local_cas_object_path(&cas_dir, &group_0440_b3).expect("path").exists());
+        assert!(!local_cas_object_path(&cas_dir, &good_0444_b3).expect("path").exists());
+
+        // (c2) `allow_copy = true` preflights `statvfs` (total copy bytes + 20% headroom) BEFORE
+        //      copying a single byte!
+        let needed_len = u64::try_from(good_0444_data.len()).expect("len");
+        assert_eq!(required_copy_bytes_with_headroom(100), 120);
+        let preflight_err = unify_local_blobs_into_cas_inner(
+            &permit,
+            std::slice::from_ref(&store_dir),
+            UnifyBlobsOptions { allow_copy: true },
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated EPERM")),
+            |_src, _dst| Ok(false),
+            |_dir| Ok(needed_len), // missing 20% headroom!
+        )
+        .expect_err("insufficient disk space for +20% headroom must fail closed before copying");
+        assert!(matches!(preflight_err, DistributedCaStoreError::BoundExceeded { .. }));
+        assert!(
+            !local_cas_object_path(&cas_dir, &good_0444_b3).expect("path").exists(),
+            "failed statvfs preflight must write zero copied bytes to CAS"
+        );
+
+        // With sufficient headroom, `allow_copy = true` copies the 0444 file (and still skips 0400/0440).
+        let report_copied = unify_local_blobs_into_cas_inner(
+            &permit,
+            std::slice::from_ref(&store_dir),
+            UnifyBlobsOptions { allow_copy: true },
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated EPERM")),
+            |_src, _dst| Ok(false),
+            |_dir| Ok(required_copy_bytes_with_headroom(needed_len)),
+        )
+        .expect("unify with allow_copy=true and headroom must copy");
+        assert_eq!(report_copied.store_files_copied, 1);
+        assert_eq!(report_copied.skipped_needs_copy, 0);
+        assert!(!report_copied.zero_double_storage);
+        let cas_obj_path = local_cas_object_path(&cas_dir, &good_0444_b3).expect("path");
+        assert_eq!(fs::read(&cas_obj_path).expect("read copied CAS obj"), good_0444_data);
+
+        // (d) Relink path on already-existing CAS object (distinct inode) performs ZERO byte copies
+        //     and NEVER invokes `try_reflink` when `hard_link` returns EPERM (for both allow_copy values)!
+        #[cfg(unix)]
+        let cas_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(&cas_obj_path).expect("stat cas").ino()
+        };
+        for allow_copy in [false, true] {
+            let mut reflink_calls: u64 = 0;
+            let relink_report = unify_local_blobs_into_cas_inner(
+                &permit,
+                std::slice::from_ref(&store_dir),
+                UnifyBlobsOptions { allow_copy },
+                |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated EPERM")),
+                |_src, _dst| {
+                    reflink_calls = reflink_calls.saturating_add(1);
+                    Ok(false)
+                },
+                |_dir| Ok(u64::MAX),
+            )
+            .expect("relink skip on EPERM must succeed cleanly");
+            assert_eq!(
+                reflink_calls, 0,
+                "existing CAS object relink path must NEVER invoke clone/reflink/copy (allow_copy={allow_copy})"
+            );
+            assert_eq!(relink_report.store_files_copied, 0);
+            assert_eq!(relink_report.skipped_needs_copy, 0);
+            assert!(relink_report.zero_double_storage);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::symlink_metadata(&cas_obj_path).expect("stat cas after").ino(),
+                cas_ino_before,
+                "existing CAS object inode must remain untouched when hard_link fails on relink"
+            );
+        }
     }
 }
