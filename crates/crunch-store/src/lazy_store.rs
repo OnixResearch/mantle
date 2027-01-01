@@ -51,7 +51,6 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
-use futures::stream::FuturesUnordered;
 use nix_compat::narinfo::NarInfo;
 use nix_compat::narinfo::VerifyingKey;
 use nix_compat::nixbase32;
@@ -97,8 +96,12 @@ const MAX_NIX_CACHE_INFO_BYTES: u64 = 64 * 1024;
 /// Maximum number of store paths a single lazy hydration may discover.
 pub const MAX_LAZY_CLOSURE_PATHS: usize = 250_000;
 
-/// Number of concurrent `.narinfo` + `.ls` fetches during hydration.
-pub const LAZY_HYDRATION_CONCURRENCY: usize = 32;
+/// Maximum number of concurrent `.narinfo` + `.ls` fetches during lazy metadata hydration.
+pub const MAX_HYDRATE_CONCURRENCY: usize = 16;
+
+/// Number of concurrent `.narinfo` + `.ls` fetches during hydration (alias of
+/// [`MAX_HYDRATE_CONCURRENCY`]).
+pub const LAZY_HYDRATION_CONCURRENCY: usize = MAX_HYDRATE_CONCURRENCY;
 
 /// Number of concurrent NAR materializations during background prefetch.
 pub const LAZY_PREFETCH_CONCURRENCY: usize = 4;
@@ -269,6 +272,58 @@ pub struct LazyStorePathMeta {
     pub narinfo_text: String,
 }
 
+/// Compile-time lifecycle state of a lazily managed store path entry.
+///
+/// Makes invalid combinations (such as a materialized entry lacking a local path,
+/// or a metadata-only entry claiming a local path) unrepresentable at compile time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LazyEntryState {
+    /// Verified `.narinfo` + `.ls` metadata is available, but NAR bytes have not
+    /// yet been materialized locally.
+    MetadataOnly {
+        nar_hash: String,
+        nar_size: u64,
+        substituter: String,
+    },
+    /// A single demand-paged NAR download + verification + extraction is currently
+    /// in flight; concurrent readers coalesce on this state.
+    Hydrating,
+    /// Store path is materialized locally and ready for direct file reads.
+    Materialized { local_path: PathBuf },
+}
+
+impl LazyEntryState {
+    /// Construct the initial metadata-only state from verified metadata.
+    pub fn from_meta(meta: &LazyStorePathMeta) -> Self {
+        Self::MetadataOnly {
+            nar_hash: meta.nar_hash.clone(),
+            nar_size: meta.nar_size,
+            substituter: meta.substituter.clone(),
+        }
+    }
+
+    /// Pure transition when demand-paged hydration begins.
+    ///
+    /// Only valid from [`Self::MetadataOnly`]; already-hydrating or materialized
+    /// entries cannot regress.
+    pub fn begin_hydration(self) -> Result<Self, Self> {
+        match self {
+            Self::MetadataOnly { .. } => Ok(Self::Hydrating),
+            other => Err(other),
+        }
+    }
+
+    /// Pure transition when demand-paged materialization completes.
+    ///
+    /// Only valid from [`Self::Hydrating`].
+    pub fn finish_materialization(self, local_path: PathBuf) -> Result<Self, Self> {
+        match self {
+            Self::Hydrating => Ok(Self::Materialized { local_path }),
+            other => Err(other),
+        }
+    }
+}
+
 /// Outcome of [`hydrate_lazy_closure_metadata`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LazyHydrationReport {
@@ -427,29 +482,44 @@ async fn preflight_substituters(
     raw_urls: &[String],
     store_dir: &str,
 ) -> Result<(Vec<Substituter>, u64), Error> {
-    let mut sorted: Vec<(u32, usize, Substituter)> = Vec::with_capacity(raw_urls.len());
+    let parsed: Vec<(usize, String, SubstituterTransport)> = raw_urls
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let transport = parse_substituter_transport(raw)?;
+            Ok((index, raw.trim().to_string(), transport))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let probed: Vec<((u32, usize, Substituter), u64)> = futures::stream::iter(parsed)
+        .map(|(index, label, transport)| async move {
+            let (priority, wire_bytes) =
+                match fetch_bounded(client, &transport, NIX_CACHE_INFO_FILE_NAME, MAX_NIX_CACHE_INFO_BYTES).await {
+                    Ok(Some(blob)) => {
+                        let text = String::from_utf8_lossy(&blob.body);
+                        let info = parse_nix_cache_info(&text);
+                        if let Some(remote_store_dir) = info.store_dir.as_deref() {
+                            validate_store_dir_compatibility(&label, remote_store_dir, store_dir)?;
+                        }
+                        (info.priority, blob.wire_bytes)
+                    }
+                    Ok(None) => (DEFAULT_NIX_CACHE_PRIORITY, 0),
+                    Err(detail) => {
+                        tracing::warn!(substituter = %label, "lazy store nix-cache-info preflight failed: {detail}");
+                        (DEFAULT_NIX_CACHE_PRIORITY, 0)
+                    }
+                };
+            Ok::<_, Error>(((priority, index, Substituter { label, transport }), wire_bytes))
+        })
+        .buffer_unordered(MAX_HYDRATE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
     let mut bytes = 0u64;
-    for (index, raw) in raw_urls.iter().enumerate() {
-        let transport = parse_substituter_transport(raw)?;
-        let label = raw.trim().to_string();
-        let priority = match fetch_bounded(client, &transport, NIX_CACHE_INFO_FILE_NAME, MAX_NIX_CACHE_INFO_BYTES).await
-        {
-            Ok(Some(blob)) => {
-                bytes = bytes.saturating_add(blob.wire_bytes);
-                let text = String::from_utf8_lossy(&blob.body);
-                let info = parse_nix_cache_info(&text);
-                if let Some(remote_store_dir) = info.store_dir.as_deref() {
-                    validate_store_dir_compatibility(&label, remote_store_dir, store_dir)?;
-                }
-                info.priority
-            }
-            Ok(None) => DEFAULT_NIX_CACHE_PRIORITY,
-            Err(detail) => {
-                tracing::warn!(substituter = %label, "lazy store nix-cache-info preflight failed: {detail}");
-                DEFAULT_NIX_CACHE_PRIORITY
-            }
-        };
-        sorted.push((priority, index, Substituter { label, transport }));
+    let mut sorted: Vec<(u32, usize, Substituter)> = Vec::with_capacity(probed.len());
+    for (entry, wire_bytes) in probed {
+        bytes = bytes.saturating_add(wire_bytes);
+        sorted.push(entry);
     }
     sorted.sort_by_key(|(priority, index, _)| (*priority, *index));
     Ok((sorted.into_iter().map(|(_, _, sub)| sub).collect(), bytes))
@@ -713,15 +783,19 @@ async fn fetch_path_metadata(ctx: Arc<HydrationCtx>, path: StorePath<String>) ->
     let mut problems: Vec<String> = Vec::new();
 
     for substituter in &ctx.substituters {
-        let narinfo_blob =
-            match fetch_bounded(&ctx.client, &substituter.transport, &narinfo_name, MAX_LAZY_NARINFO_BYTES).await {
-                Ok(Some(blob)) => blob,
-                Ok(None) => continue,
-                Err(detail) => {
-                    problems.push(format!("{}: {detail}", substituter.label));
-                    continue;
-                }
-            };
+        let (narinfo_opt, listing_opt) = match tokio::try_join!(
+            fetch_bounded(&ctx.client, &substituter.transport, &narinfo_name, MAX_LAZY_NARINFO_BYTES),
+            fetch_bounded(&ctx.client, &substituter.transport, &listing_name, MAX_LAZY_LISTING_BYTES),
+        ) {
+            Ok(pair) => pair,
+            Err(detail) => {
+                problems.push(format!("{}: {detail}", substituter.label));
+                continue;
+            }
+        };
+        let Some(narinfo_blob) = narinfo_opt else {
+            continue;
+        };
         wire_bytes = wire_bytes.saturating_add(narinfo_blob.wire_bytes);
         let Ok(narinfo_text) = String::from_utf8(narinfo_blob.body) else {
             problems.push(format!("{}: narinfo is not UTF-8", substituter.label));
@@ -731,19 +805,10 @@ async fn fetch_path_metadata(ctx: Arc<HydrationCtx>, path: StorePath<String>) ->
             problems.push(format!("{}: {}", substituter.label, rejection.render()));
             continue;
         }
-
-        let listing_blob =
-            match fetch_bounded(&ctx.client, &substituter.transport, &listing_name, MAX_LAZY_LISTING_BYTES).await {
-                Ok(Some(blob)) => blob,
-                Ok(None) => {
-                    problems.push(format!("{}: no .ls listing published", substituter.label));
-                    continue;
-                }
-                Err(detail) => {
-                    problems.push(format!("{}: {detail}", substituter.label));
-                    continue;
-                }
-            };
+        let Some(listing_blob) = listing_opt else {
+            problems.push(format!("{}: no .ls listing published", substituter.label));
+            continue;
+        };
         wire_bytes = wire_bytes.saturating_add(listing_blob.wire_bytes);
 
         let meta = match build_meta(
@@ -828,67 +893,68 @@ pub async fn hydrate_lazy_closure_metadata(
     };
 
     // Fast path: everything already local means no substituter traffic at all.
-    let mut pending_remote: VecDeque<StorePath<String>> = VecDeque::new();
     let mut ctx: Option<Arc<HydrationCtx>> = None;
-    let mut inflight = FuturesUnordered::new();
 
-    loop {
+    while !queue.is_empty() {
+        let mut wave: Vec<StorePath<String>> = Vec::new();
         while let Some(path) = queue.pop_front() {
             let base = path.to_string();
             if local_store_path(config, &base).is_some() {
                 report.already_local = report.already_local.saturating_add(1);
                 report.local_paths.push(base);
             } else {
-                pending_remote.push_back(path);
+                wave.push(path);
             }
         }
-
-        if !pending_remote.is_empty() && ctx.is_none() {
-            let client = build_http_pull_client()?;
-            let (substituters, preflight_bytes) =
-                preflight_substituters(&client, &config.substituters, &store_dir).await?;
-            report.metadata_bytes_fetched = report.metadata_bytes_fetched.saturating_add(preflight_bytes);
-            ctx = Some(Arc::new(HydrationCtx {
-                client,
-                substituters,
-                store_dir: store_dir.clone(),
-                options: options.clone(),
-                metadata_cache_dir: config.metadata_cache_dir.clone(),
-            }));
-        }
-
-        if let Some(ctx) = ctx.as_ref() {
-            while inflight.len() < LAZY_HYDRATION_CONCURRENCY
-                && let Some(path) = pending_remote.pop_front()
-            {
-                inflight.push(fetch_path_metadata(Arc::clone(ctx), path));
-            }
-        }
-
-        let Some(result) = inflight.next().await else {
-            if queue.is_empty() && pending_remote.is_empty() {
-                break;
-            }
+        if wave.is_empty() {
             continue;
-        };
-        let fetched = result?;
-        report.metadata_bytes_fetched = report.metadata_bytes_fetched.saturating_add(fetched.wire_bytes);
-        if fetched.from_cache {
-            report.metadata_cache_hits = report.metadata_cache_hits.saturating_add(1);
         }
-        for reference in &fetched.meta.references {
-            let parsed = StorePath::<String>::from_bytes(reference.as_bytes())
-                .map_err(|error| Error::Cache(format!("invalid reference {reference:?}: {error}")))?;
-            if seen.insert(*parsed.digest()) {
-                if seen.len() > MAX_LAZY_CLOSURE_PATHS {
-                    return Err(Error::Cache(format!("lazy closure exceeds {MAX_LAZY_CLOSURE_PATHS} store paths")));
-                }
-                queue.push_back(parsed);
+
+        let active_ctx = match ctx.as_ref() {
+            Some(existing) => existing,
+            None => {
+                let client = build_http_pull_client()?;
+                let (substituters, preflight_bytes) =
+                    preflight_substituters(&client, &config.substituters, &store_dir).await?;
+                report.metadata_bytes_fetched = report.metadata_bytes_fetched.saturating_add(preflight_bytes);
+                ctx.insert(Arc::new(HydrationCtx {
+                    client,
+                    substituters,
+                    store_dir: store_dir.clone(),
+                    options: options.clone(),
+                    metadata_cache_dir: config.metadata_cache_dir.clone(),
+                }))
             }
+        };
+
+        let mut wave_results: Vec<FetchedPathMeta> = futures::stream::iter(wave)
+            .map(|path| fetch_path_metadata(Arc::clone(active_ctx), path))
+            .buffer_unordered(MAX_HYDRATE_CONCURRENCY)
+            .try_collect()
+            .await?;
+        // Sort wave results deterministically before traversing references so closure
+        // discovery order and MAX_LAZY_CLOSURE_PATHS enforcement remain deterministic.
+        wave_results.sort_by(|a, b| a.meta.store_path.cmp(&b.meta.store_path));
+
+        for fetched in wave_results {
+            report.metadata_bytes_fetched = report.metadata_bytes_fetched.saturating_add(fetched.wire_bytes);
+            if fetched.from_cache {
+                report.metadata_cache_hits = report.metadata_cache_hits.saturating_add(1);
+            }
+            for reference in &fetched.meta.references {
+                let parsed = StorePath::<String>::from_bytes(reference.as_bytes())
+                    .map_err(|error| Error::Cache(format!("invalid reference {reference:?}: {error}")))?;
+                if seen.insert(*parsed.digest()) {
+                    if seen.len() > MAX_LAZY_CLOSURE_PATHS {
+                        return Err(Error::Cache(format!("lazy closure exceeds {MAX_LAZY_CLOSURE_PATHS} store paths")));
+                    }
+                    queue.push_back(parsed);
+                }
+            }
+            report.lazy_hydrated = report.lazy_hydrated.saturating_add(1);
+            report.deferred_nar_bytes = report.deferred_nar_bytes.saturating_add(fetched.meta.nar_size);
+            report.paths.push(fetched.meta);
         }
-        report.lazy_hydrated = report.lazy_hydrated.saturating_add(1);
-        report.deferred_nar_bytes = report.deferred_nar_bytes.saturating_add(fetched.meta.nar_size);
-        report.paths.push(fetched.meta);
     }
 
     report.paths.sort_by(|a, b| a.store_path.cmp(&b.store_path));
@@ -1240,6 +1306,12 @@ struct Counters {
     coalesced_waits: AtomicU64,
 }
 
+enum EntryLifecycle {
+    MetadataOnly,
+    Hydrating(Arc<OnceCell<PathBuf>>),
+    Materialized(PathBuf),
+}
+
 struct BackendInner {
     config: LazyStoreConfig,
     store_dir: String,
@@ -1247,7 +1319,7 @@ struct BackendInner {
     client: reqwest::Client,
     table: LazyInodeTable,
     metas: HashMap<String, LazyStorePathMeta>,
-    cells: Mutex<HashMap<String, Arc<OnceCell<PathBuf>>>>,
+    entries: Mutex<HashMap<String, EntryLifecycle>>,
     counters: Counters,
     total_lazy_nar_bytes: u64,
 }
@@ -1277,6 +1349,16 @@ impl LazyStoreBackend {
         let options = config.pull_options()?;
         let table = LazyInodeTable::build(&metas)?;
         let total_lazy_nar_bytes = metas.iter().fold(0u64, |acc, meta| acc.saturating_add(meta.nar_size));
+        let entries: HashMap<String, EntryLifecycle> = metas
+            .iter()
+            .map(|meta| {
+                let state = match local_store_path(&config, &meta.store_path) {
+                    Some(local_path) => EntryLifecycle::Materialized(local_path),
+                    None => EntryLifecycle::MetadataOnly,
+                };
+                (meta.store_path.clone(), state)
+            })
+            .collect();
         let metas = metas.into_iter().map(|meta| (meta.store_path.clone(), meta)).collect();
         Ok(Self {
             inner: Arc::new(BackendInner {
@@ -1286,7 +1368,7 @@ impl LazyStoreBackend {
                 options,
                 table,
                 metas,
-                cells: Mutex::new(HashMap::new()),
+                entries: Mutex::new(entries),
                 counters: Counters::default(),
                 total_lazy_nar_bytes,
             }),
@@ -1341,6 +1423,22 @@ impl LazyStoreBackend {
     /// Verified metadata of a lazily hydrated path.
     pub fn meta(&self, store_base: &str) -> Option<&LazyStorePathMeta> {
         self.inner.metas.get(store_base)
+    }
+
+    /// Current compile-time lifecycle state of `store_base`.
+    pub fn entry_state(&self, store_base: &str) -> Option<LazyEntryState> {
+        if let Some(local_path) = self.local_path(store_base) {
+            return Some(LazyEntryState::Materialized { local_path });
+        }
+        let meta = self.inner.metas.get(store_base)?;
+        let entries = self.inner.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(match entries.get(store_base) {
+            Some(EntryLifecycle::Materialized(local_path)) => LazyEntryState::Materialized {
+                local_path: local_path.clone(),
+            },
+            Some(EntryLifecycle::Hydrating(_)) => LazyEntryState::Hydrating,
+            Some(EntryLifecycle::MetadataOnly) | None => LazyEntryState::from_meta(meta),
+        })
     }
 
     fn hit(&self) {
@@ -1458,6 +1556,10 @@ impl LazyStoreBackend {
             return Err(Error::Store(format!("invalid store path base {store_base:?}")));
         }
         if let Some(existing) = self.local_path(store_base) {
+            if self.inner.metas.contains_key(store_base) {
+                let mut entries = self.inner.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.insert(store_base.to_string(), EntryLifecycle::Materialized(existing.clone()));
+            }
             self.inner.counters.local_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(existing);
         }
@@ -1465,23 +1567,52 @@ impl LazyStoreBackend {
             return Err(Error::Store(format!("{store_base} is neither materialized locally nor lazily hydrated")));
         }
         let cell = {
-            let mut cells = self.inner.cells.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(cells.entry(store_base.to_string()).or_default())
+            let mut entries = self.inner.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            match entries.get(store_base) {
+                Some(EntryLifecycle::Materialized(local_path)) => {
+                    self.inner.counters.local_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(local_path.clone());
+                }
+                Some(EntryLifecycle::Hydrating(existing_cell)) => Arc::clone(existing_cell),
+                Some(EntryLifecycle::MetadataOnly) | None => {
+                    let cell = Arc::new(OnceCell::new());
+                    entries.insert(store_base.to_string(), EntryLifecycle::Hydrating(Arc::clone(&cell)));
+                    cell
+                }
+            }
         };
         let mut initializer_ran = false;
         let inner = Arc::clone(&self.inner);
         let base = store_base.to_string();
-        let path = cell
+        match cell
             .get_or_try_init(|| {
                 initializer_ran = true;
                 fetch_and_extract(inner, base)
             })
-            .await?
-            .clone();
-        if !initializer_ran {
-            self.inner.counters.coalesced_waits.fetch_add(1, Ordering::Relaxed);
+            .await
+        {
+            Ok(path) => {
+                let path = path.clone();
+                {
+                    let mut entries = self.inner.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    entries.insert(store_base.to_string(), EntryLifecycle::Materialized(path.clone()));
+                }
+                if !initializer_ran {
+                    self.inner.counters.coalesced_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(path)
+            }
+            Err(error) => {
+                let mut entries = self.inner.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(EntryLifecycle::Hydrating(existing)) = entries.get(store_base)
+                    && Arc::ptr_eq(existing, &cell)
+                    && !cell.initialized()
+                {
+                    entries.insert(store_base.to_string(), EntryLifecycle::MetadataOnly);
+                }
+                Err(error)
+            }
         }
-        Ok(path)
     }
 
     /// Warm `paths` in the background (bounded concurrency). Returns `None` outside a Tokio
@@ -2506,7 +2637,8 @@ mod tests {
         assert_eq!(normalize_rel_path("a/./b/"), Some(vec!["a", "b"]));
         assert_eq!(normalize_rel_path("a/../b"), None);
 
-        // Wire `.ls` parser accepts both explicit `narOffset` and omitted `narOffset`, rejects bad version.
+        // Wire `.ls` parser accepts both explicit `narOffset` and omitted `narOffset`, rejects bad
+        // version.
         let with_offset = r#"{"version":1,"root":{"type":"regular","size":12,"executable":true,"narOffset":288}}"#;
         assert_eq!(parse_listing_text(with_offset.as_bytes()).unwrap(), LazyInodeEntry::Regular {
             size: 12,
@@ -2550,5 +2682,119 @@ mod tests {
         assert!(
             parse_store_path_input(&format!("/mantle/store/{base}\0"), crate::store_prefix::MANTLE_STORE_ROOT).is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hydration_of_16_paths_overlaps_inflight_and_sorts_deterministically() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let store = open_store(&root.join("cache-store")).await;
+        let (signing_key, verifying_key) = test_keypair("parallel-cache-1", 77);
+
+        let mut packages = Vec::with_capacity(16);
+        for idx in 0..16u8 {
+            let pkg = put_package(&store, &format!("parallel-pkg-{idx:02}"), idx + 10, vec![]).await;
+            packages.push(pkg);
+        }
+
+        let server = spawn_nix_cache_server(Arc::clone(&store), NixCacheServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            store_dir: "/nix/store".to_string(),
+            priority: 20,
+            compression: ServeCompression::Zstd { level: 3 },
+            signing_key: Some(signing_key),
+            allow_upload: false,
+            upload_bearer_token: None,
+            log_dir: None,
+            realisations_dir: None,
+        })
+        .await
+        .unwrap();
+
+        let upstream = server.addr();
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let active_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let active_clone = Arc::clone(&active_in_flight);
+        let max_clone = Arc::clone(&max_in_flight);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let active = Arc::clone(&active_clone);
+                let max = Arc::clone(&max_clone);
+                tokio::spawn(async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let log = Arc::new(StdMutex::new(Vec::new()));
+                    proxy_one(stream, upstream, log).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        std::fs::create_dir_all(root.join("host-store")).unwrap();
+        let config = LazyStoreConfig {
+            store_dir: "/nix/store".to_string(),
+            host_store_root: root.join("host-store"),
+            user_store_dir: root.join("user-store"),
+            metadata_cache_dir: root.join("lazy-meta"),
+            substituters: vec![format!("http://{proxy_addr}")],
+            trusted_public_keys: vec![verifying_key.to_string()],
+            prefetch_background: false,
+        };
+
+        // Pass the 16 roots in reverse sorted order to prove output sorting is deterministic.
+        let mut expected_sorted: Vec<String> = packages.iter().map(|p| p.base.clone()).collect();
+        expected_sorted.sort();
+        let mut reversed_roots = expected_sorted.clone();
+        reversed_roots.reverse();
+
+        let report = hydrate_lazy_closure_metadata(&reversed_roots, &config).await.unwrap();
+
+        assert_eq!(report.total_paths, 16);
+        assert_eq!(report.lazy_hydrated, 16);
+        assert_eq!(report.nar_bytes_fetched, 0);
+        let actual_paths: Vec<String> = report.paths.iter().map(|m| m.store_path.clone()).collect();
+        assert_eq!(actual_paths, expected_sorted, "hydrated paths must be deterministically sorted");
+
+        let observed_peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_peak > 1,
+            "expected overlapping in-flight fetches > 1 during 16-path hydration, observed peak {observed_peak}"
+        );
+
+        // Verify compile-time LazyEntryState lifecycle transitions and live backend state.
+        let first_meta = &report.paths[0];
+        let state = LazyEntryState::from_meta(first_meta);
+        assert!(matches!(state, LazyEntryState::MetadataOnly { .. }));
+        assert!(state.clone().finish_materialization(PathBuf::from("/tmp/x")).is_err());
+        let hydrating = state.begin_hydration().expect("MetadataOnly -> Hydrating");
+        assert_eq!(hydrating, LazyEntryState::Hydrating);
+        assert!(hydrating.clone().begin_hydration().is_err());
+        let materialized = hydrating
+            .finish_materialization(PathBuf::from("/tmp/materialized"))
+            .expect("Hydrating -> Materialized");
+        assert_eq!(materialized, LazyEntryState::Materialized {
+            local_path: PathBuf::from("/tmp/materialized"),
+        });
+        assert!(materialized.begin_hydration().is_err());
+
+        // Live backend starts every entry in MetadataOnly and transitions only materialized paths.
+        let backend = LazyStoreBackend::from_report(config.clone(), &report).unwrap();
+        for meta in &report.paths {
+            assert_eq!(backend.entry_state(&meta.store_path), Some(LazyEntryState::from_meta(meta)));
+        }
+        let target_base = &report.paths[0].store_path;
+        let local_path = backend.materialize_on_demand(target_base).await.unwrap();
+        assert_eq!(backend.entry_state(target_base), Some(LazyEntryState::Materialized { local_path }));
+        for sibling in &report.paths[1..] {
+            assert_eq!(backend.entry_state(&sibling.store_path), Some(LazyEntryState::from_meta(sibling)));
+        }
+        proxy_task.abort();
+        make_tree_writable(&root);
     }
 }
