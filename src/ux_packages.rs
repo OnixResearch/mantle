@@ -9,6 +9,7 @@
 //! - Visual closure size tree & `nvd`-style closure diff ([`build_closure_tree`],
 //!   [`render_closure_tree`], [`diff_closure_paths`], [`render_closure_diff`])
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -26,9 +27,14 @@ use bstr::Finder;
 use crunch_store::store_prefix::CANONICAL_STORE_PREFIXES;
 use crunch_store::store_prefix::CanonicalStorePrefix;
 use crunch_store::store_prefix::NIX_STORE_ROOT;
+use nix_compat::store_path::StorePathRef;
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
+use snix_store::pathinfoservice::PathInfoService as _;
+use snix_store::pathinfoservice::RedbPathInfoService;
+use snix_store::pathinfoservice::RedbPathInfoServiceConfig;
 
 use crate::errors::RunError;
 use crate::nix_index_db::NIX_INDEX_SCHEMA;
@@ -1370,9 +1376,66 @@ pub struct ClosureDiffReport {
     pub after_total_bytes: u64,
 }
 
-/// Compute exact recursive sizes, transitive store-path references, unique bytes, and shared
-/// bytes for `root_path` and its transitive closure.
-pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureTreeReport, RunError> {
+thread_local! {
+    static DIFF_STATE_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+type NodeSizeRefsCache = RwLock<HashMap<PathBuf, (u64, Vec<PathBuf>)>>;
+
+struct PathInfoLookup {
+    runtime: tokio::runtime::Runtime,
+    service: RedbPathInfoService,
+}
+
+impl PathInfoLookup {
+    fn open(state_dir: &Path) -> Option<Self> {
+        let db_path = state_dir.join("pathinfo.redb");
+        if !db_path.is_file() {
+            return None;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
+        let service = runtime
+            .block_on(RedbPathInfoService::new("ux-closure-diff".to_string(), RedbPathInfoServiceConfig {
+                path: Some(db_path),
+                cache_size: None,
+                read_only: true,
+            }))
+            .ok()?;
+        Some(Self { runtime, service })
+    }
+
+    fn lookup(&self, node: &Path) -> Option<(u64, Vec<PathBuf>)> {
+        let store_dir = node.parent()?;
+        let basename = node.file_name()?.to_str()?;
+        let store_path = StorePathRef::from_bytes(basename.as_bytes()).ok()?;
+        let digest = *store_path.digest();
+        let info = self.runtime.block_on(self.service.get(digest)).ok()??;
+        if info.store_path.name() != store_path.name() {
+            return None;
+        }
+        let refs = info.references.iter().map(|reference| store_dir.join(reference.to_string())).collect();
+        Some((info.nar_size, refs))
+    }
+}
+
+fn resolve_node_size_and_refs(
+    node: &Path,
+    matcher: &StorePrefixMatcher,
+    pathinfo: Option<&PathInfoLookup>,
+) -> Result<(u64, Vec<PathBuf>), RunError> {
+    if let Some(lookup) = pathinfo
+        && let Some(hit) = lookup.lookup(node)
+    {
+        return Ok(hit);
+    }
+    scan_node_size_and_refs(node, matcher)
+}
+
+fn collect_closure_nodes(
+    root_path: &Path,
+    pathinfo: Option<&PathInfoLookup>,
+    shared_cache: Option<&NodeSizeRefsCache>,
+) -> Result<(PathBuf, HashMap<PathBuf, (u64, Vec<PathBuf>)>), RunError> {
     if fs::symlink_metadata(root_path).is_err() {
         return Err(RunError::Eval(format!("closure root '{}' does not exist", root_path.display())));
     }
@@ -1389,20 +1452,48 @@ pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureT
     frontier.push(root.clone());
 
     while !frontier.is_empty() {
-        let scanned: Vec<(PathBuf, u64, Vec<PathBuf>)> = if frontier.len() == 1 {
-            let node = frontier.pop().unwrap_or_default();
-            let (self_bytes, refs) = scan_node_size_and_refs(&node, &matcher)?;
-            vec![(node, self_bytes, refs)]
+        let batch = std::mem::take(&mut frontier);
+        let mut scanned: Vec<(PathBuf, u64, Vec<PathBuf>)> = Vec::with_capacity(batch.len());
+        let mut uncached: Vec<PathBuf> = Vec::new();
+
+        if let Some(cache) = shared_cache {
+            let guard = cache.read();
+            for node in batch {
+                if let Some((self_bytes, refs)) = guard.get(&node) {
+                    scanned.push((node, *self_bytes, refs.clone()));
+                } else {
+                    uncached.push(node);
+                }
+            }
         } else {
-            let batch = std::mem::take(&mut frontier);
-            batch
-                .into_par_iter()
-                .map(|node| {
-                    let (self_bytes, refs) = scan_node_size_and_refs(&node, &matcher)?;
-                    Ok((node, self_bytes, refs))
-                })
-                .collect::<Result<Vec<_>, RunError>>()?
-        };
+            uncached = batch;
+        }
+
+        if !uncached.is_empty() {
+            let newly_resolved: Vec<(PathBuf, u64, Vec<PathBuf>)> = if uncached.len() == 1 {
+                let node = uncached.pop().unwrap_or_default();
+                let (self_bytes, refs) = resolve_node_size_and_refs(&node, &matcher, pathinfo)?;
+                vec![(node, self_bytes, refs)]
+            } else {
+                uncached
+                    .into_par_iter()
+                    .map(|node| {
+                        let (self_bytes, refs) = resolve_node_size_and_refs(&node, &matcher, pathinfo)?;
+                        Ok((node, self_bytes, refs))
+                    })
+                    .collect::<Result<Vec<_>, RunError>>()?
+            };
+
+            if let Some(cache) = shared_cache {
+                let mut guard = cache.write();
+                for (node, self_bytes, refs) in &newly_resolved {
+                    guard.entry(node.clone()).or_insert_with(|| (*self_bytes, refs.clone()));
+                }
+            }
+            scanned.extend(newly_resolved);
+        }
+
+        scanned.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (current, self_bytes, mut refs) in scanned {
             refs.retain(|r| r != &current);
@@ -1417,10 +1508,19 @@ pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureT
         }
     }
 
-    // Filter direct_refs to nodes present in raw_nodes (in case MAX_CLOSURE_NODES capped BFS).
-    for (_, refs) in raw_nodes.values_mut() {
-        refs.retain(|r| visited.contains(r));
+    if visited.len() >= MAX_CLOSURE_NODES {
+        for (_, refs) in raw_nodes.values_mut() {
+            refs.retain(|r| visited.contains(r));
+        }
     }
+
+    Ok((root, raw_nodes))
+}
+
+/// Compute exact recursive sizes, transitive store-path references, unique bytes, and shared
+/// bytes for `root_path` and its transitive closure.
+pub fn build_closure_tree(root_path: &Path, max_depth: usize) -> Result<ClosureTreeReport, RunError> {
+    let (root, raw_nodes) = collect_closure_nodes(root_path, None, None)?;
 
     // Assign compact integer indices so reachability runs over `Vec<bool>` without PathBuf clones.
     let mut ordered_paths: Vec<PathBuf> = raw_nodes.keys().cloned().collect();
@@ -1533,13 +1633,87 @@ pub fn render_closure_tree(report: &ClosureTreeReport, color: bool) -> String {
     out
 }
 
+/// Execute `f` with `state_dir` bound as the read-only `PathInfo` lookup directory
+/// for [`diff_closure_paths`].
+pub fn with_diff_state_dir<R>(state_dir: &Path, f: impl FnOnce() -> R) -> R {
+    struct RestoreGuard(Option<PathBuf>);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            DIFF_STATE_DIR.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = DIFF_STATE_DIR.with(|slot| slot.borrow_mut().replace(state_dir.to_path_buf()));
+    let _guard = RestoreGuard(prev);
+    f()
+}
+
+struct ClosurePackageSummary {
+    root: PathBuf,
+    total_closure_bytes: u64,
+    packages: BTreeMap<String, (Option<String>, u64)>,
+}
+
+fn collect_closure_package_summary(
+    root_path: &Path,
+    pathinfo: Option<&PathInfoLookup>,
+    shared_cache: &NodeSizeRefsCache,
+) -> Result<ClosurePackageSummary, RunError> {
+    let (root, raw_nodes) = collect_closure_nodes(root_path, pathinfo, Some(shared_cache))?;
+    let total_closure_bytes = raw_nodes.values().map(|(self_bytes, _)| *self_bytes).fold(0u64, u64::saturating_add);
+    let packages = aggregate_closure_packages(&raw_nodes);
+    Ok(ClosurePackageSummary {
+        root,
+        total_closure_bytes,
+        packages,
+    })
+}
+
 /// Diff two store paths (or closures) by package name, version, and size (`nvd`-style).
 pub fn diff_closure_paths(before: &Path, after: &Path) -> Result<ClosureDiffReport, RunError> {
-    let before_report = build_closure_tree(before, 64)?;
-    let after_report = build_closure_tree(after, 64)?;
+    let state_dir = DIFF_STATE_DIR.with(|slot| slot.borrow().clone());
+    diff_closure_paths_with_state_dir(before, after, state_dir.as_deref())
+}
 
-    let before_pkgs = aggregate_closure_packages(&before_report.nodes);
-    let after_pkgs = aggregate_closure_packages(&after_report.nodes);
+/// Diff two store paths (or closures) by package name, version, and size (`nvd`-style),
+/// using Mantle's read-only `PathInfo` database under `state_dir` when available and
+/// falling back to disk scanning only for unindexed paths.
+pub fn diff_closure_paths_with_state_dir(
+    before: &Path,
+    after: &Path,
+    state_dir: Option<&Path>,
+) -> Result<ClosureDiffReport, RunError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let before = before.to_path_buf();
+        let after = after.to_path_buf();
+        let state_dir = state_dir.map(Path::to_path_buf);
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(move || diff_closure_paths_inner(&before, &after, state_dir.as_deref()))
+                .join()
+                .unwrap_or_else(|_| Err(RunError::Internal("closure diff worker thread panicked".to_string())))
+        });
+    }
+    diff_closure_paths_inner(before, after, state_dir)
+}
+
+fn diff_closure_paths_inner(
+    before: &Path,
+    after: &Path,
+    state_dir: Option<&Path>,
+) -> Result<ClosureDiffReport, RunError> {
+    let pathinfo = state_dir.and_then(PathInfoLookup::open);
+    let shared_cache: NodeSizeRefsCache = RwLock::new(HashMap::new());
+
+    let (before_res, after_res) = rayon::join(
+        || collect_closure_package_summary(before, pathinfo.as_ref(), &shared_cache),
+        || collect_closure_package_summary(after, pathinfo.as_ref(), &shared_cache),
+    );
+    let before_summary = before_res?;
+    let after_summary = after_res?;
+
+    let before_pkgs = &before_summary.packages;
+    let after_pkgs = &after_summary.packages;
 
     let all_names: BTreeSet<&String> = before_pkgs.keys().chain(after_pkgs.keys()).collect();
     let mut added = Vec::new();
@@ -1584,17 +1758,17 @@ pub fn diff_closure_paths(before: &Path, after: &Path) -> Result<ClosureDiffRepo
         }
     }
 
-    let net_delta_bytes = saturating_i64_delta(before_report.total_closure_bytes, after_report.total_closure_bytes);
+    let net_delta_bytes = saturating_i64_delta(before_summary.total_closure_bytes, after_summary.total_closure_bytes);
 
     Ok(ClosureDiffReport {
-        before: before_report.root,
-        after: after_report.root,
+        before: before_summary.root,
+        after: after_summary.root,
         added,
         removed,
         changed,
         net_delta_bytes,
-        before_total_bytes: before_report.total_closure_bytes,
-        after_total_bytes: after_report.total_closure_bytes,
+        before_total_bytes: before_summary.total_closure_bytes,
+        after_total_bytes: after_summary.total_closure_bytes,
     })
 }
 
@@ -2073,15 +2247,18 @@ fn sorted_children(direct_refs: &[PathBuf], nodes_by_path: &HashMap<PathBuf, Clo
     children
 }
 
-fn aggregate_closure_packages(nodes: &[ClosureNode]) -> BTreeMap<String, (Option<String>, u64)> {
+fn aggregate_closure_packages(
+    raw_nodes: &HashMap<PathBuf, (u64, Vec<PathBuf>)>,
+) -> BTreeMap<String, (Option<String>, u64)> {
     let mut grouped: BTreeMap<String, (BTreeSet<String>, u64)> = BTreeMap::new();
-    for node in nodes {
-        let (pkg_name, version) = split_package_name_version(&node.name);
+    for (store_path, (self_bytes, _)) in raw_nodes {
+        let node_name = display_store_node_name(store_path);
+        let (pkg_name, version) = split_package_name_version(&node_name);
         let entry = grouped.entry(pkg_name.to_string()).or_insert_with(|| (BTreeSet::new(), 0));
         if let Some(ver) = version {
             entry.0.insert(ver.to_string());
         }
-        entry.1 = entry.1.saturating_add(node.self_bytes);
+        entry.1 = entry.1.saturating_add(*self_bytes);
     }
     grouped
         .into_iter()
@@ -2592,5 +2769,143 @@ mod tests {
         assert_eq!(prefixes[0], b"/mantle/store/");
         assert_eq!(prefixes[1], b"/nix/store/");
         assert_eq!(prefixes[2], b"/opt/custom/");
+    }
+
+    fn insert_test_pathinfo(
+        service: &RedbPathInfoService,
+        runtime: &tokio::runtime::Runtime,
+        path: &Path,
+        references: &[&Path],
+        nar_size: u64,
+    ) {
+        let basename = path.file_name().and_then(OsStr::to_str).expect("store basename");
+        let store_path =
+            nix_compat::store_path::StorePath::<String>::from_bytes(basename.as_bytes()).expect("valid nix store path");
+        let ref_paths = references
+            .iter()
+            .map(|r| {
+                let name = r.file_name().and_then(OsStr::to_str).expect("ref basename");
+                nix_compat::store_path::StorePath::<String>::from_bytes(name.as_bytes()).expect("valid ref store path")
+            })
+            .collect();
+        let info = snix_store::path_info::PathInfo {
+            store_path,
+            node: snix_castore::Node::Symlink {
+                target: snix_castore::SymlinkTarget::try_from("target").expect("valid target"),
+            },
+            references: ref_paths,
+            nar_size,
+            nar_sha256: [1u8; 32],
+            signatures: Vec::new(),
+            deriver: None,
+            ca: None,
+        };
+        runtime.block_on(service.put(info)).expect("put pathinfo");
+    }
+
+    #[test]
+    fn diff_closure_paths_matches_with_and_without_pathinfo_db() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = tmp.path().join("store");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&store).expect("mkdir store");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let common = store.join("0000000000000000000000000000000a-common-1.0");
+        let glibc_old = store.join("00000000000000000000000000000001-glibc-2.39");
+        let glibc_new = store.join("00000000000000000000000000000002-glibc-2.40");
+        let liba = store.join("00000000000000000000000000000003-liba-1.0");
+        let extra = store.join("00000000000000000000000000000005-extra-0.5");
+        let app_v1 = store.join("00000000000000000000000000000006-myapp-1.0");
+        let app_v2 = store.join("00000000000000000000000000000007-myapp-2.0");
+
+        for p in [&common, &glibc_old, &glibc_new, &liba, &extra, &app_v1, &app_v2] {
+            fs::create_dir_all(p).expect("mkdir node");
+        }
+
+        let common_bytes = vec![b'c'; 800];
+        let glibc_old_bytes = vec![b'x'; 1000];
+        let glibc_new_bytes = vec![b'y'; 1250];
+        let liba_body = format!("ref:{}\n", glibc_old.display());
+        let extra_bytes = vec![b'e'; 500];
+        let app_v1_body = format!("{}\n{}\n", liba.display(), common.display());
+        let app_v2_body = format!("{}\n{}\n{}\n", glibc_new.display(), extra.display(), common.display());
+
+        fs::write(common.join("libcommon.so"), &common_bytes).expect("write common");
+        fs::write(glibc_old.join("libc.so"), &glibc_old_bytes).expect("write glibc_old");
+        fs::write(glibc_new.join("libc.so"), &glibc_new_bytes).expect("write glibc_new");
+        fs::write(liba.join("liba.so"), &liba_body).expect("write liba");
+        fs::write(extra.join("extra.so"), &extra_bytes).expect("write extra");
+        fs::write(app_v1.join("bin"), &app_v1_body).expect("write app_v1");
+        fs::write(app_v2.join("bin"), &app_v2_body).expect("write app_v2");
+
+        // Populate Mantle's PathInfo DB for everything EXCEPT `app_v2` (so we also
+        // verify hybrid DB-hit + disk-fallback for unindexed newly built roots).
+        {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+            let svc = rt
+                .block_on(RedbPathInfoService::new("test-diff-writer".to_string(), RedbPathInfoServiceConfig {
+                    path: Some(state_dir.join("pathinfo.redb")),
+                    cache_size: None,
+                    read_only: false,
+                }))
+                .expect("open writable redb");
+            insert_test_pathinfo(&svc, &rt, &common, &[], common_bytes.len() as u64);
+            insert_test_pathinfo(&svc, &rt, &glibc_old, &[], glibc_old_bytes.len() as u64);
+            insert_test_pathinfo(&svc, &rt, &glibc_new, &[], glibc_new_bytes.len() as u64);
+            insert_test_pathinfo(&svc, &rt, &liba, &[&glibc_old], liba_body.len() as u64);
+            insert_test_pathinfo(&svc, &rt, &extra, &[], extra_bytes.len() as u64);
+            insert_test_pathinfo(&svc, &rt, &app_v1, &[&liba, &common], app_v1_body.len() as u64);
+        }
+
+        let diff_without_db = diff_closure_paths_with_state_dir(&app_v1, &app_v2, None).expect("diff without db");
+        let diff_with_db = diff_closure_paths_with_state_dir(&app_v1, &app_v2, Some(&state_dir)).expect("diff with db");
+        let diff_via_scope =
+            with_diff_state_dir(&state_dir, || diff_closure_paths(&app_v1, &app_v2)).expect("diff via scope");
+
+        assert_eq!(diff_with_db, diff_without_db);
+        assert_eq!(diff_via_scope, diff_without_db);
+        assert_eq!(diff_with_db.added.len(), 1);
+        assert_eq!(diff_with_db.added[0].name, "extra");
+        assert_eq!(diff_with_db.added[0].delta_bytes, 500);
+        assert_eq!(diff_with_db.removed.len(), 1);
+        assert_eq!(diff_with_db.removed[0].name, "liba");
+        assert!(diff_with_db.changed.iter().any(|c| c.name == "glibc"
+            && c.old_version.as_deref() == Some("2.39")
+            && c.new_version.as_deref() == Some("2.40")
+            && c.delta_bytes == 250));
+        assert!(!diff_with_db.changed.iter().any(|c| c.name == "common"));
+
+        // Verify PathInfo DB is actively consulted (avoiding disk scans) by registering
+        // a closure whose roots are empty directories on disk while PathInfo supplies
+        // both references and `nar_size`.
+        let db_only_leaf = store.join("0000000000000000000000000000000b-dbonly-1.0");
+        let db_only_root_a = store.join("0000000000000000000000000000000c-rootdb-1.0");
+        let db_only_root_b = store.join("0000000000000000000000000000000d-rootdb-2.0");
+        for p in [&db_only_leaf, &db_only_root_a, &db_only_root_b] {
+            fs::create_dir_all(p).expect("mkdir empty db-only node");
+        }
+        {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+            let svc = rt
+                .block_on(RedbPathInfoService::new("test-diff-writer-2".to_string(), RedbPathInfoServiceConfig {
+                    path: Some(state_dir.join("pathinfo.redb")),
+                    cache_size: None,
+                    read_only: false,
+                }))
+                .expect("reopen writable redb");
+            insert_test_pathinfo(&svc, &rt, &db_only_leaf, &[], 4096);
+            insert_test_pathinfo(&svc, &rt, &db_only_root_a, &[], 1024);
+            insert_test_pathinfo(&svc, &rt, &db_only_root_b, &[&db_only_leaf], 2048);
+        }
+
+        let db_only_diff = diff_closure_paths_with_state_dir(&db_only_root_a, &db_only_root_b, Some(&state_dir))
+            .expect("db-only diff");
+        assert_eq!(db_only_diff.before_total_bytes, 1024);
+        assert_eq!(db_only_diff.after_total_bytes, 2048 + 4096);
+        assert_eq!(db_only_diff.net_delta_bytes, 5120);
+        assert_eq!(db_only_diff.added.len(), 1);
+        assert_eq!(db_only_diff.added[0].name, "dbonly");
+        assert_eq!(db_only_diff.added[0].new_bytes, 4096);
     }
 }

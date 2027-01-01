@@ -42,6 +42,9 @@ pub const OTEL_TRACE_SCHEMA_V1: &str = "mantle.otel-trace.v1";
 pub const OTEL_TRACE_OUT_ENV: &str = "MANTLE_OTEL_TRACE_OUT";
 /// Environment variable enabling human-readable bottleneck summary on stderr.
 pub const OTEL_SUMMARY_ENV: &str = "MANTLE_OTEL_SUMMARY";
+/// Environment variable enabling `snix_castore` and `snix_build` `DEBUG` spans
+/// in the OTel collector layer.
+pub const OTEL_INCLUDE_CASTORE_ENV: &str = "MANTLE_OTEL_INCLUDE_CASTORE";
 /// Standard W3C TraceContext parent header environment variable.
 pub const W3C_TRACEPARENT_ENV: &str = "TRACEPARENT";
 
@@ -49,6 +52,9 @@ pub const W3C_TRACEPARENT_ENV: &str = "TRACEPARENT";
 pub const MAX_RECORDED_SPANS: usize = 8_192;
 /// Hard upper bound on simultaneously active spans tracked in memory.
 pub const MAX_ACTIVE_SPANS: usize = 4_096;
+/// Active-span slots reserved exclusively for `INFO` and higher-priority spans
+/// so noisy `DEBUG`/`TRACE` spans cannot block outer pipeline spans.
+pub const ACTIVE_SPAN_INFO_HEADROOM: usize = 512;
 /// Hard upper bound on recorded attributes per span.
 pub const MAX_FIELDS_PER_SPAN: usize = 32;
 /// Maximum byte length of a single span attribute key.
@@ -180,6 +186,12 @@ pub struct SpanRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
     pub status: SpanStatus,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_debug: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Aggregated latency breakdown for one `(component, name)` span bucket.
@@ -400,12 +412,26 @@ struct ActiveSpan {
     started_at: Instant,
     fields: BTreeMap<String, String>,
     status: SpanStatus,
+    is_debug: bool,
     ref_count: u64,
 }
 
 struct CollectorState {
     active: HashMap<u64, ActiveSpan>,
     recorded: VecDeque<SpanRecord>,
+    recorded_debug_count: usize,
+}
+
+impl CollectorState {
+    fn push_recorded(&mut self, max_recorded_spans: usize, dropped_counter: &AtomicU64, record: SpanRecord) {
+        push_bounded_span(
+            &mut self.recorded,
+            &mut self.recorded_debug_count,
+            max_recorded_spans,
+            dropped_counter,
+            record,
+        );
+    }
 }
 
 struct CollectorInner {
@@ -474,6 +500,7 @@ impl ComponentSpanCollector {
                 state: Mutex::new(CollectorState {
                     active: HashMap::new(),
                     recorded: VecDeque::with_capacity(max_recorded_spans.min(256)),
+                    recorded_debug_count: 0,
                 }),
             }),
         }
@@ -516,6 +543,7 @@ impl ComponentSpanCollector {
         };
         attrs.record(&mut visitor);
 
+        let is_debug = *meta.level() > Level::INFO;
         let component = component_override
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| truncate_utf8(meta.target(), MAX_FIELD_VALUE_BYTES).to_string());
@@ -530,7 +558,12 @@ impl ComponentSpanCollector {
             .and_then(|parent_id| state.active.get(&parent_id).map(|parent| parent.span_id.clone()))
             .or_else(|| self.inner.trace_context.parent_span_id.clone());
 
-        if state.active.len() >= MAX_ACTIVE_SPANS {
+        let active_limit = if is_debug {
+            MAX_ACTIVE_SPANS.saturating_sub(ACTIVE_SPAN_INFO_HEADROOM)
+        } else {
+            MAX_ACTIVE_SPANS
+        };
+        if state.active.len() >= active_limit {
             self.inner.dropped_spans.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -543,6 +576,7 @@ impl ComponentSpanCollector {
             started_at,
             fields,
             status,
+            is_debug,
             ref_count: 1,
         });
     }
@@ -610,7 +644,7 @@ impl ComponentSpanCollector {
         };
         if should_close && let Some(active) = state.active.remove(&raw_id) {
             let record = finalize_active_span(&self.inner.trace_context.trace_id, active);
-            push_bounded_span(&mut state.recorded, self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
+            state.push_recorded(self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
         }
         should_close
     }
@@ -623,7 +657,7 @@ impl ComponentSpanCollector {
         };
         if let Some(active) = state.active.remove(&raw_id) {
             let record = finalize_active_span(&self.inner.trace_context.trace_id, active);
-            push_bounded_span(&mut state.recorded, self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
+            state.push_recorded(self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
         }
     }
 
@@ -632,7 +666,7 @@ impl ComponentSpanCollector {
         let Ok(mut state) = self.inner.state.lock() else {
             return;
         };
-        push_bounded_span(&mut state.recorded, self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
+        state.push_recorded(self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
     }
 
     /// Flush any spans still open (e.g. at process exit) into the completed ring.
@@ -644,12 +678,7 @@ impl ComponentSpanCollector {
         for key in active_keys {
             if let Some(active) = state.active.remove(&key) {
                 let record = finalize_active_span(&self.inner.trace_context.trace_id, active);
-                push_bounded_span(
-                    &mut state.recorded,
-                    self.inner.max_recorded_spans,
-                    &self.inner.dropped_spans,
-                    record,
-                );
+                state.push_recorded(self.inner.max_recorded_spans, &self.inner.dropped_spans, record);
             }
         }
     }
@@ -967,19 +996,50 @@ fn finalize_active_span(trace_id: &str, active: ActiveSpan) -> SpanRecord {
         duration_us,
         fields: active.fields,
         status: active.status,
+        is_debug: active.is_debug,
     }
 }
 
 fn push_bounded_span(
     recorded: &mut VecDeque<SpanRecord>,
+    recorded_debug_count: &mut usize,
     max_recorded_spans: usize,
     dropped_counter: &AtomicU64,
     record: SpanRecord,
 ) {
     debug_assert!(max_recorded_spans > 0);
     if recorded.len() >= max_recorded_spans {
-        let _ = recorded.pop_front();
-        dropped_counter.fetch_add(1, Ordering::Relaxed);
+        if record.is_debug {
+            if *recorded_debug_count == 0 {
+                // Never evict an INFO+ span to make room for a DEBUG span.
+                dropped_counter.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if let Some(pos) = recorded.iter().position(|existing| existing.is_debug) {
+                let _ = recorded.remove(pos);
+                *recorded_debug_count = recorded_debug_count.saturating_sub(1);
+                dropped_counter.fetch_add(1, Ordering::Relaxed);
+            } else {
+                dropped_counter.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        } else if *recorded_debug_count > 0
+            && let Some(pos) = recorded.iter().position(|existing| existing.is_debug)
+        {
+            // Evict the oldest DEBUG span before touching any INFO+ span.
+            let _ = recorded.remove(pos);
+            *recorded_debug_count = recorded_debug_count.saturating_sub(1);
+            dropped_counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let evicted = recorded.pop_front();
+            if evicted.is_some_and(|item| item.is_debug) {
+                *recorded_debug_count = recorded_debug_count.saturating_sub(1);
+            }
+            dropped_counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if record.is_debug {
+        *recorded_debug_count = recorded_debug_count.saturating_add(1);
     }
     recorded.push_back(record);
     debug_assert!(recorded.len() <= max_recorded_spans);
@@ -1212,6 +1272,7 @@ mod tests {
                 duration_us: dur_us,
                 fields: BTreeMap::new(),
                 status: SpanStatus::Ok,
+                is_debug: false,
             });
             cursor_ns = cursor_ns.saturating_add(dur_us * 1_000);
         }
@@ -1229,6 +1290,7 @@ mod tests {
                 duration_us: dur_us,
                 fields: BTreeMap::new(),
                 status: SpanStatus::Ok,
+                is_debug: false,
             });
             cursor_ns = cursor_ns.saturating_add(dur_us * 1_000);
         }
@@ -1274,6 +1336,7 @@ mod tests {
                 duration_us: 1,
                 fields: BTreeMap::new(),
                 status: SpanStatus::Ok,
+                is_debug: false,
             });
         }
         let retained = collector.recorded_spans_snapshot();
@@ -1367,5 +1430,120 @@ mod tests {
         let bad_guard = OtelTraceGuard::new(collector, Some(bad_path.clone()), false);
         drop(bad_guard);
         assert!(!bad_path.exists());
+    }
+
+    #[test]
+    fn debug_span_flood_never_evicts_recorded_info_spans() {
+        let collector = ComponentSpanCollector::new();
+        let subscriber = ComponentSpanSubscriber::new(collector.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            for stage in ["build_linux", "finish_build", "export"] {
+                let span = tracing::info_span!("pipeline_stage", component = "crunch_pipeline", stage = stage);
+                let _guard = span.enter();
+            }
+            for idx in 0..10_000u64 {
+                let span = tracing::debug_span!("noisy_castore_op", component = "snix_castore", idx = idx);
+                let _guard = span.enter();
+            }
+        });
+
+        let retained = collector.recorded_spans_snapshot();
+        assert_eq!(retained.len(), MAX_RECORDED_SPANS);
+        assert_eq!(collector.dropped_spans(), u64::try_from(10_003 - MAX_RECORDED_SPANS).unwrap_or(u64::MAX));
+
+        let retained_stages: Vec<&str> = retained
+            .iter()
+            .filter(|s| !s.is_debug && s.name == "pipeline_stage")
+            .filter_map(|s| s.fields.get("stage").map(String::as_str))
+            .collect();
+        assert_eq!(retained_stages, vec!["build_linux", "finish_build", "export"]);
+
+        // When the buffer is 100% full of INFO+ spans, incoming DEBUG spans are dropped
+        // without touching any INFO+ span.
+        let small = ComponentSpanCollector::with_capacity(None, 4);
+        let small_sub = ComponentSpanSubscriber::new(small.clone());
+        tracing::subscriber::with_default(small_sub, || {
+            for i in 0..4u64 {
+                let span = tracing::info_span!("keep_info", idx = i);
+                let _g = span.enter();
+            }
+            for i in 0..50u64 {
+                let span = tracing::debug_span!("drop_debug", idx = i);
+                let _g = span.enter();
+            }
+        });
+        let small_retained = small.recorded_spans_snapshot();
+        assert_eq!(small_retained.len(), 4);
+        assert!(small_retained.iter().all(|s| !s.is_debug && s.name == "keep_info"));
+        assert_eq!(small.dropped_spans(), 50);
+
+        // When an INFO+ span arrives at capacity and DEBUG spans are present,
+        // the oldest DEBUG span is evicted before any INFO+ span.
+        let mixed = ComponentSpanCollector::with_capacity(None, 4);
+        let mixed_sub = ComponentSpanSubscriber::new(mixed.clone());
+        tracing::subscriber::with_default(mixed_sub, || {
+            {
+                let s = tracing::info_span!("info_1");
+                let _g = s.enter();
+            }
+            {
+                let s = tracing::debug_span!("debug_1");
+                let _g = s.enter();
+            }
+            {
+                let s = tracing::info_span!("info_2");
+                let _g = s.enter();
+            }
+            {
+                let s = tracing::debug_span!("debug_2");
+                let _g = s.enter();
+            }
+            {
+                let s = tracing::info_span!("info_3");
+                let _g = s.enter();
+            }
+        });
+        let mixed_retained = mixed.recorded_spans_snapshot();
+        let mixed_names: Vec<&str> = mixed_retained.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(mixed_names, vec!["info_1", "info_2", "debug_2", "info_3"]);
+        assert_eq!(mixed.dropped_spans(), 1);
+    }
+
+    #[test]
+    fn active_debug_span_flood_reserves_headroom_for_info_spans() {
+        let collector = ComponentSpanCollector::new();
+        let subscriber = ComponentSpanSubscriber::new(collector.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Saturate active spans with noisy DEBUG spans beyond MAX_ACTIVE_SPANS.
+            let mut open_debug_spans = Vec::with_capacity(MAX_ACTIVE_SPANS + 128);
+            for idx in 0..(MAX_ACTIVE_SPANS + 128) {
+                open_debug_spans.push(tracing::debug_span!("open_noisy_debug", idx = idx));
+            }
+
+            // While DEBUG spans are still active, INFO+ pipeline spans must still
+            // be admitted into the reserved headroom and recorded cleanly.
+            for stage in ["build_linux", "finish_build", "export"] {
+                let span = tracing::info_span!("outer_pipeline", component = "crunch_pipeline", stage = stage);
+                let _guard = span.enter();
+            }
+
+            // Drop the held DEBUG spans now so they close too.
+            drop(open_debug_spans);
+        });
+
+        let retained = collector.recorded_spans_snapshot();
+        let retained_stages: Vec<&str> = retained
+            .iter()
+            .filter(|s| !s.is_debug && s.name == "outer_pipeline")
+            .filter_map(|s| s.fields.get("stage").map(String::as_str))
+            .collect();
+        assert_eq!(retained_stages, vec!["build_linux", "finish_build", "export"]);
+        assert!(
+            collector.dropped_spans() >= u64::try_from(ACTIVE_SPAN_INFO_HEADROOM + 128).unwrap_or(0),
+            "expected excess active DEBUG spans to be dropped, got {}",
+            collector.dropped_spans()
+        );
     }
 }

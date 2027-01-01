@@ -401,14 +401,32 @@ fn resolve_tracing_level(args: &Args) -> tracing::Level {
         })
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+fn build_otel_targets_filter(include_castore: bool) -> tracing_subscriber::filter::Targets {
+    let mut targets = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::INFO)
+        .with_target("crunch_build", tracing::Level::DEBUG)
+        .with_target("crunch_pipeline", tracing::Level::DEBUG)
+        .with_target("crunch_store", tracing::Level::DEBUG)
+        .with_target("mantle", tracing::Level::DEBUG);
+    if include_castore {
+        targets = targets
+            .with_target("snix_castore", tracing::Level::DEBUG)
+            .with_target("snix_build", tracing::Level::DEBUG);
+    }
+    targets
+}
+
 fn init_tracing(args: &Args) -> Option<crunch_store::observability::OtelTraceGuard> {
     let otel_trace_out = std::env::var_os(crunch_store::observability::OTEL_TRACE_OUT_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let otel_summary = std::env::var(crunch_store::observability::OTEL_SUMMARY_ENV)
-        .ok()
-        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"));
-    let is_otel_requested = otel_trace_out.is_some() || otel_summary;
+    let otel_summary = env_flag_enabled(crunch_store::observability::OTEL_SUMMARY_ENV);
+    let emit_otel_summary = otel_summary && !args.json;
+    let is_otel_requested = otel_trace_out.is_some() || emit_otel_summary;
 
     let is_log_requested = args.verbose || args.log_level.is_some() || ambient_env::is_rust_log_requested();
     let format = mantle_application_contract::output_format(args.json);
@@ -433,20 +451,24 @@ fn init_tracing(args: &Args) -> Option<crunch_store::observability::OtelTraceGua
     let trace_headers = ambient_env::read_ambient_trace_headers();
     let collector =
         crunch_store::observability::ComponentSpanCollector::from_traceparent(trace_headers.traceparent.as_deref());
+    let include_castore = env_flag_enabled(crunch_store::observability::OTEL_INCLUDE_CASTORE_ENV);
+    let otel_filter = build_otel_targets_filter(include_castore);
 
     if decision.is_initialized {
         let fmt_filter = tracing_subscriber::EnvFilter::from_default_env().add_directive(level.into());
         let fmt_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(fmt_filter);
-        let otel_layer =
-            ComponentSpanLayer::new(collector.clone()).with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+        let otel_layer = ComponentSpanLayer::new(collector.clone()).with_filter(otel_filter);
         let _ = tracing_subscriber::registry().with(fmt_layer).with(otel_layer).try_init();
     } else {
-        let otel_layer =
-            ComponentSpanLayer::new(collector.clone()).with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+        let otel_layer = ComponentSpanLayer::new(collector.clone()).with_filter(otel_filter);
         let _ = tracing_subscriber::registry().with(otel_layer).try_init();
     }
 
-    Some(crunch_store::observability::OtelTraceGuard::new(collector, otel_trace_out, otel_summary))
+    Some(crunch_store::observability::OtelTraceGuard::new(
+        collector,
+        otel_trace_out,
+        otel_summary && !args.json,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -2299,7 +2321,9 @@ fn dispatch_tail_command(args: &Args, ctx: &RunContext) -> Result<(), RunError> 
         }),
         Command::Status => run_ux_status_command(ctx),
         Command::Tree { path, depth } => run_ux_tree_command(ctx, path, *depth),
-        Command::Diff { before, after } => run_ux_diff_command(ctx, before, after),
+        Command::Diff { before, after } => {
+            crate::ux_packages::with_diff_state_dir(&ctx.resolved_state_dir, || run_ux_diff_command(ctx, before, after))
+        }
         Command::Mount { action } => run_ux_mount_command(ctx, action),
         Command::Serve { action } => run_ux_serve_command(ctx, action),
         Command::Share { path } => run_ux_share_command(ctx, path),
