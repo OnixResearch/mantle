@@ -65,6 +65,7 @@ use snix_store::nar::write_nar;
 use snix_store::path_info::PathInfo;
 use snix_store::utils::AsyncIoBridge;
 use tokio::io::AsyncWriteExt;
+use tracing::Instrument as _;
 
 use crate::Error;
 use crate::StoreHandle;
@@ -488,6 +489,7 @@ pub fn derive_nix_ca_store_path(
 
 /// Serialize a castore `Node` as a canonical Nix NAR once and compute `(nar_size, nar_sha256,
 /// nar_blake3)`.
+#[tracing::instrument(skip_all, fields(component = "crunch_store.ingest"))]
 pub async fn calculate_nar_digests(
     node: &Node,
     blob_service: Arc<dyn BlobService>,
@@ -509,6 +511,14 @@ pub async fn calculate_nar_digests(
 
 /// Ingest a local file or directory into Mantle's local store (`pathinfo.redb` + castore)
 /// with exact Nix fixed-output content addressing and optional atomic disk materialization.
+#[tracing::instrument(
+    skip_all,
+    fields(
+        component = "crunch_store.ingest",
+        name = request.name,
+        export = request.export,
+    )
+)]
 pub async fn add_path_to_store(handle: &StoreHandle, request: &AddPathRequest<'_>) -> Result<AddPathResult, Error> {
     validate_nix_store_name(request.name)?;
     validate_source_path_no_traversal(request.source_path)?;
@@ -615,6 +625,15 @@ pub async fn adopt_store_paths(
 /// from disk into Mantle's local `pathinfo.redb` + `directories.redb`, with optional
 /// zero-copy store-backed blob indexing (`AdoptBlobMode::ZeroCopy`) and parallel
 /// transitive closure discovery (`options.closure = true`).
+#[tracing::instrument(
+    skip_all,
+    fields(
+        component = "crunch_store.ingest",
+        input_paths = raw_paths.len(),
+        closure = options.closure,
+        zero_copy = (options.blob_mode == AdoptBlobMode::ZeroCopy),
+    )
+)]
 pub async fn adopt_store_paths_with_options(
     handle: &StoreHandle,
     raw_paths: &[String],
@@ -710,7 +729,7 @@ pub async fn adopt_store_paths_with_options(
             pending_entries.push((item.unique_idx, entry));
         }
 
-        handle.put_path_infos_batch(path_infos).await?;
+        commit_path_infos_redb_batch(handle, path_infos).await?;
         for (unique_idx, entry) in pending_entries {
             resolved_entries[unique_idx] = Some(entry);
         }
@@ -1013,6 +1032,16 @@ async fn discover_and_observe_adopt_closure(
     Ok((resolved_entries, all_completed, skipped_already_present_count))
 }
 
+#[tracing::instrument(
+    name = "adopt_redb_commit",
+    skip_all,
+    fields(component = "crunch_store.ingest", path_count = path_infos.len())
+)]
+async fn commit_path_infos_redb_batch(handle: &StoreHandle, path_infos: Vec<PathInfo>) -> Result<(), Error> {
+    handle.put_path_infos_batch(path_infos).await
+}
+
+#[tracing::instrument(skip_all, fields(component = "crunch_store.ingest"))]
 async fn build_store_ref_index_async(canonical_store_root: &Arc<PathBuf>) -> Result<Arc<StoreRefIndex>, Error> {
     let index_root = canonical_store_root.as_ref().clone();
     let store_index = tokio::task::spawn_blocking(move || index_store_entries(&index_root))
@@ -1096,6 +1125,11 @@ fn adopt_worker_count(task_count: usize) -> usize {
     cores.min(task_count.max(1))
 }
 
+#[tracing::instrument(
+    name = "adopt_batch_prevalidate",
+    skip_all,
+    fields(component = "crunch_store.ingest", raw_path_count = raw_paths.len())
+)]
 fn prevalidate_and_dedup_adopt_paths(
     raw_paths: &[String],
     store_dir: &str,
@@ -1202,6 +1236,10 @@ async fn probe_existing_adopt_targets(
     Ok((resolved, to_adopt, skipped_already_present_count))
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(component = "crunch_store.ingest", path_count = to_adopt.len(), worker_count)
+)]
 async fn observe_and_upload_adopt_batch(
     to_adopt: Vec<PendingAdoptTarget>,
     store_index: Arc<StoreRefIndex>,
@@ -1273,31 +1311,44 @@ fn spawn_adopt_worker(
     let blob_service = blob_service.clone();
     let canonical_store_root = canonical_store_root.clone();
     let dedup_blobs = dedup_blobs.clone();
-    join_set.spawn(async move {
-        let observed = tokio::task::spawn_blocking(move || {
-            observe_adopt_path_sync(target, &store_index, &dedup_blobs, &canonical_store_root, blob_mode)
-        })
-        .await
-        .map_err(|error| Error::Store(format!("adopt observation worker join error: {error}")))??;
+    let parent_span = tracing::Span::current();
+    join_set.spawn(
+        async move {
+            let blocking_span = tracing::Span::current();
+            let observed = tokio::task::spawn_blocking(move || {
+                let _entered = blocking_span.enter();
+                observe_adopt_path_sync(target, &store_index, &dedup_blobs, &canonical_store_root, blob_mode)
+            })
+            .await
+            .map_err(|error| Error::Store(format!("adopt observation worker join error: {error}")))??;
 
-        if blob_mode == AdoptBlobMode::CopyBlobs {
-            upload_observed_blobs(&blob_service, observed.blobs_to_upload).await?;
-        } else {
-            assert!(observed.blobs_to_upload.is_empty(), "zero-copy adopt must never enqueue payload blob uploads");
+            if blob_mode == AdoptBlobMode::CopyBlobs {
+                upload_observed_blobs(&blob_service, observed.blobs_to_upload).await?;
+            } else {
+                assert!(observed.blobs_to_upload.is_empty(), "zero-copy adopt must never enqueue payload blob uploads");
+            }
+            Ok(CompletedAdoptPath {
+                unique_idx: observed.unique_idx,
+                store_path: observed.store_path,
+                logical_path: observed.logical_path,
+                root_node: observed.root_node,
+                directories_ltr: observed.directories_ltr,
+                summary: observed.summary,
+                references: observed.references,
+                store_backed_blobs: observed.store_backed_blobs,
+            })
         }
-        Ok(CompletedAdoptPath {
-            unique_idx: observed.unique_idx,
-            store_path: observed.store_path,
-            logical_path: observed.logical_path,
-            root_node: observed.root_node,
-            directories_ltr: observed.directories_ltr,
-            summary: observed.summary,
-            references: observed.references,
-            store_backed_blobs: observed.store_backed_blobs,
-        })
-    });
+        .instrument(parent_span),
+    );
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(
+        component = "crunch_store.ingest",
+        zero_copy = (blob_mode == AdoptBlobMode::ZeroCopy),
+    )
+)]
 fn observe_adopt_path_sync(
     target: PendingAdoptTarget,
     store_index: &StoreRefIndex,
@@ -1706,6 +1757,11 @@ async fn upload_single_observed_blob(
     Ok(())
 }
 
+#[tracing::instrument(
+    name = "adopt_commit_directories_batch",
+    skip_all,
+    fields(component = "crunch_store.ingest", completed_count = completed.len())
+)]
 async fn commit_directories_batch(
     directory_service: &Arc<dyn DirectoryService>,
     completed: &[CompletedAdoptPath],
@@ -1890,6 +1946,7 @@ fn validate_ingest_root_metadata(path: &Path, operation: &str) -> Result<(), Err
     Ok(())
 }
 
+#[tracing::instrument(name = "add_path_redb_commit", skip_all, fields(component = "crunch_store.ingest"))]
 async fn persist_or_verify_added_path(handle: &StoreHandle, input: &PersistAddedPath<'_>) -> Result<bool, Error> {
     let existing = handle.pathinfo_service().get(*input.store_path.digest()).await.map_err(|error| {
         Error::PathInfoService(format!("checking existing PathInfo for '{}': {error}", input.store_path))

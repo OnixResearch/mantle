@@ -302,7 +302,7 @@ pub fn main() -> ExitCode {
         eprintln!("error: '--evaluation-stream' cannot be used with '--json'");
         return ExitCode::from(2);
     }
-    init_tracing(&args);
+    let _tracing_guard = init_tracing(&args);
 
     let is_json_error_output = args.json;
     debug_assert_eq!(is_json_error_output, args.json);
@@ -331,26 +331,126 @@ fn has_conflicting_machine_output_modes(args: &Args) -> bool {
     args.json && matches!(&args.command, Command::Build { opts, .. } if opts.evaluation_stream)
 }
 
-fn init_tracing(args: &Args) {
-    let is_log_requested = args.verbose || args.log_level.is_some() || ambient_env::is_rust_log_requested();
-    let format = mantle_application_contract::output_format(args.json);
-    let decision = mantle_application_contract::logging_decision(format, is_log_requested);
-    if !decision.is_initialized {
-        return;
+struct ComponentSpanLayer {
+    collector: crunch_store::observability::ComponentSpanCollector,
+}
+
+impl ComponentSpanLayer {
+    fn new(collector: crunch_store::observability::ComponentSpanCollector) -> Self {
+        Self { collector }
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for ComponentSpanLayer
+where S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let parent_raw_id = if let Some(parent) = attrs.parent() {
+            Some(parent.into_u64())
+        } else if attrs.is_contextual() {
+            ctx.current_span().id().map(tracing::span::Id::into_u64)
+        } else {
+            None
+        };
+        self.collector.on_new_span(id.into_u64(), attrs, parent_raw_id);
     }
 
-    let level = args.log_level.as_deref().map(|value| value.parse().unwrap_or(tracing::Level::INFO)).unwrap_or(
-        if args.verbose {
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.collector.on_record(id.into_u64(), values);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.collector.on_enter(id.into_u64());
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.collector.on_exit(id.into_u64());
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if *event.metadata().level() == tracing::Level::ERROR
+            && let Some(current_id) = ctx.current_span().id()
+        {
+            self.collector.mark_span_error(current_id.into_u64());
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.collector.on_close(id.into_u64());
+    }
+}
+
+fn resolve_tracing_level(args: &Args) -> tracing::Level {
+    args.log_level
+        .as_deref()
+        .map(|value| value.parse().unwrap_or(tracing::Level::INFO))
+        .unwrap_or(if args.verbose {
             tracing::Level::DEBUG
         } else {
             tracing::Level::WARN
-        },
-    );
+        })
+}
 
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive(level.into()))
-        .with_writer(std::io::stderr)
-        .init();
+fn init_tracing(args: &Args) -> Option<crunch_store::observability::OtelTraceGuard> {
+    let otel_trace_out = std::env::var_os(crunch_store::observability::OTEL_TRACE_OUT_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let otel_summary = std::env::var(crunch_store::observability::OTEL_SUMMARY_ENV)
+        .ok()
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"));
+    let is_otel_requested = otel_trace_out.is_some() || otel_summary;
+
+    let is_log_requested = args.verbose || args.log_level.is_some() || ambient_env::is_rust_log_requested();
+    let format = mantle_application_contract::output_format(args.json);
+    let decision = mantle_application_contract::logging_decision(format, is_log_requested);
+    if !decision.is_initialized && !is_otel_requested {
+        return None;
+    }
+
+    let level = resolve_tracing_level(args);
+    if !is_otel_requested {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive(level.into()))
+            .with_writer(std::io::stderr)
+            .init();
+        return None;
+    }
+
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let trace_headers = ambient_env::read_ambient_trace_headers();
+    let collector =
+        crunch_store::observability::ComponentSpanCollector::from_traceparent(trace_headers.traceparent.as_deref());
+
+    if decision.is_initialized {
+        let fmt_filter = tracing_subscriber::EnvFilter::from_default_env().add_directive(level.into());
+        let fmt_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(fmt_filter);
+        let otel_layer =
+            ComponentSpanLayer::new(collector.clone()).with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+        let _ = tracing_subscriber::registry().with(fmt_layer).with(otel_layer).try_init();
+    } else {
+        let otel_layer =
+            ComponentSpanLayer::new(collector.clone()).with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+        let _ = tracing_subscriber::registry().with(otel_layer).try_init();
+    }
+
+    Some(crunch_store::observability::OtelTraceGuard::new(
+        collector,
+        otel_trace_out,
+        otel_summary && !args.json,
+    ))
 }
 
 #[derive(Debug, Clone)]
