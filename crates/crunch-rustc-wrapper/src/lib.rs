@@ -3739,6 +3739,22 @@ fn common_destination_parent(contracts: &[WrapperOutputContract]) -> Result<Path
     Ok(parent)
 }
 
+fn resolve_compiler_path(compiler: &OsString) -> PathBuf {
+    let path = PathBuf::from(compiler);
+    let located = if !path.is_absolute() && path.components().count() == 1 {
+        std::env::var_os("PATH")
+            .and_then(|entries| {
+                std::env::split_paths(&entries)
+                    .map(|directory| directory.join(&path))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or(path.clone())
+    } else {
+        path
+    };
+    std::fs::canonicalize(&located).unwrap_or(located)
+}
+
 fn build_client_request(
     policy: &WrapperDaemonPolicy,
     compiler: &OsString,
@@ -3746,7 +3762,8 @@ fn build_client_request(
 ) -> Result<WrapperRequest, Error> {
     assert!(!arguments.is_empty());
     assert!(!policy.policy_id.is_empty());
-    let real_compiler_path = compiler
+    let resolved_compiler = resolve_compiler_path(compiler);
+    let real_compiler_path = resolved_compiler
         .to_str()
         .ok_or_else(|| Error::Policy("rustc-wrapper-compiler-path-not-utf8".to_string()))?
         .to_string();
