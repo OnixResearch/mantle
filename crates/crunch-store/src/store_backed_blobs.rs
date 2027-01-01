@@ -41,6 +41,7 @@ use crate::Error;
 
 /// On-disk filename of the compact store-backed blob index inside `<state_dir>`.
 pub const STORE_BACKED_BLOBS_INDEX_FILENAME: &str = "store-backed-blobs.index";
+const STORE_BACKED_BLOBS_INDEX_LOCK_FILENAME: &str = "store-backed-blobs.index.lock";
 
 const INDEX_MAGIC: &[u8; 12] = b"MANTLEZCB1\0\0";
 const INDEX_VERSION_V1: u32 = 1;
@@ -51,6 +52,27 @@ const MAX_STORE_BACKED_INDEX_ENTRIES: usize = 4_000_000;
 const MAX_RELATIVE_PATH_BYTES: usize = 4_096;
 const INDEX_ACTOR_CHANNEL_CAPACITY: usize = 128;
 const FORCE_FULL_BLOB_REHASH_ENV: &str = "MANTLE_FORCE_FULL_BLOB_REHASH";
+/// Minimum age (in seconds) of a file's `ctime` before admitting an
+/// `ImmutableStatStamp` (racy-git protection against coarse filesystem
+/// timestamp granularity).
+const MIN_IMMUTABLE_STAMP_CTIME_AGE_SECS: u64 = 1;
+const BLOB_VERIFY_READ_BUFFER_BYTES: usize = 65_536;
+
+/// Result of a fast-path immutable stat-stamp check on one `StoreBackedBlobService` layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FastStatCheck {
+    /// The digest is served by this layer's store-backed file and its
+    /// `ImmutableStatStamp` matched 100% (read-only regular file, exact length,
+    /// unchanged `(dev, ino, mtime, ctime)`).
+    Hit,
+    /// The digest is owned by this layer (either in `self.inner` or in this
+    /// layer's store-backed index) and MUST undergo full verification; callers
+    /// MUST stop iterating lower overlay base layers.
+    MustFullVerify,
+    /// The digest is not present in this layer at all; callers may check the
+    /// next overlay base layer.
+    NotInLayer,
+}
 
 /// Tamper-evident filesystem metadata stamp captured for a strictly read-only
 /// (`mode & 0o222 == 0` on Unix) regular file whose full BLAKE3 digest was
@@ -69,7 +91,7 @@ pub struct ImmutableStatStamp {
 }
 
 impl ImmutableStatStamp {
-    fn from_readonly_regular_metadata(meta: &fs::Metadata) -> Option<Self> {
+    pub(crate) fn from_readonly_regular_metadata(meta: &fs::Metadata) -> Option<Self> {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return None;
         }
@@ -96,6 +118,42 @@ impl ImmutableStatStamp {
             None
         }
     }
+
+    /// Produce an fd-verified `ImmutableStatStamp` from `fstat` snapshots taken
+    /// immediately before and after streaming-hashing the same open file
+    /// descriptor, enforcing the racy-git age guard (`ctime <= now - 1s`).
+    pub fn from_verified_fd_pair(pre_fstat: &fs::Metadata, post_fstat: &fs::Metadata, now: SystemTime) -> Option<Self> {
+        if pre_fstat.len() != post_fstat.len() {
+            return None;
+        }
+        let pre_stamp = Self::from_readonly_regular_metadata(pre_fstat)?;
+        let post_stamp = Self::from_readonly_regular_metadata(post_fstat)?;
+        if pre_stamp != post_stamp {
+            return None;
+        }
+        if !stamp_ctime_satisfies_age_guard(&post_stamp, now) {
+            return None;
+        }
+        Some(post_stamp)
+    }
+}
+
+fn stamp_ctime_satisfies_age_guard(stamp: &ImmutableStatStamp, now: SystemTime) -> bool {
+    if stamp.ctime_secs < 0 {
+        return false;
+    }
+    let Ok(now_since_epoch) = now.duration_since(SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let Ok(now_secs) = i64::try_from(now_since_epoch.as_secs()) else {
+        return false;
+    };
+    let now_nanos = now_since_epoch.subsec_nanos();
+    let age_secs = i64::try_from(MIN_IMMUTABLE_STAMP_CTIME_AGE_SECS).unwrap_or(1);
+    let Some(cutoff_secs) = now_secs.checked_sub(age_secs) else {
+        return false;
+    };
+    (stamp.ctime_secs, stamp.ctime_nanos) <= (cutoff_secs, now_nanos)
 }
 
 /// One immutable on-disk file location backing a castore BLAKE3 blob digest.
@@ -106,12 +164,10 @@ pub struct StoreBackedBlobRecord {
     pub relative_path: String,
     /// Exact observed file length in bytes.
     pub size: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct IndexedBlobEntry {
-    record: StoreBackedBlobRecord,
-    immutable_stat_stamp: Option<ImmutableStatStamp>,
+    /// Optional fd-verified immutable stat stamp captured during streaming
+    /// BLAKE3 verification on the same open file descriptor.
+    #[serde(default)]
+    pub immutable_stat_stamp: Option<ImmutableStatStamp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,13 +230,45 @@ impl IndexDiskStamp {
 /// concurrent `register_batch` disk writes, fsyncs, or on-disk index reloads.
 #[derive(Default)]
 struct StoreBackedBlobIndex {
-    entries: HashMap<[u8; 32], IndexedBlobEntry>,
+    entries: HashMap<[u8; 32], StoreBackedBlobRecord>,
     disk_stamp: Option<IndexDiskStamp>,
     checked_disk: bool,
 }
 
 pub(crate) type VerifiedStampUpdate = ([u8; 32], String, u64, ImmutableStatStamp);
-type LoadedIndexEntries = (HashMap<[u8; 32], IndexedBlobEntry>, Option<IndexDiskStamp>);
+type LoadedIndexEntries = (HashMap<[u8; 32], StoreBackedBlobRecord>, Option<IndexDiskStamp>);
+
+struct IndexFileLock {
+    file: fs::File,
+}
+
+impl IndexFileLock {
+    fn acquire(state_dir: &Path) -> Result<Self, Error> {
+        use fs2::FileExt as _;
+
+        let lock_path = state_dir.join(STORE_BACKED_BLOBS_INDEX_LOCK_FILENAME);
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.create(true).read(true).write(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = open_opts.open(&lock_path).map_err(|err| {
+            Error::BlobService(format!("opening store-backed blob index lock '{}': {err}", lock_path.display()))
+        })?;
+        file.lock_exclusive().map_err(|err| {
+            Error::BlobService(format!("locking store-backed blob index '{}': {err}", lock_path.display()))
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IndexFileLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
 
 enum IndexActorCommand {
     RegisterBatch {
@@ -193,8 +281,30 @@ enum IndexActorCommand {
     },
     BackfillStamps {
         stamps: Vec<VerifiedStampUpdate>,
-        reply: std_mpsc::SyncSender<()>,
+        reply: tokio::sync::oneshot::Sender<()>,
     },
+    FlushBackfill {
+        reply: tokio::sync::oneshot::Sender<Result<(), Error>>,
+    },
+}
+
+fn merge_backfilled_stamps_into(
+    target: &mut HashMap<[u8; 32], StoreBackedBlobRecord>,
+    source: &HashMap<[u8; 32], StoreBackedBlobRecord>,
+) -> bool {
+    let mut merged_any = false;
+    for (key, in_mem) in source {
+        if let Some(stamp) = in_mem.immutable_stat_stamp
+            && let Some(target_entry) = target.get_mut(key)
+            && target_entry.immutable_stat_stamp.is_none()
+            && target_entry.relative_path == in_mem.relative_path
+            && target_entry.size == in_mem.size
+        {
+            target_entry.immutable_stat_stamp = Some(stamp);
+            merged_any = true;
+        }
+    }
+    merged_any
 }
 
 fn run_index_writer_actor(
@@ -212,7 +322,8 @@ fn run_index_writer_actor(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             IndexActorCommand::RegisterBatch { batch, reply } => {
-                let result = apply_register_batch(&state_dir, &store_root, &index_path, &current, &batch);
+                let result =
+                    apply_register_batch(&state_dir, &store_root, &index_path, &current, dirty_backfill, &batch);
                 match result {
                     Ok((newly_added, next_snapshot)) => {
                         let published = Arc::new(next_snapshot);
@@ -233,7 +344,12 @@ fn run_index_writer_actor(
                     continue;
                 }
                 match load_index_from_disk(&index_path) {
-                    Ok((entries, disk_stamp)) => {
+                    Ok((mut entries, disk_stamp)) => {
+                        let preserved_dirty = if !read_only && dirty_backfill {
+                            merge_backfilled_stamps_into(&mut entries, &current.entries)
+                        } else {
+                            false
+                        };
                         let published = Arc::new(StoreBackedBlobIndex {
                             entries,
                             disk_stamp,
@@ -242,7 +358,7 @@ fn run_index_writer_actor(
                         snapshot_tx.send_replace(Arc::clone(&published));
                         snapshot_generation.fetch_add(1, AtomicOrdering::Release);
                         current = Arc::clone(&published);
-                        dirty_backfill = false;
+                        dirty_backfill = preserved_dirty;
                         let _ = reply.try_send(Ok(published));
                     }
                     Err(error) => {
@@ -261,7 +377,25 @@ fn run_index_writer_actor(
                     current = published;
                     dirty_backfill = true;
                 }
-                let _ = reply.try_send(());
+                let _ = reply.send(());
+            }
+            IndexActorCommand::FlushBackfill { reply } => {
+                let result = if !read_only && dirty_backfill {
+                    match flush_backfilled_stamps(&state_dir, &index_path, &current) {
+                        Ok(next_snapshot) => {
+                            let published = Arc::new(next_snapshot);
+                            snapshot_tx.send_replace(Arc::clone(&published));
+                            snapshot_generation.fetch_add(1, AtomicOrdering::Release);
+                            current = published;
+                            dirty_backfill = false;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
             }
         }
     }
@@ -280,8 +414,8 @@ fn apply_backfill_stamps(
     for (digest_key, relative_path, size, stamp) in stamps {
         if let Some(entry) = staged.get_mut(digest_key)
             && entry.immutable_stat_stamp.is_none()
-            && entry.record.relative_path == *relative_path
-            && entry.record.size == *size
+            && entry.relative_path == *relative_path
+            && entry.size == *size
         {
             entry.immutable_stat_stamp = Some(*stamp);
             updated = true;
@@ -297,23 +431,24 @@ fn apply_backfill_stamps(
     })
 }
 
-fn flush_backfilled_stamps(state_dir: &Path, index_path: &Path, current: &StoreBackedBlobIndex) -> Result<(), Error> {
-    let (mut disk_entries, _) = load_index_from_disk(index_path)?;
-    let mut merged_any = false;
-    for (key, in_mem) in &current.entries {
-        if let Some(stamp) = in_mem.immutable_stat_stamp
-            && let Some(disk_entry) = disk_entries.get_mut(key)
-            && disk_entry.immutable_stat_stamp.is_none()
-            && disk_entry.record == in_mem.record
-        {
-            disk_entry.immutable_stat_stamp = Some(stamp);
-            merged_any = true;
-        }
-    }
-    if merged_any {
-        let _ = persist_index_atomically(state_dir, index_path, &disk_entries)?;
-    }
-    Ok(())
+fn flush_backfilled_stamps(
+    state_dir: &Path,
+    index_path: &Path,
+    current: &StoreBackedBlobIndex,
+) -> Result<StoreBackedBlobIndex, Error> {
+    let _lock = IndexFileLock::acquire(state_dir)?;
+    let (mut disk_entries, disk_stamp) = load_index_from_disk(index_path)?;
+    let merged_any = merge_backfilled_stamps_into(&mut disk_entries, &current.entries);
+    let final_stamp = if merged_any {
+        persist_index_atomically(state_dir, index_path, &disk_entries)?
+    } else {
+        disk_stamp
+    };
+    Ok(StoreBackedBlobIndex {
+        entries: disk_entries,
+        disk_stamp: final_stamp,
+        checked_disk: true,
+    })
 }
 
 fn apply_register_batch(
@@ -321,15 +456,16 @@ fn apply_register_batch(
     store_root: &Path,
     index_path: &Path,
     current: &StoreBackedBlobIndex,
+    dirty_backfill: bool,
     batch: &[(B3Digest, StoreBackedBlobRecord)],
 ) -> Result<(usize, StoreBackedBlobIndex), Error> {
-    // Ensure any existing on-disk index entries are merged before rewriting.
-    let mut staged = if !current.checked_disk {
-        let (disk_entries, _) = load_index_from_disk(index_path)?;
-        disk_entries
-    } else {
-        current.entries.clone()
-    };
+    let _lock = IndexFileLock::acquire(state_dir)?;
+    // Always load the authoritative on-disk index under the advisory lock so
+    // concurrent processes never lose updates across read-modify-write cycles.
+    let (mut staged, _) = load_index_from_disk(index_path)?;
+    if dirty_backfill {
+        let _ = merge_backfilled_stamps_into(&mut staged, &current.entries);
+    }
 
     let canonical_store_root = fs::canonicalize(store_root).ok();
     let mut newly_added: usize = 0;
@@ -339,26 +475,24 @@ fn apply_register_batch(
             .try_into()
             .map_err(|_| Error::BlobService("store-backed blob digest did not have 32 bytes".to_string()))?;
         if let Some(existing) = staged.get_mut(&key) {
-            if existing.record.size != record.size {
+            if existing.size != record.size {
                 return Err(Error::BlobService(format!(
                     "store-backed blob size conflict for {}: existing={} bytes ({}), new={} bytes ({})",
-                    digest, existing.record.size, existing.record.relative_path, record.size, record.relative_path
+                    digest, existing.size, existing.relative_path, record.size, record.relative_path
                 )));
             }
             let existing_live = canonical_store_root
                 .as_deref()
-                .and_then(|root| resolve_verified_file_with_root(root, &existing.record).ok().flatten());
-            if let Some((_, meta)) = existing_live {
-                if existing.immutable_stat_stamp.is_none() && existing.record.relative_path == record.relative_path {
-                    existing.immutable_stat_stamp = ImmutableStatStamp::from_readonly_regular_metadata(&meta);
+                .and_then(|root| resolve_verified_file_with_root(root, existing).ok().flatten());
+            if existing_live.is_some() {
+                if existing.immutable_stat_stamp.is_none()
+                    && existing.relative_path == record.relative_path
+                    && record.immutable_stat_stamp.is_some()
+                {
+                    existing.immutable_stat_stamp = record.immutable_stat_stamp;
                 }
             } else {
-                let immutable_stat_stamp =
-                    capture_immutable_stat_stamp_with_root(canonical_store_root.as_deref(), record);
-                *existing = IndexedBlobEntry {
-                    record: record.clone(),
-                    immutable_stat_stamp,
-                };
+                *existing = record.clone();
             }
         } else {
             if staged.len() >= MAX_STORE_BACKED_INDEX_ENTRIES {
@@ -366,11 +500,7 @@ fn apply_register_batch(
                     "store-backed blob index exceeds limit {MAX_STORE_BACKED_INDEX_ENTRIES}"
                 )));
             }
-            let immutable_stat_stamp = capture_immutable_stat_stamp_with_root(canonical_store_root.as_deref(), record);
-            staged.insert(key, IndexedBlobEntry {
-                record: record.clone(),
-                immutable_stat_stamp,
-            });
+            staged.insert(key, record.clone());
             newly_added = newly_added.saturating_add(1);
         }
     }
@@ -381,15 +511,6 @@ fn apply_register_batch(
         disk_stamp: new_stamp,
         checked_disk: true,
     }))
-}
-
-fn capture_immutable_stat_stamp_with_root(
-    canonical_store_root: Option<&Path>,
-    record: &StoreBackedBlobRecord,
-) -> Option<ImmutableStatStamp> {
-    let root = canonical_store_root?;
-    let (_, meta) = resolve_verified_file_with_root(root, record).ok()??;
-    ImmutableStatStamp::from_readonly_regular_metadata(&meta)
 }
 
 /// `BlobService` adapter that serves zero-copy adopted file blobs directly from
@@ -423,10 +544,12 @@ impl std::fmt::Debug for StoreBackedBlobService {
 
 impl Drop for StoreBackedBlobService {
     fn drop(&mut self) {
+        // Detach the background writer actor instead of calling `join()` so
+        // dropping a `StoreBackedBlobService` on a Tokio worker thread never
+        // blocks on best-effort backfill flock/fsync I/O. (`register_batch` is
+        // already durable before returning via its reply channel.)
         self.actor_tx.take();
-        if let Some(handle) = self.actor_thread.take() {
-            let _ = handle.join();
-        }
+        let _ = self.actor_thread.take();
     }
 }
 
@@ -531,7 +654,7 @@ impl StoreBackedBlobService {
         }
     }
 
-    fn reload_entry_if_disk_changed(&self, key: &[u8; 32]) -> io::Result<Option<IndexedBlobEntry>> {
+    fn reload_entry_if_disk_changed(&self, key: &[u8; 32]) -> io::Result<Option<StoreBackedBlobRecord>> {
         let observed_stamp = self.observe_index_stamp()?;
         // Lock-free fast path: if the current RCU snapshot already checked disk at this
         // exact inode/size/mtime stamp, serve the lookup without messaging the writer actor.
@@ -555,7 +678,7 @@ impl StoreBackedBlobService {
         Ok(refreshed.entries.get(key).cloned())
     }
 
-    fn lookup_entry(&self, digest: &B3Digest) -> io::Result<Option<IndexedBlobEntry>> {
+    fn lookup_entry(&self, digest: &B3Digest) -> io::Result<Option<StoreBackedBlobRecord>> {
         let key: [u8; 32] = digest
             .as_slice()
             .try_into()
@@ -582,12 +705,12 @@ impl StoreBackedBlobService {
         resolve_verified_file_with_metadata_under(&self.store_root, record)
     }
 
-    fn resolve_digest_file(&self, digest: &B3Digest) -> io::Result<Option<(PathBuf, u64)>> {
+    fn resolve_digest_entry(&self, digest: &B3Digest) -> io::Result<Option<(PathBuf, StoreBackedBlobRecord)>> {
         let Some(entry) = self.lookup_entry(digest)? else {
             return Ok(None);
         };
-        if let Some((path, _)) = self.resolve_verified_file_with_metadata(&entry.record)? {
-            return Ok(Some((path, entry.record.size)));
+        if let Some((path, _)) = self.resolve_verified_file_with_metadata(&entry)? {
+            return Ok(Some((path, entry)));
         }
         // Cached backing path disappeared (e.g. nix-collect-garbage) or mutated;
         // check if another writer refreshed the on-disk index to a live path.
@@ -601,56 +724,64 @@ impl StoreBackedBlobService {
         if refreshed == entry {
             return Ok(None);
         }
-        let Some((path, _)) = self.resolve_verified_file_with_metadata(&refreshed.record)? else {
+        let Some((path, _)) = self.resolve_verified_file_with_metadata(&refreshed)? else {
             return Ok(None);
         };
-        Ok(Some((path, refreshed.record.size)))
+        Ok(Some((path, refreshed)))
     }
 
     /// Fast tamper-evident completeness check for strictly read-only store-backed blobs.
     ///
-    /// Returns `Ok(Some(true))` **ONLY** when:
-    /// - `MANTLE_FORCE_FULL_BLOB_REHASH` is NOT set (`"1"` or `"true"`),
-    /// - an indexed store-backed record exists with a recorded `ImmutableStatStamp` and matching
-    ///   `declared_size`,
-    /// - the backing path resolves with no symlinks under canonical `store_root` to a regular file
-    ///   of length `declared_size`,
-    /// - on Unix, the file has NO write bits (`mode & 0o222 == 0`) AND `(dev, ino, mtime_secs,
-    ///   mtime_nanos, ctime_secs, ctime_nanos)` matches the recorded stamp identically.
-    ///
-    /// Returns `Ok(None)` in ALL other cases so callers fall back to full
-    /// streaming BLAKE3 verification (and fail closed on any tampering).
-    pub fn verify_immutable_blob_stat_fast(&self, digest: &B3Digest, declared_size: u64) -> io::Result<Option<bool>> {
-        if force_full_blob_rehash_enabled() {
-            return Ok(None);
+    /// Returns:
+    /// - `Ok(FastStatCheck::MustFullVerify)` if `self.inner` (`<state_dir>/blobs`) contains
+    ///   `digest` (shadowing any store-backed file), OR if `digest` is indexed in this layer and
+    ///   `MANTLE_FORCE_FULL_BLOB_REHASH` is set or the backing file's `ImmutableStatStamp` is
+    ///   missing/invalidated/tampered/deleted.
+    /// - `Ok(FastStatCheck::NotInLayer)` if `digest` is neither in `self.inner` nor in this layer's
+    ///   store-backed index (callers may check the next base layer).
+    /// - `Ok(FastStatCheck::Hit)` **ONLY** when `digest` is not shadowed by `self.inner`,
+    ///   `MANTLE_FORCE_FULL_BLOB_REHASH` is unset, an indexed record exists with a recorded
+    ///   `ImmutableStatStamp` and matching `declared_size`, and the backing regular read-only
+    ///   (`mode & 0o222 == 0`) file matches `(dev, ino, mtime, ctime)` and `len == declared_size`
+    ///   100%.
+    pub async fn verify_immutable_blob_stat_fast(
+        &self,
+        digest: &B3Digest,
+        declared_size: u64,
+    ) -> io::Result<FastStatCheck> {
+        if self.inner.has(digest).await? {
+            return Ok(FastStatCheck::MustFullVerify);
         }
         let Some(entry) = self.lookup_entry(digest)? else {
-            return Ok(None);
+            return Ok(FastStatCheck::NotInLayer);
         };
+        if force_full_blob_rehash_enabled() {
+            return Ok(FastStatCheck::MustFullVerify);
+        }
         if self.entry_matches_immutable_stamp(&entry, declared_size)? {
-            return Ok(Some(true));
+            return Ok(FastStatCheck::Hit);
         }
         let key: [u8; 32] = digest
             .as_slice()
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid BLAKE3 digest length"))?;
         let Some(refreshed) = self.reload_entry_if_disk_changed(&key)? else {
-            return Ok(None);
+            return Ok(FastStatCheck::MustFullVerify);
         };
         if refreshed != entry && self.entry_matches_immutable_stamp(&refreshed, declared_size)? {
-            return Ok(Some(true));
+            return Ok(FastStatCheck::Hit);
         }
-        Ok(None)
+        Ok(FastStatCheck::MustFullVerify)
     }
 
-    fn entry_matches_immutable_stamp(&self, entry: &IndexedBlobEntry, declared_size: u64) -> io::Result<bool> {
+    fn entry_matches_immutable_stamp(&self, entry: &StoreBackedBlobRecord, declared_size: u64) -> io::Result<bool> {
         let Some(recorded_stamp) = entry.immutable_stat_stamp else {
             return Ok(false);
         };
-        if entry.record.size != declared_size {
+        if entry.size != declared_size {
             return Ok(false);
         }
-        let Some((_path, meta)) = self.resolve_verified_file_with_metadata(&entry.record)? else {
+        let Some((_path, meta)) = self.resolve_verified_file_with_metadata(entry)? else {
             return Ok(false);
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() != declared_size {
@@ -659,43 +790,133 @@ impl StoreBackedBlobService {
         Ok(ImmutableStatStamp::from_readonly_regular_metadata(&meta) == Some(recorded_stamp))
     }
 
-    /// Capture a candidate read-only stat stamp for an unstamped store-backed entry
-    /// so a caller can backfill it after a full streaming BLAKE3 check succeeds.
-    pub(crate) async fn snapshot_readonly_stat_stamp_for_backfill(
+    /// Stream-verify a store-backed blob directly from a single `O_NOFOLLOW` file
+    /// descriptor, capturing `pre_fstat` and `post_fstat` on that same fd for
+    /// TOCTOU-free immutable stat-stamp backfill.
+    ///
+    /// Returns:
+    /// - `Ok(None)` if `self.inner` contains `digest` (caller should verify via the general
+    ///   `BlobService` path).
+    /// - `Ok(Some((false, None)))` if the backing file is missing, tampered, or fails BLAKE3 /
+    ///   declared-size / recorded-stamp verification.
+    /// - `Ok(Some((true, maybe_stamp)))` if full streaming BLAKE3 verification succeeded, with an
+    ///   optional fd-verified backfill stamp when the entry was unstamped and satisfies the
+    ///   racy-git age guard.
+    pub(crate) async fn verify_store_backed_file_and_capture_stamp(
         &self,
         digest: &B3Digest,
         declared_size: u64,
-    ) -> io::Result<Option<(String, ImmutableStatStamp)>> {
-        if self.read_only || force_full_blob_rehash_enabled() {
+        now: SystemTime,
+    ) -> Result<Option<(bool, Option<VerifiedStampUpdate>)>, Error> {
+        use tokio::io::AsyncReadExt as _;
+
+        if self
+            .inner
+            .has(digest)
+            .await
+            .map_err(|e| Error::BlobService(format!("completeness inner blob check: {e}")))?
+        {
             return Ok(None);
         }
-        let Some(entry) = self.lookup_entry(digest)? else {
-            return Ok(None);
+        let Some((path, entry)) = self
+            .resolve_digest_entry(digest)
+            .map_err(|e| Error::BlobService(format!("completeness store-backed resolve: {e}")))?
+        else {
+            return Ok(Some((false, None)));
         };
-        if entry.immutable_stat_stamp.is_some() || entry.record.size != declared_size {
-            return Ok(None);
+        if entry.size != declared_size {
+            return Ok(Some((false, None)));
         }
-        if self.inner.has(digest).await? {
-            return Ok(None);
+
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(target_os = "linux")]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let mut file = match open_opts.open(&path).await {
+            Ok(file) => file,
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(Some((false, None)));
+            }
+            #[cfg(target_os = "linux")]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(Some((false, None))),
+            Err(err) => {
+                return Err(Error::BlobService(format!("completeness store-backed open: {err}")));
+            }
+        };
+
+        let pre_fstat = file
+            .metadata()
+            .await
+            .map_err(|e| Error::BlobService(format!("completeness store-backed pre-fstat: {e}")))?;
+        if !pre_fstat.is_file() || pre_fstat.len() != declared_size {
+            return Ok(Some((false, None)));
         }
-        let Some((_path, meta)) = self.resolve_verified_file_with_metadata(&entry.record)? else {
-            return Ok(None);
+        if let Some(recorded_stamp) = entry.immutable_stat_stamp
+            && ImmutableStatStamp::from_readonly_regular_metadata(&pre_fstat) != Some(recorded_stamp)
+        {
+            return Ok(Some((false, None)));
+        }
+
+        let mut buffer = vec![0u8; BLOB_VERIFY_READ_BUFFER_BYTES];
+        let mut total_size_bytes = 0u64;
+        let mut hasher = blake3::Hasher::new();
+        let mut reached_eof = false;
+        for _read_index in 0..=declared_size {
+            let read_byte_count = file
+                .read(&mut buffer)
+                .await
+                .map_err(|e| Error::BlobService(format!("completeness store-backed read: {e}")))?;
+            if read_byte_count == 0 {
+                reached_eof = true;
+                break;
+            }
+            hasher.update(&buffer[..read_byte_count]);
+            let read_byte_count = u64::try_from(read_byte_count)
+                .map_err(|_| Error::BlobService("completeness store-backed read size overflow".to_string()))?;
+            total_size_bytes = total_size_bytes
+                .checked_add(read_byte_count)
+                .ok_or_else(|| Error::BlobService("completeness store-backed size overflow".to_string()))?;
+            if total_size_bytes > declared_size {
+                return Ok(Some((false, None)));
+            }
+        }
+        if !reached_eof || total_size_bytes != declared_size {
+            return Ok(Some((false, None)));
+        }
+        let observed_digest = B3Digest::from(hasher.finalize().as_bytes());
+        if observed_digest != *digest {
+            return Ok(Some((false, None)));
+        }
+
+        let post_fstat = file
+            .metadata()
+            .await
+            .map_err(|e| Error::BlobService(format!("completeness store-backed post-fstat: {e}")))?;
+        let backfill = if !self.read_only
+            && entry.immutable_stat_stamp.is_none()
+            && !force_full_blob_rehash_enabled()
+            && let Some(stamp) = ImmutableStatStamp::from_verified_fd_pair(&pre_fstat, &post_fstat, now)
+        {
+            let digest_key: [u8; 32] = digest
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::BlobService("completeness store-backed invalid digest length".to_string()))?;
+            Some((digest_key, entry.relative_path, declared_size, stamp))
+        } else {
+            None
         };
-        let Some(stamp) = ImmutableStatStamp::from_readonly_regular_metadata(&meta) else {
-            return Ok(None);
-        };
-        Ok(Some((entry.record.relative_path, stamp)))
+        Ok(Some((true, backfill)))
     }
 
     /// Record immutable stat stamps newly verified by full streaming BLAKE3 checks.
-    pub(crate) fn record_verified_immutable_stamps(&self, stamps: Vec<VerifiedStampUpdate>) {
+    pub(crate) async fn record_verified_immutable_stamps(&self, stamps: Vec<VerifiedStampUpdate>) {
         if self.read_only || stamps.is_empty() {
             return;
         }
         let Some(tx) = &self.actor_tx else {
             return;
         };
-        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx
             .send(IndexActorCommand::BackfillStamps {
                 stamps,
@@ -703,8 +924,25 @@ impl StoreBackedBlobService {
             })
             .is_ok()
         {
-            let _ = reply_rx.recv();
+            let _ = reply_rx.await;
         }
+    }
+
+    /// Asynchronously flush any pending in-memory backfilled `ImmutableStatStamp`
+    /// entries to `<state_dir>/store-backed-blobs.index` under the advisory index lock.
+    pub async fn flush_backfill(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(tx) = &self.actor_tx else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(IndexActorCommand::FlushBackfill { reply: reply_tx })
+            .map_err(|_| Error::BlobService("store-backed blob index writer actor stopped".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| Error::BlobService("store-backed blob index writer actor dropped reply".to_string()))?
     }
 }
 
@@ -779,14 +1017,14 @@ impl BlobService for StoreBackedBlobService {
         if self.inner.has(digest).await? {
             return Ok(true);
         }
-        Ok(self.resolve_digest_file(digest)?.is_some())
+        Ok(self.resolve_digest_entry(digest)?.is_some())
     }
 
     async fn open_read(&self, digest: &B3Digest) -> io::Result<Option<Box<dyn BlobReader>>> {
         if let Some(reader) = self.inner.open_read(digest).await? {
             return Ok(Some(reader));
         }
-        let Some((path, expected_size)) = self.resolve_digest_file(digest)? else {
+        let Some((path, entry)) = self.resolve_digest_entry(digest)? else {
             return Ok(None);
         };
         let mut open_opts = tokio::fs::OpenOptions::new();
@@ -803,7 +1041,12 @@ impl BlobService for StoreBackedBlobService {
             Err(err) => return Err(err),
         };
         let meta = file.metadata().await?;
-        if !meta.is_file() || meta.len() != expected_size {
+        if !meta.is_file() || meta.len() != entry.size {
+            return Ok(None);
+        }
+        if let Some(recorded_stamp) = entry.immutable_stat_stamp
+            && ImmutableStatStamp::from_readonly_regular_metadata(&meta) != Some(recorded_stamp)
+        {
             return Ok(None);
         }
         Ok(Some(Box::new(file) as Box<dyn BlobReader>))
@@ -824,7 +1067,7 @@ impl BlobService for StoreBackedBlobService {
         if let Some(chunks) = self.inner.chunks(digest).await? {
             return Ok(Some(chunks));
         }
-        if self.resolve_digest_file(digest)?.is_some() {
+        if self.resolve_digest_entry(digest)?.is_some() {
             // Unchunked single blob backed directly by the immutable file on disk.
             return Ok(Some(Vec::new()));
         }
@@ -932,17 +1175,57 @@ pub(crate) fn store_backed_relative_path(canonical_store_root: &Path, file_path:
 }
 
 fn load_index_from_disk(index_path: &Path) -> Result<LoadedIndexEntries, Error> {
-    let meta = match fs::symlink_metadata(index_path) {
-        Ok(meta) => meta,
+    use std::io::Read as _;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        match fs::symlink_metadata(index_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(Error::BlobService(format!(
+                        "store-backed blob index '{}' must be a regular file",
+                        index_path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((HashMap::new(), None)),
+            Err(err) => {
+                return Err(Error::BlobService(format!(
+                    "inspecting store-backed blob index '{}': {err}",
+                    index_path.display()
+                )));
+            }
+        }
+    }
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match open_opts.open(index_path) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((HashMap::new(), None)),
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Error::BlobService(format!(
+                "store-backed blob index '{}' must not be a symlink",
+                index_path.display()
+            )));
+        }
         Err(err) => {
             return Err(Error::BlobService(format!(
-                "inspecting store-backed blob index '{}': {err}",
+                "opening store-backed blob index '{}': {err}",
                 index_path.display()
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = file.metadata().map_err(|err| {
+        Error::BlobService(format!("inspecting store-backed blob index '{}': {err}", index_path.display()))
+    })?;
+    if !meta.file_type().is_file() {
         return Err(Error::BlobService(format!(
             "store-backed blob index '{}' must be a regular file",
             index_path.display()
@@ -955,9 +1238,19 @@ fn load_index_from_disk(index_path: &Path) -> Result<LoadedIndexEntries, Error> 
             meta.len()
         )));
     }
-    let bytes = fs::read(index_path).map_err(|err| {
+    let initial_cap = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(MAX_STORE_BACKED_INDEX_BYTES.saturating_add(1)).read_to_end(&mut bytes).map_err(|err| {
         Error::BlobService(format!("reading store-backed blob index '{}': {err}", index_path.display()))
     })?;
+    let observed_len = u64::try_from(bytes.len())
+        .map_err(|_| Error::BlobService("store-backed blob index length overflowed u64".to_string()))?;
+    if observed_len > MAX_STORE_BACKED_INDEX_BYTES {
+        return Err(Error::BlobService(format!(
+            "store-backed blob index '{}' size {observed_len} exceeds limit {MAX_STORE_BACKED_INDEX_BYTES}",
+            index_path.display()
+        )));
+    }
     if bytes.len() < INDEX_HEADER_BYTES || &bytes[..12] != INDEX_MAGIC {
         return Err(Error::BlobService(format!(
             "corrupt store-backed blob index '{}': invalid magic header",
@@ -975,13 +1268,14 @@ fn decode_disk_index_entries(
     index_path: &Path,
     version: u32,
     payload: &[u8],
-) -> Result<HashMap<[u8; 32], IndexedBlobEntry>, Error> {
-    let entries: Vec<DiskIndexEntryV2> = match version {
+) -> Result<HashMap<[u8; 32], StoreBackedBlobRecord>, Error> {
+    let (entries, remainder): (Vec<DiskIndexEntryV2>, &[u8]) = match version {
         INDEX_VERSION_V1 => {
-            let v1_entries: Vec<DiskIndexEntryV1> = postcard::from_bytes(payload).map_err(|err| {
-                Error::BlobService(format!("decoding v1 store-backed blob index '{}': {err}", index_path.display()))
-            })?;
-            v1_entries
+            let (v1_entries, rest): (Vec<DiskIndexEntryV1>, &[u8]) =
+                postcard::take_from_bytes(payload).map_err(|err| {
+                    Error::BlobService(format!("decoding v1 store-backed blob index '{}': {err}", index_path.display()))
+                })?;
+            let mapped = v1_entries
                 .into_iter()
                 .map(|entry| DiskIndexEntryV2 {
                     digest: entry.digest,
@@ -989,9 +1283,10 @@ fn decode_disk_index_entries(
                     size: entry.size,
                     immutable_stat_stamp: None,
                 })
-                .collect()
+                .collect();
+            (mapped, rest)
         }
-        INDEX_VERSION_V2 => postcard::from_bytes(payload).map_err(|err| {
+        INDEX_VERSION_V2 => postcard::take_from_bytes(payload).map_err(|err| {
             Error::BlobService(format!("decoding store-backed blob index '{}': {err}", index_path.display()))
         })?,
         _ => {
@@ -1001,6 +1296,13 @@ fn decode_disk_index_entries(
             )));
         }
     };
+    if !remainder.is_empty() {
+        return Err(Error::BlobService(format!(
+            "corrupt store-backed blob index '{}': {} trailing bytes after payload",
+            index_path.display(),
+            remainder.len()
+        )));
+    }
     if entries.len() > MAX_STORE_BACKED_INDEX_ENTRIES {
         return Err(Error::BlobService(format!(
             "store-backed blob index '{}' entry count {} exceeds limit {MAX_STORE_BACKED_INDEX_ENTRIES}",
@@ -1011,13 +1313,18 @@ fn decode_disk_index_entries(
     let mut map = HashMap::with_capacity(entries.len());
     for entry in entries {
         validate_store_backed_relative_path(&entry.relative_path)?;
-        map.insert(entry.digest, IndexedBlobEntry {
-            record: StoreBackedBlobRecord {
-                relative_path: entry.relative_path,
-                size: entry.size,
-            },
+        let record = StoreBackedBlobRecord {
+            relative_path: entry.relative_path,
+            size: entry.size,
             immutable_stat_stamp: entry.immutable_stat_stamp,
-        });
+        };
+        if map.insert(entry.digest, record).is_some() {
+            return Err(Error::BlobService(format!(
+                "corrupt store-backed blob index '{}': duplicate digest entry {}",
+                index_path.display(),
+                B3Digest::from(&entry.digest)
+            )));
+        }
     }
     Ok(map)
 }
@@ -1025,15 +1332,15 @@ fn decode_disk_index_entries(
 fn persist_index_atomically(
     state_dir: &Path,
     index_path: &Path,
-    entries: &HashMap<[u8; 32], IndexedBlobEntry>,
+    entries: &HashMap<[u8; 32], StoreBackedBlobRecord>,
 ) -> Result<Option<IndexDiskStamp>, Error> {
     assert!(entries.len() <= MAX_STORE_BACKED_INDEX_ENTRIES);
     let mut sorted: Vec<DiskIndexEntryV2> = entries
         .iter()
         .map(|(digest, entry)| DiskIndexEntryV2 {
             digest: *digest,
-            relative_path: entry.record.relative_path.clone(),
-            size: entry.record.size,
+            relative_path: entry.relative_path.clone(),
+            size: entry.size,
             immutable_stat_stamp: entry.immutable_stat_stamp,
         })
         .collect();
@@ -1105,6 +1412,7 @@ mod tests {
             .register_batch(&[(digest, StoreBackedBlobRecord {
                 relative_path: "00000000000000000000000000000001-demo/bin/tool".to_string(),
                 size: u64::try_from(payload.len()).expect("len"),
+                immutable_stat_stamp: None,
             })])
             .expect("register batch");
         assert_eq!(added, 1);
@@ -1180,6 +1488,7 @@ mod tests {
         svc.register_batch(&[(digest, StoreBackedBlobRecord {
             relative_path: "00000000000000000000000000000002-file".to_string(),
             size: u64::try_from(payload.len()).expect("len"),
+            immutable_stat_stamp: None,
         })])
         .expect("register");
         assert!(svc.has(&digest).await.expect("present"));
@@ -1250,6 +1559,7 @@ mod tests {
             .register_batch(&[(digest.clone(), StoreBackedBlobRecord {
                 relative_path: "0000000000000000000000000000000a-oldpkg/bin/tool".to_string(),
                 size: u64::try_from(payload.len()).expect("len"),
+                immutable_stat_stamp: None,
             })])
             .expect("register old");
 
@@ -1289,6 +1599,7 @@ mod tests {
             .register_batch(&[(digest.clone(), StoreBackedBlobRecord {
                 relative_path: "0000000000000000000000000000000b-newpkg/bin/tool".to_string(),
                 size: u64::try_from(payload.len()).expect("len"),
+                immutable_stat_stamp: None,
             })])
             .expect("re-register live path");
         assert!(reader_svc.has(&digest).await.expect("refreshed has"));
@@ -1318,6 +1629,7 @@ mod tests {
             initial_batch.push((digest.clone(), StoreBackedBlobRecord {
                 relative_path: rel,
                 size: u64::try_from(payload.len()).expect("len"),
+                immutable_stat_stamp: None,
             }));
             initial_items.push((digest, payload));
         }
@@ -1367,6 +1679,7 @@ mod tests {
                 batch.push((digest.clone(), StoreBackedBlobRecord {
                     relative_path: rel,
                     size: u64::try_from(payload.len()).expect("len"),
+                    immutable_stat_stamp: None,
                 }));
                 owned.push((digest, payload));
             }
@@ -1450,10 +1763,28 @@ mod tests {
         let readonly_payload = b"exact-16-byte-ok";
         fs::write(&readonly_file, readonly_payload).expect("write readonly");
         fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
-        let original_mtime = filetime::FileTime::from_last_modification_time(
-            &fs::symlink_metadata(&readonly_file).expect("stat readonly"),
-        );
+        let readonly_fd = fs::File::open(&readonly_file).expect("open readonly");
+        let pre_fstat = readonly_fd.metadata().expect("pre fstat");
+        let post_fstat = readonly_fd.metadata().expect("post fstat");
+        let original_mtime = filetime::FileTime::from_last_modification_time(&pre_fstat);
         let readonly_digest = B3Digest::from(blake3::hash(readonly_payload).as_bytes());
+
+        // Racy-git age guard: fresh ctime (< 1s old) is rejected; aged ctime (>= 1s old) is admitted.
+        assert_eq!(
+            ImmutableStatStamp::from_verified_fd_pair(&pre_fstat, &post_fstat, SystemTime::now()),
+            None,
+            "freshly created file within 1s racy-git window must not receive an ImmutableStatStamp"
+        );
+        let aged_now = SystemTime::now() + Duration::from_secs(2);
+        let verified_stamp = ImmutableStatStamp::from_verified_fd_pair(&pre_fstat, &post_fstat, aged_now)
+            .expect("aged readonly fd pair must produce verified stamp");
+
+        // Unverified record with `immutable_stat_stamp: None` must NOT be path-stamped by register_batch!
+        let unstamped_ro_file = pkg_dir.join("unstamped-ro.txt");
+        let unstamped_ro_payload = b"unstamped-ro-16b";
+        fs::write(&unstamped_ro_file, unstamped_ro_payload).expect("write unstamped ro");
+        fs::set_permissions(&unstamped_ro_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+        let unstamped_ro_digest = B3Digest::from(blake3::hash(unstamped_ro_payload).as_bytes());
 
         let svc = StoreBackedBlobService::new(
             Arc::new(MemoryBlobService::default()),
@@ -1465,26 +1796,55 @@ mod tests {
             (writable_digest, StoreBackedBlobRecord {
                 relative_path: "00000000000000000000000000000099-immut/writable.txt".to_string(),
                 size: u64::try_from(writable_payload.len()).expect("len"),
+                immutable_stat_stamp: None,
+            }),
+            (unstamped_ro_digest, StoreBackedBlobRecord {
+                relative_path: "00000000000000000000000000000099-immut/unstamped-ro.txt".to_string(),
+                size: u64::try_from(unstamped_ro_payload.len()).expect("len"),
+                immutable_stat_stamp: None,
             }),
             (readonly_digest, StoreBackedBlobRecord {
                 relative_path: "00000000000000000000000000000099-immut/readonly.txt".to_string(),
                 size: u64::try_from(readonly_payload.len()).expect("len"),
+                immutable_stat_stamp: Some(verified_stamp),
             }),
         ])
         .expect("register batch");
 
-        // Writable 0644 file never gets a fast-path stamp -> falls back to full BLAKE3.
+        // Missing digest returns NotInLayer.
+        let missing_digest = B3Digest::from(blake3::hash(b"not-in-this-layer").as_bytes());
         assert_eq!(
-            svc.verify_immutable_blob_stat_fast(&writable_digest, u64::try_from(writable_payload.len()).unwrap())
-                .expect("fast check writable"),
-            None
+            svc.verify_immutable_blob_stat_fast(&missing_digest, 17).await.expect("fast check missing"),
+            FastStatCheck::NotInLayer
         );
 
-        // Read-only 0444 file gets a valid immutable stat stamp -> fast-path Ok(Some(true)).
+        // Writable 0644 file never gets a fast-path stamp -> MustFullVerify.
+        assert_eq!(
+            svc.verify_immutable_blob_stat_fast(&writable_digest, u64::try_from(writable_payload.len()).unwrap())
+                .await
+                .expect("fast check writable"),
+            FastStatCheck::MustFullVerify
+        );
+
+        // Read-only file registered WITHOUT an fd-verified stamp must NOT be path-stamped ->
+        // MustFullVerify.
+        assert_eq!(
+            svc.verify_immutable_blob_stat_fast(
+                &unstamped_ro_digest,
+                u64::try_from(unstamped_ro_payload.len()).expect("len")
+            )
+            .await
+            .expect("fast check unstamped ro"),
+            FastStatCheck::MustFullVerify
+        );
+
+        // Read-only 0444 file registered WITH fd-verified stamp -> FastStatCheck::Hit.
         let readonly_len = u64::try_from(readonly_payload.len()).expect("len");
         assert_eq!(
-            svc.verify_immutable_blob_stat_fast(&readonly_digest, readonly_len).expect("fast check readonly"),
-            Some(true)
+            svc.verify_immutable_blob_stat_fast(&readonly_digest, readonly_len)
+                .await
+                .expect("fast check readonly"),
+            FastStatCheck::Hit
         );
         drop(svc);
 
@@ -1498,8 +1858,9 @@ mod tests {
         assert_eq!(
             reopened
                 .verify_immutable_blob_stat_fast(&readonly_digest, readonly_len)
+                .await
                 .expect("fast check reopened"),
-            Some(true)
+            FastStatCheck::Hit
         );
 
         // Tamper attack: chmod +w, same-length overwrite, restore original mtime, chmod 0444.
@@ -1509,22 +1870,30 @@ mod tests {
         filetime::set_file_mtime(&readonly_file, original_mtime).expect("restore mtime");
         fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
 
-        // Kernel ctime changed -> fast-path MUST return Ok(None) so full BLAKE3 runs and fails closed.
+        // Kernel ctime changed -> fast-path MUST return MustFullVerify AND open_read MUST refuse tampered
+        // bytes!
         assert_eq!(
             reopened
                 .verify_immutable_blob_stat_fast(&readonly_digest, readonly_len)
+                .await
                 .expect("fast check after tamper"),
-            None
+            FastStatCheck::MustFullVerify
+        );
+        assert!(
+            reopened.open_read(&readonly_digest).await.expect("open_read after tamper").is_none(),
+            "open_read defense-in-depth must refuse serving tampered bytes when ImmutableStatStamp mismatches"
         );
 
         fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o644)).expect("restore perms for cleanup");
+        fs::set_permissions(&unstamped_ro_file, fs::Permissions::from_mode(0o644)).expect("restore perms for cleanup");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn legacy_v1_index_loads_cleanly_and_backfills_to_v2_on_drop() {
+    async fn legacy_v1_index_loads_cleanly_and_backfills_to_v2_on_flush() {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Duration;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let state_dir = temp.path().join("state");
@@ -1564,27 +1933,186 @@ mod tests {
             false,
         );
         assert!(svc.has(&digest).await.expect("v1 has"));
-        // Legacy v1 entry has no stamp yet -> fast-path returns Ok(None).
-        assert_eq!(svc.verify_immutable_blob_stat_fast(&digest, size).expect("v1 fast check"), None);
+        // Legacy v1 entry has no stamp yet -> fast-path returns MustFullVerify.
+        assert_eq!(
+            svc.verify_immutable_blob_stat_fast(&digest, size).await.expect("v1 fast check"),
+            FastStatCheck::MustFullVerify
+        );
 
-        // Simulate post-BLAKE3 backfill.
-        let (backfill_rel, stamp) = svc
-            .snapshot_readonly_stat_stamp_for_backfill(&digest, size)
+        // Fd-verified backfill via single open fd (aged timestamp passes racy-git guard).
+        let aged_now = SystemTime::now() + Duration::from_secs(2);
+        let (is_valid, maybe_update) = svc
+            .verify_store_backed_file_and_capture_stamp(&digest, size, aged_now)
             .await
-            .expect("backfill snapshot")
-            .expect("readonly backfill candidate");
-        assert_eq!(backfill_rel, rel);
-        svc.record_verified_immutable_stamps(vec![(digest_bytes, backfill_rel, size, stamp)]);
-        assert_eq!(svc.verify_immutable_blob_stat_fast(&digest, size).expect("in-mem backfilled"), Some(true));
+            .expect("verify and capture")
+            .expect("store-backed entry");
+        assert!(is_valid);
+        let update = maybe_update.expect("aged readonly backfill stamp");
+        assert_eq!(update.1, rel);
+        svc.record_verified_immutable_stamps(vec![update]).await;
+        assert_eq!(
+            svc.verify_immutable_blob_stat_fast(&digest, size).await.expect("in-mem backfilled"),
+            FastStatCheck::Hit
+        );
+        svc.flush_backfill().await.expect("flush backfill");
         drop(svc);
 
-        // Reopen fresh from disk: v2 index was flushed on drop and hits fast-path immediately.
+        // Reopen fresh from disk: v2 index was flushed and hits fast-path immediately.
         let reopened = StoreBackedBlobService::new(Arc::new(MemoryBlobService::default()), state_dir, store_root, true);
         assert_eq!(
-            reopened.verify_immutable_blob_stat_fast(&digest, size).expect("reopened v2 fast check"),
-            Some(true)
+            reopened.verify_immutable_blob_stat_fast(&digest, size).await.expect("reopened v2 fast check"),
+            FastStatCheck::Hit
         );
 
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).expect("restore perms");
+    }
+
+    #[tokio::test]
+    async fn index_loader_rejects_trailing_garbage_and_duplicate_keys_fail_closed() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let store_root = temp.path().join("mantle-store");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&store_root).expect("mkdir store");
+        let index_path = state_dir.join(STORE_BACKED_BLOBS_INDEX_FILENAME);
+        let digest = B3Digest::from(blake3::hash(b"dup-or-trailing").as_bytes());
+        let digest_bytes: [u8; 32] = digest.as_slice().try_into().expect("32 bytes");
+
+        // 1) Valid v2 payload followed by trailing garbage bytes -> must fail closed.
+        let single_payload = postcard::to_allocvec(&vec![DiskIndexEntryV2 {
+            digest: digest_bytes,
+            relative_path: "000000000000000000000000000000t1-pkg/a".to_string(),
+            size: 15,
+            immutable_stat_stamp: None,
+        }])
+        .expect("encode single");
+        {
+            let mut f = fs::File::create(&index_path).expect("create trailing index");
+            f.write_all(INDEX_MAGIC).expect("magic");
+            f.write_all(&INDEX_VERSION_V2.to_le_bytes()).expect("version");
+            f.write_all(&single_payload).expect("payload");
+            f.write_all(b"TRAILING-GARBAGE").expect("trailing bytes");
+            f.sync_all().expect("sync");
+        }
+        let err = load_index_from_disk(&index_path).expect_err("trailing garbage must fail closed");
+        assert!(err.to_string().contains("trailing bytes"), "unexpected error: {err}");
+
+        // 2) Duplicate digest keys -> must fail closed.
+        let dup_payload = postcard::to_allocvec(&vec![
+            DiskIndexEntryV2 {
+                digest: digest_bytes,
+                relative_path: "000000000000000000000000000000d1-pkg/a".to_string(),
+                size: 15,
+                immutable_stat_stamp: None,
+            },
+            DiskIndexEntryV2 {
+                digest: digest_bytes,
+                relative_path: "000000000000000000000000000000d2-pkg/b".to_string(),
+                size: 15,
+                immutable_stat_stamp: None,
+            },
+        ])
+        .expect("encode dup");
+        {
+            let mut f = fs::File::create(&index_path).expect("create dup index");
+            f.write_all(INDEX_MAGIC).expect("magic");
+            f.write_all(&INDEX_VERSION_V2.to_le_bytes()).expect("version");
+            f.write_all(&dup_payload).expect("payload");
+            f.sync_all().expect("sync");
+        }
+        let err = load_index_from_disk(&index_path).expect_err("duplicate digest keys must fail closed");
+        assert!(err.to_string().contains("duplicate digest"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reload_preserves_unflushed_backfill_stamps_and_flock_serializes_multi_writer_rmw() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let store_root = temp.path().join("mantle-store");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        let pkg = store_root.join("000000000000000000000000000000m3-pkg");
+        fs::create_dir_all(&pkg).expect("mkdir pkg");
+
+        let file_a = pkg.join("a.bin");
+        let payload_a = b"backfill-merge-a";
+        fs::write(&file_a, payload_a).expect("write a");
+        fs::set_permissions(&file_a, fs::Permissions::from_mode(0o444)).expect("chmod a");
+        let digest_a = B3Digest::from(blake3::hash(payload_a).as_bytes());
+        let size_a = u64::try_from(payload_a.len()).expect("len a");
+
+        let file_b = pkg.join("b.bin");
+        let payload_b = b"concurrent-writer-b";
+        fs::write(&file_b, payload_b).expect("write b");
+        let digest_b = B3Digest::from(blake3::hash(payload_b).as_bytes());
+        let size_b = u64::try_from(payload_b.len()).expect("len b");
+
+        let svc_a = StoreBackedBlobService::new(
+            Arc::new(MemoryBlobService::default()),
+            state_dir.clone(),
+            store_root.clone(),
+            false,
+        );
+        let svc_b = StoreBackedBlobService::new(
+            Arc::new(MemoryBlobService::default()),
+            state_dir.clone(),
+            store_root.clone(),
+            false,
+        );
+
+        // Register A unstamped, then backfill A's stamp in memory on svc_a (NOT yet flushed to disk).
+        svc_a
+            .register_batch(&[(digest_a, StoreBackedBlobRecord {
+                relative_path: "000000000000000000000000000000m3-pkg/a.bin".to_string(),
+                size: size_a,
+                immutable_stat_stamp: None,
+            })])
+            .expect("register a");
+        let aged_now = SystemTime::now() + Duration::from_secs(2);
+        let (ok, stamp_a) = svc_a
+            .verify_store_backed_file_and_capture_stamp(&digest_a, size_a, aged_now)
+            .await
+            .expect("verify a")
+            .expect("entry a");
+        assert!(ok);
+        svc_a.record_verified_immutable_stamps(vec![stamp_a.expect("stamp a")]).await;
+        assert_eq!(svc_a.verify_immutable_blob_stat_fast(&digest_a, size_a).await.expect("fast a"), FastStatCheck::Hit);
+
+        // Separate service instance B registers B to disk (changing the on-disk index stamp).
+        svc_b
+            .register_batch(&[(digest_b, StoreBackedBlobRecord {
+                relative_path: "000000000000000000000000000000m3-pkg/b.bin".to_string(),
+                size: size_b,
+                immutable_stat_stamp: None,
+            })])
+            .expect("register b");
+
+        // Trigger ReloadIfChanged on svc_a by looking up B -> svc_a MUST see B AND keep A's unflushed
+        // backfill stamp!
+        assert!(svc_a.has(&digest_b).await.expect("svc_a sees b after reload"));
+        assert_eq!(
+            svc_a
+                .verify_immutable_blob_stat_fast(&digest_a, size_a)
+                .await
+                .expect("fast a preserved across reload"),
+            FastStatCheck::Hit,
+            "ReloadIfChanged must preserve/merge unflushed in-memory backfill stamps"
+        );
+
+        // Flush svc_a and verify BOTH A's stamp and B's entry survive on disk.
+        svc_a.flush_backfill().await.expect("flush svc_a");
+        let reopened = StoreBackedBlobService::new(Arc::new(MemoryBlobService::default()), state_dir, store_root, true);
+        assert!(reopened.has(&digest_b).await.expect("reopened sees b"));
+        assert_eq!(
+            reopened.verify_immutable_blob_stat_fast(&digest_a, size_a).await.expect("reopened fast a"),
+            FastStatCheck::Hit
+        );
+
+        fs::set_permissions(&file_a, fs::Permissions::from_mode(0o644)).expect("restore perms");
     }
 }

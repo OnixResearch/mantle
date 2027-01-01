@@ -702,6 +702,8 @@ async fn zero_copy_adopt_readonly_chmod_overwrite_chmod_0444_fails_closed_via_ct
     fs::set_permissions(&data_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
     let original_mtime =
         filetime::FileTime::from_last_modification_time(&fs::symlink_metadata(&data_file).expect("stat"));
+    // Wait past the 1s racy-git age guard so zero-copy adopt records an ImmutableStatStamp.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let full = format!("{store_prefix}/{base}");
 
     let state_dir = temp.path().join("state");
@@ -716,6 +718,7 @@ async fn zero_copy_adopt_readonly_chmod_overwrite_chmod_0444_fails_closed_via_ct
 
     let sp = StorePath::<String>::from_absolute_path_with_prefix(full.as_bytes(), &store_prefix).expect("parse");
     let pi = store.pathinfo_service().get(*sp.digest()).await.expect("get").expect("present");
+    let file_digest = snix_castore::B3Digest::from(blake3::hash(b"exact-16-byte-ok").as_bytes());
     drop(store);
 
     // Fresh handle passes fast-path verified completeness on untouched read-only file.
@@ -743,6 +746,237 @@ async fn zero_copy_adopt_readonly_chmod_overwrite_chmod_0444_fails_closed_via_ct
         !after_tamper.castore_has_complete_content(&pi.node).await.expect("full completeness after tamper"),
         "full BLAKE3 completeness check must also fail closed"
     );
+    assert!(
+        after_tamper.blob_service().open_read(&file_digest).await.expect("open_read after tamper").is_none(),
+        "open_read defense-in-depth must refuse serving tampered bytes when ImmutableStatStamp mismatches"
+    );
 
     fs::set_permissions(&data_file, fs::Permissions::from_mode(0o644)).expect("restore perms for cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_tamper_shadowing_intact_base_fails_closed_and_refuses_tampered_bytes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+
+    fn chmod_tree(path: &Path, dir_mode: u32, file_mode: u32) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_dir() {
+            if dir_mode & 0o200 != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(dir_mode));
+            }
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    chmod_tree(&entry.path(), dir_mode, file_mode);
+                }
+            }
+            if dir_mode & 0o200 == 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(dir_mode));
+            }
+        } else if meta.file_type().is_file() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(file_mode));
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_root = temp.path().join("mantle-store");
+    let store_prefix = store_root.to_str().expect("utf8").to_string();
+    fs::create_dir_all(&store_root).expect("mkdir store");
+
+    let payload = b"shared-16-byte!!";
+    let file_digest = snix_castore::B3Digest::from(blake3::hash(payload).as_bytes());
+    let base_pkg = synthetic_store_base(31, "base-shadow");
+    let overlay_pkg = synthetic_store_base(32, "overlay-shadow");
+    let base_file = store_root.join(&base_pkg).join("payload.txt");
+    let overlay_file = store_root.join(&overlay_pkg).join("payload.txt");
+    fs::create_dir_all(base_file.parent().expect("parent")).expect("mkdir base pkg");
+    fs::create_dir_all(overlay_file.parent().expect("parent")).expect("mkdir overlay pkg");
+    fs::write(&base_file, payload).expect("write base file");
+    fs::write(&overlay_file, payload).expect("write overlay file");
+    fs::set_permissions(&base_file, fs::Permissions::from_mode(0o444)).expect("chmod base ro");
+    fs::set_permissions(&overlay_file, fs::Permissions::from_mode(0o444)).expect("chmod overlay ro");
+
+    // Wait past the 1s racy-git age guard so both layers record ImmutableStatStamp at adopt time.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let signing_key = test_signing_key();
+    let verifying_key = test_verifying_key();
+
+    let base_state = temp.path().join("base-state");
+    fs::create_dir_all(&base_state).expect("mkdir base state");
+    fs::write(base_state.join("overlay-trusted-public-keys"), format!("{verifying_key}\n")).expect("write base keys");
+    let base_full = format!("{store_prefix}/{base_pkg}");
+    let base_store = open_snix_store(base_state.clone(), &store_prefix, store_root.clone()).await;
+    adopt_store_paths_with_options(&base_store, std::slice::from_ref(&base_full), Some(&signing_key), AdoptOptions {
+        blob_mode: AdoptBlobMode::ZeroCopy,
+        closure: false,
+    })
+    .await
+    .expect("adopt base");
+    drop(base_store);
+    chmod_tree(&base_state, 0o555, 0o444);
+
+    let overlay_state = temp.path().join("overlay-state");
+    fs::create_dir_all(&overlay_state).expect("mkdir overlay state");
+    fs::write(overlay_state.join("overlay-trusted-public-keys"), format!("{verifying_key}\n"))
+        .expect("write overlay keys");
+    let overlay_full = format!("{store_prefix}/{overlay_pkg}");
+    let mut overlay_store = StoreHandle::open(StoreConfig {
+        source_admission: None,
+        backend: StoreBackend::Snix,
+        state_dir: overlay_state.clone(),
+        output_dir: store_root.clone(),
+        remote_cache_urls: Vec::new(),
+        fallback_mode: StoreFallbackMode::Practical,
+        store_dir: store_prefix.clone(),
+        base_state_dirs: vec![base_state.clone()],
+    })
+    .await
+    .expect("open overlay");
+    adopt_store_paths_with_options(
+        &overlay_store,
+        std::slice::from_ref(&overlay_full),
+        Some(&signing_key),
+        AdoptOptions {
+            blob_mode: AdoptBlobMode::ZeroCopy,
+            closure: false,
+        },
+    )
+    .await
+    .expect("adopt overlay");
+
+    let overlay_sp =
+        StorePath::<String>::from_absolute_path_with_prefix(overlay_full.as_bytes(), &store_prefix).expect("parse");
+    let overlay_pi = overlay_store
+        .path_info_with_layer(&overlay_sp)
+        .await
+        .expect("lookup overlay pi")
+        .expect("present")
+        .value;
+    assert!(
+        overlay_store
+            .castore_node_verified_complete(&overlay_pi.node)
+            .await
+            .expect("initial overlay verified complete")
+    );
+    drop(overlay_store);
+
+    // Tamper ONLY the overlay file while keeping the base file intact.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fs::set_permissions(&overlay_file, fs::Permissions::from_mode(0o644)).expect("chmod overlay +w");
+    fs::write(&overlay_file, b"TAMPERED-OVERLAY").expect("overwrite overlay file");
+    fs::set_permissions(&overlay_file, fs::Permissions::from_mode(0o444)).expect("chmod overlay ro");
+
+    let mut reopened_overlay = StoreHandle::open(StoreConfig {
+        source_admission: None,
+        backend: StoreBackend::Snix,
+        state_dir: overlay_state,
+        output_dir: store_root,
+        remote_cache_urls: Vec::new(),
+        fallback_mode: StoreFallbackMode::Practical,
+        store_dir: store_prefix,
+        base_state_dirs: vec![base_state.clone()],
+    })
+    .await
+    .expect("reopen overlay");
+    assert!(
+        !reopened_overlay
+            .castore_node_verified_complete(&overlay_pi.node)
+            .await
+            .expect("verified complete after overlay tamper"),
+        "tampered overlay file shadowing intact base file MUST return false"
+    );
+    match reopened_overlay.blob_service().open_read(&file_digest).await {
+        Ok(Some(mut reader)) => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.expect("read");
+            assert_ne!(bytes.as_slice(), b"TAMPERED-OVERLAY", "open_read MUST NEVER serve tampered overlay bytes");
+            panic!("expected open_read to fail closed on tampered overlay blob, but got reader");
+        }
+        Ok(None) | Err(_) => {}
+    }
+
+    drop(reopened_overlay);
+    chmod_tree(&base_state, 0o755, 0o644);
+    fs::set_permissions(&base_file, fs::Permissions::from_mode(0o644)).expect("restore base file perms");
+    fs::set_permissions(&overlay_file, fs::Permissions::from_mode(0o644)).expect("restore overlay file perms");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inner_corrupt_blob_shadowing_stamped_zero_copy_file_fails_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt as _;
+
+    fn find_first_regular_file(root: &Path) -> Option<PathBuf> {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            for entry in fs::read_dir(&path).ok()?.flatten() {
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_dir() {
+                    stack.push(p);
+                } else if meta.file_type().is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_root = temp.path().join("mantle-store");
+    let store_prefix = store_root.to_str().expect("utf8").to_string();
+    fs::create_dir_all(&store_root).expect("mkdir store");
+
+    let base = synthetic_store_base(33, "inner-shadow");
+    let data_file = store_root.join(&base).join("payload.txt");
+    fs::create_dir_all(data_file.parent().expect("parent")).expect("mkdir pkg");
+    let payload = b"good-inner-16byt";
+    fs::write(&data_file, payload).expect("write payload");
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let full = format!("{store_prefix}/{base}");
+    let state_dir = temp.path().join("state");
+    let store = open_snix_store(state_dir.clone(), &store_prefix, store_root.clone()).await;
+    adopt_store_paths_with_options(&store, std::slice::from_ref(&full), None, AdoptOptions {
+        blob_mode: AdoptBlobMode::ZeroCopy,
+        closure: false,
+    })
+    .await
+    .expect("zero-copy adopt");
+
+    let sp = StorePath::<String>::from_absolute_path_with_prefix(full.as_bytes(), &store_prefix).expect("parse");
+    let pi = store.pathinfo_service().get(*sp.digest()).await.expect("get").expect("present");
+
+    // Materialize the same digest into <state_dir>/blobs, then corrupt the inner blob file on disk.
+    let mut writer = store.blob_service().open_write().await;
+    writer.write_all(payload).await.expect("write inner blob");
+    writer.close().await.expect("close inner blob");
+    drop(store);
+
+    let inner_chunk_file = find_first_regular_file(&state_dir.join("blobs").join("chunks"))
+        .expect("inner chunk file materialized under <state_dir>/blobs/chunks");
+    let corrupt_zstd = zstd::encode_all(&b"CORRUPT-INNER-XX"[..], 0).expect("zstd encode corrupt inner payload");
+    fs::write(&inner_chunk_file, corrupt_zstd).expect("corrupt inner chunk on disk");
+
+    // Reopen fresh handle: inner corrupt blob shadows the intact stamped store-backed file -> MUST
+    // NOT hit the fast-path `Ok(true)`; ObjectStoreBlobService detects the corrupt chunk and fails
+    // closed (`Ok(false)` or `Err`).
+    let mut reopened = open_snix_store(state_dir, &store_prefix, store_root).await;
+    let outcome = reopened.castore_node_verified_complete(&pi.node).await;
+    assert!(
+        !matches!(outcome, Ok(true)),
+        "corrupt inner <state_dir>/blobs entry shadowing stamped store-backed file MUST fail closed, got {outcome:?}"
+    );
+
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o644)).expect("restore perms");
 }

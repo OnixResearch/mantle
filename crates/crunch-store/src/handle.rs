@@ -789,6 +789,15 @@ impl StoreHandle {
         store_backed.register_batch(entries)
     }
 
+    /// Asynchronously flush any pending backfilled `ImmutableStatStamp` entries
+    /// for the writable store-backed blob index without blocking Tokio workers.
+    pub async fn flush_store_backed_blob_backfill(&self) -> Result<(), Error> {
+        if let Some(store_backed) = self.store_backed_blobs.as_ref() {
+            store_backed.flush_backfill().await?;
+        }
+        Ok(())
+    }
+
     /// Startup-time degraded store facts captured while opening services.
     pub fn startup_audit_events(&self) -> &[StoreAuditEvent] {
         &self.startup_audit_events

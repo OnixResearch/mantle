@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use crunch_attestation_core::fleet_seal_gate::FleetCaImplCertInputs;
 use crunch_attestation_core::fleet_seal_gate::NPKG_MAGIC_V1;
@@ -74,6 +75,7 @@ use crate::nix_grpc_server::dir_is_writable;
 use crate::static_elf_gate::Elf64TargetArch;
 use crate::static_elf_gate::verify_elf_arch_staged_path;
 use crate::static_elf_gate::verify_static_elf64_staged_path;
+use crate::store_backed_blobs::ImmutableStatStamp;
 use crate::store_backed_blobs::StoreBackedBlobRecord;
 use crate::store_backed_blobs::store_backed_relative_path;
 
@@ -1549,10 +1551,27 @@ fn observe_regular_file(
     nar_node: nar_sync::Node<'_, MultiHashNarWriter>,
     state: &mut AdoptObserveState<'_>,
 ) -> Result<(Node, Option<SniffedFleetContainer>), Error> {
-    let mut file = fs::File::open(file_path)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = open_opts
+        .open(file_path)
         .map_err(|error| Error::Store(format!("opening adopted file '{}': {error}", file_path.display())))?;
+    let pre_fstat = file
+        .metadata()
+        .map_err(|error| Error::Store(format!("inspecting adopted file fd '{}': {error}", file_path.display())))?;
     let expected_size = metadata.len();
-    let executable = file_is_executable(metadata);
+    if !pre_fstat.is_file() || pre_fstat.len() != expected_size {
+        return Err(Error::Store(format!(
+            "adopted file '{}' changed between stat and open: expected regular file of {expected_size} bytes",
+            file_path.display()
+        )));
+    }
+    let executable = file_is_executable(&pre_fstat);
     let should_inline = state.blob_mode == AdoptBlobMode::CopyBlobs
         && expected_size <= ADOPT_INLINE_BLOB_MAX_BYTES
         && state.inline_bytes_used.saturating_add(expected_size) <= ADOPT_INLINE_BUDGET_PER_PATH_BYTES;
@@ -1633,6 +1652,9 @@ fn observe_regular_file(
             file_path.display()
         )));
     }
+    let post_fstat = file.metadata().map_err(|error| {
+        Error::Store(format!("inspecting adopted file fd after read '{}': {error}", file_path.display()))
+    })?;
     nar_file_close
         .close(nar_writer)
         .map_err(|error| Error::Store(format!("finishing NAR file '{}': {error}", file_path.display())))?;
@@ -1671,9 +1693,12 @@ fn observe_regular_file(
             }
             AdoptBlobMode::ZeroCopy => {
                 let relative_path = store_backed_relative_path(state.canonical_store_root, file_path)?;
+                let immutable_stat_stamp =
+                    ImmutableStatStamp::from_verified_fd_pair(&pre_fstat, &post_fstat, SystemTime::now());
                 state.store_backed_blobs.push((blob_digest, StoreBackedBlobRecord {
                     relative_path,
                     size: expected_size,
+                    immutable_stat_stamp,
                 }));
             }
         }
