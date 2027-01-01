@@ -2081,20 +2081,6 @@ fn publish_verified_compile(
         ShellStep::Continue(publication) => publication,
         ShellStep::Respond(response) => return Ok(response),
     };
-    if context.shared_policy.publishes_enabled && !context.async_shared_publication {
-        let result = publication
-            .result
-            .as_ref()
-            .ok_or_else(|| Error::Policy("rustc-wrapper-shared-publication-needs-local-result".to_string()))?;
-        if publish_shared_result(context, result).is_err() {
-            return runtime_failure_response(context, request, manifest, RuntimeFailureInput {
-                class: WrapperBypassClass::ProtocolFailure,
-                observed_compiler_status: input.output.status,
-                compiler_executed: true,
-                reason: "shared-cache-publication-failed",
-            });
-        }
-    }
     if commit_staged_outputs_with_policy(
         stage_root,
         &manifest.input.output_contracts,
@@ -2109,7 +2095,17 @@ fn publish_verified_compile(
             reason: "output-publication-failed",
         });
     }
-    if context.shared_policy.publishes_enabled && context.async_shared_publication {
+    let completion_reason = if context.shared_policy.publishes_enabled && !context.async_shared_publication {
+        let result = publication
+            .result
+            .as_ref()
+            .ok_or_else(|| Error::Policy("rustc-wrapper-shared-publication-needs-local-result".to_string()))?;
+        if publish_shared_result(context, result).is_err() {
+            "compiled-shared-publish-degraded"
+        } else {
+            "compiled"
+        }
+    } else if context.shared_policy.publishes_enabled && context.async_shared_publication {
         let result = publication
             .result
             .as_ref()
@@ -2117,7 +2113,10 @@ fn publish_verified_compile(
         if let Err(error) = enqueue_async_shared_result(context, result) {
             eprintln!("mantle-rust-cache-daemon:async-shared-enqueue-failed:{error}");
         }
-    }
+        "compiled"
+    } else {
+        "compiled"
+    };
     let verified = publication.verified.unwrap_or(input.verified);
     assert_eq!(input.output.status, 0);
     assert!(!verified.digests.is_empty());
@@ -2129,7 +2128,7 @@ fn publish_verified_compile(
         stdout: input.output.stdout,
         stderr: input.output.stderr,
         verified,
-        reason: "compiled",
+        reason: completion_reason,
     })
 }
 
@@ -11461,5 +11460,166 @@ mod tests {
         // Run 4: Subsequent run with updated sibling MUST serve a LocalHit.
         let hit_v2 = handle_request(&context, &req).unwrap();
         assert_eq!(hit_v2.disposition, WrapperDisposition::LocalHit, "{hit_v2:?}");
+    }
+
+    #[test]
+    fn shared_cache_publish_failure_commits_outputs_and_serves_local_hit() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+        let root = tempfile::TempDir::new().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_dir = root.path().join("crate");
+        let src_dir = work_dir.join("src");
+        let deps_dir = work_dir.join("target/debug/deps");
+        let shared_root = root.path().join("shared-cas");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&shared_root).unwrap();
+
+        let bwrap_path = fs::canonicalize(find_test_executable(BWRAP_BASENAME)).unwrap();
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+        let rustup_rustc = Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|text| PathBuf::from(text.trim()))
+            .filter(|path| path.is_file());
+        let rustc_path = match rustup_rustc {
+            Some(path) => fs::canonicalize(path).unwrap(),
+            None => fs::canonicalize(find_test_executable("rustc")).unwrap(),
+        };
+        let rustc_text = rustc_path.to_str().unwrap().to_string();
+
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        if let Some(toolchain_root) = compiler_toolchain_root(&rustc_path)
+            && let Some(tc_text) = toolchain_root.to_str()
+        {
+            readable_roots.push(tc_text.to_string());
+        }
+        readable_roots.sort();
+        readable_roots.dedup();
+
+        let shared_source = DirectoryRustResultSource::open(shared_root.clone(), true).unwrap();
+        let signing_key = SigningKey::from_bytes(&[7u8; SIGNING_KEY_BYTES]);
+        let missing_key_path = root.path().join("missing-iroh-secret.key");
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "shared-publish-degraded-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::SharedReadWrite,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 30_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest,
+            result_sources: vec![crunch_rust_cache_core::wrapper::WrapperResultSourcePolicy {
+                priority: 0,
+                source_id: shared_source.source_id().to_string(),
+                kind: crunch_rust_cache_core::wrapper::WrapperResultSourceKind::Directory,
+                endpoint: shared_root.display().to_string(),
+            }],
+            shared_trust_policy: Some(crunch_rust_cache_core::shared::RustResultTrustPolicy {
+                schema: crunch_rust_cache_core::shared::SHARED_RUST_TRUST_POLICY_SCHEMA.to_string(),
+                policy_id: "shared-publish-degraded-trust-v1".to_string(),
+                accepted_producer_policy_ids: vec!["shared-publish-degraded-v1".to_string()],
+                trusted_keys: vec![crunch_rust_cache_core::shared::TrustedRustResultKey {
+                    signer_name: "degraded-test".to_string(),
+                    verifier_key_hex: data_encoding::HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+                }],
+            }),
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: true,
+                source_id: Some(shared_source.source_id().to_string()),
+                signer_name: Some("degraded-test".to_string()),
+                signing_key_path: Some(missing_key_path.display().to_string()),
+            },
+            local_reads_enabled: true,
+            local_writes_enabled: true,
+            shared_reads_enabled: true,
+            shared_writes_enabled: true,
+            redact_environment_values: true,
+            canonical_remap_enabled: true,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: true,
+            synthesize_cargo_contracts: true,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+
+        let synth_args = vec![
+            "--crate-name".to_string(),
+            "degraded_pub_demo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-def456".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            lib_rs.display().to_string(),
+        ];
+        let synth_outputs =
+            synthesize_cargo_output_contracts(&synth_args, work_dir.to_str().unwrap(), ARTIFACT_LIMIT_BYTES).unwrap();
+        let req = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: rustc_text,
+            arguments: synth_args,
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_dir.display().to_string(),
+            output_contracts: synth_outputs,
+        })
+        .unwrap();
+
+        // Run 1: Even when shared publication fails (missing signing key), staged outputs MUST be
+        // committed and disposition MUST be Compiled (not Bypass) with degraded reason code.
+        let miss = handle_request(&context, &req).unwrap();
+        assert_eq!(miss.disposition, WrapperDisposition::Compiled, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert_eq!(miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert!(miss.artifact_commit_complete);
+        assert_eq!(miss.reason_codes, vec!["compiled-shared-publish-degraded".to_string()]);
+        let rlib_path = deps_dir.join("libdegraded_pub_demo-def456.rlib");
+        assert!(rlib_path.is_file(), "committed rlib must exist after degraded shared publish");
+
+        // Run 2: Subsequent invocation MUST hit local cache with zero compiler execution.
+        fs::remove_file(&rlib_path).unwrap();
+        let hit = handle_request(&context, &req).unwrap();
+        assert_eq!(hit.disposition, WrapperDisposition::LocalHit, "{hit:?}");
+        assert_eq!(hit.reason_codes, vec!["local-cache-hit".to_string()]);
+        assert!(rlib_path.is_file(), "local-hit must restore rlib");
     }
 }
