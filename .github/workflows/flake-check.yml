@@ -16,11 +16,15 @@ jobs:
     steps:
       - name: Check out Mantle
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v23
       - name: Record Rust compiler cohort
         run: nix develop --command rustc -Vv
       - name: Verify operator catalogs and generated documentation
         run: nix develop --command ./scripts/check-operator-command-contract.sh
+      - name: Run Mantle shift-left stack quality gate
+        run: nix develop --command nix shell nixpkgs#nushell --command nu scripts/mantle-stack-gate.nu --json
       - name: Verify the flake
         run: nix flake check
