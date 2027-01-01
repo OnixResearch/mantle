@@ -8,6 +8,7 @@
 //! [`CasBackedGoCacheBackend`], [`FailOpenGoCacheBackend`]) and the bounded
 //! stdin/stdout session loop ([`run_gocache_prog_session`]).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -27,10 +28,12 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -69,6 +72,10 @@ use crunch_rust_cache_core::gocache::parse_prog_request_line;
 use crunch_rust_cache_core::gocache::render_prog_response_line;
 use crunch_rust_cache_core::gocache::unix_secs_to_rfc3339;
 use data_encoding::HEXLOWER;
+use ed25519_dalek::Signature;
+use ed25519_dalek::Signer;
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::Builder;
@@ -96,6 +103,45 @@ const STREAM_IO_BUFFER_BYTES: usize = 64 * 1024;
 /// Unset defaults to [`DEFAULT_GOCACHE_CAS_URL`]. Setting this variable to `""`
 /// (empty/whitespace) explicitly disables remote CAS lookups and uploads.
 pub const MANTLE_GOCACHE_CAS_URL_ENV: &str = "MANTLE_GOCACHE_CAS_URL";
+
+/// Environment variable configuring comma-separated 64-lowercase-hex Ed25519
+/// verifying keys trusted to sign Go cache mappings in Aspen CAS.
+///
+/// **Fail-closed default**: if unset or empty, remote CAS reads are disabled so
+/// an unconfigured host can never be poisoned by untrusted CAS mappings.
+pub const MANTLE_GOCACHE_TRUSTED_KEYS_ENV: &str = "MANTLE_GOCACHE_TRUSTED_KEYS";
+
+/// Environment variable pointing to an Ed25519 signing key file (32 raw bytes or
+/// 64 lowercase hex characters) used to sign Go cache mappings uploaded to Aspen CAS.
+///
+/// When unset, falls back to `$CREDENTIALS_DIRECTORY/iroh-secret-key` if present.
+/// When no signing key is available, remote CAS puts are skipped cleanly (local disk only).
+pub const MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV: &str = "MANTLE_GOCACHE_SIGNING_KEY_FILE";
+
+/// Standard systemd `LoadCredential=` runtime directory environment variable.
+const SYSTEMD_CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
+
+/// Credential filename loaded from `$CREDENTIALS_DIRECTORY/iroh-secret-key` when
+/// [`MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV`] is unset.
+const IROH_SECRET_KEY_CREDENTIAL_NAME: &str = "iroh-secret-key";
+
+/// Byte length of an Ed25519 secret seed or verifying key.
+const ED25519_KEY_BYTES: usize = 32;
+
+/// Hex character length of an Ed25519 secret seed or verifying key.
+const ED25519_KEY_HEX_LEN: usize = 64;
+
+/// Byte length of an Ed25519 signature.
+const ED25519_SIGNATURE_BYTES: usize = 64;
+
+/// Hex character length of an Ed25519 signature.
+const ED25519_SIGNATURE_HEX_LEN: usize = 128;
+
+/// Maximum byte length accepted for [`MANTLE_GOCACHE_TRUSTED_KEYS_ENV`].
+const MAX_TRUSTED_KEYS_ENV_BYTES: usize = 64 * 1024;
+
+/// Maximum number of trusted builder verifying keys accepted.
+const MAX_TRUSTED_KEYS_COUNT: usize = 256;
 
 /// Default loopback Aspen CAS HTTP base URL (`mantle-cas-http` on `:7780`).
 pub const DEFAULT_GOCACHE_CAS_URL: &str = "http://127.0.0.1:7780";
@@ -746,6 +792,254 @@ pub fn resolve_gocache_cas_url_from_env() -> Option<String> {
     }
 }
 
+/// Builds the canonical domain-separated bytes signed by Ed25519 for a Go cache
+/// CAS mapping record:
+/// `"mantle.gocache.v1\0" || action_id || "\0" || output_id || "\0" || body_blake3 || "\0" ||
+/// size.to_string()`.
+#[must_use]
+pub fn gocache_cas_mapping_signing_bytes(action_id: &str, output_id: &str, body_blake3: &str, size: u64) -> Vec<u8> {
+    let size_str = size.to_string();
+    let mut buf = Vec::with_capacity(
+        GOCACHE_CAS_MAPPING_SCHEMA.len()
+            + 1
+            + action_id.len()
+            + 1
+            + output_id.len()
+            + 1
+            + body_blake3.len()
+            + 1
+            + size_str.len(),
+    );
+    buf.extend_from_slice(GOCACHE_CAS_MAPPING_SCHEMA.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(action_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(output_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(body_blake3.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(size_str.as_bytes());
+    buf
+}
+
+fn decode_ed25519_verifying_key_hex(raw: &str) -> Result<VerifyingKey, String> {
+    if raw.len() != ED25519_KEY_HEX_LEN {
+        return Err(format!("expected {ED25519_KEY_HEX_LEN} lowercase hex chars, got {}", raw.len()));
+    }
+    let decoded = HEXLOWER.decode(raw.as_bytes()).map_err(|_| "invalid lowercase hex".to_string())?;
+    let bytes: [u8; ED25519_KEY_BYTES] =
+        decoded.try_into().map_err(|_| format!("expected {ED25519_KEY_BYTES} key bytes"))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid ed25519 verifying key point".to_string())
+}
+
+fn decode_ed25519_signature_hex(raw: &str) -> Result<[u8; ED25519_SIGNATURE_BYTES], String> {
+    if raw.len() != ED25519_SIGNATURE_HEX_LEN {
+        return Err(format!("expected {ED25519_SIGNATURE_HEX_LEN} lowercase hex chars, got {}", raw.len()));
+    }
+    let decoded = HEXLOWER.decode(raw.as_bytes()).map_err(|_| "invalid lowercase hex".to_string())?;
+    decoded.try_into().map_err(|_| format!("expected {ED25519_SIGNATURE_BYTES} signature bytes"))
+}
+
+/// Parses comma-separated 64-lowercase-hex Ed25519 verifying keys from
+/// [`MANTLE_GOCACHE_TRUSTED_KEYS_ENV`].
+///
+/// Empty/whitespace-only input returns an empty map (which disables remote CAS
+/// reads fail-closed). Any malformed key or empty comma entry fails closed with
+/// an error.
+pub fn parse_gocache_trusted_keys(raw: &str) -> Result<BTreeMap<String, VerifyingKey>, GoCacheError> {
+    if raw.len() > MAX_TRUSTED_KEYS_ENV_BYTES {
+        return Err(GoCacheError::Bound(format!(
+            "{MANTLE_GOCACHE_TRUSTED_KEYS_ENV} exceeds {MAX_TRUSTED_KEYS_ENV_BYTES} bytes"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut keys = BTreeMap::new();
+    for part in trimmed.split(',') {
+        let key_hex = part.trim();
+        if key_hex.is_empty() {
+            return Err(GoCacheError::Bound(format!("empty key entry in {MANTLE_GOCACHE_TRUSTED_KEYS_ENV}")));
+        }
+        let vk = decode_ed25519_verifying_key_hex(key_hex).map_err(|reason| {
+            GoCacheError::Bound(format!("invalid key in {MANTLE_GOCACHE_TRUSTED_KEYS_ENV}: {reason}"))
+        })?;
+        if !keys.contains_key(key_hex) && keys.len() >= MAX_TRUSTED_KEYS_COUNT {
+            return Err(GoCacheError::Bound(format!(
+                "{MANTLE_GOCACHE_TRUSTED_KEYS_ENV} exceeds max {MAX_TRUSTED_KEYS_COUNT} keys"
+            )));
+        }
+        keys.insert(key_hex.to_string(), vk);
+    }
+    Ok(keys)
+}
+
+/// Resolves trusted Ed25519 verifying keys from [`MANTLE_GOCACHE_TRUSTED_KEYS_ENV`].
+///
+/// Unset or empty returns `Ok(BTreeMap::new())`, which disables remote CAS reads
+/// fail-closed. Non-UTF-8 or malformed entries fail closed with `Err`.
+pub fn resolve_gocache_trusted_keys_from_env() -> Result<BTreeMap<String, VerifyingKey>, GoCacheError> {
+    match env::var(MANTLE_GOCACHE_TRUSTED_KEYS_ENV) {
+        Ok(raw) => parse_gocache_trusted_keys(&raw),
+        Err(env::VarError::NotPresent) => Ok(BTreeMap::new()),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err(GoCacheError::Bound(format!("{MANTLE_GOCACHE_TRUSTED_KEYS_ENV} is not valid UTF-8")))
+        }
+    }
+}
+
+fn validate_safe_key_path(raw: &str, label: &str) -> Result<PathBuf, GoCacheError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+        return Err(GoCacheError::Bound(format!("invalid {label}: empty or forbidden control byte")));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() || path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(GoCacheError::Bound(format!("invalid {label}: must be absolute without parent traversal")));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Loads an Ed25519 signing key from a regular non-symlink file containing
+/// either 32 raw seed bytes or 64 lowercase hex characters (with optional
+/// trailing `\n` / `\r\n`).
+pub fn load_gocache_signing_key_file(path: &Path) -> Result<SigningKey, GoCacheError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|source| GoCacheError::Io {
+        context: format!("stat-gocache-signing-key:{}", path.display()),
+        source,
+    })?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(GoCacheError::Bound(format!("gocache signing key path is not a regular file: {}", path.display())));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path).map_err(|source| GoCacheError::Io {
+        context: format!("open-gocache-signing-key:{}", path.display()),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| GoCacheError::Io {
+        context: format!("fstat-gocache-signing-key:{}", path.display()),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(GoCacheError::Bound(format!("gocache signing key is not a regular file: {}", path.display())));
+    }
+
+    const MAX_SIGNING_KEY_FILE_BYTES: usize = ED25519_KEY_HEX_LEN + 2;
+    let mut bytes = Vec::new();
+    file.take((MAX_SIGNING_KEY_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| GoCacheError::Io {
+            context: format!("read-gocache-signing-key:{}", path.display()),
+            source,
+        })?;
+    if bytes.len() > MAX_SIGNING_KEY_FILE_BYTES {
+        return Err(GoCacheError::Bound(format!(
+            "gocache signing key file exceeds {MAX_SIGNING_KEY_FILE_BYTES} bytes"
+        )));
+    }
+
+    let seed: [u8; ED25519_KEY_BYTES] = if bytes.len() == ED25519_KEY_BYTES {
+        bytes
+            .try_into()
+            .map_err(|_| GoCacheError::Bound("gocache signing key byte length invalid".to_string()))?
+    } else {
+        let trimmed = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(&bytes);
+        if trimmed.len() != ED25519_KEY_HEX_LEN {
+            return Err(GoCacheError::Bound(
+                "gocache signing key file must be 32 raw bytes or 64 lowercase hex chars".to_string(),
+            ));
+        }
+        let decoded = HEXLOWER
+            .decode(trimmed)
+            .map_err(|_| GoCacheError::Bound("gocache signing key file has invalid lowercase hex".to_string()))?;
+        decoded
+            .try_into()
+            .map_err(|_| GoCacheError::Bound("gocache signing key decoded length invalid".to_string()))?
+    };
+
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn resolve_gocache_signing_key_with(
+    key_file_env: Option<&str>,
+    credentials_dir_env: Option<&str>,
+) -> Result<Option<SigningKey>, GoCacheError> {
+    if let Some(raw_path) = key_file_env {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let key_path = validate_safe_key_path(trimmed, MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV)?;
+        return load_gocache_signing_key_file(&key_path).map(Some);
+    }
+
+    if let Some(raw_dir) = credentials_dir_env {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let dir_path = validate_safe_key_path(trimmed, SYSTEMD_CREDENTIALS_DIRECTORY_ENV)?;
+        match fs::symlink_metadata(&dir_path) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                    return Err(GoCacheError::Bound(format!(
+                        "invalid {SYSTEMD_CREDENTIALS_DIRECTORY_ENV}: not a real directory"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(GoCacheError::Io {
+                    context: format!("stat-{SYSTEMD_CREDENTIALS_DIRECTORY_ENV}:{}", dir_path.display()),
+                    source,
+                });
+            }
+        }
+        let cred_path = dir_path.join(IROH_SECRET_KEY_CREDENTIAL_NAME);
+        match fs::symlink_metadata(&cred_path) {
+            Ok(_) => return load_gocache_signing_key_file(&cred_path).map(Some),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(GoCacheError::Io {
+                    context: format!("stat-gocache-credential-key:{}", cred_path.display()),
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Resolves an optional Ed25519 signing key for Go cache CAS puts from
+/// [`MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV`], or if unset from
+/// `$CREDENTIALS_DIRECTORY/iroh-secret-key`.
+///
+/// Returns `Ok(None)` when no signing key is configured so remote CAS puts are
+/// skipped cleanly (local disk only).
+pub fn resolve_gocache_signing_key_from_env() -> Result<Option<SigningKey>, GoCacheError> {
+    let key_file_env = match env::var(MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(GoCacheError::Bound(format!("{MANTLE_GOCACHE_SIGNING_KEY_FILE_ENV} is not valid UTF-8")));
+        }
+    };
+    let credentials_dir_env = match env::var(SYSTEMD_CREDENTIALS_DIRECTORY_ENV) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(GoCacheError::Bound(format!("{SYSTEMD_CREDENTIALS_DIRECTORY_ENV} is not valid UTF-8")));
+        }
+    };
+    resolve_gocache_signing_key_with(key_file_env.as_deref(), credentials_dir_env.as_deref())
+}
+
 /// Atomic telemetry snapshot for [`CasBackedGoCacheBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CasGoCacheStats {
@@ -764,7 +1058,7 @@ struct ResolvedCasEndpoint {
     prefix: String,
 }
 
-/// JSON mapping record stored under `/v1/cas/rustc-cache/<mapping_key>.json`
+/// Ed25519-signed JSON mapping record stored under `/v1/cas/rustc-cache/<mapping_key>.json`
 /// binding a Go `ActionID` to its content-addressed body blob in Aspen CAS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -774,6 +1068,8 @@ struct CasGoCacheMappingRecord {
     output_id: String,
     body_blake3: String,
     size: u64,
+    signer_verifying_key_hex: String,
+    signature_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_rfc3339: Option<String>,
 }
@@ -781,6 +1077,14 @@ struct CasGoCacheMappingRecord {
 enum CasKeyedLookupError {
     Transport,
     Corrupt(String),
+}
+
+fn is_cas_transport_error(err: &CasServerError) -> bool {
+    match err {
+        CasServerError::Io { .. } => true,
+        CasServerError::RemoteStatus { status, .. } => *status >= 500,
+        CasServerError::Protocol(_) => false,
+    }
 }
 
 /// Fleet-wide Go 1.24 `GOCACHEPROG` backend layering local per-UID `0o700`
@@ -791,18 +1095,30 @@ enum CasKeyedLookupError {
 /// - All local disk storage and `DiskPath` materialization strictly delegate to
 ///   [`DiskGoCacheBackend`] (`0o700` per-UID directories, `O_NOFOLLOW`, `0o600` write-once
 ///   immutable output inodes).
-/// - Every remote CAS hit is verified fail-closed on **both** BLAKE3 and SHA-256/`size` (plus
-///   schema and `ActionID` binding) *before* touching local disk; tampered or corrupt CAS records
-///   fail closed to `Miss` and never poison local storage.
-/// - Remote CAS transport, timeout, or authorization (`401`/`403`) failures fail open cleanly so
-///   offline or read-only hosts never break `go build`.
+/// - **Fail-closed reads by default**: remote CAS `get` requires a non-empty trusted builder
+///   Ed25519 verifying-key set (`MANTLE_GOCACHE_TRUSTED_KEYS`). When empty, remote CAS reads are
+///   disabled fail-closed.
+/// - Every remote CAS mapping is verified via Ed25519 `verify_strict` against the trusted key set
+///   and every fetched body blob is verified fail-closed on **both** BLAKE3 and SHA-256/`size`
+///   *before* touching local disk; tampered, unsigned, or rogue-signed CAS records fail closed to
+///   `Miss` (`corrupt_misses`) and never poison local storage.
+/// - Remote CAS `put` signs mappings with an Ed25519 signing key (`MANTLE_GOCACHE_SIGNING_KEY_FILE`
+///   or `$CREDENTIALS_DIRECTORY/iroh-secret-key`); when no signing key is configured, remote CAS
+///   puts are skipped cleanly (local disk only).
+/// - A per-session `AtomicBool` circuit breaker trips on the first CAS transport error or timeout
+///   so subsequent `get`/`put` calls in the same build session skip remote CAS in O(1), and every
+///   remote CAS operation enforces a bounded total request deadline.
 #[derive(Debug)]
 pub struct CasBackedGoCacheBackend {
     local: DiskGoCacheBackend,
     cas_endpoint: Option<ResolvedCasEndpoint>,
     cas_client: CasHttpClient,
     timeout: Duration,
+    total_deadline: Duration,
     ucan_token: Option<String>,
+    trusted_keys: BTreeMap<String, VerifyingKey>,
+    signing_key: Option<SigningKey>,
+    cas_circuit_open: AtomicBool,
     local_hits: AtomicU64,
     cas_hits: AtomicU64,
     cas_misses: AtomicU64,
@@ -816,6 +1132,11 @@ impl CasBackedGoCacheBackend {
     /// Creates a CAS-backed Go cache using the canonical bounded timeout
     /// (`1500ms`) so offline hosts add zero drag.
     ///
+    /// **Fail-closed default**: starts with an empty trusted-key set (remote CAS
+    /// reads disabled) and no signing key (remote CAS puts skipped) until
+    /// configured via [`Self::with_trusted_keys`] / [`Self::with_trusted_verifying_keys`]
+    /// and [`Self::with_signing_key`].
+    ///
     /// Passing `None`, an empty string, or an invalid/non-Tailscale URL cleanly
     /// disables remote CAS so the backend operates purely locally on `local`.
     #[must_use]
@@ -823,7 +1144,8 @@ impl CasBackedGoCacheBackend {
         Self::with_timeout(local, cas_url, BoundedPeerConnectTimeout::canonical_default().as_duration())
     }
 
-    /// Creates a CAS-backed Go cache with an explicit bounded connect/I/O timeout.
+    /// Creates a CAS-backed Go cache with an explicit bounded connect/I/O and
+    /// total per-operation deadline.
     #[must_use]
     pub fn with_timeout(local: DiskGoCacheBackend, cas_url: Option<&str>, timeout: Duration) -> Self {
         let effective_timeout = if timeout.is_zero() {
@@ -841,7 +1163,11 @@ impl CasBackedGoCacheBackend {
             cas_endpoint,
             cas_client: CasHttpClient::new(effective_timeout),
             timeout: effective_timeout,
+            total_deadline: effective_timeout,
             ucan_token: None,
+            trusted_keys: BTreeMap::new(),
+            signing_key: None,
+            cas_circuit_open: AtomicBool::new(false),
             local_hits: AtomicU64::new(0),
             cas_hits: AtomicU64::new(0),
             cas_misses: AtomicU64::new(0),
@@ -850,6 +1176,53 @@ impl CasBackedGoCacheBackend {
             cas_puts: AtomicU64::new(0),
             cas_put_errors: AtomicU64::new(0),
         }
+    }
+
+    /// Overrides the cumulative total request deadline applied across each
+    /// remote CAS `get` or `put` operation (covering both mapping and blob RPCs).
+    #[must_use]
+    pub fn with_total_deadline(mut self, deadline: Duration) -> Self {
+        self.total_deadline = if deadline.is_zero() {
+            Duration::from_millis(DEFAULT_GOCACHE_CAS_TIMEOUT_MS)
+        } else {
+            deadline
+        };
+        self
+    }
+
+    /// Configures the trusted builder Ed25519 verifying-key map (64-lowercase-hex
+    /// key -> [`VerifyingKey`]) required to accept remote CAS mappings.
+    #[must_use]
+    pub fn with_trusted_keys(mut self, trusted_keys: BTreeMap<String, VerifyingKey>) -> Self {
+        self.trusted_keys = trusted_keys;
+        self
+    }
+
+    /// Configures trusted builder Ed25519 verifying keys from an iterator of
+    /// [`VerifyingKey`] values.
+    #[must_use]
+    pub fn with_trusted_verifying_keys(mut self, keys: impl IntoIterator<Item = VerifyingKey>) -> Self {
+        let mut map = BTreeMap::new();
+        for vk in keys {
+            map.insert(HEXLOWER.encode(vk.as_bytes()), vk);
+        }
+        self.trusted_keys = map;
+        self
+    }
+
+    /// Configures the Ed25519 signing key used to sign Go cache mappings on
+    /// remote CAS `put`.
+    #[must_use]
+    pub fn with_signing_key(mut self, signing_key: SigningKey) -> Self {
+        self.signing_key = Some(signing_key);
+        self
+    }
+
+    /// Configures an optional Ed25519 signing key for remote CAS `put`.
+    #[must_use]
+    pub fn with_optional_signing_key(mut self, signing_key: Option<SigningKey>) -> Self {
+        self.signing_key = signing_key;
+        self
     }
 
     /// Overrides the underlying [`CasHttpClient`] used for content-addressed
@@ -881,10 +1254,34 @@ impl CasBackedGoCacheBackend {
         &self.local
     }
 
-    /// Returns `true` when a valid remote Aspen CAS endpoint is configured.
+    /// Returns `true` when remote CAS reads are enabled (valid endpoint AND
+    /// non-empty trusted builder key set).
     #[must_use]
-    pub const fn cas_enabled(&self) -> bool {
-        self.cas_endpoint.is_some()
+    pub fn cas_reads_enabled(&self) -> bool {
+        self.cas_endpoint.is_some() && !self.trusted_keys.is_empty()
+    }
+
+    /// Returns `true` when remote CAS writes are enabled (valid endpoint AND
+    /// configured Ed25519 signing key).
+    #[must_use]
+    pub const fn cas_writes_enabled(&self) -> bool {
+        self.cas_endpoint.is_some() && self.signing_key.is_some()
+    }
+
+    /// Returns `true` when remote CAS reads or writes are enabled.
+    #[must_use]
+    pub fn cas_enabled(&self) -> bool {
+        self.cas_reads_enabled() || self.cas_writes_enabled()
+    }
+
+    /// Returns `true` if the per-session remote CAS circuit breaker has tripped.
+    #[must_use]
+    pub fn cas_circuit_open(&self) -> bool {
+        self.cas_circuit_open.load(Ordering::Acquire)
+    }
+
+    fn trip_cas_circuit(&self) {
+        self.cas_circuit_open.store(true, Ordering::Release);
     }
 
     /// Captures a point-in-time snapshot of local/CAS hit, miss, error, and
@@ -913,10 +1310,38 @@ impl CasBackedGoCacheBackend {
         self.local.verify_output_id_sha256(output_id, &actual_sha256)
     }
 
+    fn verify_mapping_signature(&self, mapping: &CasGoCacheMappingRecord) -> Result<(), GoCacheError> {
+        let signer_vk = decode_ed25519_verifying_key_hex(&mapping.signer_verifying_key_hex).map_err(|reason| {
+            GoCacheError::CorruptEntry(format!("invalid cas gocache mapping signer key: {reason}"))
+        })?;
+        let Some(trusted_vk) = self.trusted_keys.get(&mapping.signer_verifying_key_hex) else {
+            return Err(GoCacheError::CorruptEntry(format!(
+                "untrusted cas gocache mapping signer: {}",
+                mapping.signer_verifying_key_hex
+            )));
+        };
+        if trusted_vk != &signer_vk {
+            return Err(GoCacheError::CorruptEntry("cas gocache mapping signer key mismatch".to_string()));
+        }
+        let sig_bytes = decode_ed25519_signature_hex(&mapping.signature_hex)
+            .map_err(|reason| GoCacheError::CorruptEntry(format!("invalid cas gocache mapping signature: {reason}")))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        let signing_bytes = gocache_cas_mapping_signing_bytes(
+            &mapping.action_id,
+            &mapping.output_id,
+            &mapping.body_blake3,
+            mapping.size,
+        );
+        trusted_vk.verify_strict(&signing_bytes, &signature).map_err(|_| {
+            GoCacheError::CorruptEntry("cas gocache mapping ed25519 signature verification failed".to_string())
+        })
+    }
+
     fn fetch_mapping_from_cas(
         &self,
         endpoint: &ResolvedCasEndpoint,
         action_id: &[u8],
+        deadline: Instant,
     ) -> Result<Option<CasGoCacheMappingRecord>, CasKeyedLookupError> {
         let mapping_key = derive_gocache_cas_mapping_key(action_id);
         let path = format!("{}{}", endpoint.prefix, CasKeyedNamespace::RustcCache.canonical_path(&mapping_key));
@@ -926,7 +1351,7 @@ impl CasBackedGoCacheBackend {
             &path,
             &[],
             None,
-            self.timeout,
+            deadline,
             MAX_ACTION_METADATA_BYTES as usize,
         )
         .map_err(|_| CasKeyedLookupError::Transport)?;
@@ -948,12 +1373,19 @@ impl CasBackedGoCacheBackend {
         output_id: &[u8],
         expected_size: u64,
         expected_blake3_hex: &str,
+        deadline: Instant,
     ) -> Result<Option<Vec<u8>>, GoCacheError> {
         let Ok(body_id) = CasObjectId::parse(expected_blake3_hex) else {
             self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(GoCacheError::CorruptEntry("invalid cas gocache body_blake3 digest".to_string()));
         };
-        let body = match self.cas_client.get_object(SocketAddr::V4(endpoint.addr), &body_id) {
+        let Ok(remaining) = remaining_cas_timeout(deadline) else {
+            self.trip_cas_circuit();
+            self.cas_errors.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+        let bounded_client = self.cas_client.clone().with_timeout(remaining.min(self.timeout));
+        let body = match bounded_client.get_object(SocketAddr::V4(endpoint.addr), &body_id) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 self.cas_misses.fetch_add(1, Ordering::Relaxed);
@@ -972,6 +1404,7 @@ impl CasBackedGoCacheBackend {
                 )));
             }
             Err(_) => {
+                self.trip_cas_circuit();
                 self.cas_errors.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -1006,7 +1439,10 @@ impl CasBackedGoCacheBackend {
         blake3_hex: &str,
         time_rfc3339: &str,
     ) {
-        let Some(endpoint) = &self.cas_endpoint else {
+        if self.cas_circuit_open() {
+            return;
+        }
+        let (Some(endpoint), Some(signing_key)) = (&self.cas_endpoint, &self.signing_key) else {
             return;
         };
         if body.len() > MAX_CAS_OBJECT_BYTES {
@@ -1017,22 +1453,21 @@ impl CasBackedGoCacheBackend {
             return;
         };
 
-        // Publish body blob FIRST so no peer ever reads a mapping pointing to an absent blob.
-        if self.cas_client.put_object(SocketAddr::V4(endpoint.addr), &body_id, body).is_err() {
-            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
         let (Ok(action_id_b64), Ok(output_id_b64)) = (encode_go_id_b64(action_id), encode_go_id_b64(output_id)) else {
             self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let size = body.len() as u64;
+        let signing_bytes = gocache_cas_mapping_signing_bytes(&action_id_b64, &output_id_b64, blake3_hex, size);
+        let signature = signing_key.sign(&signing_bytes);
         let record = CasGoCacheMappingRecord {
             schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
             action_id: action_id_b64,
             output_id: output_id_b64,
             body_blake3: blake3_hex.to_string(),
-            size: body.len() as u64,
+            size,
+            signer_verifying_key_hex: HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+            signature_hex: HEXLOWER.encode(&signature.to_bytes()),
             time_rfc3339: Some(time_rfc3339.to_string()),
         };
         let Ok(record_bytes) = serde_json::to_vec(&record) else {
@@ -1040,6 +1475,23 @@ impl CasBackedGoCacheBackend {
             return;
         };
         if record_bytes.len() as u64 > MAX_ACTION_METADATA_BYTES {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let deadline = Instant::now() + self.total_deadline;
+        let Ok(remaining_obj) = remaining_cas_timeout(deadline) else {
+            self.trip_cas_circuit();
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let bounded_client = self.cas_client.clone().with_timeout(remaining_obj.min(self.timeout));
+
+        // Publish body blob FIRST so no peer ever reads a mapping pointing to an absent blob.
+        if let Err(err) = bounded_client.put_object(SocketAddr::V4(endpoint.addr), &body_id, body) {
+            if is_cas_transport_error(&err) {
+                self.trip_cas_circuit();
+            }
             self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1065,13 +1517,20 @@ impl CasBackedGoCacheBackend {
             &path,
             &record_bytes,
             effective_ucan,
-            self.timeout,
+            deadline,
             MAX_ACTION_METADATA_BYTES as usize,
         ) {
             Ok((200 | 201 | 204, _)) => {
                 self.cas_puts.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {
+            Ok((status, _)) => {
+                if status >= 500 {
+                    self.trip_cas_circuit();
+                }
+                self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.trip_cas_circuit();
                 self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1092,17 +1551,22 @@ impl GoCacheBackend for CasBackedGoCacheBackend {
             Err(err) => return Err(err),
         }
 
-        // 2. Local miss -> query Aspen CAS when enabled.
+        // 2. Local miss -> fail-closed unless trusted keys are configured and circuit is closed.
+        if !self.cas_reads_enabled() || self.cas_circuit_open() {
+            return Ok(None);
+        }
         let Some(endpoint) = &self.cas_endpoint else {
             return Ok(None);
         };
-        let mapping = match self.fetch_mapping_from_cas(endpoint, action_id) {
+        let deadline = Instant::now() + self.total_deadline;
+        let mapping = match self.fetch_mapping_from_cas(endpoint, action_id, deadline) {
             Ok(Some(record)) => record,
             Ok(None) => {
                 self.cas_misses.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
             Err(CasKeyedLookupError::Transport) => {
+                self.trip_cas_circuit();
                 self.cas_errors.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -1136,10 +1600,14 @@ impl GoCacheBackend for CasBackedGoCacheBackend {
             self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(GoCacheError::CorruptEntry("cas gocache mapping size exceeds limit".to_string()));
         }
+        if let Err(err) = self.verify_mapping_signature(&mapping) {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
 
         // 3. Fetch body blob and verify size + BLAKE3 + SHA-256 fail-closed BEFORE local write.
         let Some(body) =
-            self.fetch_and_verify_body_from_cas(endpoint, &output_id, mapping.size, &mapping.body_blake3)?
+            self.fetch_and_verify_body_from_cas(endpoint, &output_id, mapping.size, &mapping.body_blake3, deadline)?
         else {
             return Ok(None);
         };
@@ -1168,14 +1636,18 @@ impl GoCacheBackend for CasBackedGoCacheBackend {
             Err(err) => return Err(err),
         }
 
+        if !self.cas_reads_enabled() || self.cas_circuit_open() {
+            return Ok(None);
+        }
         let Some(endpoint) = &self.cas_endpoint else {
             return Ok(None);
         };
         if expected_size > MAX_CAS_OBJECT_BYTES as u64 {
             return Ok(None);
         }
+        let deadline = Instant::now() + self.total_deadline;
         let Some(body) =
-            self.fetch_and_verify_body_from_cas(endpoint, output_id, expected_size, expected_blake3_hex)?
+            self.fetch_and_verify_body_from_cas(endpoint, output_id, expected_size, expected_blake3_hex, deadline)?
         else {
             return Ok(None);
         };
@@ -1197,7 +1669,7 @@ impl GoCacheBackend for CasBackedGoCacheBackend {
         // Store locally first for immediate read-after-write consistency and local security checks.
         let hit = self.local.put_action_and_output_staged(action_id, output_id, staged)?;
 
-        if self.cas_endpoint.is_some() && staged.size() <= MAX_CAS_OBJECT_BYTES as u64 {
+        if self.cas_writes_enabled() && !self.cas_circuit_open() && staged.size() <= MAX_CAS_OBJECT_BYTES as u64 {
             let read_result =
                 open_verified_regular_file(&hit.disk_path, "read-gocache-output-for-cas").and_then(|opened| {
                     let Some((file, _meta)) = opened else {
@@ -1243,7 +1715,7 @@ impl GoCacheBackend for CasBackedGoCacheBackend {
         // Store locally first for immediate read-after-write consistency and local security checks.
         let hit = self.local.put_action_and_output(action_id, output_id, body)?;
 
-        if self.cas_endpoint.is_some() && body.len() <= MAX_CAS_OBJECT_BYTES {
+        if self.cas_writes_enabled() && !self.cas_circuit_open() && body.len() <= MAX_CAS_OBJECT_BYTES {
             let blake3_hex = compute_output_blake3_hex(body);
             self.best_effort_publish_to_cas(action_id, output_id, body, &blake3_hex, &hit.time_rfc3339);
         }
@@ -1258,11 +1730,11 @@ fn send_cas_keyed_http_request(
     path: &str,
     body: &[u8],
     ucan_token: Option<&str>,
-    timeout: Duration,
+    deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>), String> {
-    let deadline = Instant::now() + timeout;
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout)
+    let connect_budget = remaining_cas_timeout(deadline)?;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(addr), connect_budget)
         .map_err(|err| format!("connect-cas-keyed:{addr}:{err}"))?;
     let remaining = remaining_cas_timeout(deadline)?;
     stream.set_read_timeout(Some(remaining)).map_err(|err| format!("set-read-timeout:{err}"))?;
@@ -1289,6 +1761,8 @@ fn send_cas_keyed_http_request(
     );
     stream.write_all(head.as_bytes()).map_err(|err| format!("write-cas-keyed-head:{err}"))?;
     if !body.is_empty() {
+        let remaining = remaining_cas_timeout(deadline)?;
+        stream.set_write_timeout(Some(remaining)).map_err(|err| format!("set-write-timeout:{err}"))?;
         stream.write_all(body).map_err(|err| format!("write-cas-keyed-body:{err}"))?;
     }
     stream.flush().map_err(|err| format!("flush-cas-keyed:{err}"))?;
@@ -2527,8 +3001,35 @@ mod tests {
         let disabled_dir = tempfile::tempdir().unwrap();
         let disabled = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(disabled_dir.path()), None);
         assert!(!disabled.cas_enabled());
+        assert!(!disabled.cas_reads_enabled());
+        assert!(!disabled.cas_writes_enabled());
         let invalid = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(disabled_dir.path()), Some("not-a-url"));
         assert!(!invalid.cas_enabled());
+        let unconfigured =
+            CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(disabled_dir.path()), Some(DEFAULT_GOCACHE_CAS_URL));
+        assert!(!unconfigured.cas_enabled(), "empty trusted_keys and no signing_key must disable CAS fail-closed");
+    }
+
+    fn sign_mapping_record(
+        signing_key: &SigningKey,
+        action_id_b64: String,
+        output_id_b64: String,
+        body_blake3: String,
+        size: u64,
+        time_rfc3339: Option<String>,
+    ) -> CasGoCacheMappingRecord {
+        let signing_bytes = gocache_cas_mapping_signing_bytes(&action_id_b64, &output_id_b64, &body_blake3, size);
+        let signature = signing_key.sign(&signing_bytes);
+        CasGoCacheMappingRecord {
+            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
+            action_id: action_id_b64,
+            output_id: output_id_b64,
+            body_blake3,
+            size,
+            signer_verifying_key_hex: HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+            signature_hex: HEXLOWER.encode(&signature.to_bytes()),
+            time_rfc3339,
+        }
     }
 
     #[test]
@@ -2542,12 +3043,21 @@ mod tests {
         let cas_url = format!("http://{}", server.local_addr());
         let handle = server.spawn().expect("spawn local CasHttpServer");
 
+        let builder_key = SigningKey::from_bytes(&[0x31_u8; 32]);
+        let builder_vk = builder_key.verifying_key();
+
         let node_a_dir = tempfile::tempdir().unwrap();
         let node_b_dir = tempfile::tempdir().unwrap();
-        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url));
-        let node_b = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b_dir.path()), Some(&cas_url));
+        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url))
+            .with_signing_key(builder_key)
+            .with_trusted_verifying_keys([builder_vk]);
+        let node_b = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b_dir.path()), Some(&cas_url))
+            .with_trusted_verifying_keys([builder_vk]);
         assert!(node_a.cas_enabled());
+        assert!(node_a.cas_writes_enabled());
         assert!(node_b.cas_enabled());
+        assert!(node_b.cas_reads_enabled());
+        assert!(!node_b.cas_writes_enabled());
 
         let action_id = [0xab_u8; 32];
         let body = b"go-1.24-compiled-pkg-archive-fleet-cas-bytes";
@@ -2556,7 +3066,7 @@ mod tests {
         let output_b64 = encode_go_id_b64(&output_id).unwrap();
         let body_b64 = BASE64.encode(body);
 
-        // Node A streams a Go 1.24 put -> writes local dir A + publishes to Aspen CAS.
+        // Node A streams a Go 1.24 put -> writes local dir A + publishes signed mapping to Aspen CAS.
         let put_transcript = format!(
             "{{\"ID\":1,\"Command\":\"put\",\"ActionID\":\"{action_b64}\",\"OutputID\":\"{output_b64}\",\"BodySize\":{}}}\n\"{body_b64}\"\n{{\"ID\":2,\"Command\":\"close\"}}\n",
             body.len()
@@ -2580,7 +3090,7 @@ mod tests {
         let node_a_disk = PathBuf::from(put_resps[0].disk_path.as_deref().expect("node A DiskPath"));
         assert!(node_a_disk.starts_with(node_a_dir.path()));
 
-        // Node B starts with a completely empty local directory and gets the same ActionID -> 100% CAS HIT.
+        // Node B starts with a completely empty local directory and trusted key -> 100% verified CAS HIT.
         let get_transcript = format!(
             "{{\"ID\":10,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":11,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":12,\"Command\":\"close\"}}\n"
         );
@@ -2636,8 +3146,12 @@ mod tests {
         let cas_url = format!("http://{}", server.local_addr());
         let handle = server.spawn().expect("spawn local CasHttpServer");
 
+        let builder_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+        let builder_vk = builder_key.verifying_key();
+
         let node_a_dir = tempfile::tempdir().unwrap();
-        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url));
+        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url))
+            .with_signing_key(builder_key.clone());
 
         let action_id = [0xcd_u8; 32];
         let body = b"authentic-go-object-bytes-1234";
@@ -2653,7 +3167,8 @@ mod tests {
         fs::write(&obj_path, b"TAMPERED-go-object-bytes-1234!").unwrap();
 
         let node_b1_dir = tempfile::tempdir().unwrap();
-        let node_b1 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b1_dir.path()), Some(&cas_url));
+        let node_b1 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b1_dir.path()), Some(&cas_url))
+            .with_trusted_verifying_keys([builder_vk]);
         let get_transcript = format!(
             "{{\"ID\":1,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":2,\"Command\":\"close\"}}\n"
         );
@@ -2675,22 +3190,22 @@ mod tests {
         assert!(!node_b1.local().output_path(&output_id).unwrap().exists());
         assert!(!node_b1.local().action_path(&action_id).unwrap().exists());
 
-        // 2. Point mapping to a DIFFERENT valid CAS blob whose BLAKE3 is valid, but whose SHA-256 does NOT
-        //    match the claimed OutputID -> must fail closed to Miss!
+        // 2. Point mapping (even if signed) to a DIFFERENT valid CAS blob whose BLAKE3 is valid, but whose
+        //    SHA-256 does NOT match the claimed OutputID -> must fail closed to Miss!
         let decoy_body = b"different-valid-cas-object-len";
         let decoy_id = CasObjectId::from_bytes(decoy_body);
         CasHttpClient::default()
             .put_object(SocketAddr::V4(handle.local_addr()), &decoy_id, decoy_body)
             .expect("store valid decoy CAS object");
         let mapping_key = derive_gocache_cas_mapping_key(&action_id);
-        let forged_mapping = CasGoCacheMappingRecord {
-            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
-            action_id: action_b64.clone(),
-            output_id: encode_go_id_b64(&output_id).unwrap(),
-            body_blake3: decoy_id.as_str().to_string(),
-            size: decoy_body.len() as u64,
-            time_rfc3339: None,
-        };
+        let forged_mapping = sign_mapping_record(
+            &builder_key,
+            action_b64.clone(),
+            encode_go_id_b64(&output_id).unwrap(),
+            decoy_id.as_str().to_string(),
+            decoy_body.len() as u64,
+            None,
+        );
         let mapping_file = cas_dir
             .path()
             .join("keyed")
@@ -2700,7 +3215,8 @@ mod tests {
         fs::write(&mapping_file, serde_json::to_vec(&forged_mapping).unwrap()).unwrap();
 
         let node_b2_dir = tempfile::tempdir().unwrap();
-        let node_b2 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b2_dir.path()), Some(&cas_url));
+        let node_b2 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b2_dir.path()), Some(&cas_url))
+            .with_trusted_verifying_keys([builder_vk]);
         let mut out_b2 = Vec::new();
         let stats_b2 = run_gocache_prog_session(
             Cursor::new(get_transcript.as_bytes()),
@@ -2718,18 +3234,18 @@ mod tests {
 
         handle.shutdown();
 
-        // 3. Rogue HTTP server returning 200 OK with tampered bytes (BLAKE3 mismatch on wire).
+        // 3. Rogue HTTP server returning 200 OK with valid signed mapping + tampered bytes on wire.
         let rogue_listener = TcpListener::bind("127.0.0.1:0").expect("bind rogue server");
         let rogue_addr = rogue_listener.local_addr().unwrap();
         let rogue_url = format!("http://{rogue_addr}");
-        let valid_mapping_json = serde_json::to_vec(&CasGoCacheMappingRecord {
-            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
-            action_id: action_b64.clone(),
-            output_id: encode_go_id_b64(&output_id).unwrap(),
-            body_blake3: body_blake3.clone(),
-            size: body.len() as u64,
-            time_rfc3339: None,
-        })
+        let valid_mapping_json = serde_json::to_vec(&sign_mapping_record(
+            &builder_key,
+            action_b64.clone(),
+            encode_go_id_b64(&output_id).unwrap(),
+            body_blake3.clone(),
+            body.len() as u64,
+            None,
+        ))
         .unwrap();
         let rogue_thread = thread::spawn(move || {
             for idx in 0..2 {
@@ -2757,7 +3273,8 @@ mod tests {
         });
 
         let node_b3_dir = tempfile::tempdir().unwrap();
-        let node_b3 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b3_dir.path()), Some(&rogue_url));
+        let node_b3 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b3_dir.path()), Some(&rogue_url))
+            .with_trusted_verifying_keys([builder_vk]);
         let mut out_b3 = Vec::new();
         let stats_b3 = run_gocache_prog_session(
             Cursor::new(get_transcript.as_bytes()),
@@ -2787,9 +3304,14 @@ mod tests {
         use crunch_rust_cache_core::ucan::encode_ed25519_key_hex;
         use crunch_rust_cache_core::ucan::mint_ucan_token;
         use data_encoding::BASE64;
-        use ed25519_dalek::SigningKey;
 
-        // 1. Unreachable CAS URL (closed loopback port) fails open cleanly to local disk.
+        let seed = [0x77_u8; 32];
+        let signing_key = SigningKey::from_bytes(&seed);
+        let builder_vk = signing_key.verifying_key();
+        let vk_hex = encode_ed25519_key_hex(builder_vk.as_bytes());
+
+        // 1. Unreachable CAS URL (closed loopback port) fails open cleanly to local disk and trips the
+        //    per-session circuit breaker on the 1st error.
         let closed_listener = TcpListener::bind("127.0.0.1:0").expect("reserve closed port");
         let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
         drop(closed_listener);
@@ -2799,7 +3321,9 @@ mod tests {
             DiskGoCacheBackend::new(local_dir.path()),
             Some(&closed_url),
             Duration::from_millis(500),
-        );
+        )
+        .with_trusted_verifying_keys([builder_vk])
+        .with_signing_key(signing_key.clone());
 
         let action_id = [0xef_u8; 32];
         let body = b"offline-local-fallback-go-payload";
@@ -2829,8 +3353,9 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.puts, 1);
         assert_eq!(stats.corrupt_misses, 0);
+        assert!(offline.cas_circuit_open(), "1st transport error must trip circuit breaker");
         assert_eq!(offline.stats().cas_errors, 1);
-        assert_eq!(offline.stats().cas_put_errors, 1);
+        assert_eq!(offline.stats().cas_put_errors, 0, "open circuit breaker must skip put in O(1)");
         assert_eq!(offline.stats().local_hits, 1);
 
         let resps = parse_session_responses(&out);
@@ -2839,11 +3364,9 @@ mod tests {
         assert!(!resps[2].miss && resps[2].err.is_none());
         assert_eq!(fs::read(resps[2].disk_path.as_deref().unwrap()).unwrap(), body);
 
-        // 2. UCAN-enforced CasHttpServer: unauthorized PUT (401) fails open locally, authorized UCAN PUT
-        //    publishes to CAS, and read-only Node B gets 100% CAS hit.
-        let seed = [0x77_u8; 32];
-        let signing_key = SigningKey::from_bytes(&seed);
-        let vk_hex = encode_ed25519_key_hex(signing_key.verifying_key().as_bytes());
+        // 2. UCAN-enforced CasHttpServer: unauthorized PUT (401) fails open locally without tripping the
+        //    read circuit breaker, authorized UCAN PUT publishes signed mapping, and read-only Node B with
+        //    trusted key gets 100% CAS hit.
         let cas_dir = tempfile::tempdir().unwrap();
         let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_dir.path().to_path_buf())
             .expect("bind ucan CasHttpServer")
@@ -2853,13 +3376,16 @@ mod tests {
         let handle = server.spawn().expect("spawn ucan CasHttpServer");
 
         let ro_dir = tempfile::tempdir().unwrap();
-        let ro_node = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(ro_dir.path()), Some(&cas_url));
+        let ro_node = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(ro_dir.path()), Some(&cas_url))
+            .with_signing_key(signing_key.clone())
+            .with_trusted_verifying_keys([builder_vk]);
         let ro_hit = ro_node
             .put_action_and_output(&action_id, &output_id, body)
             .expect("unauthorized CAS PUT must fail open to local disk");
         assert_eq!(fs::read(&ro_hit.disk_path).unwrap(), body);
         assert_eq!(ro_node.stats().cas_puts, 0);
         assert_eq!(ro_node.stats().cas_put_errors, 1);
+        assert!(!ro_node.cas_circuit_open(), "401 auth rejection must not trip transport circuit breaker");
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let token = mint_ucan_token(&seed, &UcanPayload {
@@ -2876,13 +3402,15 @@ mod tests {
 
         let writer_dir = tempfile::tempdir().unwrap();
         let writer = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(writer_dir.path()), Some(&cas_url))
-            .with_ucan_token(token);
+            .with_ucan_token(token)
+            .with_signing_key(signing_key);
         writer.put_action_and_output(&action_id, &output_id, body).expect("ucan-authorized put");
         assert_eq!(writer.stats().cas_puts, 1);
         assert_eq!(writer.stats().cas_put_errors, 0);
 
         let reader_dir = tempfile::tempdir().unwrap();
-        let reader = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(reader_dir.path()), Some(&cas_url));
+        let reader = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(reader_dir.path()), Some(&cas_url))
+            .with_trusted_verifying_keys([builder_vk]);
         let fetched_action = reader.get_action(&action_id).unwrap().expect("read-only CAS hit");
         assert_eq!(fetched_action.output_id, output_id);
         let fetched_output = reader
@@ -2893,5 +3421,343 @@ mod tests {
         assert_eq!(reader.stats().cas_hits, 1);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn cas_backed_rejects_unsigned_and_rogue_signed_mappings_fail_closed() {
+        use crunch_rust_cache::cas_server::CasHttpServer;
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_dir.path().to_path_buf())
+            .expect("bind local CasHttpServer");
+        let cas_url = format!("http://{}", server.local_addr());
+        let handle = server.spawn().expect("spawn local CasHttpServer");
+
+        let trusted_key = SigningKey::from_bytes(&[0x11_u8; 32]);
+        let trusted_vk = trusted_key.verifying_key();
+        let rogue_key = SigningKey::from_bytes(&[0x22_u8; 32]);
+
+        let body = b"poisoned-go-artifact-body";
+        let output_id = compute_output_sha256(body);
+        let body_id = CasObjectId::from_bytes(body);
+        CasHttpClient::default()
+            .put_object(SocketAddr::V4(handle.local_addr()), &body_id, body)
+            .expect("store body blob");
+
+        let write_mapping_file = |action_id: &[u8], raw_json: &[u8]| {
+            let mapping_key = derive_gocache_cas_mapping_key(action_id);
+            let dir = cas_dir.path().join("keyed").join("rustc-cache").join(&mapping_key[..2]);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{mapping_key}.json")), raw_json).unwrap();
+        };
+
+        // Case 1: Unsigned legacy mapping JSON (missing signer_verifying_key_hex & signature_hex).
+        let unsigned_action = [0x01_u8; 32];
+        let unsigned_action_b64 = encode_go_id_b64(&unsigned_action).unwrap();
+        let output_b64 = encode_go_id_b64(&output_id).unwrap();
+        let unsigned_json = serde_json::json!({
+            "schema": GOCACHE_CAS_MAPPING_SCHEMA,
+            "action_id": unsigned_action_b64,
+            "output_id": output_b64,
+            "body_blake3": body_id.as_str(),
+            "size": body.len(),
+        });
+        write_mapping_file(&unsigned_action, &serde_json::to_vec(&unsigned_json).unwrap());
+
+        // Case 2: Valid Ed25519 signature by an UNTRUSTED rogue builder key.
+        let rogue_action = [0x02_u8; 32];
+        let rogue_action_b64 = encode_go_id_b64(&rogue_action).unwrap();
+        let rogue_mapping = sign_mapping_record(
+            &rogue_key,
+            rogue_action_b64.clone(),
+            output_b64.clone(),
+            body_id.as_str().to_string(),
+            body.len() as u64,
+            None,
+        );
+        write_mapping_file(&rogue_action, &serde_json::to_vec(&rogue_mapping).unwrap());
+
+        // Case 3: Trusted key claimed, but signature bytes tampered.
+        let bad_sig_action = [0x03_u8; 32];
+        let bad_sig_action_b64 = encode_go_id_b64(&bad_sig_action).unwrap();
+        let mut bad_sig_mapping = sign_mapping_record(
+            &trusted_key,
+            bad_sig_action_b64.clone(),
+            output_b64.clone(),
+            body_id.as_str().to_string(),
+            body.len() as u64,
+            None,
+        );
+        let mut sig_bytes = HEXLOWER.decode(bad_sig_mapping.signature_hex.as_bytes()).unwrap();
+        sig_bytes[0] ^= 0xff;
+        bad_sig_mapping.signature_hex = HEXLOWER.encode(&sig_bytes);
+        write_mapping_file(&bad_sig_action, &serde_json::to_vec(&bad_sig_mapping).unwrap());
+
+        let reader_dir = tempfile::tempdir().unwrap();
+        let reader = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(reader_dir.path()), Some(&cas_url))
+            .with_trusted_verifying_keys([trusted_vk]);
+
+        let transcript = format!(
+            "{{\"ID\":1,\"Command\":\"get\",\"ActionID\":\"{unsigned_action_b64}\"}}\n\
+             {{\"ID\":2,\"Command\":\"get\",\"ActionID\":\"{rogue_action_b64}\"}}\n\
+             {{\"ID\":3,\"Command\":\"get\",\"ActionID\":\"{bad_sig_action_b64}\"}}\n\
+             {{\"ID\":4,\"Command\":\"close\"}}\n"
+        );
+        let mut out = Vec::new();
+        let stats = run_gocache_prog_session(
+            Cursor::new(transcript.into_bytes()),
+            &mut out,
+            &reader,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("session with poisoned mappings");
+
+        assert_eq!(stats.gets, 3);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.corrupt_misses, 3);
+        assert_eq!(reader.stats().cas_corrupt_rejections, 3);
+        assert!(!reader.cas_circuit_open(), "signature rejections must not trip transport circuit breaker");
+        for resp in &parse_session_responses(&out)[..3] {
+            assert!(resp.miss);
+            assert!(resp.err.is_none());
+        }
+        assert!(!reader.local().output_path(&output_id).unwrap().exists());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn cas_backed_empty_trusted_keys_disables_remote_reads_and_missing_signing_key_skips_puts() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicU64::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let attempts_bg = Arc::clone(&attempts);
+        let server_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if listener.accept().is_ok() {
+                    attempts_bg.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let local_dir = tempfile::tempdir().unwrap();
+        // No trusted_keys and no signing_key -> fail-closed local-only mode!
+        let backend = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(local_dir.path()), Some(&url));
+        assert!(!backend.cas_reads_enabled());
+        assert!(!backend.cas_writes_enabled());
+        assert!(!backend.cas_enabled());
+
+        let action_id = [0x99_u8; 32];
+        let body = b"local-only-when-unconfigured";
+        let output_id = compute_output_sha256(body);
+        let blake3_hex = compute_output_blake3_hex(body);
+
+        assert!(backend.get_action(&action_id).unwrap().is_none());
+        assert!(backend.get_output(&output_id, body.len() as u64, &blake3_hex).unwrap().is_none());
+        let hit = backend.put_action_and_output(&action_id, &output_id, body).unwrap();
+        assert_eq!(fs::read(&hit.disk_path).unwrap(), body);
+        assert!(backend.get_action(&action_id).unwrap().is_some());
+
+        stop.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 0, "unconfigured host must make ZERO remote CAS network attempts");
+        assert_eq!(backend.stats().cas_hits, 0);
+        assert_eq!(backend.stats().cas_misses, 0);
+        assert_eq!(backend.stats().cas_errors, 0);
+        assert_eq!(backend.stats().cas_puts, 0);
+        assert_eq!(backend.stats().cas_put_errors, 0);
+        assert_eq!(backend.stats().local_hits, 1);
+    }
+
+    #[test]
+    fn cas_backed_circuit_breaker_trips_on_first_error_so_subsequent_ten_misses_make_zero_network_attempts() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let trusted_vk = SigningKey::from_bytes(&[0x44_u8; 32]).verifying_key();
+
+        // 1. Counting listener that immediately closes (transport EOF) on every accept.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicU64::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let accepts_bg = Arc::clone(&accepts);
+        let server_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepts_bg.fetch_add(1, Ordering::Relaxed);
+                        drop(stream);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let backend = CasBackedGoCacheBackend::with_timeout(
+            DiskGoCacheBackend::new(local_dir.path()),
+            Some(&url),
+            Duration::from_millis(250),
+        )
+        .with_trusted_verifying_keys([trusted_vk]);
+
+        // 1st miss hits the broken server and trips the circuit breaker.
+        assert!(backend.get_action(&[0x01_u8; 32]).unwrap().is_none());
+        assert!(backend.cas_circuit_open());
+        assert_eq!(backend.stats().cas_errors, 1);
+
+        // Subsequent 10 misses must make 0 network attempts and finish in O(1).
+        for idx in 2_u8..=11_u8 {
+            assert!(backend.get_action(&[idx; 32]).unwrap().is_none());
+        }
+
+        stop.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "circuit breaker must prevent all network attempts after the 1st transport error"
+        );
+        assert_eq!(backend.stats().cas_errors, 1);
+
+        // 2. Stalled listener enforces bounded total_deadline and trips circuit breaker.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled listener");
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_url = format!("http://{stall_addr}");
+        let stall_accepts = Arc::new(AtomicU64::new(0));
+        let stall_accepts_bg = Arc::clone(&stall_accepts);
+        let release_stall = Arc::new(AtomicBool::new(false));
+        let release_stall_bg = Arc::clone(&release_stall);
+        let stall_thread = thread::spawn(move || {
+            if let Ok((_held_stream, _)) = stall_listener.accept() {
+                stall_accepts_bg.fetch_add(1, Ordering::Relaxed);
+                while !release_stall_bg.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let stall_dir = tempfile::tempdir().unwrap();
+        let stalled_backend = CasBackedGoCacheBackend::with_timeout(
+            DiskGoCacheBackend::new(stall_dir.path()),
+            Some(&stall_url),
+            Duration::from_millis(120),
+        )
+        .with_total_deadline(Duration::from_millis(120))
+        .with_trusted_verifying_keys([trusted_vk]);
+
+        let t0 = Instant::now();
+        assert!(stalled_backend.get_action(&[0xaa_u8; 32]).unwrap().is_none());
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed < Duration::from_millis(1_000),
+            "total request deadline must bound stalled CAS request, took {first_elapsed:?}"
+        );
+        assert!(stalled_backend.cas_circuit_open());
+
+        let t1 = Instant::now();
+        for idx in 1_u8..=10_u8 {
+            assert!(stalled_backend.get_action(&[0xb0 + idx; 32]).unwrap().is_none());
+        }
+        let burst_elapsed = t1.elapsed();
+        assert!(
+            burst_elapsed < Duration::from_millis(100),
+            "10 post-breaker misses must complete in O(1), took {burst_elapsed:?}"
+        );
+
+        release_stall.store(true, Ordering::Release);
+        stall_thread.join().unwrap();
+        assert_eq!(stall_accepts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn parse_trusted_keys_and_resolve_signing_key_helpers_fail_closed() {
+        let sk_a = SigningKey::from_bytes(&[0x1a_u8; 32]);
+        let sk_b = SigningKey::from_bytes(&[0x2b_u8; 32]);
+        let vk_a_hex = HEXLOWER.encode(sk_a.verifying_key().as_bytes());
+        let vk_b_hex = HEXLOWER.encode(sk_b.verifying_key().as_bytes());
+
+        // Empty / whitespace -> empty trusted key map (fail-closed disabled).
+        assert!(parse_gocache_trusted_keys("").unwrap().is_empty());
+        assert!(parse_gocache_trusted_keys("   \t\n ").unwrap().is_empty());
+
+        // Single and comma-separated lowercase hex keys.
+        let parsed = parse_gocache_trusted_keys(&format!(" {vk_a_hex} , {vk_b_hex} ")).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get(&vk_a_hex), Some(&sk_a.verifying_key()));
+        assert_eq!(parsed.get(&vk_b_hex), Some(&sk_b.verifying_key()));
+
+        // Uppercase hex, empty comma entries, wrong length -> fail closed.
+        assert!(parse_gocache_trusted_keys(&vk_a_hex.to_uppercase()).is_err());
+        assert!(parse_gocache_trusted_keys(&format!("{vk_a_hex},")).is_err());
+        assert!(parse_gocache_trusted_keys("deadbeef").is_err());
+
+        // Signing key loading: raw 32-byte and 64-hex (+ newline) files, precedence, and fail-closed
+        // checks.
+        let tmp = tempfile::tempdir().unwrap();
+        let raw_key_path = tmp.path().join("raw.key");
+        fs::write(&raw_key_path, sk_a.to_bytes()).unwrap();
+        let hex_key_path = tmp.path().join("hex.key");
+        fs::write(&hex_key_path, format!("{}\n", HEXLOWER.encode(&sk_b.to_bytes()))).unwrap();
+
+        let creds_dir = tmp.path().join("creds");
+        fs::create_dir(&creds_dir).unwrap();
+        fs::write(creds_dir.join(IROH_SECRET_KEY_CREDENTIAL_NAME), sk_b.to_bytes()).unwrap();
+
+        // Explicit key file overrides CREDENTIALS_DIRECTORY.
+        let loaded_explicit =
+            resolve_gocache_signing_key_with(Some(raw_key_path.to_str().unwrap()), Some(creds_dir.to_str().unwrap()))
+                .unwrap()
+                .expect("explicit key");
+        assert_eq!(loaded_explicit.to_bytes(), sk_a.to_bytes());
+
+        // Unset key file falls back to $CREDENTIALS_DIRECTORY/iroh-secret-key.
+        let loaded_cred = resolve_gocache_signing_key_with(None, Some(creds_dir.to_str().unwrap()))
+            .unwrap()
+            .expect("credential key");
+        assert_eq!(loaded_cred.to_bytes(), sk_b.to_bytes());
+
+        // Hex key file with trailing newline loads cleanly.
+        let loaded_hex = resolve_gocache_signing_key_with(Some(hex_key_path.to_str().unwrap()), None)
+            .unwrap()
+            .expect("hex key");
+        assert_eq!(loaded_hex.to_bytes(), sk_b.to_bytes());
+
+        // Empty explicit key file disables puts cleanly without falling through to CREDENTIALS_DIRECTORY.
+        assert!(resolve_gocache_signing_key_with(Some(""), Some(creds_dir.to_str().unwrap())).unwrap().is_none());
+        assert!(resolve_gocache_signing_key_with(None, None).unwrap().is_none());
+
+        // Corrupt key file, relative path, and traversal fail closed.
+        let bad_key = tmp.path().join("bad.key");
+        fs::write(&bad_key, b"not-a-valid-key").unwrap();
+        assert!(resolve_gocache_signing_key_with(Some(bad_key.to_str().unwrap()), None).is_err());
+        assert!(resolve_gocache_signing_key_with(Some("relative/key"), None).is_err());
+        assert!(resolve_gocache_signing_key_with(Some("/tmp/../etc/passwd"), None).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_key = tmp.path().join("sym.key");
+            symlink(&raw_key_path, &sym_key).unwrap();
+            assert!(resolve_gocache_signing_key_with(Some(sym_key.to_str().unwrap()), None).is_err());
+        }
     }
 }

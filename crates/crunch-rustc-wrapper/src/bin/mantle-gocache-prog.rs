@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Thin Go 1.24+ `GOCACHEPROG` binary entrypoint (`GOCACHEPROG=mantle-gocache-prog`).
 
+use std::collections::BTreeMap;
 use std::env;
 #[cfg(unix)]
 use std::fs;
@@ -14,7 +15,10 @@ use std::process::ExitCode;
 use crunch_rustc_wrapper::gocache::CasBackedGoCacheBackend;
 use crunch_rustc_wrapper::gocache::DiskGoCacheBackend;
 use crunch_rustc_wrapper::gocache::GoCacheSessionConfig;
+use crunch_rustc_wrapper::gocache::MANTLE_GOCACHE_TRUSTED_KEYS_ENV;
 use crunch_rustc_wrapper::gocache::resolve_gocache_cas_url_from_env;
+use crunch_rustc_wrapper::gocache::resolve_gocache_signing_key_from_env;
+use crunch_rustc_wrapper::gocache::resolve_gocache_trusted_keys_from_env;
 use crunch_rustc_wrapper::gocache::run_gocache_prog_session;
 use crunch_rustc_wrapper::gocache::verify_strictly_private_dir;
 use tempfile::Builder;
@@ -78,7 +82,25 @@ fn main() -> ExitCode {
     };
     let local = DiskGoCacheBackend::new(cache_dir.path()).with_strict_sha256_output_id(true);
     let cas_url = resolve_gocache_cas_url_from_env();
-    let backend = CasBackedGoCacheBackend::new(local, cas_url.as_deref());
+    let trusted_keys = match resolve_gocache_trusted_keys_from_env() {
+        Ok(keys) => keys,
+        Err(err) => {
+            eprintln!(
+                "mantle-gocache-prog: invalid {MANTLE_GOCACHE_TRUSTED_KEYS_ENV} (disabling remote CAS reads fail-closed): {err}"
+            );
+            BTreeMap::new()
+        }
+    };
+    let signing_key = match resolve_gocache_signing_key_from_env() {
+        Ok(key) => key,
+        Err(err) => {
+            eprintln!("mantle-gocache-prog: invalid signing key config (skipping remote CAS puts): {err}");
+            None
+        }
+    };
+    let backend = CasBackedGoCacheBackend::new(local, cas_url.as_deref())
+        .with_trusted_keys(trusted_keys)
+        .with_optional_signing_key(signing_key);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let result = run_gocache_prog_session(stdin.lock(), stdout.lock(), &backend, &GoCacheSessionConfig::default());

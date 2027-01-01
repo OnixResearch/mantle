@@ -594,16 +594,22 @@ impl CasDirectoryStore {
     }
 
     /// Atomically persist a bounded Verus-validated keyed fleet metadata JSON record (<= 1 MiB).
+    ///
+    /// For [`CasKeyedNamespace::RustcCache`], enforces atomic write-once semantics:
+    /// - Re-putting identical bytes succeeds idempotently (`Ok(())`).
+    /// - Attempting to overwrite an existing key with different bytes fails closed with `409
+    ///   Conflict` (`CasServerError::RemoteStatus { status: 409, .. }`).
     pub fn put_keyed(
         &self,
         namespace: crunch_rust_cache_core::cas_http::CasKeyedNamespace,
         key: &str,
         bytes: &[u8],
     ) -> Result<(), CasServerError> {
-        if bytes.len() > 1024 * 1024 {
+        const MAX_KEYED_BYTES: usize = 1024 * 1024;
+        if bytes.len() > MAX_KEYED_BYTES {
             return Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge {
                 size: bytes.len(),
-                max: 1024 * 1024,
+                max: MAX_KEYED_BYTES,
             }));
         }
         let shard = &key[..2.min(key.len())];
@@ -613,18 +619,56 @@ impl CasDirectoryStore {
             source,
         })?;
         let final_path = dir.join(format!("{key}.json"));
-        let tmp_path = dir.join(format!("{key}.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, bytes).map_err(|source| CasServerError::Io {
-            context: format!("write-cas-keyed-tmp:{}", tmp_path.display()),
+        let is_write_once = namespace == crunch_rust_cache_core::cas_http::CasKeyedNamespace::RustcCache;
+        if is_write_once && let Some(existing) = read_bounded_optional_file(&final_path, MAX_KEYED_BYTES as u64)? {
+            return if existing == bytes {
+                Ok(())
+            } else {
+                Err(CasServerError::RemoteStatus {
+                    status: 409,
+                    detail: format!("rustc-cache-key-conflict:{}", namespace.canonical_path(key)),
+                })
+            };
+        }
+
+        let mut temp = NamedTempFile::new_in(&dir).map_err(|source| CasServerError::Io {
+            context: format!("create-cas-keyed-tmp:{}", dir.display()),
             source,
         })?;
-        fs::rename(&tmp_path, &final_path).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            CasServerError::Io {
-                context: format!("rename-cas-keyed:{}", final_path.display()),
-                source,
+        temp.write_all(bytes).map_err(|source| CasServerError::Io {
+            context: format!("write-cas-keyed-tmp:{}", final_path.display()),
+            source,
+        })?;
+        temp.as_file().sync_all().map_err(|source| CasServerError::Io {
+            context: format!("sync-cas-keyed-tmp:{}", final_path.display()),
+            source,
+        })?;
+
+        if is_write_once {
+            match temp.persist_noclobber(&final_path) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = read_bounded_optional_file(&final_path, MAX_KEYED_BYTES as u64)?;
+                    if existing.as_deref() == Some(bytes) {
+                        Ok(())
+                    } else {
+                        Err(CasServerError::RemoteStatus {
+                            status: 409,
+                            detail: format!("rustc-cache-key-conflict:{}", namespace.canonical_path(key)),
+                        })
+                    }
+                }
+                Err(error) => Err(CasServerError::Io {
+                    context: format!("persist-cas-keyed-noclobber:{}", final_path.display()),
+                    source: error.error,
+                }),
             }
-        })
+        } else {
+            temp.persist(&final_path).map(|_| ()).map_err(|error| CasServerError::Io {
+                context: format!("rename-cas-keyed:{}", final_path.display()),
+                source: error.error,
+            })
+        }
     }
 
     /// Read a shared Rust cache entry from `<root>/mantle-rust-shared-v1/...`.
@@ -1237,6 +1281,13 @@ impl CasHttpClient {
         Self::new(timeout.as_duration())
     }
 
+    /// Override the cumulative connect and I/O deadline applied to each HTTP request.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Attach an Ed25519 UCAN token sent as `Authorization: Ucan <token>` on `PUT` requests.
     #[must_use]
     pub fn with_ucan_token(mut self, token: impl Into<String>) -> Self {
@@ -1677,12 +1728,14 @@ impl CasHttpClient {
         path: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), CasServerError> {
+        let deadline = Instant::now() + self.timeout;
         let mut stream =
             TcpStream::connect_timeout(&SocketAddr::V4(addr), self.timeout).map_err(|source| CasServerError::Io {
                 context: format!("connect-cas-peer:{addr}"),
                 source,
             })?;
-        configure_stream_timeouts(&stream, self.timeout)?;
+        let remaining = remaining_until_deadline(deadline, "connect-cas-peer-deadline")?;
+        configure_stream_timeouts(&stream, remaining)?;
 
         let no_forward_hdr = if self.no_forward {
             "X-Mantle-Cas-No-Forward: 1\r\n"
@@ -1717,6 +1770,11 @@ impl CasHttpClient {
             source,
         })?;
         if !body.is_empty() {
+            let remaining = remaining_until_deadline(deadline, "write-cas-request-body-deadline")?;
+            stream.set_write_timeout(Some(remaining)).map_err(|source| CasServerError::Io {
+                context: "set-write-timeout".to_string(),
+                source,
+            })?;
             stream.write_all(body).map_err(|source| CasServerError::Io {
                 context: format!("write-cas-request-body:{addr}"),
                 source,
@@ -1727,7 +1785,7 @@ impl CasHttpClient {
             source,
         })?;
 
-        read_http_response(&mut stream, self.timeout)
+        read_http_response_until_deadline(&mut stream, deadline)
     }
 }
 
@@ -2195,6 +2253,14 @@ fn handle_connection_with_timeout(
                     .unwrap_or_default();
                     write_http_response(&mut stream, 200, "OK", "application/json", &response_body)
                 }
+                Err(CasServerError::RemoteStatus { status: 409, detail }) => {
+                    let response_body = serde_json::to_vec(&ErrorBody {
+                        error: "conflict".to_string(),
+                        detail,
+                    })
+                    .unwrap_or_default();
+                    write_http_response(&mut stream, 409, "Conflict", "application/json", &response_body)
+                }
                 Err(CasServerError::Protocol(error)) => write_error_response(&mut stream, &error),
                 Err(error) => write_internal_error(&mut stream, &error.to_string()),
             }
@@ -2342,8 +2408,16 @@ fn read_exact_body(
     Ok(prefix)
 }
 
+#[cfg(test)]
 fn read_http_response(stream: &mut TcpStream, timeout: Duration) -> Result<(u16, Vec<u8>), CasServerError> {
-    let (head_bytes, body_prefix) = read_http_head(stream, Instant::now() + timeout)?;
+    read_http_response_until_deadline(stream, Instant::now() + timeout)
+}
+
+fn read_http_response_until_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>), CasServerError> {
+    let (head_bytes, body_prefix) = read_http_head(stream, deadline)?;
     let head_str = std::str::from_utf8(&head_bytes)
         .map_err(|_| CasServerError::Protocol(CasHttpError::MalformedRequest("non-utf8-response-head".to_string())))?;
     let mut lines = head_str.split("\r\n");
@@ -2353,15 +2427,14 @@ fn read_http_response(stream: &mut TcpStream, timeout: Duration) -> Result<(u16,
     let status = parse_status_code(status_line)?;
     let content_length = parse_content_length(lines)?;
 
-    let body_deadline = Instant::now() + timeout;
     let body = if let Some(expected_len) = content_length {
-        read_exact_body(stream, body_prefix, expected_len, body_deadline)?
+        read_exact_body(stream, body_prefix, expected_len, deadline)?
     } else {
         let max_bytes = u64::try_from(MAX_CAS_OBJECT_BYTES).unwrap_or(u64::MAX);
         let mut rest = body_prefix;
         let mut chunk = [0_u8; 4096];
         loop {
-            let remaining = remaining_until_deadline(body_deadline, "read-http-response-body")?;
+            let remaining = remaining_until_deadline(deadline, "read-http-response-body")?;
             stream.set_read_timeout(Some(remaining)).map_err(|source| CasServerError::Io {
                 context: "set-read-response-timeout".to_string(),
                 source,
@@ -4343,5 +4416,79 @@ mod tests {
         ] {
             assert!(lookup(None, None, Some(bad_dir)).is_err(), "must reject unsafe CREDENTIALS_DIRECTORY {bad_dir:?}");
         }
+    }
+
+    #[test]
+    fn rustc_cache_put_keyed_is_write_once_and_rejects_conflict_with_409() {
+        use crunch_rust_cache_core::cas_http::CasKeyedNamespace;
+
+        let store_dir = TempDir::new().expect("create temp store dir");
+        let bind_addr = SocketAddr::from_str("127.0.0.1:0").expect("parse loopback");
+        let server = CasHttpServer::bind(bind_addr, store_dir.path().to_path_buf()).expect("bind cas server");
+        let addr = server.local_addr();
+        let handle = server.spawn().expect("spawn cas server");
+
+        let send_put = |path: &str, body: &[u8]| -> (u16, Vec<u8>) {
+            let mut stream = TcpStream::connect(SocketAddr::V4(addr)).expect("connect cas server");
+            let req = format!(
+                "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).expect("write put head");
+            stream.write_all(body).expect("write put body");
+            stream.flush().expect("flush put");
+            read_http_response(&mut stream, Duration::from_secs(5)).expect("read put response")
+        };
+
+        let send_get = |path: &str| -> (u16, Vec<u8>) {
+            let mut stream = TcpStream::connect(SocketAddr::V4(addr)).expect("connect cas server");
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).expect("write get head");
+            stream.flush().expect("flush get");
+            read_http_response(&mut stream, Duration::from_secs(5)).expect("read get response")
+        };
+
+        let key = CasObjectId::from_bytes(b"rustc-cache-write-once-key").as_str().to_string();
+        let rustc_path = CasKeyedNamespace::RustcCache.canonical_path(&key);
+        let original = br#"{"schema":"mantle.gocache.v1","output":"authentic"}"#;
+        let poisoned = br#"{"schema":"mantle.gocache.v1","output":"POISONED"}"#;
+
+        // 1. Initial PUT succeeds (200 OK).
+        let (status, _) = send_put(&rustc_path, original);
+        assert_eq!(status, 200);
+
+        // 2. Identical re-PUT succeeds idempotently (200 OK).
+        let (status, _) = send_put(&rustc_path, original);
+        assert_eq!(status, 200);
+
+        // 3. Conflicting overwrite MUST fail closed with 409 Conflict and preserve original bytes!
+        let (status, err_body) = send_put(&rustc_path, poisoned);
+        assert_eq!(status, 409, "conflicting RustcCache overwrite must return 409 Conflict");
+        let parsed: ErrorBody = serde_json::from_slice(&err_body).expect("valid conflict error json");
+        assert_eq!(parsed.error, "conflict");
+
+        let (get_status, fetched) = send_get(&rustc_path);
+        assert_eq!(get_status, 200);
+        assert_eq!(fetched.as_slice(), original);
+
+        // 4. Direct store check: conflicting put_keyed on RustcCache returns RemoteStatus 409, while
+        //    EvalCache remains overwriteable.
+        let store = CasDirectoryStore::open(store_dir.path().to_path_buf()).expect("reopen store");
+        assert!(store.put_keyed(CasKeyedNamespace::RustcCache, &key, original).is_ok());
+        let conflict = store
+            .put_keyed(CasKeyedNamespace::RustcCache, &key, poisoned)
+            .expect_err("direct conflicting RustcCache put_keyed must fail");
+        assert!(matches!(conflict, CasServerError::RemoteStatus { status: 409, .. }));
+
+        let eval_v1 = br#"{"eval":"v1"}"#;
+        let eval_v2 = br#"{"eval":"v2"}"#;
+        store.put_keyed(CasKeyedNamespace::EvalCache, &key, eval_v1).expect("eval v1");
+        store.put_keyed(CasKeyedNamespace::EvalCache, &key, eval_v2).expect("eval v2 overwrite");
+        assert_eq!(
+            store.get_keyed(CasKeyedNamespace::EvalCache, &key).expect("get eval").as_deref(),
+            Some(&eval_v2[..])
+        );
+
+        handle.shutdown();
     }
 }
