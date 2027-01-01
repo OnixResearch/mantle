@@ -16,6 +16,7 @@ const SCHEMA = "mantle.stack-gate.v1"
 const CAS_PROOF_RECEIPT_SCHEMA = "mantle.stack-gate.cas-receipt.v1"
 const CAS_PROOF_INPUT_SCHEMA = "mantle.stack-gate.cas-input.v1"
 const DEFAULT_ASPEN_CAS_URL = "http://127.0.0.1:7780"
+const GATE_SCRIPT_SELF = (path self)
 
 # Explicit frozen baseline of pre-existing legacy Python/POSIX scripts under scripts/.
 # Any script under scripts/ with a forbidden extension or shebang NOT in this baseline
@@ -163,44 +164,62 @@ def git-has-ref [repo: string, ref_name: string]: nothing -> bool {
   $res.exit_code == 0
 }
 
+def parse-porcelain-z [status_raw: string]: nothing -> list<record> {
+  if ($status_raw | is-empty) {
+    return []
+  }
+  let entries = ($status_raw | split row (char nul))
+  let n = ($entries | length)
+  mut out = []
+  mut i = 0
+  while $i < $n {
+    let entry = ($entries | get $i)
+    $i = $i + 1
+    if ($entry | str length) < 4 {
+      continue
+    }
+    let code = ($entry | str substring 0..<2)
+    let x = ($entry | str substring 0..<1)
+    let y = ($entry | str substring 1..<2)
+    let path_str = ($entry | str substring 3..)
+    # In porcelain -z mode, rename/copy entries emit the source path in the next NUL-delimited field.
+    mut orig_path: any = null
+    if (($x in ["R", "C"]) or ($y in ["R", "C"])) and ($i < $n) {
+      $orig_path = ($entries | get $i)
+      $i = $i + 1
+    }
+    if ($path_str | is-not-empty) {
+      $out = ($out | append { code: $code, x: $x, y: $y, path: $path_str, orig_path: $orig_path })
+    }
+  }
+  $out
+}
+
 def collect-changed-files [repo: string]: nothing -> record {
   let has_origin_main = (git-has-ref $repo "origin/main")
   mut diff_files = []
   mut added_scripts = []
 
   if $has_origin_main {
-    let d_res = (try { ^git -C $repo diff --name-only origin/main...HEAD | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    let d_res = (try { ^git -C $repo diff --name-only -z origin/main...HEAD | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
     if $d_res.exit_code == 0 {
-      $diff_files = ($d_res.stdout | lines | each { |l| $l | str trim } | where { |l| $l | is-not-empty })
+      $diff_files = ($d_res.stdout | split row (char nul) | where { |l| $l | is-not-empty })
     }
-    let a_res = (try { ^git -C $repo diff --diff-filter=A --name-only origin/main...HEAD -- scripts | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    let a_res = (try { ^git -C $repo diff --diff-filter=A --name-only -z origin/main...HEAD -- scripts | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
     if $a_res.exit_code == 0 {
-      $added_scripts = ($a_res.stdout | lines | each { |l| $l | str trim } | where { |l| $l | is-not-empty })
+      $added_scripts = ($a_res.stdout | split row (char nul) | where { |l| $l | is-not-empty })
     }
   }
 
-  # Also capture working-tree modified/added/untracked files so uncommitted changes are gated.
-  let st_res = (try { ^git -C $repo status --porcelain -uall | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  # Also capture working-tree modified/added/untracked files using -z so spaces/quotes are never C-quoted.
+  let st_res = (try { ^git -C $repo status --porcelain -z -uall | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
   mut wt_files = []
   mut wt_added_scripts = []
   if $st_res.exit_code == 0 {
-    for line in ($st_res.stdout | lines) {
-      if ($line | str length) < 4 {
-        continue
-      }
-      let code = ($line | str substring 0..2)
-      let raw_path = ($line | str substring 3.. | str trim)
-      let clean_path = if ($raw_path | str contains " -> ") {
-        ($raw_path | split row " -> " | last | str trim)
-      } else {
-        $raw_path
-      }
-      if ($clean_path | is-empty) {
-        continue
-      }
-      $wt_files = ($wt_files | append $clean_path)
-      if ($clean_path | str starts-with "scripts/") and (($code | str contains "?") or ($code | str contains "A")) {
-        $wt_added_scripts = ($wt_added_scripts | append $clean_path)
+    for row in (parse-porcelain-z $st_res.stdout) {
+      $wt_files = ($wt_files | append $row.path)
+      if ($row.path | str starts-with "scripts/") and (($row.code | str contains "?") or ($row.code | str contains "A")) {
+        $wt_added_scripts = ($wt_added_scripts | append $row.path)
       }
     }
   }
@@ -836,23 +855,27 @@ def blake3-files-ordered [b3sum_bin: string, files: list<string>]: nothing -> li
   if ($files | is-empty) or ($b3sum_bin | is-empty) {
     return []
   }
-  let res = (try { ^$b3sum_bin --no-names ...$files | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
-  if $res.exit_code != 0 {
-    return []
+  mut all_digests = []
+  for batch in ($files | chunks 512) {
+    let res = (try { ^$b3sum_bin --no-names ...$batch | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    if $res.exit_code != 0 {
+      return []
+    }
+    let digests = (
+      $res.stdout
+      | lines
+      | each { |l| $l | str trim | str lowercase }
+      | where { |l| $l | is-not-empty }
+    )
+    if ($digests | length) != ($batch | length) {
+      return []
+    }
+    if ($digests | any { |d| not ($d =~ '^[0-9a-f]{64}$') }) {
+      return []
+    }
+    $all_digests = ($all_digests | append $digests)
   }
-  let digests = (
-    $res.stdout
-    | lines
-    | each { |l| $l | str trim | str lowercase }
-    | where { |l| $l | is-not-empty }
-  )
-  if ($digests | length) != ($files | length) {
-    return []
-  }
-  if ($digests | any { |d| not ($d =~ '^[0-9a-f]{64}$') }) {
-    return []
-  }
-  $digests
+  $all_digests
 }
 
 def normalize-cas-url [raw?: string]: nothing -> string {
@@ -915,6 +938,40 @@ def resolve-cas-put-auth []: nothing -> record {
   { headers: {}, auth_mode: "none" }
 }
 
+def is-hashable-file [p: string]: nothing -> bool {
+  let t = (try { $p | path type } catch { "" })
+  if $t == "file" {
+    return true
+  }
+  if $t == "symlink" {
+    return (try { ($p | path expand | path type) == "file" } catch { false })
+  }
+  false
+}
+
+def resolve-gate-script-path [repo: string]: nothing -> string {
+  if ($GATE_SCRIPT_SELF | is-not-empty) and ($GATE_SCRIPT_SELF | path exists) {
+    return ($GATE_SCRIPT_SELF | path expand)
+  }
+  let cur = ($env.CURRENT_FILE? | default "" | str trim)
+  if ($cur | is-not-empty) and ($cur | path exists) {
+    return ($cur | path expand)
+  }
+  $repo | path join "scripts/mantle-stack-gate.nu"
+}
+
+def hash-tool-or-absent [b3sum_bin: string, tool_name: string]: nothing -> record {
+  let bin_path = (find-tool $tool_name)
+  if ($bin_path | is-empty) or (not ($bin_path | path exists)) {
+    return { ok: true, tool: $tool_name, path: null, blake3: "absent" }
+  }
+  let digests = (blake3-files-ordered $b3sum_bin [$bin_path])
+  if ($digests | is-empty) {
+    return { ok: false, tool: $tool_name, path: $bin_path, blake3: "" }
+  }
+  { ok: true, tool: $tool_name, path: $bin_path, blake3: $digests.0 }
+}
+
 def compute-gate-input-fingerprint [
   b3sum_bin: string
   repo: string
@@ -923,31 +980,58 @@ def compute-gate-input-fingerprint [
   require_valence_store: bool
 ]: nothing -> record {
   if ($b3sum_bin | is-empty) {
-    return { ok: false, fingerprint: "", is_clean_head: false, head: "", reason: "b3sum unavailable" }
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", gate_script_blake3: null, tool_blake3: null, reason: "b3sum unavailable" }
+  }
+
+  let gate_script_path = (resolve-gate-script-path $repo)
+  if not ($gate_script_path | path exists) {
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", gate_script_blake3: null, tool_blake3: null, reason: $"gate script not found: ($gate_script_path)" }
+  }
+  let script_digests = (blake3-files-ordered $b3sum_bin [$gate_script_path])
+  if ($script_digests | is-empty) {
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", gate_script_blake3: null, tool_blake3: null, reason: "failed to BLAKE3-hash gate script" }
+  }
+  let gate_script_b3 = $script_digests.0
+
+  let h_rustfmt = (hash-tool-or-absent $b3sum_bin "rustfmt")
+  let h_vein = (hash-tool-or-absent $b3sum_bin "vein")
+  let h_valence = (hash-tool-or-absent $b3sum_bin "valence")
+  let h_lattice = (hash-tool-or-absent $b3sum_bin "lattice")
+  for h in [$h_rustfmt, $h_vein, $h_valence, $h_lattice] {
+    if not $h.ok {
+      return { ok: false, fingerprint: "", is_clean_head: false, head: "", gate_script_blake3: $gate_script_b3, tool_blake3: null, reason: $"failed to BLAKE3-hash ($h.tool) binary" }
+    }
+  }
+  let tool_digests = {
+    rustfmt: $h_rustfmt.blake3
+    vein: $h_vein.blake3
+    valence: $h_valence.blake3
+    lattice: $h_lattice.blake3
   }
 
   let head_res = (try { ^git -C $repo rev-parse HEAD | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
   if $head_res.exit_code != 0 {
-    return { ok: false, fingerprint: "", is_clean_head: false, head: "", reason: "git rev-parse HEAD failed" }
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "git rev-parse HEAD failed" }
   }
   let head_sha = ($head_res.stdout | str trim)
 
   let origin_res = (try { ^git -C $repo rev-parse --verify --quiet origin/main | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
   let origin_sha = if $origin_res.exit_code == 0 { ($origin_res.stdout | str trim) } else { "none" }
 
-  let status_res = (try { ^git -C $repo status --porcelain -uall | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  # Use NUL-delimited -z output so filenames with spaces/quotes are never C-quoted or skipped (M2).
+  let status_res = (try { ^git -C $repo status --porcelain -z -uall | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
   if $status_res.exit_code != 0 {
-    return { ok: false, fingerprint: "", is_clean_head: false, head: $head_sha, reason: "git status --porcelain failed" }
+    return { ok: false, fingerprint: "", is_clean_head: false, head: $head_sha, gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "git status --porcelain -z failed" }
   }
   let status_raw = $status_res.stdout
-  let is_clean_head = (($status_raw | str trim) | is-empty)
+  let is_clean_head = ($status_raw | is-empty)
 
   let diff_raw = if $is_clean_head {
     ""
   } else {
     let diff_res = (try { ^git -C $repo diff | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
     if $diff_res.exit_code != 0 {
-      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "git diff failed" }
+      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "git diff failed" }
     }
     $diff_res.stdout
   }
@@ -956,22 +1040,20 @@ def compute-gate-input-fingerprint [
   } else {
     let staged_res = (try { ^git -C $repo diff --cached | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
     if $staged_res.exit_code != 0 {
-      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "git diff --cached failed" }
+      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "git diff --cached failed" }
     }
     $staged_res.stdout
   }
 
-  # Include untracked file contents so dirty trees with edited untracked files never get a stale hit.
+  # Include untracked file contents so dirty trees with edited untracked files (including spaces/quotes) never get a stale hit.
+  let status_entries = (parse-porcelain-z $status_raw)
   mut untracked_abs = []
   if not $is_clean_head {
-    for line in ($status_raw | lines) {
-      if ($line | str starts-with "?? ") {
-        let rel = ($line | str substring 3.. | str trim)
-        if ($rel | is-not-empty) {
-          let abs = ($repo | path join $rel)
-          if (try { ($abs | path type) == "file" } catch { false }) {
-            $untracked_abs = ($untracked_abs | append $abs)
-          }
+    for row in $status_entries {
+      if $row.code == "??" {
+        let abs = ($repo | path join $row.path)
+        if (is-hashable-file $abs) {
+          $untracked_abs = ($untracked_abs | append $abs)
         }
       }
     }
@@ -979,11 +1061,16 @@ def compute-gate-input-fingerprint [
   $untracked_abs = ($untracked_abs | uniq | sort)
   let untracked_digests = (blake3-files-ordered $b3sum_bin $untracked_abs)
   if ($untracked_abs | is-not-empty) and ($untracked_digests | is-empty) {
-    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "failed to BLAKE3-hash untracked files" }
+    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "failed to BLAKE3-hash untracked files" }
   }
 
   mut manifest_lines = [
     $"schema=($CAS_PROOF_INPUT_SCHEMA)"
+    $"gate_script_blake3=($gate_script_b3)"
+    $"tool_blake3:rustfmt=($tool_digests.rustfmt)"
+    $"tool_blake3:vein=($tool_digests.vein)"
+    $"tool_blake3:valence=($tool_digests.valence)"
+    $"tool_blake3:lattice=($tool_digests.lattice)"
     $"head=($head_sha)"
     $"origin_main=($origin_sha)"
     $"changed_only=($changed_only)"
@@ -1004,7 +1091,7 @@ def compute-gate-input-fingerprint [
   let manifest = (($manifest_lines | str join "\n") + "\n")
   let fp = (blake3-string $b3sum_bin $manifest)
   if ($fp | is-empty) {
-    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "failed to compute final BLAKE3 fingerprint" }
+    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, gate_script_blake3: $gate_script_b3, tool_blake3: $tool_digests, reason: "failed to compute final BLAKE3 fingerprint" }
   }
 
   {
@@ -1012,6 +1099,8 @@ def compute-gate-input-fingerprint [
     fingerprint: $fp
     is_clean_head: $is_clean_head
     head: $head_sha
+    gate_script_blake3: $gate_script_b3
+    tool_blake3: $tool_digests
     reason: ""
   }
 }
@@ -1090,10 +1179,13 @@ def cas-fetch-proof-receipt [
   let p_st = ($payload | get -o strict | default null)
   let p_vs = ($payload | get -o require_valence_store | default null)
   let p_fail = ($payload | get -o summary.fail | default 1)
+  let p_warn = ($payload | get -o summary.warn | default 1)
   let p_checks = ($payload | get -o checks | default [])
+  let has_non_pass_check = ($p_checks | any { |c| ($c | get -o status | default "fail") != "pass" })
 
-  if ($p_schema != $SCHEMA) or ($p_verdict != "PASS") or ($p_passed != true) or ($p_fp != $fingerprint) or ($p_co != $changed_only) or ($p_st != $strict) or ($p_vs != $require_valence_store) or ($p_fail != 0) or ($p_checks | is-empty) {
-    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt payload failed fail-closed invariants" }
+  # Fail closed: reject any receipt with non-zero fail OR non-zero warn (degraded runs never short-circuit).
+  if ($p_schema != $SCHEMA) or ($p_verdict != "PASS") or ($p_passed != true) or ($p_fp != $fingerprint) or ($p_co != $changed_only) or ($p_st != $strict) or ($p_vs != $require_valence_store) or ($p_fail != 0) or ($p_warn != 0) or ($p_checks | is-empty) or $has_non_pass_check {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt payload failed fail-closed invariants (requires fail==0 and warn==0)" }
   }
 
   { hit: true, status: "hit", http_status: 200, payload: $payload, reason: "" }
@@ -1105,6 +1197,18 @@ def cas-publish-proof-receipt [
   payload: record
   b3sum_bin: string
 ]: nothing -> record {
+  let p_fail = ($payload | get -o summary.fail | default 1)
+  let p_warn = ($payload | get -o summary.warn | default 1)
+  if ($p_fail != 0) or ($p_warn != 0) {
+    return {
+      published: false
+      skipped: true
+      status_code: 0
+      object_status_code: 0
+      auth_mode: "none"
+      note: $"refused CAS publish: degraded run \(fail=($p_fail), warn=($p_warn); requires fail==0 and warn==0\)"
+    }
+  }
   let payload_json = ($payload | to json --raw)
   let payload_b3 = (blake3-string $b3sum_bin $payload_json)
   if ($payload_b3 | is-empty) {
@@ -1197,6 +1301,7 @@ def main [
   mut cas_receipt_hit = false
   mut cas_short_circuited = false
   mut cas_input_fingerprint: any = null
+  mut cas_fingerprint_inputs: any = null
   mut cas_receipt_status = if $cas_cache_enabled { "miss" } else { "disabled" }
   mut cas_publish_report: any = null
   mut is_clean_head = false
@@ -1206,6 +1311,10 @@ def main [
     $is_clean_head = $fp_res.is_clean_head
     if $fp_res.ok {
       $cas_input_fingerprint = $fp_res.fingerprint
+      $cas_fingerprint_inputs = {
+        gate_script_blake3: $fp_res.gate_script_blake3
+        tool_blake3: $fp_res.tool_blake3
+      }
       let fetch = (cas-fetch-proof-receipt $effective_cas_url $fp_res.fingerprint $b3sum_bin $is_changed_only $strict $require_valence_store)
       $cas_receipt_status = $fetch.status
       if $fetch.hit {
@@ -1230,6 +1339,7 @@ def main [
             cas_short_circuited: true
             cas_clean_head: $is_clean_head
             cas_input_fingerprint: $cas_input_fingerprint
+            cas_fingerprint_inputs: $cas_fingerprint_inputs
             cas_receipt_status: "hit"
             cas_publish: null
             summary: $cached_summary
@@ -1273,7 +1383,10 @@ def main [
   let passed = ($fail_count == 0)
   let verdict = if $passed { "PASS" } else { "FAIL" }
 
-  if $passed and $cas_cache_enabled and ($cas_input_fingerprint != null) and ($b3sum_bin | is-not-empty) and (not $cas_receipt_hit) {
+  # Strictly gate CAS PASS receipt publication on fail==0 AND warn==0 so degraded runs
+  # (missing tools or missing valence proof-cache store) NEVER publish fleet PASS receipts.
+  let cas_publish_eligible = (($fail_count == 0) and ($warn_count == 0))
+  if $cas_publish_eligible and $cas_cache_enabled and ($cas_input_fingerprint != null) and ($b3sum_bin | is-not-empty) and (not $cas_receipt_hit) {
     let publish_payload = {
       schema: $SCHEMA
       verdict: "PASS"
@@ -1295,6 +1408,15 @@ def main [
     if $cas_publish_report.published {
       $cas_receipt_status = "published"
     }
+  } else if $passed and ($warn_count > 0) and $cas_cache_enabled and (not $cas_receipt_hit) {
+    $cas_publish_report = {
+      published: false
+      skipped: true
+      status_code: 0
+      object_status_code: 0
+      auth_mode: "none"
+      note: $"skipped CAS publish: degraded run with ($warn_count) warning\(s\) \(requires fail==0 and warn==0\)"
+    }
   }
 
   let report = {
@@ -1312,6 +1434,7 @@ def main [
     cas_short_circuited: $cas_short_circuited
     cas_clean_head: $is_clean_head
     cas_input_fingerprint: $cas_input_fingerprint
+    cas_fingerprint_inputs: $cas_fingerprint_inputs
     cas_receipt_status: $cas_receipt_status
     cas_publish: $cas_publish_report
     summary: {
