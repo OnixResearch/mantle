@@ -27,12 +27,14 @@ use crunch_store::distributed_ca_store::DEFAULT_CAS_HTTP_TIMEOUT_SECS;
 use crunch_store::distributed_ca_store::DEFAULT_CAS_HTTP_URL;
 use crunch_store::distributed_ca_store::DEFAULT_DEST_STORE_DIR;
 use crunch_store::distributed_ca_store::DEFAULT_LARGE_BLOB_CHUNK_BYTES;
+use crunch_store::distributed_ca_store::DeltaFetchBasis;
 use crunch_store::distributed_ca_store::DistributedCaStoreError;
 use crunch_store::distributed_ca_store::FetchReceipt;
 use crunch_store::distributed_ca_store::LargeBlobGetReceipt;
 use crunch_store::distributed_ca_store::LargeBlobPutReceipt;
 use crunch_store::distributed_ca_store::LargeBlobVerifyReceipt;
 use crunch_store::distributed_ca_store::PublishReceipt;
+use crunch_store::distributed_ca_store::StoreCloneFallbackOutcome;
 use crunch_store::distributed_ca_store::SyncDirReceipt;
 use crunch_store::distributed_ca_store::UNIFIED_CAS_DIR_DEFAULT;
 use crunch_store::distributed_ca_store::UNIFIED_STATE_DIR_DEFAULT;
@@ -40,19 +42,21 @@ use crunch_store::distributed_ca_store::UnifiedCasBlobPermit;
 use crunch_store::distributed_ca_store::UnifiedStatePlan;
 use crunch_store::distributed_ca_store::UnifyCasBlobsReport;
 use crunch_store::distributed_ca_store::check_cas_http_health;
-use crunch_store::distributed_ca_store::fetch_store_path_with_fallback;
+use crunch_store::distributed_ca_store::fetch_store_path_with_fallback_and_delta_basis;
 use crunch_store::distributed_ca_store::get_large_blob_from_cas;
 use crunch_store::distributed_ca_store::inspect_local_state_facts;
-use crunch_store::distributed_ca_store::publish_store_path_to_cas;
+use crunch_store::distributed_ca_store::publish_store_path_to_cas_with_delta_base;
 use crunch_store::distributed_ca_store::put_large_blob_to_cas;
 use crunch_store::distributed_ca_store::sync_dir_to_cas;
-use crunch_store::distributed_ca_store::unify_local_blobs_into_cas;
+use crunch_store::distributed_ca_store::unify_local_blobs_into_cas_with_store_dirs_and_clone;
 use crunch_store::distributed_ca_store::unify_state_plan;
 use crunch_store::distributed_ca_store::verify_large_blob_manifest;
 use serde::Serialize;
 
 use crate::ca_root_cmd::CaRootSetRequest;
 use crate::ca_root_cmd::run_ca_root_set;
+use crate::linux_rename::CowCloneOutcome;
+use crate::linux_rename::clone_file_cow;
 
 const DEFAULT_FLEET_PEERS_PATH: &str = "/etc/kiln/mantle-cas-peers.json";
 const STATUS_REPORT_SCHEMA: &str = "mantle.ca-store-status.v1";
@@ -85,6 +89,10 @@ enum CaStoreAction {
         /// Mantle/Kiln host state directory
         #[arg(long, default_value = UNIFIED_STATE_DIR_DEFAULT)]
         state_dir: PathBuf,
+
+        /// Optional previous store path used to compute `delta.v1` (`zstd --patch-from`) patches
+        #[arg(long)]
+        delta_base: Option<PathBuf>,
     },
     /// Fetch and atomically materialize a BLAKE3-verified store path closure from Aspen CAS
     Fetch {
@@ -106,6 +114,15 @@ enum CaStoreAction {
         /// Mantle/Kiln host state directory
         #[arg(long, default_value = UNIFIED_STATE_DIR_DEFAULT)]
         state_dir: PathBuf,
+
+        /// Optional local basis directory (previous store path or store root) for `delta.v1`
+        /// reconstruction
+        #[arg(long = "delta-basis-dir")]
+        delta_basis_dirs: Vec<PathBuf>,
+
+        /// Optional local sharded Aspen CAS directory checked for local delta basis blobs
+        #[arg(long)]
+        local_cas_dir: Option<PathBuf>,
     },
     /// Inspect Aspen CAS health and unified host state overlay status
     Status {
@@ -179,7 +196,8 @@ enum CaStoreAction {
         #[arg(long)]
         local_cas_dir: Option<PathBuf>,
     },
-    /// Hardlink-unify local blobs under `<state-dir>/blobs` into `<cas-dir>/objects/<aa>/<64-hex>`
+    /// Hardlink/reflink-unify local blobs under `<state-dir>/blobs` and optional `--store-dir`
+    /// trees into `<cas-dir>/objects/<aa>/<64-hex>`
     UnifyBlobs {
         /// Canonical unified host state directory
         #[arg(long, default_value = UNIFIED_STATE_DIR_DEFAULT)]
@@ -188,6 +206,10 @@ enum CaStoreAction {
         /// Canonical unified Aspen CAS directory
         #[arg(long, default_value = UNIFIED_CAS_DIR_DEFAULT)]
         cas_dir: PathBuf,
+
+        /// Optional store directory (e.g. /mantle/store) whose read-only files are unified into CAS
+        #[arg(long = "store-dir")]
+        store_dirs: Vec<PathBuf>,
     },
     /// Deterministically index a local directory into Aspen CAS via idempotent UCAN PUT
     SyncDir {
@@ -348,8 +370,10 @@ fn execute_cli(cli: CaStoreCli) -> Result<(), String> {
             store_path,
             cas_url,
             state_dir: _,
+            delta_base,
         } => {
-            let receipt = run_publish(&store_path, &cas_url, timeout).map_err(|err| err.to_string())?;
+            let receipt = run_publish_with_delta_base(&store_path, &cas_url, delta_base.as_deref(), timeout)
+                .map_err(|err| err.to_string())?;
             emit_publish_output(&receipt, cli.json)
         }
         CaStoreAction::Fetch {
@@ -358,9 +382,26 @@ fn execute_cli(cli: CaStoreCli) -> Result<(), String> {
             peers_file,
             dest_store,
             state_dir: _,
+            delta_basis_dirs,
+            local_cas_dir,
         } => {
-            let receipt = run_fetch(&store_ref, &cas_url, peers_file.as_deref(), &dest_store, timeout)
-                .map_err(|err| err.to_string())?;
+            let effective_local_cas_dir = local_cas_dir.or_else(|| {
+                let default_cas = PathBuf::from(UNIFIED_CAS_DIR_DEFAULT);
+                default_cas.is_dir().then_some(default_cas)
+            });
+            let basis = DeltaFetchBasis {
+                local_cas_dir: effective_local_cas_dir,
+                delta_basis_dirs,
+            };
+            let receipt = run_fetch_with_delta_basis(
+                &store_ref,
+                &cas_url,
+                peers_file.as_deref(),
+                &dest_store,
+                Some(&basis),
+                timeout,
+            )
+            .map_err(|err| err.to_string())?;
             emit_fetch_output(&receipt, cli.json)
         }
         CaStoreAction::Status {
@@ -410,8 +451,13 @@ fn execute_cli(cli: CaStoreCli) -> Result<(), String> {
                 .map_err(|err| err.to_string())?;
             emit_verify_large_output(&receipt, cli.json)
         }
-        CaStoreAction::UnifyBlobs { state_dir, cas_dir } => {
-            let report = run_unify_blobs(&state_dir, &cas_dir).map_err(|err| err.to_string())?;
+        CaStoreAction::UnifyBlobs {
+            state_dir,
+            cas_dir,
+            store_dirs,
+        } => {
+            let report =
+                run_unify_blobs_with_store_dirs(&state_dir, &cas_dir, &store_dirs).map_err(|err| err.to_string())?;
             emit_unify_blobs_output(&report, cli.json)
         }
         CaStoreAction::SyncDir {
@@ -432,7 +478,18 @@ pub fn run_publish(
     cas_url: &str,
     timeout: Duration,
 ) -> Result<PublishReceipt, DistributedCaStoreError> {
-    publish_store_path_to_cas(store_path, cas_url, timeout)
+    run_publish_with_delta_base(store_path, cas_url, None, timeout)
+}
+
+/// Publish a store path closure into Aspen CAS with an optional `--delta-base` store path
+/// for `delta.v1` (`zstd --patch-from`) patch generation.
+pub fn run_publish_with_delta_base(
+    store_path: &Path,
+    cas_url: &str,
+    delta_base: Option<&Path>,
+    timeout: Duration,
+) -> Result<PublishReceipt, DistributedCaStoreError> {
+    publish_store_path_to_cas_with_delta_base(store_path, cas_url, delta_base, timeout)
 }
 
 /// Fetch and atomically materialize a verified store path closure from Aspen CAS
@@ -444,12 +501,26 @@ pub fn run_fetch(
     dest_store: &Path,
     timeout: Duration,
 ) -> Result<FetchReceipt, DistributedCaStoreError> {
+    run_fetch_with_delta_basis(store_ref, cas_url, peers_file, dest_store, None, timeout)
+}
+
+/// Fetch and atomically materialize a verified store path closure from Aspen CAS
+/// with optional Iroh peer fallback and optional local `delta.v1` basis lookup.
+pub fn run_fetch_with_delta_basis(
+    store_ref: &str,
+    cas_url: &str,
+    peers_file: Option<&Path>,
+    dest_store: &Path,
+    delta_basis: Option<&DeltaFetchBasis>,
+    timeout: Duration,
+) -> Result<FetchReceipt, DistributedCaStoreError> {
     let local_host = current_local_host();
     let iroh_pool = peers_file.and_then(|path| IrohFallbackPool::open(path, &local_host));
-    fetch_store_path_with_fallback(
+    fetch_store_path_with_fallback_and_delta_basis(
         store_ref,
         cas_url,
         dest_store,
+        delta_basis,
         timeout,
         |hash32| match iroh_pool.as_ref() {
             Some(pool) => pool.get_narinfo(hash32),
@@ -546,8 +617,25 @@ pub fn run_verify_large(
 /// Admit a sealed [`UnifiedCasBlobPermit`] and hardlink-unify `<state-dir>/blobs` into
 /// `<cas-dir>/objects/<aa>/<64-hex>`.
 pub fn run_unify_blobs(state_dir: &Path, cas_dir: &Path) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
+    run_unify_blobs_with_store_dirs(state_dir, cas_dir, &[])
+}
+
+/// Admit a sealed [`UnifiedCasBlobPermit`] and unify `<state-dir>/blobs` plus any
+/// read-only regular files under `extra_store_dirs` (e.g. `/mantle/store`) into
+/// `<cas-dir>/objects/<aa>/<64-hex>` using hardlinks or Linux `FICLONE` CoW reflinks.
+pub fn run_unify_blobs_with_store_dirs(
+    state_dir: &Path,
+    cas_dir: &Path,
+    extra_store_dirs: &[PathBuf],
+) -> Result<UnifyCasBlobsReport, DistributedCaStoreError> {
     let permit = UnifiedCasBlobPermit::admit(state_dir, cas_dir)?;
-    unify_local_blobs_into_cas(&permit)
+    unify_local_blobs_into_cas_with_store_dirs_and_clone(&permit, extra_store_dirs, |src, dst| {
+        match clone_file_cow(src, dst)? {
+            CowCloneOutcome::Reflinked => Ok(StoreCloneFallbackOutcome::Reflinked),
+            CowCloneOutcome::Hardlinked => Ok(StoreCloneFallbackOutcome::Hardlinked),
+            CowCloneOutcome::Copied => Ok(StoreCloneFallbackOutcome::Copied),
+        }
+    })
 }
 
 /// Deterministically index a local directory into Aspen CAS via idempotent UCAN `PUT`,
@@ -580,6 +668,20 @@ fn emit_publish_output(receipt: &PublishReceipt, is_json: bool) -> Result<(), St
     if is_json {
         let rendered = serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize publish JSON: {err}"))?;
         println!("{rendered}");
+    } else if receipt.delta_patched_files > 0 {
+        println!(
+            "published {} (hash32={}, nar_blake3={}, manifest_blake3={}, chunks={}, reused={}, bytes={}, delta_files={}, delta_patch_bytes={}/{})",
+            receipt.store_path,
+            receipt.store_hash32,
+            receipt.nar_blake3,
+            receipt.manifest_blake3,
+            receipt.chunk_count,
+            receipt.dedup_reused_chunks,
+            receipt.total_bytes,
+            receipt.delta_patched_files,
+            receipt.delta_patch_bytes,
+            receipt.delta_target_bytes
+        );
     } else {
         println!(
             "published {} (hash32={}, nar_blake3={}, manifest_blake3={}, chunks={}, reused={}, bytes={})",
@@ -599,6 +701,17 @@ fn emit_fetch_output(receipt: &FetchReceipt, is_json: bool) -> Result<(), String
     if is_json {
         let rendered = serde_json::to_string_pretty(receipt).map_err(|err| format!("serialize fetch JSON: {err}"))?;
         println!("{rendered}");
+    } else if receipt.delta_reconstructed_files > 0 {
+        println!(
+            "fetched {} -> {} (nar_blake3={}, source={}, delta_files={}, delta_patch_bytes={}, already_present={})",
+            receipt.store_hash32,
+            receipt.dest_path,
+            receipt.nar_blake3,
+            receipt.source,
+            receipt.delta_reconstructed_files,
+            receipt.delta_patch_bytes_fetched,
+            receipt.already_present
+        );
     } else {
         println!(
             "fetched {} -> {} (nar_blake3={}, source={}, chunks_fetched={}/{}, already_present={})",
@@ -694,6 +807,22 @@ fn emit_unify_blobs_output(report: &UnifyCasBlobsReport, is_json: bool) -> Resul
         let rendered =
             serde_json::to_string_pretty(report).map_err(|err| format!("serialize unify-blobs JSON: {err}"))?;
         println!("{rendered}");
+    } else if report.store_files_scanned > 0 || report.skipped_writable_or_symlink > 0 {
+        println!(
+            "unify-blobs scanned={} hardlinked={} already_in_cas={} copied={} store_scanned={} store_hardlinked={} store_reflinked={} store_copied={} bytes_deduplicated={} skipped_writable_or_symlink={} bytes={} zero_double_storage={}",
+            report.blobs_scanned,
+            report.blobs_hardlinked,
+            report.blobs_already_in_cas,
+            report.blobs_copied_fallback,
+            report.store_files_scanned,
+            report.store_files_unified_hardlink,
+            report.store_files_unified_reflink,
+            report.store_files_copied,
+            report.bytes_deduplicated,
+            report.skipped_writable_or_symlink,
+            report.bytes_unified,
+            report.zero_double_storage
+        );
     } else {
         println!(
             "unify-blobs scanned={} hardlinked={} already_in_cas={} copied={} bytes={} zero_double_storage={}",
@@ -928,9 +1057,48 @@ mod tests {
             "/var/lib/kiln-mantle/state",
             "--cas-dir",
             "/var/lib/kiln-mantle/cas",
+            "--store-dir",
+            "/mantle/store",
         ])
         .expect("parse unify-blobs");
-        assert!(matches!(unify_cli.action, CaStoreAction::UnifyBlobs { .. }));
+        assert!(matches!(
+            unify_cli.action,
+            CaStoreAction::UnifyBlobs { ref store_dirs, .. } if store_dirs == &[PathBuf::from("/mantle/store")]
+        ));
+
+        let publish_delta_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "publish",
+            "/mantle/store/1123456789abcdfghijklmnpqrsvwxyz-v2",
+            "--delta-base",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-v1",
+        ])
+        .expect("parse publish --delta-base");
+        assert!(matches!(
+            publish_delta_cli.action,
+            CaStoreAction::Publish { delta_base: Some(ref base), .. }
+                if base == &PathBuf::from("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-v1")
+        ));
+
+        let fetch_delta_cli = CaStoreCli::try_parse_from([
+            "mantle ca-store",
+            "fetch",
+            "1123456789abcdfghijklmnpqrsvwxyz",
+            "--delta-basis-dir",
+            "/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-v1",
+            "--local-cas-dir",
+            "/var/lib/kiln-mantle/cas",
+        ])
+        .expect("parse fetch --delta-basis-dir");
+        assert!(matches!(
+            fetch_delta_cli.action,
+            CaStoreAction::Fetch {
+                ref delta_basis_dirs,
+                local_cas_dir: Some(ref cas_dir),
+                ..
+            } if delta_basis_dirs == &[PathBuf::from("/mantle/store/0123456789abcdfghijklmnpqrsvwxyz-v1")]
+                && cas_dir == &PathBuf::from("/var/lib/kiln-mantle/cas")
+        ));
 
         let sync_cli = CaStoreCli::try_parse_from([
             "mantle ca-store",
