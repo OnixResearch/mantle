@@ -931,46 +931,50 @@ fn strip_store_root_for_symlink(
     link_rel_path: &str,
     orig_target: &str,
 ) -> Result<Vec<String>, DistributedCaStoreError> {
+    let escape_err = || DistributedCaStoreError::SymlinkEscape {
+        link_path: link_rel_path.to_string(),
+        target: orig_target.to_string(),
+    };
+    if !abs_target.starts_with('/')
+        || abs_target.contains('\0')
+        || contains_forbidden_backslash_bytes(abs_target.as_bytes())
+    {
+        return Err(escape_err());
+    }
     let Some(norm_store_root) = normalize_lexical_absolute(store_root) else {
-        return Err(DistributedCaStoreError::SymlinkEscape {
-            link_path: link_rel_path.to_string(),
-            target: orig_target.to_string(),
-        });
+        return Err(escape_err());
     };
-    let Some(norm_target) = normalize_lexical_absolute(Path::new(abs_target)) else {
-        return Err(DistributedCaStoreError::SymlinkEscape {
-            link_path: link_rel_path.to_string(),
-            target: orig_target.to_string(),
-        });
-    };
-    let Ok(rel) = norm_target.strip_prefix(&norm_store_root) else {
-        return Err(DistributedCaStoreError::SymlinkEscape {
-            link_path: link_rel_path.to_string(),
-            target: orig_target.to_string(),
-        });
-    };
-    let mut segments = Vec::new();
-    for component in rel.components() {
+    let mut root_segments: Vec<&str> = Vec::new();
+    for component in norm_store_root.components() {
         match component {
+            Component::RootDir => {}
             Component::Normal(seg) => {
                 let Some(seg_str) = seg.to_str() else {
-                    return Err(DistributedCaStoreError::SymlinkEscape {
-                        link_path: link_rel_path.to_string(),
-                        target: orig_target.to_string(),
-                    });
+                    return Err(escape_err());
                 };
-                segments.push(seg_str.to_string());
+                root_segments.push(seg_str);
             }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(DistributedCaStoreError::SymlinkEscape {
-                    link_path: link_rel_path.to_string(),
-                    target: orig_target.to_string(),
-                });
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(escape_err());
             }
         }
     }
-    Ok(segments)
+
+    // Match the literal normalized `store_root` prefix first (ignoring only empty
+    // repeated-slash segments and `.`), NEVER collapsing `..` across either prefix
+    // or post-prefix components. Any `..` inside the prefix fails the literal match,
+    // and any `..` after the prefix is returned raw so `validate_manifest_symlink_chain`
+    // expands intermediate symlinks before evaluating `..`.
+    let mut raw_segments = abs_target.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    for expected in &root_segments {
+        let Some(actual) = raw_segments.next() else {
+            return Err(escape_err());
+        };
+        if actual != *expected {
+            return Err(escape_err());
+        }
+    }
+    Ok(raw_segments.map(str::to_string).collect())
 }
 
 /// Validate that a manifest symlink target — including any chained hops through other
@@ -4562,31 +4566,76 @@ fn collect_regular_files_deterministic_bounded(
     Ok(())
 }
 
-fn copy_file_to_cas_atomic(src_path: &Path, target_path: &Path) -> Result<(), DistributedCaStoreError> {
+fn open_readonly_file_nofollow(src: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(src)
+}
+
+fn stream_copy_and_hash_blake3(src: &mut File, dst: &mut File) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let _ = hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    dst.sync_all()?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn copy_file_to_cas_atomic(
+    src_path: &Path,
+    target_path: &Path,
+    expected_digest: &str,
+) -> Result<(), DistributedCaStoreError> {
     let Some(shard_dir) = target_path.parent() else {
         return Err(DistributedCaStoreError::InvalidPath {
             path: target_path.display().to_string(),
             reason: "missing shard directory".to_string(),
         });
     };
-    let mut src_file = File::open(src_path).map_err(|source| DistributedCaStoreError::Io {
+    let mut src_file = open_readonly_file_nofollow(src_path).map_err(|source| DistributedCaStoreError::Io {
         context: format!("open-blob-src:{}", src_path.display()),
         source,
     })?;
+    let meta = src_file.metadata().map_err(|source| DistributedCaStoreError::Io {
+        context: format!("fstat-blob-src:{}", src_path.display()),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: src_path.display().to_string(),
+            reason: "blob copy source must be a regular file".to_string(),
+        });
+    }
     let mut temp = Builder::new().prefix(".mantle-unify-blob-").tempfile_in(shard_dir).map_err(|source| {
         DistributedCaStoreError::Io {
             context: format!("create-unify-temp:{}", shard_dir.display()),
             source,
         }
     })?;
-    let _ = std::io::copy(&mut src_file, &mut temp).map_err(|source| DistributedCaStoreError::Io {
-        context: format!("copy-unify-blob:{}", target_path.display()),
-        source,
+    let copied_digest = stream_copy_and_hash_blake3(&mut src_file, temp.as_file_mut()).map_err(|source| {
+        DistributedCaStoreError::Io {
+            context: format!("copy-unify-blob:{}", target_path.display()),
+            source,
+        }
     })?;
-    temp.as_file().sync_all().map_err(|source| DistributedCaStoreError::Io {
-        context: format!("sync-unify-blob:{}", target_path.display()),
-        source,
-    })?;
+    if !constant_time_eq(copied_digest.as_bytes(), expected_digest.as_bytes()) {
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("copy-unify-blob:{}", src_path.display()),
+            expected: expected_digest.to_string(),
+            actual: copied_digest,
+        });
+    }
     match temp.persist_noclobber(target_path) {
         Ok(_) => Ok(()),
         Err(persist_err) if persist_err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -4818,11 +4867,56 @@ fn collect_store_files_for_unify(
     Ok(())
 }
 
-fn copy_store_file_to_temp_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut src_file = File::open(src)?;
-    let mut dst_file = File::create_new(dst)?;
-    let _ = std::io::copy(&mut src_file, &mut dst_file)?;
-    dst_file.sync_all()?;
+fn copy_store_file_to_temp_atomic(
+    src: &Path,
+    dst: &Path,
+    expected_digest: &str,
+) -> Result<(), DistributedCaStoreError> {
+    let mut src_file = open_readonly_file_nofollow(src).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("open-store-copy-src:{}", src.display()),
+        source,
+    })?;
+    let meta = src_file.metadata().map_err(|source| DistributedCaStoreError::Io {
+        context: format!("fstat-store-copy-src:{}", src.display()),
+        source,
+    })?;
+    if !meta.file_type().is_file() || !is_readonly_immutable_store_file(&meta) {
+        return Err(DistributedCaStoreError::InvalidPath {
+            path: src.display().to_string(),
+            reason: "store copy source must be a read-only regular file (0444/0555)".to_string(),
+        });
+    }
+    let mut dst_opts = fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst_file = dst_opts.open(dst).map_err(|source| DistributedCaStoreError::Io {
+        context: format!("create-store-copy-temp:{}", dst.display()),
+        source,
+    })?;
+    let copy_result = stream_copy_and_hash_blake3(&mut src_file, &mut dst_file);
+    drop(dst_file);
+    let copied_digest = match copy_result {
+        Ok(digest) => digest,
+        Err(source) => {
+            let _ = fs::remove_file(dst);
+            return Err(DistributedCaStoreError::Io {
+                context: format!("copy-store-file-to-cas:{}", dst.display()),
+                source,
+            });
+        }
+    };
+    if !constant_time_eq(copied_digest.as_bytes(), expected_digest.as_bytes()) {
+        let _ = fs::remove_file(dst);
+        return Err(DistributedCaStoreError::DigestMismatch {
+            context: format!("copy-store-file-to-cas:{}", src.display()),
+            expected: expected_digest.to_string(),
+            actual: copied_digest,
+        });
+    }
     Ok(())
 }
 
@@ -5311,19 +5405,14 @@ where
                     }
                 })?;
                 let tmp_path = tmp_dir.path().join("blob");
-                copy_store_file_to_temp_atomic(&pending.src_path, &tmp_path).map_err(|source| {
-                    DistributedCaStoreError::Io {
-                        context: format!("copy-store-file-to-cas:{}", pending.target_path.display()),
-                        source,
-                    }
-                })?;
+                copy_store_file_to_temp_atomic(&pending.src_path, &tmp_path, &pending.digest)?;
                 let published = publish_temp_blob_noclobber(&tmp_path, &pending.target_path, &pending.digest)?;
                 if published {
                     store_files_copied = store_files_copied.saturating_add(1);
                 }
                 bytes_unified = bytes_unified.saturating_add(pending.file_bytes);
             } else {
-                copy_file_to_cas_atomic(&pending.src_path, &pending.target_path)?;
+                copy_file_to_cas_atomic(&pending.src_path, &pending.target_path, &pending.digest)?;
                 blobs_copied_fallback = blobs_copied_fallback.saturating_add(1);
                 bytes_unified = bytes_unified.saturating_add(pending.file_bytes);
             }
@@ -7313,6 +7402,97 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn absolute_symlink_dotdot_cannot_bypass_intermediate_symlink_chain_validation() {
+        let store_root = Path::new("/mantle/store/5123456789abcdfghijklmnpqrsvwxyz-symlink-poc");
+        let mut symlinks: BTreeMap<&str, &str> = BTreeMap::new();
+        let _ = symlinks.insert("d1/d2/d3/d4/a", "../../../..");
+        let escape_target =
+            "/mantle/store/5123456789abcdfghijklmnpqrsvwxyz-symlink-poc/d1/d2/d3/d4/a/../../../../etc/passwd";
+        let _ = symlinks.insert("escape", escape_target);
+
+        let err = validate_manifest_symlink_chain("escape", escape_target, &symlinks, store_root)
+            .expect_err("absolute symlink + .. over intermediate symlink MUST fail closed");
+        assert!(matches!(err, DistributedCaStoreError::SymlinkEscape { .. }), "expected SymlinkEscape, got {err:?}");
+
+        // Also reject `..` inside the store_root prefix itself even if lexical normalization
+        // would land back under store_root.
+        let prefix_dotdot_target = "/mantle/store/other/../5123456789abcdfghijklmnpqrsvwxyz-symlink-poc/bin/tool";
+        let prefix_err = validate_manifest_symlink_chain("prefix_link", prefix_dotdot_target, &symlinks, store_root)
+            .expect_err(".. inside store_root prefix MUST fail closed");
+        assert!(
+            matches!(prefix_err, DistributedCaStoreError::SymlinkEscape { .. }),
+            "expected SymlinkEscape for prefix .., got {prefix_err:?}"
+        );
+
+        // Benign absolute symlink staying strictly inside store_root (including safe post-prefix
+        // `..` over non-escaping components and benign `.` / `//`) must still pass.
+        let mut benign_symlinks: BTreeMap<&str, &str> = BTreeMap::new();
+        let benign_target = "/mantle/store/5123456789abcdfghijklmnpqrsvwxyz-symlink-poc/./lib//sub/../tool";
+        let _ = benign_symlinks.insert("bin/tool", benign_target);
+        validate_manifest_symlink_chain("bin/tool", benign_target, &benign_symlinks, store_root)
+            .expect("benign absolute symlink contained in store_root must succeed");
+    }
+
+    #[test]
+    fn copy_store_file_to_temp_atomic_rejects_symlinks_writable_files_and_toctou_digest_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let valid_bytes = b"immutable-store-payload";
+        let valid_digest = blake3::hash(valid_bytes).to_hex().to_string();
+
+        // 1. Valid read-only (0444) regular file with matching digest succeeds.
+        let good_src = temp.path().join("good.bin");
+        fs::write(&good_src, valid_bytes).expect("write good src");
+        #[cfg(unix)]
+        fs::set_permissions(&good_src, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+        let good_dst = temp.path().join("good.tmp");
+        copy_store_file_to_temp_atomic(&good_src, &good_dst, &valid_digest)
+            .expect("valid 0444 store file with matching digest must succeed");
+        assert_eq!(fs::read(&good_dst).expect("read copied temp"), valid_bytes);
+
+        // 2. Modified file (TOCTOU digest mismatch) fails closed and removes tmp_path.
+        let modified_src = temp.path().join("modified.bin");
+        fs::write(&modified_src, b"tampered-after-scan").expect("write modified src");
+        #[cfg(unix)]
+        fs::set_permissions(&modified_src, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+        let mismatch_dst = temp.path().join("mismatch.tmp");
+        let mismatch_err = copy_store_file_to_temp_atomic(&modified_src, &mismatch_dst, &valid_digest)
+            .expect_err("modified store file MUST fail closed with DigestMismatch");
+        assert!(
+            matches!(mismatch_err, DistributedCaStoreError::DigestMismatch { .. }),
+            "expected DigestMismatch, got {mismatch_err:?}"
+        );
+        assert!(!mismatch_dst.exists(), "temp file must be removed on digest mismatch");
+
+        #[cfg(unix)]
+        {
+            // 3. Symlink source is rejected via O_NOFOLLOW before creating tmp_path.
+            let sym_src = temp.path().join("sym.bin");
+            std::os::unix::fs::symlink(&good_src, &sym_src).expect("create symlink");
+            let sym_dst = temp.path().join("sym.tmp");
+            let sym_err = copy_store_file_to_temp_atomic(&sym_src, &sym_dst, &valid_digest)
+                .expect_err("symlink source MUST fail closed via O_NOFOLLOW");
+            assert!(
+                matches!(sym_err, DistributedCaStoreError::Io { .. }),
+                "expected Io error (ELOOP) for symlink, got {sym_err:?}"
+            );
+            assert!(!sym_dst.exists(), "temp file must not exist when symlink is rejected");
+
+            // 4. Writable regular file (0644) is rejected via fstat check.
+            let writable_src = temp.path().join("writable.bin");
+            fs::write(&writable_src, valid_bytes).expect("write writable src");
+            fs::set_permissions(&writable_src, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+            let writable_dst = temp.path().join("writable.tmp");
+            let writable_err = copy_store_file_to_temp_atomic(&writable_src, &writable_dst, &valid_digest)
+                .expect_err("writable source MUST fail closed");
+            assert!(
+                matches!(writable_err, DistributedCaStoreError::InvalidPath { .. }),
+                "expected InvalidPath for writable source, got {writable_err:?}"
+            );
+            assert!(!writable_dst.exists(), "temp file must not exist when writable file is rejected");
         }
     }
 }

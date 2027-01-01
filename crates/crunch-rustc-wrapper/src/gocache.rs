@@ -829,7 +829,11 @@ fn decode_ed25519_verifying_key_hex(raw: &str) -> Result<VerifyingKey, String> {
     let decoded = HEXLOWER.decode(raw.as_bytes()).map_err(|_| "invalid lowercase hex".to_string())?;
     let bytes: [u8; ED25519_KEY_BYTES] =
         decoded.try_into().map_err(|_| format!("expected {ED25519_KEY_BYTES} key bytes"))?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid ed25519 verifying key point".to_string())
+    let vk = VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid ed25519 verifying key point".to_string())?;
+    if vk.is_weak() {
+        return Err("weak/small-order ed25519 verifying key".to_string());
+    }
+    Ok(vk)
 }
 
 fn decode_ed25519_signature_hex(raw: &str) -> Result<[u8; ED25519_SIGNATURE_BYTES], String> {
@@ -3705,10 +3709,17 @@ mod tests {
         assert_eq!(parsed.get(&vk_a_hex), Some(&sk_a.verifying_key()));
         assert_eq!(parsed.get(&vk_b_hex), Some(&sk_b.verifying_key()));
 
-        // Uppercase hex, empty comma entries, wrong length -> fail closed.
+        // Uppercase hex, empty comma entries, wrong length, and weak/small-order keys -> fail closed.
         assert!(parse_gocache_trusted_keys(&vk_a_hex.to_uppercase()).is_err());
         assert!(parse_gocache_trusted_keys(&format!("{vk_a_hex},")).is_err());
         assert!(parse_gocache_trusted_keys("deadbeef").is_err());
+        let all_zero_weak_key = "00".repeat(ED25519_KEY_BYTES);
+        let identity_weak_key = format!("01{}", "00".repeat(ED25519_KEY_BYTES - 1));
+        for weak_hex in [all_zero_weak_key.as_str(), identity_weak_key.as_str()] {
+            let err = parse_gocache_trusted_keys(weak_hex)
+                .expect_err("weak/small-order Ed25519 verifying key must be rejected at parse time");
+            assert!(err.to_string().contains("weak"), "expected weak-key error for {weak_hex}, got: {err}");
+        }
 
         // Signing key loading: raw 32-byte and 64-hex (+ newline) files, precedence, and fail-closed
         // checks.

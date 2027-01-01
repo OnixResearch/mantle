@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -1832,14 +1833,15 @@ enum SchedulerCommand {
         request: GlobalAdmissionRequest,
         reply: oneshot::Sender<Result<u64, SchedulerError>>,
     },
+}
+
+enum TokioActorControl {
     Release {
         waiter_id: Option<u64>,
         request: GlobalAdmissionRequest,
-        ack: std_mpsc::SyncSender<()>,
     },
     CancelWaiter {
         waiter_id: u64,
-        ack: std_mpsc::SyncSender<()>,
     },
 }
 
@@ -1947,41 +1949,78 @@ fn handle_cancel_waiter(
     }
 }
 
+fn handle_control_message(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+    ctrl: TokioActorControl,
+) {
+    match ctrl {
+        TokioActorControl::Release { waiter_id, request } => {
+            handle_release(limits, state, telemetry, snapshot_tx, waiter_id, &request);
+        }
+        TokioActorControl::CancelWaiter { waiter_id } => {
+            handle_cancel_waiter(limits, state, telemetry, snapshot_tx, waiter_id);
+        }
+    }
+}
+
+struct ActorExitGuard(Arc<AtomicBool>);
+
+impl Drop for ActorExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, AtomicOrdering::Release);
+    }
+}
+
 fn run_scheduler_actor_thread(
     limits: GlobalSchedulerLimits,
     telemetry: Arc<SchedulerAtomicTelemetry>,
     snapshot_tx: watch::Sender<GlobalSchedulerSnapshot>,
-    cmd_rx: std_mpsc::Receiver<SchedulerCommand>,
+    control_processed: Arc<AtomicU64>,
+    actor_exited: Arc<AtomicBool>,
+    mut cmd_rx: mpsc::Receiver<SchedulerCommand>,
+    mut control_rx: mpsc::UnboundedReceiver<TokioActorControl>,
 ) {
-    let mut state = GlobalSchedulerState::default();
-    while let Ok(cmd) = cmd_rx.recv() {
-        match cmd {
-            SchedulerCommand::TryAcquire { request, reply } => {
-                let res = handle_try_acquire(limits, &mut state, &request);
-                publish_scheduler_state(&state, &telemetry, &snapshot_tx);
-                let _ = reply.try_send(res);
-            }
-            SchedulerCommand::Acquire {
-                waiter_id,
-                request,
-                reply,
-            } => {
-                handle_acquire(limits, &mut state, &telemetry, &snapshot_tx, waiter_id, request, reply);
-            }
-            SchedulerCommand::Release {
-                waiter_id,
-                request,
-                ack,
-            } => {
-                handle_release(limits, &mut state, &telemetry, &snapshot_tx, waiter_id, &request);
-                let _ = ack.try_send(());
-            }
-            SchedulerCommand::CancelWaiter { waiter_id, ack } => {
-                handle_cancel_waiter(limits, &mut state, &telemetry, &snapshot_tx, waiter_id);
-                let _ = ack.try_send(());
+    let _exit_guard = ActorExitGuard(actor_exited);
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("build global scheduler actor runtime");
+    rt.block_on(async move {
+        let mut state = GlobalSchedulerState::default();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ctrl = control_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(ctrl) => {
+                            handle_control_message(limits, &mut state, &telemetry, &snapshot_tx, ctrl);
+                            control_processed.fetch_add(1, AtomicOrdering::Release);
+                        }
+                        None => break,
+                    }
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(SchedulerCommand::TryAcquire { request, reply }) => {
+                            let res = handle_try_acquire(limits, &mut state, &request);
+                            publish_scheduler_state(&state, &telemetry, &snapshot_tx);
+                            let _ = reply.try_send(res);
+                        }
+                        Some(SchedulerCommand::Acquire { waiter_id, request, reply }) => {
+                            handle_acquire(limits, &mut state, &telemetry, &snapshot_tx, waiter_id, request, reply);
+                        }
+                        None => {
+                            while let Some(ctrl) = control_rx.recv().await {
+                                handle_control_message(limits, &mut state, &telemetry, &snapshot_tx, ctrl);
+                                control_processed.fetch_add(1, AtomicOrdering::Release);
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
-    }
+    });
 }
 
 struct GlobalSchedulerInner {
@@ -1989,13 +2028,44 @@ struct GlobalSchedulerInner {
     telemetry: Arc<SchedulerAtomicTelemetry>,
     snapshot_rx: watch::Receiver<GlobalSchedulerSnapshot>,
     next_waiter_id: AtomicU64,
-    cmd_tx: Option<std_mpsc::SyncSender<SchedulerCommand>>,
+    control_submitted: AtomicU64,
+    control_processed: Arc<AtomicU64>,
+    actor_exited: Arc<AtomicBool>,
+    cmd_tx: Option<mpsc::Sender<SchedulerCommand>>,
+    control_tx: Option<mpsc::UnboundedSender<TokioActorControl>>,
     actor_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl GlobalSchedulerInner {
+    fn send_control(&self, ctrl: TokioActorControl) {
+        if let Some(tx) = &self.control_tx {
+            self.control_submitted.fetch_add(1, AtomicOrdering::AcqRel);
+            if tx.send(ctrl).is_err() {
+                self.control_processed.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+    }
+
+    fn flush_submitted_controls(&self) {
+        let target = self.control_submitted.load(AtomicOrdering::Acquire);
+        let mut spins = 0_u32;
+        while self.control_processed.load(AtomicOrdering::Acquire) < target
+            && !self.actor_exited.load(AtomicOrdering::Acquire)
+        {
+            if spins < 32 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
 }
 
 impl Drop for GlobalSchedulerInner {
     fn drop(&mut self) {
         self.cmd_tx.take();
+        self.control_tx.take();
         if let Some(handle) = self.actor_thread.take() {
             let _ = handle.join();
         }
@@ -2032,12 +2102,27 @@ impl GlobalBuildScheduler {
         let initial_snapshot = GlobalSchedulerState::default().snapshot();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let telemetry = Arc::new(SchedulerAtomicTelemetry::default());
-        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel(SCHEDULER_ACTOR_CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::channel(SCHEDULER_ACTOR_CHANNEL_CAPACITY);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let control_processed = Arc::new(AtomicU64::new(0));
+        let actor_exited = Arc::new(AtomicBool::new(false));
 
         let actor_telemetry = Arc::clone(&telemetry);
+        let actor_processed = Arc::clone(&control_processed);
+        let actor_exited_flag = Arc::clone(&actor_exited);
         let actor_thread = thread::Builder::new()
             .name("crunch-global-sched".to_string())
-            .spawn(move || run_scheduler_actor_thread(limits, actor_telemetry, snapshot_tx, cmd_rx))
+            .spawn(move || {
+                run_scheduler_actor_thread(
+                    limits,
+                    actor_telemetry,
+                    snapshot_tx,
+                    actor_processed,
+                    actor_exited_flag,
+                    cmd_rx,
+                    control_rx,
+                );
+            })
             .expect("spawn global build scheduler actor");
 
         Self {
@@ -2046,7 +2131,11 @@ impl GlobalBuildScheduler {
                 telemetry,
                 snapshot_rx,
                 next_waiter_id: AtomicU64::new(1),
+                control_submitted: AtomicU64::new(0),
+                control_processed,
+                actor_exited,
                 cmd_tx: Some(cmd_tx),
+                control_tx: Some(control_tx),
                 actor_thread: Some(actor_thread),
             }),
         }
@@ -2070,6 +2159,7 @@ impl GlobalBuildScheduler {
     /// Returns a consistent point-in-time snapshot of active reservations, queued waiters, and
     /// counters.
     pub fn snapshot(&self) -> GlobalSchedulerSnapshot {
+        self.inner.flush_submitted_controls();
         *self.inner.snapshot_rx.borrow()
     }
 
@@ -2086,13 +2176,30 @@ impl GlobalBuildScheduler {
             });
         };
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        tx.send(SchedulerCommand::TryAcquire {
+        let mut cmd = SchedulerCommand::TryAcquire {
             request: request.clone(),
             reply: reply_tx,
-        })
-        .map_err(|_| SchedulerError::InvalidRequest {
-            reason: "global scheduler actor shut down",
-        })?;
+        };
+        loop {
+            match tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    if tokio::runtime::Handle::try_current().is_err() {
+                        tx.blocking_send(cmd).map_err(|_| SchedulerError::InvalidRequest {
+                            reason: "global scheduler actor shut down",
+                        })?;
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(SchedulerError::InvalidRequest {
+                        reason: "global scheduler actor shut down",
+                    });
+                }
+            }
+        }
         let lease_id = reply_rx.recv().map_err(|_| SchedulerError::InvalidRequest {
             reason: "global scheduler actor dropped reply",
         })??;
@@ -2126,6 +2233,7 @@ impl GlobalBuildScheduler {
             request: request.clone(),
             reply: reply_tx,
         })
+        .await
         .map_err(|_| {
             cancel_guard.disarmed = true;
             SchedulerError::InvalidRequest {
@@ -2233,19 +2341,10 @@ impl ScheduledSlotLease {
 
 impl Drop for ScheduledSlotLease {
     fn drop(&mut self) {
-        if let Some(tx) = &self.inner.cmd_tx {
-            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-            if tx
-                .send(SchedulerCommand::Release {
-                    waiter_id: self.waiter_id,
-                    request: self.request.clone(),
-                    ack: ack_tx,
-                })
-                .is_ok()
-            {
-                let _ = ack_rx.recv();
-            }
-        }
+        self.inner.send_control(TokioActorControl::Release {
+            waiter_id: self.waiter_id,
+            request: self.request.clone(),
+        });
     }
 }
 
@@ -2260,18 +2359,9 @@ impl Drop for WaiterCancelGuard {
         if self.disarmed {
             return;
         }
-        if let Some(tx) = &self.inner.cmd_tx {
-            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-            if tx
-                .send(SchedulerCommand::CancelWaiter {
-                    waiter_id: self.waiter_id,
-                    ack: ack_tx,
-                })
-                .is_ok()
-            {
-                let _ = ack_rx.recv();
-            }
-        }
+        self.inner.send_control(TokioActorControl::CancelWaiter {
+            waiter_id: self.waiter_id,
+        });
     }
 }
 
@@ -2284,16 +2374,6 @@ enum TokioActorCommand {
         waiter_id: u64,
         request: GlobalAdmissionRequest,
         reply: oneshot::Sender<Result<u64, SchedulerError>>,
-    },
-}
-
-enum TokioActorControl {
-    Release {
-        waiter_id: Option<u64>,
-        request: GlobalAdmissionRequest,
-    },
-    CancelWaiter {
-        waiter_id: u64,
     },
 }
 
@@ -2350,11 +2430,8 @@ impl GlobalBuildSchedulerActor {
                     biased;
                     maybe_ctrl = control_rx.recv() => {
                         match maybe_ctrl {
-                            Some(TokioActorControl::Release { waiter_id, request }) => {
-                                handle_release(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id, &request);
-                            }
-                            Some(TokioActorControl::CancelWaiter { waiter_id }) => {
-                                handle_cancel_waiter(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id);
+                            Some(ctrl) => {
+                                handle_control_message(limits, &mut state, &actor_telemetry, &snapshot_tx, ctrl);
                             }
                             None => break,
                         }
@@ -2372,14 +2449,7 @@ impl GlobalBuildSchedulerActor {
                             None => {
                                 // Drain any final releases from leases still in flight before exit.
                                 while let Some(ctrl) = control_rx.recv().await {
-                                    match ctrl {
-                                        TokioActorControl::Release { waiter_id, request } => {
-                                            handle_release(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id, &request);
-                                        }
-                                        TokioActorControl::CancelWaiter { waiter_id } => {
-                                            handle_cancel_waiter(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id);
-                                        }
-                                    }
+                                    handle_control_message(limits, &mut state, &actor_telemetry, &snapshot_tx, ctrl);
                                 }
                                 break;
                             }
@@ -4029,5 +4099,66 @@ mod tests {
         assert_eq!(end.reserved_memory_bytes, 0);
         assert_eq!(end.queued_waiters, 0);
         assert_eq!(end.total_admitted, 96);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn global_scheduler_nonblocking_async_acquire_drop_and_cancel_on_current_thread() {
+        let limits = GlobalSchedulerLimits {
+            max_jobs: 2,
+            max_cores: 4,
+            max_substitution_jobs: 2,
+            max_memory_bytes: 2_048,
+        };
+        let scheduler = GlobalBuildScheduler::new(limits);
+
+        let sync_lease = scheduler
+            .try_acquire(&test_admission_req("sync-holder", OperatorPolicyClass::Ordinary, 2, 1_024, WorkKind::Build))
+            .expect("try_acquire ok")
+            .expect("slot available");
+        let async_lease = scheduler
+            .acquire(test_admission_req("async-holder", OperatorPolicyClass::Ordinary, 2, 1_024, WorkKind::Build))
+            .await
+            .expect("acquire ok");
+        assert_eq!(scheduler.snapshot().active_jobs, 2);
+
+        // Cancel a queued async waiter without blocking the current-thread runtime.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            scheduler.acquire(test_admission_req(
+                "cancelled-waiter",
+                OperatorPolicyClass::Urgent,
+                2,
+                1_024,
+                WorkKind::Build,
+            )),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(scheduler.snapshot().queued_waiters, 0);
+
+        // Drop leases and verify immediate slot reclamation and wakeup of waiting tasks.
+        let sched = scheduler.clone();
+        let next_waiter = tokio::spawn(async move {
+            sched
+                .acquire(test_admission_req("next-waiter", OperatorPolicyClass::Urgent, 2, 1_024, WorkKind::Build))
+                .await
+                .expect("waiter admitted")
+        });
+        while scheduler.snapshot().queued_waiters < 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(sync_lease);
+        drop(async_lease);
+
+        let woken = next_waiter.await.expect("waiter task joined");
+        assert_eq!(woken.client_id(), "next-waiter");
+        drop(woken);
+
+        let final_snap = scheduler.snapshot();
+        assert_eq!(final_snap.active_jobs, 0);
+        assert_eq!(final_snap.active_cores, 0);
+        assert_eq!(final_snap.reserved_memory_bytes, 0);
+        assert_eq!(final_snap.queued_waiters, 0);
+        assert_eq!(final_snap.total_admitted, 3);
     }
 }
