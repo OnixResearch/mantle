@@ -11,8 +11,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crunch_rustc_wrapper::gocache::CasBackedGoCacheBackend;
 use crunch_rustc_wrapper::gocache::DiskGoCacheBackend;
 use crunch_rustc_wrapper::gocache::GoCacheSessionConfig;
+use crunch_rustc_wrapper::gocache::resolve_gocache_cas_url_from_env;
 use crunch_rustc_wrapper::gocache::run_gocache_prog_session;
 use crunch_rustc_wrapper::gocache::verify_strictly_private_dir;
 use tempfile::Builder;
@@ -74,7 +76,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let backend = DiskGoCacheBackend::new(cache_dir.path()).with_strict_sha256_output_id(true);
+    let local = DiskGoCacheBackend::new(cache_dir.path()).with_strict_sha256_output_id(true);
+    let cas_url = resolve_gocache_cas_url_from_env();
+    let backend = CasBackedGoCacheBackend::new(local, cas_url.as_deref());
     let stdin = io::stdin();
     let stdout = io::stdout();
     let result = run_gocache_prog_session(stdin.lock(), stdout.lock(), &backend, &GoCacheSessionConfig::default());

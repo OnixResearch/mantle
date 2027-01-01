@@ -5,9 +5,10 @@
 //! and canonical Mantle key helpers live in
 //! [`crunch_rust_cache_core::gocache`]. This module owns pluggable storage
 //! backends ([`GoCacheBackend`], [`DiskGoCacheBackend`],
-//! [`FailOpenGoCacheBackend`]) and the bounded stdin/stdout session loop
-//! ([`run_gocache_prog_session`]).
+//! [`CasBackedGoCacheBackend`], [`FailOpenGoCacheBackend`]) and the bounded
+//! stdin/stdout session loop ([`run_gocache_prog_session`]).
 
+use std::env;
 use std::fmt;
 use std::fs;
 use std::fs::File;
@@ -17,6 +18,9 @@ use std::io::BufWriter;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+use std::net::SocketAddr;
+use std::net::SocketAddrV4;
+use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
@@ -29,9 +33,21 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use crunch_rust_cache::cas_server::CasHttpClient;
+use crunch_rust_cache::cas_server::CasServerError;
+use crunch_rust_cache::cas_server::load_ucan_token_from_env;
+use crunch_rust_cache_core::cas_http::BoundedPeerConnectTimeout;
+use crunch_rust_cache_core::cas_http::CasHttpError;
+use crunch_rust_cache_core::cas_http::CasKeyedNamespace;
+use crunch_rust_cache_core::cas_http::CasObjectId;
+use crunch_rust_cache_core::cas_http::MAX_CAS_OBJECT_BYTES;
+use crunch_rust_cache_core::cas_http::MAX_HTTP_HEADER_BYTES;
+use crunch_rust_cache_core::cas_http::parse_peer_http_endpoint;
 use crunch_rust_cache_core::gocache::GOCACHEPROG_HANDSHAKE_JSON;
 use crunch_rust_cache_core::gocache::GoCacheCoreError;
 use crunch_rust_cache_core::gocache::JsonBase64BodyDecoder;
@@ -74,6 +90,24 @@ const MAX_ACTION_METADATA_BYTES: u64 = 64 * 1024;
 
 /// Streaming I/O buffer size used for hashing, decoding, and file copies (64 KiB).
 const STREAM_IO_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Environment variable configuring the Aspen CAS HTTP endpoint for Go compile caching.
+///
+/// Unset defaults to [`DEFAULT_GOCACHE_CAS_URL`]. Setting this variable to `""`
+/// (empty/whitespace) explicitly disables remote CAS lookups and uploads.
+pub const MANTLE_GOCACHE_CAS_URL_ENV: &str = "MANTLE_GOCACHE_CAS_URL";
+
+/// Default loopback Aspen CAS HTTP base URL (`mantle-cas-http` on `:7780`).
+pub const DEFAULT_GOCACHE_CAS_URL: &str = "http://127.0.0.1:7780";
+
+/// Default bounded connect/read/write timeout for remote Aspen CAS calls (1500ms).
+pub const DEFAULT_GOCACHE_CAS_TIMEOUT_MS: u64 = 1_500;
+
+/// Canonical schema and domain-separation tag for Go 1.24 action mappings stored in Aspen CAS.
+pub const GOCACHE_CAS_MAPPING_SCHEMA: &str = "mantle.gocache.v1";
+
+/// HTTP header terminator sequence.
+const CAS_HTTP_HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 
 /// Error returned by `GOCACHEPROG` backends or session framing.
 #[derive(Debug)]
@@ -337,6 +371,24 @@ impl DiskGoCacheBackend {
             )));
         }
         Ok(())
+    }
+
+    fn materialize_verified_output(
+        &self,
+        output_id: &[u8],
+        body: &[u8],
+        expected_blake3_hex: &str,
+    ) -> Result<GoCacheOutputEntry, GoCacheError> {
+        validate_raw_id(output_id)?;
+        let output_hex = HEXLOWER.encode(output_id);
+        let output_shard_dir = ensure_private_cache_subdir(&self.disk_dir, &["o", &output_hex[..2]])?;
+        let output_path = output_shard_dir.join(&output_hex);
+        publish_output_write_once_from_bytes(&output_path, body, expected_blake3_hex)?;
+        Ok(GoCacheOutputEntry {
+            disk_path: output_path,
+            size: body.len() as u64,
+            blake3_hex: expected_blake3_hex.to_string(),
+        })
     }
 }
 
@@ -646,6 +698,713 @@ impl<B: GoCacheBackend> GoCacheBackend for FailOpenGoCacheBackend<B> {
             }
         }
     }
+}
+
+/// Derives the deterministic 64-character lowercase BLAKE3 Aspen CAS mapping key
+/// for a Go `ActionID`: `blake3("mantle.gocache.v1\0" || action_id)`.
+#[must_use]
+pub fn derive_gocache_cas_mapping_key(action_id: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(GOCACHE_CAS_MAPPING_SCHEMA.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(action_id);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Resolves an optional raw `MANTLE_GOCACHE_CAS_URL` value into the effective
+/// remote Aspen CAS base URL.
+///
+/// - `None` (env var unset) defaults to [`DEFAULT_GOCACHE_CAS_URL`].
+/// - `Some("")` or whitespace-only explicitly disables remote CAS (`None`).
+/// - Any non-empty value is trimmed and returned as `Some(...)`.
+#[must_use]
+pub fn resolve_gocache_cas_url(raw: Option<&str>) -> Option<String> {
+    match raw {
+        None => Some(DEFAULT_GOCACHE_CAS_URL.to_string()),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
+
+/// Resolves the Aspen CAS URL for `mantle-gocache-prog` from
+/// [`MANTLE_GOCACHE_CAS_URL_ENV`].
+///
+/// Unset defaults to [`DEFAULT_GOCACHE_CAS_URL`]; setting
+/// `MANTLE_GOCACHE_CAS_URL=""` explicitly disables remote CAS.
+#[must_use]
+pub fn resolve_gocache_cas_url_from_env() -> Option<String> {
+    match env::var(MANTLE_GOCACHE_CAS_URL_ENV) {
+        Ok(value) => resolve_gocache_cas_url(Some(&value)),
+        Err(env::VarError::NotPresent) => resolve_gocache_cas_url(None),
+        Err(env::VarError::NotUnicode(_)) => None,
+    }
+}
+
+/// Atomic telemetry snapshot for [`CasBackedGoCacheBackend`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CasGoCacheStats {
+    pub local_hits: u64,
+    pub cas_hits: u64,
+    pub cas_misses: u64,
+    pub cas_errors: u64,
+    pub cas_corrupt_rejections: u64,
+    pub cas_puts: u64,
+    pub cas_put_errors: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedCasEndpoint {
+    addr: SocketAddrV4,
+    prefix: String,
+}
+
+/// JSON mapping record stored under `/v1/cas/rustc-cache/<mapping_key>.json`
+/// binding a Go `ActionID` to its content-addressed body blob in Aspen CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CasGoCacheMappingRecord {
+    schema: String,
+    action_id: String,
+    output_id: String,
+    body_blake3: String,
+    size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_rfc3339: Option<String>,
+}
+
+enum CasKeyedLookupError {
+    Transport,
+    Corrupt(String),
+}
+
+/// Fleet-wide Go 1.24 `GOCACHEPROG` backend layering local per-UID `0o700`
+/// [`DiskGoCacheBackend`] in front of Aspen CAS (`CasHttpClient` over `:7780` /
+/// Iroh QUIC `:7781` read-through).
+///
+/// Security and reliability invariants:
+/// - All local disk storage and `DiskPath` materialization strictly delegate to
+///   [`DiskGoCacheBackend`] (`0o700` per-UID directories, `O_NOFOLLOW`, `0o600` write-once
+///   immutable output inodes).
+/// - Every remote CAS hit is verified fail-closed on **both** BLAKE3 and SHA-256/`size` (plus
+///   schema and `ActionID` binding) *before* touching local disk; tampered or corrupt CAS records
+///   fail closed to `Miss` and never poison local storage.
+/// - Remote CAS transport, timeout, or authorization (`401`/`403`) failures fail open cleanly so
+///   offline or read-only hosts never break `go build`.
+#[derive(Debug)]
+pub struct CasBackedGoCacheBackend {
+    local: DiskGoCacheBackend,
+    cas_endpoint: Option<ResolvedCasEndpoint>,
+    cas_client: CasHttpClient,
+    timeout: Duration,
+    ucan_token: Option<String>,
+    local_hits: AtomicU64,
+    cas_hits: AtomicU64,
+    cas_misses: AtomicU64,
+    cas_errors: AtomicU64,
+    cas_corrupt_rejections: AtomicU64,
+    cas_puts: AtomicU64,
+    cas_put_errors: AtomicU64,
+}
+
+impl CasBackedGoCacheBackend {
+    /// Creates a CAS-backed Go cache using the canonical bounded timeout
+    /// (`1500ms`) so offline hosts add zero drag.
+    ///
+    /// Passing `None`, an empty string, or an invalid/non-Tailscale URL cleanly
+    /// disables remote CAS so the backend operates purely locally on `local`.
+    #[must_use]
+    pub fn new(local: DiskGoCacheBackend, cas_url: Option<&str>) -> Self {
+        Self::with_timeout(local, cas_url, BoundedPeerConnectTimeout::canonical_default().as_duration())
+    }
+
+    /// Creates a CAS-backed Go cache with an explicit bounded connect/I/O timeout.
+    #[must_use]
+    pub fn with_timeout(local: DiskGoCacheBackend, cas_url: Option<&str>, timeout: Duration) -> Self {
+        let effective_timeout = if timeout.is_zero() {
+            Duration::from_millis(DEFAULT_GOCACHE_CAS_TIMEOUT_MS)
+        } else {
+            timeout
+        };
+        let cas_endpoint = cas_url
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| parse_peer_http_endpoint(raw).ok())
+            .map(|(addr, prefix)| ResolvedCasEndpoint { addr, prefix });
+        Self {
+            local,
+            cas_endpoint,
+            cas_client: CasHttpClient::new(effective_timeout),
+            timeout: effective_timeout,
+            ucan_token: None,
+            local_hits: AtomicU64::new(0),
+            cas_hits: AtomicU64::new(0),
+            cas_misses: AtomicU64::new(0),
+            cas_errors: AtomicU64::new(0),
+            cas_corrupt_rejections: AtomicU64::new(0),
+            cas_puts: AtomicU64::new(0),
+            cas_put_errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Overrides the underlying [`CasHttpClient`] used for content-addressed
+    /// `/v1/cas/objects/<blake3>` requests.
+    #[must_use]
+    pub fn with_cas_client(mut self, cas_client: CasHttpClient) -> Self {
+        self.cas_client = cas_client;
+        self
+    }
+
+    /// Attaches an explicit Ed25519 UCAN token sent as `Authorization: Ucan <token>`
+    /// on CAS `PUT` requests (otherwise `MANTLE_CAS_UCAN_TOKEN`,
+    /// `MANTLE_CAS_UCAN_TOKEN_FILE`, and `$CREDENTIALS_DIRECTORY/cas-put.ucan`
+    /// are auto-loaded on each `PUT`).
+    #[must_use]
+    pub fn with_ucan_token(mut self, token: impl Into<String>) -> Self {
+        let tok = token.into();
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            self.cas_client = self.cas_client.with_ucan_token(trimmed);
+            self.ucan_token = Some(trimmed.to_string());
+        }
+        self
+    }
+
+    /// Returns a reference to the local per-UID `0o700` disk backend.
+    #[must_use]
+    pub const fn local(&self) -> &DiskGoCacheBackend {
+        &self.local
+    }
+
+    /// Returns `true` when a valid remote Aspen CAS endpoint is configured.
+    #[must_use]
+    pub const fn cas_enabled(&self) -> bool {
+        self.cas_endpoint.is_some()
+    }
+
+    /// Captures a point-in-time snapshot of local/CAS hit, miss, error, and
+    /// tamper-rejection counters.
+    #[must_use]
+    pub fn stats(&self) -> CasGoCacheStats {
+        CasGoCacheStats {
+            local_hits: self.local_hits.load(Ordering::Relaxed),
+            cas_hits: self.cas_hits.load(Ordering::Relaxed),
+            cas_misses: self.cas_misses.load(Ordering::Relaxed),
+            cas_errors: self.cas_errors.load(Ordering::Relaxed),
+            cas_corrupt_rejections: self.cas_corrupt_rejections.load(Ordering::Relaxed),
+            cas_puts: self.cas_puts.load(Ordering::Relaxed),
+            cas_put_errors: self.cas_put_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    fn verify_remote_output_sha256(&self, output_id: &[u8], body: &[u8]) -> Result<(), GoCacheError> {
+        let actual_sha256 = compute_output_sha256(body);
+        if self.local.strict_sha256_output_id() && output_id.len() != SHA256_OUTPUT_ID_BYTES {
+            return Err(GoCacheError::CorruptEntry(format!(
+                "remote cas gocache OutputID length {} != {SHA256_OUTPUT_ID_BYTES} under strict sha256 mode",
+                output_id.len()
+            )));
+        }
+        self.local.verify_output_id_sha256(output_id, &actual_sha256)
+    }
+
+    fn fetch_mapping_from_cas(
+        &self,
+        endpoint: &ResolvedCasEndpoint,
+        action_id: &[u8],
+    ) -> Result<Option<CasGoCacheMappingRecord>, CasKeyedLookupError> {
+        let mapping_key = derive_gocache_cas_mapping_key(action_id);
+        let path = format!("{}{}", endpoint.prefix, CasKeyedNamespace::RustcCache.canonical_path(&mapping_key));
+        let (status, body) = send_cas_keyed_http_request(
+            endpoint.addr,
+            "GET",
+            &path,
+            &[],
+            None,
+            self.timeout,
+            MAX_ACTION_METADATA_BYTES as usize,
+        )
+        .map_err(|_| CasKeyedLookupError::Transport)?;
+
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(CasKeyedLookupError::Transport);
+        }
+        let record: CasGoCacheMappingRecord = serde_json::from_slice(&body)
+            .map_err(|err| CasKeyedLookupError::Corrupt(format!("corrupt cas gocache mapping json: {err}")))?;
+        Ok(Some(record))
+    }
+
+    fn fetch_and_verify_body_from_cas(
+        &self,
+        endpoint: &ResolvedCasEndpoint,
+        output_id: &[u8],
+        expected_size: u64,
+        expected_blake3_hex: &str,
+    ) -> Result<Option<Vec<u8>>, GoCacheError> {
+        let Ok(body_id) = CasObjectId::parse(expected_blake3_hex) else {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("invalid cas gocache body_blake3 digest".to_string()));
+        };
+        let body = match self.cas_client.get_object(SocketAddr::V4(endpoint.addr), &body_id) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                self.cas_misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(CasServerError::Protocol(CasHttpError::DigestMismatch { expected, actual })) => {
+                self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(GoCacheError::CorruptEntry(format!(
+                    "cas gocache body blake3 mismatch: expected {expected}, got {actual}"
+                )));
+            }
+            Err(CasServerError::Protocol(CasHttpError::PayloadTooLarge { size, max })) => {
+                self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(GoCacheError::CorruptEntry(format!(
+                    "cas gocache body exceeds payload limit: {size} > {max}"
+                )));
+            }
+            Err(_) => {
+                self.cas_errors.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        };
+
+        if body.len() as u64 != expected_size {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry(format!(
+                "cas gocache body size mismatch: expected {expected_size}, got {}",
+                body.len()
+            )));
+        }
+        let actual_blake3 = compute_output_blake3_hex(&body);
+        if actual_blake3 != expected_blake3_hex {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry(format!(
+                "cas gocache body blake3 mismatch: expected {expected_blake3_hex}, got {actual_blake3}"
+            )));
+        }
+        if let Err(err) = self.verify_remote_output_sha256(output_id, &body) {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(Some(body))
+    }
+
+    fn best_effort_publish_to_cas(
+        &self,
+        action_id: &[u8],
+        output_id: &[u8],
+        body: &[u8],
+        blake3_hex: &str,
+        time_rfc3339: &str,
+    ) {
+        let Some(endpoint) = &self.cas_endpoint else {
+            return;
+        };
+        if body.len() > MAX_CAS_OBJECT_BYTES {
+            return;
+        }
+        let Ok(body_id) = CasObjectId::parse(blake3_hex) else {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+
+        // Publish body blob FIRST so no peer ever reads a mapping pointing to an absent blob.
+        if self.cas_client.put_object(SocketAddr::V4(endpoint.addr), &body_id, body).is_err() {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let (Ok(action_id_b64), Ok(output_id_b64)) = (encode_go_id_b64(action_id), encode_go_id_b64(output_id)) else {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let record = CasGoCacheMappingRecord {
+            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
+            action_id: action_id_b64,
+            output_id: output_id_b64,
+            body_blake3: blake3_hex.to_string(),
+            size: body.len() as u64,
+            time_rfc3339: Some(time_rfc3339.to_string()),
+        };
+        let Ok(record_bytes) = serde_json::to_vec(&record) else {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if record_bytes.len() as u64 > MAX_ACTION_METADATA_BYTES {
+            self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        let env_ucan = if self.ucan_token.is_none() {
+            match load_ucan_token_from_env() {
+                Ok(token) => token,
+                Err(_) => {
+                    self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let effective_ucan = self.ucan_token.as_deref().or(env_ucan.as_deref());
+
+        let mapping_key = derive_gocache_cas_mapping_key(action_id);
+        let path = format!("{}{}", endpoint.prefix, CasKeyedNamespace::RustcCache.canonical_path(&mapping_key));
+        match send_cas_keyed_http_request(
+            endpoint.addr,
+            "PUT",
+            &path,
+            &record_bytes,
+            effective_ucan,
+            self.timeout,
+            MAX_ACTION_METADATA_BYTES as usize,
+        ) {
+            Ok((200 | 201 | 204, _)) => {
+                self.cas_puts.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl GoCacheBackend for CasBackedGoCacheBackend {
+    fn get_action(&self, action_id: &[u8]) -> Result<Option<GoCacheActionEntry>, GoCacheError> {
+        validate_raw_id(action_id)?;
+
+        // 1. Fast local disk check first (enforces strict per-UID 0o700 DiskGoCacheBackend).
+        match self.local.get_action(action_id) {
+            Ok(Some(entry)) => {
+                self.local_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(entry));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(err),
+        }
+
+        // 2. Local miss -> query Aspen CAS when enabled.
+        let Some(endpoint) = &self.cas_endpoint else {
+            return Ok(None);
+        };
+        let mapping = match self.fetch_mapping_from_cas(endpoint, action_id) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                self.cas_misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(CasKeyedLookupError::Transport) => {
+                self.cas_errors.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(CasKeyedLookupError::Corrupt(reason)) => {
+                self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(GoCacheError::CorruptEntry(reason));
+            }
+        };
+
+        if mapping.schema != GOCACHE_CAS_MAPPING_SCHEMA {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry(format!("corrupt cas gocache mapping schema: {}", mapping.schema)));
+        }
+        let Ok(mapped_action_id) = decode_go_id_b64(&mapping.action_id) else {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("corrupt cas gocache mapping action_id".to_string()));
+        };
+        if mapped_action_id.as_slice() != action_id {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("cas gocache mapping action_id mismatch".to_string()));
+        }
+        let Ok(output_id) = decode_go_id_b64(&mapping.output_id) else {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("corrupt cas gocache mapping output_id".to_string()));
+        };
+        if !is_valid_blake3_hex(&mapping.body_blake3) {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("corrupt cas gocache mapping body_blake3".to_string()));
+        }
+        if mapping.size > MAX_CAS_OBJECT_BYTES as u64 || mapping.size > MAX_GOCACHE_BODY_BYTES as u64 {
+            self.cas_corrupt_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(GoCacheError::CorruptEntry("cas gocache mapping size exceeds limit".to_string()));
+        }
+
+        // 3. Fetch body blob and verify size + BLAKE3 + SHA-256 fail-closed BEFORE local write.
+        let Some(body) =
+            self.fetch_and_verify_body_from_cas(endpoint, &output_id, mapping.size, &mapping.body_blake3)?
+        else {
+            return Ok(None);
+        };
+
+        // 4. Atomically materialize verified artifact into local 0o700/0o600 DiskGoCacheBackend.
+        let hit = self.local.put_action_and_output(action_id, &output_id, &body)?;
+        self.cas_hits.fetch_add(1, Ordering::Relaxed);
+
+        Ok(Some(GoCacheActionEntry {
+            output_id: hit.output_id,
+            size: hit.size,
+            blake3_hex: mapping.body_blake3,
+            time_rfc3339: hit.time_rfc3339,
+        }))
+    }
+
+    fn get_output(
+        &self,
+        output_id: &[u8],
+        expected_size: u64,
+        expected_blake3_hex: &str,
+    ) -> Result<Option<GoCacheOutputEntry>, GoCacheError> {
+        match self.local.get_output(output_id, expected_size, expected_blake3_hex) {
+            Ok(Some(entry)) => return Ok(Some(entry)),
+            Ok(None) => {}
+            Err(err) => return Err(err),
+        }
+
+        let Some(endpoint) = &self.cas_endpoint else {
+            return Ok(None);
+        };
+        if expected_size > MAX_CAS_OBJECT_BYTES as u64 {
+            return Ok(None);
+        }
+        let Some(body) =
+            self.fetch_and_verify_body_from_cas(endpoint, output_id, expected_size, expected_blake3_hex)?
+        else {
+            return Ok(None);
+        };
+        let output = self.local.materialize_verified_output(output_id, &body, expected_blake3_hex)?;
+        self.cas_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(output))
+    }
+
+    fn staging_dir(&self, output_id: &[u8]) -> Result<Option<PathBuf>, GoCacheError> {
+        self.local.staging_dir(output_id)
+    }
+
+    fn put_action_and_output_staged(
+        &self,
+        action_id: &[u8],
+        output_id: &[u8],
+        staged: &StagedGoCacheBody,
+    ) -> Result<GoCacheHit, GoCacheError> {
+        // Store locally first for immediate read-after-write consistency and local security checks.
+        let hit = self.local.put_action_and_output_staged(action_id, output_id, staged)?;
+
+        if self.cas_endpoint.is_some() && staged.size() <= MAX_CAS_OBJECT_BYTES as u64 {
+            let read_result =
+                open_verified_regular_file(&hit.disk_path, "read-gocache-output-for-cas").and_then(|opened| {
+                    let Some((file, _meta)) = opened else {
+                        return Err(GoCacheError::Backend("local-gocache-output-missing-after-put".to_string()));
+                    };
+                    let mut bytes = Vec::with_capacity(staged.size() as usize);
+                    file.take(staged.size().saturating_add(1)).read_to_end(&mut bytes).map_err(|source| {
+                        GoCacheError::Io {
+                            context: "read-gocache-output-for-cas".to_string(),
+                            source,
+                        }
+                    })?;
+                    if bytes.len() as u64 != staged.size() {
+                        return Err(GoCacheError::Backend("local-gocache-output-size-changed".to_string()));
+                    }
+                    Ok(bytes)
+                });
+            match read_result {
+                Ok(bytes) => {
+                    self.best_effort_publish_to_cas(
+                        action_id,
+                        output_id,
+                        &bytes,
+                        staged.blake3_hex(),
+                        &hit.time_rfc3339,
+                    );
+                }
+                Err(_) => {
+                    self.cas_put_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        Ok(hit)
+    }
+
+    fn put_action_and_output(
+        &self,
+        action_id: &[u8],
+        output_id: &[u8],
+        body: &[u8],
+    ) -> Result<GoCacheHit, GoCacheError> {
+        // Store locally first for immediate read-after-write consistency and local security checks.
+        let hit = self.local.put_action_and_output(action_id, output_id, body)?;
+
+        if self.cas_endpoint.is_some() && body.len() <= MAX_CAS_OBJECT_BYTES {
+            let blake3_hex = compute_output_blake3_hex(body);
+            self.best_effort_publish_to_cas(action_id, output_id, body, &blake3_hex, &hit.time_rfc3339);
+        }
+
+        Ok(hit)
+    }
+}
+
+fn send_cas_keyed_http_request(
+    addr: SocketAddrV4,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    ucan_token: Option<&str>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout)
+        .map_err(|err| format!("connect-cas-keyed:{addr}:{err}"))?;
+    let remaining = remaining_cas_timeout(deadline)?;
+    stream.set_read_timeout(Some(remaining)).map_err(|err| format!("set-read-timeout:{err}"))?;
+    stream.set_write_timeout(Some(remaining)).map_err(|err| format!("set-write-timeout:{err}"))?;
+
+    let auth_hdr = match (method, ucan_token) {
+        ("PUT", Some(token)) => {
+            let trimmed = token.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                return Err("invalid-ucan-token".to_string());
+            }
+            format!("Authorization: Ucan {trimmed}\r\n")
+        }
+        _ => String::new(),
+    };
+    let content_type_hdr = if method == "PUT" {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}{content_type_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).map_err(|err| format!("write-cas-keyed-head:{err}"))?;
+    if !body.is_empty() {
+        stream.write_all(body).map_err(|err| format!("write-cas-keyed-body:{err}"))?;
+    }
+    stream.flush().map_err(|err| format!("flush-cas-keyed:{err}"))?;
+
+    read_cas_keyed_http_response(&mut stream, deadline, max_response_bytes)
+}
+
+fn remaining_cas_timeout(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "cas-keyed-http-timeout".to_string())
+}
+
+fn read_cas_keyed_http_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut header_buf = Vec::new();
+    let mut chunk = [0_u8; 4_096];
+    let header_end = loop {
+        if let Some(pos) =
+            header_buf.windows(CAS_HTTP_HEADER_TERMINATOR.len()).position(|w| w == CAS_HTTP_HEADER_TERMINATOR)
+        {
+            break pos;
+        }
+        if header_buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("cas-keyed-response-headers-too-large".to_string());
+        }
+        let remaining = remaining_cas_timeout(deadline)?;
+        stream.set_read_timeout(Some(remaining)).map_err(|err| format!("set-read-timeout:{err}"))?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("read-cas-keyed-head:{err}")),
+        };
+        if n == 0 {
+            return Err("unexpected-eof-in-cas-keyed-headers".to_string());
+        }
+        header_buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&header_buf[..header_end])
+        .map_err(|_| "non-utf8-cas-keyed-response-headers".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| "empty-cas-keyed-response".to_string())?;
+    let mut status_parts = status_line.split(' ');
+    let version = status_parts.next().ok_or_else(|| "missing-http-version".to_string())?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(format!("unsupported-http-version:{version}"));
+    }
+    let status: u16 = status_parts
+        .next()
+        .ok_or_else(|| "missing-http-status".to_string())?
+        .parse()
+        .map_err(|_| "invalid-http-status".to_string())?;
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err("malformed-cas-keyed-header".to_string());
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let parsed = val.trim().parse::<usize>().map_err(|_| "invalid-cas-keyed-content-length".to_string())?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err("conflicting-cas-keyed-content-length".to_string());
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    let body_start = header_end + CAS_HTTP_HEADER_TERMINATOR.len();
+    let mut body = header_buf[body_start..].to_vec();
+    if let Some(expected_len) = content_length {
+        if expected_len > max_response_bytes {
+            return Err(format!("cas-keyed-body-too-large:{expected_len}>{max_response_bytes}"));
+        }
+        if body.len() > expected_len {
+            return Err("cas-keyed-body-exceeds-content-length".to_string());
+        }
+        while body.len() < expected_len {
+            let remaining = remaining_cas_timeout(deadline)?;
+            stream.set_read_timeout(Some(remaining)).map_err(|err| format!("set-read-timeout:{err}"))?;
+            let to_read = (expected_len - body.len()).min(chunk.len());
+            let n = match stream.read(&mut chunk[..to_read]) {
+                Ok(0) => return Err("truncated-cas-keyed-response-body".to_string()),
+                Ok(n) => n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("read-cas-keyed-body:{err}")),
+            };
+            body.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        loop {
+            if body.len() > max_response_bytes {
+                return Err(format!("cas-keyed-body-too-large:>{max_response_bytes}"));
+            }
+            let remaining = remaining_cas_timeout(deadline)?;
+            stream.set_read_timeout(Some(remaining)).map_err(|err| format!("set-read-timeout:{err}"))?;
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("read-cas-keyed-body:{err}")),
+            };
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    Ok((status, body))
 }
 
 /// Bounded framing limits for [`run_gocache_prog_session`].
@@ -1738,5 +2497,401 @@ mod tests {
             HeaderLine::Line(line) => assert_eq!(line, r#"{"ID":2,"Command":"close"}"#),
             _ => panic!("expected next line after draining oversized frame"),
         }
+    }
+
+    fn parse_session_responses(raw: &[u8]) -> Vec<ProgResponse> {
+        let text = String::from_utf8(raw.to_vec()).expect("valid utf-8 session output");
+        text.lines()
+            .skip(1) // skip handshake line
+            .map(|line| serde_json::from_str::<ProgResponse>(line).expect("valid ProgResponse json"))
+            .collect()
+    }
+
+    #[test]
+    fn resolve_gocache_cas_url_defaults_disables_and_overrides() {
+        assert_eq!(resolve_gocache_cas_url(None).as_deref(), Some(DEFAULT_GOCACHE_CAS_URL));
+        assert_eq!(resolve_gocache_cas_url(Some("")), None);
+        assert_eq!(resolve_gocache_cas_url(Some("   ")), None);
+        assert_eq!(
+            resolve_gocache_cas_url(Some(" http://100.108.13.4:7780 ")).as_deref(),
+            Some("http://100.108.13.4:7780")
+        );
+
+        let action_id = [0x42_u8; 32];
+        let key_a = derive_gocache_cas_mapping_key(&action_id);
+        let key_b = derive_gocache_cas_mapping_key(&action_id);
+        assert_eq!(key_a, key_b);
+        assert!(is_valid_blake3_hex(&key_a));
+        assert_ne!(key_a, compute_output_blake3_hex(&action_id));
+
+        let disabled_dir = tempfile::tempdir().unwrap();
+        let disabled = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(disabled_dir.path()), None);
+        assert!(!disabled.cas_enabled());
+        let invalid = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(disabled_dir.path()), Some("not-a-url"));
+        assert!(!invalid.cas_enabled());
+    }
+
+    #[test]
+    fn cas_backed_e2e_node_a_put_node_b_empty_local_gets_cas_hit() {
+        use crunch_rust_cache::cas_server::CasHttpServer;
+        use data_encoding::BASE64;
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_dir.path().to_path_buf())
+            .expect("bind local CasHttpServer");
+        let cas_url = format!("http://{}", server.local_addr());
+        let handle = server.spawn().expect("spawn local CasHttpServer");
+
+        let node_a_dir = tempfile::tempdir().unwrap();
+        let node_b_dir = tempfile::tempdir().unwrap();
+        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url));
+        let node_b = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b_dir.path()), Some(&cas_url));
+        assert!(node_a.cas_enabled());
+        assert!(node_b.cas_enabled());
+
+        let action_id = [0xab_u8; 32];
+        let body = b"go-1.24-compiled-pkg-archive-fleet-cas-bytes";
+        let output_id = compute_output_sha256(body);
+        let action_b64 = encode_go_id_b64(&action_id).unwrap();
+        let output_b64 = encode_go_id_b64(&output_id).unwrap();
+        let body_b64 = BASE64.encode(body);
+
+        // Node A streams a Go 1.24 put -> writes local dir A + publishes to Aspen CAS.
+        let put_transcript = format!(
+            "{{\"ID\":1,\"Command\":\"put\",\"ActionID\":\"{action_b64}\",\"OutputID\":\"{output_b64}\",\"BodySize\":{}}}\n\"{body_b64}\"\n{{\"ID\":2,\"Command\":\"close\"}}\n",
+            body.len()
+        );
+        let mut put_out = Vec::new();
+        let put_stats = run_gocache_prog_session(
+            Cursor::new(put_transcript.into_bytes()),
+            &mut put_out,
+            &node_a,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("node A put session");
+        assert_eq!(put_stats.puts, 1);
+        assert_eq!(put_stats.put_bytes, body.len() as u64);
+        assert_eq!(node_a.stats().cas_puts, 1);
+        assert_eq!(node_a.stats().cas_put_errors, 0);
+
+        let put_resps = parse_session_responses(&put_out);
+        assert_eq!(put_resps.len(), 2);
+        assert!(put_resps[0].err.is_none());
+        let node_a_disk = PathBuf::from(put_resps[0].disk_path.as_deref().expect("node A DiskPath"));
+        assert!(node_a_disk.starts_with(node_a_dir.path()));
+
+        // Node B starts with a completely empty local directory and gets the same ActionID -> 100% CAS HIT.
+        let get_transcript = format!(
+            "{{\"ID\":10,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":11,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":12,\"Command\":\"close\"}}\n"
+        );
+        let mut get_out = Vec::new();
+        let get_stats = run_gocache_prog_session(
+            Cursor::new(get_transcript.into_bytes()),
+            &mut get_out,
+            &node_b,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("node B get session");
+        assert_eq!(get_stats.gets, 2);
+        assert_eq!(get_stats.hits, 2);
+        assert_eq!(get_stats.misses, 0);
+        assert_eq!(get_stats.corrupt_misses, 0);
+        assert_eq!(node_b.stats().cas_hits, 1);
+        assert_eq!(node_b.stats().local_hits, 1);
+        assert_eq!(node_b.stats().cas_errors, 0);
+
+        let get_resps = parse_session_responses(&get_out);
+        assert_eq!(get_resps.len(), 3);
+        let hit = &get_resps[0];
+        assert_eq!(hit.id, Some(10));
+        assert!(!hit.miss);
+        assert!(hit.err.is_none());
+        assert_eq!(hit.output_id.as_deref(), Some(output_b64.as_str()));
+        assert_eq!(hit.size, Some(body.len() as i64));
+
+        let node_b_disk = PathBuf::from(hit.disk_path.as_deref().expect("node B DiskPath"));
+        assert!(node_b_disk.starts_with(node_b_dir.path()));
+        assert_eq!(fs::read(&node_b_disk).unwrap(), body);
+        #[cfg(unix)]
+        {
+            let file_mode = fs::metadata(&node_b_disk).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, CACHE_FILE_MODE);
+            let dir_mode = fs::metadata(node_b_disk.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, CACHE_DIR_MODE);
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn cas_backed_tampered_cas_object_and_hash_mismatch_fail_closed_to_miss_without_local_poison() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crunch_rust_cache::cas_server::CasHttpServer;
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_dir.path().to_path_buf())
+            .expect("bind local CasHttpServer");
+        let cas_url = format!("http://{}", server.local_addr());
+        let handle = server.spawn().expect("spawn local CasHttpServer");
+
+        let node_a_dir = tempfile::tempdir().unwrap();
+        let node_a = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_a_dir.path()), Some(&cas_url));
+
+        let action_id = [0xcd_u8; 32];
+        let body = b"authentic-go-object-bytes-1234";
+        let output_id = compute_output_sha256(body);
+        let body_blake3 = compute_output_blake3_hex(body);
+        let action_b64 = encode_go_id_b64(&action_id).unwrap();
+
+        node_a.put_action_and_output(&action_id, &output_id, body).expect("node A put");
+        assert_eq!(node_a.stats().cas_puts, 1);
+
+        // 1. Tamper the CAS object bytes on disk -> must fail closed to Miss and NEVER write to Node B1.
+        let obj_path = cas_dir.path().join("objects").join(&body_blake3[..2]).join(&body_blake3);
+        fs::write(&obj_path, b"TAMPERED-go-object-bytes-1234!").unwrap();
+
+        let node_b1_dir = tempfile::tempdir().unwrap();
+        let node_b1 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b1_dir.path()), Some(&cas_url));
+        let get_transcript = format!(
+            "{{\"ID\":1,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n{{\"ID\":2,\"Command\":\"close\"}}\n"
+        );
+        let mut out_b1 = Vec::new();
+        let stats_b1 = run_gocache_prog_session(
+            Cursor::new(get_transcript.as_bytes()),
+            &mut out_b1,
+            &node_b1,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("node B1 session");
+        assert_eq!(stats_b1.hits, 0);
+        assert_eq!(stats_b1.misses, 1);
+        assert_eq!(stats_b1.corrupt_misses, 1);
+        assert_eq!(node_b1.stats().cas_corrupt_rejections, 1);
+        let resps_b1 = parse_session_responses(&out_b1);
+        assert!(resps_b1[0].miss);
+        assert!(resps_b1[0].err.is_none());
+        assert!(!node_b1.local().output_path(&output_id).unwrap().exists());
+        assert!(!node_b1.local().action_path(&action_id).unwrap().exists());
+
+        // 2. Point mapping to a DIFFERENT valid CAS blob whose BLAKE3 is valid, but whose SHA-256 does NOT
+        //    match the claimed OutputID -> must fail closed to Miss!
+        let decoy_body = b"different-valid-cas-object-len";
+        let decoy_id = CasObjectId::from_bytes(decoy_body);
+        CasHttpClient::default()
+            .put_object(SocketAddr::V4(handle.local_addr()), &decoy_id, decoy_body)
+            .expect("store valid decoy CAS object");
+        let mapping_key = derive_gocache_cas_mapping_key(&action_id);
+        let forged_mapping = CasGoCacheMappingRecord {
+            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
+            action_id: action_b64.clone(),
+            output_id: encode_go_id_b64(&output_id).unwrap(),
+            body_blake3: decoy_id.as_str().to_string(),
+            size: decoy_body.len() as u64,
+            time_rfc3339: None,
+        };
+        let mapping_file = cas_dir
+            .path()
+            .join("keyed")
+            .join("rustc-cache")
+            .join(&mapping_key[..2])
+            .join(format!("{mapping_key}.json"));
+        fs::write(&mapping_file, serde_json::to_vec(&forged_mapping).unwrap()).unwrap();
+
+        let node_b2_dir = tempfile::tempdir().unwrap();
+        let node_b2 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b2_dir.path()), Some(&cas_url));
+        let mut out_b2 = Vec::new();
+        let stats_b2 = run_gocache_prog_session(
+            Cursor::new(get_transcript.as_bytes()),
+            &mut out_b2,
+            &node_b2,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("node B2 session");
+        assert_eq!(stats_b2.hits, 0);
+        assert_eq!(stats_b2.misses, 1);
+        assert_eq!(stats_b2.corrupt_misses, 1);
+        assert_eq!(node_b2.stats().cas_corrupt_rejections, 1);
+        assert!(!node_b2.local().output_path(&output_id).unwrap().exists());
+        assert!(!node_b2.local().action_path(&action_id).unwrap().exists());
+
+        handle.shutdown();
+
+        // 3. Rogue HTTP server returning 200 OK with tampered bytes (BLAKE3 mismatch on wire).
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").expect("bind rogue server");
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let rogue_url = format!("http://{rogue_addr}");
+        let valid_mapping_json = serde_json::to_vec(&CasGoCacheMappingRecord {
+            schema: GOCACHE_CAS_MAPPING_SCHEMA.to_string(),
+            action_id: action_b64.clone(),
+            output_id: encode_go_id_b64(&output_id).unwrap(),
+            body_blake3: body_blake3.clone(),
+            size: body.len() as u64,
+            time_rfc3339: None,
+        })
+        .unwrap();
+        let rogue_thread = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = rogue_listener.accept().unwrap();
+                let mut req_buf = [0_u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                if idx == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        valid_mapping_json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&valid_mapping_json);
+                } else {
+                    let poisoned = b"POISONED-wire-payload-bytes!!!";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        poisoned.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(poisoned);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let node_b3_dir = tempfile::tempdir().unwrap();
+        let node_b3 = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(node_b3_dir.path()), Some(&rogue_url));
+        let mut out_b3 = Vec::new();
+        let stats_b3 = run_gocache_prog_session(
+            Cursor::new(get_transcript.as_bytes()),
+            &mut out_b3,
+            &node_b3,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("node B3 session");
+        rogue_thread.join().unwrap();
+
+        assert_eq!(stats_b3.hits, 0);
+        assert_eq!(stats_b3.misses, 1);
+        assert_eq!(stats_b3.corrupt_misses, 1);
+        assert_eq!(node_b3.stats().cas_corrupt_rejections, 1);
+        assert!(!node_b3.local().output_path(&output_id).unwrap().exists());
+        assert!(!node_b3.local().action_path(&action_id).unwrap().exists());
+    }
+
+    #[test]
+    fn cas_backed_unreachable_url_and_ucan_read_only_fail_open_cleanly() {
+        use std::net::TcpListener;
+
+        use crunch_rust_cache::cas_server::CasHttpServer;
+        use crunch_rust_cache_core::ucan::UCAN_SCHEMA_V1;
+        use crunch_rust_cache_core::ucan::UcanCapability;
+        use crunch_rust_cache_core::ucan::UcanPayload;
+        use crunch_rust_cache_core::ucan::encode_ed25519_key_hex;
+        use crunch_rust_cache_core::ucan::mint_ucan_token;
+        use data_encoding::BASE64;
+        use ed25519_dalek::SigningKey;
+
+        // 1. Unreachable CAS URL (closed loopback port) fails open cleanly to local disk.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("reserve closed port");
+        let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let offline = CasBackedGoCacheBackend::with_timeout(
+            DiskGoCacheBackend::new(local_dir.path()),
+            Some(&closed_url),
+            Duration::from_millis(500),
+        );
+
+        let action_id = [0xef_u8; 32];
+        let body = b"offline-local-fallback-go-payload";
+        let output_id = compute_output_sha256(body);
+        let action_b64 = encode_go_id_b64(&action_id).unwrap();
+        let output_b64 = encode_go_id_b64(&output_id).unwrap();
+        let body_b64 = BASE64.encode(body);
+
+        let transcript = format!(
+            "{{\"ID\":1,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n\
+             {{\"ID\":2,\"Command\":\"put\",\"ActionID\":\"{action_b64}\",\"OutputID\":\"{output_b64}\",\"BodySize\":{}}}\n\
+             \"{body_b64}\"\n\
+             {{\"ID\":3,\"Command\":\"get\",\"ActionID\":\"{action_b64}\"}}\n\
+             {{\"ID\":4,\"Command\":\"close\"}}\n",
+            body.len()
+        );
+        let mut out = Vec::new();
+        let stats = run_gocache_prog_session(
+            Cursor::new(transcript.into_bytes()),
+            &mut out,
+            &offline,
+            &GoCacheSessionConfig::default(),
+        )
+        .expect("offline session must fail open cleanly");
+        assert_eq!(stats.gets, 2);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.puts, 1);
+        assert_eq!(stats.corrupt_misses, 0);
+        assert_eq!(offline.stats().cas_errors, 1);
+        assert_eq!(offline.stats().cas_put_errors, 1);
+        assert_eq!(offline.stats().local_hits, 1);
+
+        let resps = parse_session_responses(&out);
+        assert!(resps[0].miss && resps[0].err.is_none());
+        assert!(resps[1].err.is_none() && resps[1].disk_path.is_some());
+        assert!(!resps[2].miss && resps[2].err.is_none());
+        assert_eq!(fs::read(resps[2].disk_path.as_deref().unwrap()).unwrap(), body);
+
+        // 2. UCAN-enforced CasHttpServer: unauthorized PUT (401) fails open locally, authorized UCAN PUT
+        //    publishes to CAS, and read-only Node B gets 100% CAS hit.
+        let seed = [0x77_u8; 32];
+        let signing_key = SigningKey::from_bytes(&seed);
+        let vk_hex = encode_ed25519_key_hex(signing_key.verifying_key().as_bytes());
+        let cas_dir = tempfile::tempdir().unwrap();
+        let server = CasHttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), cas_dir.path().to_path_buf())
+            .expect("bind ucan CasHttpServer")
+            .with_ucan_verifying_key(&vk_hex)
+            .expect("configure ucan verifying key");
+        let cas_url = format!("http://{}", server.local_addr());
+        let handle = server.spawn().expect("spawn ucan CasHttpServer");
+
+        let ro_dir = tempfile::tempdir().unwrap();
+        let ro_node = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(ro_dir.path()), Some(&cas_url));
+        let ro_hit = ro_node
+            .put_action_and_output(&action_id, &output_id, body)
+            .expect("unauthorized CAS PUT must fail open to local disk");
+        assert_eq!(fs::read(&ro_hit.disk_path).unwrap(), body);
+        assert_eq!(ro_node.stats().cas_puts, 0);
+        assert_eq!(ro_node.stats().cas_put_errors, 1);
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let token = mint_ucan_token(&seed, &UcanPayload {
+            schema: UCAN_SCHEMA_V1.to_string(),
+            issuer_key_hex: vk_hex,
+            audience: "gocache-writer".to_string(),
+            capabilities: vec![UcanCapability::CasPut],
+            resource_prefix: "/v1/cas/".to_string(),
+            issued_at_secs: now.saturating_sub(30),
+            expires_at_secs: now.saturating_add(300),
+            nonce_hex: "0123456789abcdef0123456789abcdef".to_string(),
+        })
+        .expect("mint cas:put ucan");
+
+        let writer_dir = tempfile::tempdir().unwrap();
+        let writer = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(writer_dir.path()), Some(&cas_url))
+            .with_ucan_token(token);
+        writer.put_action_and_output(&action_id, &output_id, body).expect("ucan-authorized put");
+        assert_eq!(writer.stats().cas_puts, 1);
+        assert_eq!(writer.stats().cas_put_errors, 0);
+
+        let reader_dir = tempfile::tempdir().unwrap();
+        let reader = CasBackedGoCacheBackend::new(DiskGoCacheBackend::new(reader_dir.path()), Some(&cas_url));
+        let fetched_action = reader.get_action(&action_id).unwrap().expect("read-only CAS hit");
+        assert_eq!(fetched_action.output_id, output_id);
+        let fetched_output = reader
+            .get_output(&fetched_action.output_id, fetched_action.size, &fetched_action.blake3_hex)
+            .unwrap()
+            .expect("materialized local output");
+        assert_eq!(fs::read(&fetched_output.disk_path).unwrap(), body);
+        assert_eq!(reader.stats().cas_hits, 1);
+
+        handle.shutdown();
     }
 }
