@@ -2254,8 +2254,7 @@ mod tests {
             },
         });
 
-        // 2. Receiver with base blob -> DeltaPatch; downgrading transitions monotonically to
-        //    FullNar.
+        // 2. Receiver with base blob -> DeltaPatch; downgrading transitions monotonically to FullNar.
         let mut base_receiver = DeltaReceiverState::default();
         base_receiver.retained.retain_blob_by_raw_digest(base_digest, base.clone());
         let delta_plan = SubstitutionPlan::resolve(&patch_entry, &base_receiver, true);

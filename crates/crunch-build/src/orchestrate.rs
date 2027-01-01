@@ -131,9 +131,31 @@ fn substitute_canonical_placeholders(input: &[u8], replacements: &[(Vec<u8>, Vec
     out
 }
 
-fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+struct CanonicalNodeHasher {
+    hasher: blake3::Hasher,
+}
+
+impl CanonicalNodeHasher {
+    fn new(domain: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain);
+        hasher.update(&[0]);
+        Self { hasher }
+    }
+
+    fn push_count(&mut self, count: usize) {
+        self.hasher.update(&(count as u64).to_le_bytes());
+    }
+
+    fn push_bytes(&mut self, tag: u8, bytes: &[u8]) {
+        self.hasher.update(&[tag]);
+        self.hasher.update(&(bytes.len() as u64).to_le_bytes());
+        self.hasher.update(bytes);
+    }
+
+    fn finalize_hex(self) -> String {
+        self.hasher.finalize().to_hex().to_string()
+    }
 }
 
 fn ca_node_artifact_kind(derivation: &Derivation) -> crate::ca_early_cutoff::NodeArtifactKind {
@@ -226,72 +248,70 @@ fn ca_logical_node_blake3(
         right_old.len().cmp(&left_old.len()).then_with(|| left_old.cmp(right_old))
     });
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(CA_LOGICAL_NODE_DOMAIN);
-    hasher.update(&[0]);
+    let mut hasher = CanonicalNodeHasher::new(CA_LOGICAL_NODE_DOMAIN);
 
     // 1. Canonical derivation name.
-    hash_length_prefixed(&mut hasher, drv_path.name().as_bytes());
+    hasher.push_bytes(1, drv_path.name().as_bytes());
     // 2. Target system.
-    hash_length_prefixed(&mut hasher, derivation.system.as_bytes());
+    hasher.push_bytes(2, derivation.system.as_bytes());
     // 3. Normalized builder path.
     let norm_builder = substitute_canonical_placeholders(derivation.builder.as_bytes(), &replacements);
-    hash_length_prefixed(&mut hasher, &norm_builder);
+    hasher.push_bytes(3, &norm_builder);
 
     // 4. Normalized arguments.
-    hasher.update(&(derivation.arguments.len() as u64).to_le_bytes());
+    hasher.push_count(derivation.arguments.len());
     for arg in &derivation.arguments {
         let norm_arg = substitute_canonical_placeholders(arg.as_bytes(), &replacements);
-        hash_length_prefixed(&mut hasher, &norm_arg);
+        hasher.push_bytes(4, &norm_arg);
     }
 
     // 5. Sorted input sources (full content-addressed store paths).
-    hasher.update(&(derivation.input_sources.len() as u64).to_le_bytes());
+    hasher.push_count(derivation.input_sources.len());
     for src in &derivation.input_sources {
-        hash_length_prefixed(&mut hasher, src.to_absolute_path_with_prefix(store_dir).as_bytes());
+        hasher.push_bytes(5, src.to_absolute_path_with_prefix(store_dir).as_bytes());
     }
 
     // 6. Sorted outputs (names, addressing mode, and fixed-output hash algos/digests).
-    hasher.update(&(derivation.outputs.len() as u64).to_le_bytes());
+    hasher.push_count(derivation.outputs.len());
     for (out_name, output) in &derivation.outputs {
-        hash_length_prefixed(&mut hasher, out_name.as_bytes());
+        hasher.push_bytes(6, out_name.as_bytes());
         match &output.ca_hash {
             Some(ca_hash) => {
-                hash_length_prefixed(&mut hasher, b"ca");
-                hash_length_prefixed(&mut hasher, format!("{ca_hash:?}").as_bytes());
+                hasher.push_bytes(6, b"ca");
+                hasher.push_bytes(6, format!("{ca_hash:?}").as_bytes());
             }
             None if output.path.is_some() => {
-                hash_length_prefixed(&mut hasher, b"ia");
+                hasher.push_bytes(6, b"ia");
             }
             None => {
-                hash_length_prefixed(&mut hasher, b"floating-ca");
+                hasher.push_bytes(6, b"floating-ca");
             }
         }
     }
 
     // 7. Canonical input-derivation slot topology (names and requested output sets).
-    hasher.update(&(slots.len() as u64).to_le_bytes());
+    hasher.push_count(slots.len());
     for (dep_path, requested_outputs) in &slots {
-        hash_length_prefixed(&mut hasher, dep_path.name().as_bytes());
-        hasher.update(&(requested_outputs.len() as u64).to_le_bytes());
+        hasher.push_bytes(7, dep_path.name().as_bytes());
+        hasher.push_count(requested_outputs.len());
         for out_name in requested_outputs {
-            hash_length_prefixed(&mut hasher, out_name.as_bytes());
+            hasher.push_bytes(7, out_name.as_bytes());
         }
     }
 
     // 8. Sorted environment key/value pairs (with volatile output and input-drv paths normalized).
-    hasher.update(&(derivation.environment.len() as u64).to_le_bytes());
+    hasher.push_count(derivation.environment.len());
     for (key, value) in &derivation.environment {
-        hash_length_prefixed(&mut hasher, key.as_bytes());
+        hasher.push_bytes(8, key.as_bytes());
         if derivation.outputs.contains_key(key) {
-            hash_length_prefixed(&mut hasher, format!("<self-output:{key}>").as_bytes());
+            hasher.push_bytes(8, format!("<self-output:{key}>").as_bytes());
         } else {
             let norm_val = substitute_canonical_placeholders(value.as_slice(), &replacements);
-            hash_length_prefixed(&mut hasher, &norm_val);
+            hasher.push_bytes(8, &norm_val);
         }
     }
 
-    hasher.finalize().to_hex().to_string()
+    hasher.finalize_hex()
 }
 
 fn ca_output_blake3_from_path_info(path_info: &PathInfo) -> String {

@@ -2163,18 +2163,33 @@ pub struct ScheduledSlotLease {
     request: GlobalAdmissionRequest,
 }
 
-impl std::fmt::Debug for ScheduledSlotLease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScheduledSlotLease")
-            .field("lease_id", &self.lease_id)
-            .field("client_id", &self.request.client_id)
-            .field("priority_class", &self.request.priority_class)
-            .field("requested_cores", &self.request.requested_cores)
-            .field("requested_memory_bytes", &self.request.requested_memory_bytes)
-            .field("work_kind", &self.request.work_kind)
-            .finish()
-    }
+fn fmt_slot_lease(
+    type_name: &str,
+    lease_id: u64,
+    request: &GlobalAdmissionRequest,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    f.debug_struct(type_name)
+        .field("lease_id", &lease_id)
+        .field("client_id", &request.client_id)
+        .field("priority_class", &request.priority_class)
+        .field("requested_cores", &request.requested_cores)
+        .field("requested_memory_bytes", &request.requested_memory_bytes)
+        .field("work_kind", &request.work_kind)
+        .finish()
 }
+
+macro_rules! impl_slot_lease_debug {
+    ($ty:ident) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt_slot_lease(stringify!($ty), self.lease_id, &self.request, f)
+            }
+        }
+    };
+}
+
+impl_slot_lease_debug!(ScheduledSlotLease);
 
 impl ScheduledSlotLease {
     fn new(
@@ -2486,18 +2501,7 @@ pub struct ActorSlotLease {
     request: GlobalAdmissionRequest,
 }
 
-impl std::fmt::Debug for ActorSlotLease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ActorSlotLease")
-            .field("lease_id", &self.lease_id)
-            .field("client_id", &self.request.client_id)
-            .field("priority_class", &self.request.priority_class)
-            .field("requested_cores", &self.request.requested_cores)
-            .field("requested_memory_bytes", &self.request.requested_memory_bytes)
-            .field("work_kind", &self.request.work_kind)
-            .finish()
-    }
-}
+impl_slot_lease_debug!(ActorSlotLease);
 
 impl ActorSlotLease {
     pub fn lease_id(&self) -> u64 {
