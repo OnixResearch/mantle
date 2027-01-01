@@ -708,6 +708,7 @@ fn collect_pipeline_evidence<S: snix_build::buildservice::BuildService + 'static
 /// Run the Worker until the evaluation stream ends. An owned cancellation lets
 /// the caller tear the sandbox down before the run reports a terminal outcome.
 #[cfg(target_os = "linux")]
+#[tracing::instrument(skip_all, name = "crunch_pipeline.worker_stream")]
 async fn run_worker_stream<BServ: snix_build::buildservice::BuildService + 'static>(
     worker: &mut Worker,
     builder: &mut Builder<BServ>,
@@ -775,6 +776,13 @@ async fn finish_linux_build_result(context: LinuxBuildResultContext<'_>) -> Resu
 }
 
 #[cfg(target_os = "linux")]
+#[tracing::instrument(skip_all, name = "crunch_pipeline.eval_stream")]
+async fn run_eval_stream(request: EvalStreamRequest<'_>) -> Result<EvalStreamResult, Error> {
+    stream_roots_into_worker(request).await
+}
+
+#[cfg(target_os = "linux")]
+#[tracing::instrument(skip_all, name = "crunch_pipeline.build_linux")]
 async fn build_linux(request: LinuxBuildRequest<'_>) -> Result<PipelineResult, Error> {
     let config = request.config;
     debug_assert!(!config.store_dir.is_empty());
@@ -805,7 +813,7 @@ async fn build_linux(request: LinuxBuildRequest<'_>) -> Result<PipelineResult, E
         &cancellation,
         request.owned_cancellation,
     );
-    let eval_stream = stream_roots_into_worker(EvalStreamRequest {
+    let eval_stream = run_eval_stream(EvalStreamRequest {
         max_jobs: config.max_jobs,
         store_dir: &config.store_dir,
         root_force_policy: RootForceExecutionPolicy::PreferThreaded,

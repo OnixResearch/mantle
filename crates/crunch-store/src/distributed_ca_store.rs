@@ -414,7 +414,10 @@ impl StoreClosureManifest {
                                 entry.rel_path
                             )));
                         };
-                        if target.is_empty() || target.contains('\0') || target.contains('\\') {
+                        if target.is_empty()
+                            || target.contains('\0')
+                            || contains_forbidden_backslash_bytes(target.as_bytes())
+                        {
                             return Err(DistributedCaStoreError::SymlinkEscape {
                                 link_path: entry.rel_path.clone(),
                                 target: target.to_string(),
@@ -789,15 +792,33 @@ pub fn validate_manifest_store_path(store_path: &str) -> Result<&str, Distribute
     Ok(basename)
 }
 
+/// Return `true` iff `bytes` contains a forbidden backslash sequence.
+///
+/// On Unix, literal `\` is a valid POSIX filename byte (for example systemd escaped unit
+/// names such as `system-systemd\x2dmute\x2dconsole.slice`), not a path separator; only
+/// Windows-style traversal sequences (`..\` and `\..`) are rejected as defense-in-depth.
+/// On non-Unix platforms, any `\` is rejected unconditionally.
+#[must_use]
+fn contains_forbidden_backslash_bytes(bytes: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        bytes.windows(3).any(|window| window == b"..\\" || window == b"\\..")
+    }
+    #[cfg(not(unix))]
+    {
+        bytes.contains(&b'\\')
+    }
+}
+
 /// Validate a single archive directory entry name, rejecting empty names, `.`, `..`,
-/// slashes, backslashes, and NUL bytes fail-closed.
+/// slashes, NUL bytes, and forbidden backslash sequences fail-closed.
 pub fn validate_archive_entry_name(name: &[u8]) -> Result<&str, DistributedCaStoreError> {
     if name.is_empty()
         || name == b"."
         || name == b".."
         || name.contains(&0)
         || name.contains(&b'/')
-        || name.contains(&b'\\')
+        || contains_forbidden_backslash_bytes(name)
     {
         return Err(DistributedCaStoreError::PathTraversal {
             entry: String::from_utf8_lossy(name).into_owned(),
@@ -807,13 +828,14 @@ pub fn validate_archive_entry_name(name: &[u8]) -> Result<&str, DistributedCaSto
 }
 
 /// Validate a slash-separated relative path inside a [`StoreClosureFileEntry`], rejecting
-/// absolute paths, empty segments, `.`, `..`, backslashes, and NUL bytes fail-closed.
+/// absolute paths, empty segments, `.`, `..`, NUL bytes, and forbidden backslash sequences
+/// fail-closed.
 fn validate_closure_rel_path(rel_path: &str) -> Result<(), DistributedCaStoreError> {
     if rel_path.is_empty()
         || rel_path.starts_with('/')
         || rel_path.ends_with('/')
         || rel_path.contains('\0')
-        || rel_path.contains('\\')
+        || contains_forbidden_backslash_bytes(rel_path.as_bytes())
     {
         return Err(DistributedCaStoreError::PathTraversal {
             entry: rel_path.to_string(),
@@ -827,8 +849,9 @@ fn validate_closure_rel_path(rel_path: &str) -> Result<(), DistributedCaStoreErr
 
 /// Validate that a symlink target inside an extracted archive cannot escape `dest`.
 ///
-/// Rejects empty targets, NUL bytes, absolute symlinks that do not stay strictly within
-/// `dest`, and relative symlinks whose `..` components traverse above the archive root.
+/// Rejects empty targets, NUL bytes, forbidden backslash sequences, absolute symlinks that
+/// do not stay strictly within `dest`, and relative symlinks whose `..` components traverse
+/// above the archive root.
 pub fn validate_symlink_target_within_dest(
     rel_link_parent: &Path,
     target: &[u8],
@@ -844,7 +867,7 @@ pub fn validate_symlink_target_within_dest(
         link_path: rel_link_parent.display().to_string(),
         target: String::from_utf8_lossy(target).into_owned(),
     })?;
-    if target_str.contains('\\') {
+    if contains_forbidden_backslash_bytes(target) {
         return Err(DistributedCaStoreError::SymlinkEscape {
             link_path: rel_link_parent.display().to_string(),
             target: target_str.to_string(),
@@ -961,7 +984,7 @@ fn validate_manifest_symlink_chain(
     symlink_targets: &BTreeMap<&str, &str>,
     store_root: &Path,
 ) -> Result<(), DistributedCaStoreError> {
-    if target.is_empty() || target.contains('\0') || target.contains('\\') {
+    if target.is_empty() || target.contains('\0') || contains_forbidden_backslash_bytes(target.as_bytes()) {
         return Err(DistributedCaStoreError::SymlinkEscape {
             link_path: link_rel_path.to_string(),
             target: target.to_string(),
@@ -7172,6 +7195,123 @@ mod tests {
                 fs::symlink_metadata(&cas_obj_path).expect("stat cas after").ino(),
                 cas_ino_before,
                 "existing CAS object inode must remain untouched when hard_link fails on relink"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_backslash_systemd_unit_names_allowed_while_traversal_remains_rejected() {
+        let systemd_slice = r"system-systemd\x2dmute\x2dconsole.slice";
+        let systemd_rel_path = format!("lib/systemd/system/{systemd_slice}");
+        let systemd_rel_symlink = format!("../{systemd_slice}");
+        let dest_root = Path::new("/mantle/store/5123456789abcdfghijklmnpqrsvwxyz-systemd-units");
+
+        // Windows-style backslash traversal, POSIX traversal, absolute escape, and NUL must
+        // always fail closed on every platform.
+        for bad_entry in [r"..\etc\passwd", r"foo\..\bar", "../escape", "/etc/passwd", "bad\0name"] {
+            assert!(
+                validate_archive_entry_name(bad_entry.as_bytes()).is_err(),
+                "validate_archive_entry_name must reject '{bad_entry}'"
+            );
+            assert!(
+                validate_closure_rel_path(bad_entry).is_err(),
+                "validate_closure_rel_path must reject '{bad_entry}'"
+            );
+            assert!(
+                validate_symlink_target_within_dest(Path::new(""), bad_entry.as_bytes(), dest_root).is_err(),
+                "validate_symlink_target_within_dest(root) must reject '{bad_entry}'"
+            );
+        }
+        for bad_deep_target in [r"..\etc\passwd", r"foo\..\bar", "/etc/passwd", "bad\0name"] {
+            assert!(
+                validate_symlink_target_within_dest(Path::new("lib/systemd"), bad_deep_target.as_bytes(), dest_root)
+                    .is_err(),
+                "validate_symlink_target_within_dest(nested) must reject '{bad_deep_target}'"
+            );
+        }
+        assert!(
+            validate_symlink_target_within_dest(Path::new("a"), b"../../outside", dest_root).is_err(),
+            "escaping relative symlink must remain rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                validate_archive_entry_name(systemd_slice.as_bytes()).expect("valid POSIX systemd unit name"),
+                systemd_slice
+            );
+            validate_closure_rel_path(&systemd_rel_path).expect("valid POSIX systemd rel path");
+            validate_symlink_target_within_dest(
+                Path::new("lib/systemd/system/wants"),
+                systemd_rel_symlink.as_bytes(),
+                dest_root,
+            )
+            .expect("contained relative symlink to systemd unit must succeed");
+
+            // End-to-end unify_local_blobs_into_cas_with_store_dirs on a store dir containing
+            // a read-only systemd escaped unit file.
+            let temp = tempfile::tempdir().expect("tempdir");
+            let state_dir = temp.path().join("state");
+            let cas_dir = temp.path().join("cas");
+            let store_dir = temp.path().join("mantle-store");
+            let pkg_name = "5123456789abcdfghijklmnpqrsvwxyz-systemd-units";
+            let unit_dir = store_dir.join(pkg_name).join("lib/systemd/system");
+            let wants_dir = unit_dir.join("wants");
+            fs::create_dir_all(&state_dir).expect("create state dir");
+            fs::create_dir_all(&cas_dir).expect("create cas dir");
+            fs::create_dir_all(&wants_dir).expect("create systemd wants dir");
+
+            let unit_bytes = b"[Unit]\nDescription=Mute Console Slice\n";
+            let unit_b3 = blake3::hash(unit_bytes).to_hex().to_string();
+            let unit_file = unit_dir.join(systemd_slice);
+            fs::write(&unit_file, unit_bytes).expect("write systemd unit");
+            fs::set_permissions(&unit_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+            std::os::unix::fs::symlink(&systemd_rel_symlink, wants_dir.join("mute.slice"))
+                .expect("create systemd wants symlink");
+
+            let permit = UnifiedCasBlobPermit::admit(&state_dir, &cas_dir).expect("admit permit");
+            let unify_report = unify_local_blobs_into_cas_with_store_dirs(&permit, std::slice::from_ref(&store_dir))
+                .expect("unify-blobs must succeed on POSIX backslash systemd unit filename");
+            assert_eq!(unify_report.store_files_scanned, 1);
+            assert_eq!(unify_report.store_files_unified_hardlink, 1);
+            assert_eq!(
+                fs::read(local_cas_object_path(&cas_dir, &unit_b3).expect("cas obj path")).expect("read cas obj"),
+                unit_bytes
+            );
+
+            // End-to-end publish + fetch round-trip with the POSIX backslash filename and symlink.
+            let server = MockCasHttpServer::spawn();
+            let dest_store = temp.path().join("dest-store");
+            fs::create_dir_all(&dest_store).expect("create dest store");
+            let timeout = Duration::from_secs(5);
+            let pkg_dir = store_dir.join(pkg_name);
+            let publish_receipt = publish_store_path_to_cas(&pkg_dir, &server.url, timeout)
+                .expect("publish closure with POSIX backslash filename and symlink");
+            let fetch_receipt =
+                fetch_store_path_from_cas(&publish_receipt.store_hash32, &server.url, &dest_store, timeout)
+                    .expect("fetch closure with POSIX backslash filename and symlink");
+            assert_eq!(fetch_receipt.nar_blake3, publish_receipt.nar_blake3);
+
+            let restored_unit = dest_store.join(pkg_name).join(&systemd_rel_path);
+            assert_eq!(fs::read(&restored_unit).expect("read restored systemd unit"), unit_bytes);
+            let restored_link = dest_store.join(pkg_name).join("lib/systemd/system/wants/mute.slice");
+            assert_eq!(
+                fs::read_link(&restored_link).expect("read restored systemd symlink"),
+                PathBuf::from(&systemd_rel_symlink)
+            );
+        }
+
+        #[cfg(not(unix))]
+        {
+            assert!(validate_archive_entry_name(systemd_slice.as_bytes()).is_err());
+            assert!(validate_closure_rel_path(&systemd_rel_path).is_err());
+            assert!(
+                validate_symlink_target_within_dest(
+                    Path::new("lib/systemd/system/wants"),
+                    systemd_rel_symlink.as_bytes(),
+                    dest_root,
+                )
+                .is_err()
             );
         }
     }

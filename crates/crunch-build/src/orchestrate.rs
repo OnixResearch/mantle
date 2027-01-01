@@ -387,6 +387,22 @@ fn merge_sandbox_input_closures(
     direct_input_paths
 }
 
+#[derive(Debug, Default)]
+struct ResolvedSourceInputs {
+    paths: Vec<StorePath<String>>,
+    nodes: HashMap<StorePath<String>, Node>,
+}
+
+#[cfg(test)]
+impl ResolvedSourceInputs {
+    fn from_paths(paths: Vec<StorePath<String>>) -> Self {
+        Self {
+            paths,
+            nodes: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceClosureDisposition {
     Resolve,
@@ -2528,6 +2544,7 @@ where BServ: BuildService + 'static
         .await
     }
 
+    #[tracing::instrument(skip_all, name = "crunch_build.orchestrate.prepare_build")]
     pub(crate) async fn prepare_build_with_demand(
         &mut self,
         input: PrepareBuildInput<'_>,
@@ -2695,11 +2712,11 @@ where BServ: BuildService + 'static
         }
 
         // 4. Resolve source inputs + closures.
-        let all_source_paths = self.resolve_and_ingest_sources(execution_derivation_ref).await?;
+        let resolved_sources = self.resolve_and_ingest_sources(execution_derivation_ref).await?;
 
         // 5. Collect sandbox inputs.
         let sandbox_inputs =
-            self.collect_sandbox_inputs(execution_derivation_ref, known_paths, &all_source_paths).await?;
+            self.collect_sandbox_inputs(execution_derivation_ref, known_paths, &resolved_sources).await?;
 
         // 6. Create build request from the registry-bound execution profile.
         let drv_absolute = drv_path.to_absolute_path_with_prefix(self.store.store_dir());
@@ -2851,6 +2868,7 @@ where BServ: BuildService + 'static
     /// Process a completed sandbox build: hash outputs, persist signed PathInfo,
     /// and export. CA self-references still use the two-pass relocation below;
     /// dependency paths are resolved before dispatch, never repaired afterward.
+    #[tracing::instrument(skip_all, name = "crunch_build.orchestrate.finish_build")]
     pub(crate) async fn finish_build(
         &mut self,
         prepared: &PreparedBuild,
@@ -3241,8 +3259,11 @@ where BServ: BuildService + 'static
 
     /// Validate source inputs, resolve closures via PathInfo/narinfo,
     /// and ingest all paths into castore. Returns the full set of
-    /// source paths (declared + transitive closure).
-    async fn resolve_and_ingest_sources(&mut self, derivation: &Derivation) -> Result<Vec<StorePath<String>>, Error> {
+    /// source paths (declared + transitive closure) along with their
+    /// already-verified castore nodes so `collect_sandbox_inputs` can
+    /// reuse them in O(1) without redundant store lookups.
+    #[tracing::instrument(skip_all, name = "crunch_build.orchestrate.resolve_and_ingest_sources")]
+    async fn resolve_and_ingest_sources(&mut self, derivation: &Derivation) -> Result<ResolvedSourceInputs, Error> {
         let mut all_source_paths = Vec::new();
         let mut seen_source_paths = HashSet::new();
         push_unique_store_paths(
@@ -3263,36 +3284,47 @@ where BServ: BuildService + 'static
             push_unique_store_paths(&mut all_source_paths, &mut seen_source_paths, closure_paths);
         }
 
+        let mut resolved_nodes = HashMap::with_capacity(all_source_paths.len());
         for source_path in &all_source_paths {
             let host_path = self.resolve_host_path(source_path, true)?;
-            if self.cached_or_ingested_node_for_path(source_path, &host_path).await?.is_none() {
+            let Some(node) = self.cached_or_ingested_node_for_path(source_path, &host_path).await? else {
                 debug!(path = %source_path, "source path not found on disk, skipping");
                 continue;
-            }
+            };
             self.observed_source_paths.insert(source_path.clone());
+            resolved_nodes.insert(source_path.clone(), node);
         }
 
-        Ok(all_source_paths)
+        Ok(ResolvedSourceInputs {
+            paths: all_source_paths,
+            nodes: resolved_nodes,
+        })
     }
 
     /// Gather all castore nodes needed as sandbox inputs: built
     /// dependency outputs, their PathInfo closures, and source closures.
+    #[tracing::instrument(skip_all, name = "crunch_build.orchestrate.collect_sandbox_inputs")]
     async fn collect_sandbox_inputs(
         &mut self,
         derivation: &Derivation,
         known_paths: &DerivationRegistry,
-        source_paths: &[StorePath<String>],
+        resolved_sources: &ResolvedSourceInputs,
     ) -> Result<BTreeMap<StorePath<String>, Node>, Error> {
         let direct_input_paths = collect_input_paths(derivation, known_paths)?;
         let mut closure_sets = Vec::with_capacity(direct_input_paths.len());
         for input_path in &direct_input_paths {
             closure_sets.push(self.resolve_input_closure_paths(input_path).await?);
         }
-        let input_paths = merge_sandbox_input_closures(direct_input_paths, source_paths, &closure_sets);
+        let input_paths = merge_sandbox_input_closures(direct_input_paths, &resolved_sources.paths, &closure_sets);
+        let source_path_set: HashSet<&StorePath<String>> = resolved_sources.paths.iter().collect();
 
         let mut pairs: Vec<(StorePath<String>, Node)> = Vec::with_capacity(input_paths.len());
         for input_path in &input_paths {
-            let is_source = source_paths.contains(input_path);
+            if let Some(node) = resolved_sources.nodes.get(input_path) {
+                pairs.push((input_path.clone(), node.clone()));
+                continue;
+            }
+            let is_source = source_path_set.contains(input_path);
             let host_path = self.resolve_host_path(input_path, is_source)?;
             let Some(node) = self.cached_or_ingested_node_for_path(input_path, &host_path).await? else {
                 return Err(Error::SourceNotFound {
@@ -4040,6 +4072,7 @@ where BServ: BuildService + 'static
     /// closure dependencies on demand-projection-eligible lanes) must have
     /// trusted PathInfo and complete content.
     /// CA mappings are hints only; a signed action result must authorize reuse.
+    #[tracing::instrument(skip_all, name = "crunch_build.orchestrate.check_cache")]
     async fn check_cache(&mut self, request: CacheCheckRequest<'_>) -> Result<Option<CacheCheckHit>, Error> {
         self.store.set_remote_admission_trust(self.trusted_keys.clone(), self.trust_unsigned);
         if !request.is_demand_projection_eligible {
@@ -5023,8 +5056,8 @@ mod tests {
         let reference_queries_after_first = pis.get_count(&reference);
         let repeated_sources = builder.resolve_and_ingest_sources(&derivation).await.unwrap();
 
-        assert_eq!(first_sources, vec![source.clone(), reference.clone()]);
-        assert_eq!(repeated_sources, first_sources, "ingested imports must keep their complete closure");
+        assert_eq!(first_sources.paths, vec![source.clone(), reference.clone()]);
+        assert_eq!(repeated_sources.paths, first_sources.paths, "ingested imports must keep their complete closure");
         assert!(source_queries_after_first > 0, "imported source PathInfo must be queried");
         assert!(reference_queries_after_first > 0, "imported runtime reference PathInfo must be queried");
         assert_eq!(pis.get_count(&source), source_queries_after_first, "repeat use must reuse source facts");
@@ -5032,6 +5065,20 @@ mod tests {
             pis.get_count(&reference),
             reference_queries_after_first,
             "repeat use must reuse runtime reference facts"
+        );
+
+        let sandbox_inputs = builder.collect_sandbox_inputs(&derivation, &registry, &first_sources).await.unwrap();
+        assert_eq!(sandbox_inputs.get(&source), first_sources.nodes.get(&source));
+        assert_eq!(sandbox_inputs.get(&reference), first_sources.nodes.get(&reference));
+        assert_eq!(
+            pis.get_count(&source),
+            source_queries_after_first,
+            "collect_sandbox_inputs must reuse resolved source node without touching PathInfo again"
+        );
+        assert_eq!(
+            pis.get_count(&reference),
+            reference_queries_after_first,
+            "collect_sandbox_inputs must reuse resolved reference node without touching PathInfo again"
         );
     }
 
@@ -5104,7 +5151,7 @@ mod tests {
 
         let sources = builder.resolve_and_ingest_sources(&derivation).await.unwrap();
 
-        assert_eq!(sources, vec![source.clone()]);
+        assert_eq!(sources.paths, vec![source.clone()]);
         assert_eq!(pis.get_count(&source), 0, "current-session source must not query PathInfo");
     }
 
@@ -5154,7 +5201,8 @@ mod tests {
             false,
         );
 
-        let sandbox_inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap();
+        let sandbox_inputs =
+            builder.collect_sandbox_inputs(&root_drv, &kp, &ResolvedSourceInputs::default()).await.unwrap();
 
         assert_eq!(sandbox_inputs.get(&dep_output_path), Some(&cached_node));
         assert_eq!(builder.store.output_node(&dep_output_path), Some(&cached_node));
@@ -6814,7 +6862,11 @@ mod tests {
         std::fs::write(&logical_source, b"transitive logical source").unwrap();
 
         let inputs = builder
-            .collect_sandbox_inputs(&derivation, &registry, std::slice::from_ref(&closure_source))
+            .collect_sandbox_inputs(
+                &derivation,
+                &registry,
+                &ResolvedSourceInputs::from_paths(vec![closure_source.clone()]),
+            )
             .await
             .unwrap();
         assert!(inputs.contains_key(&closure_source), "transitive source must become a sandbox input");
@@ -6823,7 +6875,7 @@ mod tests {
         let missing_source =
             make_source_path("missing-transitive-custom-prefix-source", MISSING_CLOSURE_SOURCE_DIGEST_BYTE);
         let error = builder
-            .collect_sandbox_inputs(&derivation, &registry, &[missing_source])
+            .collect_sandbox_inputs(&derivation, &registry, &ResolvedSourceInputs::from_paths(vec![missing_source]))
             .await
             .unwrap_err()
             .to_string();
@@ -9974,7 +10026,8 @@ mod tests {
         assert!(!root_drv.input_sources.contains(&runtime_lib));
         assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), host_runtime_lib);
 
-        let sandbox_inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap();
+        let sandbox_inputs =
+            builder.collect_sandbox_inputs(&root_drv, &kp, &ResolvedSourceInputs::default()).await.unwrap();
         assert_eq!(sandbox_inputs.get(&dep_output_path), Some(&dep_node));
         assert!(
             sandbox_inputs.contains_key(&runtime_lib),
@@ -10052,7 +10105,7 @@ mod tests {
         assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), base_entry);
         builder.set_forbid_host_store_fallback(true);
         assert_eq!(builder.resolve_host_path(&runtime_lib, false).unwrap(), base_entry);
-        let inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap();
+        let inputs = builder.collect_sandbox_inputs(&root_drv, &kp, &ResolvedSourceInputs::default()).await.unwrap();
         assert!(inputs.contains_key(&runtime_lib), "--base-store runtime ref must resolve into sandbox_inputs");
 
         // 3. Also present in active --store -> active --store wins over --base-store.
@@ -10111,7 +10164,7 @@ mod tests {
         );
         builder.set_forbid_host_store_fallback(true);
 
-        let err = builder.collect_sandbox_inputs(&root_drv, &kp, &[]).await.unwrap_err();
+        let err = builder.collect_sandbox_inputs(&root_drv, &kp, &ResolvedSourceInputs::default()).await.unwrap_err();
         assert!(
             matches!(err, Error::SourceNotFound { ref path, .. } if path == &runtime_lib),
             "unexpected error: {err}"

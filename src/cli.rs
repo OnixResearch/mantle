@@ -446,11 +446,7 @@ fn init_tracing(args: &Args) -> Option<crunch_store::observability::OtelTraceGua
         let _ = tracing_subscriber::registry().with(otel_layer).try_init();
     }
 
-    Some(crunch_store::observability::OtelTraceGuard::new(
-        collector,
-        otel_trace_out,
-        otel_summary && !args.json,
-    ))
+    Some(crunch_store::observability::OtelTraceGuard::new(collector, otel_trace_out, otel_summary))
 }
 
 #[derive(Debug, Clone)]
