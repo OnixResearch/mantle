@@ -4929,18 +4929,34 @@ fn resolve_signing_key_path(
     if let Some(dir_raw) = credentials_dir
         && let Some(dir_path) = validate_credential_dir(dir_raw)?
     {
-        let credential_path = dir_path.join(IROH_SECRET_KEY_CREDENTIAL_NAME);
-        match fs::symlink_metadata(&credential_path) {
-            Ok(metadata) => {
-                if !metadata.file_type().is_file() {
-                    return Err(Error::Policy("rustc-wrapper-signing-key-credential-not-regular-file".to_string()));
+        match fs::symlink_metadata(&dir_path) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                    return Err(Error::Policy("rustc-wrapper-credentials-directory-invalid".to_string()));
                 }
-                return Ok(Some(credential_path));
+                let credential_path = dir_path.join(IROH_SECRET_KEY_CREDENTIAL_NAME);
+                match fs::symlink_metadata(&credential_path) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                            return Err(Error::Policy(
+                                "rustc-wrapper-signing-key-credential-not-regular-file".to_string(),
+                            ));
+                        }
+                        return Ok(Some(credential_path));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(Error::Io {
+                            context: "stat-signing-key-credential".to_string(),
+                            source,
+                        });
+                    }
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(Error::Io {
-                    context: "stat-signing-key-credential".to_string(),
+                    context: "stat-credentials-directory".to_string(),
                     source,
                 });
             }
@@ -5628,6 +5644,17 @@ mod tests {
         std::os::unix::fs::symlink(&valid_disk_key, symlink_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME)).unwrap();
         assert!(
             load_signing_key_with_credentials_dir(Some(disk_key_str), Some(symlink_dir.path().to_str().unwrap()))
+                .is_err()
+        );
+
+        // Symlinked CREDENTIALS_DIRECTORY parent itself must fail closed.
+        let real_creds_dir = tempfile::tempdir().unwrap();
+        fs::write(real_creds_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME), valid_disk_seed).unwrap();
+        let symlink_parent_holder = tempfile::tempdir().unwrap();
+        let symlinked_creds_dir = symlink_parent_holder.path().join("creds-link");
+        std::os::unix::fs::symlink(real_creds_dir.path(), &symlinked_creds_dir).unwrap();
+        assert!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some(symlinked_creds_dir.to_str().unwrap()))
                 .is_err()
         );
 

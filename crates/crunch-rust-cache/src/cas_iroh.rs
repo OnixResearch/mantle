@@ -214,49 +214,66 @@ pub trait IrohCasTransport: Send + Sync + fmt::Debug {
 
 const MAX_IROH_KEY_FILE_BYTES: usize = 256;
 
-/// Load a persisted Ed25519 signing key (32 raw bytes or 64 lowercase hex chars) from `path`,
-/// or generate a fresh CSPRNG key from `/dev/urandom` (persisting with `0600` perms if `path` is
-/// `Some`).
-pub fn load_or_generate_iroh_signing_key(path: Option<&std::path::Path>) -> Result<SigningKey, CasServerError> {
-    if let Some(key_path) = path
-        && key_path.exists()
-    {
-        let raw = std::fs::read(key_path).map_err(|source| CasServerError::Io {
+fn parse_iroh_signing_key_bytes(raw: &[u8]) -> Result<SigningKey, CasServerError> {
+    if raw.len() > MAX_IROH_KEY_FILE_BYTES {
+        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-too-large".to_string())));
+    }
+    if raw.len() == IROH_ENDPOINT_ID_BYTES {
+        let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
+        bytes.copy_from_slice(raw);
+        return Ok(SigningKey::from_bytes(&bytes));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-non-utf8".to_string())))?
+        .trim();
+    let decoded = data_encoding::HEXLOWER_PERMISSIVE.decode(text.as_bytes()).map_err(|_| {
+        CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-invalid-hex".to_string()))
+    })?;
+    if decoded.len() != IROH_ENDPOINT_ID_BYTES {
+        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+            "iroh-signing-key-invalid-length".to_string(),
+        )));
+    }
+    let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
+    bytes.copy_from_slice(&decoded);
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn read_iroh_signing_key_file(key_path: &Path) -> Result<SigningKey, CasServerError> {
+    let raw = fs::read(key_path).map_err(|source| CasServerError::Io {
+        context: format!("read-iroh-signing-key:{}", key_path.display()),
+        source,
+    })?;
+    parse_iroh_signing_key_bytes(&raw)
+}
+
+fn read_iroh_signing_key_file_if_present(key_path: &Path) -> Result<Option<SigningKey>, CasServerError> {
+    match fs::read(key_path) {
+        Ok(raw) => parse_iroh_signing_key_bytes(&raw).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(CasServerError::Io {
             context: format!("read-iroh-signing-key:{}", key_path.display()),
             source,
-        })?;
-        if raw.len() > MAX_IROH_KEY_FILE_BYTES {
-            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                "iroh-signing-key-too-large".to_string(),
-            )));
-        }
-        if raw.len() == IROH_ENDPOINT_ID_BYTES {
-            let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
-            bytes.copy_from_slice(&raw);
-            return Ok(SigningKey::from_bytes(&bytes));
-        }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| {
-                CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-non-utf8".to_string()))
-            })?
-            .trim();
-        let decoded = data_encoding::HEXLOWER_PERMISSIVE.decode(text.as_bytes()).map_err(|_| {
-            CasServerError::Protocol(CasHttpError::MalformedRequest("iroh-signing-key-invalid-hex".to_string()))
-        })?;
-        if decoded.len() != IROH_ENDPOINT_ID_BYTES {
-            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                "iroh-signing-key-invalid-length".to_string(),
-            )));
-        }
-        let mut bytes = [0_u8; IROH_ENDPOINT_ID_BYTES];
-        bytes.copy_from_slice(&decoded);
-        return Ok(SigningKey::from_bytes(&bytes));
+        }),
+    }
+}
+
+/// Load a persisted Ed25519 signing key (32 raw bytes or 64 lowercase hex chars) from `path`,
+/// or generate a fresh CSPRNG key from `/dev/urandom` and atomically persist it with `0600`
+/// permissions (unique temp file + `sync_all` + `persist_noclobber` + parent-dir `fsync`) if
+/// `path` is `Some`. Concurrent creators never clobber an existing key and converge on the
+/// winning on-disk key.
+pub fn load_or_generate_iroh_signing_key(path: Option<&std::path::Path>) -> Result<SigningKey, CasServerError> {
+    if let Some(key_path) = path
+        && let Some(existing) = read_iroh_signing_key_file_if_present(key_path)?
+    {
+        return Ok(existing);
     }
 
     let mut seed = [0_u8; IROH_ENDPOINT_ID_BYTES];
     {
         use std::io::Read;
-        let mut rng = std::fs::File::open("/dev/urandom").map_err(|source| CasServerError::Io {
+        let mut rng = fs::File::open("/dev/urandom").map_err(|source| CasServerError::Io {
             context: "open-urandom-for-iroh-key".to_string(),
             source,
         })?;
@@ -267,36 +284,58 @@ pub fn load_or_generate_iroh_signing_key(path: Option<&std::path::Path>) -> Resu
     }
     let key = SigningKey::from_bytes(&seed);
     if let Some(key_path) = path {
-        if let Some(parent) = key_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|source| CasServerError::Io {
-                context: format!("create-iroh-key-dir:{}", parent.display()),
+        let parent_dir =
+            key_path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if parent_dir != Path::new(".") {
+            fs::create_dir_all(parent_dir).map_err(|source| CasServerError::Io {
+                context: format!("create-iroh-key-dir:{}", parent_dir.display()),
                 source,
             })?;
         }
         let encoded = format!("{}\n", data_encoding::HEXLOWER.encode(&seed));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".iroh-secret-key.")
+            .suffix(".tmp")
+            .tempfile_in(parent_dir)
+            .map_err(|source| CasServerError::Io {
+                context: format!("create-iroh-key-temp:{}", parent_dir.display()),
+                source,
+            })?;
+        #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(key_path)
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|source| CasServerError::Io {
-                    context: format!("persist-iroh-signing-key:{}", key_path.display()),
+                    context: format!("chmod-iroh-signing-key-temp:{}", key_path.display()),
                     source,
                 })?;
-            file.write_all(encoded.as_bytes()).map_err(|source| CasServerError::Io {
-                context: format!("write-iroh-signing-key:{}", key_path.display()),
-                source,
-            })?;
-            file.sync_all().map_err(|source| CasServerError::Io {
-                context: format!("sync-iroh-signing-key:{}", key_path.display()),
-                source,
-            })?;
+        }
+        temp.as_file_mut().write_all(encoded.as_bytes()).map_err(|source| CasServerError::Io {
+            context: format!("write-iroh-signing-key-temp:{}", key_path.display()),
+            source,
+        })?;
+        temp.as_file().sync_all().map_err(|source| CasServerError::Io {
+            context: format!("sync-iroh-signing-key-temp:{}", key_path.display()),
+            source,
+        })?;
+        match temp.persist_noclobber(key_path) {
+            Ok(_) => {
+                fs::File::open(parent_dir).and_then(|dir| dir.sync_all()).map_err(|source| CasServerError::Io {
+                    context: format!("sync-iroh-key-dir:{}", parent_dir.display()),
+                    source,
+                })?;
+            }
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(err.file);
+                return read_iroh_signing_key_file(key_path);
+            }
+            Err(err) => {
+                return Err(CasServerError::Io {
+                    context: format!("persist-iroh-signing-key:{}", key_path.display()),
+                    source: err.error,
+                });
+            }
         }
     }
     Ok(key)
@@ -4092,5 +4131,70 @@ mod tests {
         assert_eq!(default_bounded.as_duration(), Duration::from_millis(1_500));
         let client = CasIrohClient::with_bounded_timeout(default_bounded).expect("create client");
         assert_eq!(client.timeout(), Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn load_or_generate_iroh_signing_key_is_atomic_0600_idempotent_and_race_safe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let key_dir = temp.path().join("cas");
+        let key_path = key_dir.join("iroh-secret.key");
+
+        // 1. Fresh creation writes 64-hex + '\n' atomically with 0600 mode and no leftover temp files.
+        let first = load_or_generate_iroh_signing_key(Some(&key_path)).expect("generate key");
+        let raw = fs::read_to_string(&key_path).expect("read persisted key");
+        assert_eq!(raw.len(), 65, "expected 64 lowercase hex chars + newline");
+        assert!(raw.ends_with('\n'));
+        assert_eq!(raw.trim(), data_encoding::HEXLOWER.encode(&first.to_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).expect("stat key").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "iroh-secret.key must be persisted with mode 0600");
+        }
+        let dir_entries: Vec<String> = fs::read_dir(&key_dir)
+            .expect("read key dir")
+            .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["iroh-secret.key".to_string()], "no temp files may remain");
+
+        // 2. Idempotent re-read returns the exact same key bytes without modifying the file.
+        let second = load_or_generate_iroh_signing_key(Some(&key_path)).expect("reload key");
+        assert_eq!(second.to_bytes(), first.to_bytes());
+
+        // 3. Concurrent writers racing on a fresh path never clobber or produce a partial file, and all
+        //    callers converge on the exact same winning key.
+        let race_dir = temp.path().join("race-cas");
+        fs::create_dir_all(&race_dir).expect("mkdir race dir");
+        let race_path = Arc::new(race_dir.join("iroh-secret.key"));
+        const WORKERS: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let path = Arc::clone(&race_path);
+            let gate = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                gate.wait();
+                load_or_generate_iroh_signing_key(Some(path.as_path())).expect("concurrent keygen").to_bytes()
+            }));
+        }
+        let results: Vec<[u8; IROH_ENDPOINT_ID_BYTES]> =
+            handles.into_iter().map(|h| h.join().expect("join keygen worker")).collect();
+        let winning = results[0];
+        for (idx, observed) in results.iter().enumerate() {
+            assert_eq!(observed, &winning, "worker {idx} diverged from winning persisted key");
+        }
+        let persisted = load_or_generate_iroh_signing_key(Some(race_path.as_path())).expect("re-read race key");
+        assert_eq!(persisted.to_bytes(), winning);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(race_path.as_path()).expect("stat race key").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let race_entries: Vec<String> = fs::read_dir(&race_dir)
+            .expect("read race dir")
+            .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(race_entries, vec!["iroh-secret.key".to_string()], "no race temp files may remain");
     }
 }

@@ -162,9 +162,11 @@ fn validate_ucan_header_token(raw: &str, label: &str) -> Result<String, CasServe
 /// from the file path in `MANTLE_CAS_UCAN_TOKEN_FILE`, or if both are unset,
 /// from `$CREDENTIALS_DIRECTORY/cas-put.ucan` when present under systemd `LoadCredential=`.
 ///
-/// Trims leading/trailing whitespace and fails closed if a configured file or
-/// systemd credential is unreadable/non-regular/empty/oversized or if the token
-/// contains embedded CR, LF, or NUL bytes.
+/// Trims leading/trailing whitespace and fails closed if `MANTLE_CAS_UCAN_TOKEN`
+/// or `MANTLE_CAS_UCAN_TOKEN_FILE` is explicitly set to an empty/whitespace-only
+/// value (never silently falling through to `$CREDENTIALS_DIRECTORY`), if a
+/// configured file or systemd credential is unreadable/non-regular/empty/oversized,
+/// or if the token contains embedded CR, LF, or NUL bytes.
 pub fn load_ucan_token_from_env() -> Result<Option<String>, CasServerError> {
     load_ucan_token_from_env_with(|key| std::env::var(key))
 }
@@ -172,8 +174,8 @@ pub fn load_ucan_token_from_env() -> Result<Option<String>, CasServerError> {
 fn load_ucan_token_from_env_with<F>(mut get_env: F) -> Result<Option<String>, CasServerError>
 where F: FnMut(&str) -> Result<String, std::env::VarError> {
     match get_env(MANTLE_CAS_UCAN_TOKEN_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => return Ok(Some(validate_ucan_header_token(&raw, "ucan-token")?)),
-        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Ok(raw) => return Ok(Some(validate_ucan_header_token(&raw, "ucan-token")?)),
+        Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
                 "invalid-ucan-token:non-utf8-env".to_string(),
@@ -184,15 +186,18 @@ where F: FnMut(&str) -> Result<String, std::env::VarError> {
     match get_env(MANTLE_CAS_UCAN_TOKEN_FILE_ENV) {
         Ok(path_raw) => {
             let path_trimmed = path_raw.trim();
-            if !path_trimmed.is_empty() {
-                if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
-                    return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                        "invalid-ucan-token-file:forbidden-control-byte".to_string(),
-                    )));
-                }
-                let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-token-file")?;
-                return Ok(Some(validate_ucan_header_token(&contents, "ucan-token-file")?));
+            if path_trimmed.is_empty() {
+                return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                    "invalid-ucan-token-file:empty".to_string(),
+                )));
             }
+            if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+                return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                    "invalid-ucan-token-file:forbidden-control-byte".to_string(),
+                )));
+            }
+            let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-token-file")?;
+            return Ok(Some(validate_ucan_header_token(&contents, "ucan-token-file")?));
         }
         Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -4265,14 +4270,25 @@ mod tests {
             })
         };
 
-        // 1. Loads from CREDENTIALS_DIRECTORY/cas-put.ucan when env vars are unset or blank.
+        // 1. Loads from CREDENTIALS_DIRECTORY/cas-put.ucan when env vars are unset.
         let valid_creds_str = valid_creds_dir.to_str().unwrap();
         assert_eq!(lookup(None, None, Some(valid_creds_str)).expect("load cred").as_deref(), Some("cred-tok-v1"));
-        assert_eq!(
-            lookup(Some("   "), Some("  "), Some(valid_creds_str))
-                .expect("load cred with blank envs")
-                .as_deref(),
-            Some("cred-tok-v1")
+
+        // 1b. Explicitly set whitespace-only or empty MANTLE_CAS_UCAN_TOKEN_FILE / MANTLE_CAS_UCAN_TOKEN
+        //     must fail closed and NEVER silently fall through to CREDENTIALS_DIRECTORY.
+        for blank in ["", "   ", "\t\n "] {
+            assert!(
+                lookup(None, Some(blank), Some(valid_creds_str)).is_err(),
+                "whitespace-only MANTLE_CAS_UCAN_TOKEN_FILE={blank:?} must fail closed instead of falling back to CREDENTIALS_DIRECTORY"
+            );
+            assert!(
+                lookup(Some(blank), None, Some(valid_creds_str)).is_err(),
+                "whitespace-only MANTLE_CAS_UCAN_TOKEN={blank:?} must fail closed instead of falling back to CREDENTIALS_DIRECTORY"
+            );
+        }
+        assert!(
+            lookup(Some("   "), Some("  "), Some(valid_creds_str)).is_err(),
+            "blank env vars must fail closed instead of falling back to CREDENTIALS_DIRECTORY"
         );
 
         // 2. Explicit env vars retain precedence over CREDENTIALS_DIRECTORY.

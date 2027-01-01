@@ -62,10 +62,39 @@ struct DiskIndexEntry {
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IndexDiskStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl IndexDiskStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct LoadedIndexState {
     entries: HashMap<[u8; 32], StoreBackedBlobRecord>,
-    disk_stamp: Option<(u64, Option<SystemTime>)>,
+    disk_stamp: Option<IndexDiskStamp>,
     checked_disk: bool,
 }
 
@@ -168,6 +197,39 @@ impl StoreBackedBlobService {
         Ok(newly_added)
     }
 
+    fn observe_index_stamp(&self) -> io::Result<Option<IndexDiskStamp>> {
+        let index_path = self.index_path();
+        match fs::symlink_metadata(&index_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("store-backed blob index '{}' is not a regular file", index_path.display()),
+                    ));
+                }
+                Ok(Some(IndexDiskStamp::from_metadata(&meta)))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn reload_record_if_disk_changed(&self, key: &[u8; 32]) -> io::Result<Option<StoreBackedBlobRecord>> {
+        let observed_stamp = self.observe_index_stamp()?;
+        let mut guard = self.index.write().map_err(|_| io::Error::other("store-backed blob index lock poisoned"))?;
+        if guard.checked_disk && guard.disk_stamp == observed_stamp {
+            return Ok(guard.entries.get(key).cloned());
+        }
+
+        let index_path = self.index_path();
+        let (entries, disk_stamp) =
+            load_index_from_disk(&index_path).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        guard.entries = entries;
+        guard.disk_stamp = disk_stamp;
+        guard.checked_disk = true;
+        Ok(guard.entries.get(key).cloned())
+    }
+
     fn lookup_record(&self, digest: &B3Digest) -> io::Result<Option<StoreBackedBlobRecord>> {
         let key: [u8; 32] = digest
             .as_slice()
@@ -185,40 +247,16 @@ impl StoreBackedBlobService {
         }
 
         // Miss or first load: check whether the on-disk index exists or changed since last load.
-        let index_path = self.index_path();
-        let observed_stamp = match fs::symlink_metadata(&index_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("store-backed blob index '{}' is not a regular file", index_path.display()),
-                    ));
-                }
-                Some((meta.len(), meta.modified().ok()))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
-
-        let mut guard = self.index.write().map_err(|_| io::Error::other("store-backed blob index lock poisoned"))?;
-        if guard.checked_disk && guard.disk_stamp == observed_stamp {
-            return Ok(guard.entries.get(&key).cloned());
-        }
-
-        let (entries, disk_stamp) =
-            load_index_from_disk(&index_path).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        guard.entries = entries;
-        guard.disk_stamp = disk_stamp;
-        guard.checked_disk = true;
-        Ok(guard.entries.get(&key).cloned())
+        self.reload_record_if_disk_changed(&key)
     }
 
     /// Resolve a `StoreBackedBlobRecord` to a verified on-disk regular file
     /// strictly contained inside the canonical `store_root`.
     ///
-    /// Returns `Ok(None)` fail-closed when the store root does not exist, the
-    /// backing file was removed, became a symlink, escaped `store_root`, or
-    /// changed size.
+    /// Walks every path component with `symlink_metadata` so deleted entries
+    /// (e.g. after `nix-collect-garbage`), replaced parent directories, any
+    /// intermediate or leaf symlink, escape outside `store_root`, or size
+    /// mismatch all return `Ok(None)` cleanly and fail closed.
     fn resolve_verified_file(&self, record: &StoreBackedBlobRecord) -> io::Result<Option<PathBuf>> {
         if validate_store_backed_relative_path(&record.relative_path).is_err() {
             return Err(io::Error::new(
@@ -228,27 +266,45 @@ impl StoreBackedBlobService {
         }
         let canonical_store_root = match fs::canonicalize(&self.store_root) {
             Ok(root) => root,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
             Err(err) => return Err(err),
         };
-        let candidate = canonical_store_root.join(&record.relative_path);
-        let symlink_meta = match fs::symlink_metadata(&candidate) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        if symlink_meta.file_type().is_symlink() || !symlink_meta.file_type().is_file() {
-            return Ok(None);
+        let segments: Vec<&str> = record.relative_path.split('/').collect();
+        let mut current = canonical_store_root.clone();
+        for (idx, segment) in segments.iter().enumerate() {
+            current.push(segment);
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let is_leaf = idx + 1 == segments.len();
+            if is_leaf {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Ok(None);
+                }
+                if meta.len() != record.size {
+                    return Ok(None);
+                }
+            } else if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Ok(None);
+            }
         }
-        if symlink_meta.len() != record.size {
-            return Ok(None);
-        }
-        let canonical_file = match fs::canonicalize(&candidate) {
+        let canonical_file = match fs::canonicalize(&current) {
             Ok(path) => path,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
             Err(err) => return Err(err),
         };
-        if !canonical_file.starts_with(&canonical_store_root) || canonical_file == canonical_store_root {
+        if !canonical_file.starts_with(&canonical_store_root)
+            || canonical_file == canonical_store_root
+            || canonical_file != current
+        {
             return Ok(None);
         }
         Ok(Some(canonical_file))
@@ -258,10 +314,25 @@ impl StoreBackedBlobService {
         let Some(record) = self.lookup_record(digest)? else {
             return Ok(None);
         };
-        let Some(path) = self.resolve_verified_file(&record)? else {
+        if let Some(path) = self.resolve_verified_file(&record)? {
+            return Ok(Some((path, record.size)));
+        }
+        // Cached backing path disappeared (e.g. nix-collect-garbage) or mutated;
+        // check if another writer refreshed the on-disk index to a live path.
+        let key: [u8; 32] = digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid BLAKE3 digest length"))?;
+        let Some(refreshed) = self.reload_record_if_disk_changed(&key)? else {
             return Ok(None);
         };
-        Ok(Some((path, record.size)))
+        if refreshed == record {
+            return Ok(None);
+        }
+        let Some(path) = self.resolve_verified_file(&refreshed)? else {
+            return Ok(None);
+        };
+        Ok(Some((path, refreshed.size)))
     }
 }
 
@@ -281,9 +352,17 @@ impl BlobService for StoreBackedBlobService {
         let Some((path, expected_size)) = self.resolve_digest_file(digest)? else {
             return Ok(None);
         };
-        let file = match tokio::fs::File::open(&path).await {
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(target_os = "linux")]
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+        let file = match open_opts.open(&path).await {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            #[cfg(target_os = "linux")]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
             Err(err) => return Err(err),
         };
         let meta = file.metadata().await?;
@@ -409,7 +488,7 @@ pub(crate) fn store_backed_relative_path(canonical_store_root: &Path, file_path:
 
 fn load_index_from_disk(
     index_path: &Path,
-) -> Result<(HashMap<[u8; 32], StoreBackedBlobRecord>, Option<(u64, Option<SystemTime>)>), Error> {
+) -> Result<(HashMap<[u8; 32], StoreBackedBlobRecord>, Option<IndexDiskStamp>), Error> {
     let meta = match fs::symlink_metadata(index_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((HashMap::new(), None)),
@@ -467,7 +546,7 @@ fn load_index_from_disk(
             size: entry.size,
         });
     }
-    let stamp = Some((meta.len(), meta.modified().ok()));
+    let stamp = Some(IndexDiskStamp::from_metadata(&meta));
     Ok((map, stamp))
 }
 
@@ -475,7 +554,7 @@ fn persist_index_atomically(
     state_dir: &Path,
     index_path: &Path,
     entries: &HashMap<[u8; 32], StoreBackedBlobRecord>,
-) -> Result<Option<(u64, Option<SystemTime>)>, Error> {
+) -> Result<Option<IndexDiskStamp>, Error> {
     assert!(entries.len() <= MAX_STORE_BACKED_INDEX_ENTRIES);
     let mut sorted: Vec<DiskIndexEntry> = entries
         .iter()
@@ -523,7 +602,7 @@ fn persist_index_atomically(
     let meta = fs::symlink_metadata(index_path).map_err(|err| {
         Error::BlobService(format!("stat persisted store-backed blob index '{}': {err}", index_path.display()))
     })?;
-    Ok(Some((meta.len(), meta.modified().ok())))
+    Ok(Some(IndexDiskStamp::from_metadata(&meta)))
 }
 
 #[cfg(test)]
@@ -666,5 +745,83 @@ mod tests {
         let svc = StoreBackedBlobService::new(Arc::new(MemoryBlobService::default()), state_dir, store_root, true);
         let digest = B3Digest::from(blake3::hash(b"anything").as_bytes());
         assert!(svc.has(&digest).await.is_err(), "corrupt index must return io::Error fail-closed");
+    }
+
+    #[tokio::test]
+    async fn gc_deleted_backing_file_returns_missing_and_refreshes_on_re_adoption() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let store_root = temp.path().join("mantle-store");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        let old_pkg = store_root.join("0000000000000000000000000000000a-oldpkg");
+        let old_bin = old_pkg.join("bin");
+        fs::create_dir_all(&old_bin).expect("mkdir old bin");
+        let payload = b"gc-resilient-store-backed-blob";
+        let old_file = old_bin.join("tool");
+        fs::write(&old_file, payload).expect("write old file");
+        let digest = B3Digest::from(blake3::hash(payload).as_bytes());
+
+        let reader_svc = StoreBackedBlobService::new(
+            Arc::new(MemoryBlobService::default()),
+            state_dir.clone(),
+            store_root.clone(),
+            true,
+        );
+        let writer_svc = StoreBackedBlobService::new(
+            Arc::new(MemoryBlobService::default()),
+            state_dir.clone(),
+            store_root.clone(),
+            false,
+        );
+        writer_svc
+            .register_batch(&[(digest.clone(), StoreBackedBlobRecord {
+                relative_path: "0000000000000000000000000000000a-oldpkg/bin/tool".to_string(),
+                size: u64::try_from(payload.len()).expect("len"),
+            })])
+            .expect("register old");
+
+        // Warm reader's in-memory cache.
+        assert!(reader_svc.has(&digest).await.expect("warm has"));
+        assert_eq!(reader_svc.chunks(&digest).await.expect("warm chunks"), Some(Vec::new()));
+
+        // Simulate nix-collect-garbage deleting the entire backing store path.
+        fs::remove_dir_all(&old_pkg).expect("gc remove old_pkg");
+        assert!(!reader_svc.has(&digest).await.expect("gc has must return false"));
+        assert!(reader_svc.chunks(&digest).await.expect("gc chunks must return None").is_none());
+        assert!(reader_svc.open_read(&digest).await.expect("gc open_read must return None").is_none());
+
+        // Intermediate directory replaced with a regular file (ENOTDIR) -> cleanly returns false/None.
+        fs::write(&old_pkg, b"not-a-dir").expect("replace dir with file");
+        assert!(!reader_svc.has(&digest).await.expect("enotdir has must return false"));
+        assert!(reader_svc.open_read(&digest).await.expect("enotdir open_read must return None").is_none());
+        fs::remove_file(&old_pkg).expect("remove blocker file");
+
+        // Intermediate directory replaced with a symlink (even pointing inside store_root) -> fail closed.
+        let new_pkg = store_root.join("0000000000000000000000000000000b-newpkg");
+        let new_bin = new_pkg.join("bin");
+        fs::create_dir_all(&new_bin).expect("mkdir new bin");
+        let new_file = new_bin.join("tool");
+        fs::write(&new_file, payload).expect("write new file");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&new_pkg, &old_pkg).expect("symlink intermediate dir");
+            assert!(!reader_svc.has(&digest).await.expect("intermediate symlink must fail closed"));
+            assert!(reader_svc.open_read(&digest).await.expect("intermediate symlink open_read").is_none());
+            fs::remove_file(&old_pkg).expect("remove intermediate symlink");
+        }
+
+        // Another process re-adopts the same digest at the live store path; the already-open
+        // reader detects the updated index on disk and serves the refreshed file.
+        writer_svc
+            .register_batch(&[(digest.clone(), StoreBackedBlobRecord {
+                relative_path: "0000000000000000000000000000000b-newpkg/bin/tool".to_string(),
+                size: u64::try_from(payload.len()).expect("len"),
+            })])
+            .expect("re-register live path");
+        assert!(reader_svc.has(&digest).await.expect("refreshed has"));
+        let mut reader = reader_svc.open_read(&digest).await.expect("refreshed open_read").expect("reader");
+        let mut read_back = Vec::new();
+        reader.read_to_end(&mut read_back).await.expect("read_to_end");
+        assert_eq!(read_back, payload);
     }
 }
