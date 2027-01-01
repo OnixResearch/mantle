@@ -11,6 +11,7 @@ pub mod action_result;
 pub mod admission_gates;
 pub mod artifact_auth;
 mod build_request;
+pub mod ca_early_cutoff;
 pub mod ca_mapping;
 pub mod ca_plan;
 pub mod causal_trace;

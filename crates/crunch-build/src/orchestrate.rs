@@ -76,6 +76,50 @@ pub(crate) struct BuilderSourceSlice<'a> {
 const DERIVATION_SUFFIX: &str = ".drv";
 const MAX_FINISH_REFERENCE_FINDINGS: usize = 128;
 
+fn ca_logical_node_blake3(drv_path: &StorePath<String>, derivation: &Derivation) -> String {
+    if let Some(raw) = derivation.environment.get(crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY)
+        && let Ok(logical_id) = std::str::from_utf8(raw.as_ref())
+        && !logical_id.is_empty()
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"mantle.ca-node\0");
+        hasher.update(logical_id.as_bytes());
+        return hasher.finalize().to_hex().to_string();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mantle.ca-drv-name\0");
+    hasher.update(drv_path.name().as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+fn ca_output_blake3_from_path_info(path_info: &PathInfo) -> String {
+    blake3::hash(&path_info.nar_sha256).to_hex().to_string()
+}
+
+fn ca_abi_digest_from_derivation(derivation: &Derivation) -> Option<String> {
+    derivation
+        .environment
+        .get(crate::ca_early_cutoff::CA_ABI_DIGEST_ENV_KEY)
+        .and_then(|raw| std::str::from_utf8(raw.as_ref()).ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn sign_ca_attestation_with_keypair(
+    keypair: &KeyPair,
+    key: &crate::ca_early_cutoff::CaRealizationKey,
+    output_ca_blake3: &str,
+    abi_digest: Option<&str>,
+) -> crate::ca_early_cutoff::CaAttestation {
+    let payload = crate::ca_early_cutoff::canonical_attestation_bytes(key, output_ca_blake3, abi_digest);
+    let signature = keypair.signing_key.sign(&payload);
+    crate::ca_early_cutoff::CaAttestation {
+        signer_id: keypair.signing_key.name().to_string(),
+        verifying_key_hex: data_encoding::HEXLOWER.encode(&keypair.verifying_key.public_key_bytes()),
+        signature_hex: data_encoding::HEXLOWER.encode(signature.bytes()),
+    }
+}
+
 fn recorded_action_ref_for_parent(parent: &crate::registry::RegistryEntry, store_dir: &str) -> Result<String, Error> {
     if let Some(action_ref) = &parent.resolved_action_ref {
         return Ok(action_ref.clone());
@@ -926,6 +970,24 @@ pub struct Builder<BServ> {
     pool_dispatch: Option<Arc<crate::distributed::PoolDispatch>>,
     /// Optional daemon-wide global build scheduler and jobserver `MAKEFLAGS` context.
     build_context: BuildContext,
+    /// Optional content-addressed realization store enabling early cutoff and downstream
+    /// skip propagation.
+    ca_realization_store: Option<Arc<std::sync::Mutex<crate::ca_early_cutoff::CaRealizationStore>>>,
+    /// Optional `k`-of-`N` builder Ed25519 quorum policy enforced fail-closed on CA early-cutoff
+    /// reuse.
+    ca_quorum_policy: Option<crate::ca_early_cutoff::QuorumPolicy>,
+    /// Early-cutoff decisions observed during this builder's lifecycle, keyed by `(drv_path_abs,
+    /// output_name)`.
+    ca_early_cutoff_decisions: BTreeMap<(String, String), crate::ca_early_cutoff::EarlyCutoffDecision>,
+    /// Prior realized outputs cached by logical realization key for zero-execution downstream
+    /// reuse.
+    ca_prior_output_infos: BTreeMap<crate::ca_early_cutoff::CaRealizationKey, PathInfo>,
+    /// Per-derivation upstream change status observed during the active orchestration run.
+    ca_session_node_status: BTreeMap<String, crate::ca_early_cutoff::UpstreamChangeStatus>,
+    /// Per-derivation primary output CA BLAKE3 digest observed during the active orchestration run.
+    ca_session_output_digests: BTreeMap<String, String>,
+    /// Derivations skipped via CA early cutoff.
+    ca_cutoff_skipped_drvs: BTreeSet<String>,
     pub(crate) rust_wait_units: Option<
         Arc<std::sync::Mutex<BTreeMap<crunch_rustc_wrapper::waits::Digest, crunch_rustc_wrapper::waits::UnitIdentity>>>,
     >,
@@ -1052,6 +1114,13 @@ where BServ: BuildService + 'static
             satisfied_derivations: BTreeSet::new(),
             pool_dispatch: None,
             build_context: BuildContext::default(),
+            ca_realization_store: None,
+            ca_quorum_policy: None,
+            ca_early_cutoff_decisions: BTreeMap::new(),
+            ca_prior_output_infos: BTreeMap::new(),
+            ca_session_node_status: BTreeMap::new(),
+            ca_session_output_digests: BTreeMap::new(),
+            ca_cutoff_skipped_drvs: BTreeSet::new(),
             rust_wait_units: None,
         }
     }
@@ -1119,6 +1188,398 @@ where BServ: BuildService + 'static
 
     pub fn jobserver_makeflags(&self) -> Option<&str> {
         self.build_context.jobserver_makeflags.as_deref()
+    }
+
+    /// Attach a [`crate::ca_early_cutoff::CaRealizationStore`] to automatically record
+    /// content-addressed realizations and skip downstream derivations on early-cutoff hits.
+    pub fn with_ca_realization_store(
+        mut self,
+        store: Arc<std::sync::Mutex<crate::ca_early_cutoff::CaRealizationStore>>,
+    ) -> Self {
+        self.ca_realization_store = Some(store);
+        self
+    }
+
+    pub fn set_ca_realization_store(
+        &mut self,
+        store: Option<Arc<std::sync::Mutex<crate::ca_early_cutoff::CaRealizationStore>>>,
+    ) {
+        self.ca_realization_store = store;
+    }
+
+    pub fn ca_realization_store(&self) -> Option<&Arc<std::sync::Mutex<crate::ca_early_cutoff::CaRealizationStore>>> {
+        self.ca_realization_store.as_ref()
+    }
+
+    /// Attach a fail-closed `k`-of-`N` builder attestation [`crate::ca_early_cutoff::QuorumPolicy`]
+    /// enforced before any CA early-cutoff reuse is admitted.
+    pub fn with_ca_quorum_policy(mut self, policy: crate::ca_early_cutoff::QuorumPolicy) -> Self {
+        self.ca_quorum_policy = Some(policy);
+        self
+    }
+
+    pub fn set_ca_quorum_policy(&mut self, policy: Option<crate::ca_early_cutoff::QuorumPolicy>) {
+        self.ca_quorum_policy = policy;
+    }
+
+    pub fn ca_quorum_policy(&self) -> Option<&crate::ca_early_cutoff::QuorumPolicy> {
+        self.ca_quorum_policy.as_ref()
+    }
+
+    /// Drain all CA early-cutoff decisions recorded during orchestration.
+    pub fn take_ca_early_cutoff_decisions(
+        &mut self,
+    ) -> BTreeMap<(String, String), crate::ca_early_cutoff::EarlyCutoffDecision> {
+        std::mem::take(&mut self.ca_early_cutoff_decisions)
+    }
+
+    /// Return the set of derivation paths skipped via CA early cutoff.
+    #[must_use]
+    pub fn ca_cutoff_skipped_drvs(&self) -> &BTreeSet<String> {
+        &self.ca_cutoff_skipped_drvs
+    }
+
+    /// Evaluate content-addressed early cutoff for a single node output against the
+    /// attached [`crate::ca_early_cutoff::CaRealizationStore`] and optional
+    /// [`crate::ca_early_cutoff::QuorumPolicy`].
+    pub fn evaluate_node_early_cutoff(
+        &mut self,
+        key: &crate::ca_early_cutoff::CaRealizationKey,
+        current_output_ca_blake3: &str,
+        current_abi_digest: Option<&str>,
+    ) -> crate::ca_early_cutoff::EarlyCutoffDecision {
+        let Some(store_arc) = &self.ca_realization_store else {
+            return crate::ca_early_cutoff::EarlyCutoffDecision::RebuildRequired {
+                reason: "no CA realization store attached".to_string(),
+            };
+        };
+        let decision = {
+            let store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::ca_early_cutoff::evaluate_early_cutoff(
+                store.get(key),
+                current_output_ca_blake3,
+                current_abi_digest,
+                self.ca_quorum_policy.as_ref(),
+            )
+        };
+        self.ca_early_cutoff_decisions
+            .insert((key.input_drv_blake3.clone(), key.output_name.clone()), decision.clone());
+        decision
+    }
+
+    /// Run pure DAG early-cutoff propagation against the attached realization store and
+    /// optional quorum policy, recording all skipped node IDs in `ca_cutoff_skipped_drvs`.
+    pub fn plan_ca_dag_early_cutoff(
+        &mut self,
+        nodes: &[crate::ca_early_cutoff::DagBuildNode],
+        changed_outputs: &BTreeMap<String, crate::ca_early_cutoff::UpstreamChangeStatus>,
+    ) -> crate::ca_early_cutoff::DagEarlyCutoffPlan {
+        let plan = match &self.ca_realization_store {
+            Some(store_arc) => {
+                let store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                crate::ca_early_cutoff::plan_dag_early_cutoff_with_policy(
+                    nodes,
+                    changed_outputs,
+                    &store,
+                    self.ca_quorum_policy.as_ref(),
+                )
+            }
+            None => {
+                let empty = crate::ca_early_cutoff::CaRealizationStore::new();
+                crate::ca_early_cutoff::plan_dag_early_cutoff_with_policy(
+                    nodes,
+                    changed_outputs,
+                    &empty,
+                    self.ca_quorum_policy.as_ref(),
+                )
+            }
+        };
+        for skipped in &plan.skipped_nodes {
+            self.ca_cutoff_skipped_drvs.insert(skipped.clone());
+        }
+        plan
+    }
+
+    fn record_ca_cache_hit_status(
+        &mut self,
+        drv_abs: &str,
+        drv_path: &StorePath<String>,
+        derivation: &Derivation,
+        infos: &BTreeMap<String, PathInfo>,
+    ) {
+        if self.ca_realization_store.is_none() {
+            return;
+        }
+        let input_drv_blake3 = ca_logical_node_blake3(drv_path, derivation);
+        let mut primary_ca: Option<String> = None;
+        for (output_name, path_info) in infos {
+            let output_ca = ca_output_blake3_from_path_info(path_info);
+            if primary_ca.is_none() {
+                primary_ca = Some(output_ca.clone());
+            }
+            let key = crate::ca_early_cutoff::CaRealizationKey {
+                input_drv_blake3: input_drv_blake3.clone(),
+                output_name: output_name.clone(),
+            };
+            self.ca_prior_output_infos.insert(key, path_info.clone());
+        }
+        if let Some(ca_digest) = primary_ca {
+            self.ca_session_output_digests.insert(drv_abs.to_string(), ca_digest.clone());
+            self.ca_session_node_status.insert(
+                drv_abs.to_string(),
+                crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
+                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
+                        reused_output_ca_blake3: ca_digest,
+                        matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+                    },
+                ),
+            );
+        }
+    }
+
+    async fn try_ca_early_cutoff_skip(
+        &mut self,
+        drv_path: &StorePath<String>,
+        derivation: &Derivation,
+        drv_abs: &str,
+        is_root: bool,
+        known_paths: &mut DerivationRegistry,
+    ) -> Result<Option<BuildOutcome>, Error> {
+        let Some(store_arc) = self.ca_realization_store.clone() else {
+            return Ok(None);
+        };
+
+        let explicitly_marked = self.ca_cutoff_skipped_drvs.contains(drv_abs);
+        if derivation.input_derivations.is_empty() && !explicitly_marked {
+            return Ok(None);
+        }
+
+        // Fail-closed: every direct upstream dependency must have ended in CutoffHit.
+        for dep_drv_path in derivation.input_derivations.keys() {
+            let dep_abs = dep_drv_path.to_absolute_path_with_prefix(self.store.store_dir());
+            let is_dep_cutoff = matches!(
+                self.ca_session_node_status.get(&dep_abs),
+                Some(crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
+                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit { .. }
+                ))
+            );
+            if !is_dep_cutoff {
+                return Ok(None);
+            }
+        }
+
+        let input_drv_blake3 = ca_logical_node_blake3(drv_path, derivation);
+        let mut verified_outputs: Vec<(String, String, PathInfo)> = Vec::with_capacity(derivation.outputs.len());
+
+        {
+            let store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for output_name in derivation.outputs.keys() {
+                let key = crate::ca_early_cutoff::CaRealizationKey {
+                    input_drv_blake3: input_drv_blake3.clone(),
+                    output_name: output_name.clone(),
+                };
+                let Some(prior) = store.get(&key) else {
+                    return Ok(None);
+                };
+                if let Some(policy) = &self.ca_quorum_policy {
+                    match crate::ca_early_cutoff::verify_quorum_attestations(prior, policy) {
+                        Ok(_) => {}
+                        Err(crate::ca_early_cutoff::QuorumError::InsufficientQuorum {
+                            verified_signers,
+                            required_signers,
+                        }) => {
+                            self.ca_early_cutoff_decisions.insert(
+                                (drv_abs.to_string(), output_name.clone()),
+                                crate::ca_early_cutoff::EarlyCutoffDecision::QuorumRejected {
+                                    verified_signers,
+                                    required_signers,
+                                },
+                            );
+                            self.ca_session_node_status.insert(
+                                drv_abs.to_string(),
+                                crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected {
+                                    verified_signers,
+                                    required_signers,
+                                },
+                            );
+                            return Ok(None);
+                        }
+                        Err(_) => {
+                            self.ca_early_cutoff_decisions.insert(
+                                (drv_abs.to_string(), output_name.clone()),
+                                crate::ca_early_cutoff::EarlyCutoffDecision::QuorumRejected {
+                                    verified_signers: 0,
+                                    required_signers: policy.min_distinct_signers,
+                                },
+                            );
+                            self.ca_session_node_status.insert(
+                                drv_abs.to_string(),
+                                crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected {
+                                    verified_signers: 0,
+                                    required_signers: policy.min_distinct_signers,
+                                },
+                            );
+                            return Ok(None);
+                        }
+                    }
+                }
+                let Some(prior_pi) = self.ca_prior_output_infos.get(&key) else {
+                    return Ok(None);
+                };
+                verified_outputs.push((output_name.clone(), prior.output_ca_blake3.clone(), prior_pi.clone()));
+            }
+        }
+
+        if verified_outputs.is_empty() {
+            return Ok(None);
+        }
+
+        let mut reused_infos = BTreeMap::new();
+        let mut primary_ca: Option<String> = None;
+        for (output_name, output_ca_blake3, prior_pi) in verified_outputs {
+            if primary_ca.is_none() {
+                primary_ca = Some(output_ca_blake3.clone());
+            }
+            let declared_path = derivation.outputs.get(&output_name).and_then(|out| out.path.as_ref());
+            let final_pi = if let Some(target_path) = declared_path
+                && target_path != &prior_pi.store_path
+            {
+                self.persist_and_export_output(PersistSignedOutput {
+                    drv_path,
+                    output_name: &output_name,
+                    output_path: target_path,
+                    final_node: prior_pi.node.clone(),
+                    references: prior_pi.references.clone(),
+                    nar_size: prior_pi.nar_size,
+                    nar_sha256: prior_pi.nar_sha256,
+                    ca: prior_pi.ca.clone(),
+                    provenance: None,
+                    is_root,
+                })
+                .await?
+            } else {
+                prior_pi
+            };
+            self.ca_early_cutoff_decisions.insert(
+                (drv_abs.to_string(), output_name.clone()),
+                crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
+                    reused_output_ca_blake3: output_ca_blake3,
+                    matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+                },
+            );
+            reused_infos.insert(output_name, final_pi);
+        }
+
+        self.record_cached_output_paths(drv_path, derivation, &reused_infos, known_paths)?;
+        self.ca_cutoff_skipped_drvs.insert(drv_abs.to_string());
+        if let Some(ca_digest) = primary_ca {
+            self.ca_session_output_digests.insert(drv_abs.to_string(), ca_digest.clone());
+            self.ca_session_node_status.insert(
+                drv_abs.to_string(),
+                crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
+                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
+                        reused_output_ca_blake3: ca_digest,
+                        matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+                    },
+                ),
+            );
+        }
+
+        Ok(Some(BuildOutcome {
+            drv_path: drv_path.clone(),
+            outputs: reused_infos,
+            substitutions: BTreeMap::new(),
+            cached: true,
+            log: None,
+            sandbox_timing: None,
+        }))
+    }
+
+    fn record_ca_build_realizations(&mut self, prepared: &PreparedBuild, output_infos: &BTreeMap<String, PathInfo>) {
+        let Some(store_arc) = self.ca_realization_store.clone() else {
+            return;
+        };
+        let drv_abs = prepared.drv_path.to_absolute_path_with_prefix(self.store.store_dir());
+        let input_drv_blake3 = ca_logical_node_blake3(&prepared.drv_path, &prepared.derivation);
+        let abi_digest = ca_abi_digest_from_derivation(&prepared.derivation);
+
+        let mut all_outputs_cutoff = !output_infos.is_empty();
+        let mut first_cutoff_decision: Option<crate::ca_early_cutoff::EarlyCutoffDecision> = None;
+        let mut quorum_rejection: Option<(usize, usize)> = None;
+        let mut primary_output_ca: Option<String> = None;
+
+        {
+            let mut store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (output_name, path_info) in output_infos {
+                let output_ca_blake3 = ca_output_blake3_from_path_info(path_info);
+                if primary_output_ca.is_none() {
+                    primary_output_ca = Some(output_ca_blake3.clone());
+                }
+                let key = crate::ca_early_cutoff::CaRealizationKey {
+                    input_drv_blake3: input_drv_blake3.clone(),
+                    output_name: output_name.clone(),
+                };
+                let decision = crate::ca_early_cutoff::evaluate_early_cutoff(
+                    store.get(&key),
+                    &output_ca_blake3,
+                    abi_digest.as_deref(),
+                    self.ca_quorum_policy.as_ref(),
+                );
+                match &decision {
+                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit { .. } => {
+                        if first_cutoff_decision.is_none() {
+                            first_cutoff_decision = Some(decision.clone());
+                        }
+                    }
+                    crate::ca_early_cutoff::EarlyCutoffDecision::RebuildRequired { .. } => {
+                        all_outputs_cutoff = false;
+                    }
+                    crate::ca_early_cutoff::EarlyCutoffDecision::QuorumRejected {
+                        verified_signers,
+                        required_signers,
+                    } => {
+                        all_outputs_cutoff = false;
+                        quorum_rejection = Some((*verified_signers, *required_signers));
+                    }
+                }
+                self.ca_early_cutoff_decisions.insert((drv_abs.clone(), output_name.clone()), decision);
+
+                let attestation =
+                    sign_ca_attestation_with_keypair(&self.keypair, &key, &output_ca_blake3, abi_digest.as_deref());
+                store.upsert_with_attestation(key.clone(), output_ca_blake3, abi_digest.clone(), attestation);
+                self.ca_prior_output_infos.insert(key, path_info.clone());
+            }
+
+            if !prepared.derivation.input_derivations.is_empty() {
+                let mut dep_outputs = BTreeMap::new();
+                for dep_drv in prepared.derivation.input_derivations.keys() {
+                    let dep_abs = dep_drv.to_absolute_path_with_prefix(self.store.store_dir());
+                    if let Some(ca_digest) = self.ca_session_output_digests.get(&dep_abs) {
+                        dep_outputs.insert(dep_abs, ca_digest.clone());
+                    }
+                }
+                if !dep_outputs.is_empty() {
+                    store.record_downstream_dep_ca_fingerprint(drv_abs.clone(), &dep_outputs);
+                }
+            }
+        }
+
+        if let Some(ca_digest) = &primary_output_ca {
+            self.ca_session_output_digests.insert(drv_abs.clone(), ca_digest.clone());
+        }
+        let status = if let Some((verified_signers, required_signers)) = quorum_rejection {
+            crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected {
+                verified_signers,
+                required_signers,
+            }
+        } else if all_outputs_cutoff && let Some(decision) = first_cutoff_decision {
+            crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(decision)
+        } else {
+            crate::ca_early_cutoff::UpstreamChangeStatus::Changed {
+                new_output_ca_blake3: primary_output_ca.unwrap_or_default(),
+            }
+        };
+        self.ca_session_node_status.insert(drv_abs, status);
     }
 
     pub(crate) fn build_cores(&self) -> u32 {
@@ -1337,6 +1798,10 @@ where BServ: BuildService + 'static
             });
         }
         debug_assert!(max_jobs >= 1, "max_jobs must be at least 1");
+        if self.ca_realization_store.is_some() {
+            self.ca_session_node_status.clear();
+            self.ca_session_output_digests.clear();
+        }
         let mut worker = Worker::with_scheduling_policy(max_jobs, crate::scheduling::SchedulingPolicy::default())?;
         if !self.satisfied_derivations.is_empty() {
             let root_paths = roots
@@ -1617,6 +2082,7 @@ where BServ: BuildService + 'static
                 )
                 .await?
         {
+            self.record_ca_cache_hit_status(&drv_absolute, drv_path, derivation_ref, &shared_hit.infos);
             self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
             info!(drv = %drv_name, "shared action result admitted, skipping executor");
             return Ok(PrepareResult::Done(BuildOutcome {
@@ -1659,6 +2125,7 @@ where BServ: BuildService + 'static
                 .await?
         {
             self.record_cached_output_paths(drv_path, derivation_ref, &cached_hit.infos, known_paths)?;
+            self.record_ca_cache_hit_status(&drv_absolute, drv_path, derivation_ref, &cached_hit.infos);
             self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
             info!(drv = %drv_name, "all demanded outputs cached, skipping build");
             return Ok(PrepareResult::Done(BuildOutcome {
@@ -1669,6 +2136,18 @@ where BServ: BuildService + 'static
                 log: None,
                 sandbox_timing: None,
             }));
+        }
+
+        // 2.5. Content-addressed early cutoff: when a CA realization store is attached
+        // and all upstream dependencies hit early cutoff, reuse the prior verified
+        // outputs directly without spawning a sandbox execution.
+        if !is_mutable_workspace
+            && let Some(cutoff_outcome) =
+                self.try_ca_early_cutoff_skip(drv_path, derivation_ref, &drv_absolute, is_root, known_paths).await?
+        {
+            self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
+            info!(drv = %drv_name, "CA early-cutoff hit, skipping downstream build");
+            return Ok(PrepareResult::Done(cutoff_outcome));
         }
         self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "built");
 
@@ -1899,6 +2378,7 @@ where BServ: BuildService + 'static
                     Some(prepared.resolved_drv_path.to_absolute_path_with_prefix(self.store.store_dir()));
                 report.resolved_identity = Some(identity.clone());
             }
+            self.record_ca_build_realizations(prepared, &output_infos);
         }
 
         info!(
@@ -9291,5 +9771,396 @@ mod tests {
             assert_eq!(env.get("MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
             assert_eq!(env.get("CARGO_MAKEFLAGS").map(String::as_str), Some(makeflags.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn ca_early_cutoff_diamond_dag_skips_b_c_d_on_exact_and_abi_match_and_rebuilds_on_change() {
+        struct ConfigurableNodeBuildService {
+            blob_service: MemoryBlobService,
+            executed_nodes: Arc<Mutex<Vec<String>>>,
+            payload_by_node: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        }
+
+        #[async_trait]
+        impl BuildService for ConfigurableNodeBuildService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let logical_id = request
+                    .environment_vars
+                    .iter()
+                    .find(|v| v.key == crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY)
+                    .and_then(|v| std::str::from_utf8(&v.value).ok())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.executed_nodes.lock().unwrap().push(logical_id.clone());
+
+                let payload = self
+                    .payload_by_node
+                    .lock()
+                    .unwrap()
+                    .get(&logical_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("default-output-{logical_id}").into_bytes());
+
+                let mut writer = BlobService::open_write(&self.blob_service).await;
+                writer.write_all(&payload).await.unwrap();
+                let digest = writer.close().await.unwrap();
+
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: Node::File {
+                            digest,
+                            size: payload.len() as u64,
+                            executable: false,
+                        },
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        fn register_ca_node(
+            name: &str,
+            logical_id: &str,
+            revision: &str,
+            abi_digest: Option<&str>,
+            input_drvs: &[(StorePath<String>, &str)],
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let mut outputs = BTreeMap::new();
+            outputs.insert("out".to_string(), Output {
+                path: None,
+                ca_hash: None,
+            });
+            let mut environment = BTreeMap::new();
+            environment.insert("name".to_string(), name.into());
+            environment.insert("system".to_string(), "x86_64-linux".into());
+            environment.insert("builder".to_string(), "/bin/sh".into());
+            environment.insert("out".to_string(), "".into());
+            environment.insert(crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY.to_string(), logical_id.into());
+            environment.insert("REVISION_TAG".to_string(), revision.into());
+            if let Some(abi) = abi_digest {
+                environment.insert(crate::ca_early_cutoff::CA_ABI_DIGEST_ENV_KEY.to_string(), abi.into());
+            }
+
+            let mut input_derivations = BTreeMap::new();
+            for (dp, on) in input_drvs {
+                input_derivations.entry(dp.clone()).or_insert_with(BTreeSet::new).insert(on.to_string());
+            }
+
+            let mut drv = Derivation {
+                arguments: vec!["-c".into(), format!("echo {name}-{revision} > $out")],
+                builder: "/bin/sh".to_string(),
+                environment,
+                input_derivations,
+                input_sources: BTreeSet::new(),
+                outputs,
+                system: "x86_64-linux".to_string(),
+            };
+            let hdm = drv.hash_derivation_modulo(|parent_path| {
+                kp.get_hdm_by_drv_path(&parent_path.to_absolute_path()).expect("parent should be in known_paths")
+            });
+            drv.calculate_output_paths(name, &hdm).unwrap();
+            let drv_path = drv.calculate_derivation_path(name).unwrap();
+            kp.insert(drv_path.clone(), hdm, drv, false, None);
+            drv_path
+        }
+
+        fn register_diamond_with_abis(
+            rev: &str,
+            abi_a: &str,
+            abi_b: &str,
+            abi_c: &str,
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let a = register_ca_node("diamond-a", "A", rev, Some(abi_a), &[], kp);
+            let b = register_ca_node("diamond-b", "B", "b-v1", Some(abi_b), &[(a.clone(), "out")], kp);
+            let c = register_ca_node("diamond-c", "C", "c-v1", Some(abi_c), &[(a, "out")], kp);
+            register_ca_node("diamond-d", "D", "d-v1", Some("abi-D-v1"), &[(b, "out"), (c, "out")], kp)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bs = MemoryBlobService::default();
+        let executed_nodes = Arc::new(Mutex::new(Vec::new()));
+        let payload_by_node = Arc::new(Mutex::new(BTreeMap::from([
+            ("A".to_string(), b"libA-bytes-v1".to_vec()),
+            ("B".to_string(), b"libB-bytes-v1".to_vec()),
+            ("C".to_string(), b"libC-bytes-v1".to_vec()),
+            ("D".to_string(), b"appD-bytes-v1".to_vec()),
+        ])));
+        let service = ConfigurableNodeBuildService {
+            blob_service: bs.clone(),
+            executed_nodes: Arc::clone(&executed_nodes),
+            payload_by_node: Arc::clone(&payload_by_node),
+        };
+        let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
+
+        let mut builder = Builder::new(
+            bs,
+            tmp_ds(),
+            service,
+            test_pis(),
+            tmp.path().join("store"),
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_ca_realization_store(Arc::clone(&ca_store));
+
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+
+        // Phase 1: cold diamond build executes A, B, C, D (4 executions).
+        let d_v1 = register_diamond_with_abis("a-src-v1", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        builder.build(&d_v1, &mut kp).await.unwrap();
+        assert_eq!(executed_nodes.lock().unwrap().len(), 4);
+        assert_eq!(ca_store.lock().unwrap().len(), 4);
+
+        // Phase 2: edit A source (new .drv path for A, B, C, D), but A produces identical output bytes ->
+        // exact-output CutoffHit! Only A rebuilds; B, C, D have 0 executions!
+        executed_nodes.lock().unwrap().clear();
+        let d_v2 = register_diamond_with_abis("a-src-v2-comment-only", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        let outcome_v2 = builder.build(&d_v2, &mut kp).await.unwrap();
+        assert!(outcome_v2.cached, "D should be served from early cutoff");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string()]);
+
+        // Phase 3: edit A so its output bytes change, while public ABI digest stays identical ->
+        // ABI-surface CutoffHit! Only A rebuilds; B, C, D STILL have 0 executions!
+        executed_nodes.lock().unwrap().clear();
+        payload_by_node.lock().unwrap().insert("A".to_string(), b"libA-bytes-internal-refactor-v3".to_vec());
+        let d_v3 =
+            register_diamond_with_abis("a-src-v3-internal-refactor", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        let outcome_v3 = builder.build(&d_v3, &mut kp).await.unwrap();
+        assert!(outcome_v3.cached, "D should be skipped on ABI-surface early cutoff");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string()]);
+
+        // Phase 4: transitive early cutoff — A breaks output+ABI so B and C rebuild,
+        // but B and C absorb the change and produce identical outputs -> D STILL skips!
+        executed_nodes.lock().unwrap().clear();
+        payload_by_node.lock().unwrap().insert("A".to_string(), b"libA-bytes-breaking-v4".to_vec());
+        let d_v4 =
+            register_diamond_with_abis("a-src-v4-breaking", "abi-A-v2-breaking", "abi-B-v1", "abi-C-v1", &mut kp);
+        let outcome_v4 = builder.build(&d_v4, &mut kp).await.unwrap();
+        assert!(outcome_v4.cached, "D should skip via transitive early cutoff when B and C absorb A's change");
+        let executed_v4 = executed_nodes.lock().unwrap().clone();
+        assert_eq!(executed_v4.len(), 3, "expected A, B, C to rebuild and D to skip, got {executed_v4:?}");
+        assert!(!executed_v4.contains(&"D".to_string()));
+
+        // Phase 5: full cascade breaking change — A, B, C all change both output bytes and ABI ->
+        // A, B, C, and D must ALL rebuild (4 executions)!
+        executed_nodes.lock().unwrap().clear();
+        {
+            let mut payloads = payload_by_node.lock().unwrap();
+            payloads.insert("A".to_string(), b"libA-bytes-breaking-v5".to_vec());
+            payloads.insert("B".to_string(), b"libB-bytes-breaking-v5".to_vec());
+            payloads.insert("C".to_string(), b"libC-bytes-breaking-v5".to_vec());
+        }
+        let d_v5 = register_diamond_with_abis(
+            "a-src-v5-full-cascade",
+            "abi-A-v3-breaking",
+            "abi-B-v2-breaking",
+            "abi-C-v2-breaking",
+            &mut kp,
+        );
+        let outcome_v5 = builder.build(&d_v5, &mut kp).await.unwrap();
+        assert!(!outcome_v5.cached, "D must rebuild when A, B, and C outputs and ABIs all change");
+        let executed_v5 = executed_nodes.lock().unwrap().clone();
+        assert_eq!(executed_v5.len(), 4, "expected A, B, C, D all to rebuild, got {executed_v5:?}");
+        assert!(executed_v5.contains(&"A".to_string()));
+        assert!(executed_v5.contains(&"B".to_string()));
+        assert!(executed_v5.contains(&"C".to_string()));
+        assert!(executed_v5.contains(&"D".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ca_early_cutoff_orchestrator_enforces_2_of_3_quorum_policy_fail_closed() {
+        struct CountingService {
+            blob_service: MemoryBlobService,
+            executed_nodes: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl BuildService for CountingService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let logical_id = request
+                    .environment_vars
+                    .iter()
+                    .find(|v| v.key == crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY)
+                    .and_then(|v| std::str::from_utf8(&v.value).ok())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.executed_nodes.lock().unwrap().push(logical_id.clone());
+                let payload = format!("stable-payload-{logical_id}").into_bytes();
+
+                let mut writer = BlobService::open_write(&self.blob_service).await;
+                writer.write_all(&payload).await.unwrap();
+                let digest = writer.close().await.unwrap();
+
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: Node::File {
+                            digest,
+                            size: payload.len() as u64,
+                            executable: false,
+                        },
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        fn register_node(
+            name: &str,
+            logical_id: &str,
+            rev: &str,
+            input_drvs: &[(StorePath<String>, &str)],
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let mut outputs = BTreeMap::new();
+            outputs.insert("out".to_string(), Output {
+                path: None,
+                ca_hash: None,
+            });
+            let mut environment = BTreeMap::new();
+            environment.insert("name".to_string(), name.into());
+            environment.insert("system".to_string(), "x86_64-linux".into());
+            environment.insert("builder".to_string(), "/bin/sh".into());
+            environment.insert("out".to_string(), "".into());
+            environment.insert(crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY.to_string(), logical_id.into());
+            environment.insert("REVISION_TAG".to_string(), rev.into());
+
+            let mut input_derivations = BTreeMap::new();
+            for (dp, on) in input_drvs {
+                input_derivations.entry(dp.clone()).or_insert_with(BTreeSet::new).insert(on.to_string());
+            }
+
+            let mut drv = Derivation {
+                arguments: vec!["-c".into(), format!("echo {name}-{rev} > $out")],
+                builder: "/bin/sh".to_string(),
+                environment,
+                input_derivations,
+                input_sources: BTreeSet::new(),
+                outputs,
+                system: "x86_64-linux".to_string(),
+            };
+            let hdm = drv.hash_derivation_modulo(|parent_path| {
+                kp.get_hdm_by_drv_path(&parent_path.to_absolute_path()).expect("parent should be in known_paths")
+            });
+            drv.calculate_output_paths(name, &hdm).unwrap();
+            let drv_path = drv.calculate_derivation_path(name).unwrap();
+            kp.insert(drv_path.clone(), hdm, drv, false, None);
+            drv_path
+        }
+
+        fn register_diamond(rev: &str, kp: &mut crate::registry::DerivationRegistry) -> StorePath<String> {
+            let a = register_node("q-a", "QA", rev, &[], kp);
+            let b = register_node("q-b", "QB", "v1", &[(a.clone(), "out")], kp);
+            let c = register_node("q-c", "QC", "v1", &[(a, "out")], kp);
+            register_node("q-d", "QD", "v1", &[(b, "out"), (c, "out")], kp)
+        }
+
+        let keypair = test_keypair();
+        let builder_vk_hex = data_encoding::HEXLOWER.encode(&keypair.verifying_key.public_key_bytes());
+        let cosigner_2 = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
+        let cosigner_3 = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
+        let policy = crate::ca_early_cutoff::QuorumPolicy {
+            min_distinct_signers: 2,
+            trusted_verifying_keys_hex: BTreeSet::from([
+                builder_vk_hex,
+                crate::ca_early_cutoff::verifying_key_hex(&cosigner_2.verifying_key()),
+                crate::ca_early_cutoff::verifying_key_hex(&cosigner_3.verifying_key()),
+            ]),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bs = MemoryBlobService::default();
+        let executed_nodes = Arc::new(Mutex::new(Vec::new()));
+        let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
+        let mut builder = Builder::new(
+            bs.clone(),
+            tmp_ds(),
+            CountingService {
+                blob_service: bs,
+                executed_nodes: Arc::clone(&executed_nodes),
+            },
+            test_pis(),
+            tmp.path().join("store"),
+            nix_compat::store_path::STORE_DIR,
+            keypair,
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_ca_realization_store(Arc::clone(&ca_store))
+        .with_ca_quorum_policy(policy);
+
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+
+        // Run 1: cold build records 1-of-3 attestations (builder's own key only).
+        let d_v1 = register_diamond("rev-1", &mut kp);
+        builder.build(&d_v1, &mut kp).await.unwrap();
+        assert_eq!(executed_nodes.lock().unwrap().len(), 4);
+
+        // Run 2: only 1 trusted signer present -> 2-of-3 quorum REJECTS fail-closed -> all 4 rebuild!
+        executed_nodes.lock().unwrap().clear();
+        let d_v2 = register_diamond("rev-2", &mut kp);
+        let outcome_v2 = builder.build(&d_v2, &mut kp).await.unwrap();
+        assert!(!outcome_v2.cached);
+        assert_eq!(executed_nodes.lock().unwrap().len(), 4);
+        let decisions_v2 = builder.take_ca_early_cutoff_decisions();
+        assert!(
+            decisions_v2.values().any(|decision| matches!(
+                decision,
+                crate::ca_early_cutoff::EarlyCutoffDecision::QuorumRejected {
+                    verified_signers: 1,
+                    required_signers: 2,
+                }
+            )),
+            "expected QuorumRejected(1/2), got {decisions_v2:?}"
+        );
+
+        // Co-signer 2 attests all 4 realizations -> now 2 distinct trusted signers satisfy 2-of-3 quorum!
+        {
+            let mut store = ca_store.lock().unwrap();
+            let snapshot: Vec<_> = store.realizations().values().cloned().collect();
+            for realization in snapshot {
+                let att2 = crate::ca_early_cutoff::sign_realization_attestation(
+                    "builder-cosigner-2",
+                    &cosigner_2,
+                    &realization.key,
+                    &realization.output_ca_blake3,
+                    realization.abi_digest.as_deref(),
+                );
+                store.upsert_with_attestation(
+                    realization.key,
+                    realization.output_ca_blake3,
+                    realization.abi_digest,
+                    att2,
+                );
+            }
+        }
+
+        // Run 3: 2-of-3 quorum passes -> ONLY QA rebuilds; QB, QC, QD are ALL skipped (0 executions)!
+        executed_nodes.lock().unwrap().clear();
+        let d_v3 = register_diamond("rev-3", &mut kp);
+        let outcome_v3 = builder.build(&d_v3, &mut kp).await.unwrap();
+        assert!(outcome_v3.cached, "QD should skip once 2-of-3 quorum is satisfied");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["QA".to_string()]);
     }
 }
