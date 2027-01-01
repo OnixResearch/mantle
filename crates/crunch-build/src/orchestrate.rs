@@ -75,34 +75,227 @@ pub(crate) struct BuilderSourceSlice<'a> {
 
 const DERIVATION_SUFFIX: &str = ".drv";
 const MAX_FINISH_REFERENCE_FINDINGS: usize = 128;
+const CA_LOGICAL_NODE_DOMAIN: &[u8] = b"mantle.ca-logical-node.v2";
 
-fn ca_logical_node_blake3(drv_path: &StorePath<String>, derivation: &Derivation) -> String {
-    if let Some(raw) = derivation.environment.get(crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY)
-        && let Ok(logical_id) = std::str::from_utf8(raw.as_ref())
-        && !logical_id.is_empty()
-    {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"mantle.ca-node\0");
-        hasher.update(logical_id.as_bytes());
-        return hasher.finalize().to_hex().to_string();
+/// Per-derivation realized CA outputs observed during the active orchestration session.
+#[derive(Debug, Clone)]
+struct CaSessionOutputRecord {
+    /// Realized `output_ca_blake3` for every output name produced by this derivation.
+    output_ca_by_name: BTreeMap<String, String>,
+    /// Measured public ABI digest (computed from actual produced output artifacts) per output name.
+    abi_digest_by_name: BTreeMap<String, String>,
+    /// `true` iff this node's output bytes are exact (either actually built/cached this session
+    /// or skipped exclusively via `ExactOutput`). `false` if skipped via `AbiSurface`, which
+    /// forbids downstream `ExecutableOrLink` nodes from skipping.
+    exact_output_chain_intact: bool,
+}
+
+fn canonical_input_drv_slots(derivation: &Derivation) -> Vec<(StorePath<String>, Vec<String>)> {
+    let mut slots: Vec<(StorePath<String>, Vec<String>)> = derivation
+        .input_derivations
+        .iter()
+        .map(|(dep_path, outputs)| (dep_path.clone(), outputs.iter().cloned().collect()))
+        .collect();
+    slots.sort_by(|(left_path, left_outs), (right_path, right_outs)| {
+        left_path
+            .name()
+            .cmp(right_path.name())
+            .then_with(|| left_outs.cmp(right_outs))
+            .then_with(|| left_path.digest().cmp(right_path.digest()))
+    });
+    slots
+}
+
+fn substitute_canonical_placeholders(input: &[u8], replacements: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    if replacements.is_empty() || input.is_empty() {
+        return input.to_vec();
     }
+    let mut out = Vec::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let mut matched: Option<(&[u8], &[u8])> = None;
+        for (old, new) in replacements {
+            if !old.is_empty() && input[cursor..].starts_with(old.as_slice()) {
+                matched = Some((old.as_slice(), new.as_slice()));
+                break;
+            }
+        }
+        if let Some((old, new)) = matched {
+            out.extend_from_slice(new);
+            cursor = cursor.saturating_add(old.len());
+        } else {
+            out.push(input[cursor]);
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn ca_node_artifact_kind(derivation: &Derivation) -> crate::ca_early_cutoff::NodeArtifactKind {
+    derivation
+        .environment
+        .get(crate::ca_early_cutoff::CA_NODE_ARTIFACT_KIND_ENV_KEY)
+        .and_then(|raw| std::str::from_utf8(raw.as_ref()).ok())
+        .map(crate::ca_early_cutoff::NodeArtifactKind::parse_fail_closed)
+        .unwrap_or(crate::ca_early_cutoff::NodeArtifactKind::ExecutableOrLink)
+}
+
+/// Compute a canonical self-input derivation BLAKE3 hash covering ALL non-input-drv
+/// attributes of the derivation:
+/// - derivation name (`drv_path.name()`)
+/// - `system`
+/// - `builder` (with input-drv paths normalized to canonical slot placeholders)
+/// - `arguments` (normalized)
+/// - `input_sources` (sorted full store paths)
+/// - `outputs` (sorted output names and addressing mode / FOD hash algo & digest)
+/// - canonical `input_derivations` topology (sorted `(drv_name, requested_outputs)`)
+/// - `environment` (sorted key/value pairs, normalizing volatile own-output paths and substituting
+///   input-drv store/output paths with their canonical placeholder indices)
+///
+/// Any edit to `src`, `env`, `args`, `builder`, `system`, `outputs`, or `name` produces
+/// a brand-new logical node key and can NEVER collide with a prior build's realization.
+fn ca_logical_node_blake3(
+    drv_path: &StorePath<String>,
+    derivation: &Derivation,
+    known_paths: &DerivationRegistry,
+    store_dir: &str,
+) -> String {
+    let slots = canonical_input_drv_slots(derivation);
+    let mut replacement_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    for (slot_idx, (dep_path, requested_outputs)) in slots.iter().enumerate() {
+        let dep_abs = dep_path.to_absolute_path_with_prefix(store_dir);
+        let drv_placeholder = format!("<input-drv-path:{slot_idx}:{}>", dep_path.name()).into_bytes();
+        replacement_map.entry(dep_abs.as_bytes().to_vec()).or_insert(drv_placeholder);
+
+        if let Some(entry) = known_paths.get_by_drv_path(&dep_abs) {
+            for out_name in requested_outputs {
+                let out_placeholder = format!("<input-drv-out:{slot_idx}:{}:{out_name}>", dep_path.name()).into_bytes();
+                if let Some(path) = entry.derivation.outputs.get(out_name).and_then(|o| o.path.as_ref()) {
+                    replacement_map
+                        .entry(path.to_absolute_path_with_prefix(store_dir).into_bytes())
+                        .or_insert_with(|| out_placeholder.clone());
+                }
+                if let Some(path) = entry
+                    .resolved_derivation
+                    .as_ref()
+                    .and_then(|d| d.outputs.get(out_name))
+                    .and_then(|o| o.path.as_ref())
+                {
+                    replacement_map
+                        .entry(path.to_absolute_path_with_prefix(store_dir).into_bytes())
+                        .or_insert_with(|| out_placeholder.clone());
+                }
+                if let Some(path) = entry.resolved_outputs.get(out_name) {
+                    replacement_map
+                        .entry(path.to_absolute_path_with_prefix(store_dir).into_bytes())
+                        .or_insert_with(|| out_placeholder.clone());
+                }
+                if let Some(raw_env) = entry.derivation.environment.get(out_name)
+                    && !raw_env.is_empty()
+                    && raw_env.as_slice().starts_with(store_dir.as_bytes())
+                {
+                    replacement_map.entry(raw_env.as_slice().to_vec()).or_insert_with(|| out_placeholder.clone());
+                }
+            }
+        }
+    }
+
+    for (out_name, output) in &derivation.outputs {
+        let self_placeholder = format!("<self-output:{out_name}>").into_bytes();
+        if let Some(path) = &output.path {
+            replacement_map
+                .entry(path.to_absolute_path_with_prefix(store_dir).into_bytes())
+                .or_insert_with(|| self_placeholder.clone());
+        }
+        if let Some(raw_env) = derivation.environment.get(out_name)
+            && !raw_env.is_empty()
+            && raw_env.as_slice().starts_with(store_dir.as_bytes())
+        {
+            replacement_map.entry(raw_env.as_slice().to_vec()).or_insert(self_placeholder);
+        }
+    }
+
+    let mut replacements: Vec<(Vec<u8>, Vec<u8>)> = replacement_map.into_iter().collect();
+    replacements.sort_by(|(left_old, _), (right_old, _)| {
+        right_old.len().cmp(&left_old.len()).then_with(|| left_old.cmp(right_old))
+    });
+
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mantle.ca-drv-name\0");
-    hasher.update(drv_path.name().as_bytes());
+    hasher.update(CA_LOGICAL_NODE_DOMAIN);
+    hasher.update(&[0]);
+
+    // 1. Canonical derivation name.
+    hash_length_prefixed(&mut hasher, drv_path.name().as_bytes());
+    // 2. Target system.
+    hash_length_prefixed(&mut hasher, derivation.system.as_bytes());
+    // 3. Normalized builder path.
+    let norm_builder = substitute_canonical_placeholders(derivation.builder.as_bytes(), &replacements);
+    hash_length_prefixed(&mut hasher, &norm_builder);
+
+    // 4. Normalized arguments.
+    hasher.update(&(derivation.arguments.len() as u64).to_le_bytes());
+    for arg in &derivation.arguments {
+        let norm_arg = substitute_canonical_placeholders(arg.as_bytes(), &replacements);
+        hash_length_prefixed(&mut hasher, &norm_arg);
+    }
+
+    // 5. Sorted input sources (full content-addressed store paths).
+    hasher.update(&(derivation.input_sources.len() as u64).to_le_bytes());
+    for src in &derivation.input_sources {
+        hash_length_prefixed(&mut hasher, src.to_absolute_path_with_prefix(store_dir).as_bytes());
+    }
+
+    // 6. Sorted outputs (names, addressing mode, and fixed-output hash algos/digests).
+    hasher.update(&(derivation.outputs.len() as u64).to_le_bytes());
+    for (out_name, output) in &derivation.outputs {
+        hash_length_prefixed(&mut hasher, out_name.as_bytes());
+        match &output.ca_hash {
+            Some(ca_hash) => {
+                hash_length_prefixed(&mut hasher, b"ca");
+                hash_length_prefixed(&mut hasher, format!("{ca_hash:?}").as_bytes());
+            }
+            None if output.path.is_some() => {
+                hash_length_prefixed(&mut hasher, b"ia");
+            }
+            None => {
+                hash_length_prefixed(&mut hasher, b"floating-ca");
+            }
+        }
+    }
+
+    // 7. Canonical input-derivation slot topology (names and requested output sets).
+    hasher.update(&(slots.len() as u64).to_le_bytes());
+    for (dep_path, requested_outputs) in &slots {
+        hash_length_prefixed(&mut hasher, dep_path.name().as_bytes());
+        hasher.update(&(requested_outputs.len() as u64).to_le_bytes());
+        for out_name in requested_outputs {
+            hash_length_prefixed(&mut hasher, out_name.as_bytes());
+        }
+    }
+
+    // 8. Sorted environment key/value pairs (with volatile output and input-drv paths normalized).
+    hasher.update(&(derivation.environment.len() as u64).to_le_bytes());
+    for (key, value) in &derivation.environment {
+        hash_length_prefixed(&mut hasher, key.as_bytes());
+        if derivation.outputs.contains_key(key) {
+            hash_length_prefixed(&mut hasher, format!("<self-output:{key}>").as_bytes());
+        } else {
+            let norm_val = substitute_canonical_placeholders(value.as_slice(), &replacements);
+            hash_length_prefixed(&mut hasher, &norm_val);
+        }
+    }
+
     hasher.finalize().to_hex().to_string()
 }
 
 fn ca_output_blake3_from_path_info(path_info: &PathInfo) -> String {
     blake3::hash(&path_info.nar_sha256).to_hex().to_string()
-}
-
-fn ca_abi_digest_from_derivation(derivation: &Derivation) -> Option<String> {
-    derivation
-        .environment
-        .get(crate::ca_early_cutoff::CA_ABI_DIGEST_ENV_KEY)
-        .and_then(|raw| std::str::from_utf8(raw.as_ref()).ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 fn sign_ca_attestation_with_keypair(
@@ -979,13 +1172,14 @@ pub struct Builder<BServ> {
     /// Early-cutoff decisions observed during this builder's lifecycle, keyed by `(drv_path_abs,
     /// output_name)`.
     ca_early_cutoff_decisions: BTreeMap<(String, String), crate::ca_early_cutoff::EarlyCutoffDecision>,
-    /// Prior realized outputs cached by logical realization key for zero-execution downstream
-    /// reuse.
-    ca_prior_output_infos: BTreeMap<crate::ca_early_cutoff::CaRealizationKey, PathInfo>,
+    /// Prior realized outputs cached by `(logical_node_blake3, tagged_dep_ca_fingerprint,
+    /// output_name)` so stale entries from earlier unrelated builds can never bleed across.
+    ca_prior_output_infos: BTreeMap<(String, String, String), PathInfo>,
     /// Per-derivation upstream change status observed during the active orchestration run.
     ca_session_node_status: BTreeMap<String, crate::ca_early_cutoff::UpstreamChangeStatus>,
-    /// Per-derivation primary output CA BLAKE3 digest observed during the active orchestration run.
-    ca_session_output_digests: BTreeMap<String, String>,
+    /// Per-derivation realized CA outputs and measured ABI digests observed during the active
+    /// orchestration run.
+    ca_session_outputs: BTreeMap<String, CaSessionOutputRecord>,
     /// Derivations skipped via CA early cutoff.
     ca_cutoff_skipped_drvs: BTreeSet<String>,
     pub(crate) rust_wait_units: Option<
@@ -1119,7 +1313,7 @@ where BServ: BuildService + 'static
             ca_early_cutoff_decisions: BTreeMap::new(),
             ca_prior_output_infos: BTreeMap::new(),
             ca_session_node_status: BTreeMap::new(),
-            ca_session_output_digests: BTreeMap::new(),
+            ca_session_outputs: BTreeMap::new(),
             ca_cutoff_skipped_drvs: BTreeSet::new(),
             rust_wait_units: None,
         }
@@ -1300,47 +1494,267 @@ where BServ: BuildService + 'static
         plan
     }
 
-    fn record_ca_cache_hit_status(
+    async fn measure_ca_output_abi_digest(
+        &self,
+        drv_path: &StorePath<String>,
+        derivation: &Derivation,
+        path_info: &PathInfo,
+    ) -> Option<String> {
+        if ca_node_artifact_kind(derivation) != crate::ca_early_cutoff::NodeArtifactKind::LibraryInterface {
+            return None;
+        }
+
+        // 1. If the output is physically materialized on disk, measure interface artifacts directly.
+        let disk_path = PathBuf::from(path_info.store_path.to_absolute_path_with_prefix(self.store.output_dir_str()));
+        if disk_path.exists()
+            && let Ok(Some(digest)) = crate::ca_early_cutoff::compute_output_abi_digest(&disk_path)
+        {
+            return Some(digest);
+        }
+
+        // 2. Otherwise inspect the produced castore Node directly (works for intermediate outputs that stay
+        //    in castore without physical export).
+        match &path_info.node {
+            Node::File { .. } => {
+                let name = path_info.store_path.name();
+                if !crate::ca_early_cutoff::is_abi_interface_artifact_path(name) {
+                    return None;
+                }
+                let bytes = self
+                    .store
+                    .read_file_node(&path_info.node, crate::ca_early_cutoff::MAX_ABI_ARTIFACT_TOTAL_BYTES)
+                    .await
+                    .ok()?;
+                crate::ca_early_cutoff::compute_abi_digest_from_artifacts([(name.as_str(), bytes.as_slice())])
+            }
+            Node::Directory { .. } => {
+                let mut collected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                let mut total_bytes: u64 = 0;
+
+                if let Some(raw_subpaths) = derivation.environment.get(crate::ca_early_cutoff::CA_ABI_SUBPATHS_ENV_KEY)
+                    && let Ok(subpaths_str) = std::str::from_utf8(raw_subpaths.as_ref())
+                {
+                    let subpaths: Vec<&str> = subpaths_str
+                        .split(|ch| ch == ':' || ch == ',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if subpaths.is_empty() {
+                        return None;
+                    }
+                    for subpath in subpaths {
+                        if !crate::ca_early_cutoff::is_abi_interface_artifact_path(subpath) {
+                            return None;
+                        }
+                        let slice = self.store.observe_source_slice(&path_info.node, subpath).await.ok()?;
+                        if !matches!(slice.node(), Node::File { .. }) {
+                            return None;
+                        }
+                        let bytes = self
+                            .store
+                            .read_file_node(slice.node(), crate::ca_early_cutoff::MAX_ABI_ARTIFACT_TOTAL_BYTES)
+                            .await
+                            .ok()?;
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        if total_bytes > crate::ca_early_cutoff::MAX_ABI_ARTIFACT_TOTAL_BYTES {
+                            return None;
+                        }
+                        collected.insert(subpath.to_string(), bytes);
+                    }
+                    return crate::ca_early_cutoff::compute_abi_digest_from_artifacts(
+                        collected.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())),
+                    );
+                }
+
+                let drv_base = drv_path.name().strip_suffix(DERIVATION_SUFFIX).unwrap_or_else(|| drv_path.name());
+                let candidates = [
+                    "lib.rmeta".to_string(),
+                    "lib/lib.rmeta".to_string(),
+                    "abi.rmeta".to_string(),
+                    "interface.rmeta".to_string(),
+                    "interface.h".to_string(),
+                    "abi.h".to_string(),
+                    format!("{drv_base}.rmeta"),
+                    format!("lib/{drv_base}.rmeta"),
+                    format!("lib/lib{drv_base}.rmeta"),
+                    format!("include/{drv_base}.h"),
+                ];
+                for candidate in candidates {
+                    if !crate::ca_early_cutoff::is_abi_interface_artifact_path(&candidate) {
+                        continue;
+                    }
+                    if let Ok(slice) = self.store.observe_source_slice(&path_info.node, &candidate).await
+                        && matches!(slice.node(), Node::File { .. })
+                        && let Ok(bytes) = self
+                            .store
+                            .read_file_node(slice.node(), crate::ca_early_cutoff::MAX_ABI_ARTIFACT_TOTAL_BYTES)
+                            .await
+                    {
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        if total_bytes > crate::ca_early_cutoff::MAX_ABI_ARTIFACT_TOTAL_BYTES {
+                            return None;
+                        }
+                        collected.insert(candidate, bytes);
+                    }
+                }
+                crate::ca_early_cutoff::compute_abi_digest_from_artifacts(
+                    collected.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())),
+                )
+            }
+            Node::Symlink { .. } => None,
+        }
+    }
+
+    fn collect_ca_dep_fingerprints(
+        &self,
+        original_derivation: &Derivation,
+    ) -> Option<(BTreeMap<String, String>, BTreeMap<String, String>, bool)> {
+        let slots = canonical_input_drv_slots(original_derivation);
+        let mut exact_dep_outputs = BTreeMap::new();
+        let mut abi_dep_outputs = BTreeMap::new();
+        let mut all_deps_exact_chain_intact = true;
+
+        for (slot_idx, (dep_drv_path, requested_outputs)) in slots.iter().enumerate() {
+            let dep_abs = dep_drv_path.to_absolute_path_with_prefix(self.store.store_dir());
+            if matches!(
+                self.ca_session_node_status.get(&dep_abs),
+                Some(crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected { .. })
+            ) {
+                return None;
+            }
+            let dep_record = self.ca_session_outputs.get(&dep_abs)?;
+            all_deps_exact_chain_intact &= dep_record.exact_output_chain_intact;
+            for dep_out_name in requested_outputs {
+                let dep_out_ca = dep_record.output_ca_by_name.get(dep_out_name)?;
+                let slot_key = format!("{slot_idx}:{}:{dep_out_name}", dep_drv_path.name());
+                exact_dep_outputs.insert(slot_key.clone(), dep_out_ca.clone());
+                let dep_abi = dep_record.abi_digest_by_name.get(dep_out_name).map(String::as_str);
+                abi_dep_outputs.insert(slot_key, crate::ca_early_cutoff::dep_abi_interface_token(dep_out_ca, dep_abi));
+            }
+        }
+        Some((exact_dep_outputs, abi_dep_outputs, all_deps_exact_chain_intact))
+    }
+
+    async fn record_ca_cache_hit_status(
         &mut self,
         drv_abs: &str,
         drv_path: &StorePath<String>,
-        derivation: &Derivation,
+        original_derivation: &Derivation,
         infos: &BTreeMap<String, PathInfo>,
+        known_paths: &DerivationRegistry,
     ) {
-        if self.ca_realization_store.is_none() {
+        let Some(store_arc) = self.ca_realization_store.clone() else {
             return;
-        }
-        let input_drv_blake3 = ca_logical_node_blake3(drv_path, derivation);
+        };
+        let logical_node_blake3 =
+            ca_logical_node_blake3(drv_path, original_derivation, known_paths, self.store.store_dir());
+        let artifact_kind = ca_node_artifact_kind(original_derivation);
+
+        let mut output_ca_by_name = BTreeMap::new();
+        let mut abi_digest_by_name = BTreeMap::new();
         let mut primary_ca: Option<String> = None;
         for (output_name, path_info) in infos {
             let output_ca = ca_output_blake3_from_path_info(path_info);
             if primary_ca.is_none() {
                 primary_ca = Some(output_ca.clone());
             }
-            let key = crate::ca_early_cutoff::CaRealizationKey {
-                input_drv_blake3: input_drv_blake3.clone(),
-                output_name: output_name.clone(),
-            };
-            self.ca_prior_output_infos.insert(key, path_info.clone());
+            output_ca_by_name.insert(output_name.clone(), output_ca);
+            if let Some(abi) = self.measure_ca_output_abi_digest(drv_path, original_derivation, path_info).await {
+                abi_digest_by_name.insert(output_name.clone(), abi);
+            }
         }
-        if let Some(ca_digest) = primary_ca {
-            self.ca_session_output_digests.insert(drv_abs.to_string(), ca_digest.clone());
-            self.ca_session_node_status.insert(
-                drv_abs.to_string(),
-                crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
-                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
-                        reused_output_ca_blake3: ca_digest,
-                        matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
-                    },
-                ),
-            );
+
+        let dep_fps = self.collect_ca_dep_fingerprints(original_derivation).map(|(exact, abi, _)| {
+            (
+                crate::ca_early_cutoff::compute_downstream_dep_ca_fingerprint(&exact),
+                crate::ca_early_cutoff::compute_downstream_dep_ca_fingerprint(&abi),
+            )
+        });
+
+        let mut all_outputs_cutoff = !infos.is_empty();
+        let mut first_cutoff_decision: Option<crate::ca_early_cutoff::EarlyCutoffDecision> = None;
+        let mut quorum_rejection: Option<(usize, usize)> = None;
+
+        {
+            let store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (output_name, path_info) in infos {
+                let output_ca = output_ca_by_name.get(output_name).expect("output_ca recorded above");
+                let measured_abi = abi_digest_by_name.get(output_name).map(String::as_str);
+                let key = crate::ca_early_cutoff::CaRealizationKey {
+                    input_drv_blake3: logical_node_blake3.clone(),
+                    output_name: output_name.clone(),
+                };
+                // Fail-closed: a store cache hit on a different branch/output MUST NOT blindly
+                // be labeled CutoffHit; only label CutoffHit when a prior realization exists
+                // for the SAME logical key and its realized output (or measured LibraryInterface
+                // ABI) matches the prior realization (and passes quorum if configured).
+                let decision = crate::ca_early_cutoff::evaluate_early_cutoff_for_node(
+                    store.get(&key),
+                    output_ca,
+                    measured_abi,
+                    artifact_kind,
+                    self.ca_quorum_policy.as_ref(),
+                );
+                match &decision {
+                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit { .. } => {
+                        if first_cutoff_decision.is_none() {
+                            first_cutoff_decision = Some(decision.clone());
+                        }
+                    }
+                    crate::ca_early_cutoff::EarlyCutoffDecision::RebuildRequired { .. } => {
+                        all_outputs_cutoff = false;
+                    }
+                    crate::ca_early_cutoff::EarlyCutoffDecision::QuorumRejected {
+                        verified_signers,
+                        required_signers,
+                    } => {
+                        all_outputs_cutoff = false;
+                        quorum_rejection = Some((*verified_signers, *required_signers));
+                    }
+                }
+                self.ca_early_cutoff_decisions.insert((drv_abs.to_string(), output_name.clone()), decision);
+
+                if let Some((exact_fp, abi_fp)) = &dep_fps {
+                    self.ca_prior_output_infos.insert(
+                        (logical_node_blake3.clone(), format!("exact:{exact_fp}"), output_name.clone()),
+                        path_info.clone(),
+                    );
+                    if artifact_kind == crate::ca_early_cutoff::NodeArtifactKind::LibraryInterface {
+                        self.ca_prior_output_infos.insert(
+                            (logical_node_blake3.clone(), format!("abi:{abi_fp}"), output_name.clone()),
+                            path_info.clone(),
+                        );
+                    }
+                }
+            }
         }
+
+        self.ca_session_outputs.insert(drv_abs.to_string(), CaSessionOutputRecord {
+            output_ca_by_name,
+            abi_digest_by_name,
+            exact_output_chain_intact: true,
+        });
+
+        let status = if let Some((verified_signers, required_signers)) = quorum_rejection {
+            crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected {
+                verified_signers,
+                required_signers,
+            }
+        } else if all_outputs_cutoff && let Some(decision) = first_cutoff_decision {
+            crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(decision)
+        } else {
+            crate::ca_early_cutoff::UpstreamChangeStatus::Changed {
+                new_output_ca_blake3: primary_ca.unwrap_or_default(),
+            }
+        };
+        self.ca_session_node_status.insert(drv_abs.to_string(), status);
     }
 
     async fn try_ca_early_cutoff_skip(
         &mut self,
         drv_path: &StorePath<String>,
-        derivation: &Derivation,
+        original_derivation: &Derivation,
+        resolved_derivation: &Derivation,
         drv_abs: &str,
         is_root: bool,
         known_paths: &mut DerivationRegistry,
@@ -1350,32 +1764,51 @@ where BServ: BuildService + 'static
         };
 
         let explicitly_marked = self.ca_cutoff_skipped_drvs.contains(drv_abs);
-        if derivation.input_derivations.is_empty() && !explicitly_marked {
+        if original_derivation.input_derivations.is_empty() && !explicitly_marked {
             return Ok(None);
         }
 
-        // Fail-closed: every direct upstream dependency must have ended in CutoffHit.
-        for dep_drv_path in derivation.input_derivations.keys() {
-            let dep_abs = dep_drv_path.to_absolute_path_with_prefix(self.store.store_dir());
-            let is_dep_cutoff = matches!(
-                self.ca_session_node_status.get(&dep_abs),
-                Some(crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
-                    crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit { .. }
-                ))
-            );
-            if !is_dep_cutoff {
-                return Ok(None);
-            }
-        }
+        // Fail-closed: collect actual realized dependency CA outputs from ALL input_derivations
+        // in this session. Missing or QuorumRejected upstream dependencies forbid skipping.
+        let Some((exact_dep_outputs, abi_dep_outputs, all_deps_exact_chain_intact)) =
+            self.collect_ca_dep_fingerprints(original_derivation)
+        else {
+            return Ok(None);
+        };
+        let current_exact_dep_fp = crate::ca_early_cutoff::compute_downstream_dep_ca_fingerprint(&exact_dep_outputs);
+        let current_abi_dep_fp = crate::ca_early_cutoff::compute_downstream_dep_ca_fingerprint(&abi_dep_outputs);
 
-        let input_drv_blake3 = ca_logical_node_blake3(drv_path, derivation);
-        let mut verified_outputs: Vec<(String, String, PathInfo)> = Vec::with_capacity(derivation.outputs.len());
+        let logical_node_blake3 =
+            ca_logical_node_blake3(drv_path, original_derivation, known_paths, self.store.store_dir());
+        let artifact_kind = ca_node_artifact_kind(original_derivation);
+        let mut verified_outputs: Vec<(String, String, Option<String>, PathInfo)> =
+            Vec::with_capacity(original_derivation.outputs.len());
+        let matched_via: crate::ca_early_cutoff::CutoffMatchKind;
 
         {
             let store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for output_name in derivation.outputs.keys() {
+            let stored_exact_fp = store.downstream_dep_ca_fingerprint(&logical_node_blake3);
+            let stored_abi_fp = store.downstream_dep_abi_fingerprint(&logical_node_blake3);
+
+            let (chosen_match, prior_info_fp_key) =
+                if all_deps_exact_chain_intact && stored_exact_fp == Some(current_exact_dep_fp.as_str()) {
+                    (crate::ca_early_cutoff::CutoffMatchKind::ExactOutput, format!("exact:{current_exact_dep_fp}"))
+                } else if artifact_kind == crate::ca_early_cutoff::NodeArtifactKind::LibraryInterface
+                    && stored_abi_fp == Some(current_abi_dep_fp.as_str())
+                {
+                    (crate::ca_early_cutoff::CutoffMatchKind::AbiSurface, format!("abi:{current_abi_dep_fp}"))
+                } else {
+                    return Ok(None);
+                };
+
+            if !artifact_kind.permits_cutoff_match(chosen_match) {
+                return Ok(None);
+            }
+            matched_via = chosen_match;
+
+            for output_name in original_derivation.outputs.keys() {
                 let key = crate::ca_early_cutoff::CaRealizationKey {
-                    input_drv_blake3: input_drv_blake3.clone(),
+                    input_drv_blake3: logical_node_blake3.clone(),
                     output_name: output_name.clone(),
                 };
                 let Some(prior) = store.get(&key) else {
@@ -1423,10 +1856,22 @@ where BServ: BuildService + 'static
                         }
                     }
                 }
-                let Some(prior_pi) = self.ca_prior_output_infos.get(&key) else {
+                let Some(prior_pi) = self.ca_prior_output_infos.get(&(
+                    logical_node_blake3.clone(),
+                    prior_info_fp_key.clone(),
+                    output_name.clone(),
+                )) else {
                     return Ok(None);
                 };
-                verified_outputs.push((output_name.clone(), prior.output_ca_blake3.clone(), prior_pi.clone()));
+                if ca_output_blake3_from_path_info(prior_pi) != prior.output_ca_blake3 {
+                    return Ok(None);
+                }
+                verified_outputs.push((
+                    output_name.clone(),
+                    prior.output_ca_blake3.clone(),
+                    prior.abi_digest.clone(),
+                    prior_pi.clone(),
+                ));
             }
         }
 
@@ -1435,12 +1880,14 @@ where BServ: BuildService + 'static
         }
 
         let mut reused_infos = BTreeMap::new();
+        let mut output_ca_by_name = BTreeMap::new();
+        let mut abi_digest_by_name = BTreeMap::new();
         let mut primary_ca: Option<String> = None;
-        for (output_name, output_ca_blake3, prior_pi) in verified_outputs {
+        for (output_name, output_ca_blake3, prior_abi, prior_pi) in verified_outputs {
             if primary_ca.is_none() {
                 primary_ca = Some(output_ca_blake3.clone());
             }
-            let declared_path = derivation.outputs.get(&output_name).and_then(|out| out.path.as_ref());
+            let declared_path = resolved_derivation.outputs.get(&output_name).and_then(|out| out.path.as_ref());
             let final_pi = if let Some(target_path) = declared_path
                 && target_path != &prior_pi.store_path
             {
@@ -1463,23 +1910,31 @@ where BServ: BuildService + 'static
             self.ca_early_cutoff_decisions.insert(
                 (drv_abs.to_string(), output_name.clone()),
                 crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
-                    reused_output_ca_blake3: output_ca_blake3,
-                    matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+                    reused_output_ca_blake3: output_ca_blake3.clone(),
+                    matched_via,
                 },
             );
+            output_ca_by_name.insert(output_name.clone(), output_ca_blake3);
+            if let Some(abi) = prior_abi {
+                abi_digest_by_name.insert(output_name.clone(), abi);
+            }
             reused_infos.insert(output_name, final_pi);
         }
 
-        self.record_cached_output_paths(drv_path, derivation, &reused_infos, known_paths)?;
+        self.record_cached_output_paths(drv_path, resolved_derivation, &reused_infos, known_paths)?;
         self.ca_cutoff_skipped_drvs.insert(drv_abs.to_string());
+        self.ca_session_outputs.insert(drv_abs.to_string(), CaSessionOutputRecord {
+            output_ca_by_name,
+            abi_digest_by_name,
+            exact_output_chain_intact: matched_via == crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+        });
         if let Some(ca_digest) = primary_ca {
-            self.ca_session_output_digests.insert(drv_abs.to_string(), ca_digest.clone());
             self.ca_session_node_status.insert(
                 drv_abs.to_string(),
                 crate::ca_early_cutoff::UpstreamChangeStatus::CutoffHit(
                     crate::ca_early_cutoff::EarlyCutoffDecision::CutoffHit {
                         reused_output_ca_blake3: ca_digest,
-                        matched_via: crate::ca_early_cutoff::CutoffMatchKind::ExactOutput,
+                        matched_via,
                     },
                 ),
             );
@@ -1495,34 +1950,71 @@ where BServ: BuildService + 'static
         }))
     }
 
-    fn record_ca_build_realizations(&mut self, prepared: &PreparedBuild, output_infos: &BTreeMap<String, PathInfo>) {
+    async fn record_ca_build_realizations(
+        &mut self,
+        prepared: &PreparedBuild,
+        output_infos: &BTreeMap<String, PathInfo>,
+        known_paths: &DerivationRegistry,
+    ) {
         let Some(store_arc) = self.ca_realization_store.clone() else {
             return;
         };
         let drv_abs = prepared.drv_path.to_absolute_path_with_prefix(self.store.store_dir());
-        let input_drv_blake3 = ca_logical_node_blake3(&prepared.drv_path, &prepared.derivation);
-        let abi_digest = ca_abi_digest_from_derivation(&prepared.derivation);
+        let original_derivation = known_paths
+            .get_by_drv_path(&drv_abs)
+            .map(|entry| entry.derivation.as_ref())
+            .unwrap_or(prepared.derivation.as_ref());
+        let logical_node_blake3 =
+            ca_logical_node_blake3(&prepared.drv_path, original_derivation, known_paths, self.store.store_dir());
+        let artifact_kind = ca_node_artifact_kind(original_derivation);
+
+        let mut output_ca_by_name = BTreeMap::new();
+        let mut abi_digest_by_name = BTreeMap::new();
+        let mut primary_output_ca: Option<String> = None;
+        for (output_name, path_info) in output_infos {
+            let output_ca_blake3 = ca_output_blake3_from_path_info(path_info);
+            if primary_output_ca.is_none() {
+                primary_output_ca = Some(output_ca_blake3.clone());
+            }
+            output_ca_by_name.insert(output_name.clone(), output_ca_blake3);
+            if let Some(abi) =
+                self.measure_ca_output_abi_digest(&prepared.drv_path, original_derivation, path_info).await
+            {
+                abi_digest_by_name.insert(output_name.clone(), abi);
+            }
+        }
+
+        let dep_maps = self.collect_ca_dep_fingerprints(original_derivation);
 
         let mut all_outputs_cutoff = !output_infos.is_empty();
         let mut first_cutoff_decision: Option<crate::ca_early_cutoff::EarlyCutoffDecision> = None;
         let mut quorum_rejection: Option<(usize, usize)> = None;
-        let mut primary_output_ca: Option<String> = None;
 
         {
             let mut store = store_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let recorded_fps = dep_maps.as_ref().map(|(exact_dep_outputs, abi_dep_outputs, _)| {
+                let exact_fp =
+                    store.record_downstream_dep_ca_fingerprint(logical_node_blake3.clone(), exact_dep_outputs);
+                let abi_fp = if artifact_kind == crate::ca_early_cutoff::NodeArtifactKind::LibraryInterface {
+                    Some(store.record_downstream_dep_abi_fingerprint(logical_node_blake3.clone(), abi_dep_outputs))
+                } else {
+                    None
+                };
+                (exact_fp, abi_fp)
+            });
+
             for (output_name, path_info) in output_infos {
-                let output_ca_blake3 = ca_output_blake3_from_path_info(path_info);
-                if primary_output_ca.is_none() {
-                    primary_output_ca = Some(output_ca_blake3.clone());
-                }
+                let output_ca_blake3 = output_ca_by_name.get(output_name).expect("output_ca recorded above").clone();
+                let measured_abi = abi_digest_by_name.get(output_name).cloned();
                 let key = crate::ca_early_cutoff::CaRealizationKey {
-                    input_drv_blake3: input_drv_blake3.clone(),
+                    input_drv_blake3: logical_node_blake3.clone(),
                     output_name: output_name.clone(),
                 };
-                let decision = crate::ca_early_cutoff::evaluate_early_cutoff(
+                let decision = crate::ca_early_cutoff::evaluate_early_cutoff_for_node(
                     store.get(&key),
                     &output_ca_blake3,
-                    abi_digest.as_deref(),
+                    measured_abi.as_deref(),
+                    artifact_kind,
                     self.ca_quorum_policy.as_ref(),
                 );
                 match &decision {
@@ -1545,28 +2037,29 @@ where BServ: BuildService + 'static
                 self.ca_early_cutoff_decisions.insert((drv_abs.clone(), output_name.clone()), decision);
 
                 let attestation =
-                    sign_ca_attestation_with_keypair(&self.keypair, &key, &output_ca_blake3, abi_digest.as_deref());
-                store.upsert_with_attestation(key.clone(), output_ca_blake3, abi_digest.clone(), attestation);
-                self.ca_prior_output_infos.insert(key, path_info.clone());
-            }
+                    sign_ca_attestation_with_keypair(&self.keypair, &key, &output_ca_blake3, measured_abi.as_deref());
+                store.upsert_with_attestation(key, output_ca_blake3, measured_abi, attestation);
 
-            if !prepared.derivation.input_derivations.is_empty() {
-                let mut dep_outputs = BTreeMap::new();
-                for dep_drv in prepared.derivation.input_derivations.keys() {
-                    let dep_abs = dep_drv.to_absolute_path_with_prefix(self.store.store_dir());
-                    if let Some(ca_digest) = self.ca_session_output_digests.get(&dep_abs) {
-                        dep_outputs.insert(dep_abs, ca_digest.clone());
+                if let Some((exact_fp, abi_fp)) = &recorded_fps {
+                    self.ca_prior_output_infos.insert(
+                        (logical_node_blake3.clone(), format!("exact:{exact_fp}"), output_name.clone()),
+                        path_info.clone(),
+                    );
+                    if let Some(abi_fp) = abi_fp {
+                        self.ca_prior_output_infos.insert(
+                            (logical_node_blake3.clone(), format!("abi:{abi_fp}"), output_name.clone()),
+                            path_info.clone(),
+                        );
                     }
                 }
-                if !dep_outputs.is_empty() {
-                    store.record_downstream_dep_ca_fingerprint(drv_abs.clone(), &dep_outputs);
-                }
             }
         }
 
-        if let Some(ca_digest) = &primary_output_ca {
-            self.ca_session_output_digests.insert(drv_abs.clone(), ca_digest.clone());
-        }
+        self.ca_session_outputs.insert(drv_abs.clone(), CaSessionOutputRecord {
+            output_ca_by_name,
+            abi_digest_by_name,
+            exact_output_chain_intact: true,
+        });
         let status = if let Some((verified_signers, required_signers)) = quorum_rejection {
             crate::ca_early_cutoff::UpstreamChangeStatus::QuorumRejected {
                 verified_signers,
@@ -1800,7 +2293,7 @@ where BServ: BuildService + 'static
         debug_assert!(max_jobs >= 1, "max_jobs must be at least 1");
         if self.ca_realization_store.is_some() {
             self.ca_session_node_status.clear();
-            self.ca_session_output_digests.clear();
+            self.ca_session_outputs.clear();
         }
         let mut worker = Worker::with_scheduling_policy(max_jobs, crate::scheduling::SchedulingPolicy::default())?;
         if !self.satisfied_derivations.is_empty() {
@@ -2082,7 +2575,14 @@ where BServ: BuildService + 'static
                 )
                 .await?
         {
-            self.record_ca_cache_hit_status(&drv_absolute, drv_path, derivation_ref, &shared_hit.infos);
+            self.record_ca_cache_hit_status(
+                &drv_absolute,
+                drv_path,
+                derivation.as_ref(),
+                &shared_hit.infos,
+                known_paths,
+            )
+            .await;
             self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
             info!(drv = %drv_name, "shared action result admitted, skipping executor");
             return Ok(PrepareResult::Done(BuildOutcome {
@@ -2125,7 +2625,14 @@ where BServ: BuildService + 'static
                 .await?
         {
             self.record_cached_output_paths(drv_path, derivation_ref, &cached_hit.infos, known_paths)?;
-            self.record_ca_cache_hit_status(&drv_absolute, drv_path, derivation_ref, &cached_hit.infos);
+            self.record_ca_cache_hit_status(
+                &drv_absolute,
+                drv_path,
+                derivation.as_ref(),
+                &cached_hit.infos,
+                known_paths,
+            )
+            .await;
             self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
             info!(drv = %drv_name, "all demanded outputs cached, skipping build");
             return Ok(PrepareResult::Done(BuildOutcome {
@@ -2139,11 +2646,19 @@ where BServ: BuildService + 'static
         }
 
         // 2.5. Content-addressed early cutoff: when a CA realization store is attached
-        // and all upstream dependencies hit early cutoff, reuse the prior verified
-        // outputs directly without spawning a sandbox execution.
+        // and all upstream dependency CA fingerprints match a prior verified realization,
+        // reuse the prior verified outputs directly without spawning a sandbox execution.
         if !is_mutable_workspace
-            && let Some(cutoff_outcome) =
-                self.try_ca_early_cutoff_skip(drv_path, derivation_ref, &drv_absolute, is_root, known_paths).await?
+            && let Some(cutoff_outcome) = self
+                .try_ca_early_cutoff_skip(
+                    drv_path,
+                    derivation.as_ref(),
+                    derivation_ref,
+                    &drv_absolute,
+                    is_root,
+                    known_paths,
+                )
+                .await?
         {
             self.label_resolved_report(prior_action_results_count, drv_path, &resolved, "reused");
             info!(drv = %drv_name, "CA early-cutoff hit, skipping downstream build");
@@ -2378,7 +2893,7 @@ where BServ: BuildService + 'static
                     Some(prepared.resolved_drv_path.to_absolute_path_with_prefix(self.store.store_dir()));
                 report.resolved_identity = Some(identity.clone());
             }
-            self.record_ca_build_realizations(prepared, &output_infos);
+            self.record_ca_build_realizations(prepared, &output_infos, known_paths).await;
         }
 
         info!(
@@ -9777,8 +10292,11 @@ mod tests {
     async fn ca_early_cutoff_diamond_dag_skips_b_c_d_on_exact_and_abi_match_and_rebuilds_on_change() {
         struct ConfigurableNodeBuildService {
             blob_service: MemoryBlobService,
+            directory_service: RedbDirectoryService,
             executed_nodes: Arc<Mutex<Vec<String>>>,
-            payload_by_node: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            /// Per logical node: `(rmeta_bytes, impl_rlib_bytes)` for `LibraryInterface`,
+            /// or `None` rmeta for `ExecutableOrLink` single-file binary output.
+            artifacts_by_node: Arc<Mutex<BTreeMap<String, (Option<Vec<u8>>, Vec<u8>)>>>,
         }
 
         #[async_trait]
@@ -9793,27 +10311,59 @@ mod tests {
                     .to_string();
                 self.executed_nodes.lock().unwrap().push(logical_id.clone());
 
-                let payload = self
-                    .payload_by_node
+                let (rmeta_opt, impl_bytes) = self
+                    .artifacts_by_node
                     .lock()
                     .unwrap()
                     .get(&logical_id)
                     .cloned()
-                    .unwrap_or_else(|| format!("default-output-{logical_id}").into_bytes());
+                    .unwrap_or_else(|| (None, format!("default-output-{logical_id}").into_bytes()));
 
-                let mut writer = BlobService::open_write(&self.blob_service).await;
-                writer.write_all(&payload).await.unwrap();
-                let digest = writer.close().await.unwrap();
+                let node = if let Some(rmeta_bytes) = rmeta_opt {
+                    let mut rmeta_writer = BlobService::open_write(&self.blob_service).await;
+                    rmeta_writer.write_all(&rmeta_bytes).await.unwrap();
+                    let rmeta_digest = rmeta_writer.close().await.unwrap();
+
+                    let mut impl_writer = BlobService::open_write(&self.blob_service).await;
+                    impl_writer.write_all(&impl_bytes).await.unwrap();
+                    let impl_digest = impl_writer.close().await.unwrap();
+
+                    let mut dir = snix_castore::Directory::new();
+                    dir.add("lib.rmeta".try_into().unwrap(), Node::File {
+                        digest: rmeta_digest,
+                        size: rmeta_bytes.len() as u64,
+                        executable: false,
+                    })
+                    .unwrap();
+                    dir.add("lib.rlib".try_into().unwrap(), Node::File {
+                        digest: impl_digest,
+                        size: impl_bytes.len() as u64,
+                        executable: false,
+                    })
+                    .unwrap();
+                    let dir_digest = dir.digest();
+                    let dir_size = dir.size();
+                    self.directory_service.put(dir).await.unwrap();
+                    Node::Directory {
+                        digest: dir_digest,
+                        size: dir_size,
+                    }
+                } else {
+                    let mut writer = BlobService::open_write(&self.blob_service).await;
+                    writer.write_all(&impl_bytes).await.unwrap();
+                    let digest = writer.close().await.unwrap();
+                    Node::File {
+                        digest,
+                        size: impl_bytes.len() as u64,
+                        executable: true,
+                    }
+                };
 
                 let outputs = request
                     .outputs
                     .iter()
                     .map(|_| BuildOutput {
-                        node: Node::File {
-                            digest,
-                            size: payload.len() as u64,
-                            executable: false,
-                        },
+                        node: node.clone(),
                         output_needles: BTreeSet::new(),
                     })
                     .collect();
@@ -9830,7 +10380,7 @@ mod tests {
             name: &str,
             logical_id: &str,
             revision: &str,
-            abi_digest: Option<&str>,
+            artifact_kind: Option<&str>,
             input_drvs: &[(StorePath<String>, &str)],
             kp: &mut crate::registry::DerivationRegistry,
         ) -> StorePath<String> {
@@ -9846,8 +10396,8 @@ mod tests {
             environment.insert("out".to_string(), "".into());
             environment.insert(crate::ca_early_cutoff::CA_LOGICAL_NODE_ID_ENV_KEY.to_string(), logical_id.into());
             environment.insert("REVISION_TAG".to_string(), revision.into());
-            if let Some(abi) = abi_digest {
-                environment.insert(crate::ca_early_cutoff::CA_ABI_DIGEST_ENV_KEY.to_string(), abi.into());
+            if let Some(kind) = artifact_kind {
+                environment.insert(crate::ca_early_cutoff::CA_NODE_ARTIFACT_KIND_ENV_KEY.to_string(), kind.into());
             }
 
             let mut input_derivations = BTreeMap::new();
@@ -9873,38 +10423,35 @@ mod tests {
             drv_path
         }
 
-        fn register_diamond_with_abis(
-            rev: &str,
-            abi_a: &str,
-            abi_b: &str,
-            abi_c: &str,
-            kp: &mut crate::registry::DerivationRegistry,
-        ) -> StorePath<String> {
-            let a = register_ca_node("diamond-a", "A", rev, Some(abi_a), &[], kp);
-            let b = register_ca_node("diamond-b", "B", "b-v1", Some(abi_b), &[(a.clone(), "out")], kp);
-            let c = register_ca_node("diamond-c", "C", "c-v1", Some(abi_c), &[(a, "out")], kp);
-            register_ca_node("diamond-d", "D", "d-v1", Some("abi-D-v1"), &[(b, "out"), (c, "out")], kp)
+        fn register_diamond(rev: &str, kp: &mut crate::registry::DerivationRegistry) -> StorePath<String> {
+            let a = register_ca_node("diamond-a", "A", rev, Some("library-interface"), &[], kp);
+            let b = register_ca_node("diamond-b", "B", "b-v1", Some("library-interface"), &[(a.clone(), "out")], kp);
+            let c = register_ca_node("diamond-c", "C", "c-v1", Some("library-interface"), &[(a, "out")], kp);
+            // D defaults to ExecutableOrLink (final binary).
+            register_ca_node("diamond-d", "D", "d-v1", None, &[(b, "out"), (c, "out")], kp)
         }
 
         let tmp = tempfile::tempdir().unwrap();
         let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
         let executed_nodes = Arc::new(Mutex::new(Vec::new()));
-        let payload_by_node = Arc::new(Mutex::new(BTreeMap::from([
-            ("A".to_string(), b"libA-bytes-v1".to_vec()),
-            ("B".to_string(), b"libB-bytes-v1".to_vec()),
-            ("C".to_string(), b"libC-bytes-v1".to_vec()),
-            ("D".to_string(), b"appD-bytes-v1".to_vec()),
+        let artifacts_by_node = Arc::new(Mutex::new(BTreeMap::from([
+            ("A".to_string(), (Some(b"rmeta-A-v1".to_vec()), b"libA-bytes-v1".to_vec())),
+            ("B".to_string(), (Some(b"rmeta-B-v1".to_vec()), b"libB-bytes-v1".to_vec())),
+            ("C".to_string(), (Some(b"rmeta-C-v1".to_vec()), b"libC-bytes-v1".to_vec())),
+            ("D".to_string(), (None, b"appD-bytes-v1".to_vec())),
         ])));
         let service = ConfigurableNodeBuildService {
             blob_service: bs.clone(),
+            directory_service: ds.clone(),
             executed_nodes: Arc::clone(&executed_nodes),
-            payload_by_node: Arc::clone(&payload_by_node),
+            artifacts_by_node: Arc::clone(&artifacts_by_node),
         };
         let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
 
         let mut builder = Builder::new(
             bs,
-            tmp_ds(),
+            ds,
             service,
             test_pis(),
             tmp.path().join("store"),
@@ -9919,7 +10466,7 @@ mod tests {
         let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
 
         // Phase 1: cold diamond build executes A, B, C, D (4 executions).
-        let d_v1 = register_diamond_with_abis("a-src-v1", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        let d_v1 = register_diamond("a-src-v1", &mut kp);
         builder.build(&d_v1, &mut kp).await.unwrap();
         assert_eq!(executed_nodes.lock().unwrap().len(), 4);
         assert_eq!(ca_store.lock().unwrap().len(), 4);
@@ -9927,49 +10474,47 @@ mod tests {
         // Phase 2: edit A source (new .drv path for A, B, C, D), but A produces identical output bytes ->
         // exact-output CutoffHit! Only A rebuilds; B, C, D have 0 executions!
         executed_nodes.lock().unwrap().clear();
-        let d_v2 = register_diamond_with_abis("a-src-v2-comment-only", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        let d_v2 = register_diamond("a-src-v2-comment-only", &mut kp);
         let outcome_v2 = builder.build(&d_v2, &mut kp).await.unwrap();
-        assert!(outcome_v2.cached, "D should be served from early cutoff");
+        assert!(outcome_v2.cached, "D should be served from exact-output early cutoff");
         assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string()]);
 
-        // Phase 3: edit A so its output bytes change, while public ABI digest stays identical ->
-        // ABI-surface CutoffHit! Only A rebuilds; B, C, D STILL have 0 executions!
+        // Phase 3: edit A so its .rlib bytes change, while measured lib.rmeta stays identical ->
+        // ABI-surface CutoffHit skips LibraryInterface B and C, while ExecutableOrLink D MUST re-link!
         executed_nodes.lock().unwrap().clear();
-        payload_by_node.lock().unwrap().insert("A".to_string(), b"libA-bytes-internal-refactor-v3".to_vec());
-        let d_v3 =
-            register_diamond_with_abis("a-src-v3-internal-refactor", "abi-A-v1", "abi-B-v1", "abi-C-v1", &mut kp);
+        artifacts_by_node
+            .lock()
+            .unwrap()
+            .insert("A".to_string(), (Some(b"rmeta-A-v1".to_vec()), b"libA-bytes-internal-refactor-v3".to_vec()));
+        let d_v3 = register_diamond("a-src-v3-internal-refactor", &mut kp);
         let outcome_v3 = builder.build(&d_v3, &mut kp).await.unwrap();
-        assert!(outcome_v3.cached, "D should be skipped on ABI-surface early cutoff");
-        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string()]);
+        assert!(!outcome_v3.cached, "ExecutableOrLink D must re-link when A output bytes changed");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string(), "D".to_string()]);
 
-        // Phase 4: transitive early cutoff — A breaks output+ABI so B and C rebuild,
-        // but B and C absorb the change and produce identical outputs -> D STILL skips!
+        // Phase 4: transitive exact early cutoff — A breaks both .rmeta and .rlib so B and C rebuild,
+        // but B and C absorb the change and produce byte-identical outputs -> D SKIPS!
         executed_nodes.lock().unwrap().clear();
-        payload_by_node.lock().unwrap().insert("A".to_string(), b"libA-bytes-breaking-v4".to_vec());
-        let d_v4 =
-            register_diamond_with_abis("a-src-v4-breaking", "abi-A-v2-breaking", "abi-B-v1", "abi-C-v1", &mut kp);
+        artifacts_by_node
+            .lock()
+            .unwrap()
+            .insert("A".to_string(), (Some(b"rmeta-A-v2-breaking".to_vec()), b"libA-bytes-breaking-v4".to_vec()));
+        let d_v4 = register_diamond("a-src-v4-breaking", &mut kp);
         let outcome_v4 = builder.build(&d_v4, &mut kp).await.unwrap();
-        assert!(outcome_v4.cached, "D should skip via transitive early cutoff when B and C absorb A's change");
+        assert!(outcome_v4.cached, "D should skip via transitive exact cutoff when B and C absorb A's change");
         let executed_v4 = executed_nodes.lock().unwrap().clone();
         assert_eq!(executed_v4.len(), 3, "expected A, B, C to rebuild and D to skip, got {executed_v4:?}");
         assert!(!executed_v4.contains(&"D".to_string()));
 
-        // Phase 5: full cascade breaking change — A, B, C all change both output bytes and ABI ->
+        // Phase 5: full cascade breaking change — A, B, C all change both output bytes and .rmeta ->
         // A, B, C, and D must ALL rebuild (4 executions)!
         executed_nodes.lock().unwrap().clear();
         {
-            let mut payloads = payload_by_node.lock().unwrap();
-            payloads.insert("A".to_string(), b"libA-bytes-breaking-v5".to_vec());
-            payloads.insert("B".to_string(), b"libB-bytes-breaking-v5".to_vec());
-            payloads.insert("C".to_string(), b"libC-bytes-breaking-v5".to_vec());
+            let mut arts = artifacts_by_node.lock().unwrap();
+            arts.insert("A".to_string(), (Some(b"rmeta-A-v3-breaking".to_vec()), b"libA-bytes-breaking-v5".to_vec()));
+            arts.insert("B".to_string(), (Some(b"rmeta-B-v2-breaking".to_vec()), b"libB-bytes-breaking-v5".to_vec()));
+            arts.insert("C".to_string(), (Some(b"rmeta-C-v2-breaking".to_vec()), b"libC-bytes-breaking-v5".to_vec()));
         }
-        let d_v5 = register_diamond_with_abis(
-            "a-src-v5-full-cascade",
-            "abi-A-v3-breaking",
-            "abi-B-v2-breaking",
-            "abi-C-v2-breaking",
-            &mut kp,
-        );
+        let d_v5 = register_diamond("a-src-v5-full-cascade", &mut kp);
         let outcome_v5 = builder.build(&d_v5, &mut kp).await.unwrap();
         assert!(!outcome_v5.cached, "D must rebuild when A, B, and C outputs and ABIs all change");
         let executed_v5 = executed_nodes.lock().unwrap().clone();
@@ -9978,6 +10523,625 @@ mod tests {
         assert!(executed_v5.contains(&"B".to_string()));
         assert!(executed_v5.contains(&"C".to_string()));
         assert!(executed_v5.contains(&"D".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ca_early_cutoff_same_named_drv_with_changed_src_or_env_never_skips() {
+        struct RecordingService {
+            blob_service: MemoryBlobService,
+            executed_tags: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl BuildService for RecordingService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let tag = request
+                    .environment_vars
+                    .iter()
+                    .find(|v| v.key == "BUILD_TAG")
+                    .and_then(|v| std::str::from_utf8(&v.value).ok())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.executed_tags.lock().unwrap().push(tag.clone());
+                let payload = format!("built-{tag}").into_bytes();
+                let mut writer = BlobService::open_write(&self.blob_service).await;
+                writer.write_all(&payload).await.unwrap();
+                let digest = writer.close().await.unwrap();
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: Node::File {
+                            digest,
+                            size: payload.len() as u64,
+                            executable: false,
+                        },
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn register_named_drv(
+            name: &str,
+            build_tag: &str,
+            extra_env: &[(&str, &str)],
+            args: Vec<String>,
+            builder_bin: &str,
+            system: &str,
+            input_sources: BTreeSet<StorePath<String>>,
+            input_drvs: &[(StorePath<String>, &str)],
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let mut outputs = BTreeMap::new();
+            outputs.insert("out".to_string(), Output {
+                path: None,
+                ca_hash: None,
+            });
+            let mut environment = BTreeMap::new();
+            environment.insert("name".to_string(), name.into());
+            environment.insert("system".to_string(), system.into());
+            environment.insert("builder".to_string(), builder_bin.into());
+            environment.insert("out".to_string(), "".into());
+            environment.insert("BUILD_TAG".to_string(), build_tag.into());
+            for (k, v) in extra_env {
+                environment.insert((*k).to_string(), (*v).into());
+            }
+            let mut input_derivations = BTreeMap::new();
+            for (dp, on) in input_drvs {
+                input_derivations.entry(dp.clone()).or_insert_with(BTreeSet::new).insert(on.to_string());
+            }
+            let mut drv = Derivation {
+                arguments: args,
+                builder: builder_bin.to_string(),
+                environment,
+                input_derivations,
+                input_sources,
+                outputs,
+                system: system.to_string(),
+            };
+            let hdm = drv.hash_derivation_modulo(|parent_path| {
+                kp.get_hdm_by_drv_path(&parent_path.to_absolute_path()).expect("parent should be in known_paths")
+            });
+            drv.calculate_output_paths(name, &hdm).unwrap();
+            let drv_path = drv.calculate_derivation_path(name).unwrap();
+            kp.insert(drv_path.clone(), hdm, drv, false, None);
+            drv_path
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let bs = MemoryBlobService::default();
+        let executed_tags = Arc::new(Mutex::new(Vec::new()));
+        let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
+        let mut builder = Builder::new(
+            bs.clone(),
+            tmp_ds(),
+            RecordingService {
+                blob_service: bs,
+                executed_tags: Arc::clone(&executed_tags),
+            },
+            test_pis(),
+            store_dir.clone(),
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_ca_realization_store(Arc::clone(&ca_store));
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+
+        // Two distinct content-addressed source inputs on disk with the SAME filename.
+        let src_v1 = StorePath::<String>::from_name_and_digest_fixed("hello-src", [0x11; 20]).unwrap();
+        let src_v2 = StorePath::<String>::from_name_and_digest_fixed("hello-src", [0x22; 20]).unwrap();
+        std::fs::write(store_dir.join(src_v1.to_string()), b"source-v1").unwrap();
+        std::fs::write(store_dir.join(src_v2.to_string()), b"source-v2").unwrap();
+
+        // Shared upstream dep that stays cached/unchanged across all hello-1.0 edits.
+        let dep = register_named_drv(
+            "dep-lib",
+            "dep-stable",
+            &[],
+            vec!["-c".into(), "true".into()],
+            "/bin/sh",
+            "x86_64-linux",
+            BTreeSet::new(),
+            &[],
+            &mut kp,
+        );
+
+        let hello_v1 = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O2")],
+            vec!["-c".into(), "echo v1 > $out".into()],
+            "/bin/sh",
+            "x86_64-linux",
+            BTreeSet::from([src_v1.clone()]),
+            &[(dep.clone(), "out")],
+            &mut kp,
+        );
+        // Same name "hello-1.0", changed input_sources (`src`).
+        let hello_changed_src = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O2")],
+            vec!["-c".into(), "echo v1 > $out".into()],
+            "/bin/sh",
+            "x86_64-linux",
+            BTreeSet::from([src_v2]),
+            &[(dep.clone(), "out")],
+            &mut kp,
+        );
+        // Same name "hello-1.0", changed env (`CFLAGS`).
+        let hello_changed_env = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O3")],
+            vec!["-c".into(), "echo v1 > $out".into()],
+            "/bin/sh",
+            "x86_64-linux",
+            BTreeSet::from([src_v1.clone()]),
+            &[(dep.clone(), "out")],
+            &mut kp,
+        );
+        // Same name "hello-1.0", changed args.
+        let hello_changed_args = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O2")],
+            vec!["-c".into(), "echo v2 > $out".into()],
+            "/bin/sh",
+            "x86_64-linux",
+            BTreeSet::from([src_v1.clone()]),
+            &[(dep.clone(), "out")],
+            &mut kp,
+        );
+        // Same name "hello-1.0", changed builder.
+        let hello_changed_builder = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O2")],
+            vec!["-c".into(), "echo v1 > $out".into()],
+            "/bin/bash",
+            "x86_64-linux",
+            BTreeSet::from([src_v1.clone()]),
+            &[(dep.clone(), "out")],
+            &mut kp,
+        );
+        // Same name "hello-1.0", changed system.
+        let hello_changed_system = register_named_drv(
+            "hello-1.0",
+            "hello-v1",
+            &[("CFLAGS", "-O2")],
+            vec!["-c".into(), "echo v1 > $out".into()],
+            "/bin/sh",
+            "aarch64-linux",
+            BTreeSet::from([src_v1]),
+            &[(dep, "out")],
+            &mut kp,
+        );
+
+        let key_of = |sp: &StorePath<String>, reg: &crate::registry::DerivationRegistry| {
+            let entry = reg.get_by_drv_path(&sp.to_absolute_path()).unwrap();
+            ca_logical_node_blake3(sp, entry.derivation.as_ref(), reg, nix_compat::store_path::STORE_DIR)
+        };
+        let k_v1 = key_of(&hello_v1, &kp);
+        let k_src = key_of(&hello_changed_src, &kp);
+        let k_env = key_of(&hello_changed_env, &kp);
+        let k_args = key_of(&hello_changed_args, &kp);
+        let k_builder = key_of(&hello_changed_builder, &kp);
+        let k_system = key_of(&hello_changed_system, &kp);
+        let unique_keys = BTreeSet::from([k_v1, k_src, k_env, k_args, k_builder, k_system]);
+        assert_eq!(unique_keys.len(), 6, "every self-input edit on same-named drv must yield a brand-new logical key");
+
+        // Build hello_v1 (cold -> executes dep + hello_v1).
+        let out1 = builder.build(&hello_v1, &mut kp).await.unwrap();
+        assert!(!out1.cached);
+        assert_eq!(*executed_tags.lock().unwrap(), vec!["dep-stable".to_string(), "hello-v1".to_string()]);
+
+        // Build hello_changed_src -> dep hits store cache, hello-1.0 MUST NOT skip, MUST rebuild!
+        executed_tags.lock().unwrap().clear();
+        let out_src = builder.build(&hello_changed_src, &mut kp).await.unwrap();
+        assert!(!out_src.cached, "same-named drv with changed src must NEVER skip");
+        assert_eq!(*executed_tags.lock().unwrap(), vec!["hello-v1".to_string()]);
+
+        // Build hello_changed_env -> dep hits store cache, hello-1.0 MUST NOT skip, MUST rebuild!
+        executed_tags.lock().unwrap().clear();
+        let out_env = builder.build(&hello_changed_env, &mut kp).await.unwrap();
+        assert!(!out_env.cached, "same-named drv with changed env must NEVER skip");
+        assert_eq!(*executed_tags.lock().unwrap(), vec!["hello-v1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ca_early_cutoff_branch_switch_cache_hit_forces_downstream_rebuild() {
+        struct BranchAwareService {
+            blob_service: MemoryBlobService,
+            executed_nodes: Arc<Mutex<Vec<String>>>,
+            payload_by_tag: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        }
+
+        #[async_trait]
+        impl BuildService for BranchAwareService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let tag = request
+                    .environment_vars
+                    .iter()
+                    .find(|v| v.key == "NODE_TAG")
+                    .and_then(|v| std::str::from_utf8(&v.value).ok())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.executed_nodes.lock().unwrap().push(tag.clone());
+                let payload = self
+                    .payload_by_tag
+                    .lock()
+                    .unwrap()
+                    .get(&tag)
+                    .cloned()
+                    .unwrap_or_else(|| format!("payload-{tag}").into_bytes());
+                let mut writer = BlobService::open_write(&self.blob_service).await;
+                writer.write_all(&payload).await.unwrap();
+                let digest = writer.close().await.unwrap();
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: Node::File {
+                            digest,
+                            size: payload.len() as u64,
+                            executable: false,
+                        },
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        fn register_branch_node(
+            name: &str,
+            tag: &str,
+            rev: &str,
+            input_drvs: &[(StorePath<String>, &str)],
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let mut outputs = BTreeMap::new();
+            outputs.insert("out".to_string(), Output {
+                path: None,
+                ca_hash: None,
+            });
+            let mut environment = BTreeMap::new();
+            environment.insert("name".to_string(), name.into());
+            environment.insert("system".to_string(), "x86_64-linux".into());
+            environment.insert("builder".to_string(), "/bin/sh".into());
+            environment.insert("out".to_string(), "".into());
+            environment.insert("NODE_TAG".to_string(), tag.into());
+            environment.insert("BRANCH_REV".to_string(), rev.into());
+
+            let mut input_derivations = BTreeMap::new();
+            for (dp, on) in input_drvs {
+                input_derivations.entry(dp.clone()).or_insert_with(BTreeSet::new).insert(on.to_string());
+            }
+
+            let mut drv = Derivation {
+                arguments: vec!["-c".into(), format!("echo {name}-{rev} > $out")],
+                builder: "/bin/sh".to_string(),
+                environment,
+                input_derivations,
+                input_sources: BTreeSet::new(),
+                outputs,
+                system: "x86_64-linux".to_string(),
+            };
+            let hdm = drv.hash_derivation_modulo(|parent_path| {
+                kp.get_hdm_by_drv_path(&parent_path.to_absolute_path()).expect("parent should be in known_paths")
+            });
+            drv.calculate_output_paths(name, &hdm).unwrap();
+            let drv_path = drv.calculate_derivation_path(name).unwrap();
+            kp.insert(drv_path.clone(), hdm, drv, false, None);
+            drv_path
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bs = Arc::new(MemoryBlobService::default());
+        let ds = Arc::new(tmp_ds());
+        let pis: Arc<dyn PathInfoService> = Arc::new(test_pis());
+        let executed_nodes = Arc::new(Mutex::new(Vec::new()));
+        let payload_by_tag = Arc::new(Mutex::new(BTreeMap::from([
+            ("A-main".to_string(), b"libA-branch-main".to_vec()),
+            ("A-feat".to_string(), b"libA-branch-feat-DIFFERENT".to_vec()),
+            ("B".to_string(), b"downstream-B-output".to_vec()),
+        ])));
+
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+        let a_main = register_branch_node("upstream-a", "A-main", "main", &[], &mut kp);
+        let b_main = register_branch_node("downstream-b", "B", "b-v1", &[(a_main.clone(), "out")], &mut kp);
+        let a_feat = register_branch_node("upstream-a", "A-feat", "feat", &[], &mut kp);
+        let b_feat = register_branch_node("downstream-b", "B", "b-v1", &[(a_feat.clone(), "out")], &mut kp);
+
+        // Pre-populate store cache with `A-feat` (e.g. fetched from remote cache or built on
+        // another builder without recording it into this builder's CA realization store).
+        let mut cache_populator = Builder::with_state_dir(
+            Arc::clone(&bs) as Arc<dyn BlobService>,
+            Arc::clone(&ds) as Arc<dyn DirectoryService>,
+            BranchAwareService {
+                blob_service: (*bs).clone(),
+                executed_nodes: Arc::new(Mutex::new(Vec::new())),
+                payload_by_tag: Arc::clone(&payload_by_tag),
+            },
+            Arc::clone(&pis),
+            tmp.path().join("store"),
+            None,
+            None,
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        );
+        cache_populator.build(&a_feat, &mut kp).await.unwrap();
+
+        let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
+        let mut builder = Builder::with_state_dir(
+            Arc::clone(&bs) as Arc<dyn BlobService>,
+            Arc::clone(&ds) as Arc<dyn DirectoryService>,
+            BranchAwareService {
+                blob_service: (*bs).clone(),
+                executed_nodes: Arc::clone(&executed_nodes),
+                payload_by_tag: Arc::clone(&payload_by_tag),
+            },
+            Arc::clone(&pis),
+            tmp.path().join("store"),
+            None,
+            None,
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_ca_realization_store(Arc::clone(&ca_store));
+
+        // 1. Build branch `main`: A-main and B both build; B records dep_ca_fingerprint(A-main).
+        let out_main = builder.build(&b_main, &mut kp).await.unwrap();
+        assert!(!out_main.cached);
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A-main".to_string(), "B".to_string()]);
+        let _ = builder.take_ca_early_cutoff_decisions();
+
+        // 2. Switch to branch `feat`: A-feat hits the store cache with a DIFFERENT output_ca_blake3!
+        //    - A-feat MUST NOT be labeled CutoffHit!
+        //    - Downstream B MUST rebuild (dependency CA fingerprint mismatch)!
+        executed_nodes.lock().unwrap().clear();
+        let out_feat = builder.build(&b_feat, &mut kp).await.unwrap();
+        assert!(!out_feat.cached, "downstream B MUST rebuild on branch-switch cache hit with different upstream CA");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["B".to_string()]);
+
+        let decisions_feat = builder.take_ca_early_cutoff_decisions();
+        let a_feat_abs = a_feat.to_absolute_path();
+        let a_feat_decision = decisions_feat
+            .get(&(a_feat_abs, "out".to_string()))
+            .expect("cache-hit upstream A-feat must record an explicit early-cutoff decision");
+        assert!(
+            !a_feat_decision.is_cutoff_hit(),
+            "store cache hit on different branch/output must NEVER be labeled CutoffHit, got {a_feat_decision:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ca_early_cutoff_abi_surface_skips_library_interface_never_skips_executable_or_link() {
+        struct LibraryAndLinkService {
+            blob_service: MemoryBlobService,
+            directory_service: RedbDirectoryService,
+            executed_nodes: Arc<Mutex<Vec<String>>>,
+            /// Node tag -> `(optional lib.rmeta bytes, body/binary bytes)`.
+            artifacts: Arc<Mutex<BTreeMap<String, (Option<Vec<u8>>, Vec<u8>)>>>,
+        }
+
+        #[async_trait]
+        impl BuildService for LibraryAndLinkService {
+            async fn do_build(&self, request: BuildRequest) -> std::io::Result<BuildResult> {
+                let tag = request
+                    .environment_vars
+                    .iter()
+                    .find(|v| v.key == "UNIT_TAG")
+                    .and_then(|v| std::str::from_utf8(&v.value).ok())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.executed_nodes.lock().unwrap().push(tag.clone());
+                let (rmeta_opt, body_bytes) = self.artifacts.lock().unwrap().get(&tag).cloned().unwrap();
+
+                let node = if let Some(rmeta_bytes) = rmeta_opt {
+                    let mut w1 = BlobService::open_write(&self.blob_service).await;
+                    w1.write_all(&rmeta_bytes).await.unwrap();
+                    let d1 = w1.close().await.unwrap();
+
+                    let mut w2 = BlobService::open_write(&self.blob_service).await;
+                    w2.write_all(&body_bytes).await.unwrap();
+                    let d2 = w2.close().await.unwrap();
+
+                    let mut dir = snix_castore::Directory::new();
+                    dir.add("lib.rmeta".try_into().unwrap(), Node::File {
+                        digest: d1,
+                        size: rmeta_bytes.len() as u64,
+                        executable: false,
+                    })
+                    .unwrap();
+                    dir.add("lib.rlib".try_into().unwrap(), Node::File {
+                        digest: d2,
+                        size: body_bytes.len() as u64,
+                        executable: false,
+                    })
+                    .unwrap();
+                    let digest = dir.digest();
+                    let size = dir.size();
+                    self.directory_service.put(dir).await.unwrap();
+                    Node::Directory { digest, size }
+                } else {
+                    let mut w = BlobService::open_write(&self.blob_service).await;
+                    w.write_all(&body_bytes).await.unwrap();
+                    let digest = w.close().await.unwrap();
+                    Node::File {
+                        digest,
+                        size: body_bytes.len() as u64,
+                        executable: true,
+                    }
+                };
+
+                let outputs = request
+                    .outputs
+                    .iter()
+                    .map(|_| BuildOutput {
+                        node: node.clone(),
+                        output_needles: BTreeSet::new(),
+                    })
+                    .collect();
+                Ok(BuildResult {
+                    outputs,
+                    log: None,
+                    timing: None,
+                })
+            }
+        }
+
+        fn register_chain_node(
+            name: &str,
+            tag: &str,
+            rev: &str,
+            artifact_kind: Option<&str>,
+            input_drvs: &[(StorePath<String>, &str)],
+            kp: &mut crate::registry::DerivationRegistry,
+        ) -> StorePath<String> {
+            let mut outputs = BTreeMap::new();
+            outputs.insert("out".to_string(), Output {
+                path: None,
+                ca_hash: None,
+            });
+            let mut environment = BTreeMap::new();
+            environment.insert("name".to_string(), name.into());
+            environment.insert("system".to_string(), "x86_64-linux".into());
+            environment.insert("builder".to_string(), "/bin/sh".into());
+            environment.insert("out".to_string(), "".into());
+            environment.insert("UNIT_TAG".to_string(), tag.into());
+            environment.insert("REV".to_string(), rev.into());
+            // Hostile static caller env var MUST be ignored and MUST NEVER authorize skipping!
+            environment.insert(crate::ca_early_cutoff::CA_ABI_DIGEST_ENV_KEY.to_string(), "spoofed-static-abi".into());
+            if let Some(kind) = artifact_kind {
+                environment.insert(crate::ca_early_cutoff::CA_NODE_ARTIFACT_KIND_ENV_KEY.to_string(), kind.into());
+            }
+
+            let mut input_derivations = BTreeMap::new();
+            for (dp, on) in input_drvs {
+                input_derivations.entry(dp.clone()).or_insert_with(BTreeSet::new).insert(on.to_string());
+            }
+
+            let mut drv = Derivation {
+                arguments: vec!["-c".into(), format!("echo {name}-{rev} > $out")],
+                builder: "/bin/sh".to_string(),
+                environment,
+                input_derivations,
+                input_sources: BTreeSet::new(),
+                outputs,
+                system: "x86_64-linux".to_string(),
+            };
+            let hdm = drv.hash_derivation_modulo(|parent_path| {
+                kp.get_hdm_by_drv_path(&parent_path.to_absolute_path()).expect("parent should be in known_paths")
+            });
+            drv.calculate_output_paths(name, &hdm).unwrap();
+            let drv_path = drv.calculate_derivation_path(name).unwrap();
+            kp.insert(drv_path.clone(), hdm, drv, false, None);
+            drv_path
+        }
+
+        fn register_chain(rev_a: &str, kp: &mut crate::registry::DerivationRegistry) -> StorePath<String> {
+            // A (LibraryInterface) -> B (LibraryInterface) -> C (ExecutableOrLink, default)
+            let a = register_chain_node("lib-a", "A", rev_a, Some("library-interface"), &[], kp);
+            let b = register_chain_node("lib-b", "B", "b-v1", Some("library-interface"), &[(a, "out")], kp);
+            register_chain_node("bin-c", "C", "c-v1", None, &[(b, "out")], kp)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bs = MemoryBlobService::default();
+        let ds = tmp_ds();
+        let executed_nodes = Arc::new(Mutex::new(Vec::new()));
+        let artifacts = Arc::new(Mutex::new(BTreeMap::from([
+            ("A".to_string(), (Some(b"pub fn api() -> u32".to_vec()), b"rlib-A-body-v1".to_vec())),
+            ("B".to_string(), (Some(b"pub fn mid() -> u32".to_vec()), b"rlib-B-body-v1".to_vec())),
+            ("C".to_string(), (None, b"\x7fELF-bin-C-v1".to_vec())),
+        ])));
+        let ca_store = Arc::new(Mutex::new(crate::ca_early_cutoff::CaRealizationStore::new()));
+        let mut builder = Builder::new(
+            bs.clone(),
+            ds.clone(),
+            LibraryAndLinkService {
+                blob_service: bs,
+                directory_service: ds,
+                executed_nodes: Arc::clone(&executed_nodes),
+                artifacts: Arc::clone(&artifacts),
+            },
+            test_pis(),
+            tmp.path().join("store"),
+            nix_compat::store_path::STORE_DIR,
+            test_keypair(),
+            test_trusted_keys(),
+            true,
+            false,
+        )
+        .with_ca_realization_store(Arc::clone(&ca_store));
+        let mut kp = crate::registry::DerivationRegistry::new(nix_compat::store_path::STORE_DIR);
+
+        // 1. Cold build: A, B, C all execute.
+        let c_v1 = register_chain("a-v1", &mut kp);
+        builder.build(&c_v1, &mut kp).await.unwrap();
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string(), "B".to_string(), "C".to_string()]);
+
+        // 2. Internal implementation change in A (`lib.rlib` changes, measured `lib.rmeta` unchanged):
+        //    - A rebuilds
+        //    - Intermediate LibraryInterface B SKIPS (measured .rmeta ABI matches!)
+        //    - Final ExecutableOrLink binary C MUST REBUILD (NEVER skips when output_ca_blake3 changed!)
+        executed_nodes.lock().unwrap().clear();
+        artifacts
+            .lock()
+            .unwrap()
+            .insert("A".to_string(), (Some(b"pub fn api() -> u32".to_vec()), b"rlib-A-body-v2-refactored".to_vec()));
+        let c_v2 = register_chain("a-v2-impl-only", &mut kp);
+        let out_v2 = builder.build(&c_v2, &mut kp).await.unwrap();
+        assert!(!out_v2.cached, "ExecutableOrLink binary C MUST rebuild when upstream output_ca_blake3 changed");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string(), "C".to_string()]);
+
+        // 3. Public ABI change in A (`lib.rmeta` changes) even though hostile static MANTLE_CA_ABI_DIGEST
+        //    env var stayed "spoofed-static-abi": A, B, AND C must ALL rebuild!
+        executed_nodes.lock().unwrap().clear();
+        artifacts
+            .lock()
+            .unwrap()
+            .insert("A".to_string(), (Some(b"pub fn api() -> u64".to_vec()), b"rlib-A-body-v3-abi-break".to_vec()));
+        artifacts
+            .lock()
+            .unwrap()
+            .insert("B".to_string(), (Some(b"pub fn mid() -> u64".to_vec()), b"rlib-B-body-v3".to_vec()));
+        let c_v3 = register_chain("a-v3-abi-break", &mut kp);
+        let out_v3 = builder.build(&c_v3, &mut kp).await.unwrap();
+        assert!(!out_v3.cached);
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string(), "B".to_string(), "C".to_string()]);
+
+        // 4. Comment-only edit in A (both `lib.rmeta` and `lib.rlib` byte-identical to v3 -> ExactOutput):
+        //    A rebuilds, and BOTH B and ExecutableOrLink C skip!
+        executed_nodes.lock().unwrap().clear();
+        let c_v4 = register_chain("a-v4-comment-only", &mut kp);
+        let out_v4 = builder.build(&c_v4, &mut kp).await.unwrap();
+        assert!(out_v4.cached, "ExecutableOrLink C may skip when upstream output_ca_blake3 is byte-identical");
+        assert_eq!(*executed_nodes.lock().unwrap(), vec!["A".to_string()]);
     }
 
     #[tokio::test]

@@ -36,11 +36,29 @@ pub const CA_REALIZATION_SCHEMA: &str = "mantle.ca-realization.v1";
 /// Domain separator for downstream dependency CA fingerprints.
 pub const CA_DEP_FINGERPRINT_DOMAIN: &str = "mantle.ca-dep-fingerprint.v1";
 
-/// Optional derivation environment key declaring an explicit public ABI surface digest.
+/// Domain separator for measured public ABI surface digests computed from output artifacts.
+pub const CA_ABI_SURFACE_DOMAIN: &str = "mantle.ca-abi-surface.v1";
+
+/// Legacy derivation environment key for ABI digest declarations.
+///
+/// NOTE: Orchestration MUST NOT blindly trust a static caller environment variable as an
+/// `AbiSurface` skip on final link/binary nodes; ABI digests must be measured from actual
+/// produced output artifacts via [`compute_output_abi_digest`] /
+/// [`compute_abi_digest_from_artifacts`].
 pub const CA_ABI_DIGEST_ENV_KEY: &str = "MANTLE_CA_ABI_DIGEST";
 
+/// Optional derivation environment key declaring the [`NodeArtifactKind`] of a build node
+/// (`"library-interface"` for [`NodeArtifactKind::LibraryInterface`]; any other value or
+/// absence fails closed to [`NodeArtifactKind::ExecutableOrLink`]).
+pub const CA_NODE_ARTIFACT_KIND_ENV_KEY: &str = "MANTLE_CA_NODE_ARTIFACT_KIND";
+
+/// Optional derivation environment key declaring colon- or comma-separated relative output
+/// subpaths of ABI interface artifacts (e.g. `"lib.rmeta"` or `"lib/libfoo.rmeta"`) to
+/// measure directly from produced output content.
+pub const CA_ABI_SUBPATHS_ENV_KEY: &str = "MANTLE_CA_ABI_SUBPATHS";
+
 /// Optional derivation environment key declaring a stable logical node identifier
-/// across edits that change the `.drv` path.
+/// tag included in the canonical self-input derivation hash.
 pub const CA_LOGICAL_NODE_ID_ENV_KEY: &str = "MANTLE_CA_LOGICAL_NODE_ID";
 
 /// Maximum serialized realization store file size read from disk (64 MiB).
@@ -48,6 +66,14 @@ pub const MAX_CA_STORE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum number of DAG nodes processed in a single early-cutoff propagation pass.
 pub const MAX_DAG_EARLY_CUTOFF_NODES: usize = 65_536;
+
+/// Maximum number of ABI interface artifact files hashed in a single [`compute_output_abi_digest`]
+/// call.
+pub const MAX_ABI_ARTIFACT_FILES: usize = 4_096;
+
+/// Maximum total ABI interface artifact bytes hashed in a single [`compute_output_abi_digest`] call
+/// (64 MiB).
+pub const MAX_ABI_ARTIFACT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Lookup key identifying a content-addressed build output realization.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -91,12 +117,62 @@ pub struct QuorumPolicy {
     pub trusted_verifying_keys_hex: BTreeSet<String>,
 }
 
+/// Classification of a build node's produced artifact for early-cutoff soundness.
+///
+/// Defaults fail-closed to [`NodeArtifactKind::ExecutableOrLink`]: only byte-identical
+/// [`CutoffMatchKind::ExactOutput`] may skip link/binary nodes.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize
+)]
+pub enum NodeArtifactKind {
+    /// Intermediate library compilation unit whose downstream library consumers depend
+    /// on its measured public ABI interface (e.g. `.rmeta` / header interface).
+    LibraryInterface,
+    /// Final binary, executable, or link node (fail-closed default).
+    /// Only [`CutoffMatchKind::ExactOutput`] may authorize early cutoff;
+    /// [`CutoffMatchKind::AbiSurface`] is strictly forbidden.
+    #[default]
+    ExecutableOrLink,
+}
+
+impl NodeArtifactKind {
+    /// Parse from a derivation environment value, failing closed to [`Self::ExecutableOrLink`].
+    #[must_use]
+    pub fn parse_fail_closed(raw: &str) -> Self {
+        match raw.trim() {
+            "library-interface" | "LibraryInterface" | "library_interface" => Self::LibraryInterface,
+            _ => Self::ExecutableOrLink,
+        }
+    }
+
+    /// Returns `true` iff `matched_via` is sound for skipping a node of this kind.
+    #[must_use]
+    pub fn permits_cutoff_match(self, matched_via: CutoffMatchKind) -> bool {
+        match (self, matched_via) {
+            (_, CutoffMatchKind::ExactOutput) => true,
+            (Self::LibraryInterface, CutoffMatchKind::AbiSurface) => true,
+            (Self::ExecutableOrLink, CutoffMatchKind::AbiSurface) => false,
+        }
+    }
+}
+
 /// Reason a rebuilt output satisfied content-addressed early cutoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CutoffMatchKind {
     /// The rebuilt output produced the exact same `output_ca_blake3` digest.
     ExactOutput,
-    /// The rebuilt output bytes changed, but the non-empty public `abi_digest` stayed identical.
+    /// The rebuilt output bytes changed, but the non-empty measured public `abi_digest`
+    /// stayed identical (only permitted for [`NodeArtifactKind::LibraryInterface`] nodes).
     AbiSurface,
 }
 
@@ -199,6 +275,10 @@ pub struct DagBuildNode {
     pub output_name: String,
     /// Direct upstream dependency `node_id`s in the build DAG.
     pub dependencies: Vec<String>,
+    /// Artifact classification controlling whether `AbiSurface` skips are permitted.
+    /// Defaults fail-closed to [`NodeArtifactKind::ExecutableOrLink`].
+    #[serde(default)]
+    pub artifact_kind: NodeArtifactKind,
 }
 
 /// Observed rebuild outcome for an upstream DAG node.
@@ -443,12 +523,37 @@ pub fn verify_quorum_attestations(realization: &CaRealization, policy: &QuorumPo
 }
 
 /// Evaluate whether a rebuilt output satisfies content-addressed early cutoff against
-/// a previous [`CaRealization`] and optional [`QuorumPolicy`].
+/// a previous [`CaRealization`] and optional [`QuorumPolicy`], defaulting fail-closed
+/// to [`NodeArtifactKind::ExecutableOrLink`] (exact-output cutoff only).
 #[must_use]
 pub fn evaluate_early_cutoff(
     prev: Option<&CaRealization>,
     current_output_ca_blake3: &str,
     current_abi_digest: Option<&str>,
+    policy: Option<&QuorumPolicy>,
+) -> EarlyCutoffDecision {
+    evaluate_early_cutoff_for_node(
+        prev,
+        current_output_ca_blake3,
+        current_abi_digest,
+        NodeArtifactKind::ExecutableOrLink,
+        policy,
+    )
+}
+
+/// Evaluate whether a rebuilt output satisfies content-addressed early cutoff for a
+/// specific [`NodeArtifactKind`], previous [`CaRealization`], and optional [`QuorumPolicy`].
+///
+/// Soundness invariants:
+/// - [`NodeArtifactKind::ExecutableOrLink`] ONLY accepts [`CutoffMatchKind::ExactOutput`].
+/// - [`NodeArtifactKind::LibraryInterface`] accepts [`CutoffMatchKind::ExactOutput`] or a non-empty
+///   measured [`CutoffMatchKind::AbiSurface`] match.
+#[must_use]
+pub fn evaluate_early_cutoff_for_node(
+    prev: Option<&CaRealization>,
+    current_output_ca_blake3: &str,
+    current_abi_digest: Option<&str>,
+    artifact_kind: NodeArtifactKind,
     policy: Option<&QuorumPolicy>,
 ) -> EarlyCutoffDecision {
     let Some(previous) = prev else {
@@ -491,7 +596,8 @@ pub fn evaluate_early_cutoff(
         };
     }
 
-    if let (Some(prev_abi), Some(curr_abi)) = (previous.abi_digest.as_deref(), current_abi_digest)
+    if artifact_kind.permits_cutoff_match(CutoffMatchKind::AbiSurface)
+        && let (Some(prev_abi), Some(curr_abi)) = (previous.abi_digest.as_deref(), current_abi_digest)
         && !prev_abi.is_empty()
         && !curr_abi.is_empty()
         && prev_abi == curr_abi
@@ -502,8 +608,169 @@ pub fn evaluate_early_cutoff(
         };
     }
 
+    if !artifact_kind.permits_cutoff_match(CutoffMatchKind::AbiSurface) {
+        return EarlyCutoffDecision::RebuildRequired {
+            reason: "output CA digest changed; ExecutableOrLink nodes require ExactOutput".to_string(),
+        };
+    }
+
     EarlyCutoffDecision::RebuildRequired {
         reason: "rebuilt output CA digest and public ABI digest both changed".to_string(),
+    }
+}
+
+/// Returns `true` iff `rel_path` identifies a public ABI interface artifact file
+/// (e.g. Rust `.rmeta`, C/C++ headers `.h`/`.hpp`/`.hh`/`.hxx`, `.modulemap`, `.abi`,
+/// `.d.ts`, `.pyi`). Rejects empty paths, absolute paths, traversal components, and
+/// non-interface artifacts such as `.rlib`, `.a`, `.so`, `.o`, or executables.
+#[must_use]
+pub fn is_abi_interface_artifact_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for component in normalized.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return false;
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        ".rmeta",
+        ".h",
+        ".hpp",
+        ".hh",
+        ".hxx",
+        ".modulemap",
+        ".abi",
+        ".d.ts",
+        ".pyi",
+    ];
+    ALLOWED_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix) && lower.len() > suffix.len())
+}
+
+/// Compute a canonical domain-separated BLAKE3 ABI surface digest from measured
+/// `(relative_path, bytes)` interface artifacts.
+///
+/// Only entries whose `relative_path` passes [`is_abi_interface_artifact_path`] are
+/// admitted. Returns `None` fail-closed when no valid ABI interface artifacts exist.
+#[must_use]
+pub fn compute_abi_digest_from_artifacts<'a>(
+    artifacts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Option<String> {
+    let mut ordered: BTreeMap<String, &'a [u8]> = BTreeMap::new();
+    for (raw_path, bytes) in artifacts {
+        if !is_abi_interface_artifact_path(raw_path) {
+            continue;
+        }
+        let normalized = raw_path.trim().replace('\\', "/");
+        ordered.insert(normalized, bytes);
+    }
+    if ordered.is_empty() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CA_ABI_SURFACE_DOMAIN.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&(ordered.len() as u64).to_le_bytes());
+    for (rel_path, bytes) in ordered {
+        hasher.update(&(rel_path.len() as u64).to_le_bytes());
+        hasher.update(rel_path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+        hasher.update(&[0]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// Measure a canonical public ABI surface digest directly from produced output artifact(s)
+/// on disk (a single interface file such as `libfoo.rmeta` / `foo.h`, or an output directory
+/// containing interface files).
+///
+/// Symlinks are skipped fail-closed, traversal is bounded by [`MAX_ABI_ARTIFACT_FILES`] and
+/// [`MAX_ABI_ARTIFACT_TOTAL_BYTES`], and returns `Ok(None)` when no public ABI interface
+/// artifacts exist.
+pub fn compute_output_abi_digest(output_path: &Path) -> Result<Option<String>, std::io::Error> {
+    let root_meta = std::fs::symlink_metadata(output_path)?;
+    if root_meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let mut collected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+
+    if root_meta.is_file() {
+        let Some(name) = output_path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        if !is_abi_interface_artifact_path(name) {
+            return Ok(None);
+        }
+        if root_meta.len() > MAX_ABI_ARTIFACT_TOTAL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("ABI interface artifact exceeds {} byte limit", MAX_ABI_ARTIFACT_TOTAL_BYTES),
+            ));
+        }
+        let bytes = std::fs::read(output_path)?;
+        collected.insert(name.to_string(), bytes);
+    } else if root_meta.is_dir() {
+        let mut stack: Vec<(std::path::PathBuf, String)> = vec![(output_path.to_path_buf(), String::new())];
+        while let Some((dir_path, rel_prefix)) = stack.pop() {
+            let mut entries: Vec<_> = std::fs::read_dir(&dir_path)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let meta = std::fs::symlink_metadata(entry.path())?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let rel = if rel_prefix.is_empty() {
+                    file_name
+                } else {
+                    format!("{rel_prefix}/{file_name}")
+                };
+                if meta.is_dir() {
+                    stack.push((entry.path(), rel));
+                } else if meta.is_file() && is_abi_interface_artifact_path(&rel) {
+                    if collected.len() >= MAX_ABI_ARTIFACT_FILES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("ABI interface artifact file count exceeds {}", MAX_ABI_ARTIFACT_FILES),
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if total_bytes > MAX_ABI_ARTIFACT_TOTAL_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("ABI interface artifact bytes exceed {} byte limit", MAX_ABI_ARTIFACT_TOTAL_BYTES),
+                        ));
+                    }
+                    let bytes = std::fs::read(entry.path())?;
+                    collected.insert(rel, bytes);
+                }
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+
+    Ok(compute_abi_digest_from_artifacts(
+        collected.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())),
+    ))
+}
+
+/// Format a dependency's effective interface token for `LibraryInterface` ABI
+/// fingerprinting: `"abi:<digest>"` when a non-empty measured ABI digest exists,
+/// or `"exact:<output_ca>"` otherwise.
+#[must_use]
+pub fn dep_abi_interface_token(output_ca_blake3: &str, measured_abi_digest: Option<&str>) -> String {
+    match measured_abi_digest.filter(|abi| !abi.is_empty()) {
+        Some(abi) => format!("abi:{abi}"),
+        None => format!("exact:{output_ca_blake3}"),
     }
 }
 
@@ -522,19 +789,36 @@ pub fn compute_downstream_dep_ca_fingerprint(dep_outputs: &BTreeMap<String, Stri
     hasher.finalize().to_hex().to_string()
 }
 
+type AttestationSetKey = (CaRealizationKey, String, Option<String>);
+
+fn merge_distinct_attestation(attestations: &mut Vec<CaAttestation>, candidate: CaAttestation) {
+    let already_present = attestations.iter().any(|existing_att| {
+        existing_att.verifying_key_hex.trim().eq_ignore_ascii_case(candidate.verifying_key_hex.trim())
+    });
+    if !already_present {
+        attestations.push(candidate);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedCaRealizationStore {
     schema: String,
     realizations: Vec<CaRealization>,
     #[serde(default)]
+    candidate_realizations: Vec<CaRealization>,
+    #[serde(default)]
     downstream_dep_ca_fingerprints: BTreeMap<String, String>,
+    #[serde(default)]
+    downstream_dep_abi_fingerprints: BTreeMap<String, String>,
 }
 
 /// In-memory content-addressed realization store with optional atomic JSON persistence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaRealizationStore {
     realizations: BTreeMap<CaRealizationKey, CaRealization>,
+    attestation_sets: BTreeMap<AttestationSetKey, Vec<CaAttestation>>,
     downstream_dep_ca_fingerprints: BTreeMap<String, String>,
+    downstream_dep_abi_fingerprints: BTreeMap<String, String>,
 }
 
 impl CaRealizationStore {
@@ -544,27 +828,68 @@ impl CaRealizationStore {
         Self::default()
     }
 
-    /// Look up a realization by `(input_drv_blake3, output_name)`.
+    fn sync_attestation_set(&mut self, realization: &CaRealization) {
+        let set_key = (realization.key.clone(), realization.output_ca_blake3.clone(), realization.abi_digest.clone());
+        let entry = self.attestation_sets.entry(set_key).or_default();
+        for att in &realization.attestations {
+            merge_distinct_attestation(entry, att.clone());
+        }
+    }
+
+    /// Look up the latest realization by `(input_drv_blake3, output_name)`.
     #[must_use]
     pub fn get(&self, key: &CaRealizationKey) -> Option<&CaRealization> {
         self.realizations.get(key)
     }
 
+    /// Look up the accumulated realization for a specific `(key, output_ca_blake3, abi_digest)`
+    /// tuple, even if another `output_ca_blake3` was subsequently recorded for `key`.
+    #[must_use]
+    pub fn get_for_output(
+        &self,
+        key: &CaRealizationKey,
+        output_ca_blake3: &str,
+        abi_digest: Option<&str>,
+    ) -> Option<CaRealization> {
+        let set_key = (key.clone(), output_ca_blake3.to_string(), abi_digest.map(str::to_string));
+        if let Some(attestations) = self.attestation_sets.get(&set_key) {
+            return Some(CaRealization {
+                key: key.clone(),
+                output_ca_blake3: output_ca_blake3.to_string(),
+                abi_digest: abi_digest.map(str::to_string),
+                attestations: attestations.clone(),
+            });
+        }
+        self.realizations
+            .get(key)
+            .filter(|existing| {
+                existing.output_ca_blake3 == output_ca_blake3 && existing.abi_digest.as_deref() == abi_digest
+            })
+            .cloned()
+    }
+
     /// Insert or replace a realization without policy checks.
     pub fn insert(&mut self, realization: CaRealization) -> Option<CaRealization> {
+        self.sync_attestation_set(&realization);
         self.realizations.insert(realization.key.clone(), realization)
     }
 
     /// Verify a realization against `policy` fail-closed before inserting it into the store.
     pub fn insert_verified(&mut self, realization: CaRealization, policy: &QuorumPolicy) -> Result<usize, QuorumError> {
         let verified = verify_quorum_attestations(&realization, policy)?;
+        self.sync_attestation_set(&realization);
         self.realizations.insert(realization.key.clone(), realization);
         Ok(verified)
     }
 
-    /// Upsert a realization and attach `attestation`. If an existing realization for `key`
-    /// already matches `output_ca_blake3` and `abi_digest`, distinct attestations are
-    /// accumulated rather than overwritten.
+    /// Upsert a realization and attach `attestation`.
+    ///
+    /// Attestations are tracked per `(key, output_ca_blake3, abi_digest)` set:
+    /// - Distinct signers attesting the SAME `(key, output_ca_blake3, abi_digest)` accumulate
+    ///   cleanly to satisfy `M`-of-`N` quorum policies.
+    /// - When `output_ca_blake3` (or `abi_digest`) changes, attestations are kept cleanly isolated
+    ///   per output digest so stale signers never pollute a different output and interleaved
+    ///   outputs never clobber an accumulating quorum.
     pub fn upsert_with_attestation(
         &mut self,
         key: CaRealizationKey,
@@ -572,23 +897,26 @@ impl CaRealizationStore {
         abi_digest: Option<String>,
         attestation: CaAttestation,
     ) {
-        if let Some(existing) = self.realizations.get_mut(&key)
+        let set_key = (key.clone(), output_ca_blake3.clone(), abi_digest.clone());
+        if let Some(existing) = self.realizations.get(&key)
             && existing.output_ca_blake3 == output_ca_blake3
             && existing.abi_digest == abi_digest
         {
-            let already_present = existing.attestations.iter().any(|existing_att| {
-                existing_att.verifying_key_hex.eq_ignore_ascii_case(&attestation.verifying_key_hex)
-            });
-            if !already_present {
-                existing.attestations.push(attestation);
+            let existing_atts = existing.attestations.clone();
+            let entry = self.attestation_sets.entry(set_key.clone()).or_default();
+            for att in existing_atts {
+                merge_distinct_attestation(entry, att);
             }
-            return;
         }
+        let entry = self.attestation_sets.entry(set_key).or_default();
+        merge_distinct_attestation(entry, attestation);
+        let merged_attestations = entry.clone();
+
         self.realizations.insert(key.clone(), CaRealization {
             key,
             output_ca_blake3,
             abi_digest,
-            attestations: vec![attestation],
+            attestations: merged_attestations,
         });
     }
 
@@ -610,13 +938,13 @@ impl CaRealizationStore {
         &self.realizations
     }
 
-    /// Look up the stored downstream dependency CA fingerprint for a DAG node.
+    /// Look up the stored downstream exact dependency CA fingerprint for a node.
     #[must_use]
     pub fn downstream_dep_ca_fingerprint(&self, node_id: &str) -> Option<&str> {
         self.downstream_dep_ca_fingerprints.get(node_id).map(String::as_str)
     }
 
-    /// Compute and persist the canonical downstream dependency CA fingerprint for `node_id`.
+    /// Compute and persist the canonical downstream exact dependency CA fingerprint for `node_id`.
     pub fn record_downstream_dep_ca_fingerprint(
         &mut self,
         node_id: impl Into<String>,
@@ -624,6 +952,24 @@ impl CaRealizationStore {
     ) -> String {
         let fingerprint = compute_downstream_dep_ca_fingerprint(dep_outputs);
         self.downstream_dep_ca_fingerprints.insert(node_id.into(), fingerprint.clone());
+        fingerprint
+    }
+
+    /// Look up the stored downstream ABI dependency fingerprint for a `LibraryInterface` node.
+    #[must_use]
+    pub fn downstream_dep_abi_fingerprint(&self, node_id: &str) -> Option<&str> {
+        self.downstream_dep_abi_fingerprints.get(node_id).map(String::as_str)
+    }
+
+    /// Compute and persist the canonical downstream ABI dependency fingerprint for a
+    /// `LibraryInterface` `node_id`.
+    pub fn record_downstream_dep_abi_fingerprint(
+        &mut self,
+        node_id: impl Into<String>,
+        dep_abi_outputs: &BTreeMap<String, String>,
+    ) -> String {
+        let fingerprint = compute_downstream_dep_ca_fingerprint(dep_abi_outputs);
+        self.downstream_dep_abi_fingerprints.insert(node_id.into(), fingerprint.clone());
         fingerprint
     }
 
@@ -644,20 +990,26 @@ impl CaRealizationStore {
                 expected: CA_REALIZATION_SCHEMA,
             });
         }
-        let mut realizations = BTreeMap::new();
+        let mut store = Self {
+            realizations: BTreeMap::new(),
+            attestation_sets: BTreeMap::new(),
+            downstream_dep_ca_fingerprints: persisted.downstream_dep_ca_fingerprints,
+            downstream_dep_abi_fingerprints: persisted.downstream_dep_abi_fingerprints,
+        };
+        for candidate in persisted.candidate_realizations {
+            store.sync_attestation_set(&candidate);
+        }
         for item in persisted.realizations {
             let key = item.key.clone();
-            if realizations.insert(key.clone(), item).is_some() {
+            store.sync_attestation_set(&item);
+            if store.realizations.insert(key.clone(), item).is_some() {
                 return Err(CaStoreError::DuplicateKey {
                     input_drv_blake3: key.input_drv_blake3,
                     output_name: key.output_name,
                 });
             }
         }
-        Ok(Self {
-            realizations,
-            downstream_dep_ca_fingerprints: persisted.downstream_dep_ca_fingerprints,
-        })
+        Ok(store)
     }
 
     /// Persist the store atomically via same-directory temp file + `sync_all` + atomic rename.
@@ -668,10 +1020,22 @@ impl CaRealizationStore {
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
 
+        let candidate_realizations = self
+            .attestation_sets
+            .iter()
+            .map(|((key, output_ca_blake3, abi_digest), attestations)| CaRealization {
+                key: key.clone(),
+                output_ca_blake3: output_ca_blake3.clone(),
+                abi_digest: abi_digest.clone(),
+                attestations: attestations.clone(),
+            })
+            .collect();
         let persisted = PersistedCaRealizationStore {
             schema: CA_REALIZATION_SCHEMA.to_string(),
             realizations: self.realizations.values().cloned().collect(),
+            candidate_realizations,
             downstream_dep_ca_fingerprints: self.downstream_dep_ca_fingerprints.clone(),
+            downstream_dep_abi_fingerprints: self.downstream_dep_abi_fingerprints.clone(),
         };
         let encoded = serde_json::to_vec_pretty(&persisted)?;
 
@@ -687,9 +1051,16 @@ impl CaRealizationStore {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PropagatedStatus {
-    Cutoff,
+    ExactCutoff {
+        output_ca_blake3: String,
+        abi_digest: Option<String>,
+    },
+    AbiSurfaceCutoff {
+        reused_output_ca_blake3: String,
+        abi_digest: Option<String>,
+    },
     Changed,
 }
 
@@ -748,11 +1119,13 @@ fn topological_order_indices(nodes: &[DagBuildNode]) -> (Vec<usize>, BTreeSet<us
 
 /// Propagate content-addressed early-cutoff decisions across a topological build DAG.
 ///
-/// Downstream nodes whose upstream dependencies ALL resolved to `CutoffHit` (and that have
-/// a prior realization recorded in `realizations`) are classified as
+/// Downstream nodes whose upstream dependencies ALL resolved to an admissible `CutoffHit`,
+/// whose stored downstream dependency CA fingerprint matches the realized upstream outputs,
+/// and that have a prior realization recorded in `realizations` are classified as
 /// [`DagNodeAction::SkipEarlyCutoff`]. Any node with a genuinely changed dependency,
-/// quorum rejection, missing prior realization, or cyclic/unknown dependency fails closed
-/// to [`DagNodeAction::Rebuild`].
+/// forbidden `AbiSurface` skip on an [`NodeArtifactKind::ExecutableOrLink`] node,
+/// fingerprint mismatch, quorum rejection, missing prior realization, or cyclic/unknown
+/// dependency fails closed to [`DagNodeAction::Rebuild`].
 #[must_use]
 pub fn plan_dag_early_cutoff(
     nodes: &[DagBuildNode],
@@ -787,6 +1160,12 @@ pub fn plan_dag_early_cutoff_with_policy(
 
     for idx in ordered_indices {
         let node = &nodes[idx];
+        let prior_abi = realizations
+            .get(&CaRealizationKey {
+                input_drv_blake3: node.input_drv_blake3.clone(),
+                output_name: node.output_name.clone(),
+            })
+            .and_then(|r| r.abi_digest.clone());
         let (action, status) = if cyclic_indices.contains(&idx) {
             (
                 DagNodeAction::Rebuild {
@@ -799,13 +1178,37 @@ pub fn plan_dag_early_cutoff_with_policy(
                 UpstreamChangeStatus::CutoffHit(EarlyCutoffDecision::CutoffHit {
                     reused_output_ca_blake3,
                     matched_via,
-                }) => (
-                    DagNodeAction::SkipEarlyCutoff {
-                        reused_output_ca_blake3: Some(reused_output_ca_blake3.clone()),
-                        reason: format!("node hit early cutoff ({matched_via:?})"),
-                    },
-                    PropagatedStatus::Cutoff,
-                ),
+                }) => {
+                    if !node.artifact_kind.permits_cutoff_match(*matched_via) {
+                        (
+                            DagNodeAction::Rebuild {
+                                reason: format!(
+                                    "cutoff match {matched_via:?} is forbidden for {:?}",
+                                    node.artifact_kind
+                                ),
+                            },
+                            PropagatedStatus::Changed,
+                        )
+                    } else {
+                        let prop = match matched_via {
+                            CutoffMatchKind::ExactOutput => PropagatedStatus::ExactCutoff {
+                                output_ca_blake3: reused_output_ca_blake3.clone(),
+                                abi_digest: prior_abi,
+                            },
+                            CutoffMatchKind::AbiSurface => PropagatedStatus::AbiSurfaceCutoff {
+                                reused_output_ca_blake3: reused_output_ca_blake3.clone(),
+                                abi_digest: prior_abi,
+                            },
+                        };
+                        (
+                            DagNodeAction::SkipEarlyCutoff {
+                                reused_output_ca_blake3: Some(reused_output_ca_blake3.clone()),
+                                reason: format!("node hit early cutoff ({matched_via:?})"),
+                            },
+                            prop,
+                        )
+                    }
+                }
                 UpstreamChangeStatus::CutoffHit(EarlyCutoffDecision::RebuildRequired { reason }) => {
                     (DagNodeAction::Rebuild { reason: reason.clone() }, PropagatedStatus::Changed)
                 }
@@ -856,9 +1259,39 @@ fn evaluate_downstream_dag_node(
     realizations: &CaRealizationStore,
     policy: Option<&QuorumPolicy>,
 ) -> (DagNodeAction, PropagatedStatus) {
+    let mut exact_dep_outputs: BTreeMap<String, String> = BTreeMap::new();
+    let mut abi_dep_outputs: BTreeMap<String, String> = BTreeMap::new();
+    let mut any_dep_abi_only = false;
+
     for dep_id in &node.dependencies {
         match propagated.get(dep_id) {
-            Some(PropagatedStatus::Cutoff) => {}
+            Some(PropagatedStatus::ExactCutoff {
+                output_ca_blake3,
+                abi_digest,
+            }) => {
+                exact_dep_outputs.insert(dep_id.clone(), output_ca_blake3.clone());
+                abi_dep_outputs
+                    .insert(dep_id.clone(), dep_abi_interface_token(output_ca_blake3, abi_digest.as_deref()));
+            }
+            Some(PropagatedStatus::AbiSurfaceCutoff {
+                reused_output_ca_blake3,
+                abi_digest,
+            }) => {
+                if !node.artifact_kind.permits_cutoff_match(CutoffMatchKind::AbiSurface) {
+                    return (
+                        DagNodeAction::Rebuild {
+                            reason: format!(
+                                "upstream dependency '{dep_id}' matched only via AbiSurface, which is forbidden for {:?}",
+                                node.artifact_kind
+                            ),
+                        },
+                        PropagatedStatus::Changed,
+                    );
+                }
+                any_dep_abi_only = true;
+                abi_dep_outputs
+                    .insert(dep_id.clone(), dep_abi_interface_token(reused_output_ca_blake3, abi_digest.as_deref()));
+            }
             Some(PropagatedStatus::Changed) => {
                 return (
                     DagNodeAction::Rebuild {
@@ -891,6 +1324,30 @@ fn evaluate_downstream_dag_node(
         );
     };
 
+    if !node.dependencies.is_empty() {
+        if any_dep_abi_only {
+            let current_abi_fp = compute_downstream_dep_ca_fingerprint(&abi_dep_outputs);
+            if realizations.downstream_dep_abi_fingerprint(&node.node_id) != Some(current_abi_fp.as_str()) {
+                return (
+                    DagNodeAction::Rebuild {
+                        reason: "downstream dependency ABI CA fingerprint mismatch or missing".to_string(),
+                    },
+                    PropagatedStatus::Changed,
+                );
+            }
+        } else {
+            let current_exact_fp = compute_downstream_dep_ca_fingerprint(&exact_dep_outputs);
+            if realizations.downstream_dep_ca_fingerprint(&node.node_id) != Some(current_exact_fp.as_str()) {
+                return (
+                    DagNodeAction::Rebuild {
+                        reason: "downstream dependency CA fingerprint mismatch or missing".to_string(),
+                    },
+                    PropagatedStatus::Changed,
+                );
+            }
+        }
+    }
+
     if let Some(quorum_policy) = policy
         && let Err(err) = verify_quorum_attestations(prior, quorum_policy)
     {
@@ -902,12 +1359,28 @@ fn evaluate_downstream_dag_node(
         );
     }
 
+    let prop = if any_dep_abi_only {
+        PropagatedStatus::AbiSurfaceCutoff {
+            reused_output_ca_blake3: prior.output_ca_blake3.clone(),
+            abi_digest: prior.abi_digest.clone(),
+        }
+    } else {
+        PropagatedStatus::ExactCutoff {
+            output_ca_blake3: prior.output_ca_blake3.clone(),
+            abi_digest: prior.abi_digest.clone(),
+        }
+    };
+
     (
         DagNodeAction::SkipEarlyCutoff {
             reused_output_ca_blake3: Some(prior.output_ca_blake3.clone()),
-            reason: "all upstream dependencies hit early cutoff".to_string(),
+            reason: if any_dep_abi_only {
+                "all upstream dependencies matched via LibraryInterface AbiSurface".to_string()
+            } else {
+                "all upstream dependencies hit exact-output early cutoff".to_string()
+            },
         },
-        PropagatedStatus::Cutoff,
+        prop,
     )
 }
 
@@ -950,24 +1423,28 @@ mod tests {
                 input_drv_blake3: digest_hex("drv-A"),
                 output_name: "out".to_string(),
                 dependencies: vec![],
+                artifact_kind: NodeArtifactKind::LibraryInterface,
             },
             DagBuildNode {
                 node_id: "B".to_string(),
                 input_drv_blake3: digest_hex("drv-B"),
                 output_name: "out".to_string(),
                 dependencies: vec!["A".to_string()],
+                artifact_kind: NodeArtifactKind::LibraryInterface,
             },
             DagBuildNode {
                 node_id: "C".to_string(),
                 input_drv_blake3: digest_hex("drv-C"),
                 output_name: "out".to_string(),
                 dependencies: vec!["A".to_string()],
+                artifact_kind: NodeArtifactKind::LibraryInterface,
             },
             DagBuildNode {
                 node_id: "D".to_string(),
                 input_drv_blake3: digest_hex("drv-D"),
                 output_name: "out".to_string(),
                 dependencies: vec!["B".to_string(), "C".to_string()],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
         ];
 
@@ -983,6 +1460,29 @@ mod tests {
                 attestations: vec![],
             });
         }
+        store.record_downstream_dep_ca_fingerprint("B", &BTreeMap::from([("A".to_string(), digest_hex("out-A"))]));
+        store.record_downstream_dep_abi_fingerprint(
+            "B",
+            &BTreeMap::from([(
+                "A".to_string(),
+                dep_abi_interface_token(&digest_hex("out-A"), Some(&digest_hex("abi-A"))),
+            )]),
+        );
+        store.record_downstream_dep_ca_fingerprint("C", &BTreeMap::from([("A".to_string(), digest_hex("out-A"))]));
+        store.record_downstream_dep_abi_fingerprint(
+            "C",
+            &BTreeMap::from([(
+                "A".to_string(),
+                dep_abi_interface_token(&digest_hex("out-A"), Some(&digest_hex("abi-A"))),
+            )]),
+        );
+        store.record_downstream_dep_ca_fingerprint(
+            "D",
+            &BTreeMap::from([
+                ("B".to_string(), digest_hex("out-B")),
+                ("C".to_string(), digest_hex("out-C")),
+            ]),
+        );
         (nodes, store)
     }
 
@@ -1012,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn diamond_dag_skips_b_c_d_on_abi_surface_cutoff_hit() {
+    fn diamond_dag_abi_surface_skips_library_interfaces_but_rebuilds_final_link_node() {
         let (nodes, store) = make_diamond_dag();
         let prev_a = store
             .get(&CaRealizationKey {
@@ -1020,11 +1520,21 @@ mod tests {
                 output_name: "out".to_string(),
             })
             .unwrap();
-        // Output bytes changed, but public ABI digest stayed identical.
-        let decision_a = evaluate_early_cutoff(
+        // Default fail-closed ExecutableOrLink MUST reject AbiSurface when output bytes changed!
+        let fail_closed = evaluate_early_cutoff(
             Some(prev_a),
             &digest_hex("out-A-refactored-internal"),
             Some(&digest_hex("abi-A")),
+            None,
+        );
+        assert!(matches!(fail_closed, EarlyCutoffDecision::RebuildRequired { .. }));
+
+        // LibraryInterface permits AbiSurface when output bytes changed but measured ABI matched.
+        let decision_a = evaluate_early_cutoff_for_node(
+            Some(prev_a),
+            &digest_hex("out-A-refactored-internal"),
+            Some(&digest_hex("abi-A")),
+            NodeArtifactKind::LibraryInterface,
             None,
         );
         assert_eq!(decision_a, EarlyCutoffDecision::CutoffHit {
@@ -1035,8 +1545,12 @@ mod tests {
         let changed = BTreeMap::from([("A".to_string(), UpstreamChangeStatus::CutoffHit(decision_a))]);
         let plan = plan_dag_early_cutoff(&nodes, &changed, &store);
 
-        assert!(plan.rebuild_nodes.is_empty());
-        assert_eq!(plan.skipped_nodes, vec!["A", "B", "C", "D"]);
+        // LibraryInterface nodes A, B, C skip; ExecutableOrLink node D MUST rebuild!
+        assert_eq!(plan.skipped_nodes, vec!["A", "B", "C"]);
+        assert_eq!(plan.rebuild_nodes, vec!["D"]);
+        assert!(plan.node_actions["B"].is_skipped());
+        assert!(plan.node_actions["C"].is_skipped());
+        assert!(!plan.node_actions["D"].is_skipped());
     }
 
     #[test]
@@ -1049,7 +1563,13 @@ mod tests {
             })
             .unwrap();
         let new_out_a = digest_hex("out-A-breaking-v2");
-        let decision_a = evaluate_early_cutoff(Some(prev_a), &new_out_a, Some(&digest_hex("abi-A-breaking-v2")), None);
+        let decision_a = evaluate_early_cutoff_for_node(
+            Some(prev_a),
+            &new_out_a,
+            Some(&digest_hex("abi-A-breaking-v2")),
+            NodeArtifactKind::LibraryInterface,
+            None,
+        );
         assert!(matches!(decision_a, EarlyCutoffDecision::RebuildRequired { .. }));
 
         let changed = BTreeMap::from([("A".to_string(), UpstreamChangeStatus::Changed {
@@ -1072,7 +1592,13 @@ mod tests {
             abi_digest: Some(String::new()),
             attestations: vec![],
         };
-        let decision = evaluate_early_cutoff(Some(&prev), &digest_hex("out-v2"), Some(""), None);
+        let decision = evaluate_early_cutoff_for_node(
+            Some(&prev),
+            &digest_hex("out-v2"),
+            Some(""),
+            NodeArtifactKind::LibraryInterface,
+            None,
+        );
         assert!(matches!(decision, EarlyCutoffDecision::RebuildRequired { .. }));
     }
 
@@ -1084,30 +1610,35 @@ mod tests {
                 input_drv_blake3: digest_hex("drv-A1"),
                 output_name: "out".to_string(),
                 dependencies: vec![],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
             DagBuildNode {
                 node_id: "A2".to_string(),
                 input_drv_blake3: digest_hex("drv-A2"),
                 output_name: "out".to_string(),
                 dependencies: vec![],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
             DagBuildNode {
                 node_id: "B".to_string(),
                 input_drv_blake3: digest_hex("drv-B"),
                 output_name: "out".to_string(),
                 dependencies: vec!["A1".to_string()],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
             DagBuildNode {
                 node_id: "C".to_string(),
                 input_drv_blake3: digest_hex("drv-C"),
                 output_name: "out".to_string(),
                 dependencies: vec!["A2".to_string()],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
             DagBuildNode {
                 node_id: "D".to_string(),
                 input_drv_blake3: digest_hex("drv-D"),
                 output_name: "out".to_string(),
                 dependencies: vec!["B".to_string(), "C".to_string()],
+                artifact_kind: NodeArtifactKind::ExecutableOrLink,
             },
         ];
         let mut store = CaRealizationStore::new();
@@ -1122,6 +1653,15 @@ mod tests {
                 attestations: vec![],
             });
         }
+        store.record_downstream_dep_ca_fingerprint("B", &BTreeMap::from([("A1".to_string(), digest_hex("out-A1"))]));
+        store.record_downstream_dep_ca_fingerprint("C", &BTreeMap::from([("A2".to_string(), digest_hex("out-A2"))]));
+        store.record_downstream_dep_ca_fingerprint(
+            "D",
+            &BTreeMap::from([
+                ("B".to_string(), digest_hex("out-B")),
+                ("C".to_string(), digest_hex("out-C")),
+            ]),
+        );
 
         let changed = BTreeMap::from([
             (
@@ -1139,6 +1679,123 @@ mod tests {
 
         assert_eq!(plan.skipped_nodes, vec!["A1", "B"]);
         assert_eq!(plan.rebuild_nodes, vec!["A2", "C", "D"]);
+    }
+
+    #[test]
+    fn dag_dep_ca_fingerprint_mismatch_forces_downstream_rebuild_fail_closed() {
+        let (nodes, store) = make_diamond_dag();
+        // Suppose upstream A claims CutoffHit with a DIFFERENT branch's output digest.
+        let changed = BTreeMap::from([(
+            "A".to_string(),
+            UpstreamChangeStatus::CutoffHit(EarlyCutoffDecision::CutoffHit {
+                reused_output_ca_blake3: digest_hex("out-A-other-branch"),
+                matched_via: CutoffMatchKind::ExactOutput,
+            }),
+        )]);
+        let plan = plan_dag_early_cutoff(&nodes, &changed, &store);
+
+        assert_eq!(plan.skipped_nodes, vec!["A"]);
+        assert_eq!(plan.rebuild_nodes, vec!["B", "C", "D"]);
+    }
+
+    #[test]
+    fn compute_output_abi_digest_measures_rmeta_and_ignores_rlib_and_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libfoo.rmeta"), b"pub fn answer() -> u32").unwrap();
+        std::fs::write(lib_dir.join("libfoo.rlib"), b"body-v1-impl-bytes").unwrap();
+
+        let abi_v1 = compute_output_abi_digest(tmp.path()).unwrap().expect("rmeta ABI digest");
+
+        // Changing private .rlib body keeps measured .rmeta ABI digest identical.
+        std::fs::write(lib_dir.join("libfoo.rlib"), b"body-v2-refactored-bytes").unwrap();
+        let abi_v2 = compute_output_abi_digest(tmp.path()).unwrap().expect("rmeta ABI digest");
+        assert_eq!(abi_v1, abi_v2);
+
+        // Changing public .rmeta interface changes measured ABI digest immediately.
+        std::fs::write(lib_dir.join("libfoo.rmeta"), b"pub fn answer() -> u64").unwrap();
+        let abi_v3 = compute_output_abi_digest(tmp.path()).unwrap().expect("rmeta ABI digest");
+        assert_ne!(abi_v1, abi_v3);
+
+        // Output containing only executable/binary artifacts returns None fail-closed.
+        let bin_dir = tempfile::tempdir().unwrap();
+        std::fs::write(bin_dir.path().join("app"), b"\x7fELF-binary").unwrap();
+        assert_eq!(compute_output_abi_digest(bin_dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn upsert_with_attestation_accumulates_2_of_2_quorum_and_isolates_per_output_ca() {
+        let k1 = signing_key_from_seed(0xA1);
+        let k2 = signing_key_from_seed(0xB2);
+        let policy = QuorumPolicy {
+            min_distinct_signers: 2,
+            trusted_verifying_keys_hex: BTreeSet::from([
+                verifying_key_hex(&k1.verifying_key()),
+                verifying_key_hex(&k2.verifying_key()),
+            ]),
+        };
+
+        let key = CaRealizationKey {
+            input_drv_blake3: digest_hex("drv-2of2"),
+            output_name: "out".to_string(),
+        };
+        let out_v1 = digest_hex("out-v1");
+        let out_v2 = digest_hex("out-v2");
+        let abi_v1 = Some(digest_hex("abi-v1"));
+
+        let att_k1_v1 = sign_realization_attestation("builder-1", &k1, &key, &out_v1, abi_v1.as_deref());
+        let att_k2_v1 = sign_realization_attestation("builder-2", &k2, &key, &out_v1, abi_v1.as_deref());
+        let att_k1_v2 = sign_realization_attestation("builder-1", &k1, &key, &out_v2, None);
+
+        let mut store = CaRealizationStore::new();
+        // Builder 1 attests out_v1 -> 1 of 2 (not yet quorum).
+        store.upsert_with_attestation(key.clone(), out_v1.clone(), abi_v1.clone(), att_k1_v1.clone());
+        assert_eq!(
+            verify_quorum_attestations(store.get(&key).unwrap(), &policy),
+            Err(QuorumError::InsufficientQuorum {
+                verified_signers: 1,
+                required_signers: 2,
+            })
+        );
+
+        // Duplicate attestation from Builder 1 (uppercase hex) MUST NOT satisfy 2-of-2.
+        let mut att_k1_dup = att_k1_v1;
+        att_k1_dup.verifying_key_hex = att_k1_dup.verifying_key_hex.to_uppercase();
+        store.upsert_with_attestation(key.clone(), out_v1.clone(), abi_v1.clone(), att_k1_dup);
+        assert_eq!(store.get(&key).unwrap().attestations.len(), 1);
+
+        // Interleaved upsert for a DIFFERENT output_ca_blake3 (out_v2) MUST NOT pollute out_v2
+        // with out_v1's signer, nor clobber out_v1's accumulated attestation set!
+        store.upsert_with_attestation(key.clone(), out_v2.clone(), None, att_k1_v2);
+        assert_eq!(store.get(&key).unwrap().output_ca_blake3, out_v2);
+        assert_eq!(store.get(&key).unwrap().attestations.len(), 1);
+        assert_eq!(
+            verify_quorum_attestations(store.get(&key).unwrap(), &policy),
+            Err(QuorumError::InsufficientQuorum {
+                verified_signers: 1,
+                required_signers: 2,
+            })
+        );
+
+        // Builder 2 now attests out_v1 -> merges cleanly with Builder 1's preserved attestation
+        // to satisfy 2-of-2 QuorumPolicy!
+        store.upsert_with_attestation(key.clone(), out_v1.clone(), abi_v1.clone(), att_k2_v1);
+        let merged = store.get(&key).unwrap();
+        assert_eq!(merged.output_ca_blake3, out_v1);
+        assert_eq!(merged.attestations.len(), 2);
+        assert_eq!(verify_quorum_attestations(merged, &policy), Ok(2));
+        assert_eq!(
+            evaluate_early_cutoff(Some(merged), &out_v1, abi_v1.as_deref(), Some(&policy)),
+            EarlyCutoffDecision::CutoffHit {
+                reused_output_ca_blake3: out_v1,
+                matched_via: CutoffMatchKind::ExactOutput,
+            }
+        );
+
+        // out_v2's separate attestation set remains cleanly isolated at 1 signer.
+        let v2_candidate = store.get_for_output(&key, &out_v2, None).unwrap();
+        assert_eq!(v2_candidate.attestations.len(), 1);
     }
 
     #[test]
