@@ -46,6 +46,10 @@ pub const MAKEFLAGS_FIFO_PREFIX: &str = "--jobserver-auth=fifo:";
 /// Default owner-only POSIX permissions (`0o600`) for newly created jobserver FIFOs.
 pub const DEFAULT_FIFO_PERMISSIONS: u32 = 0o600;
 
+/// Shared-group POSIX permissions (`0o660`) for host-wide jobserver FIFOs shared across
+/// co-scheduled build planes (e.g. `mantle-daemon`, `p2p-builder-pool`, `aspen-compute-agent`).
+pub const SHARED_GROUP_FIFO_PERMISSIONS: u32 = 0o660;
+
 static FIFO_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Controls whether the pool reserves an implicit token for the parent process.
@@ -191,14 +195,7 @@ impl JobserverPool {
         mode: JobserverMode,
         fifo_permissions: u32,
     ) -> Result<Self, JobserverError> {
-        if total_slots == 0 || total_slots > MAX_JOBSERVER_SLOTS {
-            return Err(JobserverError::InvalidSlotCount { total_slots });
-        }
-        if (fifo_permissions & 0o600) != 0o600 || (fifo_permissions & !0o660) != 0 {
-            return Err(JobserverError::InvalidFifoPermissions {
-                permissions: fifo_permissions,
-            });
-        }
+        validate_slot_count_and_permissions(total_slots, fifo_permissions)?;
         if !dir.is_dir() {
             return Err(JobserverError::InvalidDirectory {
                 path: dir.to_path_buf(),
@@ -216,71 +213,159 @@ impl JobserverPool {
             let seq = FIFO_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let fifo_path = dir.join(format!("mantle-jobserver-{pid}-{seq}.fifo"));
-            let c_path =
-                CString::new(fifo_path.as_os_str().as_bytes()).map_err(|_| JobserverError::InvalidPathEncoding)?;
-            let fifo_mode = fifo_permissions as libc::mode_t;
+            Self::create_fifo_at_exact_path(fifo_path, total_slots, mode, fifo_permissions)
+        }
+    }
 
-            // SAFETY: `c_path` is a valid NUL-terminated path pointer for the duration of the syscall.
-            let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), fifo_mode) };
-            if mkfifo_rc != 0 {
-                return Err(JobserverError::CreateFifo {
-                    path: fifo_path,
-                    source: std::io::Error::last_os_error(),
-                });
+    /// Creates (or recreates) a POSIX FIFO jobserver at the exact `fifo_path` with an explicit
+    /// [`JobserverMode`] and POSIX `fifo_permissions` (e.g. `0o600` owner-only or `0o660` via
+    /// [`SHARED_GROUP_FIFO_PERMISSIONS`] for host-wide shared scheduling).
+    ///
+    /// Creates missing parent directories automatically, replaces any stale FIFO at `fifo_path`
+    /// cleanly, and fails closed if `fifo_path` already exists as a symlink, regular file, or
+    /// directory.
+    pub fn create_at_path(
+        fifo_path: &Path,
+        total_slots: usize,
+        mode: JobserverMode,
+        fifo_permissions: u32,
+    ) -> Result<Self, JobserverError> {
+        validate_slot_count_and_permissions(total_slots, fifo_permissions)?;
+        let Some(parent) = fifo_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(JobserverError::InvalidDirectory {
+                path: fifo_path.to_path_buf(),
+            });
+        };
+        if fifo_path.file_name().is_none() {
+            return Err(JobserverError::InvalidDirectory {
+                path: fifo_path.to_path_buf(),
+            });
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (parent, mode, fifo_permissions);
+            Err(JobserverError::UnsupportedPlatform)
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+
+            if parent.exists() {
+                if !parent.is_dir() {
+                    return Err(JobserverError::InvalidDirectory {
+                        path: parent.to_path_buf(),
+                    });
+                }
+            } else {
+                std::fs::create_dir_all(parent).map_err(|source| JobserverError::CreateFifo {
+                    path: fifo_path.to_path_buf(),
+                    source,
+                })?;
             }
 
-            // Enforce exact requested FIFO permissions regardless of process umask.
-            // SAFETY: `c_path` is a valid NUL-terminated path pointer to the FIFO just created.
-            let chmod_rc = unsafe { libc::chmod(c_path.as_ptr(), fifo_mode) };
-            if chmod_rc != 0 {
-                let err = std::io::Error::last_os_error();
-                let _ = std::fs::remove_file(&fifo_path);
-                return Err(JobserverError::CreateFifo {
-                    path: fifo_path,
-                    source: err,
-                });
-            }
-
-            // Open O_RDWR | O_NONBLOCK | O_CLOEXEC so the pool never blocks waiting for a peer
-            // and never sees EOF when external child processes close their descriptors.
-            // SAFETY: `c_path` is a valid NUL-terminated path pointer; returned fd is checked before wrapping.
-            let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-            if raw_fd < 0 {
-                let err = std::io::Error::last_os_error();
-                let _ = std::fs::remove_file(&fifo_path);
-                return Err(JobserverError::OpenFifo {
-                    path: fifo_path,
-                    source: err,
-                });
-            }
-
-            // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned exclusively by this pool.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            let initial_fifo_tokens = mode.initial_fifo_tokens(total_slots);
-            if initial_fifo_tokens > 0 {
-                let tokens = vec![JOBSERVER_TOKEN_BYTE; initial_fifo_tokens];
-                if let Err(err) = write_all_nonblocking(fd.as_raw_fd(), &tokens) {
-                    drop(fd);
-                    let _ = std::fs::remove_file(&fifo_path);
-                    return Err(JobserverError::Io {
-                        operation: "seed initial tokens",
-                        source: err,
+            match std::fs::symlink_metadata(fifo_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_fifo() {
+                        std::fs::remove_file(fifo_path).map_err(|source| JobserverError::CreateFifo {
+                            path: fifo_path.to_path_buf(),
+                            source,
+                        })?;
+                    } else {
+                        return Err(JobserverError::CreateFifo {
+                            path: fifo_path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "refusing to overwrite non-FIFO path",
+                            ),
+                        });
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(JobserverError::CreateFifo {
+                        path: fifo_path.to_path_buf(),
+                        source,
                     });
                 }
             }
 
-            Ok(Self {
-                inner: Arc::new(JobserverInner {
-                    fifo_path,
-                    total_slots,
-                    mode,
-                    initial_fifo_tokens,
-                    active_guard_tokens: AtomicUsize::new(0),
-                    io_lock: Mutex::new(()),
-                    fd,
-                }),
-            })
+            Self::create_fifo_at_exact_path(fifo_path.to_path_buf(), total_slots, mode, fifo_permissions)
         }
+    }
+
+    #[cfg(unix)]
+    fn create_fifo_at_exact_path(
+        fifo_path: PathBuf,
+        total_slots: usize,
+        mode: JobserverMode,
+        fifo_permissions: u32,
+    ) -> Result<Self, JobserverError> {
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).map_err(|_| JobserverError::InvalidPathEncoding)?;
+        let fifo_mode = fifo_permissions as libc::mode_t;
+
+        // SAFETY: `c_path` is a valid NUL-terminated path pointer for the duration of the syscall.
+        let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), fifo_mode) };
+        if mkfifo_rc != 0 {
+            return Err(JobserverError::CreateFifo {
+                path: fifo_path,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+
+        // Enforce exact requested FIFO permissions regardless of process umask.
+        // SAFETY: `c_path` is a valid NUL-terminated path pointer to the FIFO just created.
+        let chmod_rc = unsafe { libc::chmod(c_path.as_ptr(), fifo_mode) };
+        if chmod_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&fifo_path);
+            return Err(JobserverError::CreateFifo {
+                path: fifo_path,
+                source: err,
+            });
+        }
+
+        // Open O_RDWR | O_NONBLOCK | O_CLOEXEC so the pool never blocks waiting for a peer
+        // and never sees EOF when external child processes close their descriptors.
+        // SAFETY: `c_path` is a valid NUL-terminated path pointer; returned fd is checked before
+        // wrapping.
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&fifo_path);
+            return Err(JobserverError::OpenFifo {
+                path: fifo_path,
+                source: err,
+            });
+        }
+
+        // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned exclusively by this pool.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let initial_fifo_tokens = mode.initial_fifo_tokens(total_slots);
+        if initial_fifo_tokens > 0 {
+            let tokens = vec![JOBSERVER_TOKEN_BYTE; initial_fifo_tokens];
+            if let Err(err) = write_all_nonblocking(fd.as_raw_fd(), &tokens) {
+                drop(fd);
+                let _ = std::fs::remove_file(&fifo_path);
+                return Err(JobserverError::Io {
+                    operation: "seed initial tokens",
+                    source: err,
+                });
+            }
+        }
+
+        Ok(Self {
+            inner: Arc::new(JobserverInner {
+                fifo_path,
+                total_slots,
+                mode,
+                initial_fifo_tokens,
+                active_guard_tokens: AtomicUsize::new(0),
+                io_lock: Mutex::new(()),
+                fd,
+            }),
+        })
     }
 
     /// Returns the filesystem path of the underlying POSIX FIFO.
@@ -524,6 +609,18 @@ impl Drop for JobserverTokenGuard {
     }
 }
 
+fn validate_slot_count_and_permissions(total_slots: usize, fifo_permissions: u32) -> Result<(), JobserverError> {
+    if total_slots == 0 || total_slots > MAX_JOBSERVER_SLOTS {
+        return Err(JobserverError::InvalidSlotCount { total_slots });
+    }
+    if (fifo_permissions & 0o600) != 0o600 || (fifo_permissions & !0o660) != 0 {
+        return Err(JobserverError::InvalidFifoPermissions {
+            permissions: fifo_permissions,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn read_some_nonblocking(fd: libc::c_int, buf: &mut [u8]) -> Result<Option<usize>, std::io::Error> {
     loop {
@@ -664,5 +761,110 @@ mod tests {
         assert_eq!(report.expected, 3);
         assert_eq!(report.observed, 3);
         assert_eq!(report.repaired, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_at_path_creates_parent_dirs_sets_0660_and_roundtrips_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("nested/mantle-scheduler/jobserver.fifo");
+        assert!(!fifo_path.parent().unwrap().exists());
+
+        {
+            let pool = JobserverPool::create_at_path(
+                &fifo_path,
+                4,
+                JobserverMode::ExplicitAllTokens,
+                SHARED_GROUP_FIFO_PERMISSIONS,
+            )
+            .unwrap();
+            assert_eq!(pool.fifo_path(), fifo_path.as_path());
+            assert!(fifo_path.exists());
+            let mode = std::fs::metadata(&fifo_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o660, "expected 0o660 mode, got {mode:#o}");
+            assert_eq!(pool.makeflags_value(), format!("--jobserver-auth=fifo:{}", fifo_path.display()));
+            assert_eq!(pool.initial_fifo_tokens(), 4);
+
+            let g1 = pool.acquire_many(2).unwrap().unwrap();
+            let g2 = pool.try_acquire().unwrap().unwrap();
+            assert_eq!(pool.active_guard_tokens(), 3);
+            let mid = pool.inspect_health().unwrap();
+            assert_eq!(mid.expected, 1);
+            assert_eq!(mid.observed, 1);
+            assert!(mid.is_healthy());
+
+            drop(g1);
+            drop(g2);
+            let after = pool.inspect_health().unwrap();
+            assert_eq!(after.expected, 4);
+            assert_eq!(after.observed, 4);
+            assert!(after.is_healthy());
+        }
+
+        assert!(!fifo_path.exists(), "FIFO created via create_at_path must unlink on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_at_path_replaces_stale_fifo_and_rejects_non_fifo_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Stale FIFO at target path is cleanly replaced.
+        let stale_fifo = dir.path().join("stale/jobserver.fifo");
+        std::fs::create_dir_all(stale_fifo.parent().unwrap()).unwrap();
+        let c_stale = CString::new(stale_fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_stale.as_ptr(), 0o600) }, 0);
+
+        let pool = JobserverPool::create_at_path(
+            &stale_fifo,
+            3,
+            JobserverMode::ImplicitFirstToken,
+            SHARED_GROUP_FIFO_PERMISSIONS,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&stale_fifo).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        assert_eq!(pool.inspect_health().unwrap().observed, 2);
+        drop(pool);
+        assert!(!stale_fifo.exists());
+
+        // 2) Existing regular file at target path is rejected fail-closed.
+        let regular_file = dir.path().join("existing-regular-file");
+        std::fs::write(&regular_file, b"keep").unwrap();
+        let err = JobserverPool::create_at_path(
+            &regular_file,
+            2,
+            JobserverMode::ImplicitFirstToken,
+            SHARED_GROUP_FIFO_PERMISSIONS,
+        );
+        assert!(matches!(err, Err(JobserverError::CreateFifo { .. })));
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"keep");
+
+        // 3) Existing symlink at target path is rejected fail-closed.
+        let symlink_path = dir.path().join("symlink.fifo");
+        std::os::unix::fs::symlink(&regular_file, &symlink_path).unwrap();
+        let err = JobserverPool::create_at_path(
+            &symlink_path,
+            2,
+            JobserverMode::ImplicitFirstToken,
+            SHARED_GROUP_FIFO_PERMISSIONS,
+        );
+        assert!(matches!(err, Err(JobserverError::CreateFifo { .. })));
+        assert!(std::fs::symlink_metadata(&symlink_path).unwrap().file_type().is_symlink());
+
+        // 4) Invalid permissions and zero slots are rejected fail-closed.
+        let clean_path = dir.path().join("bad-perms.fifo");
+        assert!(matches!(
+            JobserverPool::create_at_path(&clean_path, 2, JobserverMode::ImplicitFirstToken, 0o666),
+            Err(JobserverError::InvalidFifoPermissions { permissions: 0o666 })
+        ));
+        assert!(matches!(
+            JobserverPool::create_at_path(&clean_path, 0, JobserverMode::ImplicitFirstToken, 0o660),
+            Err(JobserverError::InvalidSlotCount { total_slots: 0 })
+        ));
     }
 }

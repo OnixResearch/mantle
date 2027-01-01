@@ -16,9 +16,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crunch_build::chunk_affinity::BuildPlacementDemand;
+use crunch_build::chunk_affinity::PlacementDecision;
+use crunch_build::chunk_affinity::PlacementError;
+use crunch_build::chunk_affinity::RemoteBuilderProfile;
+use crunch_build::chunk_affinity::score_builder_placement;
 use crunch_build::jobserver::JobserverError;
+use crunch_build::jobserver::JobserverMode;
 use crunch_build::jobserver::JobserverPool;
 use crunch_build::jobserver::MAX_JOBSERVER_SLOTS;
+use crunch_build::jobserver::SHARED_GROUP_FIFO_PERMISSIONS;
 use crunch_build::scheduling::GlobalAdmissionRequest;
 use crunch_build::scheduling::GlobalBuildScheduler;
 use crunch_build::scheduling::GlobalSchedulerLimits;
@@ -81,7 +88,21 @@ const RPC_LINE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SOCKET_MODE: u32 = 0o600;
 const DEFAULT_SCHEDULER_MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// Environment variable overriding daemon-wide concurrent local build slots in
+/// [`GlobalBuildScheduler`].
+pub const ENV_GLOBAL_SCHEDULER_MAX_JOBS: &str = "MANTLE_GLOBAL_SCHEDULER_MAX_JOBS";
+/// Environment variable specifying the shared host-wide POSIX FIFO jobserver path (`0o660`)
+/// exposed via `MAKEFLAGS=--jobserver-auth=fifo:<path>`.
+pub const ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO: &str = "MANTLE_GLOBAL_SCHEDULER_JOBSERVER_FIFO";
+/// Environment variable enabling (`1`/`true`, default) or disabling (`0`/`false`)
+/// `chunk_affinity` remote builder placement.
+pub const ENV_CHUNK_AFFINITY_ENABLED: &str = "MANTLE_CHUNK_AFFINITY_ENABLED";
+
 fn default_enable_jobserver() -> bool {
+    true
+}
+
+fn default_chunk_affinity_enabled() -> bool {
     true
 }
 
@@ -832,6 +853,176 @@ pub fn build_cargo_workspace_pipelined(
 // Pillar #1b: Unified live `mantled` daemon (Unix-socket JSON-RPC)
 // ---------------------------------------------------------------------------
 
+/// Parsed host-wide compute-budget scheduler configuration loaded from
+/// `MANTLE_GLOBAL_SCHEDULER_MAX_JOBS`, `MANTLE_GLOBAL_SCHEDULER_JOBSERVER_FIFO`, and
+/// `MANTLE_CHUNK_AFFINITY_ENABLED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerEnvConfig {
+    pub max_jobs: Option<usize>,
+    pub jobserver_fifo_path: Option<PathBuf>,
+    pub chunk_affinity_enabled: bool,
+    pub chunk_affinity_explicit: bool,
+}
+
+impl Default for SchedulerEnvConfig {
+    fn default() -> Self {
+        Self {
+            max_jobs: None,
+            jobserver_fifo_path: None,
+            chunk_affinity_enabled: true,
+            chunk_affinity_explicit: false,
+        }
+    }
+}
+
+/// Validates a jobserver FIFO path against host security invariants:
+/// - must be a non-empty, clean absolute path without whitespace, quotes, NUL, `.`, or `..`
+/// - must never target `/run/secrets`
+/// - must live under `/run/<dir>/<name>` (or under `std::env::temp_dir()` when `allow_temp_dir` is
+///   enabled for tests)
+pub fn validate_jobserver_fifo_path(raw: &str, allow_temp_dir: bool) -> Result<PathBuf, RunError> {
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw.contains('\0')
+        || raw.contains('\'')
+        || raw.contains('"')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': must be a clean absolute path without whitespace, quotes, NUL, or trailing '/'"
+        )));
+    }
+
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': must be an absolute path"
+        )));
+    }
+
+    // Check raw slash-delimited segments because `Path::components()` silently strips
+    // interior `.` and collapses `//`.
+    if raw[1..].split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': path must not contain empty, '.', or '..' segments"
+        )));
+    }
+
+    let mut normal_segments: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err(internal(format!(
+                        "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': non-UTF-8 path segment"
+                    )));
+                };
+                if seg_str.is_empty() {
+                    return Err(internal(format!(
+                        "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': empty path segment"
+                    )));
+                }
+                normal_segments.push(seg_str);
+            }
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err(internal(format!(
+                    "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': path must not contain '.' or '..' traversal components"
+                )));
+            }
+        }
+    }
+
+    if path.file_name().is_none() || normal_segments.len() < 2 {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': must include a parent runtime directory and filename"
+        )));
+    }
+
+    if path.starts_with("/run/secrets") {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': /run/secrets is forbidden"
+        )));
+    }
+
+    let under_run_subdir = normal_segments.first().copied() == Some("run") && normal_segments.len() >= 3;
+    let under_temp_dir = allow_temp_dir && {
+        let tmp = std::env::temp_dir();
+        let canonical_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+        (path.starts_with(&tmp) && path != tmp) || (path.starts_with(&canonical_tmp) && path != canonical_tmp)
+    };
+
+    if !under_run_subdir && !under_temp_dir {
+        return Err(internal(format!(
+            "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO} '{raw}': must be under /run/<dir>/<name>"
+        )));
+    }
+
+    Ok(path.to_path_buf())
+}
+
+/// Pure, testable parser for host compute-budget scheduler environment variables.
+pub fn parse_scheduler_env_from_lookup<F>(lookup: F, allow_temp_dir: bool) -> Result<SchedulerEnvConfig, RunError>
+where F: Fn(&str) -> Option<String> {
+    let max_jobs = match lookup(ENV_GLOBAL_SCHEDULER_MAX_JOBS) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<usize>().map_err(|_| {
+                internal(format!(
+                    "invalid {ENV_GLOBAL_SCHEDULER_MAX_JOBS} '{raw}': expected positive integer in 1..={MAX_JOBSERVER_SLOTS}"
+                ))
+            })?;
+            if parsed == 0 || parsed > MAX_JOBSERVER_SLOTS {
+                return Err(internal(format!(
+                    "invalid {ENV_GLOBAL_SCHEDULER_MAX_JOBS} '{raw}': expected positive integer in 1..={MAX_JOBSERVER_SLOTS}"
+                )));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let jobserver_fifo_path = match lookup(ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO) {
+        Some(raw) => Some(validate_jobserver_fifo_path(&raw, allow_temp_dir)?),
+        None => None,
+    };
+
+    let (chunk_affinity_enabled, chunk_affinity_explicit) = match lookup(ENV_CHUNK_AFFINITY_ENABLED) {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => (true, true),
+            "0" | "false" => (false, true),
+            _ => {
+                return Err(internal(format!(
+                    "invalid {ENV_CHUNK_AFFINITY_ENABLED} '{raw}': expected one of '1', 'true', '0', 'false'"
+                )));
+            }
+        },
+        None => (true, false),
+    };
+
+    Ok(SchedulerEnvConfig {
+        max_jobs,
+        jobserver_fifo_path,
+        chunk_affinity_enabled,
+        chunk_affinity_explicit,
+    })
+}
+
+/// Convenience helper parsing scheduler environment variables from a key-value map.
+pub fn parse_scheduler_env_from_map(
+    env: &BTreeMap<String, String>,
+    allow_temp_dir: bool,
+) -> Result<SchedulerEnvConfig, RunError> {
+    parse_scheduler_env_from_lookup(|key| env.get(key).cloned(), allow_temp_dir)
+}
+
+impl SchedulerEnvConfig {
+    /// Parses scheduler overrides from the current process environment.
+    pub fn from_process_env() -> Result<Self, RunError> {
+        parse_scheduler_env_from_lookup(|key| std::env::var(key).ok(), cfg!(test))
+    }
+}
+
 /// Configuration for the always-on `mantled` daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MantledConfig {
@@ -862,10 +1053,18 @@ pub struct MantledConfig {
     /// Optional daemon-wide reserved memory budget in bytes for [`GlobalBuildScheduler`].
     #[serde(default)]
     pub max_memory_bytes: Option<u64>,
-    /// Whether to create a daemon-wide `0o600` POSIX FIFO GNU Make / Cargo / Ninja jobserver pool
-    /// in the daemon's runtime/state directory (default: `true`).
+    /// Whether to create a daemon-wide POSIX FIFO GNU Make / Cargo / Ninja jobserver pool
+    /// (default: `true`).
     #[serde(default = "default_enable_jobserver")]
     pub enable_jobserver: bool,
+    /// Optional explicit shared POSIX FIFO path (`0o660`) overriding the per-daemon FIFO path
+    /// (populated from `MANTLE_GLOBAL_SCHEDULER_JOBSERVER_FIFO`).
+    #[serde(default)]
+    pub jobserver_fifo_path: Option<PathBuf>,
+    /// Whether `chunk_affinity` remote builder placement is enabled (default: `true`;
+    /// controlled via `MANTLE_CHUNK_AFFINITY_ENABLED`).
+    #[serde(default = "default_chunk_affinity_enabled")]
+    pub chunk_affinity_enabled: bool,
 }
 
 impl MantledConfig {
@@ -892,6 +1091,26 @@ impl MantledConfig {
             max_substitution_jobs: None,
             max_memory_bytes: None,
             enable_jobserver: true,
+            jobserver_fifo_path: None,
+            chunk_affinity_enabled: true,
+        }
+    }
+
+    /// Applies parsed [`SchedulerEnvConfig`] overrides without clobbering explicit config fields.
+    pub fn apply_scheduler_env(&mut self, env_cfg: &SchedulerEnvConfig) {
+        if self.max_jobs.is_none()
+            && let Some(max_jobs) = env_cfg.max_jobs
+            && let Ok(max_jobs_u32) = u32::try_from(max_jobs)
+        {
+            self.max_jobs = Some(max_jobs_u32);
+        }
+        if self.jobserver_fifo_path.is_none()
+            && let Some(fifo_path) = &env_cfg.jobserver_fifo_path
+        {
+            self.jobserver_fifo_path = Some(fifo_path.clone());
+        }
+        if env_cfg.chunk_affinity_explicit {
+            self.chunk_affinity_enabled = env_cfg.chunk_affinity_enabled;
         }
     }
 
@@ -902,7 +1121,7 @@ impl MantledConfig {
             .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
             .unwrap_or(4)
             .max(1);
-        let max_cores = self.cores.unwrap_or(detected_cores).max(1);
+        let max_cores = self.cores.unwrap_or_else(|| self.max_jobs.unwrap_or(detected_cores)).max(1);
         let max_jobs = self.max_jobs.unwrap_or(max_cores).max(1);
         let max_substitution_jobs =
             self.max_substitution_jobs.unwrap_or_else(|| max_jobs.saturating_mul(2).max(4)).max(1);
@@ -1053,6 +1272,8 @@ pub enum MantledResponse {
         jobserver_makeflags: Option<String>,
         #[serde(default)]
         jobserver_fifo_path: Option<PathBuf>,
+        #[serde(default = "default_chunk_affinity_enabled")]
+        chunk_affinity_enabled: bool,
     },
     Watched {
         path: PathBuf,
@@ -1235,9 +1456,11 @@ impl MantledState {
     }
 
     fn build_environment_map(&self) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        inject_jobserver_env(&mut env, self.jobserver.as_deref());
-        env
+        build_scheduler_environment_map(
+            &self.global_scheduler.limits(),
+            self.jobserver.as_deref(),
+            self.config.chunk_affinity_enabled,
+        )
     }
 
     fn persist_snapshot(&self) {
@@ -1511,11 +1734,27 @@ fn build_cargo_workspace_full_pipelined_with_trace(
     })
 }
 
+fn build_scheduler_environment_map(
+    limits: &GlobalSchedulerLimits,
+    jobserver: Option<&JobserverPool>,
+    chunk_affinity_enabled: bool,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    inject_jobserver_env(&mut env, jobserver);
+    env.insert(ENV_GLOBAL_SCHEDULER_MAX_JOBS.to_string(), limits.max_jobs.to_string());
+    if let Some(pool) = jobserver {
+        env.insert(ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO.to_string(), pool.fifo_path().display().to_string());
+    }
+    env.insert(ENV_CHUNK_AFFINITY_ENABLED.to_string(), if chunk_affinity_enabled { "1" } else { "0" }.to_string());
+    env
+}
+
 /// Handle to a running live `mantled` daemon instance.
 pub struct MantledServerHandle {
     socket_path: PathBuf,
     global_scheduler: Arc<GlobalBuildScheduler>,
     jobserver: Option<Arc<JobserverPool>>,
+    chunk_affinity_enabled: bool,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1546,12 +1785,32 @@ impl MantledServerHandle {
         self.jobserver.as_deref().map(JobserverPool::makeflags_value)
     }
 
-    /// Constructs a build environment map with `MAKEFLAGS` and `CARGO_MAKEFLAGS` injected when
-    /// the daemon-wide jobserver pool is active.
+    /// Returns whether `chunk_affinity` remote placement is enabled on this daemon.
+    pub fn chunk_affinity_enabled(&self) -> bool {
+        self.chunk_affinity_enabled
+    }
+
+    /// Scores remote builder placement via `chunk_affinity` when enabled, or returns `Ok(None)`
+    /// when `MANTLE_CHUNK_AFFINITY_ENABLED` disabled chunk-affinity placement.
+    pub fn score_remote_placement(
+        &self,
+        demand: &BuildPlacementDemand,
+        builders: &[RemoteBuilderProfile],
+    ) -> Result<Option<PlacementDecision>, PlacementError> {
+        if !self.chunk_affinity_enabled {
+            return Ok(None);
+        }
+        score_builder_placement(demand, builders).map(Some)
+    }
+
+    /// Constructs a build environment map with `MAKEFLAGS`, `CARGO_MAKEFLAGS`, and host
+    /// compute-budget scheduler variables injected for child builds.
     pub fn build_environment_map(&self) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        inject_jobserver_env(&mut env, self.jobserver.as_deref());
-        env
+        build_scheduler_environment_map(
+            &self.global_scheduler.limits(),
+            self.jobserver.as_deref(),
+            self.chunk_affinity_enabled,
+        )
     }
 
     /// Gracefully stops the daemon listener and removes its Unix socket file.
@@ -1607,7 +1866,23 @@ impl Drop for MantledServerHandle {
 }
 
 /// Starts the live `mantled` daemon listening on `config.socket_path`.
-pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServerHandle, RunError> {
+pub async fn start_mantled_daemon(mut config: MantledConfig) -> Result<MantledServerHandle, RunError> {
+    let env_cfg = SchedulerEnvConfig::from_process_env()?;
+    config.apply_scheduler_env(&env_cfg);
+
+    let validated_fifo_path = match &config.jobserver_fifo_path {
+        Some(path) => {
+            let raw = path.to_str().ok_or_else(|| {
+                internal(format!(
+                    "invalid {ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO}: path '{}' is not valid UTF-8",
+                    path.display()
+                ))
+            })?;
+            Some(validate_jobserver_fifo_path(raw, cfg!(test))?)
+        }
+        None => None,
+    };
+
     if let Some(parent) = config.socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1648,11 +1923,21 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
     let scheduler_limits = config.resolve_scheduler_limits();
     let global_scheduler = Arc::new(GlobalBuildScheduler::new(scheduler_limits));
     let jobserver = if config.enable_jobserver {
-        let runtime_dir = config.runtime_state_dir();
-        fs::create_dir_all(&runtime_dir)
-            .map_err(|e| internal(format!("create jobserver runtime dir {}: {e}", runtime_dir.display())))?;
         let total_slots = usize::try_from(scheduler_limits.max_cores).unwrap_or(1).clamp(1, MAX_JOBSERVER_SLOTS);
-        match JobserverPool::create(&runtime_dir, total_slots) {
+        let pool_result = if let Some(fifo_path) = &validated_fifo_path {
+            JobserverPool::create_at_path(
+                fifo_path,
+                total_slots,
+                JobserverMode::ImplicitFirstToken,
+                SHARED_GROUP_FIFO_PERMISSIONS,
+            )
+        } else {
+            let runtime_dir = config.runtime_state_dir();
+            fs::create_dir_all(&runtime_dir)
+                .map_err(|e| internal(format!("create jobserver runtime dir {}: {e}", runtime_dir.display())))?;
+            JobserverPool::create(&runtime_dir, total_slots)
+        };
+        match pool_result {
             Ok(pool) => Some(Arc::new(pool)),
             Err(JobserverError::UnsupportedPlatform) => None,
             Err(err) => return Err(internal(format!("create daemon jobserver pool: {err}"))),
@@ -1661,6 +1946,7 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
         None
     };
 
+    let chunk_affinity_enabled = config.chunk_affinity_enabled;
     let state = Arc::new(Mutex::new(MantledState {
         config,
         sandbox_hash,
@@ -1724,6 +2010,7 @@ pub async fn start_mantled_daemon(config: MantledConfig) -> Result<MantledServer
         socket_path,
         global_scheduler,
         jobserver,
+        chunk_affinity_enabled,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -1874,6 +2161,7 @@ async fn dispatch_request(request: MantledRequest, state: Arc<Mutex<MantledState
                 scheduler_snapshot: guard.scheduler_snapshot(),
                 jobserver_makeflags: guard.jobserver_makeflags(),
                 jobserver_fifo_path: guard.jobserver.as_deref().map(|pool| pool.fifo_path().to_path_buf()),
+                chunk_affinity_enabled: guard.config.chunk_affinity_enabled,
             }
         }
         MantledRequest::WatchDir { path } => {
@@ -3594,5 +3882,209 @@ dependencies = [
         // 4) Shutdown cleanly unlinks the jobserver FIFO.
         handle.shutdown().await.unwrap();
         assert!(!fifo_path.exists(), "jobserver FIFO must be unlinked on daemon shutdown");
+    }
+
+    #[test]
+    fn scheduler_env_config_parses_valid_values_and_defaults() {
+        let empty = BTreeMap::new();
+        let default_cfg = parse_scheduler_env_from_map(&empty, false).unwrap();
+        assert_eq!(default_cfg.max_jobs, None);
+        assert_eq!(default_cfg.jobserver_fifo_path, None);
+        assert!(default_cfg.chunk_affinity_enabled);
+        assert!(!default_cfg.chunk_affinity_explicit);
+
+        let valid = BTreeMap::from([
+            (ENV_GLOBAL_SCHEDULER_MAX_JOBS.to_string(), "8".to_string()),
+            (ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO.to_string(), "/run/mantle-scheduler/jobserver.fifo".to_string()),
+            (ENV_CHUNK_AFFINITY_ENABLED.to_string(), "0".to_string()),
+        ]);
+        let parsed = parse_scheduler_env_from_map(&valid, false).unwrap();
+        assert_eq!(parsed.max_jobs, Some(8));
+        assert_eq!(parsed.jobserver_fifo_path, Some(PathBuf::from("/run/mantle-scheduler/jobserver.fifo")));
+        assert!(!parsed.chunk_affinity_enabled);
+        assert!(parsed.chunk_affinity_explicit);
+
+        for (raw, expected) in [
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+            ("0", false),
+            ("false", false),
+        ] {
+            let map = BTreeMap::from([(ENV_CHUNK_AFFINITY_ENABLED.to_string(), raw.to_string())]);
+            let cfg = parse_scheduler_env_from_map(&map, false).unwrap();
+            assert_eq!(cfg.chunk_affinity_enabled, expected, "raw={raw}");
+            assert!(cfg.chunk_affinity_explicit);
+        }
+    }
+
+    #[test]
+    fn scheduler_env_config_rejects_invalid_values_fail_closed() {
+        for bad_jobs in ["", "0", "-4", "abc", "999999"] {
+            let map = BTreeMap::from([(ENV_GLOBAL_SCHEDULER_MAX_JOBS.to_string(), bad_jobs.to_string())]);
+            assert!(
+                parse_scheduler_env_from_map(&map, false).is_err(),
+                "expected fail-closed rejection for max_jobs='{bad_jobs}'"
+            );
+        }
+
+        for bad_fifo in [
+            "",
+            "relative/jobserver.fifo",
+            "/tmp/mantle-scheduler/jobserver.fifo",
+            "/var/run/mantle-scheduler/jobserver.fifo",
+            "/run/jobserver.fifo",
+            "/run/secrets/jobserver.fifo",
+            "/run/mantle-scheduler/../escape/jobserver.fifo",
+            "/run/mantle-scheduler/./jobserver.fifo",
+            "/run//mantle-scheduler/jobserver.fifo",
+            "/run/mantle-scheduler/job server.fifo",
+            "/run/mantle-scheduler/'bad'.fifo",
+            "/run/mantle-scheduler/",
+        ] {
+            let map = BTreeMap::from([(ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO.to_string(), bad_fifo.to_string())]);
+            assert!(
+                parse_scheduler_env_from_map(&map, false).is_err(),
+                "expected fail-closed rejection for fifo='{bad_fifo}'"
+            );
+        }
+
+        for bad_affinity in ["", "yes", "no", "2", "on", "off"] {
+            let map = BTreeMap::from([(ENV_CHUNK_AFFINITY_ENABLED.to_string(), bad_affinity.to_string())]);
+            assert!(
+                parse_scheduler_env_from_map(&map, false).is_err(),
+                "expected fail-closed rejection for chunk_affinity='{bad_affinity}'"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mantled_daemon_wires_scheduler_env_custom_fifo_0660_and_chunk_affinity() {
+        use crunch_build::chunk_affinity::ChunkTransferWeight;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_path = tmp.path().join("daemon/mantled.sock");
+        let custom_fifo = tmp.path().join("mantle-scheduler/jobserver.fifo");
+
+        // 1) Invalid custom FIFO path fails closed on daemon startup.
+        let mut bad_cfg = MantledConfig::new(tmp.path().join("bad/mantled.sock"));
+        bad_cfg.jobserver_fifo_path = Some(PathBuf::from("/run/mantle-scheduler/../escape.fifo"));
+        assert!(start_mantled_daemon(bad_cfg).await.is_err());
+
+        // 2) Valid SchedulerEnvConfig wires max_jobs, 0o660 shared FIFO, MAKEFLAGS, and
+        //    chunk_affinity=false.
+        let env_map = BTreeMap::from([
+            (ENV_GLOBAL_SCHEDULER_MAX_JOBS.to_string(), "3".to_string()),
+            (ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO.to_string(), custom_fifo.display().to_string()),
+            (ENV_CHUNK_AFFINITY_ENABLED.to_string(), "false".to_string()),
+        ]);
+        let env_cfg = parse_scheduler_env_from_map(&env_map, true).unwrap();
+        let mut cfg = MantledConfig::new(socket_path.clone());
+        cfg.apply_scheduler_env(&env_cfg);
+
+        let handle = start_mantled_daemon(cfg).await.unwrap();
+        assert!(!handle.chunk_affinity_enabled());
+
+        let expected_makeflags = format!("--jobserver-auth=fifo:{}", custom_fifo.display());
+        let status = mantled_rpc_call(&socket_path, &MantledRequest::Status).await.unwrap();
+        match status {
+            MantledResponse::Status {
+                scheduler_limits,
+                jobserver_makeflags,
+                jobserver_fifo_path,
+                chunk_affinity_enabled,
+                ..
+            } => {
+                assert_eq!(scheduler_limits.max_jobs, 3);
+                assert_eq!(scheduler_limits.max_cores, 3);
+                assert_eq!(jobserver_fifo_path.as_deref(), Some(custom_fifo.as_path()));
+                assert_eq!(jobserver_makeflags.as_deref(), Some(expected_makeflags.as_str()));
+                assert!(!chunk_affinity_enabled);
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        assert!(custom_fifo.exists());
+        let mode = fs::metadata(&custom_fifo).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "shared jobserver FIFO must be 0o660, got {mode:#o}");
+
+        let child_env = handle.build_environment_map();
+        assert_eq!(child_env.get("MAKEFLAGS").map(String::as_str), Some(expected_makeflags.as_str()));
+        assert_eq!(child_env.get("CARGO_MAKEFLAGS").map(String::as_str), Some(expected_makeflags.as_str()));
+        assert_eq!(child_env.get(ENV_GLOBAL_SCHEDULER_MAX_JOBS).map(String::as_str), Some("3"));
+        assert_eq!(
+            child_env.get(ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO).map(String::as_str),
+            Some(custom_fifo.to_str().unwrap())
+        );
+        assert_eq!(child_env.get(ENV_CHUNK_AFFINITY_ENABLED).map(String::as_str), Some("0"));
+
+        // 3) chunk_affinity_enabled=false bypasses remote chunk-affinity placement; true scores warm
+        //    builder.
+        let chunk_digest = [0xAB; 32];
+        let demand = BuildPlacementDemand {
+            goal_key: "goal:rust-lib".to_string(),
+            required_features: BTreeSet::new(),
+            input_chunks: vec![ChunkTransferWeight {
+                digest: chunk_digest,
+                compressed_bytes: 50 * 1024 * 1024,
+            }],
+            estimated_base_run_ms: 1_000,
+            estimated_output_compressed_bytes: 1024 * 1024,
+        };
+        let builders = vec![
+            RemoteBuilderProfile {
+                builder_id: "cold-builder".to_string(),
+                max_jobs: 8,
+                active_jobs: 0,
+                queued_jobs: 0,
+                estimated_queue_wait_ms: 0,
+                upload_bps: 10 * 1024 * 1024,
+                download_bps: 100 * 1024 * 1024,
+                speed_factor_milli: 1_000,
+                supported_features: BTreeSet::new(),
+                have_chunk_digests: BTreeSet::new(),
+            },
+            RemoteBuilderProfile {
+                builder_id: "warm-builder".to_string(),
+                max_jobs: 8,
+                active_jobs: 0,
+                queued_jobs: 0,
+                estimated_queue_wait_ms: 0,
+                upload_bps: 10 * 1024 * 1024,
+                download_bps: 100 * 1024 * 1024,
+                speed_factor_milli: 1_000,
+                supported_features: BTreeSet::new(),
+                have_chunk_digests: BTreeSet::from([chunk_digest]),
+            },
+        ];
+        assert!(handle.score_remote_placement(&demand, &builders).unwrap().is_none());
+
+        handle.shutdown().await.unwrap();
+        assert!(!custom_fifo.exists(), "custom shared FIFO must unlink cleanly on shutdown");
+
+        // Verify chunk_affinity_enabled=true selects the warm builder.
+        let socket_path_on = tmp.path().join("daemon-on/mantled.sock");
+        let fifo_on = tmp.path().join("mantle-scheduler-on/jobserver.fifo");
+        let env_on = parse_scheduler_env_from_map(
+            &BTreeMap::from([
+                (ENV_GLOBAL_SCHEDULER_MAX_JOBS.to_string(), "4".to_string()),
+                (ENV_GLOBAL_SCHEDULER_JOBSERVER_FIFO.to_string(), fifo_on.display().to_string()),
+                (ENV_CHUNK_AFFINITY_ENABLED.to_string(), "1".to_string()),
+            ]),
+            true,
+        )
+        .unwrap();
+        let mut cfg_on = MantledConfig::new(socket_path_on);
+        cfg_on.apply_scheduler_env(&env_on);
+        let handle_on = start_mantled_daemon(cfg_on).await.unwrap();
+        assert!(handle_on.chunk_affinity_enabled());
+        let decision = handle_on
+            .score_remote_placement(&demand, &builders)
+            .unwrap()
+            .expect("chunk_affinity placement decision expected when enabled");
+        assert_eq!(decision.selected_builder_id, "warm-builder");
+        handle_on.shutdown().await.unwrap();
+        assert!(!fifo_on.exists());
     }
 }
