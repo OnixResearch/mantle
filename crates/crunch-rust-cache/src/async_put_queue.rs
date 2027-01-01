@@ -23,14 +23,16 @@ use std::panic::catch_unwind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::thread::JoinHandle;
 
 use tempfile::Builder;
 use thiserror::Error;
+use tokio::sync::watch;
 
 /// Maximum allowed UTF-8 key length in bytes.
 pub const MAX_KEY_BYTES: usize = 4096;
@@ -42,6 +44,8 @@ const PACK_MAGIC: [u8; 8] = *b"MNTLPK01";
 const PACK_PREFIX_BYTES: usize = 64;
 const PACK_HEADER_BYTES: usize = 96;
 const PACK_FILE_EXTENSION: &str = "pack";
+const PACK_ACTOR_CHANNEL_CAPACITY: usize = 256;
+const QUEUE_ACTOR_CHANNEL_CAPACITY: usize = 512;
 
 /// Mutability class of a cache key.
 ///
@@ -174,11 +178,350 @@ struct PackState {
     integrity_failures: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PackSnapshotEntry {
+    tier: PackTier,
+    file_name: Arc<str>,
+    entry_digest: [u8; 32],
+    write_seq: u64,
+    size_bytes: u64,
+    mutability: Mutability,
+}
+
+type PackReadIndex = HashMap<Arc<str>, PackSnapshotEntry>;
+
+#[derive(Debug, Default)]
+struct PackAtomicStats {
+    hot_entries: AtomicUsize,
+    hot_bytes: AtomicU64,
+    cold_entries: AtomicUsize,
+    cold_bytes: AtomicU64,
+    demotions: AtomicU64,
+    evictions: AtomicU64,
+    integrity_failures: AtomicU64,
+}
+
+impl PackAtomicStats {
+    fn sync_from(&self, state: &PackState) {
+        self.hot_entries.store(state.hot.len(), AtomicOrdering::Release);
+        self.hot_bytes.store(state.hot_bytes, AtomicOrdering::Release);
+        self.cold_entries.store(state.cold.len(), AtomicOrdering::Release);
+        self.cold_bytes.store(state.cold_bytes, AtomicOrdering::Release);
+        self.demotions.store(state.demotions, AtomicOrdering::Release);
+        self.evictions.store(state.evictions, AtomicOrdering::Release);
+        self.integrity_failures.store(state.integrity_failures, AtomicOrdering::Release);
+    }
+
+    fn snapshot(&self) -> TieredPackStats {
+        TieredPackStats {
+            hot_entries: self.hot_entries.load(AtomicOrdering::Acquire),
+            hot_bytes: self.hot_bytes.load(AtomicOrdering::Acquire),
+            cold_entries: self.cold_entries.load(AtomicOrdering::Acquire),
+            cold_bytes: self.cold_bytes.load(AtomicOrdering::Acquire),
+            demotions: self.demotions.load(AtomicOrdering::Acquire),
+            evictions: self.evictions.load(AtomicOrdering::Acquire),
+            integrity_failures: self.integrity_failures.load(AtomicOrdering::Acquire),
+        }
+    }
+}
+
+enum PreparePutReply {
+    Immediate(PutOutcome),
+    Proceed { write_seq: u64, target_tier: PackTier },
+}
+
+enum CommitPutReply {
+    Done(PutOutcome),
+    Retry,
+}
+
+enum QuarantineReply {
+    Quarantined,
+    Retry,
+    Missing,
+}
+
+enum PackActorCommand {
+    PreparePut {
+        key: String,
+        entry_digest: [u8; 32],
+        mutability: Mutability,
+        target_tier: Option<PackTier>,
+        reply: std_mpsc::SyncSender<PreparePutReply>,
+    },
+    CommitPut {
+        key: String,
+        file_name: String,
+        entry_digest: [u8; 32],
+        write_seq: u64,
+        value_len: u64,
+        mutability: Mutability,
+        target_tier: PackTier,
+        dest_path: PathBuf,
+        temp: tempfile::NamedTempFile,
+        reply: std_mpsc::SyncSender<Result<CommitPutReply, TieredPackError>>,
+    },
+    QuarantineIfUnchanged {
+        key: String,
+        tier: PackTier,
+        expected_write_seq: u64,
+        expected_digest: [u8; 32],
+        path: PathBuf,
+        reply: std_mpsc::SyncSender<QuarantineReply>,
+    },
+}
+
+fn build_pack_read_index(state: &PackState) -> PackReadIndex {
+    let mut index = HashMap::with_capacity(state.hot.len().saturating_add(state.cold.len()));
+    for (key, entry) in &state.hot {
+        index.insert(Arc::from(key.as_str()), PackSnapshotEntry {
+            tier: PackTier::Hot,
+            file_name: Arc::from(entry.file_name.as_str()),
+            entry_digest: entry.entry_digest,
+            write_seq: entry.write_seq,
+            size_bytes: entry.size_bytes,
+            mutability: entry.mutability,
+        });
+    }
+    for (key, entry) in &state.cold {
+        index.insert(Arc::from(key.as_str()), PackSnapshotEntry {
+            tier: PackTier::Cold,
+            file_name: Arc::from(entry.file_name.as_str()),
+            entry_digest: entry.entry_digest,
+            write_seq: entry.write_seq,
+            size_bytes: entry.size_bytes,
+            mutability: entry.mutability,
+        });
+    }
+    index
+}
+
+fn run_pack_store_actor(
+    config: TieredPackConfig,
+    mut state: PackState,
+    snapshot_tx: watch::Sender<Arc<PackReadIndex>>,
+    stats: Arc<PackAtomicStats>,
+    cmd_rx: std_mpsc::Receiver<PackActorCommand>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            PackActorCommand::PreparePut {
+                key,
+                entry_digest,
+                mutability,
+                target_tier,
+                reply,
+            } => {
+                if let Some((_, existing)) = lookup_indexed(&state, &key) {
+                    if existing.entry_digest == entry_digest {
+                        let _ = reply.try_send(PreparePutReply::Immediate(PutOutcome::IdempotentNoOp {
+                            entry_digest,
+                            write_seq: existing.write_seq,
+                        }));
+                        continue;
+                    }
+                    if existing.mutability == Mutability::Immutable || mutability == Mutability::Immutable {
+                        let _ = reply.try_send(PreparePutReply::Immediate(PutOutcome::AlreadyPresentImmutable {
+                            existing_digest: existing.entry_digest,
+                            attempted_digest: entry_digest,
+                        }));
+                        continue;
+                    }
+                }
+                let Some(tier) = target_tier else {
+                    let _ = reply.try_send(PreparePutReply::Immediate(PutOutcome::SkippedExceedsBudget));
+                    continue;
+                };
+                let write_seq = allocate_write_seq(&mut state);
+                let _ = reply.try_send(PreparePutReply::Proceed {
+                    write_seq,
+                    target_tier: tier,
+                });
+            }
+            PackActorCommand::CommitPut {
+                key,
+                file_name,
+                entry_digest,
+                write_seq,
+                value_len,
+                mutability,
+                target_tier,
+                dest_path,
+                temp,
+                reply,
+            } => {
+                let result = commit_pack_put(
+                    &config,
+                    &mut state,
+                    &snapshot_tx,
+                    &stats,
+                    key,
+                    file_name,
+                    entry_digest,
+                    write_seq,
+                    value_len,
+                    mutability,
+                    target_tier,
+                    &dest_path,
+                    temp,
+                );
+                let _ = reply.try_send(result);
+            }
+            PackActorCommand::QuarantineIfUnchanged {
+                key,
+                tier,
+                expected_write_seq,
+                expected_digest,
+                path,
+                reply,
+            } => {
+                let outcome = match lookup_indexed(&state, &key) {
+                    Some((cur_tier, cur_entry))
+                        if cur_tier == tier
+                            && cur_entry.write_seq == expected_write_seq
+                            && cur_entry.entry_digest == expected_digest =>
+                    {
+                        quarantine_indexed_entry(&mut state, tier, &key, &path);
+                        stats.sync_from(&state);
+                        snapshot_tx.send_replace(Arc::new(build_pack_read_index(&state)));
+                        QuarantineReply::Quarantined
+                    }
+                    Some(_) => QuarantineReply::Retry,
+                    None => QuarantineReply::Missing,
+                };
+                let _ = reply.try_send(outcome);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_pack_put(
+    config: &TieredPackConfig,
+    state: &mut PackState,
+    snapshot_tx: &watch::Sender<Arc<PackReadIndex>>,
+    stats: &PackAtomicStats,
+    key: String,
+    file_name: String,
+    entry_digest: [u8; 32],
+    write_seq: u64,
+    value_len: u64,
+    mutability: Mutability,
+    target_tier: PackTier,
+    dest_path: &Path,
+    temp: tempfile::NamedTempFile,
+) -> Result<CommitPutReply, TieredPackError> {
+    let existing_tier = if let Some((tier, existing)) = lookup_indexed(state, &key) {
+        if existing.entry_digest == entry_digest {
+            return Ok(CommitPutReply::Done(PutOutcome::IdempotentNoOp {
+                entry_digest,
+                write_seq: existing.write_seq,
+            }));
+        }
+        if existing.mutability == Mutability::Immutable || mutability == Mutability::Immutable {
+            return Ok(CommitPutReply::Done(PutOutcome::AlreadyPresentImmutable {
+                existing_digest: existing.entry_digest,
+                attempted_digest: entry_digest,
+            }));
+        }
+        if existing.write_seq > write_seq {
+            // A newer manifest commit raced ahead while the caller wrote its temp file.
+            drop(temp);
+            return Ok(CommitPutReply::Retry);
+        }
+        Some(tier)
+    } else {
+        None
+    };
+
+    temp.persist(dest_path).map_err(|err| TieredPackError::Io {
+        context: format!("persist-pack-file:{}", dest_path.display()),
+        source: err.error,
+    })?;
+
+    if let Some(old_tier) = existing_tier {
+        match old_tier {
+            PackTier::Hot => {
+                if let Some(old) = state.hot.remove(&key) {
+                    state.hot_order.remove(&old.write_seq);
+                    state.hot_bytes = state.hot_bytes.saturating_sub(old.size_bytes);
+                    if target_tier != PackTier::Hot {
+                        remove_file_if_present(&config.hot_dir.join(&old.file_name))?;
+                    }
+                }
+            }
+            PackTier::Cold => {
+                if let Some(old) = state.cold.remove(&key) {
+                    state.cold_order.remove(&old.write_seq);
+                    state.cold_bytes = state.cold_bytes.saturating_sub(old.size_bytes);
+                    if target_tier != PackTier::Cold
+                        && let Some(cold_dir) = &config.cold_dir
+                    {
+                        remove_file_if_present(&cold_dir.join(&old.file_name))?;
+                    }
+                }
+            }
+        }
+    }
+
+    let entry = IndexEntry {
+        file_name,
+        entry_digest,
+        write_seq,
+        size_bytes: value_len,
+        mutability,
+    };
+    match target_tier {
+        PackTier::Hot => insert_hot_index(state, key, entry),
+        PackTier::Cold => insert_cold_index(state, key, entry),
+    }
+    enforce_budgets(config, state)?;
+    stats.sync_from(state);
+    snapshot_tx.send_replace(Arc::new(build_pack_read_index(state)));
+    if existing_tier.is_some() {
+        Ok(CommitPutReply::Done(PutOutcome::UpdatedManifest {
+            entry_digest,
+            write_seq,
+        }))
+    } else {
+        Ok(CommitPutReply::Done(PutOutcome::Inserted {
+            entry_digest,
+            write_seq,
+        }))
+    }
+}
+
 /// Write-once, integrity-verified, two-tier local pack store.
-#[derive(Debug)]
+///
+/// Mutable index and budget state are exclusively owned by a single-owner actor
+/// thread behind a bounded command channel, while hot reads (`get`, `contains`,
+/// `metadata`, `entry_path`) serve from immutable published snapshots and
+/// `stats()` reads lock-free atomic counters.
 pub struct TieredPackStore {
     config: TieredPackConfig,
-    state: Mutex<PackState>,
+    read_snapshot: watch::Receiver<Arc<PackReadIndex>>,
+    stats: Arc<PackAtomicStats>,
+    actor_tx: Option<std_mpsc::SyncSender<PackActorCommand>>,
+    actor_thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for TieredPackStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TieredPackStore")
+            .field("config", &self.config)
+            .field("stats", &self.stats.snapshot())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TieredPackStore {
+    fn drop(&mut self) {
+        self.actor_tx.take();
+        if let Some(handle) = self.actor_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl TieredPackStore {
@@ -217,15 +560,43 @@ impl TieredPackStore {
         }
         enforce_budgets(&config, &mut state)?;
 
+        let stats = Arc::new(PackAtomicStats::default());
+        stats.sync_from(&state);
+        let initial_index = Arc::new(build_pack_read_index(&state));
+        let (snapshot_tx, read_snapshot) = watch::channel(initial_index);
+        let (actor_tx, actor_rx) = std_mpsc::sync_channel(PACK_ACTOR_CHANNEL_CAPACITY);
+
+        let actor_config = config.clone();
+        let actor_stats = Arc::clone(&stats);
+        let actor_thread = thread::Builder::new()
+            .name("crunch-pack-actor".to_string())
+            .spawn(move || {
+                run_pack_store_actor(actor_config, state, snapshot_tx, actor_stats, actor_rx);
+            })
+            .map_err(|source| TieredPackError::Io {
+                context: "spawn-pack-actor".to_string(),
+                source,
+            })?;
+
         Ok(Self {
             config,
-            state: Mutex::new(state),
+            read_snapshot,
+            stats,
+            actor_tx: Some(actor_tx),
+            actor_thread: Some(actor_thread),
         })
     }
 
     /// Return the store configuration.
     pub fn config(&self) -> &TieredPackConfig {
         &self.config
+    }
+
+    fn actor_tx(&self) -> Result<&std_mpsc::SyncSender<PackActorCommand>, TieredPackError> {
+        self.actor_tx.as_ref().ok_or_else(|| TieredPackError::Io {
+            context: "pack-actor-channel".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor stopped"),
+        })
     }
 
     /// Persist a key/value entry enforcing write-once immutability and tiered
@@ -253,28 +624,27 @@ impl TieredPackStore {
 
         let entry_digest = *blake3::hash(value).as_bytes();
         let file_name = pack_file_name(key);
+        let tx = self.actor_tx()?;
 
         loop {
-            let (write_seq, target_tier) = {
-                let mut state = lock_unpoisoned(&self.state);
-                if let Some((_, existing)) = lookup_indexed(&state, key) {
-                    if existing.entry_digest == entry_digest {
-                        return Ok(PutOutcome::IdempotentNoOp {
-                            entry_digest,
-                            write_seq: existing.write_seq,
-                        });
-                    }
-                    if existing.mutability == Mutability::Immutable || mutability == Mutability::Immutable {
-                        return Ok(PutOutcome::AlreadyPresentImmutable {
-                            existing_digest: existing.entry_digest,
-                            attempted_digest: entry_digest,
-                        });
-                    }
-                }
-                let Some(tier) = target_tier else {
-                    return Ok(PutOutcome::SkippedExceedsBudget);
-                };
-                (allocate_write_seq(&mut state), tier)
+            let (prep_tx, prep_rx) = std_mpsc::sync_channel(1);
+            tx.send(PackActorCommand::PreparePut {
+                key: key.to_string(),
+                entry_digest,
+                mutability,
+                target_tier,
+                reply: prep_tx,
+            })
+            .map_err(|_| TieredPackError::Io {
+                context: "pack-actor-prepare-send".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor stopped"),
+            })?;
+            let (write_seq, target_tier) = match prep_rx.recv().map_err(|_| TieredPackError::Io {
+                context: "pack-actor-prepare-recv".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor dropped reply"),
+            })? {
+                PreparePutReply::Immediate(outcome) => return Ok(outcome),
+                PreparePutReply::Proceed { write_seq, target_tier } => (write_seq, target_tier),
             };
 
             let target_dir = match target_tier {
@@ -285,90 +655,36 @@ impl TieredPackStore {
             };
             let dest_path = target_dir.join(&file_name);
 
-            // Encode, write temp file, and sync_data() OUTSIDE self.state mutex so
+            // Encode, write temp file, and sync_data() OUTSIDE the pack actor so
             // concurrent reads and writes do not serialize on disk I/O.
             let encoded = encode_pack_entry(key, value, mutability, write_seq, entry_digest)?;
             let temp = write_and_sync_temp_file(target_dir, &dest_path, &encoded)?;
 
-            let mut state = lock_unpoisoned(&self.state);
-            let existing_tier = if let Some((tier, existing)) = lookup_indexed(&state, key) {
-                if existing.entry_digest == entry_digest {
-                    return Ok(PutOutcome::IdempotentNoOp {
-                        entry_digest,
-                        write_seq: existing.write_seq,
-                    });
-                }
-                if existing.mutability == Mutability::Immutable || mutability == Mutability::Immutable {
-                    return Ok(PutOutcome::AlreadyPresentImmutable {
-                        existing_digest: existing.entry_digest,
-                        attempted_digest: entry_digest,
-                    });
-                }
-                if existing.write_seq > write_seq {
-                    // A newer manifest commit raced ahead while we wrote our temp file.
-                    // Drop lock + temp file and retry with a fresh monotonic write_seq.
-                    drop(state);
-                    drop(temp);
-                    continue;
-                }
-                Some(tier)
-            } else {
-                None
-            };
-
-            temp.persist(&dest_path).map_err(|err| TieredPackError::Io {
-                context: format!("persist-pack-file:{}", dest_path.display()),
-                source: err.error,
-            })?;
-
-            if let Some(old_tier) = existing_tier {
-                match old_tier {
-                    PackTier::Hot => {
-                        if let Some(old) = state.hot.remove(key) {
-                            state.hot_order.remove(&old.write_seq);
-                            state.hot_bytes = state.hot_bytes.saturating_sub(old.size_bytes);
-                            if target_tier != PackTier::Hot {
-                                remove_file_if_present(&self.config.hot_dir.join(&old.file_name))?;
-                            }
-                        }
-                    }
-                    PackTier::Cold => {
-                        if let Some(old) = state.cold.remove(key) {
-                            state.cold_order.remove(&old.write_seq);
-                            state.cold_bytes = state.cold_bytes.saturating_sub(old.size_bytes);
-                            if target_tier != PackTier::Cold
-                                && let Some(cold_dir) = &self.config.cold_dir
-                            {
-                                remove_file_if_present(&cold_dir.join(&old.file_name))?;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let entry = IndexEntry {
-                file_name,
+            let (commit_tx, commit_rx) = std_mpsc::sync_channel(1);
+            tx.send(PackActorCommand::CommitPut {
+                key: key.to_string(),
+                file_name: file_name.clone(),
                 entry_digest,
                 write_seq,
-                size_bytes: value_len,
+                value_len,
                 mutability,
-            };
-            match target_tier {
-                PackTier::Hot => insert_hot_index(&mut state, key.to_string(), entry),
-                PackTier::Cold => insert_cold_index(&mut state, key.to_string(), entry),
+                target_tier,
+                dest_path,
+                temp,
+                reply: commit_tx,
+            })
+            .map_err(|_| TieredPackError::Io {
+                context: "pack-actor-commit-send".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor stopped"),
+            })?;
+
+            match commit_rx.recv().map_err(|_| TieredPackError::Io {
+                context: "pack-actor-commit-recv".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor dropped reply"),
+            })?? {
+                CommitPutReply::Done(outcome) => return Ok(outcome),
+                CommitPutReply::Retry => continue,
             }
-            enforce_budgets(&self.config, &mut state)?;
-            return if existing_tier.is_some() {
-                Ok(PutOutcome::UpdatedManifest {
-                    entry_digest,
-                    write_seq,
-                })
-            } else {
-                Ok(PutOutcome::Inserted {
-                    entry_digest,
-                    write_seq,
-                })
-            };
         }
     }
 
@@ -382,19 +698,19 @@ impl TieredPackStore {
 
         for _ in 0..MAX_TIER_MOVE_RETRIES {
             let Some((tier, expected_digest, expected_write_seq, path)) = ({
-                let state = lock_unpoisoned(&self.state);
-                lookup_indexed(&state, key).and_then(|(tier, entry)| {
-                    let path = match tier {
-                        PackTier::Hot => self.config.hot_dir.join(&entry.file_name),
-                        PackTier::Cold => self.config.cold_dir.as_ref()?.join(&entry.file_name),
+                let snapshot = Arc::clone(&*self.read_snapshot.borrow());
+                snapshot.get(key).and_then(|entry| {
+                    let path = match entry.tier {
+                        PackTier::Hot => self.config.hot_dir.join(entry.file_name.as_ref()),
+                        PackTier::Cold => self.config.cold_dir.as_ref()?.join(entry.file_name.as_ref()),
                     };
-                    Some((tier, entry.entry_digest, entry.write_seq, path))
+                    Some((entry.tier, entry.entry_digest, entry.write_seq, path))
                 })
             }) else {
                 return Ok(None);
             };
 
-            // Perform file read and BLAKE3 verification OUTSIDE self.state mutex.
+            // Perform file read and BLAKE3 verification completely lock-free on caller thread.
             let max_file_bytes = max_pack_file_bytes(self.config.max_entry_bytes);
             match read_bounded_file(&path, max_file_bytes) {
                 Ok(Some(raw)) => {
@@ -414,20 +730,28 @@ impl TieredPackStore {
                 }
             }
 
-            // Re-acquire lock to distinguish genuine corruption from a concurrent tier
-            // demotion, manifest update, or eviction.
-            let mut state = lock_unpoisoned(&self.state);
-            match lookup_indexed(&state, key) {
-                Some((cur_tier, cur_entry))
-                    if cur_tier == tier
-                        && cur_entry.write_seq == expected_write_seq
-                        && cur_entry.entry_digest == expected_digest =>
-                {
-                    quarantine_indexed_entry(&mut state, tier, key, &path);
-                    return Ok(None);
-                }
-                Some(_) => continue,
-                None => return Ok(None),
+            // Ask the single-owner actor to distinguish genuine corruption from a
+            // concurrent tier demotion, manifest update, or eviction.
+            let tx = self.actor_tx()?;
+            let (q_tx, q_rx) = std_mpsc::sync_channel(1);
+            tx.send(PackActorCommand::QuarantineIfUnchanged {
+                key: key.to_string(),
+                tier,
+                expected_write_seq,
+                expected_digest,
+                path,
+                reply: q_tx,
+            })
+            .map_err(|_| TieredPackError::Io {
+                context: "pack-actor-quarantine-send".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor stopped"),
+            })?;
+            match q_rx.recv().map_err(|_| TieredPackError::Io {
+                context: "pack-actor-quarantine-recv".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pack store actor dropped reply"),
+            })? {
+                QuarantineReply::Quarantined | QuarantineReply::Missing => return Ok(None),
+                QuarantineReply::Retry => continue,
             }
         }
 
@@ -441,9 +765,9 @@ impl TieredPackStore {
 
     /// Return in-memory metadata for `key` without performing disk I/O.
     pub fn metadata(&self, key: &str) -> Option<EntryMetadata> {
-        let state = lock_unpoisoned(&self.state);
-        lookup_indexed(&state, key).map(|(tier, entry)| EntryMetadata {
-            tier,
+        let snapshot = Arc::clone(&*self.read_snapshot.borrow());
+        snapshot.get(key).map(|entry| EntryMetadata {
+            tier: entry.tier,
             entry_digest: entry.entry_digest,
             write_seq: entry.write_seq,
             size_bytes: entry.size_bytes,
@@ -453,26 +777,17 @@ impl TieredPackStore {
 
     /// Return the current on-disk path for `key` if indexed in hot or cold tier.
     pub fn entry_path(&self, key: &str) -> Option<PathBuf> {
-        let state = lock_unpoisoned(&self.state);
-        let (tier, entry) = lookup_indexed(&state, key)?;
-        match tier {
-            PackTier::Hot => Some(self.config.hot_dir.join(&entry.file_name)),
-            PackTier::Cold => self.config.cold_dir.as_ref().map(|dir| dir.join(&entry.file_name)),
+        let snapshot = Arc::clone(&*self.read_snapshot.borrow());
+        let entry = snapshot.get(key)?;
+        match entry.tier {
+            PackTier::Hot => Some(self.config.hot_dir.join(entry.file_name.as_ref())),
+            PackTier::Cold => self.config.cold_dir.as_ref().map(|dir| dir.join(entry.file_name.as_ref())),
         }
     }
 
     /// Snapshot current store occupancy and lifecycle counters.
     pub fn stats(&self) -> TieredPackStats {
-        let state = lock_unpoisoned(&self.state);
-        TieredPackStats {
-            hot_entries: state.hot.len(),
-            hot_bytes: state.hot_bytes,
-            cold_entries: state.cold.len(),
-            cold_bytes: state.cold_bytes,
-            demotions: state.demotions,
-            evictions: state.evictions,
-            integrity_failures: state.integrity_failures,
-        }
+        self.stats.snapshot()
     }
 }
 
@@ -551,6 +866,45 @@ pub enum AsyncPutError {
 }
 
 #[derive(Debug, Clone)]
+struct PendingSnapshotEntry {
+    value: Arc<[u8]>,
+    entry_digest: [u8; 32],
+}
+
+type PendingReadIndex = HashMap<Arc<str>, PendingSnapshotEntry>;
+
+#[derive(Debug, Default)]
+struct QueueAtomicStats {
+    queued_entries: AtomicUsize,
+    queued_bytes: AtomicU64,
+    total_enqueued: AtomicU64,
+    total_persisted: AtomicU64,
+    sync_fallbacks: AtomicU64,
+    rejected_full: AtomicU64,
+    pending_read_hits: AtomicU64,
+    persist_errors: AtomicU64,
+    remote_mirror_ok: AtomicU64,
+    remote_mirror_errors: AtomicU64,
+}
+
+impl QueueAtomicStats {
+    fn snapshot(&self) -> AsyncPutQueueStats {
+        AsyncPutQueueStats {
+            queued_entries: self.queued_entries.load(AtomicOrdering::Acquire),
+            queued_bytes: self.queued_bytes.load(AtomicOrdering::Acquire),
+            total_enqueued: self.total_enqueued.load(AtomicOrdering::Acquire),
+            total_persisted: self.total_persisted.load(AtomicOrdering::Acquire),
+            sync_fallbacks: self.sync_fallbacks.load(AtomicOrdering::Acquire),
+            rejected_full: self.rejected_full.load(AtomicOrdering::Acquire),
+            pending_read_hits: self.pending_read_hits.load(AtomicOrdering::Acquire),
+            persist_errors: self.persist_errors.load(AtomicOrdering::Acquire),
+            remote_mirror_ok: self.remote_mirror_ok.load(AtomicOrdering::Acquire),
+            remote_mirror_errors: self.remote_mirror_errors.load(AtomicOrdering::Acquire),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct PendingEntry {
     seq: u64,
     value: Arc<[u8]>,
@@ -574,32 +928,119 @@ struct QueueState {
     in_flight_keys: HashSet<String>,
     in_flight_seqs: BTreeSet<u64>,
     next_seq: u64,
+    queued_entries: usize,
+    queued_bytes: u64,
     shutting_down: bool,
-    stats: AsyncPutQueueStats,
 }
 
-struct QueueShared {
-    store: Arc<TieredPackStore>,
-    config: AsyncPutQueueConfig,
-    remote_mirror: Option<RemoteMirrorHook>,
-    state: Mutex<QueueState>,
-    work_available: Condvar,
-    drained: Condvar,
+enum EnqueueDecision {
+    Immediate(EnqueueOutcome),
+    ProceedSyncFallback { seq: u64 },
+    WaitKeyFree(std_mpsc::Receiver<()>),
+}
+
+enum SyncFallbackDecision {
+    Immediate(EnqueueOutcome),
+    Proceed { seq: u64 },
+    WaitAgain(std_mpsc::Receiver<()>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LocalPersistOutcome {
+    Persisted,
+    NoOp,
+    Error,
+}
+
+enum QueueActorCommand {
+    Enqueue {
+        key: String,
+        value: Arc<[u8]>,
+        value_len: u64,
+        entry_digest: [u8; 32],
+        mutability: Mutability,
+        reply: std_mpsc::SyncSender<Result<EnqueueDecision, AsyncPutError>>,
+    },
+    BeginSyncFallback {
+        key: String,
+        value: Arc<[u8]>,
+        entry_digest: [u8; 32],
+        mutability: Mutability,
+        reply: std_mpsc::SyncSender<Result<SyncFallbackDecision, AsyncPutError>>,
+    },
+    RequestJob {
+        reply: std_mpsc::SyncSender<Option<QueuedJob>>,
+    },
+    WorkerLocalPersistDone {
+        key: String,
+        seq: u64,
+        size_bytes: u64,
+        outcome: LocalPersistOutcome,
+        finish_now: bool,
+        ack: std_mpsc::SyncSender<()>,
+    },
+    SyncLocalPersistDone {
+        key: String,
+        seq: u64,
+        outcome: LocalPersistOutcome,
+        finish_now: bool,
+        ack: std_mpsc::SyncSender<()>,
+    },
+    MirrorDone {
+        key: String,
+        seq: u64,
+        succeeded: bool,
+        ack: std_mpsc::SyncSender<()>,
+    },
+    AbortInFlight {
+        key: String,
+        seq: u64,
+        pending_active: bool,
+        queued_size_bytes: Option<u64>,
+    },
+    WorkerExited,
+    Flush {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    Shutdown {
+        reply: std_mpsc::SyncSender<()>,
+    },
+}
+
+fn build_pending_snapshot(state: &QueueState) -> PendingReadIndex {
+    let mut snapshot = HashMap::with_capacity(state.pending.len());
+    for (key, entry) in &state.pending {
+        snapshot.insert(Arc::from(key.as_str()), PendingSnapshotEntry {
+            value: Arc::clone(&entry.value),
+            entry_digest: entry.entry_digest,
+        });
+    }
+    snapshot
 }
 
 /// Non-blocking asynchronous PUT queue with read-your-writes coherence backed
 /// by a [`TieredPackStore`] and an optional asynchronous [`RemoteMirrorHook`].
+///
+/// Mutable queue, pending, and worker lifecycle state are owned exclusively by
+/// a single-owner coordinator actor thread; hot `get()` checks an immutable
+/// published pending snapshot and `stats()` reads lock-free atomic counters.
 pub struct AsyncPutQueue {
-    shared: Arc<QueueShared>,
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    store: Arc<TieredPackStore>,
+    config: AsyncPutQueueConfig,
+    remote_mirror: Option<RemoteMirrorHook>,
+    pending_snapshot: watch::Receiver<Arc<PendingReadIndex>>,
+    stats: Arc<QueueAtomicStats>,
+    actor_tx: Option<std_mpsc::SyncSender<QueueActorCommand>>,
+    actor_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for AsyncPutQueue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AsyncPutQueue")
-            .field("config", &self.shared.config)
-            .field("has_remote_mirror", &self.shared.remote_mirror.is_some())
+            .field("config", &self.config)
+            .field("has_remote_mirror", &self.remote_mirror.is_some())
+            .field("stats", &self.stats.snapshot())
             .finish_non_exhaustive()
     }
 }
@@ -627,49 +1068,66 @@ impl AsyncPutQueue {
         remote_mirror: Option<RemoteMirrorHook>,
     ) -> Result<Self, AsyncPutError> {
         validate_queue_config(&config)?;
-        let shared = Arc::new(QueueShared {
-            store,
-            config: config.clone(),
-            remote_mirror,
-            state: Mutex::new(QueueState::default()),
-            work_available: Condvar::new(),
-            drained: Condvar::new(),
-        });
+        let (pending_tx, pending_snapshot) = watch::channel(Arc::new(PendingReadIndex::new()));
+        let stats = Arc::new(QueueAtomicStats::default());
+        let (actor_tx, actor_rx) = std_mpsc::sync_channel(QUEUE_ACTOR_CHANNEL_CAPACITY);
+        let (startup_tx, startup_rx) = std_mpsc::sync_channel(1);
 
-        let mut handles = Vec::with_capacity(config.worker_threads);
-        for index in 0..config.worker_threads {
-            let worker_shared = Arc::clone(&shared);
-            let builder = thread::Builder::new().name(format!("crunch-async-put-{index}"));
-            match builder.spawn(move || worker_loop(worker_shared)) {
-                Ok(handle) => handles.push(handle),
-                Err(source) => {
-                    {
-                        let mut state = lock_unpoisoned(&shared.state);
-                        state.shutting_down = true;
-                        shared.work_available.notify_all();
-                    }
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(AsyncPutError::WorkerSpawn(source));
-                }
+        let worker_actor_tx = actor_tx.clone();
+        let actor_store = Arc::clone(&store);
+        let actor_config = config.clone();
+        let actor_mirror = remote_mirror.clone();
+        let actor_stats = Arc::clone(&stats);
+
+        let actor_thread = thread::Builder::new()
+            .name("crunch-async-put-actor".to_string())
+            .spawn(move || {
+                run_queue_coordinator_actor(
+                    actor_store,
+                    actor_config,
+                    actor_mirror,
+                    pending_tx,
+                    actor_stats,
+                    worker_actor_tx,
+                    actor_rx,
+                    startup_tx,
+                );
+            })
+            .map_err(AsyncPutError::WorkerSpawn)?;
+
+        match startup_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                store,
+                config,
+                remote_mirror,
+                pending_snapshot,
+                stats,
+                actor_tx: Some(actor_tx),
+                actor_thread: Some(actor_thread),
+            }),
+            Ok(Err(source)) => {
+                drop(actor_tx);
+                let _ = actor_thread.join();
+                Err(AsyncPutError::WorkerSpawn(source))
+            }
+            Err(_) => {
+                drop(actor_tx);
+                let _ = actor_thread.join();
+                Err(AsyncPutError::WorkerSpawn(std::io::Error::other(
+                    "async put coordinator actor exited before startup completed",
+                )))
             }
         }
-
-        Ok(Self {
-            shared,
-            workers: Mutex::new(handles),
-        })
     }
 
     /// Return the underlying [`TieredPackStore`].
     pub fn store(&self) -> &Arc<TieredPackStore> {
-        &self.shared.store
+        &self.store
     }
 
     /// Return the queue configuration.
     pub fn config(&self) -> &AsyncPutQueueConfig {
-        &self.shared.config
+        &self.config
     }
 
     /// Enqueue a cache entry for asynchronous background persistence.
@@ -684,7 +1142,7 @@ impl AsyncPutQueue {
     ) -> Result<EnqueueOutcome, AsyncPutError> {
         let key = key.into();
         validate_key(&key).map_err(|err| AsyncPutError::InvalidKey(err.to_string()))?;
-        let max_entry_bytes = self.shared.store.config().max_entry_bytes;
+        let max_entry_bytes = self.store.config().max_entry_bytes;
         let value_len = u64::try_from(value.len()).map_err(|_| AsyncPutError::EntryTooLarge {
             actual_bytes: u64::MAX,
             max_bytes: max_entry_bytes,
@@ -696,161 +1154,127 @@ impl AsyncPutQueue {
             });
         }
 
+        let Some(tx) = &self.actor_tx else {
+            return Err(AsyncPutError::Shutdown);
+        };
+
         let entry_digest = *blake3::hash(&value).as_bytes();
         let value: Arc<[u8]> = Arc::from(value);
-        let mut state = lock_unpoisoned(&self.shared.state);
-        if state.shutting_down {
-            return Err(AsyncPutError::Shutdown);
-        }
 
-        if let Some(outcome) = check_existing_coherence(&state, &self.shared.store, &key, entry_digest, mutability) {
-            return Ok(outcome);
-        }
-
-        let would_exceed_entries = state.stats.queued_entries.saturating_add(1) > self.shared.config.max_queued_entries;
-        let would_exceed_bytes =
-            state.stats.queued_bytes.saturating_add(value_len) > self.shared.config.max_queued_bytes;
-
-        if would_exceed_entries || would_exceed_bytes {
-            match self.shared.config.backpressure {
-                PutBackpressurePolicy::RejectQueueFull => {
-                    state.stats.rejected_full = state.stats.rejected_full.saturating_add(1);
-                    return Err(AsyncPutError::QueueFull {
-                        queued_entries: state.stats.queued_entries,
-                        queued_bytes: state.stats.queued_bytes,
-                    });
-                }
-                PutBackpressurePolicy::SyncFallback => {
-                    // Wait until no older queued or in-flight write for the same key is active
-                    // so manifest write ordering cannot invert.
-                    while state.pending.contains_key(&key) || state.in_flight_keys.contains(&key) {
-                        state = wait_unpoisoned(&self.shared.drained, state);
-                        if state.shutting_down {
-                            return Err(AsyncPutError::Shutdown);
-                        }
-                    }
-                    // Re-check coherence after waiting: an earlier write for `key` may now be
-                    // persisted with the same digest or as an immutable entry.
-                    if let Some(outcome) =
-                        check_existing_coherence(&state, &self.shared.store, &key, entry_digest, mutability)
-                    {
-                        return Ok(outcome);
-                    }
-
-                    // Track this SyncFallback in `in_flight_keys`, `in_flight_seqs`, and
-                    // `pending` BEFORE dropping the mutex so concurrent Manifest writes cannot
-                    // invert order and `flush()` strictly waits for completion.
-                    state.next_seq = state.next_seq.saturating_add(1);
-                    let seq = state.next_seq;
-                    state.in_flight_keys.insert(key.clone());
-                    state.in_flight_seqs.insert(seq);
-                    state.pending.insert(key.clone(), PendingEntry {
-                        seq,
-                        value: Arc::clone(&value),
-                        entry_digest,
-                        mutability,
-                    });
-                    let mut in_flight = InFlightGuard::new(&self.shared, key.clone(), seq, true, None);
-                    drop(state);
-
-                    let put_result = self.shared.store.put(&key, &value, mutability);
-                    let outcome = {
-                        let mut state = lock_unpoisoned(&self.shared.state);
-                        in_flight.clear_pending_and_queued(&mut state);
-                        state.stats.sync_fallbacks = state.stats.sync_fallbacks.saturating_add(1);
-                        match put_result {
-                            Ok(outcome) => {
-                                let should_mirror =
-                                    matches!(outcome, PutOutcome::Inserted { .. } | PutOutcome::UpdatedManifest { .. });
-                                if should_mirror {
-                                    state.stats.total_persisted = state.stats.total_persisted.saturating_add(1);
-                                }
-                                if !should_mirror || self.shared.remote_mirror.is_none() {
-                                    in_flight.finish(&mut state);
-                                    return Ok(EnqueueOutcome::PersistedSync(outcome));
-                                }
-                                outcome
-                            }
-                            Err(err) => {
-                                state.stats.persist_errors = state.stats.persist_errors.saturating_add(1);
-                                in_flight.finish(&mut state);
-                                return Err(AsyncPutError::Store(err));
-                            }
-                        }
-                    };
-
-                    // Invoke RemoteMirrorHook outside QueueShared::state mutex while keeping
-                    // `in_flight_keys` and `in_flight_seqs` armed until mirror finishes.
-                    let mirror_succeeded = if let Some(hook) = &self.shared.remote_mirror {
-                        matches!(catch_unwind(AssertUnwindSafe(|| hook(&key, &value))), Ok(Ok(())))
-                    } else {
-                        false
-                    };
-                    let mut state = lock_unpoisoned(&self.shared.state);
-                    if mirror_succeeded {
-                        state.stats.remote_mirror_ok = state.stats.remote_mirror_ok.saturating_add(1);
-                    } else {
-                        state.stats.remote_mirror_errors = state.stats.remote_mirror_errors.saturating_add(1);
-                    }
-                    in_flight.finish(&mut state);
-                    return Ok(EnqueueOutcome::PersistedSync(outcome));
-                }
-            }
-        }
-
-        state.next_seq = state.next_seq.saturating_add(1);
-        let seq = state.next_seq;
-        state.pending.insert(key.clone(), PendingEntry {
-            seq,
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        tx.send(QueueActorCommand::Enqueue {
+            key: key.clone(),
             value: Arc::clone(&value),
+            value_len,
             entry_digest,
             mutability,
-        });
-        state.queue.push_back(QueuedJob {
-            seq,
-            key,
-            value,
-            size_bytes: value_len,
-            mutability,
-        });
-        state.stats.queued_entries = state.stats.queued_entries.saturating_add(1);
-        state.stats.queued_bytes = state.stats.queued_bytes.saturating_add(value_len);
-        state.stats.total_enqueued = state.stats.total_enqueued.saturating_add(1);
-        self.shared.work_available.notify_one();
+            reply: reply_tx,
+        })
+        .map_err(|_| AsyncPutError::Shutdown)?;
 
-        Ok(EnqueueOutcome::Queued { entry_digest })
+        let seq = match reply_rx.recv().map_err(|_| AsyncPutError::Shutdown)?? {
+            EnqueueDecision::Immediate(outcome) => return Ok(outcome),
+            EnqueueDecision::ProceedSyncFallback { seq } => seq,
+            EnqueueDecision::WaitKeyFree(mut wait_rx) => loop {
+                let _ = wait_rx.recv();
+                let (retry_tx, retry_rx) = std_mpsc::sync_channel(1);
+                tx.send(QueueActorCommand::BeginSyncFallback {
+                    key: key.clone(),
+                    value: Arc::clone(&value),
+                    entry_digest,
+                    mutability,
+                    reply: retry_tx,
+                })
+                .map_err(|_| AsyncPutError::Shutdown)?;
+                match retry_rx.recv().map_err(|_| AsyncPutError::Shutdown)?? {
+                    SyncFallbackDecision::Immediate(outcome) => return Ok(outcome),
+                    SyncFallbackDecision::Proceed { seq } => break seq,
+                    SyncFallbackDecision::WaitAgain(next_rx) => wait_rx = next_rx,
+                }
+            },
+        };
+
+        // Execute SyncFallback persistence + optional remote mirror OUTSIDE the actor
+        // while keeping `in_flight_keys` and `in_flight_seqs` armed until completion.
+        let mut in_flight = ActorInFlightGuard::new(tx.clone(), key.clone(), seq, true, None);
+        let put_result = self.store.put(&key, &value, mutability);
+
+        let (outcome_kind, finish_now, result_outcome) = match put_result {
+            Ok(outcome) => {
+                let should_mirror = matches!(outcome, PutOutcome::Inserted { .. } | PutOutcome::UpdatedManifest { .. });
+                let kind = if should_mirror {
+                    LocalPersistOutcome::Persisted
+                } else {
+                    LocalPersistOutcome::NoOp
+                };
+                let finish_now = !should_mirror || self.remote_mirror.is_none();
+                (kind, finish_now, Ok(outcome))
+            }
+            Err(err) => (LocalPersistOutcome::Error, true, Err(AsyncPutError::Store(err))),
+        };
+
+        let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+        let _ = tx.send(QueueActorCommand::SyncLocalPersistDone {
+            key: key.clone(),
+            seq,
+            outcome: outcome_kind,
+            finish_now,
+            ack: ack_tx,
+        });
+        let _ = ack_rx.recv();
+        in_flight.pending_active = false;
+        if finish_now {
+            in_flight.active = false;
+            return result_outcome.map(EnqueueOutcome::PersistedSync);
+        }
+
+        let outcome = result_outcome.expect("finish_now is false only when put_result is Ok");
+        let mirror_succeeded = if let Some(hook) = &self.remote_mirror {
+            matches!(catch_unwind(AssertUnwindSafe(|| hook(&key, &value))), Ok(Ok(())))
+        } else {
+            false
+        };
+        let (mirror_ack_tx, mirror_ack_rx) = std_mpsc::sync_channel(1);
+        let _ = tx.send(QueueActorCommand::MirrorDone {
+            key,
+            seq,
+            succeeded: mirror_succeeded,
+            ack: mirror_ack_tx,
+        });
+        let _ = mirror_ack_rx.recv();
+        in_flight.active = false;
+        Ok(EnqueueOutcome::PersistedSync(outcome))
     }
 
-    /// Read a value with read-your-writes coherence: checks the in-memory
-    /// pending table first (verifying BLAKE3 digest outside the mutex) before
-    /// falling through to [`TieredPackStore::get`].
+    /// Read a value with read-your-writes coherence: checks the immutable
+    /// published pending snapshot first (verifying BLAKE3 digest lock-free)
+    /// before falling through to [`TieredPackStore::get`].
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AsyncPutError> {
         validate_key(key).map_err(|err| AsyncPutError::InvalidKey(err.to_string()))?;
         let pending_hit = {
-            let state = lock_unpoisoned(&self.shared.state);
-            state.pending.get(key).map(|entry| (Arc::clone(&entry.value), entry.entry_digest))
+            let snapshot = Arc::clone(&*self.pending_snapshot.borrow());
+            snapshot.get(key).map(|entry| (Arc::clone(&entry.value), entry.entry_digest))
         };
         if let Some((value, expected_digest)) = pending_hit {
             let actual_digest = *blake3::hash(&value).as_bytes();
             if actual_digest == expected_digest {
                 let bytes = value.to_vec();
-                {
-                    let mut state = lock_unpoisoned(&self.shared.state);
-                    state.stats.pending_read_hits = state.stats.pending_read_hits.saturating_add(1);
-                }
+                self.stats.pending_read_hits.fetch_add(1, AtomicOrdering::Relaxed);
                 return Ok(Some(bytes));
             }
         }
-        self.shared.store.get(key).map_err(AsyncPutError::Store)
+        self.store.get(key).map_err(AsyncPutError::Store)
     }
 
     /// Block until all entries enqueued prior to this call finish persisting
     /// (including their asynchronous remote mirror hooks).
     pub fn flush(&self) {
-        let mut state = lock_unpoisoned(&self.shared.state);
-        let barrier_seq = state.next_seq;
-        while has_work_up_to(&state, barrier_seq) {
-            state = wait_unpoisoned(&self.shared.drained, state);
+        let Some(tx) = &self.actor_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if tx.send(QueueActorCommand::Flush { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
         }
     }
 
@@ -858,31 +1282,28 @@ impl AsyncPutQueue {
     ///
     /// Safe to invoke more than once.
     pub fn shutdown(&self) {
-        {
-            let mut state = lock_unpoisoned(&self.shared.state);
-            state.shutting_down = true;
-            self.shared.work_available.notify_all();
-            self.shared.drained.notify_all();
-        }
-        let handles = {
-            let mut guard = lock_unpoisoned(&self.workers);
-            std::mem::take(&mut *guard)
+        let Some(tx) = &self.actor_tx else {
+            return;
         };
-        for handle in handles {
-            let _ = handle.join();
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if tx.send(QueueActorCommand::Shutdown { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
         }
     }
 
-    /// Snapshot current queue depth and operational counters.
+    /// Snapshot current queue depth and operational counters lock-free.
     pub fn stats(&self) -> AsyncPutQueueStats {
-        let state = lock_unpoisoned(&self.shared.state);
-        state.stats
+        self.stats.snapshot()
     }
 }
 
 impl Drop for AsyncPutQueue {
     fn drop(&mut self) {
         self.shutdown();
+        self.actor_tx.take();
+        if let Some(handle) = self.actor_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -939,8 +1360,8 @@ fn pop_next_runnable_job(state: &mut QueueState) -> Option<QueuedJob> {
     Some(job)
 }
 
-struct InFlightGuard<'a> {
-    shared: &'a QueueShared,
+struct ActorInFlightGuard {
+    actor_tx: std_mpsc::SyncSender<QueueActorCommand>,
     key: String,
     seq: u64,
     pending_active: bool,
@@ -948,16 +1369,16 @@ struct InFlightGuard<'a> {
     active: bool,
 }
 
-impl<'a> InFlightGuard<'a> {
+impl ActorInFlightGuard {
     fn new(
-        shared: &'a QueueShared,
+        actor_tx: std_mpsc::SyncSender<QueueActorCommand>,
         key: String,
         seq: u64,
         pending_active: bool,
         queued_size_bytes: Option<u64>,
     ) -> Self {
         Self {
-            shared,
+            actor_tx,
             key,
             seq,
             pending_active,
@@ -965,102 +1386,453 @@ impl<'a> InFlightGuard<'a> {
             active: true,
         }
     }
-
-    fn clear_pending_and_queued(&mut self, state: &mut QueueState) {
-        if self.pending_active {
-            if state.pending.get(&self.key).is_some_and(|entry| entry.seq == self.seq) {
-                state.pending.remove(&self.key);
-            }
-            self.pending_active = false;
-        }
-        if let Some(size_bytes) = self.queued_size_bytes.take() {
-            state.stats.queued_entries = state.stats.queued_entries.saturating_sub(1);
-            state.stats.queued_bytes = state.stats.queued_bytes.saturating_sub(size_bytes);
-        }
-    }
-
-    fn finish(&mut self, state: &mut QueueState) {
-        self.clear_pending_and_queued(state);
-        state.in_flight_keys.remove(&self.key);
-        state.in_flight_seqs.remove(&self.seq);
-        self.active = false;
-        self.shared.work_available.notify_all();
-        self.shared.drained.notify_all();
-    }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for ActorInFlightGuard {
     fn drop(&mut self) {
         if self.active {
-            let mut state = lock_unpoisoned(&self.shared.state);
-            self.clear_pending_and_queued(&mut state);
-            state.in_flight_keys.remove(&self.key);
-            state.in_flight_seqs.remove(&self.seq);
+            let _ = self.actor_tx.send(QueueActorCommand::AbortInFlight {
+                key: std::mem::take(&mut self.key),
+                seq: self.seq,
+                pending_active: self.pending_active,
+                queued_size_bytes: self.queued_size_bytes.take(),
+            });
             self.active = false;
-            self.shared.work_available.notify_all();
-            self.shared.drained.notify_all();
         }
     }
 }
 
-fn worker_loop(shared: Arc<QueueShared>) {
-    loop {
-        let job = {
-            let mut state = lock_unpoisoned(&shared.state);
-            loop {
-                if let Some(job) = pop_next_runnable_job(&mut state) {
-                    break job;
+struct WorkerExitGuard {
+    actor_tx: std_mpsc::SyncSender<QueueActorCommand>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let _ = self.actor_tx.send(QueueActorCommand::WorkerExited);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_queue_coordinator_actor(
+    store: Arc<TieredPackStore>,
+    config: AsyncPutQueueConfig,
+    remote_mirror: Option<RemoteMirrorHook>,
+    pending_tx: watch::Sender<Arc<PendingReadIndex>>,
+    stats: Arc<QueueAtomicStats>,
+    worker_actor_tx: std_mpsc::SyncSender<QueueActorCommand>,
+    cmd_rx: std_mpsc::Receiver<QueueActorCommand>,
+    startup_tx: std_mpsc::SyncSender<Result<(), std::io::Error>>,
+) {
+    let mut worker_handles = Vec::with_capacity(config.worker_threads);
+    for index in 0..config.worker_threads {
+        let w_tx = worker_actor_tx.clone();
+        let w_store = Arc::clone(&store);
+        let w_mirror = remote_mirror.clone();
+        let builder = thread::Builder::new().name(format!("crunch-async-put-{index}"));
+        match builder.spawn(move || worker_loop(w_tx, w_store, w_mirror)) {
+            Ok(handle) => worker_handles.push(handle),
+            Err(source) => {
+                // Drain any already-spawned workers cleanly before reporting error.
+                let mut remaining = worker_handles.len();
+                while remaining > 0 {
+                    match cmd_rx.recv() {
+                        Ok(QueueActorCommand::RequestJob { reply }) => {
+                            let _ = reply.try_send(None);
+                        }
+                        Ok(QueueActorCommand::WorkerExited) => {
+                            remaining = remaining.saturating_sub(1);
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
                 }
-                if state.shutting_down && state.queue.is_empty() {
-                    return;
+                for handle in worker_handles {
+                    let _ = handle.join();
                 }
-                state = wait_unpoisoned(&shared.work_available, state);
+                let _ = startup_tx.try_send(Err(source));
+                return;
+            }
+        }
+    }
+    // Drop the extra sender clone held by the coordinator so channel disconnection
+    // still triggers cleanly when AsyncPutQueue drops.
+    drop(worker_actor_tx);
+    let _ = startup_tx.try_send(Ok(()));
+
+    let mut state = QueueState::default();
+    let mut idle_workers: VecDeque<std_mpsc::SyncSender<Option<QueuedJob>>> = VecDeque::new();
+    let mut flush_waiters: Vec<(u64, std_mpsc::SyncSender<()>)> = Vec::new();
+    let mut key_waiters: HashMap<String, Vec<std_mpsc::SyncSender<()>>> = HashMap::new();
+    let mut shutdown_waiters: Vec<std_mpsc::SyncSender<()>> = Vec::new();
+    let mut active_workers = worker_handles.len();
+
+    let wake_flush_waiters = |state: &QueueState, flush_waiters: &mut Vec<(u64, std_mpsc::SyncSender<()>)>| {
+        let mut remaining = Vec::new();
+        for (barrier_seq, reply) in flush_waiters.drain(..) {
+            if !has_work_up_to(state, barrier_seq) {
+                let _ = reply.try_send(());
+            } else {
+                remaining.push((barrier_seq, reply));
+            }
+        }
+        *flush_waiters = remaining;
+    };
+
+    let wake_key_waiters = |key: &str, key_waiters: &mut HashMap<String, Vec<std_mpsc::SyncSender<()>>>| {
+        if let Some(waiters) = key_waiters.remove(key) {
+            for waiter in waiters {
+                let _ = waiter.try_send(());
+            }
+        }
+    };
+
+    let dispatch_or_stop_workers =
+        |state: &mut QueueState, idle_workers: &mut VecDeque<std_mpsc::SyncSender<Option<QueuedJob>>>| {
+            while !idle_workers.is_empty() {
+                if let Some(job) = pop_next_runnable_job(state) {
+                    if let Some(worker_reply) = idle_workers.pop_front() {
+                        let _ = worker_reply.try_send(Some(job));
+                    }
+                } else {
+                    break;
+                }
+            }
+            if state.shutting_down && state.queue.is_empty() {
+                while let Some(worker_reply) = idle_workers.pop_front() {
+                    let _ = worker_reply.try_send(None);
+                }
             }
         };
 
-        let mut in_flight = InFlightGuard::new(&shared, job.key.clone(), job.seq, true, Some(job.size_bytes));
-        let put_result = shared.store.put(&job.key, &job.value, job.mutability);
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            QueueActorCommand::Enqueue {
+                key,
+                value,
+                value_len,
+                entry_digest,
+                mutability,
+                reply,
+            } => {
+                if state.shutting_down {
+                    let _ = reply.try_send(Err(AsyncPutError::Shutdown));
+                    continue;
+                }
+                if let Some(outcome) = check_existing_coherence(&state, &store, &key, entry_digest, mutability) {
+                    let _ = reply.try_send(Ok(EnqueueDecision::Immediate(outcome)));
+                    continue;
+                }
+
+                let would_exceed_entries = state.queued_entries.saturating_add(1) > config.max_queued_entries;
+                let would_exceed_bytes = state.queued_bytes.saturating_add(value_len) > config.max_queued_bytes;
+
+                if would_exceed_entries || would_exceed_bytes {
+                    match config.backpressure {
+                        PutBackpressurePolicy::RejectQueueFull => {
+                            stats.rejected_full.fetch_add(1, AtomicOrdering::Release);
+                            let _ = reply.try_send(Err(AsyncPutError::QueueFull {
+                                queued_entries: state.queued_entries,
+                                queued_bytes: state.queued_bytes,
+                            }));
+                        }
+                        PutBackpressurePolicy::SyncFallback => {
+                            if state.pending.contains_key(&key) || state.in_flight_keys.contains(&key) {
+                                let (wait_tx, wait_rx) = std_mpsc::sync_channel(1);
+                                key_waiters.entry(key).or_default().push(wait_tx);
+                                let _ = reply.try_send(Ok(EnqueueDecision::WaitKeyFree(wait_rx)));
+                            } else {
+                                state.next_seq = state.next_seq.saturating_add(1);
+                                let seq = state.next_seq;
+                                state.in_flight_keys.insert(key.clone());
+                                state.in_flight_seqs.insert(seq);
+                                state.pending.insert(key, PendingEntry {
+                                    seq,
+                                    value,
+                                    entry_digest,
+                                    mutability,
+                                });
+                                pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+                                let _ = reply.try_send(Ok(EnqueueDecision::ProceedSyncFallback { seq }));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                state.next_seq = state.next_seq.saturating_add(1);
+                let seq = state.next_seq;
+                state.pending.insert(key.clone(), PendingEntry {
+                    seq,
+                    value: Arc::clone(&value),
+                    entry_digest,
+                    mutability,
+                });
+                state.queue.push_back(QueuedJob {
+                    seq,
+                    key,
+                    value,
+                    size_bytes: value_len,
+                    mutability,
+                });
+                state.queued_entries = state.queued_entries.saturating_add(1);
+                state.queued_bytes = state.queued_bytes.saturating_add(value_len);
+                stats.queued_entries.store(state.queued_entries, AtomicOrdering::Release);
+                stats.queued_bytes.store(state.queued_bytes, AtomicOrdering::Release);
+                stats.total_enqueued.fetch_add(1, AtomicOrdering::Release);
+                pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+
+                dispatch_or_stop_workers(&mut state, &mut idle_workers);
+                let _ = reply.try_send(Ok(EnqueueDecision::Immediate(EnqueueOutcome::Queued { entry_digest })));
+            }
+            QueueActorCommand::BeginSyncFallback {
+                key,
+                value,
+                entry_digest,
+                mutability,
+                reply,
+            } => {
+                if state.shutting_down {
+                    let _ = reply.try_send(Err(AsyncPutError::Shutdown));
+                    continue;
+                }
+                if state.pending.contains_key(&key) || state.in_flight_keys.contains(&key) {
+                    let (wait_tx, wait_rx) = std_mpsc::sync_channel(1);
+                    key_waiters.entry(key).or_default().push(wait_tx);
+                    let _ = reply.try_send(Ok(SyncFallbackDecision::WaitAgain(wait_rx)));
+                    continue;
+                }
+                if let Some(outcome) = check_existing_coherence(&state, &store, &key, entry_digest, mutability) {
+                    let _ = reply.try_send(Ok(SyncFallbackDecision::Immediate(outcome)));
+                    continue;
+                }
+                state.next_seq = state.next_seq.saturating_add(1);
+                let seq = state.next_seq;
+                state.in_flight_keys.insert(key.clone());
+                state.in_flight_seqs.insert(seq);
+                state.pending.insert(key, PendingEntry {
+                    seq,
+                    value,
+                    entry_digest,
+                    mutability,
+                });
+                pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+                let _ = reply.try_send(Ok(SyncFallbackDecision::Proceed { seq }));
+            }
+            QueueActorCommand::RequestJob { reply } => {
+                idle_workers.push_back(reply);
+                dispatch_or_stop_workers(&mut state, &mut idle_workers);
+            }
+            QueueActorCommand::WorkerLocalPersistDone {
+                key,
+                seq,
+                size_bytes,
+                outcome,
+                finish_now,
+                ack,
+            } => {
+                if state.pending.get(&key).is_some_and(|entry| entry.seq == seq) {
+                    state.pending.remove(&key);
+                    pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+                }
+                state.queued_entries = state.queued_entries.saturating_sub(1);
+                state.queued_bytes = state.queued_bytes.saturating_sub(size_bytes);
+                stats.queued_entries.store(state.queued_entries, AtomicOrdering::Release);
+                stats.queued_bytes.store(state.queued_bytes, AtomicOrdering::Release);
+                match outcome {
+                    LocalPersistOutcome::Persisted => {
+                        stats.total_persisted.fetch_add(1, AtomicOrdering::Release);
+                    }
+                    LocalPersistOutcome::NoOp => {}
+                    LocalPersistOutcome::Error => {
+                        stats.persist_errors.fetch_add(1, AtomicOrdering::Release);
+                    }
+                }
+                if finish_now {
+                    state.in_flight_keys.remove(&key);
+                    state.in_flight_seqs.remove(&seq);
+                    wake_key_waiters(&key, &mut key_waiters);
+                    wake_flush_waiters(&state, &mut flush_waiters);
+                    dispatch_or_stop_workers(&mut state, &mut idle_workers);
+                }
+                let _ = ack.try_send(());
+            }
+            QueueActorCommand::SyncLocalPersistDone {
+                key,
+                seq,
+                outcome,
+                finish_now,
+                ack,
+            } => {
+                if state.pending.get(&key).is_some_and(|entry| entry.seq == seq) {
+                    state.pending.remove(&key);
+                    pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+                }
+                stats.sync_fallbacks.fetch_add(1, AtomicOrdering::Release);
+                match outcome {
+                    LocalPersistOutcome::Persisted => {
+                        stats.total_persisted.fetch_add(1, AtomicOrdering::Release);
+                    }
+                    LocalPersistOutcome::NoOp => {}
+                    LocalPersistOutcome::Error => {
+                        stats.persist_errors.fetch_add(1, AtomicOrdering::Release);
+                    }
+                }
+                if finish_now {
+                    state.in_flight_keys.remove(&key);
+                    state.in_flight_seqs.remove(&seq);
+                    wake_key_waiters(&key, &mut key_waiters);
+                    wake_flush_waiters(&state, &mut flush_waiters);
+                    dispatch_or_stop_workers(&mut state, &mut idle_workers);
+                }
+                let _ = ack.try_send(());
+            }
+            QueueActorCommand::MirrorDone {
+                key,
+                seq,
+                succeeded,
+                ack,
+            } => {
+                if succeeded {
+                    stats.remote_mirror_ok.fetch_add(1, AtomicOrdering::Release);
+                } else {
+                    stats.remote_mirror_errors.fetch_add(1, AtomicOrdering::Release);
+                }
+                state.in_flight_keys.remove(&key);
+                state.in_flight_seqs.remove(&seq);
+                wake_key_waiters(&key, &mut key_waiters);
+                wake_flush_waiters(&state, &mut flush_waiters);
+                dispatch_or_stop_workers(&mut state, &mut idle_workers);
+                let _ = ack.try_send(());
+            }
+            QueueActorCommand::AbortInFlight {
+                key,
+                seq,
+                pending_active,
+                queued_size_bytes,
+            } => {
+                if pending_active && state.pending.get(&key).is_some_and(|entry| entry.seq == seq) {
+                    state.pending.remove(&key);
+                    pending_tx.send_replace(Arc::new(build_pending_snapshot(&state)));
+                }
+                if let Some(size_bytes) = queued_size_bytes {
+                    state.queued_entries = state.queued_entries.saturating_sub(1);
+                    state.queued_bytes = state.queued_bytes.saturating_sub(size_bytes);
+                    stats.queued_entries.store(state.queued_entries, AtomicOrdering::Release);
+                    stats.queued_bytes.store(state.queued_bytes, AtomicOrdering::Release);
+                }
+                state.in_flight_keys.remove(&key);
+                state.in_flight_seqs.remove(&seq);
+                wake_key_waiters(&key, &mut key_waiters);
+                wake_flush_waiters(&state, &mut flush_waiters);
+                dispatch_or_stop_workers(&mut state, &mut idle_workers);
+            }
+            QueueActorCommand::WorkerExited => {
+                active_workers = active_workers.saturating_sub(1);
+                if state.shutting_down && state.queue.is_empty() && active_workers == 0 {
+                    break;
+                }
+            }
+            QueueActorCommand::Flush { reply } => {
+                let barrier_seq = state.next_seq;
+                if !has_work_up_to(&state, barrier_seq) {
+                    let _ = reply.try_send(());
+                } else {
+                    flush_waiters.push((barrier_seq, reply));
+                }
+            }
+            QueueActorCommand::Shutdown { reply } => {
+                state.shutting_down = true;
+                shutdown_waiters.push(reply);
+                for (_, waiters) in key_waiters.drain() {
+                    for waiter in waiters {
+                        let _ = waiter.try_send(());
+                    }
+                }
+                dispatch_or_stop_workers(&mut state, &mut idle_workers);
+                if state.queue.is_empty() && active_workers == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
+    for (_, reply) in flush_waiters.drain(..) {
+        let _ = reply.try_send(());
+    }
+    for reply in shutdown_waiters.drain(..) {
+        let _ = reply.try_send(());
+    }
+}
+
+fn worker_loop(
+    actor_tx: std_mpsc::SyncSender<QueueActorCommand>,
+    store: Arc<TieredPackStore>,
+    remote_mirror: Option<RemoteMirrorHook>,
+) {
+    let _exit_guard = WorkerExitGuard {
+        actor_tx: actor_tx.clone(),
+    };
+    loop {
+        let (job_tx, job_rx) = std_mpsc::sync_channel(1);
+        if actor_tx.send(QueueActorCommand::RequestJob { reply: job_tx }).is_err() {
+            return;
+        }
+        let Ok(Some(job)) = job_rx.recv() else {
+            return;
+        };
+
+        let mut in_flight =
+            ActorInFlightGuard::new(actor_tx.clone(), job.key.clone(), job.seq, true, Some(job.size_bytes));
+        let put_result = store.put(&job.key, &job.value, job.mutability);
 
         // Release queued_entries / queued_bytes and remove `pending` immediately after
         // local TieredPackStore::put finishes — BEFORE slow RemoteMirrorHook I/O!
-        let should_mirror = {
-            let mut state = lock_unpoisoned(&shared.state);
-            in_flight.clear_pending_and_queued(&mut state);
-            let should_mirror = match put_result {
-                Ok(PutOutcome::Inserted { .. } | PutOutcome::UpdatedManifest { .. }) => {
-                    state.stats.total_persisted = state.stats.total_persisted.saturating_add(1);
-                    shared.remote_mirror.is_some()
-                }
-                Ok(
-                    PutOutcome::IdempotentNoOp { .. }
-                    | PutOutcome::AlreadyPresentImmutable { .. }
-                    | PutOutcome::SkippedExceedsBudget,
-                ) => false,
-                Err(_) => {
-                    state.stats.persist_errors = state.stats.persist_errors.saturating_add(1);
-                    false
-                }
-            };
-            if !should_mirror {
-                in_flight.finish(&mut state);
+        let (outcome_kind, should_mirror) = match put_result {
+            Ok(PutOutcome::Inserted { .. } | PutOutcome::UpdatedManifest { .. }) => {
+                (LocalPersistOutcome::Persisted, remote_mirror.is_some())
             }
-            should_mirror
+            Ok(
+                PutOutcome::IdempotentNoOp { .. }
+                | PutOutcome::AlreadyPresentImmutable { .. }
+                | PutOutcome::SkippedExceedsBudget,
+            ) => (LocalPersistOutcome::NoOp, false),
+            Err(_) => (LocalPersistOutcome::Error, false),
         };
 
-        if should_mirror {
-            let mirror_succeeded = if let Some(hook) = &shared.remote_mirror {
-                matches!(catch_unwind(AssertUnwindSafe(|| hook(&job.key, &job.value))), Ok(Ok(())))
-            } else {
-                false
-            };
-            let mut state = lock_unpoisoned(&shared.state);
-            if mirror_succeeded {
-                state.stats.remote_mirror_ok = state.stats.remote_mirror_ok.saturating_add(1);
-            } else {
-                state.stats.remote_mirror_errors = state.stats.remote_mirror_errors.saturating_add(1);
-            }
-            in_flight.finish(&mut state);
+        let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+        let _ = actor_tx.send(QueueActorCommand::WorkerLocalPersistDone {
+            key: job.key.clone(),
+            seq: job.seq,
+            size_bytes: job.size_bytes,
+            outcome: outcome_kind,
+            finish_now: !should_mirror,
+            ack: ack_tx,
+        });
+        let _ = ack_rx.recv();
+        in_flight.pending_active = false;
+        in_flight.queued_size_bytes = None;
+        if !should_mirror {
+            in_flight.active = false;
+            continue;
         }
+
+        let mirror_succeeded = if let Some(hook) = &remote_mirror {
+            matches!(catch_unwind(AssertUnwindSafe(|| hook(&job.key, &job.value))), Ok(Ok(())))
+        } else {
+            false
+        };
+        let (mirror_ack_tx, mirror_ack_rx) = std_mpsc::sync_channel(1);
+        let _ = actor_tx.send(QueueActorCommand::MirrorDone {
+            key: job.key,
+            seq: job.seq,
+            succeeded: mirror_succeeded,
+            ack: mirror_ack_tx,
+        });
+        let _ = mirror_ack_rx.recv();
+        in_flight.active = false;
     }
 }
 
@@ -1489,20 +2261,6 @@ fn remove_file_if_present(path: &Path) -> Result<(), TieredPackError> {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn wait_unpoisoned<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    match condvar.wait(guard) {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -1690,5 +2448,111 @@ mod tests {
             queue.enqueue_put("o/after", b"nope".to_vec(), Mutability::Immutable),
             Err(AsyncPutError::Shutdown)
         ));
+    }
+
+    #[test]
+    fn concurrent_16_readers_and_writers_actor_stress_no_deadlock() {
+        let dir = tempdir().expect("tempdir");
+        let store = Arc::new(
+            TieredPackStore::open(TieredPackConfig {
+                hot_dir: dir.path().join("hot"),
+                hot_budget_bytes: 256 * 1024,
+                cold_dir: Some(dir.path().join("cold")),
+                cold_budget_bytes: 256 * 1024,
+                max_entry_bytes: 4096,
+            })
+            .expect("open tiered store"),
+        );
+
+        // Pre-seed 16 immutable entries for concurrent lock-free reads.
+        for idx in 0..16_usize {
+            let key = format!("o/seed-{idx}");
+            let val = format!("seed-value-{idx}-payload").into_bytes();
+            let outcome = store.put(&key, &val, Mutability::Immutable).expect("seed put");
+            assert!(matches!(outcome, PutOutcome::Inserted { .. }));
+        }
+
+        let mirrored = Arc::new(AtomicUsize::new(0));
+        let mirrored_hook = Arc::clone(&mirrored);
+        let queue = Arc::new(
+            AsyncPutQueue::with_remote_mirror(
+                Arc::clone(&store),
+                AsyncPutQueueConfig {
+                    max_queued_entries: 64,
+                    max_queued_bytes: 128 * 1024,
+                    worker_threads: 4,
+                    backpressure: PutBackpressurePolicy::SyncFallback,
+                },
+                Arc::new(move |_, _| {
+                    mirrored_hook.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }),
+            )
+            .expect("create async put queue"),
+        );
+
+        let mut handles = Vec::new();
+        // 8 concurrent writer threads (16 total concurrent reader/writer threads)
+        for writer_id in 0..8_usize {
+            let q = Arc::clone(&queue);
+            handles.push(thread::spawn(move || {
+                for item in 0..20_usize {
+                    let key = format!("o/w{writer_id}/k{item}");
+                    let val = format!("writer-{writer_id}-item-{item}-bytes").into_bytes();
+                    q.enqueue_put(key.clone(), val.clone(), Mutability::Immutable).expect("enqueue");
+                    // Immediate read-your-writes coherence while other writers & readers run.
+                    assert_eq!(q.get(&key).expect("coherent get"), Some(val));
+                }
+                // Also exercise manifest updates concurrently.
+                for rev in 0..5_usize {
+                    let key = format!("m/manifest-{writer_id}");
+                    let val = format!("manifest-{writer_id}-rev-{rev}").into_bytes();
+                    q.enqueue_put(key.clone(), val.clone(), Mutability::Manifest).expect("enqueue manifest");
+                    assert!(q.get(&key).expect("manifest get").is_some());
+                }
+            }));
+        }
+
+        // 8 concurrent reader threads hammering seed reads + stats() lock-free
+        for reader_id in 0..8_usize {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&store);
+            handles.push(thread::spawn(move || {
+                for round in 0..40_usize {
+                    let idx = (reader_id + round) % 16;
+                    let key = format!("o/seed-{idx}");
+                    let expected = format!("seed-value-{idx}-payload").into_bytes();
+                    assert_eq!(q.get(&key).expect("queue seed get"), Some(expected.clone()));
+                    assert_eq!(s.get(&key).expect("store seed get"), Some(expected));
+                    let _ = q.stats();
+                    let _ = s.stats();
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("thread join without panic or deadlock");
+        }
+
+        queue.flush();
+        for writer_id in 0..8_usize {
+            for item in 0..20_usize {
+                let key = format!("o/w{writer_id}/k{item}");
+                let expected = format!("writer-{writer_id}-item-{item}-bytes").into_bytes();
+                assert_eq!(store.get(&key).expect("persisted get"), Some(expected));
+            }
+            let mkey = format!("m/manifest-{writer_id}");
+            let expected_final = format!("manifest-{writer_id}-rev-4").into_bytes();
+            assert_eq!(store.get(&mkey).expect("final manifest"), Some(expected_final));
+        }
+
+        let q_stats = queue.stats();
+        assert_eq!(q_stats.queued_entries, 0);
+        assert_eq!(q_stats.queued_bytes, 0);
+        assert_eq!(q_stats.persist_errors, 0);
+        assert_eq!(q_stats.total_persisted, 8 * 25);
+        assert_eq!(mirrored.load(Ordering::Relaxed), 8 * 25);
+
+        queue.shutdown();
     }
 }

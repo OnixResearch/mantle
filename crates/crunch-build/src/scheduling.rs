@@ -16,12 +16,19 @@ use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::mpsc as std_mpsc;
+use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use crate::goal::MAX_GOALS;
 
@@ -1763,13 +1770,14 @@ pub enum SchedulerError {
     },
 }
 
+const SCHEDULER_ACTOR_CHANNEL_CAPACITY: usize = 1024;
+
 type WaiterKey = (Reverse<OperatorPolicyClass>, u64);
 
 struct WaiterEntry {
+    waiter_id: u64,
     request: GlobalAdmissionRequest,
-    notify: Arc<Notify>,
-    granted: bool,
-    lease_id: u64,
+    reply: oneshot::Sender<Result<u64, SchedulerError>>,
 }
 
 #[derive(Default)]
@@ -1783,14 +1791,222 @@ struct GlobalSchedulerState {
     next_waiter_seq: u64,
     next_lease_id: u64,
     waiters: BTreeMap<WaiterKey, WaiterEntry>,
+    waiter_keys: HashMap<u64, WaiterKey>,
+    granted_by_waiter: HashMap<u64, GlobalAdmissionRequest>,
+}
+
+impl GlobalSchedulerState {
+    fn snapshot(&self) -> GlobalSchedulerSnapshot {
+        GlobalSchedulerSnapshot {
+            active_jobs: self.active_jobs,
+            active_cores: self.active_cores,
+            active_substitutions: self.active_substitutions,
+            reserved_memory_bytes: self.reserved_memory_bytes,
+            queued_waiters: u32::try_from(self.waiters.len()).unwrap_or(u32::MAX),
+            total_admitted: self.total_admitted,
+            total_rejected_oversized: self.total_rejected_oversized,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SchedulerAtomicTelemetry {
+    active_jobs: AtomicUsize,
+    queued_waiters: AtomicUsize,
+}
+
+impl SchedulerAtomicTelemetry {
+    fn sync_from(&self, state: &GlobalSchedulerState) {
+        self.active_jobs.store(state.active_jobs as usize, AtomicOrdering::Release);
+        self.queued_waiters.store(state.waiters.len(), AtomicOrdering::Release);
+    }
+}
+
+enum SchedulerCommand {
+    TryAcquire {
+        request: GlobalAdmissionRequest,
+        reply: std_mpsc::SyncSender<Result<Option<u64>, SchedulerError>>,
+    },
+    Acquire {
+        waiter_id: u64,
+        request: GlobalAdmissionRequest,
+        reply: oneshot::Sender<Result<u64, SchedulerError>>,
+    },
+    Release {
+        waiter_id: Option<u64>,
+        request: GlobalAdmissionRequest,
+        ack: std_mpsc::SyncSender<()>,
+    },
+    CancelWaiter {
+        waiter_id: u64,
+        ack: std_mpsc::SyncSender<()>,
+    },
+}
+
+fn publish_scheduler_state(
+    state: &GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+) {
+    telemetry.sync_from(state);
+    snapshot_tx.send_replace(state.snapshot());
+}
+
+fn handle_try_acquire(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    request: &GlobalAdmissionRequest,
+) -> Result<Option<u64>, SchedulerError> {
+    check_pool_capacity(limits, state, request)?;
+    if is_blocked_by_queued_waiters(limits, state, request) || !can_admit_now(limits, state, request) {
+        return Ok(None);
+    }
+    let lease_id = reserve_resources(state, request);
+    Ok(Some(lease_id))
+}
+
+fn handle_acquire(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+    waiter_id: u64,
+    request: GlobalAdmissionRequest,
+    reply: oneshot::Sender<Result<u64, SchedulerError>>,
+) {
+    if reply.is_closed() {
+        return;
+    }
+    if let Err(err) = check_pool_capacity(limits, state, &request) {
+        publish_scheduler_state(state, telemetry, snapshot_tx);
+        let _ = reply.send(Err(err));
+        return;
+    }
+    if !is_blocked_by_queued_waiters(limits, state, &request) && can_admit_now(limits, state, &request) {
+        let lease_id = reserve_resources(state, &request);
+        state.granted_by_waiter.insert(waiter_id, request.clone());
+        // Publish telemetry and snapshot BEFORE waking the caller so `active_jobs()` and
+        // `snapshot()` are immediately linearizable upon `acquire().await` returning.
+        publish_scheduler_state(state, telemetry, snapshot_tx);
+        if reply.send(Ok(lease_id)).is_err() {
+            state.granted_by_waiter.remove(&waiter_id);
+            release_resources(state, &request);
+            state.total_admitted = state.total_admitted.saturating_sub(1);
+            dispatch_waiters(limits, state, telemetry, snapshot_tx);
+            publish_scheduler_state(state, telemetry, snapshot_tx);
+        }
+        return;
+    }
+
+    let seq = state.next_waiter_seq;
+    state.next_waiter_seq = state.next_waiter_seq.saturating_add(1);
+    let key = (Reverse(request.priority_class), seq);
+    state.waiters.insert(key, WaiterEntry {
+        waiter_id,
+        request,
+        reply,
+    });
+    state.waiter_keys.insert(waiter_id, key);
+    dispatch_waiters(limits, state, telemetry, snapshot_tx);
+    publish_scheduler_state(state, telemetry, snapshot_tx);
+}
+
+fn handle_release(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+    waiter_id: Option<u64>,
+    request: &GlobalAdmissionRequest,
+) {
+    if let Some(id) = waiter_id {
+        state.granted_by_waiter.remove(&id);
+    }
+    release_resources(state, request);
+    dispatch_waiters(limits, state, telemetry, snapshot_tx);
+    publish_scheduler_state(state, telemetry, snapshot_tx);
+}
+
+fn handle_cancel_waiter(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+    waiter_id: u64,
+) {
+    if let Some(key) = state.waiter_keys.remove(&waiter_id) {
+        state.waiters.remove(&key);
+        dispatch_waiters(limits, state, telemetry, snapshot_tx);
+        publish_scheduler_state(state, telemetry, snapshot_tx);
+        return;
+    }
+    if let Some(granted_req) = state.granted_by_waiter.remove(&waiter_id) {
+        release_resources(state, &granted_req);
+        dispatch_waiters(limits, state, telemetry, snapshot_tx);
+        publish_scheduler_state(state, telemetry, snapshot_tx);
+    }
+}
+
+fn run_scheduler_actor_thread(
+    limits: GlobalSchedulerLimits,
+    telemetry: Arc<SchedulerAtomicTelemetry>,
+    snapshot_tx: watch::Sender<GlobalSchedulerSnapshot>,
+    cmd_rx: std_mpsc::Receiver<SchedulerCommand>,
+) {
+    let mut state = GlobalSchedulerState::default();
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            SchedulerCommand::TryAcquire { request, reply } => {
+                let res = handle_try_acquire(limits, &mut state, &request);
+                publish_scheduler_state(&state, &telemetry, &snapshot_tx);
+                let _ = reply.try_send(res);
+            }
+            SchedulerCommand::Acquire {
+                waiter_id,
+                request,
+                reply,
+            } => {
+                handle_acquire(limits, &mut state, &telemetry, &snapshot_tx, waiter_id, request, reply);
+            }
+            SchedulerCommand::Release {
+                waiter_id,
+                request,
+                ack,
+            } => {
+                handle_release(limits, &mut state, &telemetry, &snapshot_tx, waiter_id, &request);
+                let _ = ack.try_send(());
+            }
+            SchedulerCommand::CancelWaiter { waiter_id, ack } => {
+                handle_cancel_waiter(limits, &mut state, &telemetry, &snapshot_tx, waiter_id);
+                let _ = ack.try_send(());
+            }
+        }
+    }
 }
 
 struct GlobalSchedulerInner {
     limits: GlobalSchedulerLimits,
-    state: Mutex<GlobalSchedulerState>,
+    telemetry: Arc<SchedulerAtomicTelemetry>,
+    snapshot_rx: watch::Receiver<GlobalSchedulerSnapshot>,
+    next_waiter_id: AtomicU64,
+    cmd_tx: Option<std_mpsc::SyncSender<SchedulerCommand>>,
+    actor_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for GlobalSchedulerInner {
+    fn drop(&mut self) {
+        self.cmd_tx.take();
+        if let Some(handle) = self.actor_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Single daemon-wide resource admission scheduler shared across concurrent client sessions.
+///
+/// Mutable scheduler state (`active_jobs`, `waiters`, `stats`) is owned exclusively by a
+/// single-owner actor thread with zero shared `Mutex` locks; `snapshot()`, `active_jobs()`,
+/// and `queued_waiters()` read lock-free telemetry/snapshots.
 ///
 /// Prevents oversubscription of jobs, CPU cores, substitution downloads, and memory across
 /// concurrent `mantle build` clients. Waiting sessions are woken deterministically in
@@ -1813,10 +2029,25 @@ impl std::fmt::Debug for GlobalBuildScheduler {
 impl GlobalBuildScheduler {
     /// Creates a new daemon-wide resource scheduler enforcing `limits`.
     pub fn new(limits: GlobalSchedulerLimits) -> Self {
+        let initial_snapshot = GlobalSchedulerState::default().snapshot();
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let telemetry = Arc::new(SchedulerAtomicTelemetry::default());
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel(SCHEDULER_ACTOR_CHANNEL_CAPACITY);
+
+        let actor_telemetry = Arc::clone(&telemetry);
+        let actor_thread = thread::Builder::new()
+            .name("crunch-global-sched".to_string())
+            .spawn(move || run_scheduler_actor_thread(limits, actor_telemetry, snapshot_tx, cmd_rx))
+            .expect("spawn global build scheduler actor");
+
         Self {
             inner: Arc::new(GlobalSchedulerInner {
                 limits,
-                state: Mutex::new(GlobalSchedulerState::default()),
+                telemetry,
+                snapshot_rx,
+                next_waiter_id: AtomicU64::new(1),
+                cmd_tx: Some(cmd_tx),
+                actor_thread: Some(actor_thread),
             }),
         }
     }
@@ -1826,20 +2057,20 @@ impl GlobalBuildScheduler {
         self.inner.limits
     }
 
+    /// Returns lock-free telemetry count of currently active build jobs.
+    pub fn active_jobs(&self) -> usize {
+        self.inner.telemetry.active_jobs.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns lock-free telemetry count of currently queued waiters.
+    pub fn queued_waiters(&self) -> usize {
+        self.inner.telemetry.queued_waiters.load(AtomicOrdering::Acquire)
+    }
+
     /// Returns a consistent point-in-time snapshot of active reservations, queued waiters, and
     /// counters.
     pub fn snapshot(&self) -> GlobalSchedulerSnapshot {
-        let state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let queued_waiters = state.waiters.values().filter(|entry| !entry.granted).count();
-        GlobalSchedulerSnapshot {
-            active_jobs: state.active_jobs,
-            active_cores: state.active_cores,
-            active_substitutions: state.active_substitutions,
-            reserved_memory_bytes: state.reserved_memory_bytes,
-            queued_waiters: u32::try_from(queued_waiters).unwrap_or(u32::MAX),
-            total_admitted: state.total_admitted,
-            total_rejected_oversized: state.total_rejected_oversized,
-        }
+        *self.inner.snapshot_rx.borrow()
     }
 
     /// Attempts to acquire a resource lease immediately without waiting.
@@ -1849,17 +2080,23 @@ impl GlobalBuildScheduler {
     /// busy or reserved ahead of `request` by higher/earlier queued waiters.
     pub fn try_acquire(&self, request: &GlobalAdmissionRequest) -> Result<Option<ScheduledSlotLease>, SchedulerError> {
         validate_admission_request(request)?;
-        let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        check_pool_capacity(self.inner.limits, &mut state, request)?;
-
-        if is_blocked_by_queued_waiters(self.inner.limits, &state, request)
-            || !can_admit_now(self.inner.limits, &state, request)
-        {
-            return Ok(None);
-        }
-
-        let lease_id = reserve_resources(&mut state, request);
-        Ok(Some(ScheduledSlotLease::new(Arc::clone(&self.inner), lease_id, request.clone())))
+        let Some(tx) = &self.inner.cmd_tx else {
+            return Err(SchedulerError::InvalidRequest {
+                reason: "global scheduler actor shut down",
+            });
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        tx.send(SchedulerCommand::TryAcquire {
+            request: request.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| SchedulerError::InvalidRequest {
+            reason: "global scheduler actor shut down",
+        })?;
+        let lease_id = reply_rx.recv().map_err(|_| SchedulerError::InvalidRequest {
+            reason: "global scheduler actor dropped reply",
+        })??;
+        Ok(lease_id.map(|id| ScheduledSlotLease::new(Arc::clone(&self.inner), id, None, request.clone())))
     }
 
     /// Acquires a resource lease asynchronously, waiting in deterministic `(priority_class, FIFO)`
@@ -1870,54 +2107,47 @@ impl GlobalBuildScheduler {
     /// up any queued waiter entry and redistributes any already-granted reservation cleanly.
     pub async fn acquire(&self, request: GlobalAdmissionRequest) -> Result<ScheduledSlotLease, SchedulerError> {
         validate_admission_request(&request)?;
-
-        let (key, notify, to_wake) = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            check_pool_capacity(self.inner.limits, &mut state, &request)?;
-
-            if !is_blocked_by_queued_waiters(self.inner.limits, &state, &request)
-                && can_admit_now(self.inner.limits, &state, &request)
-            {
-                let lease_id = reserve_resources(&mut state, &request);
-                return Ok(ScheduledSlotLease::new(Arc::clone(&self.inner), lease_id, request));
-            }
-
-            let seq = state.next_waiter_seq;
-            state.next_waiter_seq = state.next_waiter_seq.saturating_add(1);
-            let key = (Reverse(request.priority_class), seq);
-            let notify = Arc::new(Notify::new());
-            state.waiters.insert(key, WaiterEntry {
-                request,
-                notify: Arc::clone(&notify),
-                granted: false,
-                lease_id: 0,
+        let Some(tx) = &self.inner.cmd_tx else {
+            return Err(SchedulerError::InvalidRequest {
+                reason: "global scheduler actor shut down",
             });
-            let to_wake = dispatch_waiters(self.inner.limits, &mut state);
-            (key, notify, to_wake)
         };
 
-        for waiter_notify in to_wake {
-            waiter_notify.notify_one();
-        }
-
+        let waiter_id = self.inner.next_waiter_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
         let mut cancel_guard = WaiterCancelGuard {
             inner: Arc::clone(&self.inner),
-            key,
+            waiter_id,
             disarmed: false,
         };
 
-        loop {
-            {
-                let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = state.waiters.get(&key)
-                    && entry.granted
-                {
-                    let entry = state.waiters.remove(&key).expect("waiter verified present");
-                    cancel_guard.disarmed = true;
-                    return Ok(ScheduledSlotLease::new(Arc::clone(&self.inner), entry.lease_id, entry.request));
-                }
+        tx.send(SchedulerCommand::Acquire {
+            waiter_id,
+            request: request.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            cancel_guard.disarmed = true;
+            SchedulerError::InvalidRequest {
+                reason: "global scheduler actor shut down",
             }
-            notify.notified().await;
+        })?;
+
+        match reply_rx.await {
+            Ok(Ok(lease_id)) => {
+                cancel_guard.disarmed = true;
+                Ok(ScheduledSlotLease::new(Arc::clone(&self.inner), lease_id, Some(waiter_id), request))
+            }
+            Ok(Err(err)) => {
+                cancel_guard.disarmed = true;
+                Err(err)
+            }
+            Err(_) => {
+                cancel_guard.disarmed = true;
+                Err(SchedulerError::InvalidRequest {
+                    reason: "global scheduler actor shut down",
+                })
+            }
         }
     }
 }
@@ -1929,6 +2159,7 @@ impl GlobalBuildScheduler {
 pub struct ScheduledSlotLease {
     inner: Arc<GlobalSchedulerInner>,
     lease_id: u64,
+    waiter_id: Option<u64>,
     request: GlobalAdmissionRequest,
 }
 
@@ -1946,10 +2177,16 @@ impl std::fmt::Debug for ScheduledSlotLease {
 }
 
 impl ScheduledSlotLease {
-    fn new(inner: Arc<GlobalSchedulerInner>, lease_id: u64, request: GlobalAdmissionRequest) -> Self {
+    fn new(
+        inner: Arc<GlobalSchedulerInner>,
+        lease_id: u64,
+        waiter_id: Option<u64>,
+        request: GlobalAdmissionRequest,
+    ) -> Self {
         Self {
             inner,
             lease_id,
+            waiter_id,
             request,
         }
     }
@@ -1981,20 +2218,25 @@ impl ScheduledSlotLease {
 
 impl Drop for ScheduledSlotLease {
     fn drop(&mut self) {
-        let to_wake = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            release_resources(&mut state, &self.request);
-            dispatch_waiters(self.inner.limits, &mut state)
-        };
-        for waiter_notify in to_wake {
-            waiter_notify.notify_one();
+        if let Some(tx) = &self.inner.cmd_tx {
+            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+            if tx
+                .send(SchedulerCommand::Release {
+                    waiter_id: self.waiter_id,
+                    request: self.request.clone(),
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.recv();
+            }
         }
     }
 }
 
 struct WaiterCancelGuard {
     inner: Arc<GlobalSchedulerInner>,
-    key: WaiterKey,
+    waiter_id: u64,
     disarmed: bool,
 }
 
@@ -2003,19 +2245,307 @@ impl Drop for WaiterCancelGuard {
         if self.disarmed {
             return;
         }
-        let to_wake = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = state.waiters.remove(&self.key) {
-                if entry.granted {
-                    release_resources(&mut state, &entry.request);
-                }
-                dispatch_waiters(self.inner.limits, &mut state)
-            } else {
-                Vec::new()
+        if let Some(tx) = &self.inner.cmd_tx {
+            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+            if tx
+                .send(SchedulerCommand::CancelWaiter {
+                    waiter_id: self.waiter_id,
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.recv();
             }
+        }
+    }
+}
+
+enum TokioActorCommand {
+    TryAcquire {
+        request: GlobalAdmissionRequest,
+        reply: oneshot::Sender<Result<Option<u64>, SchedulerError>>,
+    },
+    Acquire {
+        waiter_id: u64,
+        request: GlobalAdmissionRequest,
+        reply: oneshot::Sender<Result<u64, SchedulerError>>,
+    },
+}
+
+enum TokioActorControl {
+    Release {
+        waiter_id: Option<u64>,
+        request: GlobalAdmissionRequest,
+    },
+    CancelWaiter {
+        waiter_id: u64,
+    },
+}
+
+/// Single-owner Tokio actor handle managing daemon-wide build resource admission over bounded
+/// `tokio::sync::mpsc` + `oneshot` channels with lock-free `AtomicUsize` telemetry for
+/// `active_jobs` and `queued_waiters`.
+///
+/// Shares the exact deterministic `(priority_class DESC, arrival_seq ASC)` admission, aging,
+/// and capacity enforcement kernel as [`GlobalBuildScheduler`], with zero `Mutex` or `RwLock`.
+#[derive(Clone)]
+pub struct GlobalBuildSchedulerActor {
+    limits: GlobalSchedulerLimits,
+    cmd_tx: mpsc::Sender<TokioActorCommand>,
+    control_tx: mpsc::UnboundedSender<TokioActorControl>,
+    telemetry: Arc<SchedulerAtomicTelemetry>,
+    snapshot_rx: watch::Receiver<GlobalSchedulerSnapshot>,
+    next_waiter_id: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for GlobalBuildSchedulerActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalBuildSchedulerActor")
+            .field("limits", &self.limits)
+            .field("active_jobs", &self.active_jobs())
+            .field("queued_waiters", &self.queued_waiters())
+            .field("snapshot", &self.snapshot())
+            .finish()
+    }
+}
+
+impl GlobalBuildSchedulerActor {
+    /// Spawns a single-owner Tokio scheduler actor enforcing `limits` with the default bounded
+    /// command channel capacity.
+    pub fn spawn(limits: GlobalSchedulerLimits) -> Self {
+        Self::spawn_with_capacity(limits, SCHEDULER_ACTOR_CHANNEL_CAPACITY)
+    }
+
+    /// Spawns a single-owner Tokio scheduler actor enforcing `limits` with a bounded command
+    /// channel of at least `1` slot.
+    pub fn spawn_with_capacity(limits: GlobalSchedulerLimits, channel_capacity: usize) -> Self {
+        let capacity = channel_capacity.max(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<TokioActorCommand>(capacity);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<TokioActorControl>();
+        let telemetry = Arc::new(SchedulerAtomicTelemetry::default());
+        let (snapshot_tx, snapshot_rx) = watch::channel(GlobalSchedulerState::default().snapshot());
+
+        let actor_telemetry = Arc::clone(&telemetry);
+        tokio::spawn(async move {
+            let mut state = GlobalSchedulerState::default();
+            loop {
+                // Prioritize infallible release/cancel control messages so capacity is always
+                // reclaimed immediately even under heavy bounded admission traffic.
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = control_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(TokioActorControl::Release { waiter_id, request }) => {
+                                handle_release(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id, &request);
+                            }
+                            Some(TokioActorControl::CancelWaiter { waiter_id }) => {
+                                handle_cancel_waiter(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id);
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_cmd = cmd_rx.recv() => {
+                        match maybe_cmd {
+                            Some(TokioActorCommand::TryAcquire { request, reply }) => {
+                                let res = handle_try_acquire(limits, &mut state, &request);
+                                publish_scheduler_state(&state, &actor_telemetry, &snapshot_tx);
+                                let _ = reply.send(res);
+                            }
+                            Some(TokioActorCommand::Acquire { waiter_id, request, reply }) => {
+                                handle_acquire(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id, request, reply);
+                            }
+                            None => {
+                                // Drain any final releases from leases still in flight before exit.
+                                while let Some(ctrl) = control_rx.recv().await {
+                                    match ctrl {
+                                        TokioActorControl::Release { waiter_id, request } => {
+                                            handle_release(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id, &request);
+                                        }
+                                        TokioActorControl::CancelWaiter { waiter_id } => {
+                                            handle_cancel_waiter(limits, &mut state, &actor_telemetry, &snapshot_tx, waiter_id);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            limits,
+            cmd_tx,
+            control_tx,
+            telemetry,
+            snapshot_rx,
+            next_waiter_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Returns the configured daemon-wide resource limits.
+    pub fn limits(&self) -> GlobalSchedulerLimits {
+        self.limits
+    }
+
+    /// Returns lock-free `AtomicUsize` telemetry for currently active build jobs.
+    pub fn active_jobs(&self) -> usize {
+        self.telemetry.active_jobs.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns lock-free `AtomicUsize` telemetry for currently queued waiters.
+    pub fn queued_waiters(&self) -> usize {
+        self.telemetry.queued_waiters.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns a consistent point-in-time snapshot of actor utilization and counters.
+    pub fn snapshot(&self) -> GlobalSchedulerSnapshot {
+        *self.snapshot_rx.borrow()
+    }
+
+    /// Attempts to acquire a resource lease immediately via the Tokio actor without queueing.
+    pub async fn try_acquire(&self, request: GlobalAdmissionRequest) -> Result<Option<ActorSlotLease>, SchedulerError> {
+        validate_admission_request(&request)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TokioActorCommand::TryAcquire {
+                request: request.clone(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SchedulerError::InvalidRequest {
+                reason: "global scheduler tokio actor shut down",
+            })?;
+        let lease_id = reply_rx.await.map_err(|_| SchedulerError::InvalidRequest {
+            reason: "global scheduler tokio actor dropped reply",
+        })??;
+        Ok(lease_id.map(|id| ActorSlotLease {
+            control_tx: self.control_tx.clone(),
+            lease_id: id,
+            waiter_id: None,
+            request,
+        }))
+    }
+
+    /// Acquires a resource lease asynchronously via the Tokio actor in deterministic
+    /// `(priority_class DESC, arrival_seq ASC)` order.
+    pub async fn acquire(&self, request: GlobalAdmissionRequest) -> Result<ActorSlotLease, SchedulerError> {
+        validate_admission_request(&request)?;
+        let waiter_id = self.next_waiter_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut cancel_guard = ActorWaiterCancelGuard {
+            control_tx: self.control_tx.clone(),
+            waiter_id,
+            disarmed: false,
         };
-        for waiter_notify in to_wake {
-            waiter_notify.notify_one();
+
+        self.cmd_tx
+            .send(TokioActorCommand::Acquire {
+                waiter_id,
+                request: request.clone(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                cancel_guard.disarmed = true;
+                SchedulerError::InvalidRequest {
+                    reason: "global scheduler tokio actor shut down",
+                }
+            })?;
+
+        match reply_rx.await {
+            Ok(Ok(lease_id)) => {
+                cancel_guard.disarmed = true;
+                Ok(ActorSlotLease {
+                    control_tx: self.control_tx.clone(),
+                    lease_id,
+                    waiter_id: Some(waiter_id),
+                    request,
+                })
+            }
+            Ok(Err(err)) => {
+                cancel_guard.disarmed = true;
+                Err(err)
+            }
+            Err(_) => {
+                cancel_guard.disarmed = true;
+                Err(SchedulerError::InvalidRequest {
+                    reason: "global scheduler tokio actor shut down",
+                })
+            }
+        }
+    }
+}
+
+/// RAII resource lease issued by [`GlobalBuildSchedulerActor`].
+pub struct ActorSlotLease {
+    control_tx: mpsc::UnboundedSender<TokioActorControl>,
+    lease_id: u64,
+    waiter_id: Option<u64>,
+    request: GlobalAdmissionRequest,
+}
+
+impl std::fmt::Debug for ActorSlotLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActorSlotLease")
+            .field("lease_id", &self.lease_id)
+            .field("client_id", &self.request.client_id)
+            .field("priority_class", &self.request.priority_class)
+            .field("requested_cores", &self.request.requested_cores)
+            .field("requested_memory_bytes", &self.request.requested_memory_bytes)
+            .field("work_kind", &self.request.work_kind)
+            .finish()
+    }
+}
+
+impl ActorSlotLease {
+    pub fn lease_id(&self) -> u64 {
+        self.lease_id
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.request.client_id
+    }
+
+    pub fn priority_class(&self) -> OperatorPolicyClass {
+        self.request.priority_class
+    }
+
+    pub fn requested_cores(&self) -> u32 {
+        self.request.requested_cores
+    }
+
+    pub fn requested_memory_bytes(&self) -> u64 {
+        self.request.requested_memory_bytes
+    }
+
+    pub fn work_kind(&self) -> WorkKind {
+        self.request.work_kind
+    }
+}
+
+impl Drop for ActorSlotLease {
+    fn drop(&mut self) {
+        let _ = self.control_tx.send(TokioActorControl::Release {
+            waiter_id: self.waiter_id,
+            request: self.request.clone(),
+        });
+    }
+}
+
+struct ActorWaiterCancelGuard {
+    control_tx: mpsc::UnboundedSender<TokioActorControl>,
+    waiter_id: u64,
+    disarmed: bool,
+}
+
+impl Drop for ActorWaiterCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.control_tx.send(TokioActorControl::CancelWaiter {
+                waiter_id: self.waiter_id,
+            });
         }
     }
 }
@@ -2183,7 +2713,7 @@ fn is_blocked_by_queued_waiters(
 ) -> bool {
     let mut blocked = BlockedResourceMask::default();
     for entry in state.waiters.values() {
-        if entry.granted {
+        if entry.reply.is_closed() {
             continue;
         }
         if entry.request.priority_class >= request.priority_class {
@@ -2193,32 +2723,61 @@ fn is_blocked_by_queued_waiters(
     blocked.blocks(request)
 }
 
-fn dispatch_waiters(limits: GlobalSchedulerLimits, state: &mut GlobalSchedulerState) -> Vec<Arc<Notify>> {
-    let mut to_wake = Vec::new();
-    let mut blocked = BlockedResourceMask::default();
-    let keys: Vec<WaiterKey> = state.waiters.keys().copied().collect();
+fn dispatch_waiters(
+    limits: GlobalSchedulerLimits,
+    state: &mut GlobalSchedulerState,
+    telemetry: &SchedulerAtomicTelemetry,
+    snapshot_tx: &watch::Sender<GlobalSchedulerSnapshot>,
+) {
+    loop {
+        let mut blocked = BlockedResourceMask::default();
+        let keys: Vec<WaiterKey> = state.waiters.keys().copied().collect();
+        let mut to_notify = Vec::new();
 
-    for key in keys {
-        let Some(entry) = state.waiters.get(&key) else {
-            continue;
-        };
-        if entry.granted {
-            continue;
-        }
-        let req = entry.request.clone();
-        if !blocked.blocks(&req) && can_admit_now(limits, state, &req) {
-            let lease_id = reserve_resources(state, &req);
-            if let Some(mut_entry) = state.waiters.get_mut(&key) {
-                mut_entry.granted = true;
-                mut_entry.lease_id = lease_id;
-                to_wake.push(Arc::clone(&mut_entry.notify));
+        for key in keys {
+            let is_closed = match state.waiters.get(&key) {
+                Some(entry) => entry.reply.is_closed(),
+                None => continue,
+            };
+            if is_closed {
+                if let Some(removed) = state.waiters.remove(&key) {
+                    state.waiter_keys.remove(&removed.waiter_id);
+                }
+                continue;
             }
-        } else {
-            blocked.record_blocked(limits, state, &req);
+            let req = state.waiters.get(&key).expect("waiter verified present").request.clone();
+            if !blocked.blocks(&req) && can_admit_now(limits, state, &req) {
+                let entry = state.waiters.remove(&key).expect("waiter verified present");
+                state.waiter_keys.remove(&entry.waiter_id);
+                let lease_id = reserve_resources(state, &entry.request);
+                state.granted_by_waiter.insert(entry.waiter_id, entry.request.clone());
+                to_notify.push((entry.waiter_id, entry.request, entry.reply, lease_id));
+            } else {
+                blocked.record_blocked(limits, state, &req);
+            }
+        }
+
+        if to_notify.is_empty() {
+            break;
+        }
+
+        // Publish updated state BEFORE waking any granted waiters so awakened tasks observe
+        // linearizable telemetry and snapshot values immediately.
+        publish_scheduler_state(state, telemetry, snapshot_tx);
+
+        let mut reclaimed_any = false;
+        for (waiter_id, request, reply, lease_id) in to_notify {
+            if reply.send(Ok(lease_id)).is_err() {
+                state.granted_by_waiter.remove(&waiter_id);
+                release_resources(state, &request);
+                state.total_admitted = state.total_admitted.saturating_sub(1);
+                reclaimed_any = true;
+            }
+        }
+        if !reclaimed_any {
+            break;
         }
     }
-
-    to_wake
 }
 
 #[cfg(kani)]
@@ -3261,5 +3820,210 @@ mod tests {
             advance_scheduling_epoch(MAX_SCHEDULING_EPOCH),
             Err(SchedulingError::EpochLimitExceeded { .. })
         ));
+    }
+
+    fn test_admission_req(
+        client_id: &str,
+        priority_class: OperatorPolicyClass,
+        requested_cores: u32,
+        requested_memory_bytes: u64,
+        work_kind: WorkKind,
+    ) -> GlobalAdmissionRequest {
+        GlobalAdmissionRequest {
+            client_id: client_id.to_string(),
+            priority_class,
+            requested_cores,
+            requested_memory_bytes,
+            work_kind,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn global_scheduler_16_concurrent_tasks_no_deadlock_and_lockfree_telemetry() {
+        let limits = GlobalSchedulerLimits {
+            max_jobs: 4,
+            max_cores: 8,
+            max_substitution_jobs: 4,
+            max_memory_bytes: 4_096,
+        };
+        let scheduler = GlobalBuildScheduler::new(limits);
+        let mut handles = Vec::new();
+
+        // 16 concurrent tasks: 12 acquire/release workers + 4 concurrent telemetry/snapshot readers.
+        for idx in 0..12_u32 {
+            let sched = scheduler.clone();
+            handles.push(tokio::spawn(async move {
+                for round in 0..8_u32 {
+                    let prio = match (idx + round) % 3 {
+                        0 => OperatorPolicyClass::Urgent,
+                        1 => OperatorPolicyClass::Ordinary,
+                        _ => OperatorPolicyClass::Background,
+                    };
+                    let kind = if (idx + round) % 4 == 0 {
+                        WorkKind::Substitution
+                    } else {
+                        WorkKind::Build
+                    };
+                    let lease = sched
+                        .acquire(test_admission_req(&format!("worker-{idx}-{round}"), prio, 2, 512, kind))
+                        .await
+                        .expect("acquire");
+                    let snap = sched.snapshot();
+                    assert!(snap.active_jobs <= limits.max_jobs);
+                    assert!(snap.active_cores <= limits.max_cores);
+                    assert!(snap.active_substitutions <= limits.max_substitution_jobs);
+                    assert!(snap.reserved_memory_bytes <= limits.max_memory_bytes);
+                    assert!(sched.active_jobs() <= limits.max_jobs as usize);
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                }
+            }));
+        }
+
+        for _ in 0..4_u32 {
+            let sched = scheduler.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..64_u32 {
+                    let snap = sched.snapshot();
+                    assert!(snap.active_jobs <= limits.max_jobs);
+                    assert!(snap.active_cores <= limits.max_cores);
+                    assert!(sched.active_jobs() <= limits.max_jobs as usize);
+                    let _ = sched.queued_waiters();
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("task joined without deadlock");
+        }
+
+        let final_snap = scheduler.snapshot();
+        assert_eq!(final_snap.active_jobs, 0);
+        assert_eq!(final_snap.active_cores, 0);
+        assert_eq!(final_snap.active_substitutions, 0);
+        assert_eq!(final_snap.reserved_memory_bytes, 0);
+        assert_eq!(final_snap.queued_waiters, 0);
+        assert_eq!(final_snap.total_admitted, 96);
+        assert_eq!(scheduler.active_jobs(), 0);
+        assert_eq!(scheduler.queued_waiters(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn global_scheduler_actor_16_concurrent_tasks_priority_fifo_and_lockfree_telemetry() {
+        let limits = GlobalSchedulerLimits {
+            max_jobs: 1,
+            max_cores: 4,
+            max_substitution_jobs: 2,
+            max_memory_bytes: 2_048,
+        };
+        let actor = GlobalBuildSchedulerActor::spawn(limits);
+
+        // 1. Verify deterministic priority + FIFO wakeup ordering on Tokio actor.
+        let holder = actor
+            .acquire(test_admission_req("holder", OperatorPolicyClass::Ordinary, 4, 1_024, WorkKind::Build))
+            .await
+            .expect("holder");
+        assert_eq!(actor.active_jobs(), 1);
+
+        let (order_tx, mut order_rx) = mpsc::unbounded_channel::<String>();
+        let specs = [
+            ("bg-1", OperatorPolicyClass::Background),
+            ("ord-1", OperatorPolicyClass::Ordinary),
+            ("urg-1", OperatorPolicyClass::Urgent),
+            ("ord-2", OperatorPolicyClass::Ordinary),
+            ("urg-2", OperatorPolicyClass::Urgent),
+        ];
+        let mut ordered_handles = Vec::new();
+        for (idx, (client, prio)) in specs.into_iter().enumerate() {
+            let actor_clone = actor.clone();
+            let order_tx = order_tx.clone();
+            ordered_handles.push(tokio::spawn(async move {
+                let lease =
+                    actor_clone.acquire(test_admission_req(client, prio, 2, 512, WorkKind::Build)).await.unwrap();
+                let _ = order_tx.send(lease.client_id().to_string());
+                tokio::task::yield_now().await;
+                drop(lease);
+            }));
+            let expected_waiters = idx + 1;
+            while actor.queued_waiters() < expected_waiters {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(order_tx);
+        assert_eq!(actor.queued_waiters(), 5);
+        drop(holder);
+
+        for h in ordered_handles {
+            h.await.expect("ordered waiter");
+        }
+        let mut observed = Vec::new();
+        while let Some(name) = order_rx.recv().await {
+            observed.push(name);
+        }
+        assert_eq!(observed, vec!["urg-1", "urg-2", "ord-1", "ord-2", "bg-1"]);
+
+        // 2. Verify 16 concurrent reader/writer/canceller tasks with zero deadlocks.
+        let stress_limits = GlobalSchedulerLimits {
+            max_jobs: 4,
+            max_cores: 8,
+            max_substitution_jobs: 4,
+            max_memory_bytes: 4_096,
+        };
+        let stress_actor = GlobalBuildSchedulerActor::spawn(stress_limits);
+        let mut stress_handles = Vec::new();
+        for idx in 0..12_u32 {
+            let a = stress_actor.clone();
+            stress_handles.push(tokio::spawn(async move {
+                for round in 0..8_u32 {
+                    let prio = match (idx + round) % 3 {
+                        0 => OperatorPolicyClass::Urgent,
+                        1 => OperatorPolicyClass::Ordinary,
+                        _ => OperatorPolicyClass::Background,
+                    };
+                    let kind = if (idx + round) % 4 == 0 {
+                        WorkKind::Substitution
+                    } else {
+                        WorkKind::Build
+                    };
+                    let lease = a
+                        .acquire(test_admission_req(&format!("actor-{idx}-{round}"), prio, 2, 512, kind))
+                        .await
+                        .expect("actor acquire");
+                    let snap = a.snapshot();
+                    assert!(snap.active_jobs <= stress_limits.max_jobs);
+                    assert!(snap.active_cores <= stress_limits.max_cores);
+                    assert!(a.active_jobs() <= stress_limits.max_jobs as usize);
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                }
+            }));
+        }
+        for _ in 0..4_u32 {
+            let a = stress_actor.clone();
+            stress_handles.push(tokio::spawn(async move {
+                for _ in 0..64_u32 {
+                    assert!(a.active_jobs() <= stress_limits.max_jobs as usize);
+                    let _ = a.queued_waiters();
+                    let snap = a.snapshot();
+                    assert!(snap.reserved_memory_bytes <= stress_limits.max_memory_bytes);
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        for h in stress_handles {
+            h.await.expect("stress task");
+        }
+        while stress_actor.active_jobs() > 0 || stress_actor.snapshot().active_substitutions > 0 {
+            tokio::task::yield_now().await;
+        }
+        let end = stress_actor.snapshot();
+        assert_eq!(end.active_jobs, 0);
+        assert_eq!(end.active_cores, 0);
+        assert_eq!(end.active_substitutions, 0);
+        assert_eq!(end.reserved_memory_bytes, 0);
+        assert_eq!(end.queued_waiters, 0);
+        assert_eq!(end.total_admitted, 96);
     }
 }

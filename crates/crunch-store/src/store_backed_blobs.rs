@@ -20,7 +20,10 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::mpsc as std_mpsc;
+use std::thread;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -32,6 +35,7 @@ use snix_castore::blobservice::BlobService;
 use snix_castore::blobservice::BlobWriter;
 use snix_castore::proto::stat_blob_response::ChunkMeta;
 use snix_castore::service_provenance::LayeredRead;
+use tokio::sync::watch;
 
 use crate::Error;
 
@@ -44,6 +48,7 @@ const INDEX_HEADER_BYTES: usize = 16;
 const MAX_STORE_BACKED_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STORE_BACKED_INDEX_ENTRIES: usize = 4_000_000;
 const MAX_RELATIVE_PATH_BYTES: usize = 4_096;
+const INDEX_ACTOR_CHANNEL_CAPACITY: usize = 128;
 
 /// One immutable on-disk file location backing a castore BLAKE3 blob digest.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,38 +96,214 @@ impl IndexDiskStamp {
     }
 }
 
+/// Immutable RCU snapshot of the in-memory store-backed blob index.
+///
+/// Readers load an `Arc<StoreBackedBlobIndex>` without contending with
+/// concurrent `register_batch` disk writes, fsyncs, or on-disk index reloads.
 #[derive(Default)]
-struct LoadedIndexState {
+struct StoreBackedBlobIndex {
     entries: HashMap<[u8; 32], StoreBackedBlobRecord>,
     disk_stamp: Option<IndexDiskStamp>,
     checked_disk: bool,
 }
 
+enum IndexActorCommand {
+    RegisterBatch {
+        batch: Vec<(B3Digest, StoreBackedBlobRecord)>,
+        reply: std_mpsc::SyncSender<Result<usize, Error>>,
+    },
+    ReloadIfChanged {
+        observed_stamp: Option<IndexDiskStamp>,
+        reply: std_mpsc::SyncSender<io::Result<Arc<StoreBackedBlobIndex>>>,
+    },
+}
+
+fn run_index_writer_actor(
+    state_dir: PathBuf,
+    store_root: PathBuf,
+    snapshot_tx: watch::Sender<Arc<StoreBackedBlobIndex>>,
+    snapshot_generation: Arc<AtomicU64>,
+    cmd_rx: std_mpsc::Receiver<IndexActorCommand>,
+) {
+    let index_path = state_dir.join(STORE_BACKED_BLOBS_INDEX_FILENAME);
+    let mut current = Arc::new(StoreBackedBlobIndex::default());
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            IndexActorCommand::RegisterBatch { batch, reply } => {
+                let result = apply_register_batch(&state_dir, &store_root, &index_path, &current, &batch);
+                match result {
+                    Ok((newly_added, next_snapshot)) => {
+                        let published = Arc::new(next_snapshot);
+                        snapshot_tx.send_replace(Arc::clone(&published));
+                        snapshot_generation.fetch_add(1, AtomicOrdering::Release);
+                        current = published;
+                        let _ = reply.try_send(Ok(newly_added));
+                    }
+                    Err(err) => {
+                        let _ = reply.try_send(Err(err));
+                    }
+                }
+            }
+            IndexActorCommand::ReloadIfChanged { observed_stamp, reply } => {
+                if current.checked_disk && current.disk_stamp == observed_stamp {
+                    let _ = reply.try_send(Ok(Arc::clone(&current)));
+                    continue;
+                }
+                match load_index_from_disk(&index_path) {
+                    Ok((entries, disk_stamp)) => {
+                        let published = Arc::new(StoreBackedBlobIndex {
+                            entries,
+                            disk_stamp,
+                            checked_disk: true,
+                        });
+                        snapshot_tx.send_replace(Arc::clone(&published));
+                        snapshot_generation.fetch_add(1, AtomicOrdering::Release);
+                        current = Arc::clone(&published);
+                        let _ = reply.try_send(Ok(published));
+                    }
+                    Err(error) => {
+                        let _ = reply.try_send(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_register_batch(
+    state_dir: &Path,
+    store_root: &Path,
+    index_path: &Path,
+    current: &StoreBackedBlobIndex,
+    batch: &[(B3Digest, StoreBackedBlobRecord)],
+) -> Result<(usize, StoreBackedBlobIndex), Error> {
+    // Ensure any existing on-disk index entries are merged before rewriting.
+    let mut staged = if !current.checked_disk {
+        let (disk_entries, _) = load_index_from_disk(index_path)?;
+        disk_entries
+    } else {
+        current.entries.clone()
+    };
+
+    let mut newly_added: usize = 0;
+    for (digest, record) in batch {
+        let key: [u8; 32] = digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::BlobService("store-backed blob digest did not have 32 bytes".to_string()))?;
+        if let Some(existing) = staged.get(&key) {
+            if existing.size != record.size {
+                return Err(Error::BlobService(format!(
+                    "store-backed blob size conflict for {}: existing={} bytes ({}), new={} bytes ({})",
+                    digest, existing.size, existing.relative_path, record.size, record.relative_path
+                )));
+            }
+            // If the previous backing path disappeared on disk, refresh it to the newly
+            // verified path with the same content hash and length.
+            let keep_existing =
+                resolve_verified_file_under(store_root, existing).map(|opt| opt.is_some()).unwrap_or(false);
+            if !keep_existing {
+                staged.insert(key, record.clone());
+            }
+        } else {
+            if staged.len() >= MAX_STORE_BACKED_INDEX_ENTRIES {
+                return Err(Error::BlobService(format!(
+                    "store-backed blob index exceeds limit {MAX_STORE_BACKED_INDEX_ENTRIES}"
+                )));
+            }
+            staged.insert(key, record.clone());
+            newly_added = newly_added.saturating_add(1);
+        }
+    }
+
+    let new_stamp = persist_index_atomically(state_dir, index_path, &staged)?;
+    Ok((newly_added, StoreBackedBlobIndex {
+        entries: staged,
+        disk_stamp: new_stamp,
+        checked_disk: true,
+    }))
+}
+
 /// `BlobService` adapter that serves zero-copy adopted file blobs directly from
 /// `<store-prefix>` while delegating normal blob writes and hits to `inner`.
+///
+/// Hot reads (`has`, `chunks`, `open_read`) load an immutable RCU snapshot
+/// (`Arc<StoreBackedBlobIndex>`) published by a single-owner writer actor, so
+/// concurrent FUSE and builder readers never stall behind `register_batch`
+/// fsyncs or disk reloads.
 pub struct StoreBackedBlobService {
     inner: Arc<dyn BlobService>,
     state_dir: PathBuf,
     store_root: PathBuf,
     read_only: bool,
-    index: RwLock<LoadedIndexState>,
+    snapshot_rx: watch::Receiver<Arc<StoreBackedBlobIndex>>,
+    snapshot_generation: Arc<AtomicU64>,
+    actor_tx: Option<std_mpsc::SyncSender<IndexActorCommand>>,
+    actor_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for StoreBackedBlobService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreBackedBlobService")
+            .field("state_dir", &self.state_dir)
+            .field("store_root", &self.store_root)
+            .field("read_only", &self.read_only)
+            .field("snapshot_generation", &self.snapshot_generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StoreBackedBlobService {
+    fn drop(&mut self) {
+        self.actor_tx.take();
+        if let Some(handle) = self.actor_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl StoreBackedBlobService {
     /// Wrap `inner` with store-backed read-back rooted at `store_root` and
     /// indexed under `state_dir/store-backed-blobs.index`.
     pub fn new(inner: Arc<dyn BlobService>, state_dir: PathBuf, store_root: PathBuf, read_only: bool) -> Self {
+        let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(StoreBackedBlobIndex::default()));
+        let snapshot_generation = Arc::new(AtomicU64::new(0));
+        let (actor_tx, actor_rx) = std_mpsc::sync_channel(INDEX_ACTOR_CHANNEL_CAPACITY);
+
+        let actor_state_dir = state_dir.clone();
+        let actor_store_root = store_root.clone();
+        let actor_generation = Arc::clone(&snapshot_generation);
+        let actor_thread = thread::Builder::new()
+            .name("crunch-blob-index".to_string())
+            .spawn(move || {
+                run_index_writer_actor(actor_state_dir, actor_store_root, snapshot_tx, actor_generation, actor_rx);
+            })
+            .expect("spawn store-backed blob index writer actor");
+
         Self {
             inner,
             state_dir,
             store_root,
             read_only,
-            index: RwLock::new(LoadedIndexState::default()),
+            snapshot_rx,
+            snapshot_generation,
+            actor_tx: Some(actor_tx),
+            actor_thread: Some(actor_thread),
         }
     }
 
     fn index_path(&self) -> PathBuf {
         self.state_dir.join(STORE_BACKED_BLOBS_INDEX_FILENAME)
+    }
+
+    fn load_snapshot(&self) -> Arc<StoreBackedBlobIndex> {
+        Arc::clone(&*self.snapshot_rx.borrow())
+    }
+
+    /// Monotonic generation counter incremented on each published RCU index snapshot.
+    pub fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation.load(AtomicOrdering::Acquire)
     }
 
     /// Atomically persist a batch of `(digest, StoreBackedBlobRecord)` mappings
@@ -140,61 +321,23 @@ impl StoreBackedBlobService {
             return Ok(0);
         }
 
-        // Pre-validate every record before touching lock or disk (fail-closed).
+        // Pre-validate every record before touching the writer actor or disk (fail-closed).
         for (_, record) in batch {
             validate_store_backed_relative_path(&record.relative_path)?;
         }
 
-        let index_path = self.index_path();
-        let mut guard = self
-            .index
-            .write()
-            .map_err(|_| Error::BlobService("store-backed blob index lock poisoned".to_string()))?;
-
-        // Ensure any existing on-disk index entries are merged before rewriting.
-        if !guard.checked_disk {
-            let (disk_entries, disk_stamp) = load_index_from_disk(&index_path)?;
-            guard.entries = disk_entries;
-            guard.disk_stamp = disk_stamp;
-            guard.checked_disk = true;
-        }
-
-        let mut staged = guard.entries.clone();
-        let mut newly_added: usize = 0;
-        for (digest, record) in batch {
-            let key: [u8; 32] = digest
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::BlobService("store-backed blob digest did not have 32 bytes".to_string()))?;
-            if let Some(existing) = staged.get(&key) {
-                if existing.size != record.size {
-                    return Err(Error::BlobService(format!(
-                        "store-backed blob size conflict for {}: existing={} bytes ({}), new={} bytes ({})",
-                        digest, existing.size, existing.relative_path, record.size, record.relative_path
-                    )));
-                }
-                // If the previous backing path disappeared on disk, refresh it to the newly
-                // verified path with the same content hash and length.
-                let keep_existing = self.resolve_verified_file(existing).map(|opt| opt.is_some()).unwrap_or(false);
-                if !keep_existing {
-                    staged.insert(key, record.clone());
-                }
-            } else {
-                if staged.len() >= MAX_STORE_BACKED_INDEX_ENTRIES {
-                    return Err(Error::BlobService(format!(
-                        "store-backed blob index exceeds limit {MAX_STORE_BACKED_INDEX_ENTRIES}"
-                    )));
-                }
-                staged.insert(key, record.clone());
-                newly_added = newly_added.saturating_add(1);
-            }
-        }
-
-        let new_stamp = persist_index_atomically(&self.state_dir, &index_path, &staged)?;
-        guard.entries = staged;
-        guard.disk_stamp = new_stamp;
-        guard.checked_disk = true;
-        Ok(newly_added)
+        let Some(tx) = &self.actor_tx else {
+            return Err(Error::BlobService("store-backed blob index writer actor stopped".to_string()));
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        tx.send(IndexActorCommand::RegisterBatch {
+            batch: batch.to_vec(),
+            reply: reply_tx,
+        })
+        .map_err(|_| Error::BlobService("store-backed blob index writer actor stopped".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| Error::BlobService("store-backed blob index writer actor dropped reply".to_string()))?
     }
 
     fn observe_index_stamp(&self) -> io::Result<Option<IndexDiskStamp>> {
@@ -216,18 +359,26 @@ impl StoreBackedBlobService {
 
     fn reload_record_if_disk_changed(&self, key: &[u8; 32]) -> io::Result<Option<StoreBackedBlobRecord>> {
         let observed_stamp = self.observe_index_stamp()?;
-        let mut guard = self.index.write().map_err(|_| io::Error::other("store-backed blob index lock poisoned"))?;
-        if guard.checked_disk && guard.disk_stamp == observed_stamp {
-            return Ok(guard.entries.get(key).cloned());
+        // Lock-free fast path: if the current RCU snapshot already checked disk at this
+        // exact inode/size/mtime stamp, serve the lookup without messaging the writer actor.
+        let current = self.load_snapshot();
+        if current.checked_disk && current.disk_stamp == observed_stamp {
+            return Ok(current.entries.get(key).cloned());
         }
 
-        let index_path = self.index_path();
-        let (entries, disk_stamp) =
-            load_index_from_disk(&index_path).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        guard.entries = entries;
-        guard.disk_stamp = disk_stamp;
-        guard.checked_disk = true;
-        Ok(guard.entries.get(key).cloned())
+        let Some(tx) = &self.actor_tx else {
+            return Err(io::Error::other("store-backed blob index writer actor stopped"));
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        tx.send(IndexActorCommand::ReloadIfChanged {
+            observed_stamp,
+            reply: reply_tx,
+        })
+        .map_err(|_| io::Error::other("store-backed blob index writer actor stopped"))?;
+        let refreshed = reply_rx
+            .recv()
+            .map_err(|_| io::Error::other("store-backed blob index writer actor dropped reply"))??;
+        Ok(refreshed.entries.get(key).cloned())
     }
 
     fn lookup_record(&self, digest: &B3Digest) -> io::Result<Option<StoreBackedBlobRecord>> {
@@ -236,14 +387,12 @@ impl StoreBackedBlobService {
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid BLAKE3 digest length"))?;
 
-        // Fast path: check already-loaded in-memory map under a shared read lock.
+        // Hot path: load immutable RCU snapshot and search outside any writer contention.
+        let snapshot = self.load_snapshot();
+        if snapshot.checked_disk
+            && let Some(record) = snapshot.entries.get(&key)
         {
-            let guard = self.index.read().map_err(|_| io::Error::other("store-backed blob index lock poisoned"))?;
-            if guard.checked_disk
-                && let Some(record) = guard.entries.get(&key)
-            {
-                return Ok(Some(record.clone()));
-            }
+            return Ok(Some(record.clone()));
         }
 
         // Miss or first load: check whether the on-disk index exists or changed since last load.
@@ -258,56 +407,7 @@ impl StoreBackedBlobService {
     /// intermediate or leaf symlink, escape outside `store_root`, or size
     /// mismatch all return `Ok(None)` cleanly and fail closed.
     fn resolve_verified_file(&self, record: &StoreBackedBlobRecord) -> io::Result<Option<PathBuf>> {
-        if validate_store_backed_relative_path(&record.relative_path).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt store-backed blob relative path '{}'", record.relative_path),
-            ));
-        }
-        let canonical_store_root = match fs::canonicalize(&self.store_root) {
-            Ok(root) => root,
-            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-        let segments: Vec<&str> = record.relative_path.split('/').collect();
-        let mut current = canonical_store_root.clone();
-        for (idx, segment) in segments.iter().enumerate() {
-            current.push(segment);
-            let meta = match fs::symlink_metadata(&current) {
-                Ok(meta) => meta,
-                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-            let is_leaf = idx + 1 == segments.len();
-            if is_leaf {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Ok(None);
-                }
-                if meta.len() != record.size {
-                    return Ok(None);
-                }
-            } else if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Ok(None);
-            }
-        }
-        let canonical_file = match fs::canonicalize(&current) {
-            Ok(path) => path,
-            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-        if !canonical_file.starts_with(&canonical_store_root)
-            || canonical_file == canonical_store_root
-            || canonical_file != current
-        {
-            return Ok(None);
-        }
-        Ok(Some(canonical_file))
+        resolve_verified_file_under(&self.store_root, record)
     }
 
     fn resolve_digest_file(&self, digest: &B3Digest) -> io::Result<Option<(PathBuf, u64)>> {
@@ -334,6 +434,59 @@ impl StoreBackedBlobService {
         };
         Ok(Some((path, refreshed.size)))
     }
+}
+
+fn resolve_verified_file_under(store_root: &Path, record: &StoreBackedBlobRecord) -> io::Result<Option<PathBuf>> {
+    if validate_store_backed_relative_path(&record.relative_path).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt store-backed blob relative path '{}'", record.relative_path),
+        ));
+    }
+    let canonical_store_root = match fs::canonicalize(store_root) {
+        Ok(root) => root,
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let segments: Vec<&str> = record.relative_path.split('/').collect();
+    let mut current = canonical_store_root.clone();
+    for (idx, segment) in segments.iter().enumerate() {
+        current.push(segment);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let is_leaf = idx + 1 == segments.len();
+        if is_leaf {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Ok(None);
+            }
+            if meta.len() != record.size {
+                return Ok(None);
+            }
+        } else if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Ok(None);
+        }
+    }
+    let canonical_file = match fs::canonicalize(&current) {
+        Ok(path) => path,
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    if !canonical_file.starts_with(&canonical_store_root)
+        || canonical_file == canonical_store_root
+        || canonical_file != current
+    {
+        return Ok(None);
+    }
+    Ok(Some(canonical_file))
 }
 
 #[async_trait]
@@ -823,5 +976,101 @@ mod tests {
         let mut read_back = Vec::new();
         reader.read_to_end(&mut read_back).await.expect("read_to_end");
         assert_eq!(read_back, payload);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_16_readers_and_writers_lockfree_snapshot_scaling() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let store_root = temp.path().join("mantle-store");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&store_root).expect("mkdir store");
+
+        let mut initial_items: Vec<(B3Digest, Vec<u8>)> = Vec::new();
+        let mut initial_batch: Vec<(B3Digest, StoreBackedBlobRecord)> = Vec::new();
+        for idx in 0..16_u32 {
+            let rel = format!("00000000000000000000000000000{idx:03}-seed/file.bin");
+            let full = store_root.join(&rel);
+            fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            let payload = format!("seed-payload-{idx}-immutable-content").into_bytes();
+            fs::write(&full, &payload).expect("write seed");
+            let digest = B3Digest::from(blake3::hash(&payload).as_bytes());
+            initial_batch.push((digest.clone(), StoreBackedBlobRecord {
+                relative_path: rel,
+                size: u64::try_from(payload.len()).expect("len"),
+            }));
+            initial_items.push((digest, payload));
+        }
+
+        let svc = Arc::new(StoreBackedBlobService::new(
+            Arc::new(MemoryBlobService::default()),
+            state_dir,
+            store_root.clone(),
+            false,
+        ));
+        let added = svc.register_batch(&initial_batch).expect("register initial");
+        assert_eq!(added, 16);
+        assert_eq!(svc.snapshot_generation(), 1);
+
+        let initial_items = Arc::new(initial_items);
+        let mut tasks = Vec::new();
+
+        // 16 concurrent reader tasks hammering has() + open_read() against RCU snapshots.
+        for reader_id in 0..16_usize {
+            let svc = Arc::clone(&svc);
+            let items = Arc::clone(&initial_items);
+            tasks.push(tokio::spawn(async move {
+                for round in 0..32_usize {
+                    let (digest, expected) = &items[(reader_id + round) % items.len()];
+                    assert!(svc.has(digest).await.expect("concurrent has"));
+                    let mut reader = svc.open_read(digest).await.expect("concurrent open_read").expect("present");
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).await.expect("read_to_end");
+                    assert_eq!(&buf, expected);
+                }
+            }));
+        }
+
+        // Concurrent writers registering new batches while 16 readers never stall behind fsyncs.
+        let mut dynamic_items: Vec<(B3Digest, Vec<u8>)> = Vec::new();
+        let mut writer_tasks = Vec::new();
+        for writer_id in 0..4_u32 {
+            let mut batch = Vec::new();
+            let mut owned = Vec::new();
+            for item_idx in 0..4_u32 {
+                let rel = format!("0000000000000000000000000001{writer_id:02}{item_idx:02}-dyn/blob.dat");
+                let full = store_root.join(&rel);
+                fs::create_dir_all(full.parent().expect("parent")).expect("mkdir dyn");
+                let payload = format!("dynamic-writer-{writer_id}-item-{item_idx}").into_bytes();
+                fs::write(&full, &payload).expect("write dyn");
+                let digest = B3Digest::from(blake3::hash(&payload).as_bytes());
+                batch.push((digest.clone(), StoreBackedBlobRecord {
+                    relative_path: rel,
+                    size: u64::try_from(payload.len()).expect("len"),
+                }));
+                owned.push((digest, payload));
+            }
+            dynamic_items.extend(owned);
+            let svc = Arc::clone(&svc);
+            writer_tasks.push(tokio::task::spawn_blocking(move || svc.register_batch(&batch).expect("writer batch")));
+        }
+
+        for handle in tasks {
+            handle.await.expect("reader task join");
+        }
+        let mut dynamic_added = 0_usize;
+        for handle in writer_tasks {
+            dynamic_added += handle.await.expect("writer task join");
+        }
+        assert_eq!(dynamic_added, 16);
+        assert!(svc.snapshot_generation() >= 5);
+
+        for (digest, expected) in &dynamic_items {
+            assert!(svc.has(digest).await.expect("post-write has"));
+            let mut reader = svc.open_read(digest).await.expect("post-write open_read").expect("present");
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await.expect("read_to_end");
+            assert_eq!(&buf, expected);
+        }
     }
 }
