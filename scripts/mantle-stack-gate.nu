@@ -13,6 +13,9 @@
 # Zero Python, zero Bash/POSIX coreutils.
 
 const SCHEMA = "mantle.stack-gate.v1"
+const CAS_PROOF_RECEIPT_SCHEMA = "mantle.stack-gate.cas-receipt.v1"
+const CAS_PROOF_INPUT_SCHEMA = "mantle.stack-gate.cas-input.v1"
+const DEFAULT_ASPEN_CAS_URL = "http://127.0.0.1:7780"
 
 # Explicit frozen baseline of pre-existing legacy Python/POSIX scripts under scripts/.
 # Any script under scripts/ with a forbidden extension or shebang NOT in this baseline
@@ -788,12 +791,388 @@ def check-chaoscontrol-receipts [repo: string]: nothing -> record {
   }
 }
 
+def find-b3sum []: nothing -> string {
+  let on_path = (find-tool "b3sum")
+  if ($on_path | is-not-empty) {
+    return $on_path
+  }
+  let sw_bin = "/run/current-system/sw/bin/b3sum"
+  if ($sw_bin | path exists) {
+    return $sw_bin
+  }
+  let mantle_hits = (try { glob "/mantle/store/*-b3sum-*/bin/b3sum" | sort } catch { [] })
+  if ($mantle_hits | is-not-empty) {
+    return ($mantle_hits | last)
+  }
+  let nix_hits = (try { glob "/nix/store/*-b3sum-*/bin/b3sum" | sort } catch { [] })
+  if ($nix_hits | is-not-empty) {
+    return ($nix_hits | last)
+  }
+  ""
+}
+
+def blake3-string [b3sum_bin: string, content: string]: nothing -> string {
+  if ($b3sum_bin | is-empty) {
+    return ""
+  }
+  let res = (try { $content | ^$b3sum_bin --no-names | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  if $res.exit_code != 0 {
+    return ""
+  }
+  let digest = ($res.stdout | str trim | str lowercase)
+  if ($digest =~ '^[0-9a-f]{64}$') { $digest } else { "" }
+}
+
+def blake3-files-ordered [b3sum_bin: string, files: list<string>]: nothing -> list<string> {
+  if ($files | is-empty) or ($b3sum_bin | is-empty) {
+    return []
+  }
+  let res = (try { ^$b3sum_bin --no-names ...$files | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  if $res.exit_code != 0 {
+    return []
+  }
+  let digests = (
+    $res.stdout
+    | lines
+    | each { |l| $l | str trim | str lowercase }
+    | where { |l| $l | is-not-empty }
+  )
+  if ($digests | length) != ($files | length) {
+    return []
+  }
+  if ($digests | any { |d| not ($d =~ '^[0-9a-f]{64}$') }) {
+    return []
+  }
+  $digests
+}
+
+def normalize-cas-url [raw?: string]: nothing -> string {
+  let trimmed = ($raw | default "" | str trim | str trim --right --char '/')
+  if ($trimmed | is-empty) {
+    return ""
+  }
+  if ($trimmed =~ '\s') or ($trimmed | str contains "..") {
+    return ""
+  }
+  if ($trimmed | str starts-with "http://") or ($trimmed | str starts-with "https://") {
+    return $trimmed
+  }
+  ""
+}
+
+def sanitize-auth-token [raw: string]: nothing -> string {
+  let trimmed = ($raw | str trim)
+  if ($trimmed | is-empty) {
+    return ""
+  }
+  if ($trimmed | str contains "\r") or ($trimmed | str contains "\n") or ($trimmed | str contains "\u{0}") {
+    return ""
+  }
+  $trimmed
+}
+
+def resolve-cas-put-auth []: nothing -> record {
+  let env_tok = (sanitize-auth-token ($env.MANTLE_CAS_UCAN_TOKEN? | default ""))
+  if ($env_tok | is-not-empty) {
+    return { headers: { Authorization: $"Ucan ($env_tok)" }, auth_mode: "ucan-env" }
+  }
+
+  mut ucan_files = []
+  let env_file = ($env.MANTLE_CAS_UCAN_TOKEN_FILE? | default "" | str trim)
+  if ($env_file | is-not-empty) {
+    $ucan_files = ($ucan_files | append { path: $env_file, mode: "ucan-env-file" })
+  }
+  let creds_dir = ($env.CREDENTIALS_DIRECTORY? | default "" | str trim)
+  if ($creds_dir | is-not-empty) {
+    $ucan_files = ($ucan_files | append { path: ($creds_dir | path join "cas-put.ucan"), mode: "ucan-systemd-cred" })
+  }
+  $ucan_files = ($ucan_files | append { path: "/run/mantle-ca/cas-put.ucan", mode: "ucan-runtime-file" })
+
+  for cand in $ucan_files {
+    if (try { $cand.path | path exists } catch { false }) {
+      let raw = (try { open --raw $cand.path } catch { "" })
+      let tok = (sanitize-auth-token $raw)
+      if ($tok | is-not-empty) {
+        return { headers: { Authorization: $"Ucan ($tok)" }, auth_mode: $cand.mode }
+      }
+    }
+  }
+
+  let bearer = (sanitize-auth-token ($env.MANTLE_CAS_PUT_BEARER_TOKEN? | default ""))
+  if ($bearer | is-not-empty) {
+    return { headers: { Authorization: $"Bearer ($bearer)" }, auth_mode: "bearer-env" }
+  }
+
+  { headers: {}, auth_mode: "none" }
+}
+
+def compute-gate-input-fingerprint [
+  b3sum_bin: string
+  repo: string
+  changed_only: bool
+  strict: bool
+  require_valence_store: bool
+]: nothing -> record {
+  if ($b3sum_bin | is-empty) {
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", reason: "b3sum unavailable" }
+  }
+
+  let head_res = (try { ^git -C $repo rev-parse HEAD | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  if $head_res.exit_code != 0 {
+    return { ok: false, fingerprint: "", is_clean_head: false, head: "", reason: "git rev-parse HEAD failed" }
+  }
+  let head_sha = ($head_res.stdout | str trim)
+
+  let origin_res = (try { ^git -C $repo rev-parse --verify --quiet origin/main | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  let origin_sha = if $origin_res.exit_code == 0 { ($origin_res.stdout | str trim) } else { "none" }
+
+  let status_res = (try { ^git -C $repo status --porcelain -uall | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+  if $status_res.exit_code != 0 {
+    return { ok: false, fingerprint: "", is_clean_head: false, head: $head_sha, reason: "git status --porcelain failed" }
+  }
+  let status_raw = $status_res.stdout
+  let is_clean_head = (($status_raw | str trim) | is-empty)
+
+  let diff_raw = if $is_clean_head {
+    ""
+  } else {
+    let diff_res = (try { ^git -C $repo diff | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    if $diff_res.exit_code != 0 {
+      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "git diff failed" }
+    }
+    $diff_res.stdout
+  }
+  let staged_raw = if $is_clean_head {
+    ""
+  } else {
+    let staged_res = (try { ^git -C $repo diff --cached | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    if $staged_res.exit_code != 0 {
+      return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "git diff --cached failed" }
+    }
+    $staged_res.stdout
+  }
+
+  # Include untracked file contents so dirty trees with edited untracked files never get a stale hit.
+  mut untracked_abs = []
+  if not $is_clean_head {
+    for line in ($status_raw | lines) {
+      if ($line | str starts-with "?? ") {
+        let rel = ($line | str substring 3.. | str trim)
+        if ($rel | is-not-empty) {
+          let abs = ($repo | path join $rel)
+          if (try { ($abs | path type) == "file" } catch { false }) {
+            $untracked_abs = ($untracked_abs | append $abs)
+          }
+        }
+      }
+    }
+  }
+  $untracked_abs = ($untracked_abs | uniq | sort)
+  let untracked_digests = (blake3-files-ordered $b3sum_bin $untracked_abs)
+  if ($untracked_abs | is-not-empty) and ($untracked_digests | is-empty) {
+    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "failed to BLAKE3-hash untracked files" }
+  }
+
+  mut manifest_lines = [
+    $"schema=($CAS_PROOF_INPUT_SCHEMA)"
+    $"head=($head_sha)"
+    $"origin_main=($origin_sha)"
+    $"changed_only=($changed_only)"
+    $"strict=($strict)"
+    $"require_valence_store=($require_valence_store)"
+    $"status_bytes=($status_raw | str length -b)"
+    $status_raw
+    $"diff_bytes=($diff_raw | str length -b)"
+    $diff_raw
+    $"staged_diff_bytes=($staged_raw | str length -b)"
+    $staged_raw
+  ]
+  for row in ($untracked_abs | zip $untracked_digests) {
+    let rel = ($row.0 | path relative-to $repo)
+    $manifest_lines = ($manifest_lines | append $"untracked:($rel)=($row.1)")
+  }
+
+  let manifest = (($manifest_lines | str join "\n") + "\n")
+  let fp = (blake3-string $b3sum_bin $manifest)
+  if ($fp | is-empty) {
+    return { ok: false, fingerprint: "", is_clean_head: $is_clean_head, head: $head_sha, reason: "failed to compute final BLAKE3 fingerprint" }
+  }
+
+  {
+    ok: true
+    fingerprint: $fp
+    is_clean_head: $is_clean_head
+    head: $head_sha
+    reason: ""
+  }
+}
+
+def compute-proof-envelope-blake3 [
+  b3sum_bin: string
+  fingerprint: string
+  verdict: string
+  payload_blake3: string
+]: nothing -> string {
+  let canonical = $"($CAS_PROOF_RECEIPT_SCHEMA)\n($fingerprint)\n($verdict)\n($payload_blake3)\n"
+  blake3-string $b3sum_bin $canonical
+}
+
+def cas-fetch-proof-receipt [
+  cas_url: string
+  fingerprint: string
+  b3sum_bin: string
+  changed_only: bool
+  strict: bool
+  require_valence_store: bool
+]: nothing -> record {
+  let url = $"($cas_url)/v1/cas/eval-cache/($fingerprint).json"
+  let resp = (try { http get --full --allow-errors --raw --max-time 2sec $url } catch { null })
+  if $resp == null {
+    return { hit: false, status: "offline", http_status: 0, payload: null, reason: "CAS unreachable or timed out" }
+  }
+  let code = ($resp | get -o status | default 0)
+  if $code == 404 {
+    return { hit: false, status: "miss", http_status: 404, payload: null, reason: "not found in Aspen CAS" }
+  }
+  if $code != 200 {
+    return { hit: false, status: "offline", http_status: $code, payload: null, reason: $"CAS GET returned HTTP ($code)" }
+  }
+
+  let body_str = ($resp | get -o body | default "")
+  let env_doc = (try { $body_str | from json } catch { null })
+  if ($env_doc == null) or (($env_doc | describe) !~ '^record') {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt is not a JSON object" }
+  }
+
+  let env_schema = ($env_doc | get -o schema | default "")
+  let env_fp = ($env_doc | get -o input_fingerprint | default "")
+  let env_verdict = ($env_doc | get -o verdict | default "")
+  let env_passed = ($env_doc | get -o passed | default false)
+  let env_payload_b3 = ($env_doc | get -o payload_blake3 | default "")
+  let env_outer_b3 = ($env_doc | get -o envelope_blake3 | default "")
+  let payload_json = ($env_doc | get -o payload_json | default "")
+
+  if ($env_schema != $CAS_PROOF_RECEIPT_SCHEMA) or ($env_fp != $fingerprint) or ($env_verdict != "PASS") or ($env_passed != true) {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt schema/fingerprint/verdict mismatch" }
+  }
+  if (not ($env_payload_b3 =~ '^[0-9a-f]{64}$')) or (not ($env_outer_b3 =~ '^[0-9a-f]{64}$')) or (($payload_json | describe) != "string") or ($payload_json | is-empty) {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt missing valid BLAKE3 digest or payload_json" }
+  }
+
+  let actual_payload_b3 = (blake3-string $b3sum_bin $payload_json)
+  if $actual_payload_b3 != $env_payload_b3 {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt payload_blake3 mismatch" }
+  }
+  let actual_outer_b3 = (compute-proof-envelope-blake3 $b3sum_bin $env_fp "PASS" $env_payload_b3)
+  if $actual_outer_b3 != $env_outer_b3 {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt envelope_blake3 mismatch" }
+  }
+
+  let payload = (try { $payload_json | from json } catch { null })
+  if ($payload == null) or (($payload | describe) !~ '^record') {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt payload_json is not a JSON object" }
+  }
+
+  let p_schema = ($payload | get -o schema | default "")
+  let p_verdict = ($payload | get -o verdict | default "")
+  let p_passed = ($payload | get -o passed | default false)
+  let p_fp = ($payload | get -o cas_input_fingerprint | default "")
+  let p_co = ($payload | get -o changed_only | default null)
+  let p_st = ($payload | get -o strict | default null)
+  let p_vs = ($payload | get -o require_valence_store | default null)
+  let p_fail = ($payload | get -o summary.fail | default 1)
+  let p_checks = ($payload | get -o checks | default [])
+
+  if ($p_schema != $SCHEMA) or ($p_verdict != "PASS") or ($p_passed != true) or ($p_fp != $fingerprint) or ($p_co != $changed_only) or ($p_st != $strict) or ($p_vs != $require_valence_store) or ($p_fail != 0) or ($p_checks | is-empty) {
+    return { hit: false, status: "rejected_corrupt", http_status: 200, payload: null, reason: "CAS proof receipt payload failed fail-closed invariants" }
+  }
+
+  { hit: true, status: "hit", http_status: 200, payload: $payload, reason: "" }
+}
+
+def cas-publish-proof-receipt [
+  cas_url: string
+  fingerprint: string
+  payload: record
+  b3sum_bin: string
+]: nothing -> record {
+  let payload_json = ($payload | to json --raw)
+  let payload_b3 = (blake3-string $b3sum_bin $payload_json)
+  if ($payload_b3 | is-empty) {
+    return { published: false, status_code: 0, object_status_code: 0, auth_mode: "none", note: "failed to compute payload BLAKE3" }
+  }
+  let outer_b3 = (compute-proof-envelope-blake3 $b3sum_bin $fingerprint "PASS" $payload_b3)
+  if ($outer_b3 | is-empty) {
+    return { published: false, status_code: 0, object_status_code: 0, auth_mode: "none", note: "failed to compute envelope BLAKE3" }
+  }
+
+  let env_doc = {
+    schema: $CAS_PROOF_RECEIPT_SCHEMA
+    input_fingerprint: $fingerprint
+    verdict: "PASS"
+    passed: true
+    payload_blake3: $payload_b3
+    envelope_blake3: $outer_b3
+    payload_json: $payload_json
+  }
+  let env_json = ($env_doc | to json --raw)
+  let auth = (resolve-cas-put-auth)
+
+  let obj_url = $"($cas_url)/v1/cas/objects/($payload_b3)"
+  let obj_resp = (
+    try {
+      if ($auth.headers | is-not-empty) {
+        http put --full --allow-errors --raw --max-time 2sec --content-type "application/octet-stream" --headers $auth.headers $obj_url $payload_json
+      } else {
+        http put --full --allow-errors --raw --max-time 2sec --content-type "application/octet-stream" $obj_url $payload_json
+      }
+    } catch { null }
+  )
+  let obj_code = if $obj_resp != null { ($obj_resp | get -o status | default 0) } else { 0 }
+
+  let key_url = $"($cas_url)/v1/cas/eval-cache/($fingerprint).json"
+  let key_resp = (
+    try {
+      if ($auth.headers | is-not-empty) {
+        http put --full --allow-errors --raw --max-time 2sec --content-type "application/json" --headers $auth.headers $key_url $env_json
+      } else {
+        http put --full --allow-errors --raw --max-time 2sec --content-type "application/json" $key_url $env_json
+      }
+    } catch { null }
+  )
+  let key_code = if $key_resp != null { ($key_resp | get -o status | default 0) } else { 0 }
+  let published = ($key_code == 200)
+  let note = if $published {
+    "stored"
+  } else if ($key_code == 401) or ($key_code == 403) {
+    $"unauthorized (HTTP ($key_code), fail-open)"
+  } else if $key_code == 404 {
+    "eval-cache route unavailable on CAS server (HTTP 404, fail-open)"
+  } else if $key_code == 0 {
+    "CAS unreachable or timed out (fail-open)"
+  } else {
+    $"CAS PUT returned HTTP ($key_code) (fail-open)"
+  }
+
+  {
+    published: $published
+    status_code: $key_code
+    object_status_code: $obj_code
+    auth_mode: $auth.auth_mode
+    payload_blake3: $payload_b3
+    note: $note
+  }
+}
+
 def main [
-  --repo: string = "."        # Path to Mantle repository root
-  --json                      # Emit machine-readable JSON (schema: mantle.stack-gate.v1)
-  --strict                    # Fail if any optional shift-left tool (vein, valence, lattice) is missing
-  --require-valence-store     # Fail (instead of warn) if no local Valence proof-cache store exists
-  --changed-only: any = true  # Scope rustfmt/vein checks to git diff origin/main...HEAD (default: true)
+  --repo: string = "."                        # Path to Mantle repository root
+  --json                                      # Emit machine-readable JSON (schema: mantle.stack-gate.v1)
+  --strict                                    # Fail if any optional shift-left tool (vein, valence, lattice) is missing
+  --require-valence-store                     # Fail (instead of warn) if no local Valence proof-cache store exists
+  --changed-only: any = true                  # Scope rustfmt/vein checks to git diff origin/main...HEAD (default: true)
+  --cas-url: string = "http://127.0.0.1:7780" # Aspen CAS HTTP URL for proof-receipt caching
+  --no-cas-cache                              # Disable Aspen CAS proof-receipt caching
+  --use-cas-receipt                           # Return verified CAS PASS receipt even when working tree is dirty (always enabled on clean HEAD)
 ]: nothing -> nothing {
   let t_total = (date now)
   let root = ($repo | path expand)
@@ -801,6 +1180,72 @@ def main [
     error make { msg: $"--repo path does not exist: ($root)" }
   }
   let is_changed_only = (parse-bool $changed_only "--changed-only")
+
+  let effective_cas_url = if $no_cas_cache { "" } else { (normalize-cas-url $cas_url) }
+  let cas_cache_enabled = (($effective_cas_url | is-not-empty) and (not $no_cas_cache))
+  let b3sum_bin = if $cas_cache_enabled { (find-b3sum) } else { "" }
+
+  mut cas_receipt_hit = false
+  mut cas_short_circuited = false
+  mut cas_input_fingerprint: any = null
+  mut cas_receipt_status = if $cas_cache_enabled { "miss" } else { "disabled" }
+  mut cas_publish_report: any = null
+  mut is_clean_head = false
+
+  if $cas_cache_enabled and ($b3sum_bin | is-not-empty) {
+    let fp_res = (compute-gate-input-fingerprint $b3sum_bin $root $is_changed_only $strict $require_valence_store)
+    $is_clean_head = $fp_res.is_clean_head
+    if $fp_res.ok {
+      $cas_input_fingerprint = $fp_res.fingerprint
+      let fetch = (cas-fetch-proof-receipt $effective_cas_url $fp_res.fingerprint $b3sum_bin $is_changed_only $strict $require_valence_store)
+      $cas_receipt_status = $fetch.status
+      if $fetch.hit {
+        $cas_receipt_hit = true
+        if ($use_cas_receipt or $is_clean_head) {
+          $cas_short_circuited = true
+          let cached = $fetch.payload
+          let cached_checks = ($cached | get -o checks | default [])
+          let cached_summary = ($cached | get -o summary | default { total: 0, pass: 0, warn: 0, fail: 0 })
+          let hit_report = {
+            schema: $SCHEMA
+            verdict: "PASS"
+            passed: true
+            repo: $root
+            changed_only: $is_changed_only
+            strict: $strict
+            require_valence_store: $require_valence_store
+            elapsed_ms: (elapsed-ms $t_total)
+            cas_cache_enabled: true
+            cas_url: $effective_cas_url
+            cas_receipt_hit: true
+            cas_short_circuited: true
+            cas_clean_head: $is_clean_head
+            cas_input_fingerprint: $cas_input_fingerprint
+            cas_receipt_status: "hit"
+            cas_publish: null
+            summary: $cached_summary
+            checks: $cached_checks
+          }
+          if $json {
+            print ($hit_report | to json)
+          } else {
+            print $"=== Mantle Shift-Left Stack Gate \(changed_only=($is_changed_only), strict=($strict), require_valence_store=($require_valence_store), cas_receipt_hit=true\) ==="
+            for c in $cached_checks {
+              let badge = ($c.status | str uppercase | fill -a left -w 4)
+              print $"  [($badge)] ($c.name | fill -a left -w 26) ($c.elapsed_ms) ms  ($c.summary)"
+            }
+            print $"VERDICT: PASS \(pass=($cached_summary.pass), warn=($cached_summary.warn), fail=($cached_summary.fail), total=($hit_report.elapsed_ms) ms, cas_receipt_hit=true\)"
+          }
+          return
+        }
+      }
+    } else {
+      $cas_receipt_status = "fingerprint_unavailable"
+    }
+  } else if $cas_cache_enabled {
+    $cas_receipt_status = "b3sum_unavailable"
+  }
+
   let git_ctx = (collect-changed-files $root)
 
   let checks = [
@@ -819,6 +1264,30 @@ def main [
   let passed = ($fail_count == 0)
   let verdict = if $passed { "PASS" } else { "FAIL" }
 
+  if $passed and $cas_cache_enabled and ($cas_input_fingerprint != null) and ($b3sum_bin | is-not-empty) and (not $cas_receipt_hit) {
+    let publish_payload = {
+      schema: $SCHEMA
+      verdict: "PASS"
+      passed: true
+      changed_only: $is_changed_only
+      strict: $strict
+      require_valence_store: $require_valence_store
+      cas_input_fingerprint: $cas_input_fingerprint
+      recorded_at_utc: (date now | format date "%Y-%m-%dT%H:%M:%SZ")
+      summary: {
+        total: ($checks | length)
+        pass: $pass_count
+        warn: $warn_count
+        fail: $fail_count
+      }
+      checks: $checks
+    }
+    $cas_publish_report = (cas-publish-proof-receipt $effective_cas_url $cas_input_fingerprint $publish_payload $b3sum_bin)
+    if $cas_publish_report.published {
+      $cas_receipt_status = "published"
+    }
+  }
+
   let report = {
     schema: $SCHEMA
     verdict: $verdict
@@ -828,6 +1297,14 @@ def main [
     strict: $strict
     require_valence_store: $require_valence_store
     elapsed_ms: (elapsed-ms $t_total)
+    cas_cache_enabled: $cas_cache_enabled
+    cas_url: (if $cas_cache_enabled { $effective_cas_url } else { null })
+    cas_receipt_hit: $cas_receipt_hit
+    cas_short_circuited: $cas_short_circuited
+    cas_clean_head: $is_clean_head
+    cas_input_fingerprint: $cas_input_fingerprint
+    cas_receipt_status: $cas_receipt_status
+    cas_publish: $cas_publish_report
     summary: {
       total: ($checks | length)
       pass: $pass_count
@@ -840,12 +1317,12 @@ def main [
   if $json {
     print ($report | to json)
   } else {
-    print $"=== Mantle Shift-Left Stack Gate \(changed_only=($is_changed_only), strict=($strict), require_valence_store=($require_valence_store)\) ==="
+    print $"=== Mantle Shift-Left Stack Gate \(changed_only=($is_changed_only), strict=($strict), require_valence_store=($require_valence_store), cas_receipt_hit=($cas_receipt_hit)\) ==="
     for c in $checks {
       let badge = ($c.status | str uppercase | fill -a left -w 4)
       print $"  [($badge)] ($c.name | fill -a left -w 26) ($c.elapsed_ms) ms  ($c.summary)"
     }
-    print $"VERDICT: ($verdict) \(pass=($pass_count), warn=($warn_count), fail=($fail_count), total=($report.elapsed_ms) ms\)"
+    print $"VERDICT: ($verdict) \(pass=($pass_count), warn=($warn_count), fail=($fail_count), total=($report.elapsed_ms) ms, cas_receipt_hit=($cas_receipt_hit)\)"
   }
 
   if not $passed {
