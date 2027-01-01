@@ -2,6 +2,11 @@
 //!
 //! r[impl cache_substitution.castore_completeness]
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+
+use futures::StreamExt as _;
 use snix_castore::B3Digest;
 use snix_castore::Node;
 use snix_castore::blobservice::BlobService;
@@ -9,6 +14,9 @@ use snix_castore::directoryservice::DirectoryService;
 use tokio::io::AsyncReadExt;
 
 use crate::Error;
+use crate::store_backed_blobs::ImmutableStatStamp;
+use crate::store_backed_blobs::StoreBackedBlobService;
+use crate::store_backed_blobs::VerifiedStampUpdate;
 
 /// Maximum recursive node visits before aborting (safety bound).
 ///
@@ -18,8 +26,17 @@ use crate::Error;
 pub const MAX_CASTORE_TREE_NODES: u32 = 500_001;
 /// Maximum directory tree depth before aborting.
 const MAX_DEPTH: u32 = 128;
+/// Bounded concurrency for parallel file blob completeness verification.
+const MAX_COMPLETENESS_CONCURRENCY: usize = 32;
 const BLOB_COMPLETENESS_READ_BUFFER_BYTES: usize = 65_536;
 const INITIAL_COMPLETENESS_WORKLIST_CAPACITY: usize = 128;
+
+type PendingBackfillStamp = (usize, [u8; 32], String, u64, ImmutableStatStamp);
+
+enum FileVerificationOutcome {
+    Incomplete,
+    Complete { backfill: Option<PendingBackfillStamp> },
+}
 
 /// Recursively check that a node's full castore tree is present.
 ///
@@ -35,49 +52,104 @@ pub async fn recursive_castore_completeness(
     directory_service: &dyn DirectoryService,
     node: &Node,
 ) -> Result<bool, Error> {
-    // Iterative stack-based traversal to avoid recursive async fn.
+    recursive_castore_completeness_with_fast_path(blob_service, directory_service, &[], node).await
+}
+
+/// Recursive castore completeness check with optional tamper-evident immutable
+/// stat-stamp fast-path verification for strictly read-only store-backed blobs.
+pub(crate) async fn recursive_castore_completeness_with_fast_path(
+    blob_service: &dyn BlobService,
+    directory_service: &dyn DirectoryService,
+    store_backed_blobs: &[&StoreBackedBlobService],
+    node: &Node,
+) -> Result<bool, Error> {
+    const {
+        assert!(MAX_COMPLETENESS_CONCURRENCY > 0, "completeness concurrency bound must be positive");
+    }
+    let Some(pending_files) = collect_unique_tree_files(directory_service, node).await? else {
+        return Ok(false);
+    };
+    if pending_files.is_empty() {
+        return Ok(true);
+    }
+
+    let mut stream = futures::stream::iter(pending_files)
+        .map(|(digest, size)| verify_single_file(blob_service, store_backed_blobs, digest, size))
+        .buffer_unordered(MAX_COMPLETENESS_CONCURRENCY);
+
+    let mut backfill_by_service: Vec<Vec<VerifiedStampUpdate>> = vec![Vec::new(); store_backed_blobs.len()];
+    while let Some(result) = stream.next().await {
+        match result? {
+            FileVerificationOutcome::Incomplete => return Ok(false),
+            FileVerificationOutcome::Complete { backfill } => {
+                if let Some((svc_idx, digest_key, rel_path, size, stamp)) = backfill {
+                    backfill_by_service[svc_idx].push((digest_key, rel_path, size, stamp));
+                }
+            }
+        }
+    }
+
+    for (svc, stamps) in store_backed_blobs.iter().zip(backfill_by_service) {
+        if !stamps.is_empty() {
+            svc.record_verified_immutable_stamps(stamps);
+        }
+    }
+    Ok(true)
+}
+
+async fn collect_unique_tree_files(
+    directory_service: &dyn DirectoryService,
+    node: &Node,
+) -> Result<Option<Vec<(B3Digest, u64)>>, Error> {
+    let max_stack_nodes = usize::try_from(MAX_CASTORE_TREE_NODES)
+        .map_err(|_| Error::DirectoryService("completeness node limit does not fit usize".to_string()))?;
     let mut stack: Vec<(Node, u32)> = Vec::with_capacity(INITIAL_COMPLETENESS_WORKLIST_CAPACITY);
+    let mut visited_dirs: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_file_sizes: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut pending_files: Vec<(B3Digest, u64)> = Vec::new();
+
     stack.push((node.clone(), 0));
     let mut visited_node_count = 0u32;
     assert_eq!(stack.len(), 1);
     assert_eq!(visited_node_count, 0);
 
     while let Some((current_node, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            return Ok(false);
-        }
-        if !node_visit_is_within_limit(visited_node_count) {
-            return Ok(false);
+        if depth > MAX_DEPTH || !node_visit_is_within_limit(visited_node_count) {
+            return Ok(None);
         }
         visited_node_count = visited_node_count.saturating_add(1);
 
         match &current_node {
             Node::File { digest, size, .. } => {
-                if !blob_has_declared_size(blob_service, digest, *size).await? {
-                    return Ok(false);
+                let digest_key = digest_to_array(digest)?;
+                match seen_file_sizes.entry(digest_key) {
+                    Entry::Occupied(existing) => {
+                        if *existing.get() != *size {
+                            return Ok(None);
+                        }
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(*size);
+                        pending_files.push((*digest, *size));
+                    }
                 }
             }
-            Node::Symlink { .. } => {
-                // Symlinks are always complete.
-            }
+            Node::Symlink { .. } => {}
             Node::Directory { digest, .. } => {
-                // Fetch the directory node's children from the active service.
-                let dir = match directory_service
+                let dir_key = digest_to_array(digest)?;
+                if !visited_dirs.insert(dir_key) {
+                    continue;
+                }
+                let Some(dir) = directory_service
                     .get(digest)
                     .await
                     .map_err(|e| Error::DirectoryService(format!("completeness check: {e}")))?
-                {
-                    Some(dir) => dir,
-                    None => return Ok(false),
+                else {
+                    return Ok(None);
                 };
-
                 for child in dir.nodes() {
-                    if stack.len()
-                        >= usize::try_from(MAX_CASTORE_TREE_NODES).map_err(|_| {
-                            Error::DirectoryService("completeness node limit does not fit usize".to_string())
-                        })?
-                    {
-                        return Ok(false);
+                    if stack.len() >= max_stack_nodes {
+                        return Ok(None);
                     }
                     stack.push((child.1.clone(), depth.saturating_add(1)));
                 }
@@ -85,7 +157,63 @@ pub async fn recursive_castore_completeness(
         }
     }
 
-    Ok(true)
+    Ok(Some(pending_files))
+}
+
+fn digest_to_array(digest: &B3Digest) -> Result<[u8; 32], Error> {
+    digest
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::BlobService("completeness check: invalid BLAKE3 digest length".to_string()))
+}
+
+async fn verify_single_file(
+    blob_service: &dyn BlobService,
+    store_backed_blobs: &[&StoreBackedBlobService],
+    digest: B3Digest,
+    declared_size: u64,
+) -> Result<FileVerificationOutcome, Error> {
+    for svc in store_backed_blobs {
+        if let Some(true) = svc
+            .verify_immutable_blob_stat_fast(&digest, declared_size)
+            .map_err(|e| Error::BlobService(format!("completeness immutable stat check: {e}")))?
+        {
+            return Ok(FileVerificationOutcome::Complete { backfill: None });
+        }
+    }
+
+    let mut pre_read_backfill: Option<(usize, String, ImmutableStatStamp)> = None;
+    for (svc_idx, svc) in store_backed_blobs.iter().enumerate() {
+        if let Some((rel_path, stamp)) = svc
+            .snapshot_readonly_stat_stamp_for_backfill(&digest, declared_size)
+            .await
+            .map_err(|e| Error::BlobService(format!("completeness backfill stat check: {e}")))?
+        {
+            pre_read_backfill = Some((svc_idx, rel_path, stamp));
+            break;
+        }
+    }
+
+    if !blob_has_declared_size(blob_service, &digest, declared_size).await? {
+        return Ok(FileVerificationOutcome::Incomplete);
+    }
+
+    let backfill = if let Some((svc_idx, rel_path, stamp_before)) = pre_read_backfill {
+        let post_read = store_backed_blobs[svc_idx]
+            .snapshot_readonly_stat_stamp_for_backfill(&digest, declared_size)
+            .await
+            .map_err(|e| Error::BlobService(format!("completeness post-read backfill stat check: {e}")))?;
+        if post_read.as_ref() == Some(&(rel_path.clone(), stamp_before)) {
+            let digest_key = digest_to_array(&digest)?;
+            Some((svc_idx, digest_key, rel_path, declared_size, stamp_before))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(FileVerificationOutcome::Complete { backfill })
 }
 
 fn node_visit_is_within_limit(visited_node_count: u32) -> bool {
@@ -481,5 +609,252 @@ mod tests {
             size: 0,
         };
         assert!(!recursive_castore_completeness(&blob, &dir, &node).await.unwrap());
+    }
+
+    struct CountingServices {
+        inner_blob: MemoryBlobService,
+        dirs: Mutex<HashMap<B3Digest, Directory>>,
+        blob_open_reads: std::sync::atomic::AtomicUsize,
+        dir_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingServices {
+        fn new() -> Self {
+            Self {
+                inner_blob: MemoryBlobService::default(),
+                dirs: Mutex::new(HashMap::new()),
+                blob_open_reads: std::sync::atomic::AtomicUsize::new(0),
+                dir_gets: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BlobService for CountingServices {
+        async fn has(&self, digest: &B3Digest) -> std::io::Result<bool> {
+            self.inner_blob.has(digest).await
+        }
+
+        async fn open_read(
+            &self,
+            digest: &B3Digest,
+        ) -> std::io::Result<Option<Box<dyn snix_castore::blobservice::BlobReader>>> {
+            self.blob_open_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner_blob.open_read(digest).await
+        }
+
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner_blob.open_write().await
+        }
+
+        async fn chunks(&self, digest: &B3Digest) -> std::io::Result<Option<Vec<ChunkMeta>>> {
+            self.inner_blob.chunks(digest).await
+        }
+    }
+
+    #[async_trait]
+    impl DirectoryService for CountingServices {
+        async fn get(&self, digest: &B3Digest) -> Result<Option<Directory>, Box<dyn std::error::Error + Send + Sync>> {
+            self.dir_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.dirs.lock().unwrap().get(digest).cloned())
+        }
+
+        async fn put(&self, directory: Directory) -> Result<B3Digest, Box<dyn std::error::Error + Send + Sync>> {
+            let digest = directory.digest();
+            self.dirs.lock().unwrap().insert(digest, directory);
+            Ok(digest)
+        }
+
+        fn get_recursive(
+            &self,
+            _root_directory_digest: &B3Digest,
+        ) -> futures::stream::BoxStream<'_, Result<Directory, Box<dyn std::error::Error + Send + Sync>>> {
+            unimplemented!("not used in tests")
+        }
+
+        fn put_multiple_start(&self) -> Box<dyn DirectoryPutter + '_> {
+            unimplemented!("not used in tests")
+        }
+    }
+
+    #[tokio::test]
+    async fn deduplicates_shared_directories_and_blobs_and_rejects_size_conflict() {
+        let svc = CountingServices::new();
+        let data = b"shared-blob-payload";
+        let mut writer = svc.open_write().await;
+        tokio::io::AsyncWriteExt::write_all(&mut writer, data).await.unwrap();
+        let blob_digest = writer.close().await.unwrap();
+        let size = u64::try_from(data.len()).unwrap();
+
+        let mut shared_sub = Directory::new();
+        for idx in 0..4u32 {
+            shared_sub
+                .add(PathComponent::try_from(format!("copy-{idx}").as_str()).unwrap(), Node::File {
+                    digest: blob_digest,
+                    size,
+                    executable: false,
+                })
+                .unwrap();
+        }
+        let shared_sub_digest = svc.put(shared_sub.clone()).await.unwrap();
+
+        let mut root = Directory::new();
+        for idx in 0..5u32 {
+            root.add(PathComponent::try_from(format!("dir-{idx}").as_str()).unwrap(), Node::Directory {
+                digest: shared_sub_digest,
+                size: shared_sub.size(),
+            })
+            .unwrap();
+        }
+        let root_digest = svc.put(root.clone()).await.unwrap();
+        let root_node = Node::Directory {
+            digest: root_digest,
+            size: root.size(),
+        };
+
+        assert!(recursive_castore_completeness(&svc, &svc, &root_node).await.unwrap());
+        assert_eq!(
+            svc.dir_gets.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "root + shared subdirectory must each be fetched exactly once"
+        );
+        assert_eq!(
+            svc.blob_open_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "shared blob across 20 file entries must be read and hashed exactly once"
+        );
+
+        // Same digest with conflicting declared size must fail closed.
+        let mut conflicting = Directory::new();
+        conflicting
+            .add(PathComponent::try_from("valid").unwrap(), Node::File {
+                digest: blob_digest,
+                size,
+                executable: false,
+            })
+            .unwrap();
+        conflicting
+            .add(PathComponent::try_from("forged-size").unwrap(), Node::File {
+                digest: blob_digest,
+                size: size.saturating_add(1),
+                executable: false,
+            })
+            .unwrap();
+        let conflict_digest = svc.put(conflicting.clone()).await.unwrap();
+        assert!(
+            !recursive_castore_completeness(&svc, &svc, &Node::Directory {
+                digest: conflict_digest,
+                size: conflicting.size(),
+            })
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_bounded_verification_handles_many_files_and_fails_fast() {
+        let blob = MemoryBlobService::default();
+        let dir = StubDirectoryService::new();
+
+        let mut root = Directory::new();
+        for idx in 0..80u32 {
+            let body = format!("parallel-file-payload-{idx:04}").into_bytes();
+            let mut writer = blob.open_write().await;
+            tokio::io::AsyncWriteExt::write_all(&mut writer, &body).await.unwrap();
+            let digest = writer.close().await.unwrap();
+            root.add(PathComponent::try_from(format!("f-{idx:04}").as_str()).unwrap(), Node::File {
+                digest,
+                size: u64::try_from(body.len()).unwrap(),
+                executable: false,
+            })
+            .unwrap();
+        }
+        let ok_digest = dir.put(root.clone()).await.unwrap();
+        assert!(
+            recursive_castore_completeness(&blob, &dir, &Node::Directory {
+                digest: ok_digest,
+                size: root.size(),
+            })
+            .await
+            .unwrap()
+        );
+
+        // Add one missing file among 80 valid files -> must fail closed.
+        let mut with_missing = root;
+        with_missing
+            .add(PathComponent::try_from("z-missing").unwrap(), Node::File {
+                digest: B3Digest::from(blake3::hash(b"missing-in-parallel-batch").as_bytes()),
+                size: 10,
+                executable: false,
+            })
+            .unwrap();
+        let bad_digest = dir.put(with_missing.clone()).await.unwrap();
+        assert!(
+            !recursive_castore_completeness(&blob, &dir, &Node::Directory {
+                digest: bad_digest,
+                size: with_missing.size(),
+            })
+            .await
+            .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_path_skips_rehash_for_immutable_blob_and_fails_closed_on_tamper() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let store_root = temp.path().join("store");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let pkg = store_root.join("000000000000000000000000000000fp-pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+
+        let payload = b"immutable-16byte";
+        let file_path = pkg.join("bin");
+        std::fs::write(&file_path, payload).unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let digest = B3Digest::from(blake3::hash(payload).as_bytes());
+        let size = u64::try_from(payload.len()).unwrap();
+
+        let inner = Arc::new(CountingServices::new());
+        let store_backed = StoreBackedBlobService::new(inner.clone(), state_dir, store_root, false);
+        store_backed
+            .register_batch(&[(digest, crate::store_backed_blobs::StoreBackedBlobRecord {
+                relative_path: "000000000000000000000000000000fp-pkg/bin".to_string(),
+                size,
+            })])
+            .unwrap();
+
+        let dir = StubDirectoryService::new();
+        let node = Node::File {
+            digest,
+            size,
+            executable: false,
+        };
+        assert!(
+            recursive_castore_completeness_with_fast_path(&store_backed, &dir, &[&store_backed], &node)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.blob_open_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Tamper via chmod +w, same-length overwrite, chmod 0444 -> ctime changes -> falls back & fails
+        // closed.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&file_path, b"TAMPERED!-16BYTE").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(
+            !recursive_castore_completeness_with_fast_path(&store_backed, &dir, &[&store_backed], &node)
+                .await
+                .unwrap()
+        );
+
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

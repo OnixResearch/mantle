@@ -681,3 +681,68 @@ async fn zero_copy_batch_adopt_256_entries_writes_zero_blobs_in_one_atomic_trans
     let listed = store.list_pathinfos_with_layer().await.expect("list 256 entries");
     assert_eq!(listed.len(), 256);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zero_copy_adopt_readonly_chmod_overwrite_chmod_0444_fails_closed_via_ctime() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store_root = temp.path().join("mantle-store");
+    let store_prefix = store_root.to_str().expect("utf8").to_string();
+    fs::create_dir_all(&store_root).expect("mkdir store");
+
+    let base = synthetic_store_base(17, "immut-tamper");
+    let entry_dir = store_root.join(&base);
+    let systemd_dir = entry_dir.join("etc/systemd/system");
+    fs::create_dir_all(&systemd_dir).expect("mkdir systemd dir");
+    let data_file = systemd_dir.join("system-systemd\\x2dmute\\x2dconsole.slice");
+    fs::write(&data_file, b"exact-16-byte-ok").expect("write systemd unit");
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    let original_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::symlink_metadata(&data_file).expect("stat"));
+    let full = format!("{store_prefix}/{base}");
+
+    let state_dir = temp.path().join("state");
+    let store = open_snix_store(state_dir.clone(), &store_prefix, store_root.clone()).await;
+    let report = adopt_store_paths_with_options(&store, std::slice::from_ref(&full), None, AdoptOptions {
+        blob_mode: AdoptBlobMode::ZeroCopy,
+        closure: false,
+    })
+    .await
+    .expect("zero-copy adopt readonly systemd unit");
+    assert_eq!(report.adopted, 1);
+
+    let sp = StorePath::<String>::from_absolute_path_with_prefix(full.as_bytes(), &store_prefix).expect("parse");
+    let pi = store.pathinfo_service().get(*sp.digest()).await.expect("get").expect("present");
+    drop(store);
+
+    // Fresh handle passes fast-path verified completeness on untouched read-only file.
+    let mut reopened = open_snix_store(state_dir.clone(), &store_prefix, store_root.clone()).await;
+    assert!(
+        reopened.castore_node_verified_complete(&pi.node).await.expect("reopened verified complete"),
+        "untouched read-only zero-copy entry must pass fast-path completeness"
+    );
+    drop(reopened);
+
+    // Attack: chmod +w -> same-length overwrite -> restore original mtime -> chmod 0444.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o644)).expect("chmod +w");
+    fs::write(&data_file, b"EXACT-16-BYTE-XX").expect("overwrite same length");
+    filetime::set_file_mtime(&data_file, original_mtime).expect("restore mtime");
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+    // Fresh handle must fail closed because kernel ctime changed, forcing full BLAKE3 rehash.
+    let mut after_tamper = open_snix_store(state_dir, &store_prefix, store_root).await;
+    assert!(
+        !after_tamper.castore_node_verified_complete(&pi.node).await.expect("verified complete after tamper"),
+        "chmod +w + same-length overwrite + chmod 0444 must fail closed via ctime invalidation"
+    );
+    assert!(
+        !after_tamper.castore_has_complete_content(&pi.node).await.expect("full completeness after tamper"),
+        "full BLAKE3 completeness check must also fail closed"
+    );
+
+    fs::set_permissions(&data_file, fs::Permissions::from_mode(0o644)).expect("restore perms for cleanup");
+}

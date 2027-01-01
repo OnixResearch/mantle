@@ -80,6 +80,7 @@ use crate::attestation::load_artifact_attestation;
 use crate::attestation::load_or_create_runtime_closure_attestation;
 use crate::attestation::persist_artifact_attestation;
 use crate::completeness::recursive_castore_completeness;
+use crate::completeness::recursive_castore_completeness_with_fast_path;
 use crate::export::export_castore_to_disk;
 use crate::gc;
 use crate::metadata_cache::AdvisoryMetadataCache;
@@ -233,6 +234,8 @@ pub struct StoreHandle {
     overlay_blob_service: Arc<dyn BlobService>,
     /// Optional zero-copy store-backed blob adapter for Snix writable stores.
     store_backed_blobs: Option<Arc<crate::store_backed_blobs::StoreBackedBlobService>>,
+    /// Read-only zero-copy store-backed blob adapters for overlay base layers.
+    base_store_backed_blobs: Vec<Arc<Leased<crate::store_backed_blobs::StoreBackedBlobService>>>,
     overlay_directory_service: Arc<dyn DirectoryService>,
     overlay_pathinfo: Arc<dyn PathInfoService>,
     base_pathinfo_inspection_services: Vec<Arc<dyn PathInfoService>>,
@@ -391,6 +394,7 @@ impl StoreHandle {
             pathinfo_service: pathinfo_service.clone(),
             overlay_blob_service: blob_service,
             store_backed_blobs,
+            base_store_backed_blobs: Vec::new(),
             overlay_directory_service: directory_service,
             overlay_pathinfo: pathinfo_service,
             base_pathinfo_inspection_services: Vec::new(),
@@ -468,6 +472,8 @@ impl StoreHandle {
 
         // Open each accepted base through read-only services.
         let mut base_blob_services: Vec<Arc<dyn BlobService>> = Vec::with_capacity(config.base_state_dirs.len());
+        let mut base_store_backed_blobs: Vec<Arc<Leased<crate::store_backed_blobs::StoreBackedBlobService>>> =
+            Vec::with_capacity(config.base_state_dirs.len());
         let mut base_directory_services: Vec<Arc<dyn DirectoryService>> =
             Vec::with_capacity(config.base_state_dirs.len());
         let mut base_pathinfo_services: Vec<Arc<dyn PathInfoService>> =
@@ -495,7 +501,9 @@ impl StoreHandle {
                 PathBuf::from(&config.store_dir),
                 true,
             );
-            base_blob_services.push(Arc::new(Leased::new(base_blob, sources.base_leases[declaration_index].clone())));
+            let leased_base_blob = Arc::new(Leased::new(base_blob, sources.base_leases[declaration_index].clone()));
+            base_store_backed_blobs.push(Arc::clone(&leased_base_blob));
+            base_blob_services.push(leased_base_blob);
 
             // Open base directory service (read-only).
             let base_db_path = base_dir.join("directories.redb");
@@ -567,6 +575,7 @@ impl StoreHandle {
             pathinfo_service: combined_pathinfo,
             overlay_blob_service: overlay_blob,
             store_backed_blobs: Some(store_backed_blobs),
+            base_store_backed_blobs,
             overlay_directory_service: overlay_directory,
             overlay_pathinfo,
             base_pathinfo_inspection_services,
@@ -628,6 +637,7 @@ impl StoreHandle {
             pathinfo_service: services.pathinfo_service.clone(),
             overlay_blob_service: services.blob_service,
             store_backed_blobs: None,
+            base_store_backed_blobs: Vec::new(),
             overlay_directory_service: services.directory_service,
             overlay_pathinfo: services.pathinfo_service.clone(),
             base_pathinfo_inspection_services: Vec::new(),
@@ -1466,6 +1476,7 @@ impl StoreHandle {
     /// full checks instead of evicting entries. A symlink is inline and needs
     /// no entry. The memo survives only while this handle does, and every
     /// handle operation that can delete castore content clears it.
+    #[tracing::instrument(skip_all, name = "crunch_store.handle.castore_node_verified_complete")]
     pub async fn castore_node_verified_complete(&mut self, node: &Node) -> Result<bool, Error> {
         assert!(!self.store_dir.is_empty(), "logical store prefix must not be empty");
         debug_assert!(
@@ -1478,7 +1489,20 @@ impl StoreHandle {
         if self.verified_complete_nodes.contains(&key) {
             return Ok(true);
         }
-        let is_complete = self.castore_has_complete_content(node).await?;
+        let mut store_backed_refs = Vec::with_capacity(self.base_store_backed_blobs.len().saturating_add(1));
+        if let Some(overlay_store_backed) = self.store_backed_blobs.as_deref() {
+            store_backed_refs.push(overlay_store_backed);
+        }
+        for leased_base in &self.base_store_backed_blobs {
+            store_backed_refs.push(&leased_base.inner);
+        }
+        let is_complete = recursive_castore_completeness_with_fast_path(
+            &*self.blob_service,
+            &*self.directory_service,
+            &store_backed_refs,
+            node,
+        )
+        .await?;
         if !is_complete {
             return Ok(false);
         }
