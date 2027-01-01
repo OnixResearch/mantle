@@ -147,6 +147,8 @@ const MAX_POLICY_BYTES: u64 = 1_048_576;
 const MAX_MANIFEST_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES;
 const SIGNING_KEY_BYTES: usize = 32;
 const SIGNING_KEY_HEX_BYTES: usize = 64;
+const SYSTEMD_CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
+const IROH_SECRET_KEY_CREDENTIAL_NAME: &str = "iroh-secret-key";
 const STORE_PREFIX: &str = "/mantle/store";
 const WRAPPER_POLICY_ENV: &str = "MANTLE_RUST_CACHE_POLICY";
 const WRAPPER_MANIFEST_ENV: &str = "MANTLE_RUSTC_MANIFEST";
@@ -4860,11 +4862,9 @@ fn publish_shared_result_with_target(
         .signer_name
         .as_ref()
         .ok_or_else(|| Error::Policy("rustc-wrapper-publication-signer-missing".to_string()))?;
-    let key_path = publication
-        .signing_key_path
-        .as_ref()
-        .ok_or_else(|| Error::Policy("rustc-wrapper-publication-key-missing".to_string()))?;
-    let signing_key = load_signing_key(Path::new(key_path))?;
+    let credentials_dir = read_credentials_directory_env()?;
+    let signing_key =
+        load_signing_key_with_credentials_dir(publication.signing_key_path.as_deref(), credentials_dir.as_deref())?;
     let publication_outcome = target
         .cache
         .publish_shared_blocking(source.as_ref(), SharedPublishRequest {
@@ -4881,6 +4881,84 @@ fn publish_shared_result_with_target(
     assert!(target.shared_policy.publishes_enabled);
     assert_eq!(publication_outcome.result_ref, result.result_ref);
     Ok(())
+}
+
+fn read_credentials_directory_env() -> Result<Option<String>, Error> {
+    match std::env::var(SYSTEMD_CREDENTIALS_DIRECTORY_ENV) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Error::Policy("rustc-wrapper-credentials-directory-invalid".to_string()))
+        }
+    }
+}
+
+fn validate_credential_dir(raw: &str) -> Result<Option<PathBuf>, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+        return Err(Error::Policy("rustc-wrapper-credentials-directory-invalid".to_string()));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() || path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(Error::Policy("rustc-wrapper-credentials-directory-invalid".to_string()));
+    }
+    assert!(path.is_absolute());
+    Ok(Some(path.to_path_buf()))
+}
+
+fn validate_signing_key_path(raw: &str) -> Result<PathBuf, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+        return Err(Error::Policy("rustc-wrapper-publication-key-path-invalid".to_string()));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() || path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return Err(Error::Policy("rustc-wrapper-publication-key-path-invalid".to_string()));
+    }
+    assert!(path.is_absolute());
+    Ok(path.to_path_buf())
+}
+
+fn resolve_signing_key_path(
+    policy_path: Option<&str>,
+    credentials_dir: Option<&str>,
+) -> Result<Option<PathBuf>, Error> {
+    if let Some(dir_raw) = credentials_dir
+        && let Some(dir_path) = validate_credential_dir(dir_raw)?
+    {
+        let credential_path = dir_path.join(IROH_SECRET_KEY_CREDENTIAL_NAME);
+        match fs::symlink_metadata(&credential_path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    return Err(Error::Policy("rustc-wrapper-signing-key-credential-not-regular-file".to_string()));
+                }
+                return Ok(Some(credential_path));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(Error::Io {
+                    context: "stat-signing-key-credential".to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    match policy_path {
+        Some(raw) => Ok(Some(validate_signing_key_path(raw)?)),
+        None => Ok(None),
+    }
+}
+
+fn load_signing_key_with_credentials_dir(
+    policy_path: Option<&str>,
+    credentials_dir: Option<&str>,
+) -> Result<SigningKey, Error> {
+    let key_path = resolve_signing_key_path(policy_path, credentials_dir)?
+        .ok_or_else(|| Error::Policy("rustc-wrapper-publication-key-missing".to_string()))?;
+    load_signing_key(&key_path)
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey, Error> {
@@ -5463,6 +5541,108 @@ mod tests {
         fs::write(&hex_with_newline, hex_text.as_bytes()).unwrap();
         let loaded = load_signing_key(&hex_with_newline).unwrap();
         assert_eq!(loaded.to_bytes(), seed);
+    }
+
+    #[test]
+    fn signing_key_loads_from_credentials_directory_when_policy_path_unset() {
+        let creds_dir = tempfile::tempdir().unwrap();
+        let seed = [0x3c_u8; SIGNING_KEY_BYTES];
+        let cred_file = creds_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME);
+        fs::write(&cred_file, format!("{}\n", data_encoding::HEXLOWER.encode(&seed))).unwrap();
+
+        let creds_dir_str = creds_dir.path().to_str().unwrap();
+        let resolved = resolve_signing_key_path(None, Some(creds_dir_str)).unwrap();
+        assert_eq!(resolved.as_deref(), Some(cred_file.as_path()));
+
+        let loaded = load_signing_key_with_credentials_dir(None, Some(creds_dir_str)).unwrap();
+        assert_eq!(loaded.to_bytes(), seed);
+    }
+
+    #[test]
+    fn signing_key_credentials_directory_takes_precedence_over_unreadable_disk_path() {
+        let creds_dir = tempfile::tempdir().unwrap();
+        let disk_dir = tempfile::tempdir().unwrap();
+        let cred_seed = [0x5a_u8; SIGNING_KEY_BYTES];
+        let cred_file = creds_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME);
+        fs::write(&cred_file, cred_seed).unwrap();
+
+        // Simulate a raw disk path that does not exist or is inaccessible to the service user.
+        let missing_disk_path = disk_dir.path().join("unreadable-iroh-secret.key");
+        let loaded = load_signing_key_with_credentials_dir(
+            Some(missing_disk_path.to_str().unwrap()),
+            Some(creds_dir.path().to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(loaded.to_bytes(), cred_seed);
+    }
+
+    #[test]
+    fn signing_key_falls_back_to_policy_path_when_credentials_directory_missing_or_empty() {
+        let empty_creds_dir = tempfile::tempdir().unwrap();
+        let disk_dir = tempfile::tempdir().unwrap();
+        let disk_seed = [0x7e_u8; SIGNING_KEY_BYTES];
+        let disk_key = disk_dir.path().join("iroh-secret.key");
+        fs::write(&disk_key, format!("{}\n", data_encoding::HEXLOWER.encode(&disk_seed))).unwrap();
+        let disk_key_str = disk_key.to_str().unwrap();
+
+        assert_eq!(load_signing_key_with_credentials_dir(Some(disk_key_str), None).unwrap().to_bytes(), disk_seed);
+        assert_eq!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some("   ")).unwrap().to_bytes(),
+            disk_seed
+        );
+        assert_eq!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some(empty_creds_dir.path().to_str().unwrap()))
+                .unwrap()
+                .to_bytes(),
+            disk_seed
+        );
+        assert!(load_signing_key_with_credentials_dir(None, None).is_err());
+    }
+
+    #[test]
+    fn signing_key_credentials_directory_fails_closed_on_corrupt_empty_symlink_or_traversal() {
+        let disk_dir = tempfile::tempdir().unwrap();
+        let valid_disk_seed = [0x91_u8; SIGNING_KEY_BYTES];
+        let valid_disk_key = disk_dir.path().join("iroh-secret.key");
+        fs::write(&valid_disk_key, valid_disk_seed).unwrap();
+        let disk_key_str = valid_disk_key.to_str().unwrap();
+
+        // Empty credential file must fail closed (never silently fall back to disk path).
+        let empty_dir = tempfile::tempdir().unwrap();
+        fs::write(empty_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME), b"").unwrap();
+        assert!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some(empty_dir.path().to_str().unwrap()))
+                .is_err()
+        );
+
+        // Corrupt credential file must fail closed.
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        fs::write(corrupt_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME), b"not-a-valid-key\n").unwrap();
+        assert!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some(corrupt_dir.path().to_str().unwrap()))
+                .is_err()
+        );
+
+        // Symlink inside CREDENTIALS_DIRECTORY must fail closed.
+        let symlink_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&valid_disk_key, symlink_dir.path().join(IROH_SECRET_KEY_CREDENTIAL_NAME)).unwrap();
+        assert!(
+            load_signing_key_with_credentials_dir(Some(disk_key_str), Some(symlink_dir.path().to_str().unwrap()))
+                .is_err()
+        );
+
+        // Traversal, relative, and control-byte paths in CREDENTIALS_DIRECTORY must fail closed.
+        for bad_dir in [
+            "relative/creds",
+            "/run/credentials/../etc",
+            "/run/creds\nfoo",
+            "/run/creds\0foo",
+        ] {
+            assert!(
+                load_signing_key_with_credentials_dir(Some(disk_key_str), Some(bad_dir)).is_err(),
+                "must reject invalid credentials_dir {bad_dir:?}"
+            );
+        }
     }
 
     #[test]

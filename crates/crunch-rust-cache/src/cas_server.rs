@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -103,6 +104,13 @@ pub const MANTLE_CAS_UCAN_TOKEN_ENV: &str = "MANTLE_CAS_UCAN_TOKEN";
 /// UCAN token sent as `Authorization: Ucan <token>` on CAS HTTP `PUT` requests.
 pub const MANTLE_CAS_UCAN_TOKEN_FILE_ENV: &str = "MANTLE_CAS_UCAN_TOKEN_FILE";
 
+/// Standard systemd `LoadCredential=` runtime directory environment variable.
+pub const SYSTEMD_CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
+
+/// Credential filename loaded from `$CREDENTIALS_DIRECTORY/cas-put.ucan` when
+/// `MANTLE_CAS_UCAN_TOKEN` and `MANTLE_CAS_UCAN_TOKEN_FILE` are unset.
+pub const SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME: &str = "cas-put.ucan";
+
 const MAX_UCAN_ENV_FILE_BYTES: u64 = 32_768;
 
 #[cfg(test)]
@@ -150,13 +158,20 @@ fn validate_ucan_header_token(raw: &str, label: &str) -> Result<String, CasServe
     Ok(trimmed.to_string())
 }
 
-/// Load an optional Ed25519 UCAN token from `MANTLE_CAS_UCAN_TOKEN` or, if unset,
-/// from the file path in `MANTLE_CAS_UCAN_TOKEN_FILE`.
+/// Load an optional Ed25519 UCAN token from `MANTLE_CAS_UCAN_TOKEN`, or if unset,
+/// from the file path in `MANTLE_CAS_UCAN_TOKEN_FILE`, or if both are unset,
+/// from `$CREDENTIALS_DIRECTORY/cas-put.ucan` when present under systemd `LoadCredential=`.
 ///
-/// Trims leading/trailing whitespace and fails closed if a configured file is
-/// unreadable/empty/oversized or if the token contains embedded CR, LF, or NUL bytes.
+/// Trims leading/trailing whitespace and fails closed if a configured file or
+/// systemd credential is unreadable/non-regular/empty/oversized or if the token
+/// contains embedded CR, LF, or NUL bytes.
 pub fn load_ucan_token_from_env() -> Result<Option<String>, CasServerError> {
-    match std::env::var(MANTLE_CAS_UCAN_TOKEN_ENV) {
+    load_ucan_token_from_env_with(|key| std::env::var(key))
+}
+
+fn load_ucan_token_from_env_with<F>(mut get_env: F) -> Result<Option<String>, CasServerError>
+where F: FnMut(&str) -> Result<String, std::env::VarError> {
+    match get_env(MANTLE_CAS_UCAN_TOKEN_ENV) {
         Ok(raw) if !raw.trim().is_empty() => return Ok(Some(validate_ucan_header_token(&raw, "ucan-token")?)),
         Ok(_) | Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -166,23 +181,67 @@ pub fn load_ucan_token_from_env() -> Result<Option<String>, CasServerError> {
         }
     }
 
-    match std::env::var(MANTLE_CAS_UCAN_TOKEN_FILE_ENV) {
+    match get_env(MANTLE_CAS_UCAN_TOKEN_FILE_ENV) {
         Ok(path_raw) => {
             let path_trimmed = path_raw.trim();
-            if path_trimmed.is_empty() {
+            if !path_trimmed.is_empty() {
+                if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+                    return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                        "invalid-ucan-token-file:forbidden-control-byte".to_string(),
+                    )));
+                }
+                let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-token-file")?;
+                return Ok(Some(validate_ucan_header_token(&contents, "ucan-token-file")?));
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                "invalid-ucan-token-file:non-utf8-env".to_string(),
+            )));
+        }
+    }
+
+    match get_env(SYSTEMD_CREDENTIALS_DIRECTORY_ENV) {
+        Ok(dir_raw) => {
+            let dir_trimmed = dir_raw.trim();
+            if dir_trimmed.is_empty() {
                 return Ok(None);
             }
-            if path_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
+            if dir_trimmed.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0')) {
                 return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-                    "invalid-ucan-token-file:forbidden-control-byte".to_string(),
+                    "invalid-ucan-credential-dir:forbidden-control-byte".to_string(),
                 )));
             }
-            let contents = read_bounded_ucan_env_file(Path::new(path_trimmed), "ucan-token-file")?;
-            Ok(Some(validate_ucan_header_token(&contents, "ucan-token-file")?))
+            let dir_path = Path::new(dir_trimmed);
+            if !dir_path.is_absolute()
+                || dir_path.components().any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                    "invalid-ucan-credential-dir:unsafe-path".to_string(),
+                )));
+            }
+            let cred_path = dir_path.join(SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME);
+            match fs::symlink_metadata(&cred_path) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_file() {
+                        return Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
+                            "invalid-ucan-credential:not-regular-file".to_string(),
+                        )));
+                    }
+                    let contents = read_bounded_ucan_env_file(&cred_path, "ucan-credential")?;
+                    Ok(Some(validate_ucan_header_token(&contents, "ucan-credential")?))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(CasServerError::Io {
+                    context: format!("stat-ucan-credential:{}", cred_path.display()),
+                    source,
+                }),
+            }
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(CasServerError::Protocol(CasHttpError::MalformedRequest(
-            "invalid-ucan-token-file:non-utf8-env".to_string(),
+            "invalid-ucan-credential-dir:non-utf8-env".to_string(),
         ))),
     }
 }
@@ -4061,6 +4120,7 @@ mod tests {
             MANTLE_CAS_UCAN_VERIFYING_KEY_FILE_ENV,
             MANTLE_CAS_UCAN_TOKEN_ENV,
             MANTLE_CAS_UCAN_TOKEN_FILE_ENV,
+            SYSTEMD_CREDENTIALS_DIRECTORY_ENV,
         ]);
 
         let root = TempDir::new().expect("tempdir");
@@ -4162,6 +4222,110 @@ mod tests {
             .put_object(addr, &obj_id, obj)
             .expect("CasHttpClient::default() must auto-load MANTLE_CAS_UCAN_TOKEN_FILE");
 
+        // 6. Unset MANTLE_CAS_UCAN_TOKEN_FILE and deliver via systemd CREDENTIALS_DIRECTORY/cas-put.ucan.
+        env.remove(MANTLE_CAS_UCAN_TOKEN_FILE_ENV);
+        let creds_dir = root.path().join("systemd-creds");
+        fs::create_dir(&creds_dir).expect("create creds dir");
+        fs::write(creds_dir.join(SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME), format!("{token}\n"))
+            .expect("write systemd credential");
+        env.set(SYSTEMD_CREDENTIALS_DIRECTORY_ENV, creds_dir.to_str().unwrap());
+
+        assert_eq!(load_ucan_token_from_env().expect("load systemd credential").as_deref(), Some(token.as_str()));
+        let cred_obj = b"ucan-systemd-credential-payload";
+        let cred_obj_id = CasObjectId::from_bytes(cred_obj);
+        CasHttpClient::default()
+            .put_object(addr, &cred_obj_id, cred_obj)
+            .expect("CasHttpClient::default() must auto-load CREDENTIALS_DIRECTORY/cas-put.ucan");
+
         handle.shutdown();
+    }
+
+    #[test]
+    fn ucan_token_loads_from_systemd_credentials_directory_and_fails_closed() {
+        let root = TempDir::new().expect("tempdir");
+        let empty_creds_dir = root.path().join("empty-creds");
+        fs::create_dir(&empty_creds_dir).expect("create empty creds dir");
+        let valid_creds_dir = root.path().join("valid-creds");
+        fs::create_dir(&valid_creds_dir).expect("create valid creds dir");
+        fs::write(valid_creds_dir.join(SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME), "  cred-tok-v1\n")
+            .expect("write valid credential");
+
+        let lookup = |token: Option<&str>, file: Option<&str>, creds: Option<&str>| {
+            let token = token.map(str::to_string);
+            let file = file.map(str::to_string);
+            let creds = creds.map(str::to_string);
+            load_ucan_token_from_env_with(move |key| {
+                let value = match key {
+                    MANTLE_CAS_UCAN_TOKEN_ENV => token.clone(),
+                    MANTLE_CAS_UCAN_TOKEN_FILE_ENV => file.clone(),
+                    SYSTEMD_CREDENTIALS_DIRECTORY_ENV => creds.clone(),
+                    _ => None,
+                };
+                value.ok_or(std::env::VarError::NotPresent)
+            })
+        };
+
+        // 1. Loads from CREDENTIALS_DIRECTORY/cas-put.ucan when env vars are unset or blank.
+        let valid_creds_str = valid_creds_dir.to_str().unwrap();
+        assert_eq!(lookup(None, None, Some(valid_creds_str)).expect("load cred").as_deref(), Some("cred-tok-v1"));
+        assert_eq!(
+            lookup(Some("   "), Some("  "), Some(valid_creds_str))
+                .expect("load cred with blank envs")
+                .as_deref(),
+            Some("cred-tok-v1")
+        );
+
+        // 2. Explicit env vars retain precedence over CREDENTIALS_DIRECTORY.
+        let file_tok_path = root.path().join("file.ucan");
+        fs::write(&file_tok_path, "file-tok-v1\n").expect("write file token");
+        assert_eq!(
+            lookup(Some("env-tok-v1"), Some(file_tok_path.to_str().unwrap()), Some(valid_creds_str))
+                .expect("env precedence")
+                .as_deref(),
+            Some("env-tok-v1")
+        );
+        assert_eq!(
+            lookup(None, Some(file_tok_path.to_str().unwrap()), Some(valid_creds_str))
+                .expect("file precedence")
+                .as_deref(),
+            Some("file-tok-v1")
+        );
+
+        // 3. Missing cas-put.ucan inside valid CREDENTIALS_DIRECTORY or blank CREDENTIALS_DIRECTORY returns
+        //    Ok(None).
+        assert_eq!(lookup(None, None, Some(empty_creds_dir.to_str().unwrap())).expect("missing cred file"), None);
+        assert_eq!(lookup(None, None, Some("   ")).expect("blank cred dir"), None);
+        assert_eq!(lookup(None, None, None).expect("unset cred dir"), None);
+
+        // 4. Empty or corrupt cas-put.ucan fails closed.
+        for (name, payload) in [
+            ("empty", &b"   \n"[..]),
+            ("crlf", &b"tok\r\nX-Inject: 1\n"[..]),
+            ("lf", &b"tok\nnext"[..]),
+            ("nul", &b"tok\0nul\n"[..]),
+        ] {
+            let bad_dir = root.path().join(format!("bad-{name}"));
+            fs::create_dir(&bad_dir).expect("create bad dir");
+            fs::write(bad_dir.join(SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME), payload).expect("write bad cred");
+            assert!(
+                lookup(None, None, Some(bad_dir.to_str().unwrap())).is_err(),
+                "must fail closed on {name} credential payload"
+            );
+        }
+
+        // 5. Non-regular cas-put.ucan (directory) fails closed.
+        let dir_cred = root.path().join("dir-cred");
+        fs::create_dir_all(dir_cred.join(SYSTEMD_CAS_PUT_UCAN_CREDENTIAL_NAME)).expect("create dir cred");
+        assert!(lookup(None, None, Some(dir_cred.to_str().unwrap())).is_err(), "must reject directory credential");
+
+        // 6. Relative, traversal, or control-byte CREDENTIALS_DIRECTORY fails closed.
+        for bad_dir in [
+            "relative/creds",
+            "/run/credentials/../etc",
+            "/run/creds\nfoo",
+            "/run/creds\0foo",
+        ] {
+            assert!(lookup(None, None, Some(bad_dir)).is_err(), "must reject unsafe CREDENTIALS_DIRECTORY {bad_dir:?}");
+        }
     }
 }
