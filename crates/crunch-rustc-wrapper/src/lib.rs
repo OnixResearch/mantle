@@ -136,6 +136,12 @@ const MAX_MANIFEST_BYTES: u64 = crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQ
 const SIGNING_KEY_BYTES: usize = 32;
 const SIGNING_KEY_HEX_BYTES: usize = 64;
 const STORE_PREFIX: &str = "/mantle/store";
+const NIX_STORE_PREFIX: &str = "/nix/store";
+const NIX_LD_SHARE_DIR: &str = "/run/current-system/sw/share/nix-ld";
+const SYSTEM_LOADER_RO_BIND_DIRS: &[&str] = &["/lib", "/lib64", "/usr/lib", STORE_PREFIX];
+const MAX_SYNTHESIZED_SOURCE_DEPTH: usize = 16;
+const MAX_SYNTHESIZED_SOURCE_SCAN_ENTRIES: usize = 4_096;
+const MAX_SYNTHESIZED_SIBLING_SOURCES: usize = 1_024;
 const WRAPPER_POLICY_ENV: &str = "MANTLE_RUST_CACHE_POLICY";
 const WRAPPER_MANIFEST_ENV: &str = "MANTLE_RUSTC_MANIFEST";
 const WRAPPER_MANIFEST_DIR_ENV: &str = "MANTLE_RUSTC_MANIFEST_DIR";
@@ -1066,7 +1072,7 @@ fn admit_synthesized_cargo_request(
         },
         DeclaredInput {
             role: "source".to_string(),
-            path: source_text,
+            path: source_text.clone(),
             kind: DeclaredInputKind::File,
             digest_blake3: source_digest.clone(),
         },
@@ -1078,6 +1084,48 @@ fn admit_synthesized_cargo_request(
         },
     ];
     let mut seen_extra_paths = BTreeSet::new();
+    seen_extra_paths.insert(source_text);
+    let resolved_out_dir = parsed
+        .out_dir
+        .as_deref()
+        .and_then(|out_dir| resolve_host_input_path(&request.input.working_directory, out_dir).ok());
+    let sibling_sources = match collect_sibling_rust_sources(
+        &source_path,
+        &context.policy.readable_roots,
+        resolved_out_dir.as_deref(),
+        MAX_SYNTHESIZED_SOURCE_DEPTH,
+        MAX_SYNTHESIZED_SOURCE_SCAN_ENTRIES,
+        MAX_SYNTHESIZED_SIBLING_SOURCES,
+    ) {
+        Ok(paths) => paths,
+        Err(Error::Policy(code)) if code.ends_with("-out-of-root") || code.ends_with("-escape") => {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        }
+        Err(_) => return fail(WrapperBypassClass::InputUnclassified),
+    };
+    for (sibling_idx, sibling_path) in sibling_sources.iter().enumerate() {
+        let Some(sibling_text) = sibling_path.to_str().map(str::to_string) else {
+            return fail(WrapperBypassClass::InputUnclassified);
+        };
+        if !path_is_within_roots(&sibling_text, &context.policy.readable_roots) {
+            return fail(WrapperBypassClass::InputOutOfRoot);
+        }
+        if !seen_extra_paths.insert(sibling_text.clone()) {
+            continue;
+        }
+        let Ok(digest) = hash_file_bounded(sibling_path, context.policy.limits.artifact_bytes) else {
+            return fail(WrapperBypassClass::InputMissing);
+        };
+        declared_inputs.push(DeclaredInput {
+            role: format!("source-sibling-{sibling_idx}"),
+            path: sibling_text,
+            kind: DeclaredInputKind::File,
+            digest_blake3: digest,
+        });
+        if declared_inputs.len() >= crunch_rust_cache_core::wrapper::MAX_WRAPPER_INPUTS {
+            return fail(WrapperBypassClass::InputUnclassified);
+        }
+    }
     let self_destinations: BTreeSet<&str> = expected_outputs.iter().map(|c| c.destination_path.as_str()).collect();
     let mut dependency_artifacts = Vec::new();
     for (idx, extern_arg) in parsed.extern_files.iter().enumerate() {
@@ -1225,6 +1273,112 @@ fn resolve_host_input_path(working_directory: &str, raw: &str) -> Result<PathBuf
     let normalized =
         resolve_normalized_path(working_directory, raw).map_err(|error| Error::Policy(String::from(error.code())))?;
     Ok(PathBuf::from(normalized))
+}
+
+fn collect_sibling_rust_sources(
+    source_file: &Path,
+    readable_roots: &[String],
+    excluded_dir: Option<&Path>,
+    max_depth: usize,
+    max_scan_entries: usize,
+    max_sibling_files: usize,
+) -> Result<Vec<PathBuf>, Error> {
+    assert!(!source_file.as_os_str().is_empty());
+    let Some(source_dir) = source_file.parent() else {
+        return Ok(Vec::new());
+    };
+    let Some(source_dir_text) = source_dir.to_str() else {
+        return Err(Error::Policy("rustc-wrapper-source-dir-not-utf8".to_string()));
+    };
+    if !path_is_within_roots(source_dir_text, readable_roots) {
+        return Ok(Vec::new());
+    }
+    let dir_meta = fs::symlink_metadata(source_dir).map_err(|source| Error::Io {
+        context: "stat-synthesized-source-dir".to_string(),
+        source,
+    })?;
+    if !dir_meta.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let canonical_source_dir = fs::canonicalize(source_dir).map_err(|source| Error::Io {
+        context: "canonicalize-synthesized-source-dir".to_string(),
+        source,
+    })?;
+
+    let mut siblings = BTreeSet::new();
+    let mut scanned_entries = 0usize;
+    let mut pending = VecDeque::new();
+    pending.push_back((source_dir.to_path_buf(), 0usize));
+
+    while let Some((current_dir, depth)) = pending.pop_front() {
+        let remaining_scan = max_scan_entries
+            .checked_sub(scanned_entries)
+            .ok_or_else(|| Error::Bound("rustc-wrapper-sibling-source-scan-limit-exceeded".to_string()))?;
+        if remaining_scan == 0 {
+            return Err(Error::Bound("rustc-wrapper-sibling-source-scan-limit-exceeded".to_string()));
+        }
+        let entries = read_directory_entries(&current_dir, remaining_scan)?;
+        scanned_entries = scanned_entries
+            .checked_add(entries.len())
+            .ok_or_else(|| Error::Bound("rustc-wrapper-sibling-source-scan-overflow".to_string()))?;
+        for entry in entries {
+            let entry_path = entry.path();
+            if entry_path == source_file {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            // Never follow symlinks: prevents escaping the crate source root via
+            // symlinked files or directories.
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                let is_vcs_dir = matches!(entry_path.file_name().and_then(OsStr::to_str), Some(".git" | ".jj"));
+                let is_excluded_subtree = excluded_dir.is_some_and(|excluded| excluded.starts_with(&entry_path));
+                if is_vcs_dir || is_excluded_subtree {
+                    continue;
+                }
+                let next_depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Bound("rustc-wrapper-sibling-source-depth-overflow".to_string()))?;
+                if next_depth > max_depth {
+                    return Err(Error::Bound("rustc-wrapper-sibling-source-depth-exceeded".to_string()));
+                }
+                pending.push_back((entry_path, next_depth));
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if entry_path.extension().and_then(OsStr::to_str) != Some("rs") {
+                continue;
+            }
+            let Some(entry_text) = entry_path.to_str() else {
+                return Err(Error::Policy("rustc-wrapper-sibling-source-not-utf8".to_string()));
+            };
+            if !path_is_within_roots(entry_text, readable_roots) {
+                return Err(Error::Policy("rustc-wrapper-sibling-source-out-of-root".to_string()));
+            }
+            let canonical_entry = fs::canonicalize(&entry_path).map_err(|source| Error::Io {
+                context: "canonicalize-synthesized-sibling-source".to_string(),
+                source,
+            })?;
+            if !canonical_entry.starts_with(&canonical_source_dir) {
+                return Err(Error::Policy("rustc-wrapper-sibling-source-escape".to_string()));
+            }
+            if siblings.len() >= max_sibling_files {
+                return Err(Error::Bound("rustc-wrapper-sibling-source-limit-exceeded".to_string()));
+            }
+            siblings.insert(entry_path);
+        }
+    }
+
+    let result: Vec<PathBuf> = siblings.into_iter().collect();
+    assert!(result.len() <= max_sibling_files);
+    assert!(result.windows(2).all(|pair| pair[0] < pair[1]));
+    Ok(result)
 }
 
 fn execute_admitted_request(
@@ -2317,14 +2471,14 @@ fn sandbox_command(
         ]);
         command.args(["--dir", &request.input.working_directory]);
         let mut bound_paths = BTreeSet::new();
-        let bind_nix_store = policy.readable_roots.iter().any(|root| root == "/nix/store")
-            && (request.input.real_compiler_path.starts_with("/nix/store/")
-                || declared_inputs.iter().any(|input| input.path == "/nix/store"));
-        if bind_nix_store && Path::new("/nix/store").exists() && bound_paths.insert("/nix/store") {
-            command.args(["--ro-bind", "/nix/store", "/nix/store"]);
+        let runtime_ro_binds = plan_bwrap_runtime_ro_binds(policy, &request.input.real_compiler_path, Path::exists);
+        for bind_path in &runtime_ro_binds {
+            if bound_paths.insert(bind_path.as_str()) {
+                command.args(["--ro-bind", bind_path, bind_path]);
+            }
         }
         for input in declared_inputs {
-            if bind_nix_store && input.path.starts_with("/nix/store/") {
+            if runtime_ro_binds.iter().any(|bound| path_contains_or_equals(bound, &input.path)) {
                 continue;
             }
             if bound_paths.insert(input.path.as_str()) {
@@ -2355,6 +2509,69 @@ fn sandbox_command(
     command.args(rewritten_arguments);
     assert!(!rewritten_arguments.is_empty());
     Ok(command)
+}
+
+fn compiler_toolchain_root(real_compiler_path: &Path) -> Option<PathBuf> {
+    if !real_compiler_path.is_absolute() {
+        return None;
+    }
+    if real_compiler_path.components().any(|component| matches!(component, Component::ParentDir)) {
+        return None;
+    }
+    let compiler_text = real_compiler_path.to_str()?;
+    if path_contains_or_equals(NIX_STORE_PREFIX, compiler_text) {
+        return None;
+    }
+    let bin_dir = real_compiler_path.parent()?;
+    if bin_dir.file_name() != Some(OsStr::new("bin")) {
+        return None;
+    }
+    let toolchain_root = bin_dir.parent()?;
+    let normal_components =
+        toolchain_root.components().filter(|component| matches!(component, Component::Normal(_))).count();
+    if normal_components < 2 {
+        return None;
+    }
+    Some(toolchain_root.to_path_buf())
+}
+
+fn plan_bwrap_runtime_ro_binds(
+    policy: &WrapperDaemonPolicy,
+    real_compiler_path: &str,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let mut planned = BTreeSet::new();
+    let is_nix_compiler = path_contains_or_equals(NIX_STORE_PREFIX, real_compiler_path);
+    let nix_store_readable = policy.readable_roots.iter().any(|root| root == NIX_STORE_PREFIX);
+    let has_nix_ld = !is_nix_compiler && path_exists(Path::new(NIX_LD_SHARE_DIR));
+
+    if path_exists(Path::new(NIX_STORE_PREFIX)) && (nix_store_readable || has_nix_ld) {
+        planned.insert(NIX_STORE_PREFIX.to_string());
+    }
+
+    if !is_nix_compiler {
+        for dir in SYSTEM_LOADER_RO_BIND_DIRS {
+            if path_exists(Path::new(dir)) {
+                planned.insert((*dir).to_string());
+            }
+        }
+        if has_nix_ld {
+            planned.insert(NIX_LD_SHARE_DIR.to_string());
+        }
+        if let Some(toolchain_root) = compiler_toolchain_root(Path::new(real_compiler_path))
+            && path_exists(&toolchain_root)
+            && let Some(root_text) = toolchain_root.to_str()
+        {
+            let covered_by_existing = planned.iter().any(|bound| path_contains_or_equals(bound, root_text));
+            if !covered_by_existing {
+                planned.insert(root_text.to_string());
+            }
+        }
+    }
+
+    let result: Vec<String> = planned.into_iter().collect();
+    assert!(result.windows(2).all(|pair| pair[0] < pair[1]));
+    result
 }
 
 fn rewrite_output_arguments(
@@ -9392,5 +9609,473 @@ mod tests {
             assert_eq!(resp.bypass_class, Some(WrapperBypassClass::InputOutOfRoot), "args={args:?}, resp={resp:?}");
             assert!(!resp.artifact_commit_complete);
         }
+    }
+
+    #[test]
+    fn bwrap_runtime_ro_binds_cover_rustup_mantle_and_system_loader_paths_deterministically() {
+        // 1. Pure `compiler_toolchain_root` classification.
+        assert_eq!(
+            compiler_toolchain_root(Path::new(
+                "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc"
+            )),
+            Some(PathBuf::from("/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu"))
+        );
+        assert_eq!(
+            compiler_toolchain_root(Path::new("/mantle/store/abc123-rustc-1.97/bin/rustc")),
+            Some(PathBuf::from("/mantle/store/abc123-rustc-1.97"))
+        );
+        assert_eq!(compiler_toolchain_root(Path::new("/nix/store/abc123-rustc/bin/rustc")), None);
+        assert_eq!(compiler_toolchain_root(Path::new("/usr/bin/rustc")), None);
+        assert_eq!(compiler_toolchain_root(Path::new("/bin/rustc")), None);
+        assert_eq!(compiler_toolchain_root(Path::new("/opt/rust/../etc/bin/rustc")), None);
+        assert_eq!(compiler_toolchain_root(Path::new("relative/bin/rustc")), None);
+
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_dir = root.path().join("work");
+        let stage_root = root.path().join("stage");
+        let toolchain_root = root.path().join(".rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu");
+        let toolchain_bin = toolchain_root.join("bin");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&stage_root).unwrap();
+        fs::create_dir_all(&toolchain_bin).unwrap();
+        let fake_rustc = toolchain_bin.join("rustc");
+        fs::write(&fake_rustc, b"fake-rustc").unwrap();
+        let fake_rustc_text = fake_rustc.to_str().unwrap().to_string();
+        let fake_rustc_digest = hash_file_bounded(&fake_rustc, 1_024).unwrap();
+        let toolchain_root_text = toolchain_root.to_str().unwrap().to_string();
+
+        let bwrap_path = fs::canonicalize(find_test_executable(BWRAP_BASENAME)).unwrap();
+        let bwrap_digest = hash_file_bounded(&bwrap_path, 64 * 1024 * 1024).unwrap();
+
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        readable_roots.sort();
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "bwrap-rustup-sysroot-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::Off,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 5_000,
+                stdout_bytes: 4_096,
+                stderr_bytes: 4_096,
+                artifact_bytes: 1_048_576,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest,
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: false,
+            local_writes_enabled: false,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: false,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: false,
+            synthesize_cargo_contracts: false,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        // 2. Pure planner: standard FHS host with rustup toolchain.
+        let fhs_rustup_binds = plan_bwrap_runtime_ro_binds(
+            &policy,
+            "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc",
+            |path| {
+                matches!(
+                    path.to_str(),
+                    Some(
+                        "/lib"
+                            | "/lib64"
+                            | "/usr/lib"
+                            | "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu"
+                    )
+                )
+            },
+        );
+        assert_eq!(fhs_rustup_binds, vec![
+            "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu",
+            "/lib",
+            "/lib64",
+            "/usr/lib",
+        ]);
+
+        // 3. Pure planner: Mantle store compiler binds `/mantle/store` + existing loader dirs without
+        //    emitting a duplicate nested bind for the child store entry.
+        let mantle_binds = plan_bwrap_runtime_ro_binds(&policy, "/mantle/store/abc123-rustc/bin/rustc", |path| {
+            matches!(path.to_str(), Some("/lib64" | "/mantle/store" | "/mantle/store/abc123-rustc"))
+        });
+        assert_eq!(mantle_binds, vec!["/lib64", "/mantle/store"]);
+
+        // 4. Pure planner: NixOS host with rustup + nix-ld binds toolchain root, loader dirs, `/nix/store`,
+        //    and `/run/current-system/sw/share/nix-ld`.
+        let nixos_rustup_binds = plan_bwrap_runtime_ro_binds(
+            &policy,
+            "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/rustc",
+            |path| {
+                matches!(
+                    path.to_str(),
+                    Some(
+                        "/lib64"
+                            | "/mantle/store"
+                            | "/nix/store"
+                            | "/run/current-system/sw/share/nix-ld"
+                            | "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu"
+                    )
+                )
+            },
+        );
+        assert_eq!(nixos_rustup_binds, vec![
+            "/home/alice/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu",
+            "/lib64",
+            "/mantle/store",
+            "/nix/store",
+            "/run/current-system/sw/share/nix-ld",
+        ]);
+
+        // 5. Pure planner: `/nix/store` compiler keeps hermetic `/nix/store`-only binding.
+        let nix_compiler_binds = plan_bwrap_runtime_ro_binds(&policy, "/nix/store/abc123-rustc/bin/rustc", |path| {
+            matches!(path.to_str(), Some("/lib" | "/lib64" | "/usr/lib" | "/mantle/store" | "/nix/store"))
+        });
+        assert_eq!(nix_compiler_binds, vec!["/nix/store"]);
+
+        // 6. Real `sandbox_command` argv generation binds toolchain root and skips redundant nested
+        //    `--ro-bind` for the compiler binary inside it.
+        let src_path = work_dir.join("lib.rs");
+        fs::write(&src_path, "pub fn ok() {}\n").unwrap();
+        let src_text = src_path.to_str().unwrap().to_string();
+        let src_digest = hash_file_bounded(&src_path, 1_024).unwrap();
+        let out_path = stage_root.join("libdemo.rlib");
+        let args = vec!["--crate-type".to_string(), "lib".to_string(), src_text.clone()];
+        let request = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: fake_rustc_text.clone(),
+            arguments: args.clone(),
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_dir.display().to_string(),
+            output_contracts: vec![WrapperOutputContract {
+                staged_relative_path: "libdemo.rlib".to_string(),
+                destination_path: out_path.display().to_string(),
+                kind: WrapperArtifactKind::File,
+                max_bytes: 1_048_576,
+                executable: false,
+            }],
+        })
+        .unwrap();
+        let declared_inputs = vec![
+            DeclaredInput {
+                role: "compiler".to_string(),
+                path: fake_rustc_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: fake_rustc_digest.clone(),
+            },
+            DeclaredInput {
+                role: "source".to_string(),
+                path: src_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: src_digest,
+            },
+            DeclaredInput {
+                role: "sysroot".to_string(),
+                path: fake_rustc_text.clone(),
+                kind: DeclaredInputKind::File,
+                digest_blake3: fake_rustc_digest,
+            },
+        ];
+        let command = sandbox_command(&policy, &request, &declared_inputs, &stage_root, &args).unwrap();
+        let argv: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let ro_binds: Vec<String> = argv
+            .windows(3)
+            .filter_map(|window| {
+                if window[0] == "--ro-bind" && window[1] == window[2] {
+                    Some(window[1].clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            ro_binds.contains(&toolchain_root_text),
+            "bwrap argv must --ro-bind rustup toolchain root {toolchain_root_text}: {ro_binds:?}"
+        );
+        assert!(
+            !ro_binds.contains(&fake_rustc_text),
+            "compiler binary inside bound toolchain root should not be redundantly re-bound: {ro_binds:?}"
+        );
+        assert!(ro_binds.contains(&src_text), "declared source file must be bound: {ro_binds:?}");
+        for system_dir in SYSTEM_LOADER_RO_BIND_DIRS {
+            if Path::new(system_dir).exists() {
+                assert!(
+                    ro_binds.iter().any(|bound| bound == system_dir),
+                    "existing system loader/store dir {system_dir} must be bound: {ro_binds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collect_sibling_rust_sources_is_sorted_bounded_and_blocks_symlink_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let crate_dir = root.path().join("my_crate");
+        let src_dir = crate_dir.join("src");
+        let nested_dir = src_dir.join("nested");
+        let git_dir = src_dir.join(".git");
+        let out_dir = src_dir.join("out_gen");
+        let secret_dir = root.path().join("secret");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let zeta_rs = src_dir.join("zeta.rs");
+        let alpha_rs = src_dir.join("alpha.rs");
+        let nested_mod_rs = nested_dir.join("mod.rs");
+        let nested_beta_rs = nested_dir.join("beta.rs");
+        let secret_rs = secret_dir.join("secret.rs");
+        fs::write(&lib_rs, "mod alpha;\nmod nested;\nmod zeta;\n").unwrap();
+        fs::write(&zeta_rs, "pub fn z() -> u32 { 3 }\n").unwrap();
+        fs::write(&alpha_rs, "pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(&nested_mod_rs, "pub mod beta;\n").unwrap();
+        fs::write(&nested_beta_rs, "pub fn b() -> u32 { 2 }\n").unwrap();
+        fs::write(src_dir.join("notes.txt"), "ignore non-rust file\n").unwrap();
+        fs::write(git_dir.join("ignored.rs"), "pub fn vcs() {}\n").unwrap();
+        fs::write(out_dir.join("generated.rs"), "pub fn gen() {}\n").unwrap();
+        fs::write(&secret_rs, "pub fn secret() -> u32 { 999 }\n").unwrap();
+
+        // Symlink escapes (both file and directory) MUST NOT be followed or collected.
+        std::os::unix::fs::symlink(&secret_rs, src_dir.join("escape_file.rs")).unwrap();
+        std::os::unix::fs::symlink(&secret_dir, src_dir.join("escape_dir")).unwrap();
+
+        let readable_roots = vec![crate_dir.to_str().unwrap().to_string()];
+        let collected = collect_sibling_rust_sources(
+            &lib_rs,
+            &readable_roots,
+            Some(&out_dir),
+            MAX_SYNTHESIZED_SOURCE_DEPTH,
+            MAX_SYNTHESIZED_SOURCE_SCAN_ENTRIES,
+            MAX_SYNTHESIZED_SIBLING_SOURCES,
+        )
+        .unwrap();
+        assert_eq!(collected, vec![alpha_rs, nested_beta_rs, nested_mod_rs, zeta_rs]);
+
+        // Depth bound fails closed cleanly.
+        let depth_err = collect_sibling_rust_sources(
+            &lib_rs,
+            &readable_roots,
+            Some(&out_dir),
+            0,
+            MAX_SYNTHESIZED_SOURCE_SCAN_ENTRIES,
+            MAX_SYNTHESIZED_SIBLING_SOURCES,
+        )
+        .unwrap_err();
+        assert!(matches!(depth_err, Error::Bound(ref code) if code == "rustc-wrapper-sibling-source-depth-exceeded"));
+
+        // Sibling file count bound fails closed cleanly.
+        let count_err = collect_sibling_rust_sources(
+            &lib_rs,
+            &readable_roots,
+            Some(&out_dir),
+            MAX_SYNTHESIZED_SOURCE_DEPTH,
+            MAX_SYNTHESIZED_SOURCE_SCAN_ENTRIES,
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(count_err, Error::Bound(ref code) if code == "rustc-wrapper-sibling-source-limit-exceeded"));
+    }
+
+    #[test]
+    fn synthesized_cargo_mode_compiles_and_caches_multifile_crate_with_sibling_invalidation() {
+        const ARTIFACT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let root_text = root.path().to_str().unwrap().to_string();
+        let work_dir = root.path().join("work");
+        let src_dir = work_dir.join("src");
+        let sub_dir = src_dir.join("sub");
+        let deps_dir = work_dir.join("target/debug/deps");
+        let secret_dir = root.path().join("secret");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+
+        let bwrap_path = fs::canonicalize(find_test_executable(BWRAP_BASENAME)).unwrap();
+        let bwrap_digest = hash_file_bounded(&bwrap_path, ARTIFACT_LIMIT_BYTES).unwrap();
+
+        // Prefer a real rustup toolchain `rustc` when installed (exercising BOTH Bug #1 and Bug #2
+        // together inside real `bwrap`); otherwise fall back to canonical `rustc` on `PATH`.
+        let rustup_rustc = Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|text| PathBuf::from(text.trim()))
+            .filter(|path| path.is_file());
+        let rustc_path = match rustup_rustc {
+            Some(path) => fs::canonicalize(path).unwrap(),
+            None => fs::canonicalize(find_test_executable("rustc")).unwrap(),
+        };
+        let rustc_text = rustc_path.to_str().unwrap().to_string();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let helper_rs = src_dir.join("helper.rs");
+        let sub_mod_rs = sub_dir.join("mod.rs");
+        let secret_rs = secret_dir.join("secret.rs");
+        fs::write(&lib_rs, "mod helper;\nmod sub;\npub fn answer() -> u32 { helper::base() + sub::offset() }\n")
+            .unwrap();
+        fs::write(&helper_rs, "pub fn base() -> u32 { 40 }\n").unwrap();
+        fs::write(&sub_mod_rs, "pub fn offset() -> u32 { 2 }\n").unwrap();
+        fs::write(&secret_rs, "pub fn leaked() -> u32 { 999 }\n").unwrap();
+        std::os::unix::fs::symlink(&secret_rs, src_dir.join("escape.rs")).unwrap();
+
+        let mut readable_roots = vec!["/nix/store".to_string(), root_text.clone()];
+        if let Some(toolchain_root) = compiler_toolchain_root(&rustc_path)
+            && let Some(tc_text) = toolchain_root.to_str()
+        {
+            readable_roots.push(tc_text.to_string());
+        }
+        readable_roots.sort();
+        readable_roots.dedup();
+
+        let policy = WrapperDaemonPolicy {
+            schema: crunch_rust_cache_core::wrapper::WRAPPER_POLICY_SCHEMA.to_string(),
+            policy_id: "synth-multifile-rustup-bwrap-v1".to_string(),
+            cache_mode: crunch_rust_cache_core::wrapper::WrapperCacheMode::LocalReadWrite,
+            failure_mode: WrapperFailureMode::FailClosed,
+            socket_path: root.path().join("daemon.sock").display().to_string(),
+            allowed_peer_uids: vec![unsafe { libc::geteuid() }],
+            readable_roots,
+            writable_roots: vec![root_text],
+            allowed_environment: Vec::new(),
+            effects: crunch_rust_cache_core::wrapper::WrapperEffectPolicy {
+                filesystem: crunch_rust_cache_core::wrapper::FilesystemEffect::DeclaredRoots,
+                network: crunch_rust_cache_core::wrapper::NetworkEffect::Deny,
+                clock: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+                randomness: crunch_rust_cache_core::wrapper::AmbientEffect::Allow,
+            },
+            limits: crunch_rust_cache_core::wrapper::WrapperResourceLimits {
+                elapsed_millis: 30_000,
+                stdout_bytes: 65_536,
+                stderr_bytes: 65_536,
+                artifact_bytes: ARTIFACT_LIMIT_BYTES,
+            },
+            max_request_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_REQUEST_BYTES,
+            max_response_bytes: crunch_rust_cache_core::wrapper::MAX_WRAPPER_RESPONSE_BYTES,
+            max_concurrency: 1,
+            sandbox_program: bwrap_path.display().to_string(),
+            sandbox_program_blake3: bwrap_digest,
+            result_sources: Vec::new(),
+            shared_trust_policy: None,
+            publication: crunch_rust_cache_core::wrapper::WrapperPublicationPolicy {
+                enabled: false,
+                source_id: None,
+                signer_name: None,
+                signing_key_path: None,
+            },
+            local_reads_enabled: true,
+            local_writes_enabled: true,
+            shared_reads_enabled: false,
+            shared_writes_enabled: false,
+            redact_environment_values: true,
+            canonical_remap_enabled: true,
+            entropy_gate_policy: ArtifactEntropyGatePolicy::Disabled,
+            canonicalize_ar_outputs: false,
+            canonicalize_archive_outputs: false,
+            canonicalize_elf_outputs: false,
+            replace_existing_outputs: true,
+            synthesize_cargo_contracts: true,
+            allow_cc_client_publish_multi_uid: false,
+        };
+        validate_wrapper_policy(&policy).unwrap();
+
+        let options = DaemonOptions {
+            policy_path: write_policy_fixture(root.path(), &policy),
+            state_dir: root.path().join("state"),
+            backend: crunch_store::StoreBackend::Snix,
+            store_output_dir: root.path().join("store"),
+            receipt_dir: root.path().join("receipts"),
+            run_once: true,
+        };
+        let context = open_daemon_context(&options).unwrap();
+
+        let synth_args = vec![
+            "--crate-name".to_string(),
+            "multifile_demo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-abc123".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.display().to_string(),
+            lib_rs.display().to_string(),
+        ];
+        let synth_outputs =
+            synthesize_cargo_output_contracts(&synth_args, work_dir.to_str().unwrap(), ARTIFACT_LIMIT_BYTES).unwrap();
+        let req = seal_wrapper_request(WrapperRequestInput {
+            manifest_path: None,
+            expected_manifest_ref: None,
+            real_compiler_path: rustc_text,
+            arguments: synth_args,
+            admitted_environment: BTreeMap::new(),
+            working_directory: work_dir.display().to_string(),
+            output_contracts: synth_outputs,
+        })
+        .unwrap();
+
+        // Run 1: Cold cache MISS compiles multi-file crate (`lib.rs` + `helper.rs` + `sub/mod.rs`) inside
+        // bwrap.
+        let miss = handle_request(&context, &req).unwrap();
+        assert_eq!(miss.disposition, WrapperDisposition::Compiled, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert_eq!(miss.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&miss.stderr));
+        assert!(miss.artifact_commit_complete);
+        let rlib_path = deps_dir.join("libmultifile_demo-abc123.rlib");
+        assert!(rlib_path.is_file());
+        let rlib_v1 = fs::read(&rlib_path).unwrap();
+
+        // Run 2: Identical multi-file inputs MUST hit local cache.
+        let hit = handle_request(&context, &req).unwrap();
+        assert_eq!(hit.disposition, WrapperDisposition::LocalHit, "{hit:?}");
+        assert_eq!(fs::read(&rlib_path).unwrap(), rlib_v1);
+
+        // Run 3: Mutating ONLY sibling `src/helper.rs` (leaving `src/lib.rs` untouched!) MUST
+        // invalidate the cache key and recompile.
+        fs::write(&helper_rs, "pub fn base() -> u32 { 100 }\n").unwrap();
+        let miss_v2 = handle_request(&context, &req).unwrap();
+        assert_eq!(
+            miss_v2.disposition,
+            WrapperDisposition::Compiled,
+            "sibling edit must invalidate cache, got {miss_v2:?}"
+        );
+        assert_eq!(miss_v2.compiler_status, 0, "stderr={}", String::from_utf8_lossy(&miss_v2.stderr));
+
+        // Run 4: Subsequent run with updated sibling MUST serve a LocalHit.
+        let hit_v2 = handle_request(&context, &req).unwrap();
+        assert_eq!(hit_v2.disposition, WrapperDisposition::LocalHit, "{hit_v2:?}");
     }
 }
