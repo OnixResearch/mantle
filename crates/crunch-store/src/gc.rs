@@ -177,6 +177,7 @@ pub struct GcReport {
 
 struct ComposedGcSnapshot {
     pathinfos: Vec<PathInfo>,
+    adopted_roots: Vec<String>,
     ownership: BTreeMap<String, GcOwnership>,
 }
 
@@ -197,6 +198,7 @@ struct GcPlan {
     base_reachability: Vec<GcBaseReachability>,
     usage: GcUsageReport,
     live_pathinfos: Vec<PathInfo>,
+    live_adopted_root_count: usize,
     dead_pathinfos: Vec<PathInfo>,
     casita_targets: BTreeMap<String, (RootName, ObjectKey)>,
     casita_castore_candidates: Vec<String>,
@@ -323,7 +325,10 @@ pub async fn run_gc(
     assert_eq!(core_decision.candidate_path_count, plan.dead_pathinfos.len());
     assert_eq!(
         core_decision.retained_path_count,
-        plan.live_pathinfos.len().saturating_add(plan.base_reachability.len()),
+        plan.live_pathinfos
+            .len()
+            .saturating_add(plan.base_reachability.len())
+            .saturating_add(plan.live_adopted_root_count),
     );
     if core_decision.mutation_disposition == GcMutationDisposition::ReportOnly {
         return Ok(gc_result);
@@ -409,13 +414,25 @@ async fn build_plan(ctx: &GcContext<'_>, is_execution_requested: bool) -> Result
             ownership.insert(path, GcOwnership::Overlay);
             pathinfos.push(pathinfo);
         }
+        let mut adopted_roots = Vec::new();
         for root in &retained_roots {
             if !targets.contains_key(&root.logical_path) {
-                return Err(Error::Gc(format!("casita-root-missing: {}", root.logical_path)));
+                if roots::is_adopted_hex32_store_path(&root.logical_path, ctx.store_dir)
+                    && roots::adopted_store_entry_exists(&root.logical_path)?
+                {
+                    if pathinfos.len().saturating_add(adopted_roots.len()) >= crunch_gc_core::MAX_GC_ENTRIES {
+                        return Err(Error::Gc("Casita GC snapshot exceeds the entry limit".to_string()));
+                    }
+                    ownership.insert(root.logical_path.clone(), GcOwnership::Overlay);
+                    adopted_roots.push(root.logical_path.clone());
+                } else {
+                    return Err(Error::Gc(format!("casita-root-missing: {}", root.logical_path)));
+                }
             }
         }
         let composed = ComposedGcSnapshot {
             pathinfos: pathinfos.clone(),
+            adopted_roots,
             ownership,
         };
         (pathinfos, targets, composed)
@@ -451,6 +468,7 @@ async fn build_plan(ctx: &GcContext<'_>, is_execution_requested: bool) -> Result
     let retention_explanations = build_retention_explanations(&retention_plan.decisions, &all_roots)?;
     let mut usage = build_usage_report(
         &composed_snapshot.pathinfos,
+        &composed_snapshot.adopted_roots,
         &core_plan.retaining_roots,
         retention_plan.decisions,
         ctx.store_dir,
@@ -537,6 +555,8 @@ async fn build_plan(ctx: &GcContext<'_>, is_execution_requested: bool) -> Result
         plan_id = casita_execution_plan_id(&plan_id, &casita_targets, castore_core_id.as_ref());
     }
     let core_decision = report_decision(core_plan);
+    let live_adopted_root_count =
+        composed_snapshot.adopted_roots.iter().filter(|path| live_paths.contains(path.as_str())).count();
 
     Ok(GcPlan {
         plan_id,
@@ -548,6 +568,7 @@ async fn build_plan(ctx: &GcContext<'_>, is_execution_requested: bool) -> Result
         base_reachability,
         usage,
         live_pathinfos,
+        live_adopted_root_count,
         dead_pathinfos,
         live_castore,
         orphaned_on_disk,
@@ -1179,6 +1200,7 @@ fn build_path_explanations(
 // r[impl store_lifecycle.usage_report]
 fn build_usage_report(
     snapshot: &[PathInfo],
+    adopted_roots: &[String],
     retaining_roots: &[crunch_gc_core::GcRetainingRoots],
     decisions: Vec<RetentionDecision>,
     store_dir: &str,
@@ -1198,6 +1220,12 @@ fn build_usage_report(
                 retaining_root_ids: roots_by_path.get(path.as_str()).cloned().unwrap_or_default(),
             }
         })
+        .chain(adopted_roots.iter().map(|path| UsageObjectObservation {
+            object_id: path.clone(),
+            bytes: None,
+            unknown_reason: Some("adopted-store-entry-size-not-in-pathinfo".to_string()),
+            retaining_root_ids: roots_by_path.get(path.as_str()).cloned().unwrap_or_default(),
+        }))
         .collect();
     let report = aggregate_usage(decisions, observations)
         .map_err(|error| Error::Gc(format!("aggregating store usage: {error:?}")))?;
@@ -1304,6 +1332,7 @@ async fn compose_gc_snapshot(
     overlay_trusted_keys: Option<&[nix_compat::narinfo::VerifyingKey]>,
 ) -> Result<ComposedGcSnapshot, Error> {
     let mut pathinfos_by_id = BTreeMap::new();
+    let mut adopted_roots = Vec::new();
     let mut ownership = BTreeMap::new();
     let mut queue = Vec::new();
     for path_info in overlay_snapshot {
@@ -1330,39 +1359,76 @@ async fn compose_gc_snapshot(
             continue;
         }
         if !pathinfos_by_id.contains_key(&path_id) {
-            let store_path: StorePath<String> =
-                StorePath::from_absolute_path_with_prefix(path_id.as_bytes(), store_dir)
-                    .map_err(|error| Error::Gc(format!("parsing composed GC path {path_id}: {error}")))?;
-            let read = composed_pathinfo
-                .get_with_layer(*store_path.digest())
-                .await
-                .map_err(|error| Error::Gc(format!("resolving composed GC path {path_id}: {error}")))?
-                .ok_or_else(|| Error::MissingClosureFacts {
-                    path: store_path.clone(),
-                    store_dir: store_dir.to_string(),
-                    detail: "composed GC path has no PathInfo".to_string(),
-                })?;
-            if read.layer_index == 0 {
-                return Err(Error::Gc(format!(
-                    "overlay PathInfo is readable but absent from overlay GC listing: {path_id}"
-                )));
+            let parsed = roots::parse_logical_store_path(roots::LogicalStorePathRef {
+                logical_path: &path_id,
+                store_dir,
+            })
+            .map_err(|error| Error::Gc(format!("parsing composed GC path {path_id}: {error}")))?;
+            match parsed {
+                roots::ParsedLogicalStorePath::AdoptedHex32 { canonical_path } => {
+                    if !roots::adopted_store_entry_exists(&canonical_path)? {
+                        return Err(Error::Gc(format!("adopted GC root missing on disk: {canonical_path}")));
+                    }
+                    if pathinfos_by_id.len().saturating_add(adopted_roots.len()) >= crunch_gc_core::MAX_GC_ENTRIES {
+                        return Err(Error::Gc(format!(
+                            "composed GC snapshot exceeds {} PathInfos",
+                            crunch_gc_core::MAX_GC_ENTRIES
+                        )));
+                    }
+                    ownership.insert(canonical_path.clone(), GcOwnership::Overlay);
+                    adopted_roots.push(canonical_path);
+                    continue;
+                }
+                roots::ParsedLogicalStorePath::NixBase32(store_path) => {
+                    let read = composed_pathinfo
+                        .get_with_layer(*store_path.digest())
+                        .await
+                        .map_err(|error| Error::Gc(format!("resolving composed GC path {path_id}: {error}")))?;
+                    let Some(read) = read else {
+                        if roots::is_adopted_hex32_store_path(&path_id, store_dir)
+                            && roots::adopted_store_entry_exists(&path_id)?
+                        {
+                            if pathinfos_by_id.len().saturating_add(adopted_roots.len())
+                                >= crunch_gc_core::MAX_GC_ENTRIES
+                            {
+                                return Err(Error::Gc(format!(
+                                    "composed GC snapshot exceeds {} PathInfos",
+                                    crunch_gc_core::MAX_GC_ENTRIES
+                                )));
+                            }
+                            ownership.insert(path_id.clone(), GcOwnership::Overlay);
+                            adopted_roots.push(path_id);
+                            continue;
+                        }
+                        return Err(Error::MissingClosureFacts {
+                            path: store_path.clone(),
+                            store_dir: store_dir.to_string(),
+                            detail: "composed GC path has no PathInfo".to_string(),
+                        });
+                    };
+                    if read.layer_index == 0 {
+                        return Err(Error::Gc(format!(
+                            "overlay PathInfo is readable but absent from overlay GC listing: {path_id}"
+                        )));
+                    }
+                    let observed_path = read.value.store_path.to_absolute_path_with_prefix(store_dir);
+                    if observed_path != path_id {
+                        return Err(Error::Gc(format!(
+                            "composed GC digest collision: requested {path_id}, observed {observed_path}"
+                        )));
+                    }
+                    if pathinfos_by_id.len().saturating_add(adopted_roots.len()) >= crunch_gc_core::MAX_GC_ENTRIES {
+                        return Err(Error::Gc(format!(
+                            "composed GC snapshot exceeds {} PathInfos",
+                            crunch_gc_core::MAX_GC_ENTRIES
+                        )));
+                    }
+                    ownership.insert(path_id.clone(), GcOwnership::Base {
+                        layer_index: read.layer_index,
+                    });
+                    pathinfos_by_id.insert(path_id.clone(), read.value);
+                }
             }
-            let observed_path = read.value.store_path.to_absolute_path_with_prefix(store_dir);
-            if observed_path != path_id {
-                return Err(Error::Gc(format!(
-                    "composed GC digest collision: requested {path_id}, observed {observed_path}"
-                )));
-            }
-            if pathinfos_by_id.len() >= crunch_gc_core::MAX_GC_ENTRIES {
-                return Err(Error::Gc(format!(
-                    "composed GC snapshot exceeds {} PathInfos",
-                    crunch_gc_core::MAX_GC_ENTRIES
-                )));
-            }
-            ownership.insert(path_id.clone(), GcOwnership::Base {
-                layer_index: read.layer_index,
-            });
-            pathinfos_by_id.insert(path_id.clone(), read.value);
         }
         let path_info = pathinfos_by_id
             .get(&path_id)
@@ -1371,6 +1437,7 @@ async fn compose_gc_snapshot(
     }
     Ok(ComposedGcSnapshot {
         pathinfos: pathinfos_by_id.into_values().collect(),
+        adopted_roots,
         ownership,
     })
 }
@@ -1408,10 +1475,10 @@ fn core_plan_request(
                 logical_path: &root.logical_path,
                 store_dir,
             })
-            .map(|path| path.to_absolute_path_with_prefix(store_dir))
+            .map(|path| path.to_canonical_path(store_dir))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let entries = snapshot
+    let mut entries = snapshot
         .pathinfos
         .iter()
         .map(|path_info| {
@@ -1433,6 +1500,19 @@ fn core_plan_request(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    for path_id in &snapshot.adopted_roots {
+        let ownership = snapshot
+            .ownership
+            .get(path_id)
+            .copied()
+            .ok_or_else(|| Error::Gc(format!("composed GC snapshot has no ownership for {path_id}")))?;
+        entries.push(GcEntry {
+            path_id: path_id.clone(),
+            references: Vec::new(),
+            declared_nar_bytes: 0,
+            ownership,
+        });
+    }
     let execution_mode = if is_dry_run {
         GcExecutionMode::DryRun
     } else {
@@ -4949,5 +5029,87 @@ mod tests {
         let mut dead_deep = Vec::new();
         let err = scan_blob_dir(root.path(), &mut scanned_deep, &live, &mut dead_deep).unwrap_err();
         assert!(err.to_string().contains("directory nesting exceeded"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn gc_retains_pinned_adopted_hex32_root_and_reclaims_dead_pathinfo() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let store_root = tempfile::tempdir().unwrap();
+        let store_dir = store_root.path().to_str().unwrap().to_string();
+        let mut store = StoreHandle::open(StoreConfig {
+            source_admission: None,
+            backend: crate::StoreBackend::Snix,
+            state_dir: state_dir.path().to_path_buf(),
+            output_dir: store_root.path().to_path_buf(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crate::StoreFallbackMode::Practical,
+            store_dir: store_dir.clone(),
+            base_state_dirs: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let dead_path = store_path("unpinned-dead", 88);
+        let dead_node = write_blob(&store, b"dead-output").await;
+        store
+            .pathinfo_service()
+            .put(PathInfo {
+                store_path: dead_path.clone(),
+                node: dead_node,
+                references: Vec::new(),
+                nar_size: 128,
+                nar_sha256: [88_u8; 32],
+                signatures: vec![test_signature()],
+                deriver: None,
+                ca: None,
+            })
+            .await
+            .unwrap();
+
+        let adopted_entry = store_root.path().join("b46e049dc30f432a04a698e88441d762-kiln2");
+        std::fs::create_dir(&adopted_entry).unwrap();
+        let adopted_logical = adopted_entry.to_str().unwrap().to_string();
+
+        let pinned = store
+            .pin_retained_root(&adopted_logical, "kiln2", "wave48-gc-test")
+            .await
+            .expect("pin adopted hex32 entry");
+        assert_eq!(pinned.logical_path, adopted_logical);
+
+        let dry_run = store.store_admin().garbage_collect(None).await.expect("gc dry-run with adopted root");
+        assert_eq!(dry_run.retained_root_count, 1);
+        assert_eq!(dry_run.candidate_path_count, 1);
+        assert!(
+            dry_run
+                .path_explanations
+                .iter()
+                .any(|exp| exp.path == adopted_logical && exp.retaining_roots.contains(&adopted_logical))
+        );
+        assert!(adopted_entry.is_dir(), "adopted entry must survive dry-run");
+
+        let executed = store
+            .store_admin()
+            .garbage_collect(Some(&dry_run.plan_id))
+            .await
+            .expect("gc execute with adopted root");
+        assert!(executed.execution_complete);
+        assert_eq!(executed.candidate_path_count, 1);
+        drop(store);
+
+        let reopened = StoreHandle::open(StoreConfig {
+            source_admission: None,
+            backend: crate::StoreBackend::Snix,
+            state_dir: state_dir.path().to_path_buf(),
+            output_dir: store_root.path().to_path_buf(),
+            remote_cache_urls: Vec::new(),
+            fallback_mode: crate::StoreFallbackMode::Practical,
+            store_dir,
+            base_state_dirs: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(reopened.pathinfo_service().get(*dead_path.digest()).await.unwrap().is_none());
+        assert!(adopted_entry.is_dir(), "adopted entry must survive executed GC");
+        assert_eq!(reopened.list_retained_roots().unwrap().len(), 1);
     }
 }

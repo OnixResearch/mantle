@@ -66,13 +66,7 @@ impl InterestRecord {
         let Some((prefix, basename)) = self.logical_path.rsplit_once('/') else {
             return Err(invalid("retention interest path is not an absolute store path"));
         };
-        if !prefix.starts_with('/')
-            || prefix
-                .split('/')
-                .skip(1)
-                .any(|component| component.is_empty() || component == "." || component == "..")
-            || nix_compat::store_path::StorePath::<String>::from_bytes(basename.as_bytes()).is_err()
-        {
+        if !crate::roots::is_valid_store_prefix(prefix) || !crate::roots::is_canonical_store_basename(basename) {
             return Err(invalid("retention interest path is not a canonical store path"));
         }
         crate::roots::validate_record(&self.declaration)

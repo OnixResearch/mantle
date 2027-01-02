@@ -28,11 +28,30 @@ const REMOTE_OWNER_SCOPE: &str = "remote";
 const SYSTEM_OWNER_SCOPE: &str = "system";
 const TRANSITION_DIGEST_HEX_BYTES: usize = 64;
 const TRANSITION_DOMAIN: &[u8] = b"mantle.root.transition.v1";
+const ADOPTED_HEX_DIGEST_LEN: usize = 32;
+const MAX_ADOPTED_PACKAGE_NAME_LEN: usize = 128;
 
 #[derive(Clone, Copy)]
 pub struct LogicalStorePathRef<'a> {
     pub logical_path: &'a str,
     pub store_dir: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedLogicalStorePath {
+    /// Standard Nix-base32 store path (`<store_dir>/<32-nixbase32>-<name>`).
+    NixBase32(StorePath<String>),
+    /// Mantle-adopted BLAKE3 hex32 store path (`<store_dir>/<32-lower-hex>-<name>`).
+    AdoptedHex32 { canonical_path: String },
+}
+
+impl ParsedLogicalStorePath {
+    pub(crate) fn to_canonical_path(&self, store_dir: &str) -> String {
+        match self {
+            Self::NixBase32(store_path) => store_path.to_absolute_path_with_prefix(store_dir),
+            Self::AdoptedHex32 { canonical_path } => canonical_path.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,23 +463,17 @@ pub async fn pin_root_for_owner(
         return Err(Error::RootRegistry("pin reason is empty, invalid, or exceeds 256 bytes".to_string()));
     }
     let owner = operator_owner(owner_label)?;
-    let store_path = parse_logical_store_path(LogicalStorePathRef {
+    let parsed = parse_logical_store_path(LogicalStorePathRef {
         logical_path,
         store_dir,
     })?;
-    ensure_pathinfo_exists(pathinfo, &store_path).await?;
+    ensure_parsed_store_path_exists(pathinfo, &parsed, store_dir).await?;
     let timestamp = current_unix_seconds()?;
     let registration = RootRegistration {
         owner_scope: owner,
         ..registration_for_source(GcRootSource::Pin)
     };
-    let root = new_record(
-        store_path.to_absolute_path_with_prefix(store_dir),
-        GcRootSource::Pin,
-        registration,
-        timestamp,
-        reason,
-    );
+    let root = new_record(parsed.to_canonical_path(store_dir), GcRootSource::Pin, registration, timestamp, reason);
     crate::interest_store::publish(state_dir, &crate::interest_store::InterestRecord::new(root.clone()))?;
     Ok(root)
 }
@@ -523,18 +536,80 @@ pub(crate) fn roots_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ROOTS_FILE_NAME)
 }
 
-pub(crate) fn parse_logical_store_path(path: LogicalStorePathRef<'_>) -> Result<StorePath<String>, Error> {
-    StorePath::from_absolute_path_with_prefix(path.logical_path.as_bytes(), path.store_dir).map_err(|_| {
-        Error::RootRegistry(format!(
-            "path is not under configured store prefix {}: {}",
-            path.store_dir, path.logical_path
-        ))
-    })
+pub(crate) fn is_valid_store_prefix(store_dir: &str) -> bool {
+    store_dir.starts_with('/')
+        && store_dir.len() > 1
+        && !store_dir.ends_with('/')
+        && !store_dir
+            .split('/')
+            .skip(1)
+            .any(|component| component.is_empty() || component == "." || component == "..")
+}
+
+pub(crate) fn is_canonical_adopted_hex32_basename(basename: &str) -> bool {
+    let Some((digest, name)) = basename.split_once('-') else {
+        return false;
+    };
+    if digest.len() != ADOPTED_HEX_DIGEST_LEN || !digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    is_valid_adopted_package_name(name)
+}
+
+fn is_valid_adopted_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_ADOPTED_PACKAGE_NAME_LEN
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+}
+
+pub(crate) fn is_canonical_store_basename(basename: &str) -> bool {
+    StorePath::<String>::from_bytes(basename.as_bytes()).is_ok() || is_canonical_adopted_hex32_basename(basename)
+}
+
+pub(crate) fn is_adopted_hex32_store_path(logical_path: &str, store_dir: &str) -> bool {
+    is_valid_store_prefix(store_dir)
+        && logical_path
+            .strip_prefix(store_dir)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|basename| !basename.contains('/') && is_canonical_adopted_hex32_basename(basename))
+}
+
+pub(crate) fn adopted_store_entry_exists(canonical_path: &str) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(canonical_path) {
+        Ok(metadata) => Ok(!metadata.file_type().is_symlink() && metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::RootRegistry(format!("observing adopted store path {canonical_path}: {error}"))),
+    }
+}
+
+pub(crate) fn parse_logical_store_path(path: LogicalStorePathRef<'_>) -> Result<ParsedLogicalStorePath, Error> {
+    if let Ok(store_path) = StorePath::from_absolute_path_with_prefix(path.logical_path.as_bytes(), path.store_dir) {
+        return Ok(ParsedLogicalStorePath::NixBase32(store_path));
+    }
+    if is_valid_store_prefix(path.store_dir)
+        && let Some(basename) = path.logical_path.strip_prefix(path.store_dir).and_then(|rest| rest.strip_prefix('/'))
+        && !basename.contains('/')
+        && is_canonical_adopted_hex32_basename(basename)
+    {
+        return Ok(ParsedLogicalStorePath::AdoptedHex32 {
+            canonical_path: format!("{}/{basename}", path.store_dir),
+        });
+    }
+    Err(Error::RootRegistry(format!(
+        "path is not under configured store prefix {}: {}",
+        path.store_dir, path.logical_path
+    )))
 }
 
 fn normalize_logical_path(path: LogicalStorePathRef<'_>) -> Result<String, Error> {
-    let store_path = parse_logical_store_path(path)?;
-    Ok(store_path.to_absolute_path_with_prefix(path.store_dir))
+    let parsed = parse_logical_store_path(path)?;
+    Ok(parsed.to_canonical_path(path.store_dir))
 }
 
 fn resolve_project_generation<'a>(
@@ -834,6 +909,45 @@ async fn ensure_pathinfo_exists(pathinfo: &dyn PathInfoService, store_path: &Sto
         )));
     }
     Ok(())
+}
+
+async fn ensure_parsed_store_path_exists(
+    pathinfo: &dyn PathInfoService,
+    parsed: &ParsedLogicalStorePath,
+    store_dir: &str,
+) -> Result<(), Error> {
+    match parsed {
+        ParsedLogicalStorePath::NixBase32(store_path) => {
+            let digest = *store_path.digest();
+            let stored = pathinfo
+                .get(digest)
+                .await
+                .map_err(|error| Error::RootRegistry(format!("reading PathInfo for {store_path}: {error}")))?;
+            if let Some(stored) = stored {
+                if stored.store_path != *store_path {
+                    return Err(Error::RootRegistry(format!(
+                        "PathInfo digest collision for {store_path}: stored path was {}",
+                        stored.store_path
+                    )));
+                }
+                return Ok(());
+            }
+            // A 32-char lowercase hex BLAKE3 digest without `'e'` is also valid
+            // Nix-base32, so adopted entries on disk whose hex prefix contains
+            // no `'e'` parse as NixBase32 and have no PathInfo row.
+            let canonical_path = store_path.to_absolute_path_with_prefix(store_dir);
+            if is_adopted_hex32_store_path(&canonical_path, store_dir) && adopted_store_entry_exists(&canonical_path)? {
+                return Ok(());
+            }
+            Err(Error::RootRegistry(format!("cannot pin nonexistent store path {store_path}")))
+        }
+        ParsedLogicalStorePath::AdoptedHex32 { canonical_path } => {
+            if adopted_store_entry_exists(canonical_path)? {
+                return Ok(());
+            }
+            Err(Error::RootRegistry(format!("cannot pin nonexistent store path {canonical_path}")))
+        }
+    }
 }
 
 pub(crate) fn ensure_root_mutation_allowed(state_dir: &Path) -> Result<(), Error> {
@@ -1934,5 +2048,144 @@ mod tests {
         )
         .unwrap();
         assert!(plan.decisions[0].disposition.retains_path(), "unmigrated legacy pin must remain protective");
+    }
+
+    #[test]
+    fn parse_logical_store_path_accepts_nixbase32_and_adopted_hex32_and_fails_closed() {
+        let store_dir = "/mantle/store";
+        let nix_path = store_path("libidn2-2.3.8", 71).to_absolute_path_with_prefix(store_dir);
+        let parsed_nix = parse_logical_store_path(LogicalStorePathRef {
+            logical_path: &nix_path,
+            store_dir,
+        })
+        .expect("valid Nix-base32 path must parse");
+        assert!(matches!(parsed_nix, ParsedLogicalStorePath::NixBase32(_)));
+        assert_eq!(parsed_nix.to_canonical_path(store_dir), nix_path);
+
+        let adopted_hex32 = "/mantle/store/b46e049dc30f432a04a698e88441d762-kiln2";
+        let parsed_adopted = parse_logical_store_path(LogicalStorePathRef {
+            logical_path: adopted_hex32,
+            store_dir,
+        })
+        .expect("valid Mantle-adopted BLAKE3 hex32 path must parse");
+        assert_eq!(parsed_adopted, ParsedLogicalStorePath::AdoptedHex32 {
+            canonical_path: adopted_hex32.to_string(),
+        });
+        assert_eq!(parsed_adopted.to_canonical_path(store_dir), adopted_hex32);
+
+        let rejected_cases = [
+            // Wrong prefix / prefix confusion
+            "/nix/store/b46e049dc30f432a04a698e88441d762-kiln2",
+            "/mantle/store-evil/b46e049dc30f432a04a698e88441d762-kiln2",
+            "mantle/store/b46e049dc30f432a04a698e88441d762-kiln2",
+            // Path traversal and extra slashes
+            "/mantle/store/../etc/passwd",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-..",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-.",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-.hidden",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-foo..bar",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-kiln2/bin/kiln2",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-kiln2/",
+            "/mantle/store//b46e049dc30f432a04a698e88441d762-kiln2",
+            // Uppercase hex and invalid digest characters
+            "/mantle/store/B46E049DC30F432A04A698E88441D762-kiln2",
+            "/mantle/store/b46o049dc30f432a04a698e88441d762-kiln2",
+            "/mantle/store/z46e049dc30f432a04a698e88441d762-kiln2",
+            // Invalid digest lengths and missing/invalid names
+            "/mantle/store/b46e049dc30f432a04a698e88441d76-kiln2",
+            "/mantle/store/b46e049dc30f432a04a698e88441d7620-kiln2",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-kiln 2",
+            "/mantle/store/b46e049dc30f432a04a698e88441d762-kiln\\2",
+        ];
+        for bad in rejected_cases {
+            assert!(
+                parse_logical_store_path(LogicalStorePathRef {
+                    logical_path: bad,
+                    store_dir,
+                })
+                .is_err(),
+                "malformed store path must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_hex32_pin_list_unpin_roundtrip_and_nonexistent_rejection() {
+        let state_dir = tempfile::tempdir().expect("temporary state");
+        let store_root = tempfile::tempdir().expect("temporary store");
+        let store_dir = store_root.path().to_str().expect("utf8 store_dir");
+        let pathinfo = pathinfo_service();
+
+        // 1. Adopted hex32 digest containing 'e' (invalid Nix-base32).
+        let with_e_entry = store_root.path().join("b46e049dc30f432a04a698e88441d762-kiln2");
+        let with_e_path = with_e_entry.to_str().expect("utf8 entry").to_string();
+        let missing_err =
+            pin_root_for_owner(state_dir.path(), store_dir, pathinfo.as_ref(), &with_e_path, "kiln2", "wave48-test")
+                .await
+                .expect_err("nonexistent adopted entry must fail closed");
+        assert!(matches!(missing_err, Error::RootRegistry(message) if message.contains("nonexistent")));
+
+        // Regular file (not directory) must also fail closed.
+        std::fs::write(&with_e_entry, b"not-a-dir").expect("write regular file");
+        let file_err =
+            pin_root_for_owner(state_dir.path(), store_dir, pathinfo.as_ref(), &with_e_path, "kiln2", "wave48-test")
+                .await
+                .expect_err("non-directory adopted entry must fail closed");
+        assert!(matches!(file_err, Error::RootRegistry(message) if message.contains("nonexistent")));
+        std::fs::remove_file(&with_e_entry).expect("remove regular file");
+
+        std::fs::create_dir(&with_e_entry).expect("create adopted dir");
+        let pinned_e =
+            pin_root_for_owner(state_dir.path(), store_dir, pathinfo.as_ref(), &with_e_path, "kiln2", "wave48-test")
+                .await
+                .expect("pin adopted hex32 entry with 'e'");
+        assert_eq!(pinned_e.logical_path, with_e_path);
+        assert_eq!(pinned_e.owner_scope, "operator:kiln2");
+        assert_eq!(pinned_e.last_transition_reason, "wave48-test");
+
+        // 2. Adopted hex32 digest without 'e' (syntactically overlaps Nix-base32, no PathInfo row).
+        let no_e_entry = store_root.path().join("05641dd88cb61f8d1071abafd87a78af-kiln2");
+        std::fs::create_dir(&no_e_entry).expect("create adopted dir without 'e'");
+        let no_e_path = no_e_entry.to_str().expect("utf8 entry").to_string();
+        let pinned_no_e =
+            pin_root_for_owner(state_dir.path(), store_dir, pathinfo.as_ref(), &no_e_path, "kiln2", "wave48-no-e")
+                .await
+                .expect("pin adopted hex32 entry without 'e'");
+        assert_eq!(pinned_no_e.logical_path, no_e_path);
+
+        let listed = list_roots(state_dir.path()).expect("list roots");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|record| record.logical_path == with_e_path));
+        assert!(listed.iter().any(|record| record.logical_path == no_e_path));
+
+        let reports = list_interest_reports(state_dir.path()).expect("list interest reports");
+        assert_eq!(reports.len(), 2);
+
+        let removed_e = unpin_root_for_owner_reason(
+            state_dir.path(),
+            LogicalStorePathRef {
+                logical_path: &with_e_path,
+                store_dir,
+            },
+            "operator:kiln2",
+            Some("wave48-test"),
+        )
+        .expect("unpin adopted hex32 entry with 'e'");
+        assert_eq!(removed_e, Some(pinned_e));
+
+        let removed_no_e = unpin_root_for_owner_reason(
+            state_dir.path(),
+            LogicalStorePathRef {
+                logical_path: &no_e_path,
+                store_dir,
+            },
+            "operator:kiln2",
+            Some("wave48-no-e"),
+        )
+        .expect("unpin adopted hex32 entry without 'e'");
+        assert_eq!(removed_no_e, Some(pinned_no_e));
+        assert!(list_roots(state_dir.path()).expect("empty roots after unpin").is_empty());
     }
 }

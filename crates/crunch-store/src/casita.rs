@@ -701,11 +701,12 @@ impl CasitaStore {
         Ok(())
     }
 
-    fn registered_path<'a>(&self, logical_path: &'a str) -> Result<nix_compat::store_path::StorePathRef<'a>, Error> {
-        nix_compat::store_path::StorePathRef::from_absolute_path_with_prefix(logical_path.as_bytes(), &self.store_dir)
-            .map_err(|error| {
-                Error::Store(format!("casita-root-missing: invalid retained path {logical_path}: {error}"))
-            })
+    fn registered_path(&self, logical_path: &str) -> Result<crate::roots::ParsedLogicalStorePath, Error> {
+        crate::roots::parse_logical_store_path(crate::roots::LogicalStorePathRef {
+            logical_path,
+            store_dir: &self.store_dir,
+        })
+        .map_err(|error| Error::Store(format!("casita-root-missing: invalid retained path {logical_path}: {error}")))
     }
 
     fn retained_roots(&self) -> Result<Vec<crate::roots::GcRootRecord>, Error> {
@@ -731,7 +732,9 @@ impl CasitaStore {
 
     fn retained_digest(&self, digest: &[u8; 20]) -> Result<bool, Error> {
         for root in self.retained_roots()? {
-            if self.registered_path(&root.logical_path)?.digest() == digest {
+            if let crate::roots::ParsedLogicalStorePath::NixBase32(path) = self.registered_path(&root.logical_path)?
+                && path.digest() == digest
+            {
                 return Ok(true);
             }
         }
@@ -748,9 +751,23 @@ impl CasitaStore {
             .map(|(_, _, info)| (*info.store_path.digest(), info.store_path.name().as_str()))
             .collect::<BTreeSet<_>>();
         for root in roots {
-            let path = self.registered_path(&root.logical_path)?;
-            if !present.contains(&(*path.digest(), *path.name())) {
-                return Err(Error::Store(format!("casita-root-missing: {}", root.logical_path)));
+            match self.registered_path(&root.logical_path)? {
+                crate::roots::ParsedLogicalStorePath::NixBase32(path) => {
+                    if present.contains(&(*path.digest(), path.name().as_str())) {
+                        continue;
+                    }
+                    let adopted_on_disk =
+                        crate::roots::is_adopted_hex32_store_path(&root.logical_path, &self.store_dir)
+                            && crate::roots::adopted_store_entry_exists(&root.logical_path)?;
+                    if !adopted_on_disk {
+                        return Err(Error::Store(format!("casita-root-missing: {}", root.logical_path)));
+                    }
+                }
+                crate::roots::ParsedLogicalStorePath::AdoptedHex32 { canonical_path } => {
+                    if !crate::roots::adopted_store_entry_exists(&canonical_path)? {
+                        return Err(Error::Store(format!("casita-root-missing: {}", root.logical_path)));
+                    }
+                }
             }
         }
         Ok(())
