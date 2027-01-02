@@ -194,6 +194,7 @@ mod self_build;
 mod semantic_graph;
 mod semantic_graph_cmd;
 mod shared_rust_signing_key;
+mod declarative_devshell;
 mod shell_cmd;
 pub mod shell_profile_pin;
 pub mod signing_key;

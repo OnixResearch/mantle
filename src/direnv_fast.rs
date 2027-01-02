@@ -94,6 +94,8 @@ const WATCHED_INPUT_FILES: &[&str] = &[
     "crunch.ncl",
     "crunch.lock",
     "mantle-project.ncl",
+    "mantle.ncl",
+    "mantle.devshell.ncl",
     "flake.lock",
     "flake.nix",
     "devenv.yaml",

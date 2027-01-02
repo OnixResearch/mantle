@@ -267,6 +267,14 @@ pub(crate) fn compute_bridged_or_project_sidecar_for_direnv(
         source_admission: request.source_admission,
     };
 
+    if request.from_flake_lock.is_none()
+        && request.from_devenv.is_none()
+        && request.selector.is_none()
+        && let Some(sidecar) = crate::declarative_devshell::try_resolve_declarative_devshell(request.project_dir)?
+    {
+        return Ok(sidecar);
+    }
+
     if let Some((mut lock, overlay)) = resolve_optional_bridged_devshell_in_dir(request.project_dir, &shell_req)? {
         let (user_store_dir, effective_prefix) = match overlay {
             Some((dir, prefix)) => (dir, prefix),
