@@ -108,7 +108,11 @@ pub const CACHE_DISPOSITION_MISS: &str = "local-cache-miss";
 pub const CACHE_DISPOSITION_HIT: &str = "local-castore-reuse";
 pub const CACHE_DISPOSITION_REJECTED: &str = "local-cache-rejected";
 pub const CACHE_DISPOSITION_CONFLICT: &str = "local-cache-conflict";
-pub const MAX_CACHE_JSON_BYTES: u64 = 4_194_304;
+pub const MAX_CACHE_JSON_BYTES: u64 = 16_777_216;
+/// Maximum total retained compilation results tracked in a single local cache
+/// directory (distinct from `MAX_RESULT_CANDIDATES`, which bounds candidates
+/// per single action).
+pub const MAX_RETAINED_RESULTS: usize = 16_384;
 pub const MAX_SCAN_ENTRIES: u32 = crunch_rust_cache_core::MAX_TREE_ENTRIES;
 pub const MAX_SCAN_DEPTH: u32 = crunch_rust_cache_core::MAX_TREE_DEPTH;
 pub const MAX_SCAN_BYTES: u64 = crunch_rust_cache_core::MAX_TREE_BYTES;
@@ -216,15 +220,13 @@ pub struct RustCacheRetentionPlan {
 
 impl RustCacheRetentionPlan {
     pub fn live_nodes(&self) -> &[Node] {
-        assert!(
-            self.live_nodes.len() <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES.saturating_add(cc::MAX_CC_RECORDS)
-        );
+        assert!(self.live_nodes.len() <= MAX_RETAINED_RESULTS.saturating_add(cc::MAX_CC_RECORDS));
         assert!(!self.mutation_lock_path.as_os_str().is_empty());
         &self.live_nodes
     }
 
     pub fn stale_result_count(&self) -> u32 {
-        assert!(self.stale_result_paths.len() <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+        assert!(self.stale_result_paths.len() <= MAX_RETAINED_RESULTS);
         assert!(u32::try_from(self.stale_result_paths.len()).is_ok());
         self.stale_result_paths.len() as u32
     }
@@ -510,7 +512,7 @@ impl RustCache {
             .map_err(|error| Error::Json(format!("retention-decode:{error}")))?;
         validate_retention(&retention)?;
         assert_eq!(retention.schema, RUST_CACHE_RETENTION_SCHEMA);
-        assert!(retention.retained_results.len() <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+        assert!(retention.retained_results.len() <= MAX_RETAINED_RESULTS);
         Ok(retention)
     }
 
@@ -534,7 +536,7 @@ impl RustCache {
                 return Err(Error::State("retention-result-node-mismatch".to_string()));
             }
             if !indexes.contains_key(&result.input.action_ref) {
-                if indexes.len() >= crunch_rust_cache_core::MAX_RESULT_CANDIDATES {
+                if indexes.len() >= MAX_RETAINED_RESULTS {
                     return Err(Error::Bound("retention-index-limit-exceeded".to_string()));
                 }
                 let index = self
@@ -550,7 +552,7 @@ impl RustCache {
             }
             live_nodes.push(node_from_identity(retained_node)?);
             live_result_paths.insert(self.result_path(result_ref)?);
-            if retained_result_actions.len() >= crunch_rust_cache_core::MAX_RESULT_CANDIDATES {
+            if retained_result_actions.len() >= MAX_RETAINED_RESULTS {
                 return Err(Error::Bound("retention-result-action-limit-exceeded".to_string()));
             }
             retained_result_actions.insert(result_ref.clone(), result.input.action_ref);
@@ -1056,13 +1058,13 @@ fn collect_stale_result_paths(
         context: "read-result-directory".to_string(),
         source,
     })?;
-    let mut stale_paths = Vec::with_capacity(crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+    let mut stale_paths = Vec::new();
     let mut entry_count = 0_usize;
     for entry in entries {
         entry_count = entry_count
             .checked_add(1)
             .ok_or_else(|| Error::Bound("result-directory-count-overflow".to_string()))?;
-        if entry_count > crunch_rust_cache_core::MAX_RESULT_CANDIDATES {
+        if entry_count > MAX_RETAINED_RESULTS {
             return Err(Error::Bound("result-directory-limit-exceeded".to_string()));
         }
         let entry = entry.map_err(|source| Error::Io {
@@ -1082,7 +1084,7 @@ fn collect_stale_result_paths(
         }
     }
     stale_paths.sort();
-    assert!(entry_count <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+    assert!(entry_count <= MAX_RETAINED_RESULTS);
     assert!(stale_paths.iter().all(|path| path.starts_with(results_dir)));
     Ok(stale_paths)
 }
@@ -1095,13 +1097,13 @@ fn collect_stale_index_updates(
         context: "read-index-directory".to_string(),
         source,
     })?;
-    let mut updates = Vec::with_capacity(crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+    let mut updates = Vec::new();
     let mut entry_count = 0_usize;
     for entry in entries {
         entry_count = entry_count
             .checked_add(1)
             .ok_or_else(|| Error::Bound("index-directory-count-overflow".to_string()))?;
-        if entry_count > crunch_rust_cache_core::MAX_RESULT_CANDIDATES {
+        if entry_count > MAX_RETAINED_RESULTS {
             return Err(Error::Bound("index-directory-limit-exceeded".to_string()));
         }
         let entry = entry.map_err(|source| Error::Io {
@@ -1150,7 +1152,7 @@ fn collect_stale_index_updates(
         updates.push((path, replacement));
     }
     updates.sort_by(|left, right| left.0.cmp(&right.0));
-    assert!(entry_count <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+    assert!(entry_count <= MAX_RETAINED_RESULTS);
     assert!(updates.iter().all(|(path, _)| path.starts_with(indexes_dir)));
     Ok(updates)
 }
@@ -1159,7 +1161,7 @@ fn validate_retention(retention: &RustCacheRetention) -> Result<(), Error> {
     if retention.schema != RUST_CACHE_RETENTION_SCHEMA {
         return Err(Error::State("retention-schema-unsupported".to_string()));
     }
-    if retention.retained_results.len() > crunch_rust_cache_core::MAX_RESULT_CANDIDATES {
+    if retention.retained_results.len() > MAX_RETAINED_RESULTS {
         return Err(Error::Bound("retention-result-limit-exceeded".to_string()));
     }
     for (result_ref, node) in &retention.retained_results {
@@ -1171,7 +1173,7 @@ fn validate_retention(retention: &RustCacheRetention) -> Result<(), Error> {
         node_from_identity(node)?;
     }
     assert_eq!(retention.schema, RUST_CACHE_RETENTION_SCHEMA);
-    assert!(retention.retained_results.len() <= crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+    assert!(retention.retained_results.len() <= MAX_RETAINED_RESULTS);
     Ok(())
 }
 
@@ -2248,5 +2250,24 @@ mod tests {
         .unwrap();
         let err = load_fleet_cas_peers(&invalid_path).unwrap_err();
         assert!(err.to_string().contains("fleet-cas-peers-non-tailscale-address:8.8.8.8"));
+    }
+
+    #[test]
+    fn retention_supports_workspaces_above_per_action_candidate_cap() {
+        let mut retention = RustCacheRetention::default();
+        for idx in 0..300_u32 {
+            let result_hex = blake3::hash(&idx.to_le_bytes()).to_hex().to_string();
+            let node_hex = blake3::hash(format!("node-{idx}").as_bytes()).to_hex().to_string();
+            retention.retained_results.insert(
+                format!("{}{result_hex}", crunch_rust_cache_core::RUST_RESULT_REF_PREFIX),
+                CastoreNodeIdentity {
+                    kind: crunch_rust_cache_core::CastoreNodeKind::Directory,
+                    digest_blake3: node_hex,
+                    size_bytes: 128,
+                },
+            );
+        }
+        assert!(retention.retained_results.len() > crunch_rust_cache_core::MAX_RESULT_CANDIDATES);
+        validate_retention(&retention).expect("300-crate workspace must fit within MAX_RETAINED_RESULTS");
     }
 }

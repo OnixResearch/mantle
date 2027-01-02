@@ -4,6 +4,7 @@
 //!
 //! Performs zero filesystem, process, environment, clock, or network I/O.
 
+use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
@@ -15,6 +16,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::error::RustCacheError;
+use crate::wrapper::DeclaredInput;
 use crate::wrapper::MAX_WRAPPER_ARGUMENTS;
 use crate::wrapper::MAX_WRAPPER_ARTIFACT_BYTES;
 use crate::wrapper::MAX_WRAPPER_OUTPUTS;
@@ -25,6 +27,10 @@ use crate::wrapper::WrapperOutputContract;
 /// Canonical mount point for the compiler output staging directory inside
 /// `bwrap` so cached `.d` dep-info files never embed ephemeral host stage paths.
 pub const CANONICAL_SANDBOX_STAGE_ROOT: &str = "/mantle-out";
+
+/// Canonical virtual root substituting host `CARGO_TARGET_DIR` prefixes in
+/// synthesized Cargo cache keys so distinct target directories share cache hits.
+pub const CANONICAL_CARGO_TARGET_ROOT: &str = "/mantle-target";
 
 /// Supported `rustc --crate-type` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -127,9 +133,33 @@ pub struct ParsedRustcInvocation {
     pub source_file: Option<String>,
     pub extern_files: Vec<ParsedExternArg>,
     pub search_paths: Vec<String>,
+    pub native_search_paths: Vec<String>,
+    pub linker: Option<String>,
     pub sysroot: Option<String>,
     #[serde(default)]
     pub is_test: bool,
+}
+
+impl ParsedRustcInvocation {
+    /// Returns `true` when this invocation emits a linked executable or shared
+    /// library (`bin`, `proc-macro`, `dylib`, `cdylib`) that requires an
+    /// external linker.
+    #[must_use]
+    pub fn invokes_linker(&self) -> bool {
+        let emits_link = self.emits.is_empty() || self.emits.iter().any(|emit| emit.kind == RustcEmitKind::Link);
+        if !emits_link {
+            return false;
+        }
+        if self.crate_types.is_empty() {
+            return true;
+        }
+        self.crate_types.iter().any(|ct| {
+            matches!(
+                ct,
+                RustcCrateType::Bin | RustcCrateType::ProcMacro | RustcCrateType::Dylib | RustcCrateType::Cdylib
+            )
+        })
+    }
 }
 
 /// Parse `rustc` CLI arguments into structured invocation metadata.
@@ -181,6 +211,8 @@ struct ParseState {
     source_file: Option<String>,
     extern_files: Vec<ParsedExternArg>,
     search_paths: Vec<String>,
+    native_search_paths: Vec<String>,
+    linker: Option<String>,
     sysroot: Option<String>,
     is_test: bool,
 }
@@ -210,6 +242,10 @@ impl ParseState {
     fn record_codegen(&mut self, opt: &str) {
         if let Some(suffix) = opt.strip_prefix("extra-filename=") {
             self.extra_filename = suffix.to_string();
+        } else if let Some(linker) = opt.strip_prefix("linker=")
+            && !linker.is_empty()
+        {
+            self.linker = Some(linker.to_string());
         }
     }
 
@@ -248,12 +284,17 @@ impl ParseState {
     }
 
     fn record_search_path(&mut self, spec: &str) {
-        let raw_dir = match spec.split_once('=') {
-            Some(("dependency" | "crate" | "native" | "framework" | "all", dir)) => dir,
-            _ => spec,
+        let (is_native, raw_dir) = match spec.split_once('=') {
+            Some(("native", dir)) => (true, dir),
+            Some(("dependency" | "crate" | "framework" | "all", dir)) => (false, dir),
+            _ => (false, spec),
         };
         if !raw_dir.is_empty() {
-            self.search_paths.push(raw_dir.to_string());
+            if is_native {
+                self.native_search_paths.push(raw_dir.to_string());
+            } else {
+                self.search_paths.push(raw_dir.to_string());
+            }
         }
     }
 
@@ -262,6 +303,8 @@ impl ParseState {
         self.extern_files.dedup();
         self.search_paths.sort();
         self.search_paths.dedup();
+        self.native_search_paths.sort();
+        self.native_search_paths.dedup();
         ParsedRustcInvocation {
             crate_name: self.crate_name,
             crate_types: self.crate_types,
@@ -273,6 +316,8 @@ impl ParseState {
             source_file: self.source_file,
             extern_files: self.extern_files,
             search_paths: self.search_paths,
+            native_search_paths: self.native_search_paths,
+            linker: self.linker,
             sysroot: self.sysroot,
             is_test: self.is_test,
         }
@@ -709,6 +754,363 @@ pub fn relocalize_dep_info_bytes(bytes: &[u8], real_out_dir: &str) -> Vec<u8> {
 pub fn resolve_normalized_path(working_directory: &str, raw: &str) -> Result<String, RustCacheError> {
     let work_dir = normalize_absolute_path(working_directory)?;
     resolve_path(&work_dir, raw)
+}
+
+/// Infer the host `CARGO_TARGET_DIR` root from a normalized Cargo `--out-dir`
+/// path (e.g. `/tmp/build/x86_64-unknown-linux-musl/release/deps` ->
+/// `/tmp/build`, `/tmp/build/release/build/serde-abc123` -> `/tmp/build`).
+///
+/// Falls back to the normalized `out_dir` itself when it does not match a
+/// standard Cargo profile/target layout. Never returns `/`.
+#[must_use]
+pub fn infer_cargo_target_root(out_dir: &str) -> Option<String> {
+    let normalized = normalize_absolute_path(out_dir).ok()?;
+    if normalized == "/" {
+        return None;
+    }
+    let segments: Vec<&str> = normalized.split('/').skip(1).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let strip_count = cargo_out_dir_suffix_segments(&segments);
+    let keep = segments.len().saturating_sub(strip_count);
+    if keep == 0 {
+        return Some(normalized);
+    }
+    Some(format!("/{}", segments[..keep].join("/")))
+}
+
+fn looks_like_target_triple(segment: &str) -> bool {
+    segment.bytes().filter(|&b| b == b'-').count() >= 2
+        && (segment.contains("-unknown-")
+            || segment.contains("-pc-")
+            || segment.contains("-apple-")
+            || segment.contains("-linux-")
+            || segment.contains("-windows-")
+            || segment.contains("-freebsd")
+            || segment.contains("-netbsd")
+            || segment.contains("-none")
+            || segment.contains("-wasi"))
+}
+
+fn cargo_out_dir_suffix_segments(segments: &[&str]) -> usize {
+    let len = segments.len();
+    // .../<target>[/<triple>]/<profile>/build/<pkg>
+    if len >= 4 && segments[len - 2] == "build" {
+        if len >= 5 && looks_like_target_triple(segments[len - 4]) {
+            return 4;
+        }
+        return 3;
+    }
+    // .../<target>[/<triple>]/<profile>/(deps|examples)
+    if len >= 3 && matches!(segments[len - 1], "deps" | "examples") {
+        if len >= 4 && looks_like_target_triple(segments[len - 3]) {
+            return 3;
+        }
+        return 2;
+    }
+    0
+}
+
+/// Replace an exact or ancestor `target_root` prefix with
+/// [`CANONICAL_CARGO_TARGET_ROOT`] (`/mantle-target`), preserving any trailing
+/// relative path components.
+#[must_use]
+pub fn canonicalize_cargo_target_path(path: &str, target_root: &str) -> String {
+    let root = target_root.trim_end_matches('/');
+    if root.is_empty() {
+        return path.to_string();
+    }
+    if path == root {
+        return CANONICAL_CARGO_TARGET_ROOT.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(root)
+        && rest.starts_with('/')
+    {
+        return format!("{CANONICAL_CARGO_TARGET_ROOT}{rest}");
+    }
+    path.to_string()
+}
+
+fn canonicalize_resolved_path(working_directory: &str, raw: &str, target_root: &str) -> String {
+    let resolved = resolve_normalized_path(working_directory, raw).unwrap_or_else(|_| raw.to_string());
+    canonicalize_cargo_target_path(&resolved, target_root)
+}
+
+fn canonicalize_search_path_spec(spec: &str, working_directory: &str, target_root: &str) -> String {
+    if let Some((kind, dir)) = spec.split_once('=')
+        && matches!(kind, "dependency" | "crate" | "native" | "framework" | "all")
+    {
+        let canonical = canonicalize_resolved_path(working_directory, dir, target_root);
+        return format!("{kind}={canonical}");
+    }
+    canonicalize_resolved_path(working_directory, spec, target_root)
+}
+
+fn canonicalize_extern_spec(spec: &str, working_directory: &str, target_root: &str) -> String {
+    if let Some((lhs, path)) = spec.split_once('=')
+        && !path.is_empty()
+    {
+        let canonical = canonicalize_resolved_path(working_directory, path, target_root);
+        return format!("{lhs}={canonical}");
+    }
+    spec.to_string()
+}
+
+fn canonicalize_emit_spec(spec: &str, working_directory: &str, target_root: &str) -> String {
+    let mut parts = Vec::new();
+    for item in spec.split(',') {
+        if let Some((kind, raw_path)) = item.split_once('=') {
+            let canonical = canonicalize_resolved_path(working_directory, raw_path, target_root);
+            parts.push(format!("{kind}={canonical}"));
+        } else {
+            parts.push(item.to_string());
+        }
+    }
+    parts.join(",")
+}
+
+fn canonicalize_remap_spec(spec: &str, target_root: &str) -> String {
+    if let Some((from, to)) = spec.rsplit_once('=') {
+        let canonical_from = canonicalize_cargo_target_path(from, target_root);
+        return format!("{canonical_from}={to}");
+    }
+    spec.to_string()
+}
+
+/// Produce a target-directory-independent copy of `rustc` CLI arguments for
+/// synthesized Cargo cache key computation so identical builds into distinct
+/// `CARGO_TARGET_DIR` paths share the exact same `action_ref`.
+#[must_use]
+pub fn canonicalize_cargo_arguments_for_cache_key(
+    arguments: &[String],
+    working_directory: &str,
+    target_root: &str,
+    resolved_linker: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(arguments.len());
+    let mut index = 0usize;
+    let mut saw_linker_flag = false;
+    while index < arguments.len() {
+        let arg = arguments[index].as_str();
+        if arg == "--out-dir"
+            && let Some(_next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(CANONICAL_SANDBOX_STAGE_ROOT.to_string());
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--out-dir=") {
+            out.push(format!("--out-dir={CANONICAL_SANDBOX_STAGE_ROOT}"));
+            index += 1;
+            continue;
+        }
+        if arg == "-o"
+            && let Some(next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(canonicalize_resolved_path(working_directory, next, target_root));
+            index += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-o")
+            && !val.is_empty()
+            && !arg.starts_with("--")
+        {
+            out.push(format!("-o{}", canonicalize_resolved_path(working_directory, val, target_root)));
+            index += 1;
+            continue;
+        }
+        if arg == "-L"
+            && let Some(next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(canonicalize_search_path_spec(next, working_directory, target_root));
+            index += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-L")
+            && !val.is_empty()
+            && !arg.starts_with("--")
+        {
+            out.push(format!("-L{}", canonicalize_search_path_spec(val, working_directory, target_root)));
+            index += 1;
+            continue;
+        }
+        if arg == "--extern"
+            && let Some(next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(canonicalize_extern_spec(next, working_directory, target_root));
+            index += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--extern=") {
+            out.push(format!("--extern={}", canonicalize_extern_spec(val, working_directory, target_root)));
+            index += 1;
+            continue;
+        }
+        if arg == "--emit"
+            && let Some(next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(canonicalize_emit_spec(next, working_directory, target_root));
+            index += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            out.push(format!("--emit={}", canonicalize_emit_spec(val, working_directory, target_root)));
+            index += 1;
+            continue;
+        }
+        if arg == "--remap-path-prefix"
+            && let Some(next) = arguments.get(index + 1)
+        {
+            out.push(arg.to_string());
+            out.push(canonicalize_remap_spec(next, target_root));
+            index += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
+            out.push(format!("--remap-path-prefix={}", canonicalize_remap_spec(val, target_root)));
+            index += 1;
+            continue;
+        }
+        if let Some(linker_path) = resolved_linker {
+            if matches!(arg, "-C" | "--codegen")
+                && let Some(next) = arguments.get(index + 1)
+                && next.starts_with("linker=")
+            {
+                saw_linker_flag = true;
+                out.push(arg.to_string());
+                out.push(format!("linker={linker_path}"));
+                index += 2;
+                continue;
+            }
+            if arg.starts_with("-Clinker=") {
+                saw_linker_flag = true;
+                out.push(format!("-Clinker={linker_path}"));
+                index += 1;
+                continue;
+            }
+            if arg.starts_with("--codegen=linker=") {
+                saw_linker_flag = true;
+                out.push(format!("--codegen=linker={linker_path}"));
+                index += 1;
+                continue;
+            }
+        }
+        out.push(arg.to_string());
+        index += 1;
+    }
+    if let Some(linker_path) = resolved_linker
+        && !saw_linker_flag
+    {
+        out.push("-C".to_string());
+        out.push(format!("linker={linker_path}"));
+    }
+    out
+}
+
+/// Rewrite `-C linker=...` arguments (or append `-C linker=<resolved_linker>`
+/// when absent) so sandboxed `rustc` invokes the canonical resolved linker
+/// inside `bwrap` rather than searching an unmounted host profile `PATH`.
+#[must_use]
+pub fn rewrite_linker_arguments(arguments: &[String], resolved_linker: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(arguments.len().saturating_add(2));
+    let mut index = 0usize;
+    let mut saw_linker_flag = false;
+    while index < arguments.len() {
+        let arg = arguments[index].as_str();
+        if matches!(arg, "-C" | "--codegen")
+            && let Some(next) = arguments.get(index + 1)
+            && next.starts_with("linker=")
+        {
+            saw_linker_flag = true;
+            out.push(arg.to_string());
+            out.push(format!("linker={resolved_linker}"));
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("-Clinker=") {
+            saw_linker_flag = true;
+            out.push(format!("-Clinker={resolved_linker}"));
+            index += 1;
+            continue;
+        }
+        if arg.starts_with("--codegen=linker=") {
+            saw_linker_flag = true;
+            out.push(format!("--codegen=linker={resolved_linker}"));
+            index += 1;
+            continue;
+        }
+        out.push(arg.to_string());
+        index += 1;
+    }
+    if !saw_linker_flag {
+        out.push("-C".to_string());
+        out.push(format!("linker={resolved_linker}"));
+    }
+    out
+}
+
+/// Canonicalize target-directory-dependent Cargo environment variables
+/// (`OUT_DIR`, `CARGO_TARGET_TMPDIR`) for cache key computation.
+#[must_use]
+pub fn canonicalize_cargo_environment_for_cache_key(
+    env: &BTreeMap<String, String>,
+    target_root: &str,
+) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(k, v)| {
+            let canonical_v = if matches!(k.as_str(), "OUT_DIR" | "CARGO_TARGET_TMPDIR") {
+                canonicalize_cargo_target_path(v, target_root)
+            } else {
+                v.clone()
+            };
+            (k.clone(), canonical_v)
+        })
+        .collect()
+}
+
+/// Canonicalize declared inputs for synthesized Cargo cache keys by replacing
+/// host `target_root` prefixes with [`CANONICAL_CARGO_TARGET_ROOT`] and
+/// dropping non-deterministic shared-deps `search-*` entries.
+#[must_use]
+pub fn canonicalize_cargo_inputs_for_cache_key(inputs: &[DeclaredInput], target_root: &str) -> Vec<DeclaredInput> {
+    let mut normalized = inputs
+        .iter()
+        .filter(|input| !input.role.starts_with("search-"))
+        .map(|input| DeclaredInput {
+            role: input.role.clone(),
+            path: canonicalize_cargo_target_path(&input.path, target_root),
+            kind: input.kind,
+            digest_blake3: input.digest_blake3.clone(),
+        })
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+/// Canonicalize output contracts for synthesized Cargo cache keys by anchoring
+/// each `destination_path` under [`CANONICAL_SANDBOX_STAGE_ROOT`].
+#[must_use]
+pub fn canonicalize_cargo_outputs_for_cache_key(outputs: &[WrapperOutputContract]) -> Vec<WrapperOutputContract> {
+    let mut normalized = outputs
+        .iter()
+        .map(|contract| WrapperOutputContract {
+            staged_relative_path: contract.staged_relative_path.clone(),
+            destination_path: format!("{CANONICAL_SANDBOX_STAGE_ROOT}/{}", contract.staged_relative_path),
+            kind: contract.kind,
+            max_bytes: contract.max_bytes,
+            executable: contract.executable,
+        })
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized.dedup();
+    normalized
 }
 
 fn escape_makefile_path(path: &str) -> String {
@@ -1240,5 +1642,132 @@ mod tests {
             synthesize_cargo_output_contracts(&strs(&["--crate-name=x", "--out-dir=/a/../b", "lib.rs"]), "/work", 1024)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn musl_static_pie_distinct_target_dirs_canonicalize_to_identical_cache_key_inputs() {
+        let cold_args = strs(&[
+            "--crate-name",
+            "kiln2",
+            "--edition=2024",
+            "crates/kiln-cli/src/main.rs",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "extra-filename=-deadbeef",
+            "--out-dir",
+            "/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/deps",
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "-C",
+            "linker=/nix/store/musl-gcc/bin/x86_64-unknown-linux-musl-gcc",
+            "-L",
+            "dependency=/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/deps",
+            "-L",
+            "native=/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/build/aws-lc-sys-123/out",
+            "--extern",
+            "kiln_domain=/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/deps/libkiln_domain-111.rlib",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=pie",
+        ]);
+        let warm_args = strs(&[
+            "--crate-name",
+            "kiln2",
+            "--edition=2024",
+            "crates/kiln-cli/src/main.rs",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "extra-filename=-deadbeef",
+            "--out-dir",
+            "/tmp/w58-rc-warm/x86_64-unknown-linux-musl/release/deps",
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "-C",
+            "linker=/nix/store/musl-gcc/bin/x86_64-unknown-linux-musl-gcc",
+            "-L",
+            "dependency=/tmp/w58-rc-warm/x86_64-unknown-linux-musl/release/deps",
+            "-L",
+            "native=/tmp/w58-rc-warm/x86_64-unknown-linux-musl/release/build/aws-lc-sys-123/out",
+            "--extern",
+            "kiln_domain=/tmp/w58-rc-warm/x86_64-unknown-linux-musl/release/deps/libkiln_domain-111.rlib",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=pie",
+        ]);
+
+        let parsed_cold = parse_rustc_invocation(&cold_args).unwrap();
+        assert!(parsed_cold.invokes_linker());
+        assert_eq!(parsed_cold.linker.as_deref(), Some("/nix/store/musl-gcc/bin/x86_64-unknown-linux-musl-gcc"));
+        assert_eq!(parsed_cold.native_search_paths, vec![
+            "/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/build/aws-lc-sys-123/out".to_string()
+        ]);
+        assert_eq!(
+            infer_cargo_target_root(parsed_cold.out_dir.as_deref().unwrap()).as_deref(),
+            Some("/tmp/w58-rc-cold")
+        );
+        assert_eq!(
+            infer_cargo_target_root("/tmp/w58-rc-warm/release/build/serde-abc123").as_deref(),
+            Some("/tmp/w58-rc-warm")
+        );
+
+        let canon_cold = canonicalize_cargo_arguments_for_cache_key(
+            &cold_args,
+            "/work",
+            "/tmp/w58-rc-cold",
+            Some("/nix/store/musl-gcc/bin/x86_64-unknown-linux-musl-gcc"),
+        );
+        let canon_warm = canonicalize_cargo_arguments_for_cache_key(
+            &warm_args,
+            "/work",
+            "/tmp/w58-rc-warm",
+            Some("/nix/store/musl-gcc/bin/x86_64-unknown-linux-musl-gcc"),
+        );
+        assert_eq!(canon_cold, canon_warm);
+
+        let cold_outputs = synthesize_cargo_output_contracts(&cold_args, "/work", 16_777_216).unwrap();
+        let warm_outputs = synthesize_cargo_output_contracts(&warm_args, "/work", 16_777_216).unwrap();
+        assert_ne!(cold_outputs, warm_outputs);
+        assert_eq!(
+            canonicalize_cargo_outputs_for_cache_key(&cold_outputs),
+            canonicalize_cargo_outputs_for_cache_key(&warm_outputs)
+        );
+
+        let cold_env = BTreeMap::from([
+            ("CARGO_PKG_VERSION".to_string(), "0.1.0".to_string()),
+            (
+                "OUT_DIR".to_string(),
+                "/tmp/w58-rc-cold/x86_64-unknown-linux-musl/release/build/k-1/out".to_string(),
+            ),
+        ]);
+        let warm_env = BTreeMap::from([
+            ("CARGO_PKG_VERSION".to_string(), "0.1.0".to_string()),
+            (
+                "OUT_DIR".to_string(),
+                "/tmp/w58-rc-warm/x86_64-unknown-linux-musl/release/build/k-1/out".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            canonicalize_cargo_environment_for_cache_key(&cold_env, "/tmp/w58-rc-cold"),
+            canonicalize_cargo_environment_for_cache_key(&warm_env, "/tmp/w58-rc-warm")
+        );
+
+        let rewritten = rewrite_linker_arguments(
+            &strs(&["--crate-type=bin", "-C", "linker=cc", "build.rs"]),
+            "/nix/store/gcc/bin/gcc",
+        );
+        assert_eq!(rewritten, strs(&["--crate-type=bin", "-C", "linker=/nix/store/gcc/bin/gcc", "build.rs"]));
+
+        let appended = rewrite_linker_arguments(&strs(&["--crate-type=bin", "build.rs"]), "/nix/store/gcc/bin/gcc");
+        assert_eq!(appended, strs(&["--crate-type=bin", "build.rs", "-C", "linker=/nix/store/gcc/bin/gcc"]));
     }
 }

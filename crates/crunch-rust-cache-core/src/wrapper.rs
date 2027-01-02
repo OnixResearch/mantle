@@ -21,16 +21,24 @@ use crate::abi_cutoff::canonical_abi_dependency_frontier_digest;
 use crate::canonical_rust_action;
 use crate::domain_digest;
 use crate::error::RustCacheError;
+pub use crate::rustc_argv::CANONICAL_CARGO_TARGET_ROOT;
 pub use crate::rustc_argv::CANONICAL_SANDBOX_STAGE_ROOT;
 pub use crate::rustc_argv::ParsedExternArg;
 pub use crate::rustc_argv::ParsedRustcInvocation;
 pub use crate::rustc_argv::RustcCrateType;
 pub use crate::rustc_argv::RustcEmitKind;
 pub use crate::rustc_argv::RustcEmitSpec;
+pub use crate::rustc_argv::canonicalize_cargo_arguments_for_cache_key;
+pub use crate::rustc_argv::canonicalize_cargo_environment_for_cache_key;
+pub use crate::rustc_argv::canonicalize_cargo_inputs_for_cache_key;
+pub use crate::rustc_argv::canonicalize_cargo_outputs_for_cache_key;
+pub use crate::rustc_argv::canonicalize_cargo_target_path;
 pub use crate::rustc_argv::canonicalize_dep_info_bytes;
+pub use crate::rustc_argv::infer_cargo_target_root;
 pub use crate::rustc_argv::parse_rustc_invocation;
 pub use crate::rustc_argv::relocalize_dep_info_bytes;
 pub use crate::rustc_argv::resolve_normalized_path;
+pub use crate::rustc_argv::rewrite_linker_arguments;
 pub use crate::rustc_argv::synthesize_cargo_output_contracts;
 pub use crate::rustc_argv::synthesize_rustc_output_contracts;
 use crate::sorted_unique;
@@ -1238,7 +1246,9 @@ fn validate_environment(environment: &BTreeMap<String, String>) -> Result<(), Ru
     }
     for (name, value) in environment {
         validate_identifier(name, ValidationCode("rustc-wrapper-environment-name-invalid"))?;
-        validate_string(value, ValidationCode("rustc-wrapper-environment-value-invalid"))?;
+        if value.len() > MAX_WRAPPER_STRING_BYTES || value.contains('\0') {
+            return Err(RustCacheError::new("rustc-wrapper-environment-value-invalid".to_string()));
+        }
     }
     assert!(environment.len() <= MAX_WRAPPER_ENVIRONMENT);
     assert!(environment.keys().all(|name| !name.is_empty()));
